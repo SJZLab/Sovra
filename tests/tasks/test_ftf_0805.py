@@ -1535,7 +1535,8 @@ def section_k() -> None:
     check(
         "K5",
         "first-line helper skips leading blank lines",
-        psp._first_line(R(1, "", "\nreal error\n")) == "exit 1: real error",
+        psp._first_line(R(1, "", "\nreal error\n")) == "exit 1: real error"
+        and psp._first_line(R(2, "", "only line  ")) == "exit 2: only line",
     )
     job = psp.build_job_pod_manifest(target(), "j")
     check(
