@@ -9640,7 +9640,7 @@ FTF-0619:
   proving_symbol: ''
   proving_test: ''
 FTF-0701:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Training config schema
   evidence_hash: 5b1c50cb2abec37a3c6d0991d92bd2a458393020
@@ -9648,8 +9648,9 @@ FTF-0701:
   notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0307, FTF-0403, FTF-0519.
     Built as three slices in one PR (#1056, merge 5b1c50cb): P1 schema (workers/training/training_config_schema.py),
     P2 store + migration 0040 with ENABLE + FORCE RLS (apps/api/app/training/training_experiment_store.py),
-    P3 routes mounted in apps/api/app/main.py. PROVISIONAL; independent L2 pending.'
-  proof_state: L1-PROVEN
+    P3 routes mounted in apps/api/app/main.py. CERTIFIED 2026-11-28 by an independent L2 reviewer (session_01TEaAUvb28PnfTWGp3hA6Yi) on the merge
+    commit. Disclosed narrowings, as ruled: AUTO config refused, full_sft and seq_cls_lora refused, buckets only, draft only.'
+  proof_state: L2-CERTIFIED
   proving_symbol: build_training_experiment_router
   proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
