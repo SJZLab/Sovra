@@ -121,6 +121,19 @@ ADMISSION_PROBES: tuple[str, ...] = ("privileged", "host_path", "host_network", 
 PROBE_LABEL = "sovra.io/provisioning-probe"
 PSA_ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
 RBAC_DEFAULTS_LABEL = "kubernetes.io/bootstrapping"
+# Kubernetes' own bootstrap ClusterRoleBindings that bind a broad group (every authenticated
+# identity, or every service account) to a fixed read-only discovery role. Only these exact
+# bindings -- cluster-scoped, named as their ClusterRole, carrying the bootstrap label -- are not
+# counted as granting the job identity; a label alone exempts nothing.
+_PLATFORM_DEFAULT_BINDINGS: frozenset[tuple[str, str, str, str, str]] = frozenset(
+    (name, "", "ClusterRole", name, "rbac-defaults")
+    for name in (
+        "system:basic-user",
+        "system:discovery",
+        "system:public-info-viewer",
+        "system:service-account-issuer-discovery",
+    )
+)
 GPU_RESOURCE = "nvidia.com/gpu"
 EGRESS_ATTEMPTS = 3
 CONNECT_TIMEOUT_SECONDS = 5
@@ -461,7 +474,11 @@ _PROBE_RESOURCES: Mapping[str, object] = {
 
 
 def _privileged(spec: dict, container: dict) -> None:
+    # The API server rejects privileged with allowPrivilegeEscalation false as an INVALID pod
+    # (before admission), which would prove nothing about Pod Security; a privileged container
+    # escalates by definition, so both are set.
     container["securityContext"]["privileged"] = True
+    container["securityContext"]["allowPrivilegeEscalation"] = True
 
 
 def _host_path(spec: dict, container: dict) -> None:
@@ -583,14 +600,31 @@ def _check_network_policies(run: _Run) -> None:
 
 
 def _grants_job_identity(subject: dict, ns: str, sa: str, default_binding: bool) -> bool:
+    """A direct binding of the job's ServiceAccount always counts; a group that contains it
+    (every service account, the namespace's service accounts, every (un)authenticated identity)
+    counts unless the binding is one of Kubernetes' own discovery defaults."""
     kind, name = subject.get("kind"), subject.get("name")
     if kind == "ServiceAccount":
         return (name, subject.get("namespace")) == (sa, ns)
-    if kind == "Group" and name in ("system:serviceaccounts", f"system:serviceaccounts:{ns}"):
-        return True
-    if kind == "Group" and name in ("system:authenticated", "system:unauthenticated"):
-        return not default_binding
-    return False
+    groups = (
+        "system:serviceaccounts",
+        f"system:serviceaccounts:{ns}",
+        "system:authenticated",
+        "system:unauthenticated",
+    )
+    return kind == "Group" and name in groups and not default_binding
+
+
+def _is_platform_default(binding: dict) -> bool:
+    meta, role = binding["metadata"], binding.get("roleRef") or {}
+    identity = (
+        meta.get("name"),
+        meta.get("namespace", ""),
+        role.get("kind"),
+        role.get("name"),
+        (meta.get("labels") or {}).get(RBAC_DEFAULTS_LABEL),
+    )
+    return identity in _PLATFORM_DEFAULT_BINDINGS
 
 
 def _check_rbac(run: _Run) -> None:
@@ -608,9 +642,7 @@ def _check_rbac(run: _Run) -> None:
         )
     )
     for binding in bindings:
-        default = (binding["metadata"].get("labels") or {}).get(RBAC_DEFAULTS_LABEL) == (
-            "rbac-defaults"
-        )
+        default = _is_platform_default(binding)
         if any(_grants_job_identity(s, ns, sa, default) for s in binding.get("subjects") or []):
             role = (binding.get("roleRef") or {}).get("name", "")
             run.find(

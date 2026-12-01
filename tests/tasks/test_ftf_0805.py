@@ -148,16 +148,29 @@ class FakeCluster:
             "automountServiceAccountToken": False,
         }
         self.rolebindings: list = []
+        # Kubernetes' own bootstrap bindings, as a real cluster serves them.
         self.clusterrolebindings: list = [
             {
                 "kind": "ClusterRoleBinding",
                 "metadata": {
-                    "name": "system:basic-user",
+                    "name": name,
                     "labels": {"kubernetes.io/bootstrapping": "rbac-defaults"},
                 },
-                "roleRef": {"name": "system:basic-user"},
-                "subjects": [{"kind": "Group", "name": "system:authenticated"}],
+                "roleRef": {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "ClusterRole",
+                    "name": name,
+                },
+                "subjects": [
+                    {"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": group}
+                ],
             }
+            for name, group in (
+                ("system:basic-user", "system:authenticated"),
+                ("system:discovery", "system:authenticated"),
+                ("system:public-info-viewer", "system:unauthenticated"),
+                ("system:service-account-issuer-discovery", "system:serviceaccounts"),
+            )
         ]
         self.fail_get: dict[str, R] = {}  # resource -> forced result
         self.fail_target_namespace: R | None = None
@@ -213,6 +226,14 @@ class FakeCluster:
 
     def _create(self, args: list[str], stdin: str) -> R:
         pod = json.loads(stdin)
+        for c in pod["spec"]["containers"]:
+            ctx = c.get("securityContext") or {}
+            if ctx.get("privileged") and ctx.get("allowPrivilegeEscalation") is False:
+                return R(
+                    1,
+                    "",
+                    'The Pod "x" is invalid: spec.containers[0].securityContext: Invalid value: cannot set `allowPrivilegeEscalation` to false and `privileged` to true',
+                )
         if "--dry-run=server" in args:
             if self.dry_run_result is not None:
                 return self.dry_run_result
@@ -1595,6 +1616,59 @@ def section_k() -> None:
         "K13",
         "whitespace-only output is no leftover",
         isinstance(admit(c), psp.ProvisioningAdmitted),
+    )
+    default = copy.deepcopy(FakeCluster().clusterrolebindings[3])
+    for tag, change, why in (
+        (
+            "K19",
+            lambda b: b["metadata"].update(
+                name="sovra-wide", labels={"kubernetes.io/bootstrapping": "rbac-defaults"}
+            ),
+            "a forged bootstrap label on another binding",
+        ),
+        (
+            "K20",
+            lambda b: b["roleRef"].update(name="cluster-admin"),
+            "a default name bound to another role",
+        ),
+        ("K21", lambda b: b["roleRef"].update(kind="Role"), "a default name bound to a Role"),
+        (
+            "K22",
+            lambda b: b["metadata"].update(namespace=NS),
+            "a namespaced binding with a default name",
+        ),
+        (
+            "K23",
+            lambda b: b["metadata"].pop("labels"),
+            "a default name without the bootstrap label",
+        ),
+        (
+            "K24",
+            lambda b: b.update(subjects=[{"kind": "ServiceAccount", "name": SA, "namespace": NS}]),
+            "the job SA bound directly by a default binding",
+        ),
+    ):
+        c = FakeCluster()
+        b = copy.deepcopy(default)
+        change(b)
+        c.clusterrolebindings = [b]
+        check(
+            tag,
+            f"{why} grants the job identity",
+            "rbac_binding_grants_job_identity" in codes(admit(c)),
+        )
+    c = FakeCluster()
+    check(
+        "K25",
+        "the four Kubernetes discovery defaults alone are not a grant",
+        isinstance(admit(c), psp.ProvisioningAdmitted) and len(c.clusterrolebindings) == 4,
+    )
+    pod = psp._probe_pod(target(), "r", "privileged")
+    ctx = pod["spec"]["containers"][0]["securityContext"]
+    check(
+        "K26",
+        "the privileged probe is a VALID pod (escalation allowed with privileged)",
+        ctx["privileged"] is True and ctx["allowPrivilegeEscalation"] is True,
     )
     c = FakeCluster()
     c.connect[("10.0.0.6", 8080)] = ["00"]
