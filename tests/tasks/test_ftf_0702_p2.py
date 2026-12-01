@@ -253,6 +253,26 @@ def verify_suite() -> None:
         f"a record digest the manifest does not hash to: digest_mismatch ({got})",
         got == "digest_mismatch",
     )
+    sentinel = object()
+    seen_policy: list[Any] = []
+    real_default, real_load = bal.default_private_s3_resolver_policy, bal._load
+    bal.default_private_s3_resolver_policy = lambda: sentinel  # type: ignore[assignment]
+    bal._load = lambda *args: seen_policy.append(args[4]) or loaded  # type: ignore[assignment]
+    try:
+        bal.verify_base_artifact(case.artifact, connection=t6.CONNECTION, directory=Path("x"))
+        bal.verify_base_artifact(
+            case.artifact,
+            connection=t6.CONNECTION,
+            directory=Path("x"),
+            policy="given",  # type: ignore[arg-type]
+        )
+    finally:
+        bal.default_private_s3_resolver_policy, bal._load = real_default, real_load
+    check(
+        "V",
+        "no policy given: the default private-S3 resolver policy; a given policy is used as is",
+        seen_policy == [sentinel, "given"],
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -380,6 +400,11 @@ def refusal_suite() -> None:
         ),
         ("zero max_position_embeddings", {"max_position_embeddings": 0}, "context_limit_unknown"),
         (
+            "max_position_embeddings past int32",
+            {"max_position_embeddings": 2**31},
+            "context_limit_unknown",
+        ),
+        (
             "string max_position_embeddings",
             {"max_position_embeddings": "4096"},
             "context_limit_unknown",
@@ -387,6 +412,12 @@ def refusal_suite() -> None:
     ):
         got = code_of(lambda over=over: facts_of(llama_files(**over)))
         check("N", f"{label}: {code} ({got})", got == code)
+    edge = facts_of(llama_files(max_position_embeddings=2**31 - 1))
+    check(
+        "N",
+        "max_position_embeddings at the int32 limit is accepted",
+        edge.max_context_tokens == 2**31 - 1,
+    )
     no_template = llama_files()
     no_template["tokenizer_config.json"] = tokenizer_config_json(chat_template=...)
     got = code_of(lambda: facts_of(no_template))
@@ -552,6 +583,12 @@ def store_suite() -> None:
         ("another-case derivation version", {"derivation_version": "MODEL_FACTS.V1"}),
         ("a padded derivation version", {"derivation_version": " model_facts.v1"}),
         ("an empty family", {"model_family": ""}),
+        ("a zero parameter count", {"parameter_count": 0}),
+        ("a zero context limit", {"max_context_tokens": 0}),
+        (
+            "an upper-case whole-source digest",
+            {"source_files_sha256": facts.source_files_sha256.upper()},
+        ),
         ("a 65-character family", {"model_family": "f" * 65}),
         (
             "a source file entry that is a list",
@@ -887,6 +924,31 @@ def db_suite() -> None:
             )
             in ("artifact_not_found", "invalid_model_facts"),
         )
+        shouty = deriv.DerivedModelFacts(**{**facts.__dict__, "artifact_id": str(uuid.uuid4())})
+        w.artifact(shouty, status="READY")
+        check(
+            "D",
+            "an artifact whose status is READY (not exactly ready): artifact_not_approved",
+            _store_code(
+                lambda: inputs_store.record_model_facts(w.session, w.ctx, shouty, actor=ACTOR)
+            )
+            == "artifact_not_approved",
+        )
+        moved = deriv.DerivedModelFacts(**{**facts.__dict__, "artifact_id": str(uuid.uuid4())})
+        moved_id = w.artifact(moved)
+        moved_first = inputs_store.record_model_facts(w.session, w.ctx, moved, actor=ACTOR)
+        redigest = deriv.DerivedModelFacts(
+            **{**moved.__dict__, "weights_digest": "sha256:" + "e" * 64}
+        )
+        w.artifacts[moved_id].weights_digest = redigest.weights_digest
+        moved_second = inputs_store.record_model_facts(w.session, w.ctx, redigest, actor=ACTOR)
+        check(
+            "D",
+            "facts at a new digest of the same artifact: a new row, the old digest's row untouched",
+            moved_second.id != moved_first.id
+            and moved_second.weights_digest == redigest.weights_digest
+            and moved_first.weights_digest == moved.weights_digest,
+        )
         got = provider.auto_inputs(**_ask(facts))
         check(
             "D",
@@ -1112,6 +1174,17 @@ def db_suite() -> None:
                 )
             )
             check("D", f"profile {label}: {code} ({got})", got == code)
+        unparseable = BlockedEnvironment(**{**blocked_profile().__dict__, "status": "PENDING"})
+        check(
+            "D",
+            "a result whose stored form does not parse back: invalid_hardware_profile",
+            _store_code(
+                lambda: inputs_store.record_hardware_profile(
+                    w.session, w.ctx, result=unparseable, worker_id="w", actor=ACTOR
+                )
+            )
+            == "invalid_hardware_profile",
+        )
         odd = SupportedNvidiaProfile(
             **{**supported_profile().__dict__, "qualified_device_indices": [0]}
         )
@@ -1479,9 +1552,9 @@ def cli_inprocess_suite() -> None:
         # record-auto-inputs
         work = tempfile.mkdtemp(prefix="ftf0702p2-cli-")
         lines = [
-            {"record_id": "d:0", "messages": [{"role": "user", "content": "a"}], "metadata": {}},
+            {"record_id": "d:x", "messages": [{"role": "user", "content": "a"}], "metadata": {}},
             {
-                "record_id": "d:1",
+                "record_id": "D:X",  # ids are compared exactly: another case is another id
                 "messages": [{"role": "user", "content": "b"}],
                 "metadata": {"k": 1},
             },

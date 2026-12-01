@@ -269,7 +269,6 @@ def _facts_shape_ok(facts: DerivedModelFacts) -> bool:
         and hex64(facts.weights_digest[len(_SHA_PREFIX) :])
         and hex64(facts.tokenizer_json_sha256)
         and hex64(facts.chat_template_sha256)
-        and hex64(facts.source_files_sha256)
         and type(facts.source_files) is tuple
         and len(facts.source_files) > 0
         and all(type(p) is tuple and len(p) == 2 and hex64(p[1]) for p in facts.source_files)
@@ -524,7 +523,7 @@ def record_hardware_profile(
     profile = result.to_dict()
     try:
         rebuilt = hardware_profile_from_dict(profile)
-    except (KeyError, TypeError, ValueError):
+    except (LookupError, TypeError, ValueError):
         raise _fail("invalid_hardware_profile") from None
     if rebuilt != result:
         raise _fail("invalid_hardware_profile")
@@ -602,7 +601,7 @@ class RecordedAutoInputs:
                 AutoModelFactsRow.organization_id == org,
                 AutoModelFactsRow.trainable_artifact_id == artifact,
                 AutoModelFactsRow.weights_digest == _SHA_PREFIX + weights_digest,
-                AutoModelFactsRow.derivation_version == MODEL_FACTS_DERIVATION_VERSION,
+                AutoModelFactsRow.derivation_version.in_((MODEL_FACTS_DERIVATION_VERSION,)),
             ),
         )
         return row

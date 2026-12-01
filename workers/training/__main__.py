@@ -206,7 +206,8 @@ def _artifact_connection(environ: Mapping[str, str], bucket: str, prefix: str) -
     from app.services.storage_semantics_client import S3Credentials, S3Endpoint
     from workers.training.object_store_probe import ENV_VARS
 
-    values = {k: environ.get(v, "").strip() for k, v in ENV_VARS.items() if k != "bucket"}
+    values = {k: environ.get(v, "").strip() for k, v in ENV_VARS.items()}
+    del values["bucket"]  # the artifact bucket is a command argument, not the probe's bucket
     if any(not v for v in values.values()) or not values["port"].isdigit():
         raise ValueError("the SOVRA_STORAGE_S3_* variables are not all set")
     return PrivateS3ConnectionConfig(
