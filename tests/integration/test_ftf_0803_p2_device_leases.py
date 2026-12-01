@@ -256,10 +256,20 @@ def main() -> None:
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
-    history = _alembic(["history"], migration_url)
+    head = heads.stdout.split()
     check(
-        f"exactly one head, with 0044 on its chain ({heads.stdout.strip()})",
-        heads.stdout.count("(head)") == 1 and "0044_compute_device_leases" in history.stdout,
+        f"exactly one head ({heads.stdout.strip()})",
+        len(head) == 2 and head[1] == "(head)",
+    )
+    # 0044 must be on the single head's chain (later migrations may follow it; the head itself is
+    # no longer pinned to 0044 once a later migration lands -- 0045 did on 2026-12-01).
+    chain = _alembic(
+        ["history", "-r", f"0044_compute_device_leases:{head[0] if head else 'heads'}"],
+        migration_url,
+    )
+    check(
+        f"0044 is on the head's chain\n{chain.stdout}\n{chain.stderr}",
+        chain.returncode == 0 and "-> 0044_compute_device_leases," in chain.stdout,
     )
     if FAILURES:
         _finish()
