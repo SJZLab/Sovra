@@ -35,16 +35,19 @@ depends_on = None
 _TABLE = "dataset_mappings"
 _IMPORTERS = ("csv", "json", "jsonl", "xlsx")
 _IMPORTERS_BEFORE = ("csv", "json", "jsonl")
+# Each condition is wrapped in COALESCE(..., false): `jsonb_typeof` of a missing key is NULL, and a
+# CHECK whose expression is NULL passes, so without it a document with no `xlsx` block (or no
+# `group_rows`) would be admitted.
 _XLSX_SHEET = (
-    "importer <> 'xlsx' OR ("
+    "importer <> 'xlsx' OR COALESCE("
     "jsonb_typeof(mapping_document -> 'xlsx') = 'object' "
     "AND jsonb_typeof(mapping_document -> 'xlsx' -> 'sheet_name') = 'string' "
     "AND (mapping_document -> 'xlsx' ->> 'sheet_name') <> '' "
-    "AND jsonb_typeof(mapping_document -> 'xlsx' -> 'header_row') = 'number')"
+    "AND jsonb_typeof(mapping_document -> 'xlsx' -> 'header_row') = 'number', false)"
 )
 _GROUPED_CSV = (
-    "(mapping_document ->> 'shape') IS DISTINCT FROM 'grouped_multi_row' OR ("
-    "importer = 'csv' AND jsonb_typeof(mapping_document -> 'group_rows') = 'object')"
+    "(mapping_document ->> 'shape') IS DISTINCT FROM 'grouped_multi_row' OR COALESCE("
+    "importer = 'csv' AND jsonb_typeof(mapping_document -> 'group_rows') = 'object', false)"
 )
 
 
