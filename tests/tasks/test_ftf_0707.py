@@ -788,6 +788,18 @@ def template_suite() -> None:
         "train_inference_mismatch",
         before_mount=True,
     )
+    # Only whitespace differs: the same WordLevel ids, but not the same text the trainer sees (a
+    # byte-level tokenizer would differ), so text-level parity refuses it as well.
+    spaced_prompt = chatml_variant(
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        "{% if add_generation_prompt %}<|im_start|>assistant \n{% endif %}",
+    )
+    expect_refused(
+        "generation prompt differs only in whitespace",
+        prepare(artifact_files(CHATML, spaced_prompt), golden),
+        "train_inference_mismatch",
+        before_mount=True,
+    )
     expect_refused(
         "empty training split",
         prepare(artifact_files(CHATML), []),
