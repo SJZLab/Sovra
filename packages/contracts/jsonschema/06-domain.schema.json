@@ -99,6 +99,220 @@
       },
       "required": ["required_categories", "min_independent_tasks", "min_critical_scenarios", "min_cases_per_category"],
       "additionalProperties": false
+    },
+    "EvaluationRunPurpose": {
+      "type": "string",
+      "enum": [
+        "development",
+        "final_qualification",
+        "runtime_probe"
+      ]
+    },
+    "EvaluationRunStatus": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "blocked"
+      ],
+      "description": "blocked exactly when blocking_codes is non-empty (FTF-R004-P5, apps/api/app/evaluation/evaluation_run_store.py)."
+    },
+    "EvaluationCaseResultStatus": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "model_fail",
+        "tool_fail",
+        "infra_error",
+        "timeout",
+        "cancelled",
+        "not_run"
+      ]
+    },
+    "EvaluationCaseResult": {
+      "type": "object",
+      "description": "Section 6.19, content-free. score: 1 pass, 0 scored failure, null cancelled/not_run. failure_reason: the category for a non-pass case, null for pass. No raw output or tool trace URI (FTF-0614).",
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "$ref": "#/$defs/EvaluationCaseResultStatus"
+        },
+        "score": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            0,
+            1,
+            null
+          ]
+        },
+        "failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latency_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "input_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "inference_cost": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "case_id",
+        "status",
+        "score",
+        "failure_reason",
+        "latency_ms",
+        "input_tokens",
+        "output_tokens",
+        "inference_cost"
+      ],
+      "additionalProperties": false
+    },
+    "EvaluationRun": {
+      "type": "object",
+      "description": "Section 6.18 (FTF-R004-P5) -- one recorded, content-free evaluation run. Exactly one of model_version_id / baseline_catalog_entry_id. result_sha256 is the sha256 of the canonical JSON of the stored record and is re-verified on every read.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "organization_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "project_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "suite_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "purpose": {
+          "$ref": "#/$defs/EvaluationRunPurpose"
+        },
+        "status": {
+          "$ref": "#/$defs/EvaluationRunStatus"
+        },
+        "result_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "log_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "suite_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "model_version_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "baseline_catalog_entry_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "bridge_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "total_cases": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "passed_cases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_cases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "critical_failures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "task_denominator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "independent_group_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "blocking_codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "incomplete_run"
+            ]
+          }
+        },
+        "compatibility_tuple": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvaluationCaseResult"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "organization_id",
+        "project_id",
+        "suite_id",
+        "purpose",
+        "status",
+        "result_sha256",
+        "log_sha256",
+        "suite_sha256"
+      ]
     }
   }
 }

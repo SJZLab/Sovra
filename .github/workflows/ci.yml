@@ -663,6 +663,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r004_p3.py
       - name: FTF-R004-P4 negative-test proof (Inspect log normalization, complete accounting and sealed-data guard over real P3 runs, no DB/network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r004_p4.py
+      - name: FTF-R004-P5 negative-test proof (evaluation runs + case results + engine-evidence view -- migration 0041 rules with fault-injected copies and offline SQL, store validation/idempotency/integrity/final redaction over SQLite, router, 06 contract, main.py wiring, worker composer over a real P3 run; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r004_p5.py
       - name: FTF-0701-P1 negative-test proof (typed training config schema -- exact allow-lists, bounds, enum variants, enablement, held-out roles, facts table, check order, hash properties, contract parity, META-LEAK, fault-injected module copies; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0701_p1.py
       - name: FTF-0701-P2 negative-test proof (training_experiments persistence -- migration 0040 rules with fault-injected copies and offline SQL, store authorization, idempotency, fact mapping, versions, constraint mapping, reads and integrity over SQLite; no DB or network required)
@@ -2984,6 +2986,41 @@ jobs:
       - name: Prove the real Postgres source-connector evidence against the live database
         run: uv run python3 tests/integration/test_ftf_0500c_database_api_trace_source.py
 
+  evaluation-run-integration:
+    # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --
+    # RLS forced, SELECT+INSERT only for sovra_app, a real P3 run recorded through the composer and
+    # the real store, the engine-evidence view on the real create_app() with real sessions,
+    # cross-org / cross-project 404, owner-level tampering refused, final rows redacted --
+    # tests/integration/test_ftf_r004_p5_evaluation_runs.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' evaluation-run-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfr004p5
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfr004p5"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfr004p5
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members, incl. the pinned inspect_ai)
+        run: uv sync --all-packages
+      - name: Prove evaluation runs and the engine-evidence view against real Postgres
+        run: uv run python3 tests/integration/test_ftf_r004_p5_evaluation_runs.py
+
   evaluation-suite-integration:
     # FTF-0601: real Postgres EvaluationSuite evidence (Section 23-30/69/
     # 45/65-67/77/81) -- two real organizations (org1 with two real
@@ -4814,6 +4851,7 @@ jobs:
       - manifest-evidence-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration
+      - evaluation-run-integration
       - evaluation-suite-integration
       - organization-gateway-policy-integration
       - external-provider-denial-integration
