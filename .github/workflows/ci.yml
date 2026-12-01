@@ -4707,6 +4707,43 @@ jobs:
       - name: Prove the development suite import against the live database
         run: uv run python3 tests/integration/test_ftf_1704_development_suite_import.py
 
+  device-lease-integration:
+    # FTF-0803-P2: migration 0043 (compute_device_leases) on real Postgres -- RLS forced, SELECT +
+    # INSERT and a column-level UPDATE (state, released_at) only for sovra_app, the REAL provider
+    # leasing through the real SqlLeaseStore (replay, holder conflict, cross-organization
+    # exclusivity and isolation, release replay, strictly increasing fencing epochs), real
+    # concurrency (8 holders -> one lease; one holder x 8 -> one lease), tampering refused for
+    # sovra_app and the owner, and the real worker entry as a subprocess --
+    # tests/integration/test_ftf_0803_p2_device_leases.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' device-lease-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0803p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0803p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0803p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the durable exclusive device lease against the live database
+        run: uv run python3 tests/integration/test_ftf_0803_p2_device_leases.py
+
   zero-egress-judge-integration:
     # FTF-0617: real Postgres proof of the zero-egress judge policy's database half --
     # the profile in force read through execute_tenant_scoped (org x project x job truth
@@ -4890,6 +4927,7 @@ jobs:
       - egress-verification-integration
       - private-data-path-integration
       - development-suite-import-integration
+      - device-lease-integration
       - evaluation-suite-lock-gate-integration
       - inspect-target-bridge-integration
       - training-experiment-store-integration

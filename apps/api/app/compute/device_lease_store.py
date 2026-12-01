@@ -2,9 +2,10 @@
 
 The persistence behind the local_nvidia ComputeProvider's `provision`, `get_status` and
 `terminate` (the training worker's local_nvidia provider calls it, through
-`workers/training/device_lease_binding.py`; nothing in the web or API process does). Every call runs in the caller's one tenant-scoped transaction
-(`tenant_scoped_session_for`), so a row of another organization is invisible by row-level security
-and a missing lease and another organization's lease are the same `lease_not_found`.
+`workers/training/device_lease_binding.py`; nothing in the web or API process does). Every call
+runs in the caller's one tenant-scoped transaction (`tenant_scoped_session_for`), so a row of
+another organization is invisible by row-level security and a missing lease and another
+organization's lease are the same `lease_not_found`.
 
 - `acquire_device_lease`: validates the request, then tries the eligible devices (real inventory
   supplied by the caller, free VRAM at least the request) in index order. Exclusivity is the
@@ -255,14 +256,17 @@ def acquire_device_lease(
                 session.flush()
         except IntegrityError as exc:
             name = _constraint(exc)
-            if name == _DEVICE_CONSTRAINT:
-                continue
-            if name == _HOLDER_CONSTRAINT:
-                raced = _find_active_for_holder(session, context, holder_ref)
-                if raced is None:
-                    raise
+            if name not in (_DEVICE_CONSTRAINT, _HOLDER_CONSTRAINT):
+                raise
+            # Two concurrent calls for one holder collide on the device index first (the loser
+            # waits for the winner's commit, then fails). Whatever index fired, the holder may
+            # now hold a committed lease: that is a replay (or a conflict), not a busy device.
+            raced = _find_active_for_holder(session, context, holder_ref)
+            if raced is not None:
                 return _replay_or_conflict(raced, min_vram_bytes)
-            raise
+            if name == _HOLDER_CONSTRAINT:
+                raise
+            continue
         write_audit_event(
             session,
             organization_id=context.organization_id,
