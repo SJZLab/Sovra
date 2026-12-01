@@ -102,7 +102,7 @@ SOURCE = (
     + "B,2,a,r,English\n"
     + "D,1,u,q,English\n"  # D: no assistant turn -> incomplete_group
     + "E,1,u,q\n"  # a short row: column_count_mismatch, never seen by the mapping
-    + "F,1,u,q,English\n"  # F: three rows, accepted (after the poison it is quarantined)
+    + "F,1,u,q,English\n"  # F: accepted (a short row with a readable key poisons nothing else)
     + "F,2,a,r,English\n"
 )
 
@@ -123,10 +123,11 @@ def test_pairing() -> None:
         ("accepted", None, [("A", "1"), ("A", "2")]),
         ("rejected", "unmapped_role", []),
         ("accepted", None, [("B", "1"), ("B", "2")]),
-        # the short row is rejected at once, while D is still open (D closes when F starts)
-        ("rejected", "column_count_mismatch", []),
+        # FTF-H011-P5 r3: the short row's readable key E closes D first, then E's own rejection;
+        # F is not poisoned by it and is accepted.
         ("rejected", "incomplete_group", [("D", "1")]),
-        ("rejected", "incomplete_group", [("F", "1"), ("F", "2")]),
+        ("rejected", "column_count_mismatch", []),
+        ("accepted", None, [("F", "1"), ("F", "2")]),
     ]
     check("PAIR-1", f"every outcome carries exactly its group's rows: {shape}", shape == expected)
     rows = result.rows
@@ -145,7 +146,7 @@ def test_pairing() -> None:
     check(
         "PAIR-4",
         "a row the mapping never saw shows no row at all (never a neighbour's)",
-        rows[3].raw_row is None and rows[3].raw_rows is None,
+        rows[4].raw_row is None and rows[4].raw_rows is None,
     )
     check(
         "PAIR-5",
