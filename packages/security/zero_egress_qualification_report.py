@@ -64,7 +64,6 @@ __all__ = [
 
 EVIDENCE_SCHEMA = "sovra.zero_egress.probe_evidence/v1"
 REPORT_SCHEMA = "sovra.zero_egress.qualification_report/v1"
-_SCHEMA_BYTES = EVIDENCE_SCHEMA.encode()
 ROOT = Path(__file__).resolve().parent.parent.parent
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,119}$")
@@ -399,7 +398,7 @@ def _load_probe(
     entry: dict[str, Any] = {"evidence_file": path.relative_to(evidence_dir).as_posix()}
     try:
         body = json.loads(path.read_bytes())
-        if not isinstance(body, dict) or str(body.get("schema")).encode() != _SCHEMA_BYTES:
+        if not isinstance(body, dict) or str(body.get("schema")).encode() != EVIDENCE_SCHEMA.encode():
             raise ValueError("not a probe evidence file")
         claimed = body.pop("body_sha256", None)
         if type(claimed) is not str or hashlib.sha256(_canonical(body)).hexdigest() != claimed:
