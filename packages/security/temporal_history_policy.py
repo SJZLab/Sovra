@@ -1,4 +1,4 @@
-"""FTF-H027-P2 -- metadata-only Temporal histories (FINE_TUNING_FACTORY_RELEASE_1.md §12, §65.2, §77).
+"""FTF-H027-P2 -- metadata-only Temporal histories (RELEASE_1 §12, §65.2, §77).
 
 §12: "Temporal stores workflow arguments/results/history; jobs pass opaque
 references, not raw examples ... keep workflow IDs, task queues, search
