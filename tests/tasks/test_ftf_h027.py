@@ -1711,13 +1711,13 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "repeated YAML keys accepted (last one silently wins)",
-        r"        if len\(unique\) != len\(keys\):\n",
-        "        if False:\n",
+        r"            if len\(unique\) != len\(keys\):\n",
+        "            if False:\n",
     ),
     (
         BOUNDARY_MODULE,
         "merge keys not expanded before the repeat check",
-        r"        self\.flatten_mapping\(node\)\n",
+        r"            self\.flatten_mapping\(node\)\n",
         "",
     ),
     (

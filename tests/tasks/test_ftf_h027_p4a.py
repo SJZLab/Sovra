@@ -794,7 +794,28 @@ def test_runtime() -> None:
         text=True,
     )
     check(
-        "FTF-H027-P4-R", "set but empty: treated as unset", empty.stdout.split() == ["NONE", "True"]
+        "FTF-H027-P4-R",
+        "set but empty: a misconfiguration that fails closed, never silently unset",
+        empty.returncode != 0 and "InvalidBoundaryManifestError" in empty.stderr,
+    )
+    no_yaml = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['yaml'] = None; sys.path[:0] = [{root!r}, {api!r}]\n"
+            "from app.services.storage_semantics_client import S3Client, S3Endpoint, "
+            "S3Credentials\n"
+            "c = S3Client(S3Endpoint('http', '127.0.0.1', 1), S3Credentials('a', 'b'))\n"
+            "print(c._boundary is None)".format(root=str(ROOT), api=str(ROOT / "apps" / "api")),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    check(
+        "FTF-H027-P4-R",
+        "without PyYAML the storage client imports and works while the boundary is unset",
+        no_yaml.returncode == 0 and no_yaml.stdout.split() == ["True"],
     )
     pb._RUNTIME.clear()
     os.environ["SOVRA_PRIVATE_BOUNDARY"] = committed
@@ -818,6 +839,12 @@ def test_runtime() -> None:
 BOUNDARY_MODULE = ROOT / "packages" / "security" / "privacy_boundary.py"
 CLIENT_MODULE = ROOT / "apps" / "api" / "app" / "services" / "storage_semantics_client.py"
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        BOUNDARY_MODULE,
+        "an empty SOVRA_PRIVATE_BOUNDARY silently disables the boundary",
+        r"None if path is None else load_private_boundary",
+        "None if not path else load_private_boundary",
+    ),
     (
         BOUNDARY_MODULE,
         "a truncated stream passes as complete",
@@ -881,7 +908,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "runtime ignores the environment",
-        r"_RUNTIME\[\"boundary\"\] = load_private_boundary\(path\) if path else None",
+        r"_RUNTIME\[\"boundary\"\] = None if path is None else load_private_boundary\(path\)",
         '_RUNTIME["boundary"] = None',
     ),
     (BOUNDARY_MODULE, "stream allows any method", r"method not in _STREAM_METHODS:", "False:"),

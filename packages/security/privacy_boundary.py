@@ -72,8 +72,6 @@ from types import MappingProxyType
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-import yaml
-
 from app.services.project_security_profile import (
     SECURITY_PROFILE_LEVELS,
     resolve_effective_security_profile,
@@ -523,32 +521,41 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     )
 
 
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """`yaml.SafeLoader` that refuses a repeated mapping key. Plain `safe_load`
-    silently keeps the last one, so a second `profile:` or `judge:` line could
-    lower the floor or add an endpoint that a reader of the file never sees."""
+def _unique_key_loader() -> type:
+    """A `yaml.SafeLoader` subclass that refuses a repeated mapping key. Plain
+    `safe_load` silently keeps the last one, so a second `profile:` or `judge:` line
+    could lower the floor or add an endpoint that a reader of the file never sees.
+    Built on first use: PyYAML is imported only when a manifest is actually loaded,
+    so callers that never load one (a process with SOVRA_PRIVATE_BOUNDARY unset)
+    do not need it."""
+    import yaml
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught too.
-        self.flatten_mapping(node)
-        keys = [self.construct_object(key_node) for key_node, _ in node.value]
-        try:
-            unique = set(keys)
-        except TypeError as exc:  # an unhashable key (a YAML list or mapping used as a key)
-            raise _manifest_error("boundary manifest has an unhashable key") from exc
-        if len(unique) != len(keys):
-            raise _manifest_error("boundary manifest repeats a key")
-        return super().construct_mapping(node, True)  # deep: nested values built now
+    class _UniqueKeySafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+            # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught.
+            self.flatten_mapping(node)
+            keys = [self.construct_object(key_node) for key_node, _ in node.value]
+            try:
+                unique = set(keys)
+            except TypeError as exc:  # an unhashable key (a YAML list or mapping)
+                raise _manifest_error("boundary manifest has an unhashable key") from exc
+            if len(unique) != len(keys):
+                raise _manifest_error("boundary manifest repeats a key")
+            return super().construct_mapping(node, True)  # deep: nested values built now
+
+    return _UniqueKeySafeLoader
 
 
 def load_private_boundary(path: str | Path) -> PrivateBoundary:
     """Read and validate a boundary file with a SafeLoader that refuses repeated keys."""
+    import yaml
+
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise _manifest_error("boundary manifest cannot be read") from exc
     try:
-        document = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 -- SafeLoader subclass
+        document = yaml.load(text, Loader=_unique_key_loader())  # noqa: S506 -- SafeLoader subclass
     except (yaml.YAMLError, RecursionError) as exc:
         raise _manifest_error("boundary manifest is not valid YAML") from exc
     return parse_private_boundary(document)
@@ -1023,5 +1030,6 @@ def runtime_private_boundary() -> PrivateBoundary | None:
     `InvalidBoundaryManifestError` (fail closed at start), never None."""
     if "boundary" not in _RUNTIME:
         path = os.environ.get(BOUNDARY_ENV_VAR)
-        _RUNTIME["boundary"] = load_private_boundary(path) if path else None
+        # Set but empty is a misconfiguration, not "unset": fail closed on it too.
+        _RUNTIME["boundary"] = None if path is None else load_private_boundary(path)
     return _RUNTIME["boundary"]

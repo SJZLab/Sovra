@@ -45,10 +45,52 @@ def check(cid: str, description: str, condition: bool) -> None:
         FAILURES.append(f"FAIL [{cid}] {description}")
 
 
+def _ensure_fixture() -> None:
+    """The R017 suite before this step stops the compose `s3` service on exit, so
+    boot it again (the same compose file and service) and wait for a real HTTP
+    answer. A fixture that never answers FAILS this script."""
+    import subprocess
+    import time
+    import urllib.error
+    import urllib.request
+
+    def answers() -> bool:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8333/", timeout=3)  # noqa: S310
+            return True
+        except urllib.error.HTTPError:
+            return True  # any real HTTP status means the server is up
+        except OSError:
+            return False
+
+    if answers():
+        return
+    subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(ROOT / "infra/docker/docker-compose.yml"),
+            "up",
+            "-d",
+            "s3",
+        ],
+        check=True,
+    )
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if answers():
+            return
+        time.sleep(2)
+    print("FTF-H027-P4a integration: SeaweedFS never answered -- FAILING, not skipping")
+    sys.exit(1)
+
+
 def main() -> None:
     if not os.environ.get("SOVRA_PRIVATE_BOUNDARY"):
         print("FTF-H027-P4a integration: SOVRA_PRIVATE_BOUNDARY unset -- FAILING, not skipping")
         sys.exit(1)
+    _ensure_fixture()
     boundary = runtime_private_boundary()
     check(
         "FTF-H027-P4-INT",
