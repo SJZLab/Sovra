@@ -40,6 +40,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -524,13 +525,46 @@ def hardware_suite() -> None:
 def store_suite() -> None:
     facts = facts_of(llama_files())
     check("S", "derived facts pass the store's shape check", inputs_store._facts_shape_ok(facts))
+    check(
+        "S",
+        "a 64-character family passes",
+        inputs_store._facts_shape_ok(
+            deriv.DerivedModelFacts(**{**facts.__dict__, "model_family": "f" * 64})
+        ),
+    )
     for label, over in (
         ("a source digest that does not recompute", {"source_files_sha256": "0" * 64}),
         ("another derivation version", {"derivation_version": "model_facts.v0"}),
         ("a bool parameter count", {"parameter_count": True}),
         ("a bare digest", {"weights_digest": facts.weights_digest[len("sha256:") :]}),
         ("a list method support", {"method_support": ["lora"]}),
-        ("no source files", {"source_files": ()}),
+        (
+            "no source files",
+            {"source_files": (), "source_files_sha256": inputs_store._canonical_source_sha(())},
+        ),
+        ("an empty method name", {"method_support": ("lora", "")}),
+        ("another-case derivation version", {"derivation_version": "MODEL_FACTS.V1"}),
+        ("a padded derivation version", {"derivation_version": " model_facts.v1"}),
+        ("an empty family", {"model_family": ""}),
+        ("a 65-character family", {"model_family": "f" * 65}),
+        (
+            "a source file entry that is a list",
+            {
+                "source_files": (["config.json", "a" * 64],),
+                "source_files_sha256": inputs_store._canonical_source_sha(
+                    (("config.json", "a" * 64),)
+                ),
+            },
+        ),
+        (
+            "an upper-case source digest",
+            {
+                "source_files": (("config.json", "A" * 64),),
+                "source_files_sha256": inputs_store._canonical_source_sha(
+                    (("config.json", "A" * 64),)
+                ),
+            },
+        ),
     ):
         bad = deriv.DerivedModelFacts(**{**facts.__dict__, **over})
         check(
@@ -1016,6 +1050,10 @@ def db_suite() -> None:
             ("a malformed manifest id", {"split_manifest_id": "nope"}),
             ("another frozen hash", {"frozen_manifest_sha256": "e" * 64}),
             ("another tokenizer revision", {"tokenizer_revision": "rev-2"}),
+            ("an upper-case frozen hash", {"frozen_manifest_sha256": FROZEN.upper()}),
+            ("a padded frozen hash", {"frozen_manifest_sha256": FROZEN + " "}),
+            ("an upper-case revision", {"tokenizer_revision": "REV-1"}),
+            ("a padded revision", {"tokenizer_revision": " rev-1"}),
         ):
             got = provider.auto_inputs(**_ask(facts, **over))
             check(
@@ -1678,6 +1716,128 @@ def regression_0706_suite() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# G: migration 0046 as the SQL it renders (alembic --sql, offline: no server needed). Every
+#    statement equals the reviewed text; Law 18 is restated independently below.
+# ---------------------------------------------------------------------------------------------
+
+EXPECTED_UP: tuple[str, ...] = (
+    "CREATE TABLE auto_model_facts ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, trainable_artifact_id UUID NOT NULL, weights_digest VARCHAR(71) NOT NULL, derivation_version VARCHAR(32) NOT NULL, model_family VARCHAR(64) NOT NULL, parameter_count BIGINT NOT NULL, max_context_tokens INTEGER NOT NULL, method_support JSONB NOT NULL, quantization_support JSONB NOT NULL, supports_gradient_checkpointing BOOLEAN NOT NULL, tokenizer_json_sha256 VARCHAR(64) NOT NULL, chat_template_sha256 VARCHAR(64) NOT NULL, source_files JSONB NOT NULL, source_files_sha256 VARCHAR(64) NOT NULL, recorded_by VARCHAR(200) NOT NULL, recorded_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, PRIMARY KEY (id), CONSTRAINT fk_auto_model_facts_artifact FOREIGN KEY(organization_id, trainable_artifact_id) REFERENCES trainable_artifacts (organization_id, id) ON DELETE RESTRICT, CONSTRAINT uq_auto_model_facts_artifact_digest UNIQUE (organization_id, trainable_artifact_id, weights_digest, derivation_version), CONSTRAINT ck_auto_model_facts_numbers CHECK (parameter_count > 0 AND max_context_tokens > 0), CONSTRAINT ck_auto_model_facts_digests CHECK (weights_digest ~ '^sha256:[0-9a-f]{64}$' AND source_files_sha256 ~ '^[0-9a-f]{64}$' AND tokenizer_json_sha256 ~ '^[0-9a-f]{64}$' AND chat_template_sha256 ~ '^[0-9a-f]{64}$'), CONSTRAINT ck_auto_model_facts_shape CHECK (jsonb_typeof(method_support) = 'array' AND jsonb_typeof(quantization_support) = 'array' AND jsonb_typeof(source_files) = 'array' AND jsonb_array_length(source_files) > 0 AND length(model_family) > 0), CONSTRAINT fk_auto_model_facts_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE TABLE auto_token_statistics ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, project_id UUID NOT NULL, split_manifest_id UUID NOT NULL, frozen_manifest_sha256 VARCHAR(64) NOT NULL, tokenizer_revision VARCHAR(200) NOT NULL, tokenizer_json_sha256 VARCHAR(64) NOT NULL, chat_template_sha256 VARCHAR(64) NOT NULL, record_count INTEGER NOT NULL, p50_tokens INTEGER NOT NULL, p95_tokens INTEGER NOT NULL, max_tokens INTEGER NOT NULL, records_over JSONB NOT NULL, report_sha256 VARCHAR(64) NOT NULL, recorded_by VARCHAR(200) NOT NULL, recorded_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, PRIMARY KEY (id), CONSTRAINT fk_auto_token_statistics_manifest FOREIGN KEY(organization_id, split_manifest_id) REFERENCES dataset_split_manifests (organization_id, id) ON DELETE RESTRICT, CONSTRAINT fk_auto_token_statistics_project FOREIGN KEY(organization_id, project_id) REFERENCES projects (organization_id, id) ON DELETE RESTRICT, CONSTRAINT uq_auto_token_statistics_manifest_tokenizer UNIQUE (organization_id, split_manifest_id, tokenizer_revision, tokenizer_json_sha256, chat_template_sha256), CONSTRAINT ck_auto_token_statistics_numbers CHECK (record_count > 0 AND p50_tokens > 0 AND p50_tokens <= p95_tokens AND p95_tokens <= max_tokens AND jsonb_typeof(records_over) = 'array'), CONSTRAINT ck_auto_token_statistics_identity CHECK (frozen_manifest_sha256 ~ '^[0-9a-f]{64}$' AND tokenizer_json_sha256 ~ '^[0-9a-f]{64}$' AND chat_template_sha256 ~ '^[0-9a-f]{64}$' AND report_sha256 ~ '^[0-9a-f]{64}$' AND length(tokenizer_revision) > 0), CONSTRAINT fk_auto_token_statistics_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE TABLE worker_hardware_profiles ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, worker_id VARCHAR(200) NOT NULL, status VARCHAR(16) NOT NULL, failed_probe VARCHAR(64), profile_json JSONB NOT NULL, profile_sha256 VARCHAR(64) NOT NULL, recorded_by VARCHAR(200) NOT NULL, recorded_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, expires_at TIMESTAMP WITH TIME ZONE NOT NULL, PRIMARY KEY (id), CONSTRAINT ck_worker_hardware_profiles_status CHECK ((status = 'SUPPORTED' AND failed_probe IS NULL) OR (status = 'BLOCKED' AND failed_probe IS NOT NULL AND length(failed_probe) > 0)), CONSTRAINT ck_worker_hardware_profiles_shape CHECK (expires_at > recorded_at AND length(worker_id) > 0 AND profile_sha256 ~ '^[0-9a-f]{64}$' AND jsonb_typeof(profile_json) = 'object' AND profile_json->>'status' = status), CONSTRAINT fk_worker_hardware_profiles_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE INDEX ix_auto_model_facts_organization_id ON auto_model_facts (organization_id);",
+    "CREATE INDEX ix_auto_token_statistics_organization_id ON auto_token_statistics (organization_id);",
+    "CREATE INDEX ix_worker_hardware_profiles_organization_id ON worker_hardware_profiles (organization_id);",
+    "CREATE INDEX ix_worker_hardware_profiles_org_recorded ON worker_hardware_profiles (organization_id, recorded_at);",
+    "CREATE FUNCTION auto_model_facts_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE a_status text; a_license timestamptz; a_digest text; BEGIN SELECT status, license_accepted_at, weights_digest INTO a_status, a_license, a_digest FROM trainable_artifacts WHERE id = NEW.trainable_artifact_id AND organization_id = NEW.organization_id; IF a_status IS DISTINCT FROM 'ready' OR a_license IS NULL OR a_digest IS DISTINCT FROM NEW.weights_digest THEN RAISE EXCEPTION 'model facts name a ready licensed artifact at its current digest' USING ERRCODE = 'check_violation', CONSTRAINT = 'tr_auto_model_facts_artifact'; END IF; RETURN NEW; END $$;",
+    "CREATE FUNCTION auto_token_statistics_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE m_status text; m_frozen text; m_project uuid; BEGIN SELECT status, frozen_manifest_sha256, project_id INTO m_status, m_frozen, m_project FROM dataset_split_manifests WHERE id = NEW.split_manifest_id AND organization_id = NEW.organization_id; IF m_status IS DISTINCT FROM 'locked' OR m_project IS DISTINCT FROM NEW.project_id OR m_frozen IS DISTINCT FROM NEW.frozen_manifest_sha256 THEN RAISE EXCEPTION 'token statistics name a locked manifest of their project at its frozen hash' USING ERRCODE = 'check_violation', CONSTRAINT = 'tr_auto_token_statistics_manifest'; END IF; RETURN NEW; END $$;",
+    "CREATE FUNCTION auto_config_inputs_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'auto_config_input_immutable' USING ERRCODE = '23514'; END $$;",
+    "CREATE TRIGGER auto_model_facts_insert_guard BEFORE INSERT ON auto_model_facts FOR EACH ROW EXECUTE FUNCTION auto_model_facts_insert_guard();",
+    "CREATE TRIGGER auto_token_statistics_insert_guard BEFORE INSERT ON auto_token_statistics FOR EACH ROW EXECUTE FUNCTION auto_token_statistics_insert_guard();",
+    "CREATE TRIGGER auto_model_facts_immutable BEFORE UPDATE OR DELETE ON auto_model_facts FOR EACH ROW EXECUTE FUNCTION auto_config_inputs_immutable();",
+    'GRANT SELECT, INSERT ON auto_model_facts TO "sovra_app";',
+    "ALTER TABLE auto_model_facts ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE auto_model_facts FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON auto_model_facts FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    "CREATE TRIGGER auto_token_statistics_immutable BEFORE UPDATE OR DELETE ON auto_token_statistics FOR EACH ROW EXECUTE FUNCTION auto_config_inputs_immutable();",
+    'GRANT SELECT, INSERT ON auto_token_statistics TO "sovra_app";',
+    "ALTER TABLE auto_token_statistics ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE auto_token_statistics FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON auto_token_statistics FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    "CREATE TRIGGER worker_hardware_profiles_immutable BEFORE UPDATE OR DELETE ON worker_hardware_profiles FOR EACH ROW EXECUTE FUNCTION auto_config_inputs_immutable();",
+    'GRANT SELECT, INSERT ON worker_hardware_profiles TO "sovra_app";',
+    "ALTER TABLE worker_hardware_profiles ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE worker_hardware_profiles FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON worker_hardware_profiles FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    "UPDATE alembic_version SET version_num='0046_auto_config_inputs' WHERE alembic_version.version_num = '0045_dataset_mappings_p7';",
+)
+
+EXPECTED_DOWN: tuple[str, ...] = (
+    "DROP POLICY IF EXISTS tenant_isolation ON worker_hardware_profiles;",
+    'REVOKE ALL ON worker_hardware_profiles FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS worker_hardware_profiles_immutable ON worker_hardware_profiles;",
+    "DROP POLICY IF EXISTS tenant_isolation ON auto_token_statistics;",
+    'REVOKE ALL ON auto_token_statistics FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS auto_token_statistics_immutable ON auto_token_statistics;",
+    "DROP POLICY IF EXISTS tenant_isolation ON auto_model_facts;",
+    'REVOKE ALL ON auto_model_facts FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS auto_model_facts_immutable ON auto_model_facts;",
+    "DROP TRIGGER IF EXISTS auto_token_statistics_insert_guard ON auto_token_statistics;",
+    "DROP TRIGGER IF EXISTS auto_model_facts_insert_guard ON auto_model_facts;",
+    "DROP FUNCTION IF EXISTS auto_config_inputs_immutable();",
+    "DROP FUNCTION IF EXISTS auto_token_statistics_insert_guard();",
+    "DROP FUNCTION IF EXISTS auto_model_facts_insert_guard();",
+    "DROP INDEX ix_worker_hardware_profiles_org_recorded;",
+    "DROP INDEX ix_worker_hardware_profiles_organization_id;",
+    "DROP TABLE worker_hardware_profiles;",
+    "DROP INDEX ix_auto_token_statistics_organization_id;",
+    "DROP TABLE auto_token_statistics;",
+    "DROP INDEX ix_auto_model_facts_organization_id;",
+    "DROP TABLE auto_model_facts;",
+    "UPDATE alembic_version SET version_num='0045_dataset_mappings_p7' WHERE alembic_version.version_num = '0046_auto_config_inputs';",
+)
+
+
+def _rendered(action: str, revisions: str) -> list[str]:
+    env = {**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    check("G", f"alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
+    blocks = [" ".join(b.split()) for b in result.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def migration_suite() -> None:
+    up = _rendered("upgrade", "0045_dataset_mappings_p7:0046_auto_config_inputs")
+    check(
+        "G",
+        f"upgrade renders exactly the reviewed statements ({len(up)})",
+        tuple(up) == EXPECTED_UP,
+    )
+    for want, got in zip(EXPECTED_UP, up, strict=False):
+        if want != got:
+            check("G", f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False)
+            break
+    down = _rendered("downgrade", "0046_auto_config_inputs:0045_dataset_mappings_p7")
+    check(
+        "G",
+        f"downgrade renders exactly the reviewed statements ({len(down)})",
+        tuple(down) == EXPECTED_DOWN,
+    )
+    flat = " ".join(up)
+    tenant = (
+        "organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid"
+    )
+    for table in ("auto_model_facts", "auto_token_statistics", "worker_hardware_profiles"):
+        check(
+            "G",
+            f"Law 18 on {table}: RLS enabled and forced, a tenant policy, SELECT + INSERT only",
+            f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;" in up
+            and f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY;" in up
+            and f"CREATE POLICY tenant_isolation ON {table} FOR ALL USING ({tenant}) WITH CHECK ({tenant});"
+            in up
+            and f'GRANT SELECT, INSERT ON {table} TO "sovra_app";' in up,
+        )
+    check(
+        "G",
+        "no allow-all policy and no wider grant",
+        "USING (true)" not in flat
+        and not re.search(r"GRANT [^;]*(DELETE|UPDATE|TRUNCATE|ALL)", flat),
+    )
+    check(
+        "G",
+        "the chain is 0045_dataset_mappings_p7 -> 0046",
+        "'0046_auto_config_inputs' WHERE alembic_version.version_num = '0045_dataset_mappings_p7'"
+        in up[-1],
+    )
+
+
+# ---------------------------------------------------------------------------------------------
 # W: wiring
 # ---------------------------------------------------------------------------------------------
 
@@ -1724,7 +1884,13 @@ def wiring_suite() -> None:
         not any("NO_RECORDED_AUTO_INPUTS" in p.read_text() for p in (ROOT / "apps").rglob("*.py")),
     )
     exposure = subprocess.run(
-        [sys.executable, "scripts/data_exposure_check.py"],
+        [
+            sys.executable,
+            "scripts/data_exposure_check.py",
+            "--backends",
+            "postgres_rls,s3_identity",
+            "--fail-on-exposure",
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -1733,16 +1899,17 @@ def wiring_suite() -> None:
     )
     check(
         "W",
-        f"data_exposure_check passes with migration 0045 ({exposure.stdout[-300:]})",
+        f"data_exposure_check (CI flags) passes with migration 0046 ({exposure.stdout[-300:]})",
         exposure.returncode == 0,
     )
-    migration = (ROOT / "apps/api/alembic/versions/0045_auto_config_inputs.py").read_text()
+    migration = (ROOT / "apps/api/alembic/versions/0046_auto_config_inputs.py").read_text()
     check(
         "W",
-        "the migration chains on 0044 and forces RLS with a tenant policy on all three tables",
-        'down_revision = "0044_compute_device_leases"' in migration
+        "the migration chains on 0045_dataset_mappings_p7 and forces RLS with a tenant policy on all three tables",
+        'down_revision = "0045_dataset_mappings_p7"' in migration
         and "FORCE ROW LEVEL SECURITY" in migration
-        and "USING (organization_id = {_TENANT})" in migration,
+        and "USING (organization_id = {_TENANT})" in migration
+        and migration.count("FORCE ROW LEVEL SECURITY") == 3,
     )
 
 
@@ -1859,6 +2026,7 @@ def main() -> int:
     cli_inprocess_suite()
     impact_suite()
     regression_0706_suite()
+    migration_suite()
     wiring_suite()
     fault_suite()
     if FAILURES:

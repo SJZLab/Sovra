@@ -4,7 +4,7 @@
 """FTF-0702-P2 real proof: the recorded AUTO inputs on a live PostgreSQL 16, through the REAL
 `create_app()` and the live FTF-0103A auth path, as the restricted `sovra_app` role.
 
-Migration 0045 runs (upgrade head, downgrade -1, upgrade head). Then:
+Migration 0046 runs (upgrade head, downgrade -1, upgrade head). Then:
 
 - catalog: the three tables have row-level security ENABLED and FORCED, one non-allow-all
   `tenant_isolation` policy, SELECT + INSERT only for `sovra_app`, the insert guards and the
@@ -514,7 +514,8 @@ def section_live(
     refuses("only an expired SUPPORTED profile", "k-expired", "auto_hardware_profile_unavailable")
     state["expired_hardware_real"] = provider_inputs(env, fx.ctx, **ask_for(fx, art)).hardware
     expired_fault = provider_copy(
-        "no_expiry", [("if row is None or row.expires_at <= self._now():", "if row is None:")]
+        "no_expiry",
+        [("if row is None or _aware(row.expires_at) <= self._now():", "if row is None:")],
     )
     state["expired_hardware_fault"] = provider_inputs(
         env, fx.ctx, expired_fault, **ask_for(fx, art)
@@ -847,7 +848,7 @@ def section_faults(env: Any, fx: Any, foreign: Any, art: Artifact, state: dict[s
         [
             ("                AutoModelFactsRow.organization_id == org,\n", ""),
             (
-                "                AutoTokenStatisticsRow.organization_id == self._context.organization_id,\n",
+                "                    AutoTokenStatisticsRow.organization_id == self._context.organization_id,\n",
                 "",
             ),
             (
@@ -900,9 +901,9 @@ def section_faults(env: Any, fx: Any, foreign: Any, art: Artifact, state: dict[s
     any_manifest = provider_copy(
         "any_manifest",
         [
-            ("                AutoTokenStatisticsRow.split_manifest_id == manifest,\n", ""),
+            ("                    AutoTokenStatisticsRow.split_manifest_id == manifest,\n", ""),
             (
-                "                AutoTokenStatisticsRow.frozen_manifest_sha256 == frozen_manifest_sha256,\n",
+                "                    AutoTokenStatisticsRow.frozen_manifest_sha256 == frozen_manifest_sha256,\n",
                 "",
             ),
         ],
@@ -924,7 +925,7 @@ def main() -> None:
     heads = split_proof._alembic(["heads"], migration_url)
     check(
         f"exactly one Alembic head: {heads.stdout!r}",
-        heads.stdout.count("(head)") == 1 and "0045_auto_config_inputs" in heads.stdout,
+        heads.stdout.count("(head)") == 1 and "0046_auto_config_inputs" in heads.stdout,
     )
 
     env = split_proof.Env()

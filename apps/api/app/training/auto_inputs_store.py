@@ -3,7 +3,7 @@
 The FTF-0702 rule engine needs three inputs the API cannot compute itself (Section 70.2 keeps GPU
 access and the base-artifact bytes in the training worker). The training worker records them here,
 through the same tenant-scoped app-role database path its device lease uses (FTF-0803-P2); the
-tables, guards and grants are migration 0045.
+tables, guards and grants are migration 0046.
 
 - `record_model_facts`: the `model_facts.v1` facts the worker derived from the verified base
   artifact (`workers/training/auto_input_derivation.py`). The artifact must be the caller's own,
@@ -37,6 +37,7 @@ content-free audit row each, in the caller's transaction.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
 from collections.abc import Callable, Mapping
@@ -225,6 +226,22 @@ def _first(session: Session, context: TenantContext, statement: Any) -> Any:
     return execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
 
 
+def _all(session: Session, context: TenantContext, statement: Any) -> list[Any]:
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars().all())
+
+
+def _measured_with(
+    rows: list[AutoTokenStatisticsRow], tokenizer_sha: str, template_sha: str
+) -> AutoTokenStatisticsRow | None:
+    """The statistics measured with exactly this tokenizer and chat template (byte-exact)."""
+    for row in rows:
+        if hmac.compare_digest(row.tokenizer_json_sha256, tokenizer_sha) and hmac.compare_digest(
+            row.chat_template_sha256, template_sha
+        ):
+            return row
+    return None
+
+
 # ------------------------------------------------------------------ model facts
 
 
@@ -371,7 +388,7 @@ def _analysis_input(
             digest = _canonical_sha256(canonical)
         except (TypeError, ValueError):
             raise _fail("token_records_mismatch") from None
-        if digest != row.normalized_sha256:
+        if not hmac.compare_digest(digest, str(row.normalized_sha256)):
             raise _fail("token_records_mismatch")
         records.append({"content": {"messages": body["messages"], "metadata": body["metadata"]}})
     if not records:
@@ -437,16 +454,18 @@ def record_token_statistics(
             }
         ),
     }
-    existing = _first(
-        session,
-        context,
-        select(AutoTokenStatisticsRow).where(
-            AutoTokenStatisticsRow.organization_id == context.organization_id,
-            AutoTokenStatisticsRow.split_manifest_id == split_manifest_id,
-            AutoTokenStatisticsRow.tokenizer_revision == tokenizer_revision,
-            AutoTokenStatisticsRow.tokenizer_json_sha256 == stats.tokenizer_json_sha256,
-            AutoTokenStatisticsRow.chat_template_sha256 == stats.chat_template_sha256,
+    existing = _measured_with(
+        _all(
+            session,
+            context,
+            select(AutoTokenStatisticsRow).where(
+                AutoTokenStatisticsRow.organization_id == context.organization_id,
+                AutoTokenStatisticsRow.split_manifest_id == split_manifest_id,
+                AutoTokenStatisticsRow.tokenizer_revision == tokenizer_revision,
+            ),
         ),
+        stats.tokenizer_json_sha256,
+        stats.chat_template_sha256,
     )
     if existing is not None:
         if any(getattr(existing, k) != v for k, v in columns.items()):
@@ -592,17 +611,19 @@ class RecordedAutoInputs:
             manifest = uuid.UUID(split_manifest_id)
         except (TypeError, ValueError):
             return None
-        row: AutoTokenStatisticsRow | None = _first(
-            self._session,
-            self._context,
-            select(AutoTokenStatisticsRow).where(
-                AutoTokenStatisticsRow.organization_id == self._context.organization_id,
-                AutoTokenStatisticsRow.split_manifest_id == manifest,
-                AutoTokenStatisticsRow.frozen_manifest_sha256 == frozen_manifest_sha256,
-                AutoTokenStatisticsRow.tokenizer_revision == tokenizer_revision,
-                AutoTokenStatisticsRow.tokenizer_json_sha256 == facts.tokenizer_json_sha256,
-                AutoTokenStatisticsRow.chat_template_sha256 == facts.chat_template_sha256,
+        row = _measured_with(
+            _all(
+                self._session,
+                self._context,
+                select(AutoTokenStatisticsRow).where(
+                    AutoTokenStatisticsRow.organization_id == self._context.organization_id,
+                    AutoTokenStatisticsRow.split_manifest_id == manifest,
+                    AutoTokenStatisticsRow.frozen_manifest_sha256 == frozen_manifest_sha256,
+                    AutoTokenStatisticsRow.tokenizer_revision == tokenizer_revision,
+                ),
             ),
+            facts.tokenizer_json_sha256,
+            facts.chat_template_sha256,
         )
         if row is None:
             return None

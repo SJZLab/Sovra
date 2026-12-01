@@ -9661,8 +9661,9 @@ FTF-0702:
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
     PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
-    hardware profile and token statistics are recorded where the API can read them. PROVISIONAL; independent
-    L2 pending.'
+    hardware profile and token statistics are recorded where the API can read them. Independent L2 review
+    2026-12-01: no blocking finding, FTF-0701 requalified. Stays PROVISIONAL and uncounted until the live
+    path can resolve AUTO (slice FTF-0702-P2 records the three inputs; a real-GPU profile is BLOCKED_EXTERNAL).'
   proof_state: L1-PROVEN
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
@@ -9729,7 +9730,8 @@ FTF-0707:
   notes: 'kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
     FTF-0706. PR #1134 (merge 3c9341c3): workers/training/chat_template_validation.py, called by
     prepare_training_job after the verified base load and before mount_datasets.
-    PROVISIONAL; independent L2 pending.'
+    Independent L2 review 2026-12-01: RETURNED (round 1 -> 2), two findings: an assistant turn without an
+    end-of-turn token is accepted, and non-special added tokens can be injected through content.'
   proof_state: L1-PROVEN
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
@@ -9903,8 +9905,8 @@ FTF-0803:
   evidence_hash: 904b8fbec3596126be4e84a9c6305b56e5d42e17
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
-    FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) CERTIFIED 2026-12-01; P2 (the
-    durable exclusive device lease, PR #1127, merge 904b8fbe) merged, in review. Lease expiry and reaping
+    FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) and P2 (the durable exclusive
+    device lease, PR #1127, merge 904b8fbe) both CERTIFIED 2026-12-01. Lease expiry and reaping
     belong to FTF-0802. BLOCKED_EXTERNAL: real inventory and lease on a real NVIDIA GPU (QUEUE.md Owner
     actions 2026-12-01); the task stays PROVISIONAL and uncounted until that run.'
   proof_state: L1-PROVEN
@@ -10798,7 +10800,8 @@ FTF-0909:
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
     FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
-    apps/api/app/services/zero_egress_qualification.py main. PROVISIONAL; independent L2 pending.'
+    apps/api/app/services/zero_egress_qualification.py main. Independent L2 review 2026-12-01: RETURNED (round 1 -> 2): evidence
+    with required checks missing or no raw files is accepted as passed.'
   proof_state: L1-PROVEN
   proving_symbol: build_qualification_report
   proving_test: tests/tasks/test_ftf_0909.py

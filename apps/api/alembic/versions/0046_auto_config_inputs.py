@@ -20,8 +20,8 @@ All three: `sovra_app` has SELECT and INSERT only (no UPDATE, no DELETE), and a 
 UPDATE and DELETE for every role, so a recorded input is immutable. ENABLE + FORCE row-level
 security with the `tenant_isolation` policy every prior migration uses (Section 65.1).
 
-Revision ID: 0045_auto_config_inputs
-Revises: 0044_compute_device_leases
+Revision ID: 0046_auto_config_inputs
+Revises: 0045_dataset_mappings_p7
 Create Date: 2026-12-01
 """
 
@@ -34,8 +34,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0045_auto_config_inputs"
-down_revision = "0044_compute_device_leases"
+revision = "0046_auto_config_inputs"
+down_revision = "0045_dataset_mappings_p7"
 branch_labels = None
 depends_on = None
 
@@ -251,19 +251,41 @@ def upgrade() -> None:
         f"CREATE TRIGGER {_TOKENS_GUARD} BEFORE INSERT ON auto_token_statistics "
         f"FOR EACH ROW EXECUTE FUNCTION {_TOKENS_GUARD}()"
     )
-    for table in TABLES:
-        op.execute(
-            f"CREATE TRIGGER {table}_immutable BEFORE UPDATE OR DELETE ON {table} "
-            f"FOR EACH ROW EXECUTE FUNCTION {_IMMUTABLE_FUNCTION}()"
-        )
-        op.execute(f'GRANT SELECT, INSERT ON {table} TO "{APP_ROLE_NAME}"')
-        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
-        op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
-        op.execute(
-            f"CREATE POLICY tenant_isolation ON {table} FOR ALL "
-            f"USING (organization_id = {_TENANT}) "
-            f"WITH CHECK (organization_id = {_TENANT})"
-        )
+    # One block per table, written out: the data-exposure gate reads each table's grants, ENABLE,
+    # FORCE and policy statically (Law 18).
+    op.execute(
+        "CREATE TRIGGER auto_model_facts_immutable BEFORE UPDATE OR DELETE ON auto_model_facts "
+        f"FOR EACH ROW EXECUTE FUNCTION {_IMMUTABLE_FUNCTION}()"
+    )
+    op.execute(f'GRANT SELECT, INSERT ON auto_model_facts TO "{APP_ROLE_NAME}"')
+    op.execute("ALTER TABLE auto_model_facts ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE auto_model_facts FORCE ROW LEVEL SECURITY")
+    op.execute(
+        "CREATE POLICY tenant_isolation ON auto_model_facts FOR ALL "
+        f"USING (organization_id = {_TENANT}) WITH CHECK (organization_id = {_TENANT})"
+    )
+    op.execute(
+        "CREATE TRIGGER auto_token_statistics_immutable BEFORE UPDATE OR DELETE "
+        f"ON auto_token_statistics FOR EACH ROW EXECUTE FUNCTION {_IMMUTABLE_FUNCTION}()"
+    )
+    op.execute(f'GRANT SELECT, INSERT ON auto_token_statistics TO "{APP_ROLE_NAME}"')
+    op.execute("ALTER TABLE auto_token_statistics ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE auto_token_statistics FORCE ROW LEVEL SECURITY")
+    op.execute(
+        "CREATE POLICY tenant_isolation ON auto_token_statistics FOR ALL "
+        f"USING (organization_id = {_TENANT}) WITH CHECK (organization_id = {_TENANT})"
+    )
+    op.execute(
+        "CREATE TRIGGER worker_hardware_profiles_immutable BEFORE UPDATE OR DELETE "
+        f"ON worker_hardware_profiles FOR EACH ROW EXECUTE FUNCTION {_IMMUTABLE_FUNCTION}()"
+    )
+    op.execute(f'GRANT SELECT, INSERT ON worker_hardware_profiles TO "{APP_ROLE_NAME}"')
+    op.execute("ALTER TABLE worker_hardware_profiles ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE worker_hardware_profiles FORCE ROW LEVEL SECURITY")
+    op.execute(
+        "CREATE POLICY tenant_isolation ON worker_hardware_profiles FOR ALL "
+        f"USING (organization_id = {_TENANT}) WITH CHECK (organization_id = {_TENANT})"
+    )
 
 
 def downgrade() -> None:
