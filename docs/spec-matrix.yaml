@@ -9624,7 +9624,7 @@ FTF-0619:
   proving_symbol: ''
   proving_test: ''
 FTF-0701:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Training config schema
   evidence_hash: 5b1c50cb2abec37a3c6d0991d92bd2a458393020
@@ -9632,8 +9632,9 @@ FTF-0701:
   notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0307, FTF-0403, FTF-0519.
     Built as three slices in one PR (#1056, merge 5b1c50cb): P1 schema (workers/training/training_config_schema.py),
     P2 store + migration 0040 with ENABLE + FORCE RLS (apps/api/app/training/training_experiment_store.py),
-    P3 routes mounted in apps/api/app/main.py. PROVISIONAL; independent L2 pending.'
-  proof_state: L1-PROVEN
+    P3 routes mounted in apps/api/app/main.py. CERTIFIED 2026-11-28 by an independent L2 reviewer (session_01TEaAUvb28PnfTWGp3hA6Yi) on the merge
+    commit. Disclosed narrowings, as ruled: AUTO config refused, full_sft and seq_cls_lora refused, buckets only, draft only.'
+  proof_state: L2-CERTIFIED
   proving_symbol: build_training_experiment_router
   proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
@@ -10669,15 +10670,36 @@ FTF-0906:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0906.py
 FTF-0907:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: External judge denial
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901, FTF-0902
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901,
+    FTF-0902. Path: `packages/security/external_judge_denial.py`. `admit_judge_route` (admission)
+    and `check_judge_request`/`guarded_judge_call` (request time) compose FTF-0901
+    `effective_profile`/`enforce_effect` on the judge surface. On zero_egress/air_gapped every
+    non-internal upstream is denied (`external_judge_upstream_external`), an unknown upstream on
+    any profile (`external_judge_upstream_unknown`), and every fallback alias must name an
+    allowed upstream and the fallback list must be enumerated (`external_judge_fallback_denied`).
+    Request time refuses a missing, forged or replaced admission
+    (`external_judge_admission_missing`) and any route other than the admitted one
+    (`external_judge_route_changed`), re-evaluating the profile in force now; `send` is never
+    invoked on a denial. Audit reason is content-free. Clause tests: tests/tasks/test_ftf_0907.py
+    (ACC-1, NEG-1..4, NET-0, 10 fault-injected mutations). Round 4 (wired): FTF-0617
+    `decide_judge_plan` admits the approved private-judge route (built from the server-side parsed
+    approval, never a caller destination) with `admit_judge_route`; `run_private_judge` calls
+    FTF-0616 `grade_llm_judge` only as the `send` of `guarded_judge_call`, and a denial is a
+    blocked outcome, never a verdict (Law 17). test_r5_wired_judge_path drives it over the
+    certified FTF-0617 harness (real local TLS gateway): forged external/managed/unknown/malformed
+    routes and missing/hand-built/foreign admissions send nothing; faults WF1-WF5 RED. An FTF-0901
+    InvalidEffectRequestError inside enforce_effect is a denial (A3, fault RED). Disclosed:
+    `run_private_judge` itself has no EvaluationRun caller yet (FTF-0617's own UNWIRED disclosure;
+    first callers FTF-R004/FTF-0618). Not self-certified (Law 4).
+  proof_state: L1-PROVEN
+  proving_symbol: guarded_judge_call
+  proving_test: tests/tasks/test_ftf_0907.py
 FTF-0908:
   certification_state: CERTIFIED
   criticality: MUST
