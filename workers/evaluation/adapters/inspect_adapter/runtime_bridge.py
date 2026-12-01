@@ -60,6 +60,7 @@ route pinning) are BLOCKED_EXTERNAL; a customer target beyond the reference back
 from __future__ import annotations
 
 import _socket
+import ctypes
 import gc
 import hashlib
 import json
@@ -335,8 +336,45 @@ _GIT_RUN_ENVIRONMENT = {
     "GIT_CONFIG_GLOBAL": os.devnull,
 }
 
+# The git executable is resolved once, when this module is imported: a `git` planted on PATH
+# later (Inspect looks git up on PATH at call time) is a different executable and is refused.
+_GIT_AT_IMPORT = shutil.which("git")
+_PINNED_GIT = os.path.realpath(_GIT_AT_IMPORT) if _GIT_AT_IMPORT is not None else None
+
+
+def _process_environ() -> Any:
+    """The C `environ` a child process inherits when Popen gets no `env`. `os.putenv` changes it
+    without changing `os.environ`, so the git check reads this, not `os.environ`. Bound once at
+    import (no audit event is raised by reading it later); None where libc does not export it,
+    and then no git lookup is allowed."""
+    try:
+        return ctypes.POINTER(ctypes.c_char_p).in_dll(ctypes.CDLL(None), "environ")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+_C_ENVIRON = _process_environ()
+
+
+def _inherited_git_environment() -> dict[str, str] | None:
+    """The GIT_* variables a child started now, with no `env`, really inherits."""
+    if _C_ENVIRON is None:
+        return None
+    found: dict[str, str] = {}
+    index = 0
+    while (entry := _C_ENVIRON[index]) is not None:
+        name, _, value = os.fsdecode(entry).partition("=")
+        if name.startswith("GIT_"):
+            found[name] = value
+        index += 1
+    return found
+
+
 _GUARD_LOCK = threading.Lock()
 _ACTIVE_GUARDS: list[_NetworkGuard] = []
+# The caller's GIT_* variables, saved by the first guard in and restored by the last guard out
+# (under `_GUARD_LOCK`), so concurrent runs share one pinned git environment.
+_SAVED_GIT_ENVIRONMENT: dict[str, str] = {}
 _AUDIT_HOOK_INSTALLED = [False]
 
 
@@ -349,8 +387,7 @@ def _allowed_process(event: str, args: tuple[object, ...]) -> bool:
     # event (os.system, os.posix_spawn, os.exec, ...) is refused whatever it runs.
     if event != "subprocess.Popen":
         return False
-    git = shutil.which("git")
-    if git is None or os.path.realpath(args[0]) != os.path.realpath(git):  # type: ignore[call-overload]
+    if _PINNED_GIT is None or os.path.realpath(args[0]) != _PINNED_GIT:  # type: ignore[call-overload]
         return False
     if tuple(args[1][1:]) not in _ALLOWED_GIT_ARGS:  # type: ignore[index]
         return False
@@ -362,8 +399,9 @@ def _allowed_process(event: str, args: tuple[object, ...]) -> bool:
         return False
     # git's environment must be exactly the run's pinned one: GIT_DIR=/dev/null means no
     # repository is ever discovered (no `.git`, bare-layout or worktree config can be read), and
-    # system/global configuration is not read either
-    if {k: v for k, v in os.environ.items() if k.startswith("GIT_")} != _GIT_RUN_ENVIRONMENT:
+    # system/global configuration is not read either. It is read from the process environment
+    # the child inherits, so an `os.putenv` that `os.environ` does not show is seen too.
+    if _inherited_git_environment() != _GIT_RUN_ENVIRONMENT:
         return False
     cwd = Path.cwd().resolve()
     return all(guard.workspace == cwd for guard in _ACTIVE_GUARDS)
@@ -422,10 +460,13 @@ class _NetworkGuard:
     * an interpreter audit hook refusing every non-AF_UNIX connect/sendto/sendmsg, every name
       lookup, and every process start or `ctypes` foreign call except the pinned Inspect
       release's own read-only git lookups (exact argv, no cwd/env override, from the run's
-      workspace, under the pinned git environment `GIT_DIR=/dev/null` with no system or global
-      configuration, so no repository or configuration can be read) -- raised from the C
+      workspace, by the git executable resolved when this module was imported, under the pinned
+      git environment `GIT_DIR=/dev/null` with no system or global configuration -- checked in
+      the C `environ` the child really inherits, not `os.environ` -- so no repository or
+      configuration can be read) -- raised from the C
       implementation, so it sees the raw `_socket` type, `os.system`, `os.posix_spawn` and
-      `ctypes` too. The caller's GIT_* variables are replaced by that environment for the run;
+      `ctypes` too. The caller's GIT_* variables are replaced by that environment from the first
+      concurrent run in to the last run out;
     * a run refuses to START while the process holds any connected non-AF_UNIX Python socket
       (plain, raw `_socket` or TLS): a socket opened before the run, such as a keep-alive HTTPS
       pool, could otherwise carry data out through `_socket`/`ssl` sends no Python patch sees.
@@ -443,7 +484,6 @@ class _NetworkGuard:
         self.events: list[str] = []
         self.workspace: Path | None = None  # set once the run's private workspace exists
         self._lock = threading.Lock()
-        self._git_environment: dict[str, str] = {}
 
     def record(self, event: str) -> None:
         with self._lock:
@@ -455,23 +495,28 @@ class _NetworkGuard:
             raise BridgeError(CODE_OUTBOUND, "socket open before the run")
         _install_audit_hook()
         # GIT_* variables (GIT_DIR, GIT_CONFIG_*) can redirect Inspect's own read-only git
-        # lookups to a repository or configuration that runs a command: the caller's are
-        # removed for the run and the pinned `_GIT_RUN_ENVIRONMENT` set in their place; both are
-        # undone after the run, and a git call that sees any other GIT_* environment is refused
-        self._git_environment = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
-        for name in self._git_environment:
-            del os.environ[name]
-        os.environ.update(_GIT_RUN_ENVIRONMENT)
+        # lookups to a repository or configuration that runs a command: the first guard in saves
+        # and removes the caller's and sets the pinned `_GIT_RUN_ENVIRONMENT`; the last guard out
+        # restores them. A git call whose inherited GIT_* environment is anything else is refused
         with _GUARD_LOCK:
+            if not _ACTIVE_GUARDS:
+                _SAVED_GIT_ENVIRONMENT.clear()
+                _SAVED_GIT_ENVIRONMENT.update(
+                    {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+                )
+                for name in _SAVED_GIT_ENVIRONMENT:
+                    del os.environ[name]
+                os.environ.update(_GIT_RUN_ENVIRONMENT)
             _ACTIVE_GUARDS.append(self)
         return self
 
     def __exit__(self, *_exc: object) -> None:
         with _GUARD_LOCK:
             _ACTIVE_GUARDS.remove(self)
-        for name in _GIT_RUN_ENVIRONMENT:
-            os.environ.pop(name, None)
-        os.environ.update(self._git_environment)
+            if not _ACTIVE_GUARDS:
+                for name in _GIT_RUN_ENVIRONMENT:
+                    os.environ.pop(name, None)
+                os.environ.update(_SAVED_GIT_ENVIRONMENT)
 
 
 # --------------------------------------------------------------------------- run state / result

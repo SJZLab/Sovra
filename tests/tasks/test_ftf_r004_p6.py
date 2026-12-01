@@ -13,6 +13,11 @@ copied dist-info whose package files are symlinks to the real installed ones):
   -> test_bridge_refuses_before_any_adapter_call
 * a normal run carries the lock digest into the EvaluationRun compatibility tuple
   -> test_normal_run_records_the_lock_digest
+* Control-plane P3 round-4 advisories: git's environment is read where the child inherits it
+  (an `os.putenv` is seen) -> test_git_environment_is_what_the_child_inherits; concurrent
+  guards save the caller's GIT_* on the first run in and restore it on the last run out
+  -> test_concurrent_guards_share_one_pinned_git_environment (the planted-git-on-PATH case is
+  in tests/tasks/test_ftf_r004_p3.py test_review2_process_allowlist_is_exact)
 
 Run directly: python3 tests/tasks/test_ftf_r004_p6.py
 """
@@ -24,8 +29,10 @@ import csv
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -40,6 +47,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import workers.evaluation.adapters.inspect_adapter.component_lock as lock_mod  # noqa: E402
+import workers.evaluation.adapters.inspect_adapter.runtime_bridge as bridge  # noqa: E402
 from inspect_ai.log import read_eval_log  # noqa: E402
 from scripts.architecture_lock import (  # noqa: E402
     COMPONENT_LOCK_SCHEMA_PATH,
@@ -558,6 +566,116 @@ def test_normal_run_records_the_lock_digest() -> None:
         f"the compatibility tuple carries inspect_ai_lock_sha256 = the recompute: {compat}",
         compat.get("inspect_ai_lock_sha256") == expected
         and compat.get("inspect_version") == "0.3.269",
+    )
+
+
+def _git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+
+
+def test_git_environment_is_what_the_child_inherits() -> None:
+    git = shutil.which("git") or "/usr/bin/git"
+    repo = Path(tempfile.mkdtemp(prefix="p6-repo-"))
+    subprocess.run(
+        [git, "init", "-q", str(repo)],
+        check=True,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+    )
+    seen: list[str | None] = []
+
+    def lookup() -> None:
+        try:
+            subprocess.run([git, "rev-parse", "--short", "HEAD"], capture_output=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def putenv_git_dir(_r: Any) -> None:
+        os.putenv("GIT_DIR", str(repo / ".git"))
+        try:
+            seen.append(os.environ.get("GIT_DIR"))  # os.environ still shows the pinned value
+            lookup()
+        finally:
+            os.putenv("GIT_DIR", os.devnull)
+
+    def plain_lookup(_r: Any) -> None:
+        lookup()
+
+    got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=putenv_git_dir))[0]
+    check(
+        "ADV-1",
+        f"os.putenv('GIT_DIR') during a run (os.environ unchanged: {seen}) -> the git lookup is "
+        f"refused, got {got}",
+        got == "outbound_call_blocked" and bool(seen) and set(seen) == {os.devnull},
+    )
+    os.putenv("GIT_EXEC_PATH", str(repo))
+    try:
+        got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=plain_lookup))[
+            0
+        ]
+    finally:
+        os.unsetenv("GIT_EXEC_PATH")
+    check(
+        "ADV-1",
+        f"a GIT_* variable put into the process environment before the run, invisible to "
+        f"os.environ, refuses the git lookup, got {got}",
+        got == "outbound_call_blocked" and "GIT_EXEC_PATH" not in os.environ,
+    )
+    saved = bridge._C_ENVIRON
+    bridge._C_ENVIRON = None
+    try:
+        got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=plain_lookup))[
+            0
+        ]
+    finally:
+        bridge._C_ENVIRON = saved
+    check(
+        "ADV-1",
+        f"where the process environment cannot be read, no git lookup is allowed, got {got}",
+        got == "outbound_call_blocked",
+    )
+    got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=plain_lookup))[0]
+    check(
+        "ADV-1",
+        f"the same lookup in the pinned environment is allowed, got {got}",
+        got == "NO_RAISE",
+    )
+
+
+def test_concurrent_guards_share_one_pinned_git_environment() -> None:
+    pinned = dict(bridge._GIT_RUN_ENVIRONMENT)
+    os.environ["GIT_P6_CALLER"] = "caller"
+    caller = _git_env()
+    first, second = bridge._NetworkGuard(), bridge._NetworkGuard()
+    first.__enter__()
+    second.__enter__()
+    during_both = (_git_env(), bridge._inherited_git_environment())
+    first.__exit__(None, None, None)
+    after_first = (_git_env(), bridge._inherited_git_environment())
+    second.__exit__(None, None, None)
+    after_last = _git_env()
+    check(
+        "ADV-3",
+        f"two concurrent runs see the pinned git environment: {during_both}",
+        during_both == (pinned, pinned),
+    )
+    check(
+        "ADV-3",
+        f"the first run out leaves the pinned environment for the run still active: {after_first}",
+        after_first == (pinned, pinned),
+    )
+    check(
+        "ADV-3",
+        "the last run out restores the caller's GIT_* variables exactly",
+        after_last == caller,
+    )
+    os.environ.pop("GIT_P6_CALLER", None)
+    with bridge._NetworkGuard():
+        pass
+    check(
+        "ADV-3",
+        "a later run restores the environment as it was then, not an earlier caller's",
+        "GIT_P6_CALLER" not in os.environ
+        and _git_env() == {k: v for k, v in caller.items() if k != "GIT_P6_CALLER"},
     )
 
 
