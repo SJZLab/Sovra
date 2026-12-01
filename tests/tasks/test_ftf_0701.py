@@ -845,7 +845,10 @@ def route_suite(mod: ModuleType) -> None:
             "POST",
             "name, config and key reach the store exactly as sent",
             (
-                set(kwargs) == {"name", "config_body", "idempotency_key", "actor"}
+                # FTF-0702: the router also hands the store its AUTO inputs provider (the
+                # production default here: nothing recorded, so AUTO refuses typed).
+                set(kwargs) == {"name", "config_body", "idempotency_key", "actor", "auto_inputs"}
+                and kwargs["auto_inputs"] is mod.NO_RECORDED_AUTO_INPUTS
                 and kwargs["name"] == "exp é"
                 and kwargs["idempotency_key"] == " key ~"
                 and kwargs["config_body"] == body["config"]
