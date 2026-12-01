@@ -635,6 +635,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0905.py
       - name: FTF-0906 negative-test proof (egress capture/verification -- unattributed/unplanned-egress fail-closed, mandatory log-store coverage, enforcement/client/destination-consistent positive control, unobserved-destination handling, report binding, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0906.py
+      - name: FTF-H027-P1 negative-test proof (declared private boundary -- closed manifest, destination kind derived from the boundary never the caller, profile floor, rebinding containment, coded transport errors, untrusted TLS refused, raw telemetry refused, metadata-only workflow payloads and sanitized failures, real loopback sockets incl. IPv6, fault-injected module copies, no DB required)
+        run: |
+          test -z "${FTFH027_ALLOW_NO_IPV6:-}" || { echo "FTFH027_ALLOW_NO_IPV6 must never be set in CI"; exit 1; }
+          python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -669,6 +673,12 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0701_p2.py
       - name: FTF-0701 negative-test proof (training experiment routes -- 07 contract paths equal the router, 6-role truth table, strict 64 KiB body, every refusal code with its status on every operation, identical 404s, main.py wiring on the real app, fault-injected route and contract copies; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0701.py
+      - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0705.py
+      - name: FTF-0706 negative-test proof (base artifact loading -- exact approved revision and digests, manifest/file/listing consistency, remote code and pickle refusals, tokenizer/model consistency, fail-closed blocked state, datasets mounted only after the verified base; no network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0706.py
+      - name: FTF-0803 negative-test proof (local_nvidia ComputeProvider -- approved-local-path policy on the real filesystem with every escape refused, inventory built only from FTF-0705 probes, no-GPU BLOCKED_EXTERNAL, unapproved path BLOCKED before any probe, 08 contract parity and validation, web/API compose isolation with injected faults RED, and the provider, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, never AVAILABLE)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_mutation_gate.py
       - name: Product-truth check
@@ -1433,6 +1443,23 @@ jobs:
             echo "== consecutive run $run of 10"
             python3 tests/integration/test_ftf_0501_direct_upload_s3.py
           done
+
+  nvidia-environment-object-store-integration:
+    # FTF-0705: the NVIDIA environment validator's object-store probe against the live SeaweedFS
+    # S3-API container (right identity round-trips and leaves nothing behind; wrong secret,
+    # unknown key, missing bucket and a closed port each stay BLOCKED with their own code), and
+    # the validator and worker entry on this GPU-less runner are BLOCKED, never SUPPORTED.
+    # Same real container pattern as s3-minio-versioned-source-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' nvidia-environment-object-store-integration ')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Prove the NVIDIA environment object-store probe against the live S3 fixture
+        run: python3 tests/integration/test_ftf_0705_object_store_s3.py
 
   object-storage-backup-integration:
     # FTF-1602: real object-storage backup evidence against the live SeaweedFS
@@ -2857,6 +2884,27 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real ManifestEvidence evidence against the live database
         run: uv run python3 tests/integration/test_ftf_04a20_manifest_evidence.py
+
+  base-artifact-loading-integration:
+    # FTF-0706: the training worker's base artifact load against the live
+    # SeaweedFS S3-API container -- a real versioned bucket, a small real
+    # artifact (real tokenizer, config files and safetensors), FTF-0306
+    # computing the approved digest from the live manifest, the worker
+    # fetching every pinned version over the network, and the extra-object,
+    # remote-code, pickle, deleted-version, digest-drift, wrong-credential and
+    # unreachable-endpoint refusals before any dataset mount. Same real
+    # container pattern as s3-minio-versioned-source-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' base-artifact-loading-integration ')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Prove base artifact loading against the live S3 fixture
+        run: uv run python3 tests/integration/test_ftf_0706_base_artifact_loading_s3.py
 
   base-model-revision-digest-resolver-integration:
     # FTF-0306: real Postgres Base model revision/digest resolver
@@ -4622,6 +4670,29 @@ jobs:
       - name: Prove egress capture/verification over real loopback sockets
         run: uv run python3 tests/integration/test_ftf_0906_egress_verification.py
 
+  private-data-path-integration:
+    # FTF-H027-P1: measured process-scope egress evidence for the declared private boundary
+    # (packages/security/privacy_boundary.py) over real sockets -- allowed IPv4/IPv6/DNS-named
+    # internal endpoints and a verified-TLS judge whose decrypted bytes are inspected behind a
+    # ciphertext-recording relay; a TLS name mismatch refused; denied undeclared, external-judge,
+    # IPv4-mapped, rebinding and cloud-metadata destinations that each have a real listener
+    # (metadata addresses are added to lo; 169.254.169.254 itself is never bound, it is the
+    # runner VM's own IMDS); content telemetry refused; log/error-path/artifact stores scanned;
+    # verdicts from FTF-0906 verify_egress. Uses sudo for /etc/hosts, a test CA and two lo
+    # addresses, all restored at exit. A missing prerequisite FAILS the job, never skips it.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-data-path-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Prove the declared private data path over real sockets
+        run: uv run python3 tests/integration/test_ftf_h027_private_data_path.py
+
   development-suite-import-integration:
     # FTF-1704: real Postgres evidence that the 300 generated development
     # cases import through the real evaluation-case routes under the restricted
@@ -4803,6 +4874,7 @@ jobs:
       - discovered-agent-candidate-integration
       - agent-manifest-integration
       - manifest-evidence-integration
+      - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration
       - evaluation-run-integration
@@ -4821,6 +4893,7 @@ jobs:
       - dataset-split-manifest-routes-integration
       - live-auth-path-integration
       - network-policy-enforcement-integration
+      - nvidia-environment-object-store-integration
       - object-storage-backup-integration
       - mlflow-projection-integration
       - mlflow-durable-outbox-integration
@@ -4841,6 +4914,7 @@ jobs:
       - json-import-integration
       - xlsx-import-integration
       - egress-verification-integration
+      - private-data-path-integration
       - development-suite-import-integration
       - evaluation-suite-lock-gate-integration
       - inspect-target-bridge-integration

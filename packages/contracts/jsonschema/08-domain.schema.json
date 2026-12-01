@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sovra.internal/contracts/phase-08/domain.schema.json",
+  "title": "Sovra Phase 08 Domain Schemas (FTF-0803 - LocalNvidiaProvider)",
+  "description": "Frozen shared domain schema for the Section 18 ComputeProvider results. Enums are byte-checked against workers/training/local_nvidia_provider.py by tests/tasks/test_ftf_0803.py, which also validates the provider's real output against these shapes. `ProviderBlocked.code` is one of ProviderBlockedCode (the provider's own path refusals, failed_probe `local_path`) or the FTF-0705 probe code passed through unchanged (workers/training/nvidia_environment_validation.py). FTF-0803-P2 adds the lease shapes under the same contracts:08 lock.",
+  "$defs": {
+    "ProviderKind": {
+      "type": "string",
+      "enum": [
+        "local_nvidia"
+      ]
+    },
+    "ProviderProbe": {
+      "type": "string",
+      "enum": [
+        "local_path",
+        "host_os",
+        "nvidia_smi",
+        "driver",
+        "container_gpu",
+        "cuda_runtime",
+        "bf16",
+        "gpu_memory",
+        "storage",
+        "object_store"
+      ]
+    },
+    "ProviderBlockedCode": {
+      "type": "string",
+      "enum": [
+        "no_approved_local_roots",
+        "local_path_invalid",
+        "local_path_not_approved"
+      ]
+    },
+    "StableCode": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "InventoryDevice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "name",
+        "uuid",
+        "driver_version",
+        "memory_total_bytes",
+        "memory_free_bytes",
+        "compute_capability",
+        "qualified"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "driver_version": {
+          "type": "string",
+          "pattern": "^\\d{1,4}\\.\\d{1,4}(\\.\\d{1,4})?$"
+        },
+        "memory_total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memory_free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "compute_capability": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "qualified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ComputeInventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "host_profile",
+        "in_container",
+        "driver_version",
+        "cuda_version",
+        "torch_version",
+        "bf16_supported",
+        "work_dir",
+        "work_dir_free_bytes",
+        "object_store_bucket",
+        "devices"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "AVAILABLE"
+        },
+        "host_profile": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "wsl2_development"
+          ]
+        },
+        "in_container": {
+          "type": "boolean"
+        },
+        "driver_version": {
+          "type": "string"
+        },
+        "cuda_version": {
+          "type": "string"
+        },
+        "torch_version": {
+          "type": "string"
+        },
+        "bf16_supported": {
+          "type": "boolean"
+        },
+        "work_dir": {
+          "type": "string"
+        },
+        "work_dir_free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "object_store_bucket": {
+          "type": "string"
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/InventoryDevice"
+          }
+        }
+      }
+    },
+    "ProviderBlocked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "failed_probe",
+        "code",
+        "detail",
+        "blocked_external",
+        "failed_probes"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        "failed_probe": {
+          "$ref": "#/$defs/ProviderProbe"
+        },
+        "code": {
+          "$ref": "#/$defs/StableCode"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "blocked_external": {
+          "type": "boolean"
+        },
+        "failed_probes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProviderProbe"
+          }
+        }
+      }
+    },
+    "ProviderValidation": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeInventory"
+        },
+        {
+          "$ref": "#/$defs/ProviderBlocked"
+        }
+      ]
+    }
+  }
+}

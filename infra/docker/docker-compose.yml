@@ -107,6 +107,10 @@ services:
   api:
     image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # python:3.11-slim (amd64)
     working_dir: /app
+    # FTF-0803 (Section 70.2): the API process runs unprivileged as nobody, with no host Docker
+    # socket, device or capability. GPU control belongs only to the training worker's
+    # local_nvidia provider; tests/tasks/test_ftf_0803.py fails if this service gains any of them.
+    user: "65534:65534"
     volumes:
       - ../../apps/api:/app/apps/api:ro
     command:

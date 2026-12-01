@@ -9077,16 +9077,32 @@ FTF-0602:
   proving_symbol: EvaluationCaseEditorImport
   proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
-    FTF-0602
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 8d1555229719969d3240fd25af421302c0d6a9ea
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
+    FTF-0602 (all CERTIFIED), FTF-0603-F1 (server enforcement, merged).
+    apps/web/components/evaluation-factory/suite_validation_locking.tsx consumes the frozen routes
+    (GET suite, GET cases pages, POST lock). The reviewer declares a sample plan in the server's
+    four-field wire shape (a final suite starts from every Section 26 category and the 1000/100
+    floors, which it can raise but not lower; counts are of distinct group_key values); the
+    component loads every case, validates with the server's own rules, computes suite_sha256 as the
+    server does (canonical JSON over organization, project, suite identity and every case; the
+    shared test vector packages/contracts/test-vectors/evaluation-suite-sha256.json is reproduced
+    byte for byte) and only then enables the lock. The handler reloads, re-validates and compares
+    the hash, then POSTs {sample_plan, suite_sha256}; the server re-runs every clause and refuses
+    with typed 409 findings, shown localized with the suite unchanged. A lock request whose result
+    cannot be read is reported as outcome unknown, never as nothing changed. The confirmation is
+    the UX01 Dialog (focus trap, Escape, focus returns). Page apps/web/pages/suite-validation.tsx
+    (journey suite-validation) mounts it. Real-Chromium UX evidence:
+    apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
+    docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: SuiteValidationLocking
+  proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
   certification_state: CERTIFIED
   criticality: MUST
@@ -9668,15 +9684,23 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
+    PR #1119 (merge 3525b223): workers/training/nvidia_environment_validation.py, called by
+    workers/training/__main__.py. Proven here: the negative clause (no GPU, an incompatible driver report
+    or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
+    (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
+    the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
+    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
+    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
+    it is the first acceptance clause of the task (Law 2).'
+  proof_state: L1-PROVEN
+  proving_symbol: validate_nvidia_environment
+  proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
   certification_state: NONE
   criticality: MUST
@@ -10670,10 +10694,10 @@ FTF-0906:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0906.py
 FTF-0907:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: External judge denial
-  evidence_hash: ''
+  evidence_hash: d259111baaac41e09f7d7ed9904a192a427f5e3b
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901,
@@ -10687,10 +10711,18 @@ FTF-0907:
     (`external_judge_admission_missing`) and any route other than the admitted one
     (`external_judge_route_changed`), re-evaluating the profile in force now; `send` is never
     invoked on a denial. Audit reason is content-free. Clause tests: tests/tasks/test_ftf_0907.py
-    (ACC-1, NEG-1..4, NET-0, 10 fault-injected mutations). Pure decision library, no live caller
-    yet (proving_symbol blank, disclosed). Not self-certified (Law 4).
-  proof_state: L1-PROVEN
-  proving_symbol: ''
+    (ACC-1, NEG-1..4, NET-0, 10 fault-injected mutations). Round 4 (wired): FTF-0617
+    `decide_judge_plan` admits the approved private-judge route (built from the server-side parsed
+    approval, never a caller destination) with `admit_judge_route`; `run_private_judge` calls
+    FTF-0616 `grade_llm_judge` only as the `send` of `guarded_judge_call`, and a denial is a
+    blocked outcome, never a verdict (Law 17). test_r5_wired_judge_path drives it over the
+    certified FTF-0617 harness (real local TLS gateway): forged external/managed/unknown/malformed
+    routes and missing/hand-built/foreign admissions send nothing; faults WF1-WF5 RED. An FTF-0901
+    InvalidEffectRequestError inside enforce_effect is a denial (A3, fault RED). Disclosed:
+    `run_private_judge` itself has no EvaluationRun caller yet (FTF-0617's own UNWIRED disclosure;
+    first callers FTF-R004/FTF-0618). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: guarded_judge_call
   proving_test: tests/tasks/test_ftf_0907.py
 FTF-0908:
   certification_state: CERTIFIED

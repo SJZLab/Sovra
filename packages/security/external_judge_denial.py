@@ -35,9 +35,14 @@ Rules:
 Denials carry a content-free `AuditReason` (profile, surface, code) -- never a
 host, model name, alias or provider text.
 
-Disclosure: pure decision library, no network, no DB, no live caller yet (the
-evaluation worker's judge call path that will use `guarded_judge_call` is a
-separate dependency-gated task). UNWIRED until that caller exists.
+Wiring: the repository's judge call path goes through this module. FTF-0617
+`decide_judge_plan` admits the approved private-judge route with
+`admit_judge_route` when it issues the plan, and `run_private_judge` reaches
+FTF-0616 `grade_llm_judge` only as the `send` of `guarded_judge_call`; a denial
+there is a blocked outcome, never a verdict. The route is built from the
+server-side parsed approval, never from a caller-supplied destination: this
+library cannot itself verify that a `Destination(kind="internal")` really is
+internal, so its callers must not pass one taken from a request.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ from packages.security.security_profile_enforcement import (
     SURFACES,
     Destination,
     EffectRequest,
+    InvalidEffectRequestError,
     RouteAuthorization,
     RouteBlockedByProfileError,
     RouteNotAuthorizedError,
@@ -282,7 +288,8 @@ def _check_destination(
             ),
             authorization,
         )
-    except (RouteBlockedByProfileError, RouteNotAuthorizedError):
+    except (RouteBlockedByProfileError, RouteNotAuthorizedError, InvalidEffectRequestError):
+        # An FTF-0901 invalid-request refusal is this module's own denial, never a raw error.
         raise _deny(external_code, profile) from None
 
 
