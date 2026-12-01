@@ -717,6 +717,26 @@ def test_review_queue_job_runs_on_the_real_argilla_stack():
     assert "FakeArgillaServer" not in suite, "the integration suite must use the real server"
 
 
+def test_review_export_job_runs_on_the_real_argilla_stack():
+    """FTF-R006-P3: the export suite runs against the REAL argilla-server compose stack (never the
+    fake), its own Postgres, the live SeaweedFS service and a real OpenBao, and is aggregated by
+    ci-verdict; its no-network task script is a gate step."""
+    text = CI.read_text()
+    block = _jobs_block(text, "argilla-review-export-integration")
+    assert "needs: classify" in block
+    assert "contains(needs.classify.outputs.focus, ' argilla-review-export-integration ')" in block
+    assert "tests/integration/test_argilla_review_export.py" in block
+    assert "infra/docker/argilla/docker-compose.yml up" in block
+    assert "image: postgres@sha256:" in block and "go build" in block
+    assert "ARGILLA_SERVER_CONTAINER: argilla-server" in block
+    assert "openssl rand" in block and "add-mask" in block
+    assert "      - argilla-review-export-integration\n" in _jobs_block(text, "ci-verdict")
+    assert "tests/tasks/test_ftf_r006_p3.py" in _jobs_block(text, "gate")
+    suite = (ROOT / "tests" / "integration" / "test_argilla_review_export.py").read_text()
+    assert "FakeArgillaServer" not in suite, "the integration suite must use the real server"
+    assert 's3lab.compose("up", "-d", "s3")' in suite, "the export writes to the live SeaweedFS"
+
+
 def test_model_import_ui_real_api_job_is_wired_into_the_verdict():
     """FTF-H010-P5: the real-API job exists, is scope/focus-gated like its siblings, runs its
     harness and is aggregated by ci-verdict (a dropped needs entry would let it fail silently)."""

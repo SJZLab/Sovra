@@ -4,7 +4,7 @@ Section 6.19 (`raw_output_uri encrypted`, `tool_trace_uri`), 30 (final-test prot
 (per-tenant prefixes), 77.6. The evaluation job runner (FTF-0614-P2) calls `write_case_artifact`
 once per case and kind after the Inspect bridge run and before the run is recorded; the row then
 holds only the returned `ArtifactReference` (the `s3://` reference and the plaintext sha256),
-never the content (`app.evaluation.evaluation_run_store`, migration 0045).
+never the content (`app.evaluation.evaluation_run_store`, the case-artifact migration).
 
 * Storage is the certified FTF-R017 `S3Client` (SigV4, stdlib only), configured from
   `SOVRA_EVALUATION_S3_ENDPOINT`, `SOVRA_EVALUATION_S3_BUCKET`, `SOVRA_EVALUATION_S3_ACCESS_KEY`,

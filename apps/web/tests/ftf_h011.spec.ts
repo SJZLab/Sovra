@@ -35,6 +35,7 @@ import {
   parseMappingPage,
   parsePreview,
   parseProbe,
+  parseWorksheets,
   type Draft,
   type MappingRow,
 } from "../components/dataset-factory/dataset_mapping_wizard_ui";
@@ -464,20 +465,24 @@ describe("[H011-P4] flow", () => {
     expect(sent.length).toBe(before);
   });
 
+  // FTF-H011-P7: choosing XLSX now loads the worksheet picker first (the probe needs a sheet), so
+  // the server's importer_unavailable arrives from `mapping-worksheets`; it is still Blocked with its
+  // reason, and no probe or fallback is sent.
   test("XLSX: the server's importer_unavailable is shown as Blocked with its reason (no fallback)", async () => {
     routes.push(LIST(), {
       method: "POST",
-      path: "/mapping-probe",
+      path: "/mapping-worksheets",
       status: 409,
       body: { detail: "importer_unavailable" },
     });
     mount();
     await screen.findByTestId("mapping-versions-empty");
-    await toProbe(/Excel workbook/);
-    await screen.findByTestId("probe-error");
+    fireEvent.click(screen.getByRole("radio", { name: /Excel workbook/ }));
+    await screen.findByTestId("sheets-error");
     expect(screen.getByTestId("mapping-state").textContent).toContain(
       "Blocked — This file type cannot be mapped yet.",
     );
+    expect(sent.some((x) => x.url.endsWith("/mapping-probe"))).toBe(false);
     expect(screen.queryByTestId("mapping-step-map")).toBeNull();
   });
 
@@ -1106,5 +1111,582 @@ describe("[H011-P4] returned round 1: decision binding and a failed probe verdic
     );
     expect(err?.getAttribute("role")).toBe("alert");
     expect(err?.textContent).toBe("Enter the reason for the decision.");
+  });
+});
+
+// =============================================================================================
+// FTF-H011-P7: XLSX worksheet picker, grouped rows, label maps, and the four P4 follow-ups.
+const SHEETS = (over: Record<string, unknown> = {}) => ({
+  state: "completed",
+  failure_code: null,
+  masked: false,
+  sheets: [
+    { name: "البيانات", state: "visible", hidden: false },
+    { name: "Archive", state: "hidden", hidden: true },
+  ],
+  ...over,
+});
+const XPROBE = {
+  state: "completed",
+  failure_code: null,
+  complete: true,
+  masked: false,
+  headers: ["q", "a"],
+  rows: [["سؤال", "جواب"]],
+};
+const GPROBE = {
+  state: "completed",
+  failure_code: null,
+  complete: true,
+  masked: false,
+  headers: ["conv", "turn", "speaker", "text", "lang"],
+  rows: [
+    ["c1", "1", "عميل", "مرحبا", "العربية"],
+    ["c1", "2", "وكيل", "أهلا", "العربية"],
+  ],
+};
+const GDOC = {
+  shape: "grouped_multi_row",
+  group_rows: { group_key: { header: "conv" }, order_key: { header: "turn" }, order_type: "int" },
+  role: { header: "speaker" },
+  content: { header: "text" },
+  role_map: { عميل: "user", وكيل: "assistant" },
+  metadata: { language: { header: "lang" } },
+  label_enum_map: { language: { العربية: "ar" } },
+  csv: { encoding: "utf-8", delimiter: ",", has_header: true, header_row: 0 },
+};
+const GPREVIEW = {
+  ...PREVIEW,
+  counts: { seen: 1, accepted: 1, rejected: 0 },
+  observed_role_values: ["عميل", "وكيل"],
+  rows: [
+    {
+      locator: "record:1",
+      outcome: "accepted",
+      code: null,
+      slot: null,
+      raw_row: { conv: "c1", turn: "1", speaker: "عميل", text: "مرحبا", lang: "العربية" },
+      raw_rows: [
+        { conv: "c1", turn: "1", speaker: "عميل", text: "مرحبا", lang: "العربية" },
+        { conv: "c1", turn: "2", speaker: "وكيل", text: "أهلا", lang: "العربية" },
+      ],
+      not_mapped: [],
+      candidate: CANDIDATE(1),
+      comparison: [{ slot: "messages", raw_type: "rows", canonical_type: "list", identical: true }],
+    },
+  ],
+};
+function pick(label: RegExp, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+async function toGroupedMap(locale: "en" | "ar" = "en") {
+  routes.push(LIST(), { method: "POST", path: "/mapping-probe", body: GPROBE });
+  mount(locale);
+  await screen.findByTestId("mapping-versions-empty");
+  fireEvent.click(screen.getAllByRole("radio")[0]!); // CSV is the first format
+  fireEvent.click(screen.getByTestId("probe-button"));
+  await screen.findByTestId("mapping-step-map");
+}
+function fillGrouped() {
+  fireEvent.click(screen.getByRole("radio", { name: /One message per row|رسالة واحدة في كل صف/ }));
+  pick(/^(Conversation group ID|معرّف مجموعة المحادثة)/, "0");
+  pick(/^(Turn order column|عمود ترتيب الأدوار)/, "1");
+  pick(/^(Speaker column|عمود المتحدث)/, "2");
+  pick(/^(Message text column|عمود نص الرسالة)/, "3");
+  type(/(Raw role value|قيمة الدور الأصلية) 1/, "عميل");
+  pick(/(Maps to \(role|يُعيَّن إلى \(الدور) 1\)/, "user");
+  fireEvent.click(screen.getByTestId("add-role"));
+  type(/(Raw role value|قيمة الدور الأصلية) 2/, "وكيل");
+  pick(/(Maps to \(role|يُعيَّن إلى \(الدور) 2\)/, "assistant");
+  pick(/^(Language|اللغة)/, "4");
+  fireEvent.click(screen.getByTestId("add-label-language"));
+  type(/^(Value in the file|القيمة في الملف) 1/, "العربية");
+  type(/^(Label|التسمية) 1/, "ar");
+}
+
+describe("[H011-P7] XLSX worksheet picker", () => {
+  async function toSheets(reply: Route) {
+    routes.push(LIST(), reply);
+    mount();
+    await screen.findByTestId("mapping-versions-empty");
+    fireEvent.click(screen.getByRole("radio", { name: /Excel workbook/ }));
+  }
+
+  test("lists the worksheets (hidden flagged, Arabic name isolated) and the probe sends the chosen sheet", async () => {
+    await toSheets({ method: "POST", path: "/mapping-worksheets", body: SHEETS() });
+    await screen.findByTestId("sheet-options");
+    const ws = sent.find((x) => x.url.endsWith("/mapping-worksheets"))!;
+    expect(ws.method).toBe("POST");
+    expect(ws.body).toEqual({});
+    expect(screen.getByTestId("sheet-1").closest("label")!.textContent).toContain(
+      "hidden in the workbook",
+    );
+    expect(screen.getByTestId("sheet-0").closest("label")!.querySelector("bdi")!.textContent).toBe(
+      "البيانات",
+    );
+    fireEvent.click(screen.getByTestId("sheet-0"));
+    routes.push({ method: "POST", path: "/mapping-probe", body: XPROBE });
+    fireEvent.click(screen.getByTestId("probe-button"));
+    await screen.findByTestId("mapping-step-map");
+    const probe = sent.find((x) => x.url.endsWith("/mapping-probe"))!;
+    expect(probe.body).toEqual({ xlsx: { sheet_name: "البيانات", header_row: 0 } });
+    // a grouped mapping is CSV-only: not offered for a workbook
+    expect(screen.queryByRole("radio", { name: /One message per row/ })).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: /A prompt and a completion/ }));
+    pick(/^Prompt/, "0");
+    pick(/^Completion/, "1");
+    routes.push({ method: "POST", path: "/mapping-preview", body: PREVIEW });
+    fireEvent.click(screen.getByTestId("preview-button"));
+    await screen.findByTestId("preview-result");
+    const preview = sent.find((x) => x.url.endsWith("/mapping-preview"))!;
+    expect(preview.body).toEqual({
+      mapping: {
+        shape: "prompt_completion",
+        prompt: { header: "q" },
+        completion: { header: "a" },
+        xlsx: { sheet_name: "البيانات", header_row: 0 },
+      },
+    });
+  });
+
+  test("no sheet chosen: a field error with role=alert, no probe sent", async () => {
+    await toSheets({ method: "POST", path: "/mapping-worksheets", body: SHEETS() });
+    await screen.findByTestId("sheet-options");
+    fireEvent.click(screen.getByTestId("probe-button"));
+    const options = screen.getByTestId("sheet-options");
+    const alert = within(options).getByRole("alert");
+    expect(alert.textContent).toBe("Choose the worksheet.");
+    expect(options.getAttribute("aria-invalid")).toBe("true");
+    expect(options.getAttribute("aria-describedby")).toContain(alert.id);
+    expect(sent.some((x) => x.url.endsWith("/mapping-probe"))).toBe(false);
+  });
+
+  test("a workbook the importer refuses: one alert with the code and a recovery step", async () => {
+    await toSheets({
+      method: "POST",
+      path: "/mapping-worksheets",
+      body: SHEETS({ state: "failed", failure_code: "xlsx_malformed", sheets: [] }),
+    });
+    const alert = await screen.findByTestId("sheets-failed");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain("xlsx_malformed");
+    expect(alert.textContent).toContain("Upload a corrected file");
+    expect(screen.queryByTestId("sheet-options")).toBeNull();
+  });
+
+  test("masked names: no picker, the reason is said", async () => {
+    await toSheets({
+      method: "POST",
+      path: "/mapping-worksheets",
+      body: SHEETS({
+        masked: true,
+        sheets: [{ name: { masked: true, chars: 4 }, state: "visible", hidden: false }],
+      }),
+    });
+    expect((await screen.findByTestId("sheets-masked")).textContent).toContain(
+      "Ask an administrator",
+    );
+    expect(screen.queryByTestId("sheet-options")).toBeNull();
+  });
+
+  test("an empty list says what to do", async () => {
+    await toSheets({ method: "POST", path: "/mapping-worksheets", body: SHEETS({ sheets: [] }) });
+    expect((await screen.findByTestId("sheets-empty")).textContent).toContain("Upload a workbook");
+  });
+
+  test.each([
+    ["a malformed 200", { method: "POST", path: "/mapping-worksheets", body: { sheets: [null] } }],
+    ["an empty 200", { method: "POST", path: "/mapping-worksheets", body: {} }],
+    ["a non-JSON 200", { method: "POST", path: "/mapping-worksheets", nonJson: true }],
+    ["a rejected fetch", { method: "POST", path: "/mapping-worksheets", reject: true, once: true }],
+  ])("%s: an announced error and Try again recovers", async (_label, reply) => {
+    await toSheets(reply as Route);
+    const box = await screen.findByTestId("sheets-error");
+    expect(within(box).getByRole("alert")).toBeTruthy();
+    routes = routes.filter((r) => !r.path.endsWith("/mapping-worksheets"));
+    routes.push({ method: "POST", path: "/mapping-worksheets", body: SHEETS() });
+    fireEvent.click(screen.getByTestId("sheets-retry"));
+    await screen.findByTestId("sheet-options");
+  });
+
+  test("parseWorksheets is strict", () => {
+    expect(parseWorksheets(SHEETS())).not.toBeNull();
+    for (const bad of [
+      SHEETS({ state: "blocked" }),
+      SHEETS({ state: "failed" }),
+      SHEETS({ failure_code: "x" }),
+      SHEETS({ masked: "no" }),
+      SHEETS({ sheets: [{ name: "", state: "visible", hidden: false }] }),
+      SHEETS({ sheets: [{ name: "a", state: 1, hidden: false }] }),
+      SHEETS({ sheets: [{ name: "a", state: "visible", hidden: "no" }] }),
+      SHEETS({ sheets: [{ name: 3, state: "visible", hidden: false }] }),
+      SHEETS({ sheets: "a" }),
+      null,
+      [],
+    ])
+      expect(parseWorksheets(bad)).toBeNull();
+  });
+});
+
+describe("[H011-P7] grouped rows and label maps", () => {
+  test("the grouped document with its label map is sent, and every source row of a conversation is shown", async () => {
+    await toGroupedMap();
+    fillGrouped();
+    routes.push({ method: "POST", path: "/mapping-preview", body: GPREVIEW });
+    fireEvent.click(screen.getByTestId("preview-button"));
+    await screen.findByTestId("preview-result");
+    const preview = sent.find((x) => x.url.endsWith("/mapping-preview"))!;
+    expect(preview.body).toEqual({ mapping: GDOC });
+    const group = screen.getByTestId("preview-row-0-group");
+    expect(group.textContent).toContain("2 source rows of this conversation");
+    expect(within(group).getAllByRole("listitem")).toHaveLength(2);
+    expect(group.textContent).toContain("أهلا");
+    routes.push({
+      method: "POST",
+      path: "/mappings",
+      status: 201,
+      body: { ...mappingBody({ mapping_document: GDOC }), replayed: false, created: true },
+    });
+    fireEvent.click(screen.getByTestId("to-propose"));
+    fireEvent.click(screen.getByTestId("save-mapping"));
+    await screen.findByTestId("mapping-step-approve");
+    const propose = sent.find((x) => x.method === "POST" && x.url.endsWith("/mappings"))!;
+    expect(propose.body).toEqual({ mapping: GDOC });
+  });
+
+  test("buildDocument: no top-level group_key for a grouped mapping; label rows for an unmapped field are not sent", () => {
+    const d: Draft = {
+      ...emptyDraft(),
+      format: "csv",
+      shape: "grouped_multi_row",
+      groupKey: "0",
+      orderKey: "1",
+      orderType: "rfc3339",
+      roleColumn: "2",
+      contentColumn: "3",
+      roles: [
+        { raw: "u", target: "user" },
+        { raw: "a", target: "assistant" },
+      ],
+      labelMaps: { language: [], task_category: [{ raw: "qa", label: "QA" }] },
+    };
+    const doc = buildDocument(d, ["g", "o", "r", "c"])!;
+    expect(doc.group_key).toBeUndefined();
+    expect(doc.label_enum_map).toBeUndefined();
+    expect(doc.group_rows).toEqual({
+      group_key: { header: "g" },
+      order_key: { header: "o" },
+      order_type: "rfc3339",
+    });
+    const withMeta = buildDocument({ ...d, metadata: { ...d.metadata, task_category: "0" } }, [
+      "g",
+      "o",
+      "r",
+      "c",
+    ])!;
+    expect(withMeta.label_enum_map).toEqual({ task_category: { qa: "QA" } });
+    expect(buildDocument({ ...d, roleColumn: "" }, ["g", "o", "r", "c"])).toBeNull();
+  });
+
+  test("a label row without its label, and a repeated value: field errors with role=alert, nothing sent", async () => {
+    await toGroupedMap();
+    fillGrouped();
+    fireEvent.click(screen.getByTestId("add-label-language"));
+    type(/^Value in the file 2/, "العربية");
+    type(/^Label 2/, "ar");
+    fireEvent.click(screen.getByTestId("add-label-language"));
+    type(/^Value in the file 3/, "English");
+    fireEvent.click(screen.getByTestId("preview-button"));
+    const editor = screen.getByTestId("label-map-language");
+    const alerts = within(editor).getAllByRole("alert");
+    expect(alerts.map((a) => a.textContent)).toEqual([
+      "Label value 2: this value in the file is already listed.",
+      "Label value 3: enter both the value in the file and its label.",
+    ]);
+    expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
+  });
+
+  test("switching away from CSV drops the grouped shape (grouped is CSV-only)", async () => {
+    await toGroupedMap();
+    fillGrouped();
+    fireEvent.click(screen.getByTestId("step-1"));
+    routes.push({ method: "POST", path: "/mapping-probe", body: PROBE });
+    fireEvent.click(screen.getByRole("radio", { name: /JSON Lines/ }));
+    fireEvent.click(screen.getByTestId("probe-button"));
+    await screen.findByTestId("mapping-step-map");
+    expect(screen.queryByRole("radio", { name: /One message per row/ })).toBeNull();
+    expect(screen.queryByTestId("grouped-fields")).toBeNull();
+    fireEvent.click(screen.getByTestId("preview-button"));
+    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toContain(
+      "Choose how conversations are stored.",
+    );
+    expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
+  });
+
+  test("the grouped role map is validated: an empty raw role and a missing target are field errors", async () => {
+    await toGroupedMap();
+    fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
+    pick(/^Conversation group ID/, "0");
+    pick(/^Turn order column/, "1");
+    pick(/^Speaker column/, "2");
+    pick(/^Message text column/, "3");
+    fireEvent.click(screen.getByTestId("preview-button"));
+    const raw = screen.getByLabelText(/Raw role value 1/);
+    expect(raw.getAttribute("aria-invalid")).toBe("true");
+    const alerts = within(screen.getByTestId("grouped-fields")).getAllByRole("alert");
+    expect(alerts.map((a) => a.textContent).join(" ")).toContain("raw role value 1");
+    expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
+  });
+
+  test("grouped columns missing: one field error per column, each role=alert", async () => {
+    await toGroupedMap();
+    fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
+    fireEvent.click(screen.getByTestId("preview-button"));
+    const fields = screen.getByTestId("grouped-fields");
+    expect(within(fields).getAllByRole("alert").length).toBeGreaterThanOrEqual(4);
+    for (const label of [
+      /^Conversation group ID/,
+      /^Turn order column/,
+      /^Speaker column/,
+      /^Message text column/,
+    ])
+      expect(screen.getByLabelText(label).getAttribute("aria-invalid")).toBe("true");
+  });
+
+  test("a malformed raw_rows in a 200 preview is an error, never rendered", () => {
+    const base = GPREVIEW.rows[0]!;
+    for (const bad of ["x", [1], [null], { a: 1 }])
+      expect(parsePreview({ ...GPREVIEW, rows: [{ ...base, raw_rows: bad }] })).toBeNull();
+    expect(parsePreview({ ...GPREVIEW, rows: [{ ...base, raw_rows: null }] })).not.toBeNull();
+    const without: Record<string, unknown> = { ...base };
+    delete without.raw_rows;
+    expect(parsePreview({ ...GPREVIEW, rows: [without] })!.rows[0]!.rawRows).toBeNull();
+  });
+});
+
+describe("[H011-P7] P4 follow-ups", () => {
+  // Follow-up 3: every field-level error is pinned as role=alert and linked by aria-describedby.
+  test("field-level errors are role=alert and described by their control", async () => {
+    routes.push(LIST(), { method: "POST", path: "/mapping-probe", body: PROBE });
+    mount();
+    await screen.findByTestId("mapping-versions-empty");
+    await toProbe();
+    await screen.findByTestId("mapping-step-map");
+    fireEvent.click(screen.getByRole("radio", { name: /A list of messages/ }));
+    fireEvent.click(screen.getByTestId("preview-button"));
+    for (const label of [/^Role key/, /^Content key/, /Raw role value 1/]) {
+      const control = screen.getByLabelText(label);
+      expect(control.getAttribute("aria-invalid")).toBe("true");
+      const ids = (control.getAttribute("aria-describedby") ?? "").split(" ");
+      const alert = ids
+        .map((id) => document.getElementById(id))
+        .find((el) => el?.getAttribute("role") === "alert");
+      expect(alert, `${label} has a described role=alert`).toBeTruthy();
+    }
+  });
+
+  // Follow-up 2: a preview with the SAME digest as the stored version but another document is
+  // never taken as that version's preview: Approve stays unavailable until this version is previewed.
+  test("an equal preview hash with a different document does not unlock Approve", async () => {
+    await toApprove();
+    await screen.findByTestId("mapping-step-approve");
+    fireEvent.click(screen.getByTestId("step-2"));
+    await screen.findByTestId("mapping-step-map");
+    type(/Raw role value 2/, "assistant-bot");
+    routes.push({ method: "POST", path: "/mapping-preview", body: PREVIEW }); // same digest
+    fireEvent.click(screen.getByTestId("preview-button"));
+    await screen.findByTestId("preview-result");
+    fireEvent.click(screen.getByTestId("step-5"));
+    await screen.findByTestId("mapping-step-approve");
+    const gate = screen.getByTestId("decision-needs-preview");
+    expect(gate.textContent).toContain("stored preview differs");
+    const before = sent.length;
+    fireEvent.click(screen.getByTestId("approve-button"));
+    expect(sent.slice(before).some((x) => x.url.endsWith("/approve"))).toBe(false);
+  });
+
+  // Follow-up 1: no English system text under `ar`, in every wizard state this suite can reach.
+  const LATIN = /[A-Za-z]{3,}/;
+  function englishUnderAr(): string[] {
+    const root = document.querySelector("[lang]")!;
+    const out: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement!;
+      // user data, codes and machine values are not system text
+      if (el.closest("code, bdi, [dir='auto'], [dir='ltr'], pre, input, textarea, select"))
+        continue;
+      // file-format names are product names, written the same in both languages
+      const text = (n.textContent ?? "").replace(/\b(CSV|JSON Lines|JSONL|JSON|XLSX|Excel)\b/g, "");
+      if (LATIN.test(text)) out.push(n.textContent!.trim());
+    }
+    return out;
+  }
+  async function arStates(): Promise<[string, () => Promise<void>][]> {
+    return [
+      [
+        "empty",
+        async () => {
+          routes.push(LIST());
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+        },
+      ],
+      [
+        "versions error",
+        async () => {
+          routes.push({
+            method: "GET",
+            path: "/mappings?limit=200",
+            status: 503,
+            body: { detail: "storage_unavailable" },
+          });
+          mount("ar");
+          await screen.findByRole("alert");
+        },
+      ],
+      [
+        "worksheets listed",
+        async () => {
+          routes.push(LIST(), { method: "POST", path: "/mapping-worksheets", body: SHEETS() });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheet-options");
+          fireEvent.click(screen.getByTestId("probe-button"));
+        },
+      ],
+      [
+        "worksheets failed",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-worksheets",
+            body: SHEETS({ state: "failed", failure_code: "xlsx_malformed", sheets: [] }),
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-failed");
+        },
+      ],
+      [
+        "probe failed",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-probe",
+            body: { ...PROBE, state: "failed", failure_code: "decode_error", rows: [] },
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[2]!);
+          fireEvent.click(screen.getByTestId("probe-button"));
+          await screen.findByTestId("probe-failed");
+        },
+      ],
+      [
+        "worksheets masked",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-worksheets",
+            body: SHEETS({ masked: true, sheets: [] }),
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-masked");
+        },
+      ],
+      [
+        "worksheets empty",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-worksheets",
+            body: SHEETS({ sheets: [] }),
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-empty");
+        },
+      ],
+      [
+        "worksheets network error",
+        async () => {
+          routes.push(LIST(), { method: "POST", path: "/mapping-worksheets", reject: true });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-error");
+        },
+      ],
+      [
+        "label map editor with label-row errors",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          fireEvent.click(screen.getByTestId("add-label-language"));
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("label-map-language");
+        },
+      ],
+      [
+        "grouped preview",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          routes.push({ method: "POST", path: "/mapping-preview", body: GPREVIEW });
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("preview-row-0-group");
+        },
+      ],
+      [
+        "saved grouped mapping (approve step)",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          routes.push(
+            { method: "POST", path: "/mapping-preview", body: GPREVIEW },
+            {
+              method: "POST",
+              path: "/mappings",
+              status: 201,
+              body: { ...mappingBody({ mapping_document: GDOC }), replayed: false, created: true },
+            },
+          );
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("preview-result");
+          fireEvent.click(screen.getByTestId("to-propose"));
+          fireEvent.click(screen.getByTestId("save-mapping"));
+          await screen.findByTestId("mapping-step-approve");
+        },
+      ],
+      [
+        "grouped map with errors",
+        async () => {
+          await toGroupedMap("ar");
+          fireEvent.click(
+            screen
+              .getAllByRole("radio")
+              .find((r) => (r as HTMLInputElement).value === "grouped_multi_row")!,
+          );
+          fireEvent.click(screen.getByTestId("preview-button"));
+        },
+      ],
+    ];
+  }
+  test("no English system string under ar in any reachable state", async () => {
+    for (const [name, reach] of await arStates()) {
+      routes = [];
+      install();
+      await reach();
+      expect(document.querySelector("[lang]")!.getAttribute("lang"), name).toBe("ar");
+      expect(document.querySelector("[dir]")!.getAttribute("dir"), name).toBe("rtl");
+      expect(englishUnderAr(), name).toEqual([]);
+      cleanup();
+    }
   });
 });

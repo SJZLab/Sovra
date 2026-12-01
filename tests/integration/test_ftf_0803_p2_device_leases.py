@@ -243,17 +243,33 @@ def host_for(work: str) -> t5.Host:
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
+    # Downgrade by name, not "-1": later migrations sit on top of 0044, and the round trip must
+    # still drop and restore the lease table (FTF-0603-F1 precedent).
+    for args in (
+        ["upgrade", "head"],
+        ["downgrade", "0043_review_queues"],
+        ["upgrade", "head"],
+    ):
         done = _alembic(args, migration_url)
         check(
             f"alembic {' '.join(args)} runs cleanly\n{done.stdout}\n{done.stderr}",
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
-    # one head; later migrations chain on this task's (FTF-0614-P1 generalized the pinned name)
+    head = heads.stdout.split()
     check(
         f"exactly one head ({heads.stdout.strip()})",
-        len(heads.stdout.split()) == 2 and heads.stdout.split()[1] == "(head)",
+        len(head) == 2 and head[1] == "(head)",
+    )
+    # 0044 must be on the single head's chain (later migrations may follow it; the head itself is
+    # no longer pinned to 0044 once a later migration lands -- 0045 did on 2026-12-01).
+    chain = _alembic(
+        ["history", "-r", f"0044_compute_device_leases:{head[0] if head else 'heads'}"],
+        migration_url,
+    )
+    check(
+        f"0044 is on the head's chain\n{chain.stdout}\n{chain.stderr}",
+        chain.returncode == 0 and "-> 0044_compute_device_leases," in chain.stdout,
     )
     if FAILURES:
         _finish()

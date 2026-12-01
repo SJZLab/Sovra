@@ -3,14 +3,14 @@
 """FTF-0614-P1 negative-test proof: evaluation case artifact references (Section 6.19
 `raw_output_uri encrypted`, `tool_trace_uri`), no database or network.
 
-M  migration 0045, statically: revision chain on 0044, the four nullable columns, the reference
+M  the case-artifact migration (REVISION below), statically: revision chain on DOWN_REVISION, the four nullable columns, the reference
    CHECKs bound to the row's own organization and case, the not_run CHECK, no grant or RLS change,
    a reversible downgrade; each protection removed from a copy of the source turns the findings
    non-empty (fault -> RED). The offline `alembic upgrade --sql` rendering is pinned too.
 S  `app.evaluation.evaluation_run_store` over the FTF-R004-P5 SQLite stand-in world: references
    stored, every reference refusal (shape, foreign organization, another case, digest, type,
    not_run) writing nothing, the result document covering a reference only when present (a run
-   without references hashes exactly as before 0045), tampering detected on read, and the view
+   without references hashes exactly as before the case-artifact migration), tampering detected on read, and the view
    serving references only to `ARTIFACT_READ_ROLES` and never for a final_qualification run.
 R  the router passes the authorized caller's role to the store, for every reader role.
 W  `workers.evaluation.case_artifact_writer` against an in-memory S3 double that enforces SSE-C
@@ -54,7 +54,10 @@ from app.services.storage_semantics_client import S3Error  # noqa: E402
 CID = "FTF-0614-P1"
 FAILURES: list[str] = []
 CHECKS = [0]
-MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0045_evaluation_case_artifacts.py"
+# the one place the chain position lives (rechained when main gains a migration first)
+REVISION = "0047_evaluation_case_artifacts"
+DOWN_REVISION = "0046_review_exports"
+MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / f"{REVISION}.py"
 
 
 def check(area: str, description: str, condition: bool) -> None:
@@ -129,7 +132,7 @@ def refuses(w: Any, label: str, code: str, fn: Any) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# M: migration 0045
+# M: the case-artifact migration
 # ---------------------------------------------------------------------------------------------
 
 
@@ -137,12 +140,12 @@ def migration_findings(src: str) -> list[str]:
     findings: list[str] = []
     module: dict[str, Any] = {}
     try:
-        exec(compile(src, "0045", "exec"), module)  # noqa: S102 -- the repository's own migration
+        exec(compile(src, REVISION, "exec"), module)  # noqa: S102 -- the repository's own migration
     except Exception as exc:  # noqa: BLE001
         return [f"does not load: {exc}"]
-    if module.get("revision") != "0045_evaluation_case_artifacts":
+    if module.get("revision") != REVISION:
         findings.append("revision")
-    if module.get("down_revision") != "0044_compute_device_leases":
+    if module.get("down_revision") != DOWN_REVISION:
         findings.append("down_revision")
     ops: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -207,7 +210,11 @@ def migration_findings(src: str) -> list[str]:
 
 def part_m() -> None:
     src = MIGRATION.read_text(encoding="utf-8")
-    check("MIGRATION", f"0045 as written: {migration_findings(src)}", migration_findings(src) == [])
+    check(
+        "MIGRATION",
+        f"{REVISION} as written: {migration_findings(src)}",
+        migration_findings(src) == [],
+    )
     faults = {
         "organization binding removed": (
             "AND split_part({uri}, '/', 5) = organization_id::text ",
@@ -221,7 +228,7 @@ def part_m() -> None:
         "not_run check removed": ("status <> 'not_run' OR ", ""),
         "column made wider": ("sa.String(512)", "sa.Text()"),
         "re-chained": (
-            'down_revision = "0044_compute_device_leases"',
+            f'down_revision = "{DOWN_REVISION}"',
             'down_revision = "0041_evaluation_runs"',
         ),
     }
@@ -243,7 +250,7 @@ def part_m_sql() -> None:
             "alembic",
             "upgrade",
             "--sql",
-            "0044_compute_device_leases:0045_evaluation_case_artifacts",
+            f"{DOWN_REVISION}:{REVISION}",
         ],
         cwd=ROOT / "apps" / "api",
         capture_output=True,
@@ -274,13 +281,13 @@ def part_m_sql() -> None:
         )
     check(
         "MIGRATION",
-        "no grant, policy or RLS statement in 0045",
+        "no grant, policy or RLS statement in the migration",
         not re.search(r"GRANT|REVOKE|POLICY|ROW LEVEL", sql),
     )
     check(
         "MIGRATION",
-        "alembic_version moves 0044 -> 0045",
-        "version_num='0045_evaluation_case_artifacts'" in sql,
+        f"alembic_version moves {DOWN_REVISION} -> {REVISION}",
+        f"version_num='{REVISION}'" in sql,
     )
     heads = subprocess.run(
         ["uv", "run", "alembic", "heads"],
@@ -293,8 +300,8 @@ def part_m_sql() -> None:
     )
     check(
         "MIGRATION",
-        f"one alembic head, 0045 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0045_evaluation_case_artifacts", "(head)"],
+        f"one alembic head, {REVISION} ({heads.stdout.strip()})",
+        heads.stdout.split() == [REVISION, "(head)"],
     )
 
 
@@ -380,7 +387,7 @@ def part_s_record() -> None:
         doc = store.result_document(plain.run, P5.got_cases(w, plain.run.id))
         check(
             "STORE",
-            "a run without references hashes exactly as before 0045 (no artifact key)",
+            "a run without references hashes exactly as before the case-artifact migration (no artifact key)",
             all(not ARTIFACT_KEYS & set(d) for d in doc["cases"])
             and plain.run.result_sha256
             == P5.independent_sha(

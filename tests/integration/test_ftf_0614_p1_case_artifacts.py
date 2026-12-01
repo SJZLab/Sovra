@@ -9,7 +9,8 @@ through the certified FTF-R017 `S3Client`.
 
 Proves, end to end:
 
-  - alembic upgrade / downgrade -1 / upgrade to the single head 0045; the four nullable columns
+  - alembic upgrade / downgrade to the previous revision by name / upgrade; one head with this
+    migration on its chain; the four nullable columns
     and three CHECK constraints exist; row-level security is still ENABLE + FORCE and `sovra_app`
     still holds SELECT and INSERT only on `evaluation_case_results`;
   - `write_case_artifact` writes a raw output and a tool trace to SeaweedFS under
@@ -85,6 +86,9 @@ from app.target_connectors.target_source_snapshot_schema import TargetSourceSnap
 CID = "FTF-0614-P1"
 FAILURES: list[str] = []
 CHECKS = [0]
+# the one place the chain position lives (rechained when main gains a migration first)
+REVISION = "0047_evaluation_case_artifacts"
+DOWN_REVISION = "0046_review_exports"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-0614-p1")
 KEYS = {f"{k}_{p}" for k in ("raw_output", "tool_trace") for p in ("uri", "sha256")}
 
@@ -334,21 +338,27 @@ def seed(owner: Any, factory: Any) -> dict[str, Any]:
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
-        done = _alembic(args, migration_url)
-        check(
-            f"alembic {' '.join(args)} runs cleanly\n{done.stdout}\n{done.stderr}",
-            done.returncode == 0,
-        )
+    # Downgrade by name, not "-1": later migrations may sit on top of this one.
+    done = _alembic(["upgrade", "head"], migration_url)
+    check(f"alembic upgrade head runs cleanly\n{done.stdout}\n{done.stderr}", done.returncode == 0)
+    done = _alembic(["downgrade", DOWN_REVISION], migration_url)
+    check(f"alembic downgrade {DOWN_REVISION} runs cleanly\n{done.stderr}", done.returncode == 0)
+    with create_engine(migration_url).connect() as conn:
+        gone = conn.execute(
+            text(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'evaluation_case_results' AND column_name LIKE '%\\_uri'"
+            )
+        ).scalar_one()
+    check("the downgrade drops the reference columns", gone == 0)
+    done = _alembic(["upgrade", "head"], migration_url)
+    check(f"alembic upgrade head runs cleanly again\n{done.stderr}", done.returncode == 0)
     heads = _alembic(["heads"], migration_url)
+    history = _alembic(["history"], migration_url)
     check(
-        f"exactly one head ({heads.stdout.strip()})",
-        len(heads.stdout.split()) == 2 and heads.stdout.split()[1] == "(head)",
-    )
-    current = _alembic(["current"], migration_url)
-    check(
-        f"the database is at a revision chained on 0045 ({current.stdout.strip()})",
-        current.returncode == 0,
+        f"exactly one head, with {REVISION} on its chain ({heads.stdout.strip()})",
+        heads.stdout.count("(head)") == 1
+        and f"{DOWN_REVISION} -> {REVISION} " in history.stdout
+        or f"{DOWN_REVISION} -> {REVISION}," in history.stdout,
     )
     if FAILURES:
         _finish()
@@ -387,7 +397,7 @@ def main() -> None:
         )
     }
     check(
-        "the three 0045 checks exist",
+        "the three case-artifact checks exist",
         {
             "ck_evaluation_case_results_raw_output_reference",
             "ck_evaluation_case_results_tool_trace_reference",

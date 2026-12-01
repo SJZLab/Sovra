@@ -37,9 +37,9 @@ reference and the sha256 of an object the evaluation worker already wrote (encry
 organization's FTF-H003 key prefix, never the content. The store refuses (`invalid_evaluation_run`)
 a reference that is not exactly `s3://<bucket>/organizations/<this organization>/
 evaluation-case-artifacts/<this case>/<file>`, a digest that is not hex sha256, and any reference
-on a `not_run` case; migration 0045 enforces the same in the database. A reference is part of the
-case's `result_document` entry only when present, so runs recorded before 0045 keep their
-`result_sha256`.
+on a `not_run` case; the case-artifact migration enforces the same in the database. A reference
+is part of the case's `result_document` entry only when present, so runs recorded before that
+migration keep their `result_sha256`.
 
 `result_sha256` is the sha256 of the canonical JSON (sorted keys, compact separators, ASCII) of
 `result_document(run, cases)`. It is not a signature (no key): every read recomputes it from the
@@ -155,7 +155,7 @@ _MAX_COMPAT_ENTRIES: Final = 32
 _MAX_COMPAT_VALUE: Final = 512
 _RESOURCE: Final = "evaluation_run"
 ARTIFACT_KINDS: Final = ("raw_output", "tool_trace")
-# the FTF-H003 `resource_type` segment of every case-artifact key (migration 0045 checks it too)
+# the FTF-H003 `resource_type` segment of every case-artifact key (the migration checks it too)
 ARTIFACT_RESOURCE_TYPE: Final = "evaluation-case-artifacts"
 _UUID_TEXT: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 ARTIFACT_URI_PATTERN: Final = re.compile(
@@ -371,8 +371,8 @@ def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
         "output_tokens": case.output_tokens,
         "inference_cost": _text(case.inference_cost),
     }
-    # present only when set: a run recorded before migration 0045 keeps its result_sha256, and a
-    # reference added, removed or changed later no longer matches it
+    # present only when set: a run recorded before the case-artifact migration keeps its
+    # result_sha256, and a reference added, removed or changed later no longer matches it
     document.update({k: v for k, v in _artifact_columns(case).items() if v is not None})
     return document
 
