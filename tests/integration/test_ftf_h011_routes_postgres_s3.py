@@ -1594,7 +1594,22 @@ def main() -> None:
         f"I12 the XLSX preview accepts the Arabic row and shows the formula cell rejected ({outcomes})",
         outcomes == [("accepted", None), ("rejected", "formula_cell")],
     )
+    # FTF-H011-P7 (was: "an XLSX proposal is 409 importer_unavailable", while migration 0035's
+    # CHECK admitted csv/json/jsonl only): migration 0041 admits xlsx, so a proposal that names its
+    # worksheet is stored with importer xlsx, and one that names none is mapping_invalid and stores
+    # nothing.
     before = counts()
+    status, xlsx_unnamed = route(
+        "POST",
+        f"{xlsx_path}/mappings",
+        {"mapping": {k: v for k, v in xlsx_document.items() if k != "xlsx"}},
+        who("org1", "admin"),
+        "i12-propose-0000",
+    )
+    check(
+        f"I12 an XLSX proposal naming no worksheet is 400 mapping_invalid and stores nothing (got {status} {xlsx_unnamed})",
+        (status, xlsx_unnamed) == (400, {"detail": "mapping_invalid"}) and counts() == before,
+    )
     status, xlsx_prop = route(
         "POST",
         f"{xlsx_path}/mappings",
@@ -1602,12 +1617,26 @@ def main() -> None:
         who("org1", "admin"),
         "i12-propose-0001",
     )
-    # dataset_mappings' CHECK (migration 0037) admits csv/json/jsonl only: until a migration
-    # admits xlsx, the proposal is a stable refusal that writes nothing (never a 500 or a
-    # constraint error).
     check(
-        f"I12 an XLSX proposal is 409 importer_unavailable and stores nothing (got {status} {xlsx_prop})",
-        (status, xlsx_prop) == (409, {"detail": "importer_unavailable"}) and counts() == before,
+        f"I12 an XLSX proposal naming its worksheet is stored with importer xlsx (got {status} {str(xlsx_prop)[:200]})",
+        status == 201
+        and xlsx_prop["importer"] == "xlsx"
+        and xlsx_prop["mapping_document"] == xlsx_document
+        and counts()[0] == before[0] + 1,
+    )
+    status, sheets = route("POST", f"{xlsx_path}/mapping-worksheets", {}, who("org1", "admin"))
+    check(
+        f"I12 the worksheet listing names the Arabic sheet (got {status} {sheets})",
+        (status, sheets)
+        == (
+            200,
+            {
+                "state": "completed",
+                "failure_code": None,
+                "masked": False,
+                "sheets": [{"name": "البيانات", "state": "visible", "hidden": False}],
+            },
+        ),
     )
     status, masked_sheet = route(
         "POST", f"{xlsx_path}/mapping-probe", xlsx_block, who("org1", "ml")

@@ -1363,7 +1363,25 @@ def part_s_propose_refusals() -> None:
         )
         refuses(w, "a missing required key", "mapping_invalid", pr({"shape": "messages"}))
         refuses(w, "grouped_rows", "mapping_unsupported", pr({"shape": "grouped_rows"}))
-        refuses(w, "grouped_multi_row", "mapping_unsupported", pr({"shape": "grouped_multi_row"}))
+        # FTF-H011-P7: a grouped mapping is stored for CSV only; this dataset is JSONL.
+        refuses(
+            w,
+            "grouped_multi_row on a JSONL dataset",
+            "mapping_unsupported",
+            pr(
+                {
+                    "shape": "grouped_multi_row",
+                    "group_rows": {
+                        "group_key": {"key": "g"},
+                        "order_key": {"key": "o"},
+                        "order_type": "int",
+                    },
+                    "role": {"key": "r"},
+                    "content": {"key": "c"},
+                    "role_map": {"u": "user", "a": "assistant"},
+                }
+            ),
+        )
         refuses(
             w,
             "no user target",
