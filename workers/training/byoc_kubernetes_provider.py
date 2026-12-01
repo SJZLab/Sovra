@@ -47,7 +47,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, cast
 
 from workers.training.provisioning_security_policies import (
     GPU_RESOURCE,
@@ -170,7 +170,7 @@ def _request_valid(request: object) -> bool:
     command = request.command
     return (
         isinstance(request.holder_ref, str)
-        and 0 < len(request.holder_ref) <= MAX_HOLDER_REF_CHARS
+        and len(request.holder_ref) <= MAX_HOLDER_REF_CHARS
         and _PRINTABLE.fullmatch(request.holder_ref) is not None
         and isinstance(command, tuple)
         and 0 < len(command) <= MAX_COMMAND_ARGS
@@ -511,11 +511,11 @@ class BYOCKubernetesProvider:
         labels = metadata.get("labels") if isinstance(metadata, dict) else None
         if not isinstance(labels, dict):
             return False
-        if labels.get(ORGANIZATION_LABEL) != self._org:
-            return False
-        if labels.get(PROJECT_LABEL) != self._project:
-            return False
-        return lease_id is None or labels.get(LEASE_LABEL) == lease_id
+        expected = self._tenant_labels()
+        if lease_id is not None:
+            expected[LEASE_LABEL] = lease_id
+        seen = {key: labels.get(key) for key in expected}
+        return seen == expected
 
     def _selector(self, lease_id: str) -> str:
         return (
@@ -593,7 +593,8 @@ class BYOCKubernetesProvider:
             not self._owned(job)
             or _canonical_uuid(lease) is None
             or not isinstance(annotations, dict)
-            or annotations.get(FINGERPRINT_ANNOTATION) != fingerprint
+            or annotations.get(FINGERPRINT_ANNOTATION)
+            != request.fingerprint(self._org, self._project)
         ):
             return _refused(
                 "provision", "holder_conflict", "the holder already has a different job"
@@ -641,8 +642,8 @@ class BYOCKubernetesProvider:
             read_only_root_filesystem=policy.read_only_root_filesystem,
         )
         pod = build_job_pod_manifest(target, name)
-        metadata, spec = pod["metadata"], pod["spec"]
-        assert isinstance(metadata, dict) and isinstance(spec, dict)
+        metadata = cast(dict, pod["metadata"])
+        spec = cast(dict, pod["spec"])
         metadata["labels"] = {
             **dict(policy.job_labels),
             **self._tenant_labels(),
@@ -677,10 +678,13 @@ class BYOCKubernetesProvider:
         except _ClusterUnreadable as exc:
             return _blocked("provision", "cluster_unreachable", str(exc))
         labels = ((namespace or {}).get("metadata") or {}).get("labels") or {}
-        if (
-            labels.get(ORGANIZATION_LABEL) != self._org
-            or labels.get(PROJECT_LABEL, self._project) != self._project
-        ):
+        # The organization label is required; a project label, when present, must be this one.
+        assigned = self._tenant_labels()
+        seen = {
+            ORGANIZATION_LABEL: labels.get(ORGANIZATION_LABEL),
+            PROJECT_LABEL: labels.get(PROJECT_LABEL, self._project),
+        }
+        if seen != assigned:
             return _refused(
                 "provision",
                 "namespace_not_assigned_to_tenant",

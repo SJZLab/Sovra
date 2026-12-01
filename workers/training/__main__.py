@@ -210,7 +210,7 @@ def _parser() -> argparse.ArgumentParser:
         byoc_op = byoc_ops.add_parser(byoc_name, help=byoc_text)
         _byoc_scope(byoc_op)
         byoc_op.add_argument("--lease-id", required=True)
-        if byoc_name == "logs":
+        if byoc_run is _byoc_logs:
             byoc_op.add_argument("--limit-bytes", type=int, default=65536)
         byoc_op.set_defaults(byoc_run=byoc_run)
     byoc.set_defaults(handler=_byoc_kubernetes)
@@ -303,7 +303,7 @@ def _byoc_kubernetes(
 ) -> int:
     try:
         admission = None
-        if args.byoc_command == "submit":
+        if args.byoc_run is _byoc_submit:
             admission = AdmissionPolicy(
                 service_account=args.service_account,
                 job_labels=_job_labels(args.job_label),

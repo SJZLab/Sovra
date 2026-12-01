@@ -1421,10 +1421,27 @@ def section_f() -> None:
     k4 = FakeK8s()
     l4 = submitted(k4)
     k4.fail["delete"] = R(1, "", "error: timed out waiting for the condition on jobs/x")
+    r = provider(k4).terminate_now(l4.lease_id)
     check(
         "F11",
-        "a delete that times out -> termination_unverified",
-        is_blocked(provider(k4).terminate_now(l4.lease_id), "termination_unverified", "terminate"),
+        "a delete that times out -> termination_unverified naming the delete error",
+        is_blocked(r, "termination_unverified", "terminate") and "timed out waiting" in r.detail,
+    )
+    k4b = FakeK8s()
+    l4b = submitted(k4b)
+    orig4b = k4b.__call__
+
+    def delete_errors_but_gone(args, *, stdin=None, timeout=60.0):
+        if "delete" in args:
+            orig4b(args, stdin=stdin, timeout=timeout)
+            return R(1, "", "error: an error on the server has prevented the request")
+        return orig4b(args, stdin=stdin, timeout=timeout)
+
+    r = provider(delete_errors_but_gone).terminate_now(l4b.lease_id)
+    check(
+        "F11b",
+        "a delete that errors is never TERMINATED, even when the objects look gone",
+        is_blocked(r, "termination_unverified", "terminate") and "prevented" in r.detail,
     )
     k5 = FakeK8s()
     l5 = submitted(k5)
@@ -1936,6 +1953,43 @@ def section_j() -> None:
     )
 
 
+def section_k() -> None:
+    """Exact matches only (no case/whitespace tolerance), and failed reads never parse stdout."""
+    check(
+        "K1",
+        "_first_line strips both ends of the first line",
+        bk._first_line(R(1, "", "  \n  boom  \n")) == "exit 1: boom",
+    )
+    for tag, op, code in (
+        ("K2", " provision", "job_not_found"),
+        ("K3", "PROVISION", "job_not_found"),
+        ("K4", "provision", "Job_Not_Found"),
+        ("K5", "provision", "job_not_found "),
+    ):
+        try:
+            bk.KubernetesJobRefused("byoc_kubernetes", "REFUSED", op, code, "")
+            check(tag, f"Refused({op!r}, {code!r}) cannot be built", False)
+        except ValueError:
+            check(tag, f"Refused({op!r}, {code!r}) cannot be built", True)
+        blocked_code = code.replace("job_not_found", "cluster_unreachable").replace(
+            "Job_Not_Found", "Cluster_Unreachable"
+        )
+        try:
+            bk.KubernetesJobBlocked("byoc_kubernetes", "BLOCKED", op, blocked_code, "", False)
+            check(tag, f"Blocked({op!r}, {blocked_code!r}) cannot be built", False)
+        except ValueError:
+            check(tag, f"Blocked({op!r}, {blocked_code!r}) cannot be built", True)
+    k = FakeK8s()
+    owned = json.dumps({"metadata": {"labels": {bk.ORGANIZATION_LABEL: ORG}}})
+    k.fail["namespace"] = R(1, owned, "boom")
+    r = provider(k).provision_now(request())
+    check(
+        "K6",
+        "a failed get is unreachable even when its stdout looks like an object",
+        is_blocked(r, "cluster_unreachable", "provision") and "boom" in r.detail,
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -1949,6 +2003,7 @@ def main() -> None:
         section_h,
         section_i,
         section_j,
+        section_k,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
