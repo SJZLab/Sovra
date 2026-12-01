@@ -2985,6 +2985,9 @@ jobs:
     # `uv sync --all-packages` every other job runs never installs it or torch). P1: the config
     # compiler on a real FTF-0706/0707 prepared job -- pre-tokenized rows from the one FTF-0707
     # renderer, the config validated by Axolotl's own schema, the default-deny guard refusals.
+    # P2: the supervisor and training-run stage -- a real supervised Axolotl run on a tiny real
+    # model (explicit CPU proof profile), child-failure/kill/timeout/partial-output refusals,
+    # load-back before hash publication, the component-lock entry.
     # `uv run --no-sync` keeps the extra's resolution fork exactly as installed.
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' axolotl-training-adapter-integration ')
@@ -3001,6 +3004,8 @@ jobs:
         run: uv sync --all-packages --frozen --extra axolotl
       - name: Prove the Axolotl config compiler against the installed release
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p1.py
+      - name: Prove the Axolotl supervisor with a real CPU training run
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p2.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
