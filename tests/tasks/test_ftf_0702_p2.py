@@ -250,7 +250,6 @@ def verify_suite() -> None:
         f"a record digest the manifest does not hash to: digest_mismatch ({got})",
         got == "digest_mismatch",
     )
-    t6.check  # the FTF-0706 double is used unchanged
 
 
 # ---------------------------------------------------------------------------------------------

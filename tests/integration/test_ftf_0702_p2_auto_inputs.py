@@ -39,7 +39,6 @@ Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as 
 from __future__ import annotations
 
 import ast
-import copy
 import hashlib
 import json
 import os
