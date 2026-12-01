@@ -3395,6 +3395,100 @@ def test_f1_scan_does_not_trip_a_concurrent_guarded_run() -> None:
     )
 
 
+def _wrap_refused(guard: Any) -> bool:
+    """Under `guard`, in this thread: is wrapping a descriptor (`fileno=`) and making a new inet
+    socket each refused and recorded?"""
+    a, b = socket.socketpair()
+    dup = os.dup(a.fileno())
+    before = guard.attempts
+    try:
+        wrapped = _code(socket.socket, fileno=dup)
+        fresh = _code(socket.socket, socket.AF_INET, socket.SOCK_STREAM)
+    finally:
+        for sock in (a, b):
+            sock.close()
+        if _fd_identity(dup) is not None:
+            os.close(dup)
+    return (
+        wrapped == "outbound_call_blocked"
+        and fresh == "outbound_call_blocked"
+        and guard.attempts == before + 2
+    )
+
+
+def test_f1_scan_exemption_is_cleared_and_per_thread() -> None:
+    # a scan that fails part-way leaves no exemption behind in its thread
+    real_dup = os.dup
+
+    def no_dup(_fd: int) -> int:
+        raise OSError(24, "Too many open files")
+
+    os.dup = no_dup  # type: ignore[assignment]
+    try:
+        failed = _code(bridge._connected_non_local_sockets)
+    finally:
+        os.dup = real_dup
+    # the guard is armed from another thread, so no later successful scan in THIS thread can
+    # clear a flag the failed scan left behind
+    guard = bridge._NetworkGuard()
+    arm = threading.Thread(target=guard.__enter__)
+    arm.start()
+    arm.join(10)
+    try:
+        refused = _wrap_refused(guard)
+    finally:
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        f"after a scan that failed in this thread ({failed}), code in this thread under a guarded "
+        f"run still has fileno= wraps and new inet sockets refused",
+        failed == "outbound_call_blocked" and refused,
+    )
+    # while another thread is mid-scan, this thread's guarded run gets no exemption
+    scanning = threading.Event()
+    release = threading.Event()
+    real_inspect = bridge._is_connected_non_local
+
+    def paused_inspect(dup: int) -> bool:
+        scanning.set()
+        release.wait(10)
+        return bool(real_inspect(dup))
+
+    bridge._is_connected_non_local = paused_inspect
+    scanner = threading.Thread(target=lambda: _swallow(bridge._connected_non_local_sockets))
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    try:
+        scanner.start()
+        mid_scan = scanning.wait(10)
+        refused = _wrap_refused(guard)
+    finally:
+        release.set()
+        scanner.join(10)
+        guard.__exit__(None, None, None)
+        bridge._is_connected_non_local = real_inspect
+    check(
+        "FTF-R004-P3-F1",
+        f"while another thread scans (mid-scan={mid_scan}), a guarded run in this thread still "
+        f"refuses fileno= wraps and new inet sockets",
+        mid_scan and refused,
+    )
+    # inside the scan's own thread, only its fileno= wraps are exempt: a new inet socket is not
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    bridge._SCAN_STATE.active = True
+    try:
+        fresh = _code(socket.socket, socket.AF_INET, socket.SOCK_STREAM)
+    finally:
+        bridge._SCAN_STATE.active = False
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        f"during a scan, a new inet socket in the scanning thread is still refused (got {fresh})",
+        fresh == "outbound_call_blocked" and guard.attempts == 1,
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

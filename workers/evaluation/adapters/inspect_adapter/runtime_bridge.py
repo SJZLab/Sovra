@@ -410,8 +410,10 @@ def _allowed_process(event: str, args: tuple[object, ...]) -> bool:
 # Where this process's open descriptors are listed, in order of preference. Read only through
 # `_open_descriptors`; a test points it at missing directories to prove the scan fails closed.
 _DESCRIPTOR_DIRS: tuple[str, ...] = ("/proc/self/fd", "/dev/fd")
-# Set on the thread running the pre-run descriptor scan, while it scans: the scan's own
-# `socket(fileno=dup)` wrappers are not an attempt by a concurrent run that is already guarded.
+# Set on the thread running the pre-run descriptor scan, while it scans (cleared however the scan
+# ends): the scan's own `socket(fileno=dup)` wrappers (family -1) are not an attempt by a
+# concurrent run that is already guarded. Per thread, so another thread's guarded run is never
+# exempted; only a `fileno=` wrap, so no new socket and no `accept()` is ever exempted.
 _SCAN_STATE = threading.local()
 
 
@@ -477,8 +479,8 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     if not _ACTIVE_GUARDS:
         return
     if event == "socket.__new__":
-        if getattr(_SCAN_STATE, "active", False):
-            return  # the pre-run scan wrapping its own duplicate descriptors (see above)
+        if args[1] == -1 and getattr(_SCAN_STATE, "active", False):
+            return  # the pre-run scan's own `fileno=` wrap of a duplicate it made (see above)
         # (sock, family, type, proto): a socket made during the run is local or refused; a
         # socket wrapping an existing descriptor (`fileno=`, family -1) is refused too
         if args[1] == getattr(socket, "AF_UNIX", None):
