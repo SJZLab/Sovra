@@ -207,11 +207,16 @@ def main() -> None:
         code_of(osp.probe_from_environment(env_for(missing)), f"k-{uuid.uuid4().hex}")
         == "object_store_bucket_missing",
     )
-    try:
-        admin._request("HEAD", missing)
-        check("I4", "missing bucket not created by the probe", False)
-    except S3Error as exc:
-        check("I4", "missing bucket not created by the probe", exc.status_code == 404)
+    # ListBuckets (GET /) as the admin identity: the refused probe must not have created it.
+    status, _, listing = admin._request("GET", "")
+    names = listing.decode("utf-8", errors="replace")
+    check("I4", f"ListBuckets answers 200 (got {status})", status == 200)
+    check(
+        "I4",
+        "the probe's own bucket is listed (the listing is real)",
+        f"<Name>{bucket}</Name>" in names,
+    )
+    check("I4", "missing bucket not created by the probe", f"<Name>{missing}</Name>" not in names)
 
     # I5
     check(
