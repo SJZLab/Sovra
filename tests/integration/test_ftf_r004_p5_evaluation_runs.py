@@ -619,6 +619,10 @@ def main() -> None:
         ),
         approved_settings={},
     )
+    # The bridge refuses to start while any connected non-local socket is open (its
+    # OS descriptor scan sees the pool's idle libpq connections): close them first.
+    for engine in (owner, app_engine):
+        engine.dispose()
     bridge = run_suite_through_runtime(
         adapter,
         case_set,
