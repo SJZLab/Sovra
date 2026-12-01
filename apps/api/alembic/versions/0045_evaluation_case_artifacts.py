@@ -55,11 +55,13 @@ def _reference_check(kind: str) -> str:
     uri, digest = f"{kind}_uri", f"{kind}_sha256"
     # split_part(uri, '/', n): 1 's3:', 2 '', 3 bucket, 4 'organizations', 5 organization id,
     # 6 'evaluation-case-artifacts', 7 case id, 8 file
+    # num_nulls, not `x IS NULL AND y IS NULL OR (...)`: with one side NULL the regex test is
+    # NULL, and a CHECK that evaluates to NULL passes
     return (
-        f"({uri} IS NULL AND {digest} IS NULL) OR ("
+        f"num_nulls({uri}, {digest}) <> 1 AND ({uri} IS NULL OR ("
         f"{digest} ~ {_HEX64} AND {uri} ~ {_KEY_SHAPE} "
         f"AND split_part({uri}, '/', 5) = organization_id::text "
-        f"AND split_part({uri}, '/', 7) = case_id::text)"
+        f"AND split_part({uri}, '/', 7) = case_id::text))"
     )
 
 

@@ -250,9 +250,10 @@ def main() -> None:
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
+    # one head; later migrations chain on this task's (FTF-0614-P1 generalized the pinned name)
     check(
-        f"exactly one head, 0044 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0044_compute_device_leases", "(head)"],
+        f"exactly one head ({heads.stdout.strip()})",
+        len(heads.stdout.split()) == 2 and heads.stdout.split()[1] == "(head)",
     )
     if FAILURES:
         _finish()
