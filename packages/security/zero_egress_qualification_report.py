@@ -66,7 +66,6 @@ EVIDENCE_SCHEMA = "sovra.zero_egress.probe_evidence/v1"
 REPORT_SCHEMA = "sovra.zero_egress.qualification_report/v1"
 ROOT = Path(__file__).resolve().parent.parent.parent
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_ID = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,119}$")
 # Absolute claims a qualification report may never make (Section 12: no single test proves
 # absence of leakage).
 _ABSOLUTE = re.compile(
@@ -358,8 +357,6 @@ def _validate_check(check: object) -> dict[str, Any]:
         "check_id": _text(check.get("check_id"), "check_id", 120),
         "observed": _text(check.get("observed"), "observed", 120),
     }
-    if _ID.fullmatch(out["check_id"]) is None:
-        raise InvalidEvidenceError("check_id must be a lowercase identifier")
     if out["observed"] == "not_run":
         out["reason"] = _text(check.get("reason"), "a not_run check's reason")
     elif check.get("reason") is not None:
@@ -390,8 +387,6 @@ def write_probe_evidence(
     spec = PROBES.get(probe_id)
     if spec is None or not spec.runnable:
         raise InvalidEvidenceError(f"{probe_id!r} is not a runnable probe")
-    if type(config_digest) is not str or _HEX64.fullmatch(config_digest) is None:
-        raise InvalidEvidenceError("config_digest must be a sha256 hex digest")
     out_dir = Path(out_dir)
     raw_dir = out_dir / "raw" / probe_id
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -429,7 +424,7 @@ def write_probe_evidence(
         "commit": target.commit,
         "image": {"name": target.image_name, "digest": target.image_digest},
         "policy_digest": policy_digest(probe_id, root),
-        "config_digest": config_digest,
+        "config_digest": hashlib.sha256(config).hexdigest(),
         "subject": {str(k): str(v)[:200] for k, v in (subject or {}).items()},
         "checks": validated,
         "raw_refs": raw_refs,
