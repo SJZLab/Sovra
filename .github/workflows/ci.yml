@@ -644,6 +644,8 @@ jobs:
         run: uv run python3 tests/tasks/test_ftf_r004_p4.py
       - name: FTF-R004-P5 negative-test proof (evaluation runs + case results + engine-evidence view -- migration 0041 rules with fault-injected copies and offline SQL, store validation/idempotency/integrity/final redaction over SQLite, router, 06 contract, main.py wiring, worker composer over a real P3 run; no DB or network required)
         run: uv run python3 tests/tasks/test_ftf_r004_p5.py
+      - name: FTF-R004-P6 negative-test proof (inspect_ai ComponentVersionLock entry valid against the frozen FTF-R001 schema, installed inspect-ai vs uv.lock checked at bridge run start before any adapter call, lock digest in the run compatibility tuple; no DB or network required)
+        run: uv run python3 tests/tasks/test_ftf_r004_p6.py
       - name: FTF-0701-P1 negative-test proof (typed training config schema -- exact allow-lists, bounds, enum variants, enablement, held-out roles, facts table, check order, hash properties, contract parity, META-LEAK, fault-injected module copies; no DB or network required)
         run: uv run python3 tests/tasks/test_ftf_0701_p1.py
       - name: FTF-0701-P2 negative-test proof (training_experiments persistence -- migration 0040 rules with fault-injected copies and offline SQL, store authorization, idempotency, fact mapping, versions, constraint mapping, reads and integrity over SQLite; no DB or network required)

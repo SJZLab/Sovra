@@ -33,6 +33,11 @@ Refusals (`BridgeError.code`, stable, content-free):
 * `runtime_identity_changed` also covers a case outcome that, collected again after the run,
   is not exactly the one recorded (status, business outcome, trace, runtime and route
   fingerprints are pinned for the whole run);
+* `component_lock_mismatch` -- FTF-R004-P6: at run start, before any adapter call, the installed
+  `inspect-ai` is compared with its `uv.lock` pin (`component_lock.verify_installed_inspect_lock`:
+  version, qualified locked wheel, installed files against RECORD and the qualified content
+  digest); a mismatch or an unreadable lock / metadata is a refusal, never a run. The sha256 of
+  the resulting inspect_ai lock entry is `BridgeRunResult.inspect_ai_lock_sha256`;
 * `bridge_invalid_request` with `provenance` -- the case set did not come from
   `load_locked_development_suite`, or was altered after it was loaded (content digest);
 * `provider_boundary_denied` / `generation_config_parity_blocked` -- the `BridgeHook`, which
@@ -96,6 +101,7 @@ from app.target_connectors.production_faithful_target_agent_harness_contract imp
     validate_model_binding_override,
     validate_runtime_entry_kind,
 )
+from workers.evaluation.adapters.inspect_adapter import component_lock
 from workers.evaluation.adapters.inspect_adapter.case_adapter import (
     BridgeCase,
     SuiteCaseSet,
@@ -128,7 +134,6 @@ __all__ = [
 ]
 
 NATIVE_SOLVER_NAME = "native_runtime_adapter"
-_MODEL_LESS = "none/none"
 _MODEL_LESS_BINDING = "n/a"  # a ModelBinding naming no model: the native, model-less reference run
 _SCORER_NAME = "adapter_reported_status"
 
@@ -146,6 +151,7 @@ CODE_INVALID_REQUEST = "bridge_invalid_request"
 CODE_ADAPTER_MISMATCH = "adapter_case_mismatch"
 CODE_HOOK_UNBINDABLE = "bridge_hook_unbindable"
 CODE_ADAPTER_CONTRACT = "adapter_contract_violation"
+CODE_COMPONENT_LOCK_MISMATCH = component_lock.CODE_COMPONENT_LOCK_MISMATCH
 STATUS_DEADLINE_EXCEEDED = "deadline_exceeded"
 STATUS_OUTCOME_MISMATCH = "outcome_mismatch"
 
@@ -477,6 +483,7 @@ class BridgeRunResult:
     log_path: str
     log_sha256: str
     inspect_version: str
+    inspect_ai_lock_sha256: str
     network_attempts: int
     hook_requests_screened: int
     hook_attempts_captured: int
@@ -791,6 +798,13 @@ def run_suite_through_runtime(
     )
     if status is not QualificationStatus.QUALIFIED:
         raise BridgeError(CODE_INTEGRATION_REQUIRED)
+    try:
+        verified_lock = component_lock.verify_installed_inspect_lock()
+    except component_lock.ComponentLockError as exc:
+        raise BridgeError(CODE_COMPONENT_LOCK_MISMATCH, exc.detail) from exc
+    lock_sha256 = component_lock.lock_entry_sha256(
+        component_lock.build_inspect_lock_entry(verified_lock)
+    )
 
     with _NetworkGuard() as guard:
         try:
@@ -804,6 +818,7 @@ def run_suite_through_runtime(
                 run_id=run_id,
                 workspace_parent=workspace_parent,
                 guard=guard,
+                lock_sha256=lock_sha256,
             )
         finally:
             if guard.attempts:
@@ -822,6 +837,7 @@ def _guarded_run(
     run_id: str,
     workspace_parent: Path | None,
     guard: _NetworkGuard,
+    lock_sha256: str,
 ) -> BridgeRunResult:
     """Everything that calls the adapter, under the network and process guard."""
     cases = {case.case_key: case for case in case_set.cases}
@@ -866,17 +882,7 @@ def _guarded_run(
         name=f"sovra-{case_set.suite_id}",
     )
     with _private_workspace(workspace_parent) as log_dir, _chdir(log_dir):
-        logs = inspect_eval(
-            task,
-            model=_MODEL_LESS,
-            log_dir=str(log_dir),
-            log_samples=True,
-            display="none",
-            max_samples=1,
-            max_tasks=1,
-            fail_on_error=False,
-            score=True,
-        )
+        logs = inspect_eval(task, log_dir=str(log_dir), **component_lock.INSPECT_EVAL_CONFIGURATION)
     if state.first_error is not None:
         raise state.first_error
     if len(logs) != 1 or not logs[0].location:
@@ -904,6 +910,7 @@ def _guarded_run(
         log_path=str(log_path),
         log_sha256=log_sha256,
         inspect_version=version,
+        inspect_ai_lock_sha256=lock_sha256,
         network_attempts=guard.attempts,
         hook_requests_screened=hook.requests_screened,
         hook_attempts_captured=hook.attempts_captured,
