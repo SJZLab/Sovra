@@ -155,7 +155,7 @@ def _patched(
     if lock_path is not None:
         lock_mod.UV_LOCK_PATH = lock_path
     if dist is not None:
-        lock_mod._installed_distribution = dist  # type: ignore[assignment]
+        lock_mod._installed_distribution = dist
     try:
         yield
     finally:
@@ -182,7 +182,7 @@ def _inspect_block_edit(old: str, new: str) -> Callable[[str], str]:
     return edit
 
 
-def _fake_site(tmp: Path, edit: Callable[[Path], None] | None = None) -> Callable[[], Any]:
+def _fake_site(tmp: Path, edit: Callable[[Path], object] | None = None) -> Callable[[], Any]:
     """A site directory whose dist-info is a copy of the installed one and whose package files
     are symlinks to the installed files; `edit` then alters it."""
     real = metadata.distribution("inspect-ai")
@@ -220,6 +220,13 @@ def _set_record_hash(site: Path, rel: str, value: str) -> None:
         return re.sub(rf"^{re.escape(rel)},[^,]*,", f"{rel},{value},", text, count=1, flags=re.M)
 
     _rewrite(site, "RECORD", edit)
+
+
+def _rehash(site: Path, rel: str, data: bytes) -> None:
+    """Replaces an installed file and rewrites its RECORD row to match: RECORD-consistent, but
+    no longer the locked wheel's content."""
+    _replace_file(site, rel, data)
+    _set_record_hash(site, rel, "sha256=" + _b64(data))
 
 
 def _not_found() -> Any:
@@ -302,11 +309,12 @@ def test_entry_values_are_independently_recomputed() -> None:
         and log.version == 2,
     )
     with tempfile.TemporaryDirectory() as tmp:
-        planted = _fake_site(
-            Path(tmp),
-            lambda site: (site / "inspect_ai" / "__pycache__").mkdir(exist_ok=True)
-            or (site / "inspect_ai" / "__pycache__" / "planted.pyc").write_bytes(b"x"),
-        )
+
+        def plant_byte_code(site: Path) -> None:
+            (site / "inspect_ai" / "__pycache__").mkdir(exist_ok=True)
+            (site / "inspect_ai" / "__pycache__" / "planted.pyc").write_bytes(b"x")
+
+        planted = _fake_site(Path(tmp), plant_byte_code)
         with _patched(dist=planted):
             check(
                 "VALUES",
@@ -516,11 +524,7 @@ def test_bridge_refuses_before_any_adapter_call() -> None:
                 {
                     "dist": _fake_site(
                         sites,
-                        lambda s: (
-                            _replace_file(s, one_file, init_bytes + b"#"),
-                            _set_record_hash(s, one_file, "sha256=" + _b64(init_bytes + b"#")),
-                        )
-                        and None,
+                        lambda s: _rehash(s, one_file, init_bytes + b"#"),
                     )
                 },
             ),
