@@ -517,7 +517,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
             raise _manifest_error("boundary manifest has an unhashable key") from exc
         if len(unique) != len(keys):
             raise _manifest_error("boundary manifest repeats a key")
-        return super().construct_mapping(node, deep=deep)
+        return super().construct_mapping(node, True)  # deep: nested values built now
 
 
 def load_private_boundary(path: str | Path) -> PrivateBoundary:
