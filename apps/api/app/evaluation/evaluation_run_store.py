@@ -113,7 +113,6 @@ _SCORE: Final[Mapping[str, int | None]] = {
     "cancelled": None,
     "not_run": None,
 }
-_INCOMPLETE: Final = frozenset({"cancelled", "not_run"})
 _INCOMPLETE_RUN: Final = "incomplete_run"
 PURPOSES: Final = ("development", "final_qualification", "runtime_probe")
 # purposes whose run is sealed: refused on write in P5, redacted on read
@@ -407,7 +406,7 @@ def _checked(record: object) -> tuple[EvaluationRunInput, _Checked]:
         raise _fail("invalid_evaluation_run")
     compatibility = _compatibility(record.compatibility_tuple)
     categories = _case_categories(record.cases)
-    incomplete = any(category in _INCOMPLETE for category in categories.values())
+    incomplete = any(_SCORE[category] is None for category in categories.values())
     blocking = [_INCOMPLETE_RUN] if incomplete else []
     if type(record.blocking_codes) is not tuple or list(record.blocking_codes) != blocking:
         raise _fail("invalid_evaluation_run")

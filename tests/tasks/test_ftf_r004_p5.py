@@ -727,6 +727,16 @@ def part_s_constants() -> None:
     )
     check(
         "CONST",
+        "a code is matched exactly (no case or whitespace folding)",
+        all(
+            code_of(lambda c=c: store.EvaluationRunError(c))
+            == "ValueError: unknown evaluation run error code"
+            for c in ("Suite_Not_Locked", " not_found", "NOT_FOUND")
+        ),
+    )
+
+    check(
+        "CONST",
         "canonical_sha256 is sorted, compact, ascii",
         store.canonical_sha256({"b": 1, "a": "é"})
         == hashlib.sha256(b'{"a":"\\u00e9","b":1}').hexdigest(),
@@ -1003,7 +1013,15 @@ def got_cases(w: World, run_id: uuid.UUID) -> list[Any]:
 
 def part_s_refusals() -> None:
     with sqlite_world() as w:
-        for role in ("viewer", "ml_engineer", "approver", ""):
+        for role in (
+            "viewer",
+            "ml_engineer",
+            "approver",
+            "",
+            "Evaluator",
+            " evaluator",
+            "ORGANIZATION_ADMIN",
+        ):
             refuses(
                 w,
                 f"actor role {role!r}",
