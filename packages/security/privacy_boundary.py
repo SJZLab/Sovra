@@ -486,10 +486,10 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     # also declared on another surface, a raw POST through that surface would reach
     # the same collector (FTF-H027-P1 L2 round 1), so it is exclusive to telemetry.
     telemetry_destinations = {(e.host, e.port) for e in surfaces["telemetry"]}
-    for surface in BOUNDARY_SURFACES:
-        if surface != "telemetry" and any(
-            (e.host, e.port) in telemetry_destinations for e in surfaces[surface]
-        ):
+    other_surfaces = dict(surfaces)
+    del other_surfaces["telemetry"]
+    for endpoints_on_surface in other_surfaces.values():
+        if any((e.host, e.port) in telemetry_destinations for e in endpoints_on_surface):
             raise _manifest_error("a telemetry collector is also declared on another surface")
 
     ordered_exclusions = tuple(sorted(exclusions))
@@ -510,7 +510,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught too.
         self.flatten_mapping(node)
-        keys = [self.construct_object(key_node, deep=deep) for key_node, _ in node.value]
+        keys = [self.construct_object(key_node) for key_node, _ in node.value]
         try:
             unique = set(keys)
         except TypeError as exc:  # an unhashable key (a YAML list or mapping used as a key)
