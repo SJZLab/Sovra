@@ -649,7 +649,7 @@ HOST_NAMESPACE_KEYS = ("pid", "ipc", "network_mode", "userns_mode", "uts", "cgro
 ALLOWED_BIND_DIR = "apps"
 # A literal, numeric, non-zero uid with an optional numeric, non-zero gid. Names, variables and
 # zero are refused: none of them can be shown not to be root from the file alone.
-_LITERAL_USER = re.compile(r"^([0-9]{1,10})(?::([0-9]{1,10}))?$")
+_LITERAL_USER = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")
 # Other compose files under infra/: separately named projects of pinned third-party images
 # (FTF-0004's Argilla stack). Any other compose file is an override or include and may not
 # define a service at all.
@@ -673,7 +673,7 @@ def _user_violation(user: object) -> str | None:
     match = _LITERAL_USER.match(str(user))
     if match is None:
         return f"runs as root or unverifiable user {user!r}"
-    if int(match.group(1)) == 0 or (match.group(2) is not None and int(match.group(2)) == 0):
+    if int(match.group(1)) == 0 or int(match.group(2)) == 0:
         return f"runs as root (uid/gid 0 in {user!r})"
     return None
 
@@ -704,8 +704,9 @@ def _volume_violation(
     if source.startswith(("/", ".", "~")):
         if source.startswith("~"):
             return f"host system mount {text}"
-        resolved = Path(os.path.normpath(compose_dir / source))
-        allowed = os.path.normpath(repo_root / ALLOWED_BIND_DIR)
+        # realpath follows symlinks: a link under apps/ that points at the host is refused
+        resolved = Path(os.path.realpath(compose_dir / source))
+        allowed = os.path.realpath(repo_root / ALLOWED_BIND_DIR)
         if os.path.commonpath([allowed, str(resolved)]) != allowed:
             return f"host socket/system mount {text} (resolves to {resolved})"
         return None
@@ -731,6 +732,10 @@ def compose_violations(
     for name, svc in services.items():
         if name in INFRA_SERVICES:
             continue
+        if "$" in json.dumps(svc):
+            # Compose interpolates `${VAR:-default}` anywhere in a service; a product service's
+            # effective value must be readable from the file alone
+            found.append(f"{name}: variable interpolation in the service definition")
         for volume in svc.get("volumes") or []:
             problem = _volume_violation(volume, compose, base, repo_root)
             if problem is not None:
@@ -877,6 +882,10 @@ def part_d_isolation() -> None:
             "DOCKER_HOST",
         ),
         ("D41", lambda s: s.update(user=0), "root"),
+        ("D59", lambda s: s.update(pid="${P:-host}"), "variable interpolation"),
+        ("D60", lambda s: s.update(network_mode="${NM:-host}"), "variable interpolation"),
+        ("D61", lambda s: s.update(ipc="$IPC"), "variable interpolation"),
+        ("D62", lambda s: s.update(user="1000"), "root"),
     ):
         faulty = copy.deepcopy(compose)
         mutate(faulty["services"]["api"])
@@ -908,7 +917,6 @@ def part_d_isolation() -> None:
             {
                 "volumes": {
                     "hostrun": {
-                        "driver": "local",
                         "driver_opts": {"type": "none", "o": "bind", "device": "/var/run"},
                     }
                 }
@@ -917,6 +925,7 @@ def part_d_isolation() -> None:
             "named volume",
         ),
         ("D43", {"volumes": {"ext": {"external": True}}}, "ext:/e", "named volume"),
+        ("D63", {"volumes": {"drv": {"driver": "local"}}}, "drv:/d", "named volume"),
         ("D44", {"secrets": {"s": {"file": "/var/run/docker.sock"}}}, None, "secrets"),
         ("D45", {"configs": {"c": {"file": "/etc/shadow"}}}, None, "configs"),
         ("D46", {"include": ["other.yml"]}, None, "include"),
@@ -1005,6 +1014,18 @@ def part_d_isolation() -> None:
             any("extra" in v and "web" in v for v in infra_violations(copy_root)),
         )
         nested.unlink()
+        link = Path(raw) / "apps" / "api" / "hostlink"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("/var/run", target_is_directory=True)
+        linked = yaml.safe_load((copy_root / "docker" / "docker-compose.yml").read_text())
+        linked["services"]["api"]["volumes"].append("../../apps/api/hostlink:/h")
+        check(
+            "D64",
+            "a symlink under apps/ pointing at the host turns RED",
+            any(
+                "hostlink" in v for v in compose_violations(linked, copy_root / "docker", Path(raw))
+            ),
+        )
         argilla = copy_root / "docker" / "argilla" / "docker-compose.yml"
         original = argilla.read_text()
         argilla.write_text(original.replace("name: sovra-argilla", "name: sovra-local-stack"))
@@ -1023,7 +1044,9 @@ def part_d_isolation() -> None:
         )
         argilla.write_text(original)
         main = copy_root / "docker" / "docker-compose.yml"
-        main.write_text(main.read_text().replace('user: "65534:65534"', 'user: "0"'))
+        before = main.read_text()
+        main.write_text(before.replace('user: "65534:65534"', 'user: "0"'))
+        check("D53a", "the D53 fault was really applied", main.read_text() != before)
         check(
             "D53",
             "the main file read from disk is checked in full",
