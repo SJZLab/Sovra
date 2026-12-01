@@ -5068,6 +5068,41 @@ jobs:
           SOVRA_ZERO_EGRESS_EVIDENCE_DIR: ${{ runner.temp }}/zero-egress-evidence
         run: uv run python3 tests/integration/test_ftf_0909_zero_egress_report.py
 
+  idor-suite-integration:
+    # FTF-1504: the live IDOR matrix -- two real organizations with two projects each, a real
+    # uvicorn server through the restricted sovra_app role, every registered route driven with
+    # own / foreign / random / cross-project ids, each cell compared against a positive control
+    # and a before/after database digest -- tests/security/idor_live.py. Same real
+    # `services: postgres` pattern as rbac-idor-security-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' idor-suite-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest FTF-0106 already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf1504
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1504"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1504
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Prove no route lets one tenant or project read or change another's rows (live matrix)
+        run: uv run python3 tests/security/idor_live.py
+
   inspect-target-bridge-integration:
     # FTF-R004-P3: the pinned inspect_ai (model-less) runs a locked development suite read
     # through the tenant-scoped case store as sovra_app on real Postgres, through the native
@@ -5220,6 +5255,7 @@ jobs:
       - development-suite-import-integration
       - device-lease-integration
       - evaluation-suite-lock-gate-integration
+      - idor-suite-integration
       - inspect-target-bridge-integration
       - training-experiment-store-integration
       - training-experiment-routes-integration

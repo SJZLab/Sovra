@@ -1027,17 +1027,22 @@ def seed_kinds(owner: Engine, tenants: dict[str, dict[str, Any]]) -> None:
 SEEDED_KINDS = frozenset(("organization", "project", *ORG_KINDS, *PROJECT_KINDS))
 
 
+#: Request body per non-GET route-verb (default `{}`). A write is compared exactly like a read:
+#: the own id must answer differently from a missing one (the route reached its row, even if only
+#: to refuse the body), and a foreign id must answer and change state like a missing one.
+WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {}
+
+
 def unseeded_routes() -> list[tuple[str, str]]:
     """Route-verbs the matrix cannot yet exercise: a path kind without a
-    seeder, or a method the runner does not drive (writes need valid bodies;
-    destructive verbs need a fresh row per cell)."""
+    seeder, or a destructive verb (it needs a fresh row per cell)."""
     out = []
     for (method, template), spec in ROUTE_REGISTRY.items():
         kinds = {slot.kind for slot in spec.path_slots}
         # A cursor query slot resolves no row (compared by value) and is optional, so the
         # runner omits it; any other query slot names a row and still needs a driver.
         row_query = [q for q in spec.query_slots if not q.cursor]
-        if method != "GET" or spec.destructive or not kinds <= SEEDED_KINDS or row_query:
+        if spec.destructive or not kinds <= SEEDED_KINDS or row_query:
             out.append((method, template))
     return out
 
@@ -1131,7 +1136,15 @@ def run_live_matrix(
                     url_for: Any = url_for,
                     subject: str = subject,
                 ) -> Observed:
-                    return send(base_url, method, url_for(id_class), subject=subject)
+                    return send(
+                        base_url,
+                        method,
+                        url_for(id_class),
+                        subject=subject,
+                        body=None
+                        if method == "GET"
+                        else json.dumps(WRITE_BODIES.get((method, template), {})).encode(),
+                    )
 
                 verdicts.append(
                     evaluate_positive_control(
