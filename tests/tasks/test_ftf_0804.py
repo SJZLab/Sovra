@@ -1507,7 +1507,7 @@ def section_f() -> None:
 
 
 def run_cli(argv: list[str], k: FakeK8s) -> tuple[int, dict, str]:
-    worker.KUBECTL_FACTORY = lambda context: k  # type: ignore[assignment]
+    worker.KUBECTL_FACTORY = lambda context: k
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         rc = worker.main(argv, env={})
@@ -1851,7 +1851,7 @@ def section_i() -> None:
             namespace=NS,
             admission=policy(),
             clock=Clock(),
-            admit=lambda t, _k, **kw: psp.admit_provisioning(t, fc, **kw),
+            admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
         )
         r = p.provision_now(request(gpu_count=gpus))
         check(
