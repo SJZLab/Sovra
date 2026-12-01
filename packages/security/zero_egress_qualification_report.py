@@ -398,7 +398,10 @@ def _load_probe(
     entry: dict[str, Any] = {"evidence_file": path.relative_to(evidence_dir).as_posix()}
     try:
         body = json.loads(path.read_bytes())
-        if not isinstance(body, dict) or str(body.get("schema")).encode() != EVIDENCE_SCHEMA.encode():
+        if (
+            not isinstance(body, dict)
+            or str(body.get("schema")).encode() != EVIDENCE_SCHEMA.encode()
+        ):
             raise ValueError("not a probe evidence file")
         claimed = body.pop("body_sha256", None)
         if type(claimed) is not str or hashlib.sha256(_canonical(body)).hexdigest() != claimed:
