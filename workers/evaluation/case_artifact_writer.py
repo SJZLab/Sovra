@@ -218,7 +218,8 @@ def read_case_artifact(
     match = ARTIFACT_URI_PATTERN.fullmatch(reference.uri)
     if (
         match is None
-        or match.group("bucket") != storage.bucket
+        # the pattern allows no "/" in a bucket, so this prefix is exactly this bucket
+        or not reference.uri.startswith(f"s3://{storage.bucket}/")
         or not validate_object_key_belongs_to_tenant(match.group("key"), organization_id)
     ):
         raise CaseArtifactError(CODE_INVALID_REQUEST)

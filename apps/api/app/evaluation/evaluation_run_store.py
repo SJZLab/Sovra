@@ -133,6 +133,8 @@ _SCORE: Final[Mapping[str, int | None]] = {
     "cancelled": None,
     "not_run": None,
 }
+# category -> whether the case ran (a case that never ran has no output or trace)
+_RAN: Final[Mapping[str, bool]] = {category: category != "not_run" for category in _SCORE}
 _INCOMPLETE_RUN: Final = "incomplete_run"
 PURPOSES: Final = ("development", "final_qualification", "runtime_probe")
 # purposes whose run is sealed: refused on write in P5, redacted on read
@@ -456,7 +458,7 @@ def _case_categories(
         if case.category not in _SCORE or case.case_id in out:
             raise _fail("invalid_evaluation_run")
         refs = {kind: _artifact(getattr(case, kind), case.case_id) for kind in ARTIFACT_KINDS}
-        if case.category == "not_run" and any(ref is not None for ref in refs.values()):
+        if not _RAN[case.category] and any(ref is not None for ref in refs.values()):
             raise _fail("invalid_evaluation_run")  # a case that never ran has no output
         out[case.case_id] = case.category
         artifacts[case.case_id] = refs
