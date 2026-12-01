@@ -494,7 +494,7 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
         if any(
             e.port == collector.port
             and e.network.version == collector.network.version
-            and e.network.overlaps(collector.network)  # type: ignore[arg-type]
+            and e.network.overlaps(collector.network)
             for e in others
         ):
             raise _manifest_error("a telemetry collector is also declared on another surface")
