@@ -9077,10 +9077,10 @@ FTF-0602:
   proving_symbol: EvaluationCaseEditorImport
   proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: ''
+  evidence_hash: 8d1555229719969d3240fd25af421302c0d6a9ea
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
@@ -9100,7 +9100,7 @@ FTF-0603:
     (journey suite-validation) mounts it. Real-Chromium UX evidence:
     apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
     docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: SuiteValidationLocking
   proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
@@ -9695,7 +9695,9 @@ FTF-0705:
     or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
     (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
     the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
-    when a GPU is present. PROVISIONAL; independent L2 pending.'
+    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
+    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
+    it is the first acceptance clause of the task (Law 2).'
   proof_state: L1-PROVEN
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py

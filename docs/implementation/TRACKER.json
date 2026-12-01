@@ -948,9 +948,11 @@
       "blockers": []
     },
     "FTF-0603": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "8d1555229719969d3240fd25af421302c0d6a9ea"
+      ],
       "independent_review": null,
       "blockers": []
     },
