@@ -2837,14 +2837,24 @@ def test_review2_process_allowlist_is_exact() -> None:
 
         return call
 
-    def no_git_on_path() -> None:
-        saved = os.environ.get("PATH")
-        os.environ["PATH"] = ""
+    planted_dir = Path(tempfile.mkdtemp(prefix="p6-planted-git-"))
+    planted = planted_dir / "git"
+    planted.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    planted.chmod(0o755)
+
+    def planted_git_on_path() -> None:
+        # Inspect looks git up on PATH at call time: a `git` planted ahead on PATH is what it
+        # would start, and it is not the git resolved when the bridge was imported
+        saved = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{planted_dir}{os.pathsep}{saved}"
         try:
-            subprocess.run([git, "rev-parse", "--short", "HEAD"], capture_output=True, check=False)
+            found = shutil.which("git")
+            assert found is not None and Path(found) == planted
+            subprocess.run(
+                [found, "rev-parse", "--short", "HEAD"], capture_output=True, check=False
+            )
         finally:
-            if saved is not None:
-                os.environ["PATH"] = saved
+            os.environ["PATH"] = saved
 
     cases: dict[str, Any] = {
         "another executable given Inspect's git argv": lambda: subprocess.run(
@@ -2856,7 +2866,7 @@ def test_review2_process_allowlist_is_exact() -> None:
         "os.posix_spawn of git with Inspect's argv": lambda: os.waitpid(
             os.posix_spawn(git, [git, "rev-parse", "--short", "HEAD"], dict(os.environ)), 0
         ),
-        "git when no git is on PATH": no_git_on_path,
+        "a git planted earlier on PATH, given Inspect's argv": planted_git_on_path,
     }
     for label, fn in cases.items():
         got = _code(
@@ -2869,7 +2879,11 @@ def test_review2_process_allowlist_is_exact() -> None:
             f"{label} during the run -> outbound_call_blocked (got {got})",
             got == "outbound_call_blocked",
         )
-    check("FTF-R004-P3-AC8", "the disguised shell never ran", not marker.exists())
+    check(
+        "FTF-R004-P3-AC8",
+        "neither the disguised shell nor the planted git ever ran",
+        not marker.exists(),
+    )
     allowed: list[int] = []
 
     def inspect_git(_r: Any) -> None:
