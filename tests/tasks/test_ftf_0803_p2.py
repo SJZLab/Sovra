@@ -30,12 +30,19 @@ K  `SqlLeaseStore`: rows map to the provider's `LeaseRow` field for field, the s
    become `LeaseStoreRefused` with the same code, a database fault propagates, `from_environment`
    refuses a missing URL and builds the engine with the pool reset guard.
 
+M  migration 0043 as the SQL `alembic --sql` renders (offline): every statement equals the reviewed
+   text, the chain is 0041 -> 0043, and Law 18 is restated independently (RLS enabled + forced, a
+   tenant policy, no allow-all, no DELETE / TRUNCATE grant, UPDATE only on the lifecycle columns).
+
 Run: `uv run python3 tests/tasks/test_ftf_0803_p2.py`
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
+import re
+import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
@@ -979,12 +986,121 @@ def _raises(kind: type[BaseException], fn: Any) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------------------------
+# M: migration 0043, as the SQL it renders (alembic --sql, offline: no server needed)
+# --------------------------------------------------------------------------------------------
+
+EXPECTED_UP: tuple[str, ...] = (
+    "CREATE SEQUENCE compute_device_lease_epoch_seq AS bigint START 1 INCREMENT 1 NO CYCLE;",
+    "CREATE TABLE compute_device_leases ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, provider VARCHAR(32) NOT NULL, device_uuid VARCHAR(64) NOT NULL, device_index INTEGER NOT NULL, device_name VARCHAR(200) NOT NULL, device_memory_total_bytes BIGINT NOT NULL, holder_ref VARCHAR(128) NOT NULL, min_vram_bytes BIGINT NOT NULL, fencing_epoch BIGINT DEFAULT nextval('compute_device_lease_epoch_seq') NOT NULL, state VARCHAR(16) NOT NULL, acquired_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, released_at TIMESTAMP WITH TIME ZONE, created_by VARCHAR(200) NOT NULL, PRIMARY KEY (id), CONSTRAINT uq_compute_device_leases_org_id UNIQUE (organization_id, id), CONSTRAINT uq_compute_device_leases_epoch UNIQUE (fencing_epoch), CONSTRAINT ck_compute_device_leases_provider CHECK (provider = 'local_nvidia'), CONSTRAINT ck_compute_device_leases_state CHECK (state IN ('active', 'released')), CONSTRAINT ck_compute_device_leases_release CHECK ((state = 'active' AND released_at IS NULL) OR (state = 'released' AND released_at IS NOT NULL)), CONSTRAINT ck_compute_device_leases_numbers CHECK (device_index >= 0 AND min_vram_bytes > 0 AND device_memory_total_bytes >= min_vram_bytes AND fencing_epoch > 0), CONSTRAINT ck_compute_device_leases_identity CHECK (length(device_uuid) > 0 AND length(holder_ref) > 0), CONSTRAINT fk_compute_device_leases_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE INDEX ix_compute_device_leases_organization_id ON compute_device_leases (organization_id);",
+    "CREATE UNIQUE INDEX uq_compute_device_leases_active_device ON compute_device_leases (provider, device_uuid) WHERE state = 'active';",
+    "CREATE UNIQUE INDEX uq_compute_device_leases_active_holder ON compute_device_leases (organization_id, holder_ref) WHERE state = 'active';",
+    "CREATE FUNCTION compute_device_leases_one_way() RETURNS trigger AS $$ BEGIN IF OLD.state <> 'active' OR NEW.state <> 'released' OR NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id OR NEW.provider <> OLD.provider OR NEW.device_uuid <> OLD.device_uuid OR NEW.device_index <> OLD.device_index OR NEW.device_name <> OLD.device_name OR NEW.device_memory_total_bytes <> OLD.device_memory_total_bytes OR NEW.holder_ref <> OLD.holder_ref OR NEW.min_vram_bytes <> OLD.min_vram_bytes OR NEW.fencing_epoch <> OLD.fencing_epoch OR NEW.acquired_at <> OLD.acquired_at OR NEW.created_by <> OLD.created_by THEN RAISE EXCEPTION 'compute_device_lease_immutable' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "CREATE TRIGGER compute_device_leases_one_way BEFORE UPDATE ON compute_device_leases FOR EACH ROW EXECUTE FUNCTION compute_device_leases_one_way();",
+    'GRANT SELECT, INSERT ON compute_device_leases TO "sovra_app";',
+    'GRANT UPDATE (state, released_at) ON compute_device_leases TO "sovra_app";',
+    'GRANT USAGE ON SEQUENCE compute_device_lease_epoch_seq TO "sovra_app";',
+    "ALTER TABLE compute_device_leases ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE compute_device_leases FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON compute_device_leases FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    "UPDATE alembic_version SET version_num='0043_compute_device_leases' WHERE alembic_version.version_num = '0041_evaluation_runs';",
+)
+
+EXPECTED_DOWN: tuple[str, ...] = (
+    "DROP POLICY IF EXISTS tenant_isolation ON compute_device_leases;",
+    'REVOKE ALL ON compute_device_leases FROM "sovra_app";',
+    'REVOKE ALL ON SEQUENCE compute_device_lease_epoch_seq FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS compute_device_leases_one_way ON compute_device_leases;",
+    "DROP FUNCTION IF EXISTS compute_device_leases_one_way();",
+    "DROP INDEX uq_compute_device_leases_active_holder;",
+    "DROP INDEX uq_compute_device_leases_active_device;",
+    "DROP INDEX ix_compute_device_leases_organization_id;",
+    "DROP TABLE compute_device_leases;",
+    "DROP SEQUENCE IF EXISTS compute_device_lease_epoch_seq;",
+    "UPDATE alembic_version SET version_num='0041_evaluation_runs' WHERE alembic_version.version_num = '0043_compute_device_leases';",
+)
+
+
+def rendered(action: str, revisions: str) -> list[str]:
+    env = {**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    check("M0", f"alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
+    blocks = [" ".join(b.split()) for b in result.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def part_m_migration() -> None:
+    up = rendered("upgrade", "0041_evaluation_runs:0043_compute_device_leases")
+    check(
+        "M1",
+        f"upgrade renders exactly the reviewed statements (got {len(up)})",
+        tuple(up) == EXPECTED_UP,
+    )
+    for want, got in zip(EXPECTED_UP, up, strict=False):
+        if want != got:
+            check(
+                "M1", f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False
+            )
+            break
+    down = rendered("downgrade", "0043_compute_device_leases:0041_evaluation_runs")
+    check(
+        "M2",
+        f"downgrade renders exactly the reviewed statements (got {len(down)})",
+        tuple(down) == EXPECTED_DOWN,
+    )
+    check(
+        "M3",
+        "the chain is 0041 -> 0043",
+        "'0043_compute_device_leases' WHERE alembic_version.version_num = '0041_evaluation_runs'"
+        in up[-1],
+    )
+    flat = " ".join(up)
+    # Law 18, stated independently of the literals above: RLS enabled + forced, a tenant policy,
+    # no allow-all, no DELETE/TRUNCATE grant, UPDATE only on the two lifecycle columns.
+    check(
+        "M4",
+        "RLS is enabled and forced",
+        "ENABLE ROW LEVEL SECURITY" in flat and "FORCE ROW LEVEL SECURITY" in flat,
+    )
+    check(
+        "M4",
+        "the policy is tenant-scoped, not allow-all",
+        "USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid)"
+        in flat
+        and "USING (true)" not in flat
+        and "WITH CHECK (true)" not in flat,
+    )
+    check(
+        "M4",
+        "no DELETE / TRUNCATE / table-wide UPDATE grant",
+        not re.search(r"GRANT [^;]*(DELETE|TRUNCATE|ALL)", flat)
+        and "GRANT SELECT, INSERT ON compute_device_leases" in flat
+        and 'GRANT UPDATE (state, released_at) ON compute_device_leases TO "sovra_app"' in flat,
+    )
+    check(
+        "M4",
+        "no DATA-EXPOSURE-REVIEWED escape marker",
+        "DATA-EXPOSURE-REVIEWED"
+        not in (
+            ROOT / "apps" / "api" / "alembic" / "versions" / "0043_compute_device_leases.py"
+        ).read_text(),
+    )
+
+
 def main() -> None:
     part_g_requests_and_happy_path()
     part_h_eligibility()
     part_i_races()
     part_j_get_and_release()
     part_k_binding()
+    part_m_migration()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

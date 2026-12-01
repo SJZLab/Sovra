@@ -28,8 +28,6 @@ Create Date: 2026-12-01
 
 from __future__ import annotations
 
-from typing import Any
-
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
@@ -44,10 +42,6 @@ APP_ROLE_NAME = "sovra_app"
 TABLE = "compute_device_leases"
 EPOCH_SEQUENCE = "compute_device_lease_epoch_seq"
 _TENANT = "NULLIF(current_setting('app.current_organization_id', true), '')::uuid"
-
-
-def _uuid(name: str) -> sa.Column[Any]:
-    return sa.Column(name, postgresql.UUID(as_uuid=True), nullable=False)
 
 
 def upgrade() -> None:
