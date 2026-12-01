@@ -64,7 +64,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
@@ -191,6 +191,9 @@ _MAX_BODY_BYTES = 1_048_576
 _MAX_RESPONSE_BYTES = 1_048_576
 _MAX_HEADERS = 32
 _MAX_TIMEOUT_SECONDS = 60.0
+# Request target: printable ASCII only (no space, control or non-ASCII byte), so
+# http.client never raises an exception that echoes the path.
+_REQUEST_TARGET_RE = re.compile(r"/[\x21-\x7e]*")
 
 _TOP_KEYS = frozenset(
     {
@@ -591,10 +594,10 @@ def _pinned_address(url: str, endpoint: BoundaryEndpoint, policy: ConnectionPoli
                 ipaddress.ip_address(ip)
                 for _family, ip in resolve_and_validate(endpoint.host, endpoint.port, policy)
             ]
-    except OutboundPolicyError as exc:
-        raise ResolvedOutsideBoundaryError("declared endpoint failed address validation") from exc
-    except OutboundGuardError as exc:
-        raise BoundaryTransportError("declared endpoint did not resolve") from exc
+    except OutboundPolicyError:
+        raise ResolvedOutsideBoundaryError("declared endpoint failed address validation") from None
+    except OutboundGuardError:
+        raise BoundaryTransportError("declared endpoint did not resolve") from None
     for address in addresses:
         if address not in endpoint.network:
             raise ResolvedOutsideBoundaryError(
@@ -613,6 +616,8 @@ def _headers(value: object) -> dict[str, str]:
             raise InvalidBoundaryRequestError("headers must be a small dict of strings")
         if any(c in key + item for c in "\r\n\x00"):
             raise InvalidBoundaryRequestError("headers must not contain line breaks")
+        if key.lower() == "host":
+            raise InvalidBoundaryRequestError("the Host header is set from the endpoint only")
     return dict(value)
 
 
@@ -624,12 +629,14 @@ def _perform(
     body: bytes | None,
     timeout: float,
 ) -> tuple[int, dict[str, str], bytes]:
-    policy = endpoint_connection_policy(endpoint)
-    pinned_ip = _pinned_address(url, endpoint, policy)
     parsed = urlsplit(url)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
+    if not _REQUEST_TARGET_RE.fullmatch(path):
+        raise InvalidBoundaryRequestError("request path must be printable ASCII")
+    policy = endpoint_connection_policy(endpoint)
+    pinned_ip = _pinned_address(url, endpoint, policy)
     request_headers = dict(headers)
     request_headers["Connection"] = "close"
     conn: HTTPConnection = _build_connection(
@@ -641,8 +648,10 @@ def _perform(
         raw = response.read(_MAX_RESPONSE_BYTES + 1)
         status = response.status
         response_headers = dict(response.getheaders())
-    except OSError as exc:
-        raise BoundaryTransportError("in-boundary connection failed") from exc
+    except (OSError, HTTPException, UnicodeError, ValueError):
+        # `from None`: the cause's message can carry the server's bytes or the
+        # path, and a logged traceback would print it.
+        raise BoundaryTransportError("in-boundary connection failed") from None
     finally:
         conn.close()
     if len(raw) > _MAX_RESPONSE_BYTES:

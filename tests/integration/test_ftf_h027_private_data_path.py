@@ -130,6 +130,7 @@ V6_NAME = "h027-v6.boundary.test"
 UNDECLARED_NAME = "h027-undeclared.boundary.test"
 EXTERNAL_JUDGE_NAME = "h027-external-judge.boundary.test"
 REBIND_NAME = "h027-rebind.boundary.test"
+MISMATCH_NAME = "h027-mismatch.boundary.test"
 META4 = "100.100.100.200"
 META6 = "fd00:ec2::254"
 
@@ -163,6 +164,7 @@ _hosts_extra = (
     f"127.0.0.2 {UNDECLARED_NAME}\n"
     f"127.0.0.2 {EXTERNAL_JUDGE_NAME}\n"
     f"127.0.0.3 {REBIND_NAME}\n"
+    f"127.0.0.1 {MISMATCH_NAME}\n"
 )
 _new_hosts = _TMP / "hosts.new"
 _new_hosts.write_text(_HOSTS_BACKUP.read_text() + "\n" + _hosts_extra)
@@ -361,7 +363,11 @@ def _ep(name: str, scheme: str, host: str, port: int, network: str) -> dict:
 
 surfaces: dict[str, list] = {s: [] for s in BOUNDARY_SURFACES}
 surfaces["data"] = [_ep("sink-a", "http", "127.0.0.1", SINK_A.port, "127.0.0.1/32")]
-surfaces["judge"] = [_ep("judge", "https", JUDGE_NAME, RELAY_B.port, "127.0.0.1/32")]
+surfaces["judge"] = [
+    _ep("judge", "https", JUDGE_NAME, RELAY_B.port, "127.0.0.1/32"),
+    # Same listener under a name its certificate does not carry: a denied TLS path.
+    _ep("judge-mismatch", "https", MISMATCH_NAME, RELAY_B.port, "127.0.0.1/32"),
+]
 surfaces["registry"] = [_ep("registry-v6", "http", V6_NAME, SINK_V6.port, "::1/128")]
 surfaces["preview"] = [_ep("rebind", "http", REBIND_NAME, SINK_R.port, "10.0.0.0/8")]
 surfaces["source"] = [_ep("dead", "http", "127.0.0.1", DEAD_PORT, "127.0.0.1/32")]
@@ -540,6 +546,34 @@ def main() -> None:
     )
     check(
         "FTF-H027-ACC1", "V6: sink received it over IPv6", record("V6", dec, code, client, SINK_V6)
+    )
+
+    # --- denied TLS path: certificate name mismatch on a declared endpoint ----
+    b_before = len(SINK_B.requests)
+    res, dec, code, client = run_flow(
+        "TLSX",
+        "judge",
+        f"https://{MISMATCH_NAME}:{RELAY_B.port}/v1/judge",
+        method="POST",
+        headers=CANARY_HEADERS,
+        body=BODY,
+    )
+    check(
+        "FTF-H027-NEG1",
+        "TLSX: certificate name mismatch is a coded transport failure",
+        res is None and code == "boundary_transport_failed",
+    )
+    check(
+        "FTF-H027-NEG1", "TLSX: the TLS sink decrypted no request", len(SINK_B.requests) == b_before
+    )
+    attempted.append(
+        {
+            "flow": "TLSX",
+            "decision": dec,
+            "code": code,
+            "client": client,
+            "destination": "no_plaintext",
+        }
     )
 
     # --- denied flows: every destination really listens ---------------------

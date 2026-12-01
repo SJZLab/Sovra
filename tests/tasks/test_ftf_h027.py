@@ -24,9 +24,12 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1008,6 +1011,137 @@ def test_fetch() -> None:
     )
 
 
+def _raw_server(reply: bytes) -> int:
+    """A TCP server that answers every connection with fixed raw bytes."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def loop() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(65536)
+                conn.sendall(reply)
+            finally:
+                conn.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+def test_transport_hygiene() -> None:
+    marker = generate_canary()
+    a = f"http://127.0.0.1:{SINK_A.port}"
+    before = len(SINK_A.requests)
+    for path, why in (
+        (f"/{marker.value}\x01x", "control character"),
+        (f"/{marker.value} x", "space"),
+        (f"/{marker.value}\u00e9", "non-ASCII"),
+        (f"/ok?q={marker.value}\x7f", "DEL in query"),
+    ):
+        exc = _catch_fetch(BOUNDARY, "data", a + path)
+        check(
+            "FTF-H027-F",
+            f"unsafe request path refused with a coded error: {why}",
+            type(exc) is InvalidBoundaryRequestError and marker.value not in str(exc),
+        )
+    check("FTF-H027-F", "no unsafe path reached the sink", len(SINK_A.requests) == before)
+    ok = boundary_fetch(BOUNDARY, "data", a + "/~ok!$&'()*+,;=:@-._?x=%41", **ZERO)
+    check("FTF-H027-F", "every printable ASCII path character is accepted", ok.status == 200)
+    for name in ("Host", "host", "HOST"):
+        exc = _catch_fetch(BOUNDARY, "data", a + "/", headers={name: "evil.example"})
+        check(
+            "FTF-H027-F",
+            f"caller cannot set the {name} header",
+            type(exc) is InvalidBoundaryRequestError,
+        )
+    port = _raw_server(f"{marker.value} garbage\r\n\r\n".encode())
+    doc = _document()
+    doc["surfaces"]["source"] = [_ep("garbled", port)]
+    garbled = parse_private_boundary(doc)
+    exc = _catch_fetch(garbled, "source", f"http://127.0.0.1:{port}/")
+    check(
+        "FTF-H027-F",
+        "a malformed in-boundary response is a coded transport failure",
+        type(exc) is BoundaryTransportError,
+    )
+    check(
+        "FTF-H027-F",
+        "the transport failure carries no server bytes and no cause chain",
+        exc is not None
+        and marker.value not in str(exc)
+        and exc.__cause__ is None
+        and exc.__suppress_context__,
+    )
+    # Denied TLS path: a declared https endpoint whose certificate is not trusted.
+    if shutil.which("openssl") is None:
+        FAILURES.append("FAIL [FTF-H027-F] openssl missing: untrusted-TLS path not exercised")
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="ftf-h027-tls-"))
+    try:
+        key, crt = tmp / "k.pem", tmp / "c.pem"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(key),
+                "-out",
+                str(crt),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(crt), str(key))
+        tls_sink = _Sink("127.0.0.1")
+        tls_sink.server.socket = ctx.wrap_socket(tls_sink.server.socket, server_side=True)
+        doc = _document()
+        doc["surfaces"]["judge"] = [_ep("selfsigned", tls_sink.port, scheme="https")]
+        tls_boundary = parse_private_boundary(doc)
+        exc = _catch_fetch(
+            tls_boundary,
+            "judge",
+            f"https://127.0.0.1:{tls_sink.port}/judge",
+            method="POST",
+            body=marker.value.encode(),
+        )
+        check(
+            "FTF-H027-F",
+            "an untrusted certificate on a declared endpoint is refused",
+            type(exc) is BoundaryTransportError,
+        )
+        check(
+            "FTF-H027-F",
+            "the untrusted TLS listener received no plaintext request",
+            not tls_sink.requests,
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _catch_fetch(boundary: object, surface: str, url: str, **kwargs: Any) -> BaseException | None:
+    try:
+        boundary_fetch(boundary, surface, url, **{**ZERO, **kwargs})  # type: ignore[arg-type]
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+    return None
+
+
 def test_telemetry() -> None:
     t = f"http://127.0.0.1:{SINK_T.port}/v1/events"
     before = len(SINK_T.requests)
@@ -1408,6 +1542,38 @@ PAYLOAD_MODULE = ROOT / "packages" / "security" / "workflow_payload_policy.py"
 FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
+        "unsafe request path passed to http.client",
+        r"    if not _REQUEST_TARGET_RE\.fullmatch\(path\):\n",
+        "    if False:\n",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "transport cause chain kept",
+        r'raise BoundaryTransportError\("in-boundary connection failed"\) from None',
+        'raise BoundaryTransportError("in-boundary connection failed")',
+    ),
+    (
+        BOUNDARY_MODULE,
+        "http.client protocol errors escape uncoded",
+        r"except \(OSError, HTTPException, UnicodeError, ValueError\):",
+        "except OSError:",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "unverified TLS context",
+        r"    conn: HTTPConnection = _build_connection\(",
+        "    import ssl as _ssl\n"
+        "    _ssl.create_default_context = _ssl._create_unverified_context\n"
+        "    conn: HTTPConnection = _build_connection(",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "caller-set Host header",
+        r'if key\.lower\(\) == "host":',
+        "if False:",
+    ),
+    (
+        BOUNDARY_MODULE,
         "endpoint not bound to its surface (any surface's endpoint is internal)",
         r"for endpoint in checked\.surfaces\[name\]:",
         "for endpoint in [e for s in checked.surfaces.values() for e in s]:",
@@ -1587,6 +1753,7 @@ def main() -> int:
     test_manifest()
     test_classification()
     test_fetch()
+    test_transport_hygiene()
     test_telemetry()
     test_payload()
     test_failure_and_identity()
