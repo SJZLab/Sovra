@@ -34,8 +34,8 @@ Scope (disclosed): no Temporal SDK is in uv.lock and none is added. The
 integration talks to the pinned `temporalio/auto-setup` server through its
 HTTP API, so no Factory workflow or worker runs yet. Payloads are not
 encrypted at rest by a payload codec. §12 asks for that, and this module only
-guarantees that what is stored is content-free metadata. There is no DLQ or
-Temporal UI in the stack to inspect. UNWIRED: no product service builds these
+guarantees that what is stored is content-free metadata. There is no DLQ,
+Temporal UI or Temporal backup in the stack to inspect. UNWIRED: no product service builds these
 requests yet.
 """
 
@@ -48,6 +48,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import cast
 
 from packages.security.workflow_payload_policy import (
     PayloadSchema,
@@ -86,6 +87,47 @@ _JSON_PLAIN_B64 = base64.b64encode(b"json/plain").decode("ascii")
 _IDENTITY = "sovra-boundary"
 _IDENTITIES = frozenset({_IDENTITY})
 _MAX_SIGNALS = 16
+_DURATION_RE = re.compile(r"[0-9]{1,7}(\.[0-9]{1,9})?s")
+# Closed key sets, from the events the real 1.24 HTTP API returns (CI, FTF-H027-P2).
+# Any other key -- lastCompletionResult, continuedFailure, cronSchedule,
+# parentWorkflowExecution, userMetadata, links ... -- is a violation, never ignored.
+_EVENT_KEYS = frozenset({"eventId", "eventTime", "eventType", "taskId"})
+_ATTRIBUTES_KEY = MappingProxyType(
+    {
+        "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED": "workflowExecutionStartedEventAttributes",
+        "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED": "workflowTaskScheduledEventAttributes",
+        "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED": "workflowExecutionSignaledEventAttributes",
+        "EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED": "workflowExecutionTerminatedEventAttributes",
+    }
+)
+_ATTRIBUTE_KEYS = MappingProxyType(
+    {
+        "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED": frozenset(
+            {
+                "attempt",
+                "firstExecutionRunId",
+                "firstWorkflowTaskBackoff",
+                "identity",
+                "input",
+                "memo",
+                "originalExecutionRunId",
+                "taskQueue",
+                "workflowId",
+                "workflowTaskTimeout",
+                "workflowType",
+                "header",
+                "searchAttributes",
+            }
+        ),
+        "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED": frozenset(
+            {"attempt", "startToCloseTimeout", "taskQueue"}
+        ),
+        "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED": frozenset(
+            {"identity", "input", "signalName", "header"}
+        ),
+        "EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED": frozenset({"identity", "reason", "details"}),
+    }
+)
 _MAX_EVENTS = 10_000
 
 
@@ -275,10 +317,26 @@ def _queue_forms(task_queue: str) -> tuple[dict[str, str], ...]:
     return ({"name": task_queue}, {"name": task_queue, "kind": "TASK_QUEUE_KIND_NORMAL"})
 
 
-def _audit_started(contract: WorkflowContract, attrs: dict, out: list[str]) -> int:
+def _shape_ok(attrs: dict) -> bool:
+    """The free-form scalar fields the server writes itself must have their own shapes."""
+    for key in ("firstExecutionRunId", "originalExecutionRunId"):
+        value = attrs.get(key, "00000000-0000-4000-8000-000000000000")
+        if type(value) is not str or not _UUID_RE.fullmatch(value):
+            return False
+    for key in ("firstWorkflowTaskBackoff", "workflowTaskTimeout", "startToCloseTimeout"):
+        value = attrs.get(key, "0s")
+        if type(value) is not str or not _DURATION_RE.fullmatch(value):
+            return False
+    attempt = attrs.get("attempt", 1)
+    return type(attempt) is int and 1 <= attempt <= 1000
+
+
+def _audit_started(contract: WorkflowContract, owned: str, attrs: dict, out: list[str]) -> int:
     expected_type = {"name": contract.kind}
     if attrs.get("workflowType") != expected_type:
         out.append("workflow_type_undeclared")
+    if attrs.get("workflowId", owned) not in (owned,):
+        out.append("workflow_id_unexpected")
     if attrs.get("taskQueue") not in _queue_forms(contract.task_queue):
         out.append("task_queue_undeclared")
     if attrs.get("identity", _IDENTITY) not in _IDENTITIES:
@@ -319,6 +377,8 @@ def _audit_signaled(contract: WorkflowContract, attrs: dict, out: list[str]) -> 
 
 
 def _audit_terminated(attrs: dict, out: list[str]) -> int:
+    if attrs.get("identity", _IDENTITY) not in _IDENTITIES:
+        out.append("identity_unexpected")
     reason = attrs.get("reason")
     ok = False
     if type(reason) is str:
@@ -351,7 +411,11 @@ def audit_history(contract: WorkflowContract, workflow_id: str, history: object)
     events = (history.get("history") or {}).get("events") if type(history) is dict else None
     if type(events) is not list or not events or len(events) > _MAX_EVENTS:
         return HistoryAudit(owned, 0, 0, ("history_unreadable",))
+    # A further page the caller never fetched may hold anything: unproven, not clean.
+    if cast(dict, history).get("nextPageToken") not in (None, ""):
+        violations.append("history_incomplete")
     payloads = 0
+    started = 0
     expected_queues = _queue_forms(checked.task_queue)
     for event in events:
         if type(event) is not dict:
@@ -361,13 +425,18 @@ def audit_history(contract: WorkflowContract, workflow_id: str, history: object)
         if kind not in ALLOWED_EVENT_TYPES:
             violations.append("event_type_unexpected")
             continue
-        attr_keys = [k for k in event if k.endswith("EventAttributes")]
-        attrs = event[attr_keys[0]] if len(attr_keys) == 1 else None
-        if type(attrs) is not dict:
+        attrs_key = _ATTRIBUTES_KEY[kind]
+        attrs = event.get(attrs_key)
+        if not set(event) <= _EVENT_KEYS | {attrs_key} or type(attrs) is not dict:
             violations.append("event_malformed")
             continue
+        if not set(attrs) <= _ATTRIBUTE_KEYS[kind]:
+            violations.append("event_attribute_unexpected")
+        if not _shape_ok(attrs):
+            violations.append("event_attribute_malformed")
         if kind == "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED":
-            payloads += _audit_started(checked, attrs, violations)
+            started += 1
+            payloads += _audit_started(checked, owned, attrs, violations)
         elif kind == "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED":
             payloads += _audit_signaled(checked, attrs, violations)
         elif kind == "EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED":
@@ -377,4 +446,6 @@ def audit_history(contract: WorkflowContract, workflow_id: str, history: object)
     first = events[0]
     if type(first) is not dict or first.get("eventType") != "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED":
         violations.append("history_does_not_start")
+    if started > 1:
+        violations.append("history_started_twice")
     return HistoryAudit(owned, len(events), payloads, tuple(sorted(set(violations))))

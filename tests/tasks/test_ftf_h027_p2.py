@@ -107,6 +107,28 @@ def _history(*, shorthand: bool = False, server: bool = False) -> dict:
         }
 
     memo = start["memo"]["fields"]["meta"]  # type: ignore[index]
+    doc = _history_doc(start, signal, term, queue, form, memo, shorthand or server)
+    if server:
+        events = doc["history"]["events"]
+        for i, ev in enumerate(events):
+            ev["eventTime"] = "2026-12-01T18:45:07.522613103Z"
+            ev["taskId"] = str(1048576 + i)
+        events[0]["workflowExecutionStartedEventAttributes"].update(
+            firstExecutionRunId=RUN,
+            originalExecutionRunId=RUN,
+            workflowId=WID,
+            firstWorkflowTaskBackoff="0s",
+            workflowTaskTimeout="10s",
+        )
+        events[1]["workflowTaskScheduledEventAttributes"].update(
+            attempt=1, startToCloseTimeout="10s"
+        )
+    return doc
+
+
+def _history_doc(
+    start: Any, signal: Any, term: Any, queue: Any, form: Any, memo: Any, decoded_memo: bool
+) -> dict:
     return {
         "history": {
             "events": [
@@ -120,7 +142,7 @@ def _history(*, shorthand: bool = False, server: bool = False) -> dict:
                         "memo": {
                             "fields": {
                                 "meta": json.loads(base64.b64decode(memo["data"]))
-                                if shorthand or server
+                                if decoded_memo
                                 else memo
                             }
                         },
@@ -337,6 +359,13 @@ def test_builders() -> None:
 
 
 def test_audit() -> None:
+    real = _history(server=True)
+    check(
+        "FTF-H027-P2-A",
+        "the real server event carries every observed key",
+        set(_attrs(real, 0)) >= {"firstExecutionRunId", "workflowId", "workflowTaskTimeout"}
+        and "taskId" in real["history"]["events"][0],
+    )
     for shorthand, server, form in (
         (False, False, "proto"),
         (True, False, "shorthand"),
@@ -436,6 +465,109 @@ def test_audit() -> None:
         lambda h: _attrs(h, 0).__setitem__("input", {"payloads": [{1, 2}]}),
     )
     srv = _history(server=True)
+    for key, value in (
+        ("lastCompletionResult", {"payloads": [{"x": marker.value}]}),
+        ("continuedFailure", {"message": marker.value}),
+        ("cronSchedule", marker.value),
+        ("parentWorkflowExecution", {"workflowId": marker.value}),
+        ("prevAutoResetPoints", {"points": []}),
+        ("anythingElse", 1),
+    ):
+        bad(
+            f"started event carries {key}",
+            "event_attribute_unexpected",
+            lambda h, k=key, v=value: _attrs(h, 0).__setitem__(k, v),
+            srv,
+        )
+    for i, name in ((1, "scheduled"), (2, "signalled"), (3, "terminated")):
+        bad(
+            f"{name} event carries an extra attribute",
+            "event_attribute_unexpected",
+            lambda h, i=i: _attrs(h, i).__setitem__("extra", marker.value),
+            srv,
+        )
+    for key in ("userMetadata", "links", "workerMayIgnore"):
+        bad(
+            f"event-level {key}",
+            "event_malformed",
+            lambda h, k=key: h["history"]["events"][0].__setitem__(k, {"summary": marker.value}),
+            srv,
+        )
+    bad(
+        "attributes key does not match the event type",
+        "event_malformed",
+        lambda h: h["history"]["events"][2].__setitem__(
+            "activityTaskScheduledEventAttributes",
+            h["history"]["events"][2].pop("workflowExecutionSignaledEventAttributes"),
+        ),
+        srv,
+    )
+    bad(
+        "a further page was never read",
+        "history_incomplete",
+        lambda h: h.__setitem__("nextPageToken", "CAESAA=="),
+        srv,
+    )
+    h_last = _history(server=True)
+    h_last["nextPageToken"] = ""
+    check(
+        "FTF-H027-P2-A",
+        "an empty nextPageToken is the last page",
+        audit_history(CONTRACT, WID, h_last).content_free,
+    )
+    bad(
+        "terminate identity carries content",
+        "identity_unexpected",
+        lambda h: _attrs(h, 3).__setitem__("identity", marker.value),
+        srv,
+    )
+    bad(
+        "started workflowId is another workflow",
+        "workflow_id_unexpected",
+        lambda h: _attrs(h, 0).__setitem__("workflowId", f"dataset_import-{CID}"),
+        srv,
+    )
+    bad(
+        "started workflowId carries content",
+        "workflow_id_unexpected",
+        lambda h: _attrs(h, 0).__setitem__("workflowId", marker.value),
+        srv,
+    )
+    for key, value, why in (
+        ("firstExecutionRunId", marker.value, "run id with content"),
+        ("originalExecutionRunId", 5, "run id non-string"),
+        ("firstWorkflowTaskBackoff", marker.value, "backoff with content"),
+        ("workflowTaskTimeout", "10 s", "timeout malformed"),
+        ("attempt", 0, "attempt 0"),
+        ("attempt", 1001, "attempt 1001"),
+        ("attempt", True, "attempt bool"),
+    ):
+        bad(
+            f"started {why}",
+            "event_attribute_malformed",
+            lambda h, k=key, v=value: _attrs(h, 0).__setitem__(k, v),
+            srv,
+        )
+    bad(
+        "scheduled startToCloseTimeout with content",
+        "event_attribute_malformed",
+        lambda h: _attrs(h, 1).__setitem__("startToCloseTimeout", marker.value),
+        srv,
+    )
+    ok = _history(server=True)
+    _attrs(ok, 0)["attempt"] = 1000
+    _attrs(ok, 1)["startToCloseTimeout"] = "1234567.123456789s"
+    check(
+        "FTF-H027-P2-A",
+        "attempt 1000 and a 7.9-digit duration are accepted",
+        audit_history(CONTRACT, WID, ok).content_free,
+    )
+    bad(
+        "two STARTED events",
+        "history_started_twice",
+        lambda h: h["history"]["events"].append(copy.deepcopy(h["history"]["events"][0])),
+        srv,
+    )
     bad(
         "server shape: two payloads in the bare list",
         "input_payload_not_declared",
@@ -657,6 +789,46 @@ def test_audit() -> None:
 
 MODULE = ROOT / "packages" / "security" / "temporal_history_policy.py"
 FAULTS: list[tuple[str, str, str]] = [
+    (
+        "unknown attribute keys accepted",
+        r"        if not set\(attrs\) <= _ATTRIBUTE_KEYS\[kind\]:\n",
+        "        if False:\n",
+    ),
+    (
+        "unknown event-level keys accepted",
+        r"if not set\(event\) <= _EVENT_KEYS \| \{attrs_key\} or type",
+        "if type",
+    ),
+    (
+        "attributes key not bound to the event type",
+        r"        attrs = event\.get\(attrs_key\)\n",
+        "        attrs_key = next(\n"
+        "            (k for k in event if k.endswith('EventAttributes')), attrs_key\n"
+        "        )\n"
+        "        attrs = event.get(attrs_key)\n",
+    ),
+    (
+        "further pages ignored",
+        r'        violations\.append\("history_incomplete"\)',
+        "        pass",
+    ),
+    (
+        "terminate identity unchecked",
+        r"def _audit_terminated\(attrs: dict, out: list\[str\]\) -> int:\n"
+        r'    if attrs\.get\("identity", _IDENTITY\) not in _IDENTITIES:\n',
+        "def _audit_terminated(attrs: dict, out: list[str]) -> int:\n    if False:\n",
+    ),
+    (
+        "server-written scalars unchecked",
+        r"        if not _shape_ok\(attrs\):\n",
+        "        if False:\n",
+    ),
+    (
+        "started workflowId unchecked",
+        r'    if attrs\.get\("workflowId", owned\) not in \(owned,\):\n',
+        "    if False:\n",
+    ),
+    ("second STARTED accepted", r"    if started > 1:\n", "    if False:\n"),
     (
         "workflow type not checked",
         r'    if attrs\.get\("workflowType"\) != expected_type:\n'

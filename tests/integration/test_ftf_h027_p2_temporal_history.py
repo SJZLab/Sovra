@@ -22,7 +22,7 @@ none is in uv.lock and none is added.
      police content: the codec and the audit do.
 
 A missing Temporal server, HTTP API or namespace FAILS this script, never skips it.
-Disclosed: no DLQ and no Temporal UI are in the stack to inspect, and payloads
+Disclosed: no DLQ, Temporal UI or Temporal backup is in the stack to inspect, and payloads
 are not encrypted at rest by a payload codec. Process-scope network only (P3:
 cluster).
 """
