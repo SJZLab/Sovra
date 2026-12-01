@@ -95,6 +95,7 @@ from workers.training.nvidia_environment_validation import (  # noqa: E402
 )
 
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
+from app.training import auto_inputs_store as inputs_store  # noqa: E402
 from app.training import training_experiment_routes as routes  # noqa: E402
 from app.training import training_experiment_store as store  # noqa: E402
 
@@ -1657,9 +1658,21 @@ def _threadsafe_sqlite(url: str) -> Any:
 
 def api_suite() -> None:
     saved = routes.tenant_scoped_session_for, p2.create_engine
+    saved_guard = inputs_store.execute_tenant_scoped
     p2.create_engine = _threadsafe_sqlite  # type: ignore[assignment, unused-ignore]
     try:
         with p2.sqlite_world() as world:
+            # FTF-0702-P2: the production default provider reads the recorded AUTO input tables
+            # (empty here) in the request's session, through the same tenant passthrough.
+            inputs_store.Base.metadata.create_all(
+                world.session.get_bind(),
+                tables=[
+                    inputs_store.AutoModelFactsRow.__table__,  # type: ignore[list-item]
+                    inputs_store.AutoTokenStatisticsRow.__table__,  # type: ignore[list-item]
+                    inputs_store.WorkerHardwareProfileRow.__table__,  # type: ignore[list-item]
+                ],
+            )
+            inputs_store.execute_tenant_scoped = p2.passthrough
             world.roles[0].record_count = 1200
             stats = REAL_STATS[0] if REAL_STATS else tokens_for(lengths(1200))
             stats = engine.TokenStatistics(
@@ -1879,6 +1892,7 @@ def api_suite() -> None:
             )
     finally:
         routes.tenant_scoped_session_for, p2.create_engine = saved
+        inputs_store.execute_tenant_scoped = saved_guard
 
 
 def wiring_suite() -> None:

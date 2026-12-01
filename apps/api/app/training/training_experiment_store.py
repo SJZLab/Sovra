@@ -49,7 +49,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import JSON
 from workers.training.auto_config_rule_engine import (
-    NO_RECORDED_AUTO_INPUTS,
+    AutoConfigBlocked,
     AutoInputsProvider,
     AutoTrainingConfigRequest,
     is_auto_request,
@@ -90,6 +90,7 @@ from app.litellm.model_catalog_mapping_store import (
 )
 from app.projects.project_schema import Project
 from app.services.project_security_profile import resolve_effective_security_profile
+from app.training.auto_inputs_store import RecordedAutoInputs
 
 __all__ = [
     "IDEMPOTENCY_KEY_MAX_LENGTH",
@@ -114,6 +115,8 @@ MAX_PAGE_SIZE: Final = 200
 # organization admin). The role comes from the authenticated principal, never from a body.
 WRITER_ROLES: Final = frozenset({"ml_engineer", "organization_admin"})
 _RESOURCE: Final = "training_experiment"
+# The AUTO refusals whose response carries the impact (Section 15.2 "show truncation impact").
+_IMPACT_CODES: Final = frozenset({"auto_sequence_length_decision_required"})
 _AUDIT_ACTION: Final = "training_experiment.create"
 _SHA_PREFIX: Final = "sha256:"
 _WEIGHTS_DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
@@ -189,12 +192,15 @@ _JSON = JSONB().with_variant(JSON(), "sqlite")
 class TrainingExperimentError(Exception):
     """A refusal with a stable `code` and HTTP `status`; the text is the code and nothing else."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, impact: Mapping[str, int] | None = None) -> None:
         if code not in STORE_ERROR_CODES:
             raise ValueError("unknown training experiment error code")
         super().__init__(code)
         self.code = code
         self.status = STORE_ERROR_CODES[code]
+        # Section 15.2: an AUTO sequence-length refusal carries the truncation impact the user
+        # must see to decide (FTF-0702-P2). Counts only, never record content.
+        self.impact: dict[str, int] | None = None if impact is None else dict(impact)
 
 
 @dataclass(frozen=True)
@@ -516,7 +522,7 @@ def create_training_experiment(
     config_body: object,
     idempotency_key: object,
     actor: ExperimentActor,
-    auto_inputs: AutoInputsProvider = NO_RECORDED_AUTO_INPUTS,
+    auto_inputs: AutoInputsProvider | None = None,
 ) -> CreatedExperiment:
     # 1. Project write authorization.
     if actor.role not in WRITER_ROLES:
@@ -544,10 +550,16 @@ def create_training_experiment(
     try:
         if isinstance(request, AutoTrainingConfigRequest):
             # FTF-0702: the versioned rules choose the engine-owned sections from real inputs,
-            # which the provider is asked for only after every FTF-0701 fact check passed.
-            resolved = resolve_auto_training_config(request, facts, auto_inputs)
+            # which the provider is asked for only after every FTF-0701 fact check passed. The
+            # production provider (FTF-0702-P2) reads the inputs the training worker recorded for
+            # this organization, in this same tenant-scoped session.
+            provider = auto_inputs or RecordedAutoInputs(session, context)
+            resolved = resolve_auto_training_config(request, facts, provider)
         else:
             resolved = resolve_training_config(request, facts)
+    except AutoConfigBlocked as exc:
+        impact = exc.impact if exc.code in _IMPACT_CODES else None
+        raise TrainingExperimentError(_refined(exc.code, facts), impact) from None
     except TrainingConfigError as exc:
         raise _fail(_refined(exc.code, facts)) from None
     doc = json.loads(canonical_config_json(resolved.doc))
