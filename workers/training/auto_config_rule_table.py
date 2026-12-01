@@ -1,5 +1,5 @@
-"""AUTO configuration rule table, version `auto_rules.v1` (FTF-0702; FINE_TUNING_FACTORY_RELEASE_1.md
-Sections 14.1, 15.1-15.5).
+"""AUTO configuration rule table, version `auto_rules.v1` (FTF-0702;
+FINE_TUNING_FACTORY_RELEASE_1.md Sections 14.1, 15.1-15.5).
 
 This is the ONE place a training setting gets a default value. Section 14.1: "AUTO values must be
 derived from a versioned rule engine, not magic constants scattered through code." The engine
@@ -52,11 +52,9 @@ RULE_TABLE: Final[Mapping[str, Any]] = _frozen(
     {
         "version": RULE_SET_VERSION,
         # 15.1 method preference. Only methods the schema enables are ever candidates.
-        "method": {
-            "preference": ["lora", "qlora"],
-            # LoRA "fits comfortably": its peak estimate uses at most this share of usable memory.
-            "lora_comfortable_percent": 70,
-        },
+        # 15.1 LoRA "fits comfortably" when its peak estimate uses at most this share of usable
+        # memory; otherwise QLoRA when it fits. Only methods the schema enables are candidates.
+        "method": {"lora_comfortable_percent": 70},
         # Memory model, integer bytes. Weight bytes = parameters * numerator / 2.
         "memory": {
             "weight_bytes_per_param_x2": {"lora": 4, "qlora": 1},

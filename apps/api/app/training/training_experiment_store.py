@@ -15,7 +15,8 @@
    A source that refuses is recorded as the matching fact (`grants_current=False`, an artifact
    that is not `ready`, no policy), never raised here, so the pure module's fixed check order
    decides which refusal the caller sees.
-5. The pure `resolve_training_config`.
+5. The pure `resolve_training_config`; for an AUTO request (FTF-0702) the pure
+   `resolve_auto_training_config`, given the AUTO inputs of the router's `AutoInputsProvider`.
 6. `version = latest + 1` for (project, name), serialized by the project row lock of step 1; the
    unique constraint is the backstop (`version_conflict`).
 7. INSERT plus one content-free `training_experiment.create` audit row.
@@ -47,6 +48,14 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import JSON
+from workers.training.auto_config_rule_engine import (
+    NO_RECORDED_AUTO_INPUTS,
+    AutoInputsProvider,
+    AutoTrainingConfigRequest,
+    is_auto_request,
+    parse_auto_training_config_request,
+    resolve_auto_training_config,
+)
 from workers.training.training_config_schema import (
     ERROR_CODES,
     ArtifactFacts,
@@ -266,7 +275,9 @@ def _valid_idempotency_key(value: object) -> str:
     return value
 
 
-def request_sha256(project_id: uuid.UUID, name: str, request: TrainingConfigRequest) -> str:
+def request_sha256(
+    project_id: uuid.UUID, name: str, request: TrainingConfigRequest | AutoTrainingConfigRequest
+) -> str:
     """Digest of what a create request asks for: the project, the name and the parsed (normalised)
     configuration. The idempotency key is not part of it."""
     document = {
@@ -505,6 +516,7 @@ def create_training_experiment(
     config_body: object,
     idempotency_key: object,
     actor: ExperimentActor,
+    auto_inputs: AutoInputsProvider = NO_RECORDED_AUTO_INPUTS,
 ) -> CreatedExperiment:
     # 1. Project write authorization.
     if actor.role not in WRITER_ROLES:
@@ -513,8 +525,13 @@ def create_training_experiment(
     # 2. Shape (the pure module; the first problem wins).
     checked_name = _valid_name(name)
     key = _valid_idempotency_key(idempotency_key)
+    auto = is_auto_request(config_body)
+    request: TrainingConfigRequest | AutoTrainingConfigRequest
     try:
-        request = parse_training_config_request(config_body)
+        if auto:
+            request = parse_auto_training_config_request(config_body)
+        else:
+            request = parse_training_config_request(config_body)
     except TrainingConfigError as exc:
         raise _fail(exc.code) from None
     # 3. Idempotency.
@@ -525,7 +542,19 @@ def create_training_experiment(
     # 4-5. Facts, then the pure resolution in its fixed order.
     facts = _build_facts(session, context, project, request.doc)
     try:
-        resolved = resolve_training_config(request, facts)
+        if isinstance(request, AutoTrainingConfigRequest):
+            # FTF-0702: the versioned rules choose the engine-owned sections from real inputs.
+            art, split = facts.artifact, facts.split
+            inputs = auto_inputs.auto_inputs(
+                artifact_id=art.artifact_id,
+                weights_digest=art.weights_digest,
+                split_manifest_id=split.manifest_id,
+                frozen_manifest_sha256=split.frozen_sha256,
+                tokenizer_revision=art.base_revision,
+            )
+            resolved = resolve_auto_training_config(request, facts, inputs)
+        else:
+            resolved = resolve_training_config(request, facts)
     except TrainingConfigError as exc:
         raise _fail(_refined(exc.code, facts)) from None
     doc = json.loads(canonical_config_json(resolved.doc))

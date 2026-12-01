@@ -539,7 +539,13 @@ def contract_findings(openapi_text: str, schema_text: str, mod: ModuleType) -> l
                 "minLength": 1,
                 "maxLength": store.IDEMPOTENCY_KEY_MAX_LENGTH,
             },
-            "config": {"$ref": "#/$defs/TrainingConfigV1"},
+            # FTF-0702 lifted the AUTO narrowing: an AUTO request is its own closed shape.
+            "config": {
+                "oneOf": [
+                    {"$ref": "#/$defs/TrainingConfigV1"},
+                    {"$ref": "#/$defs/AutoTrainingConfigV1"},
+                ]
+            },
         },
         "required": ["name", "idempotency_key", "config"],
         "additionalProperties": False,
