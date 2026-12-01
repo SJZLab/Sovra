@@ -482,6 +482,16 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
             endpoints.append(endpoint)
         surfaces[surface] = tuple(sorted(endpoints, key=lambda e: e.name))
 
+    # The telemetry collector accepts only FTF-0903 events. If its destination were
+    # also declared on another surface, a raw POST through that surface would reach
+    # the same collector (FTF-H027-P1 L2 round 1), so it is exclusive to telemetry.
+    telemetry_destinations = {(e.host, e.port) for e in surfaces["telemetry"]}
+    for surface in BOUNDARY_SURFACES:
+        if surface != "telemetry" and any(
+            (e.host, e.port) in telemetry_destinations for e in surfaces[surface]
+        ):
+            raise _manifest_error("a telemetry collector is also declared on another surface")
+
     ordered_exclusions = tuple(sorted(exclusions))
     frozen_surfaces = MappingProxyType(surfaces)
     digest = hashlib.sha256(
@@ -492,14 +502,32 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     )
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """`yaml.SafeLoader` that refuses a repeated mapping key. Plain `safe_load`
+    silently keeps the last one, so a second `profile:` or `judge:` line could
+    lower the floor or add an endpoint that a reader of the file never sees."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught too.
+        self.flatten_mapping(node)
+        keys = [self.construct_object(key_node, deep=deep) for key_node, _ in node.value]
+        try:
+            unique = set(keys)
+        except TypeError as exc:  # an unhashable key (a YAML list or mapping used as a key)
+            raise _manifest_error("boundary manifest has an unhashable key") from exc
+        if len(unique) != len(keys):
+            raise _manifest_error("boundary manifest repeats a key")
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_private_boundary(path: str | Path) -> PrivateBoundary:
-    """Read and validate a boundary file with `yaml.safe_load` only."""
+    """Read and validate a boundary file with a SafeLoader that refuses repeated keys."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise _manifest_error("boundary manifest cannot be read") from exc
     try:
-        document = yaml.safe_load(text)
+        document = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 -- SafeLoader subclass
     except yaml.YAMLError as exc:
         raise _manifest_error("boundary manifest is not valid YAML") from exc
     return parse_private_boundary(document)
