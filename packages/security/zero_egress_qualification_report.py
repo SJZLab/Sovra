@@ -64,6 +64,7 @@ __all__ = [
 
 EVIDENCE_SCHEMA = "sovra.zero_egress.probe_evidence/v1"
 REPORT_SCHEMA = "sovra.zero_egress.qualification_report/v1"
+_SCHEMA_BYTES = EVIDENCE_SCHEMA.encode()
 ROOT = Path(__file__).resolve().parent.parent.parent
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,119}$")
@@ -215,7 +216,11 @@ class QualificationTarget:
     def __post_init__(self) -> None:
         if type(self.commit) is not str or re.fullmatch(r"[0-9a-f]{40}", self.commit) is None:
             raise InvalidEvidenceError("target commit must be a 40-character git sha")
-        if type(self.image_name) is not str or not self.image_name.strip():
+        if (
+            type(self.image_name) is not str
+            or not 0 < len(self.image_name) <= 200
+            or (self.image_name != self.image_name.strip())
+        ):
             raise InvalidEvidenceError("target image name is required")
         if type(self.image_digest) is not str or _HEX64.fullmatch(self.image_digest) is None:
             raise InvalidEvidenceError("target image digest must be a sha256 hex digest")
@@ -234,17 +239,14 @@ def _canonical(obj: object) -> bytes:
 
 
 def _git_head(root: Path) -> str:
-    sha = os.environ.get("GITHUB_SHA", "")
+    """The checked-out commit: the tree the probes actually imported."""
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
-        ).stdout.strip()
+        ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ZeroEgressReportError("cannot read the git commit being qualified") from exc
-    # The checked-out tree is what the probes import; GITHUB_SHA is only a cross-check.
-    if sha and sha != out:
-        print(f"note: GITHUB_SHA {sha[:12]} differs from checked-out HEAD {out[:12]}")
-    return out
+    return out[:40]
 
 
 @functools.lru_cache(maxsize=8)
@@ -287,7 +289,7 @@ def policy_digest(probe_id: str, root: Path = ROOT) -> str:
 
 
 def _text(value: object, what: str, limit: int = 400) -> str:
-    if type(value) is not str or not value.strip() or len(value) > limit:
+    if type(value) is not str or not value or value.isspace() or len(value) > limit:
         raise InvalidEvidenceError(f"{what} must be a non-empty string of at most {limit} chars")
     return value
 
@@ -374,7 +376,7 @@ def write_probe_evidence(
 
 
 def _resolve(evidence_dir: Path, rel: object) -> Path | None:
-    if type(rel) is not str or rel.startswith("/") or ".." in Path(rel).parts:
+    if type(rel) is not str:
         return None
     path = (evidence_dir / rel).resolve()
     if evidence_dir.resolve() not in path.parents or not path.is_file():
@@ -397,7 +399,7 @@ def _load_probe(
     entry: dict[str, Any] = {"evidence_file": path.relative_to(evidence_dir).as_posix()}
     try:
         body = json.loads(path.read_bytes())
-        if not isinstance(body, dict) or body.get("schema") != EVIDENCE_SCHEMA:
+        if not isinstance(body, dict) or str(body.get("schema")).encode() != _SCHEMA_BYTES:
             raise ValueError("not a probe evidence file")
         claimed = body.pop("body_sha256", None)
         if type(claimed) is not str or hashlib.sha256(_canonical(body)).hexdigest() != claimed:

@@ -639,6 +639,173 @@ def test_cli_entry_point() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_edges() -> None:
+    """Boundaries and malformed inputs on the real module (pins the guards one by one)."""
+    import os
+    import platform
+
+    E = "InvalidEvidenceError"
+    T = zeq.QualificationTarget
+    check(
+        "EDGE",
+        "image name of 200 chars accepted",
+        err(lambda: T("a" * 40, "i" * 200, "a" * 64)) == "accepted",
+    )
+    for bad in ("", "i" * 201, "img ", " img", 5):
+        check(
+            "EDGE", f"image name {bad!r} refused", err(lambda b=bad: T("a" * 40, b, "a" * 64)) == E
+        )
+    check("EDGE", "commit must be a string", err(lambda: T(None, "img", "a" * 64)) == E)
+    check("EDGE", "digest must be a string", err(lambda: T("a" * 40, "img", None)) == E)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ftf0909-edge-"))
+    saved_env = {k: os.environ.get(k) for k in ("ImageOS", "ImageVersion")}
+    try:
+        # runtime identity, recomputed independently
+        for k in saved_env:
+            os.environ.pop(k, None)
+        os.environ["ImageOS"] = "ubuntu24"
+        name, digest = zeq.runtime_image_identity(ROOT)
+        local = f"local:{platform.system().lower()}-{platform.machine()}"
+        check("EDGE", "ImageOS alone is not a runner image", name == local)
+        os.environ["ImageVersion"] = "20261201.1"
+        name, digest = zeq.runtime_image_identity(ROOT)
+        check(
+            "EDGE",
+            "runner image name from ImageOS+ImageVersion",
+            name == "github-runner:ubuntu24-20261201.1",
+        )
+        exe = Path(sys.executable).resolve()
+        parts = {
+            "name": name,
+            "python": sys.version,
+            "python_executable_sha256": sha(exe.read_bytes()),
+            "uv_lock_sha256": sha((ROOT / "uv.lock").read_bytes()),
+        }
+        check("EDGE", "image digest binds interpreter and lockfile", digest == sha(canon(parts)))
+        check(
+            "EDGE",
+            "target commit read from git",
+            err(lambda: zeq.current_target(tmp)) == "ZeroEgressReportError",
+        )
+
+        # policy digest, recomputed independently
+        mods = zeq.PROBES["external_judge_denial"].policy_modules
+        want = sha(canon({m: sha((ROOT / m).read_bytes()) for m in mods}))
+        check(
+            "EDGE",
+            "policy digest binds the policy modules",
+            zeq.policy_digest("external_judge_denial") == want,
+        )
+        for pid in ("gpu_worker_image", "nope"):
+            check(
+                "EDGE",
+                f"policy digest refused for {pid}",
+                err(lambda p=pid: zeq.policy_digest(p)) == E,
+            )
+
+        # text limits and check shape
+        ok = {"check_id": "a", "kind": "network", "expected": "x", "observed": "not_run"}
+        raw = {"l.txt": b"log"}
+
+        def write(checks: list[Any], d: str = "w") -> str:
+            return err(
+                lambda: zeq.write_probe_evidence(
+                    tmp / d, "external_judge_denial", checks, raw, "c" * 64
+                )
+            )
+
+        check(
+            "EDGE",
+            "reason of 400 chars accepted",
+            write([dict(ok, reason="r" * 400)]) == "accepted",
+        )
+        check("EDGE", "reason of 401 chars refused", write([dict(ok, reason="r" * 401)]) == E)
+        check("EDGE", "whitespace reason refused", write([dict(ok, reason=" \t")]) == E)
+        check("EDGE", "a check must be a mapping", write(["x"]) == E)
+        real = dict(ok, observed="x")
+        check("EDGE", "200 checks accepted", write([real] * 200) == "accepted")
+        check("EDGE", "201 checks refused", write([real] * 201) == E)
+
+        # malformed evidence bodies are reported unreadable, never a crash or a pass
+        target = zeq.current_target()
+
+        def status_after(name: str, mutate: Callable[[dict[str, Any]], None]) -> str:
+            d = tmp / name
+            zeq.write_probe_evidence(d, "external_judge_denial", [real], raw, "c" * 64)
+            redigest(ev(d, "external_judge_denial"), mutate)
+            try:
+                rep = zeq.build_qualification_report(d, target)
+            except Exception as exc:
+                return type(exc).__name__
+            for p in rep["probes"] + rep["unexpected_evidence"]:
+                if p.get("evidence_file") == "external_judge_denial.evidence.json":
+                    return str(p["status"])
+            return "absent"
+
+        cases: dict[str, Callable[[dict[str, Any]], None]] = {
+            "schema": lambda b: b.update(schema="sovra.zero_egress.probe_evidence/v0"),
+            "image_str": lambda b: b.update(image="img"),
+            "refs_int": lambda b: b.update(raw_refs=5),
+            "no_checks": lambda b: b.update(checks=[]),
+            "ref_int_path": lambda b: b["raw_refs"][0].update(path=7),
+            "ref_missing_file": lambda b: b["raw_refs"][0].update(
+                path="raw/external_judge_denial/gone.txt"
+            ),
+            "ref_dir": lambda b: b["raw_refs"][0].update(path="raw/external_judge_denial"),
+        }
+        for name, mutate in cases.items():
+            check(
+                "EDGE",
+                f"malformed body {name} -> unreadable",
+                status_after(name, mutate) == "unreadable",
+            )
+        d = tmp / "listbody"
+        d.mkdir()
+        (d / "x.evidence.json").write_text("[1]", encoding="utf-8")
+        rep = zeq.build_qualification_report(d, target)
+        check(
+            "EDGE",
+            "non-object body reported unreadable",
+            rep["unexpected_evidence"][0]["status"] == "unreadable",
+        )
+        # a symlink inside the evidence dir pointing outside it does not resolve
+        d = tmp / "symlink"
+        zeq.write_probe_evidence(d, "external_judge_denial", [real], raw, "c" * 64)
+        outside = tmp / "outside.txt"
+        outside.write_bytes(b"log")
+        link = d / "raw" / "external_judge_denial" / "l.txt"
+        link.unlink()
+        link.symlink_to(outside)
+        rep = zeq.build_qualification_report(d, target)
+        check(
+            "EDGE",
+            "symlink out of the evidence dir is unreadable",
+            status_of(rep, "external_judge_denial") == "unreadable",
+        )
+
+        # limitations and report digest
+        full = zeq.build_qualification_report(tmp / "w", target)
+        check(
+            "EDGE",
+            "IPv6 limitation line present",
+            "IPv6 egress is untested in this report." in full["limitations"],
+        )
+        extra = dict(full, **{" Report_SHA256": "x"})
+        check(
+            "EDGE",
+            "an extra key breaks the report digest",
+            len(zeq.verify_report_references(extra, tmp / "w")) == 1,
+        )
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # (label, exact old text, replacement, behaviour keys that must change)
 FAULTS: list[tuple[str, str, str, tuple[str, ...]]] = [
     (
