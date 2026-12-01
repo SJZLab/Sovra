@@ -13384,15 +13384,23 @@ FTF-1802:
   proving_symbol: ''
   proving_test: ''
 FTF-1803:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Security architecture
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001.
+    PR #1155. docs/operations/security_architecture.md (trust boundaries, threat model, 33-control map,
+    residual risk register) plus its machine-checked `security-controls` block; documentation only,
+    no production code (packet `files` and `database_changes`). Proof tests/documentation/test_ftf_1803.py
+    (packet path): every cited path::symbol and test exists, status never above the tracker, live /
+    operator-cli / library-only wiring checked on a reverse call graph, required areas covered, no
+    absolute no-leak claim; 16 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
+    precedent), so the product-true count is unchanged.
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
   certification_state: NONE
   criticality: MUST
