@@ -177,6 +177,11 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _aware(value: datetime) -> datetime:
+    """A stored timestamp as an aware UTC datetime (a driver without time zones returns it naive)."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 def _canonical_sha256(value: object) -> str:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -624,7 +629,7 @@ class RecordedAutoInputs:
             )
             .limit(1),
         )
-        if row is None or row.expires_at <= self._now():
+        if row is None or _aware(row.expires_at) <= self._now():
             return None
         try:
             profile = hardware_profile_from_dict(row.profile_json)

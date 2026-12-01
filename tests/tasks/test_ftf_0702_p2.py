@@ -35,6 +35,7 @@ Run as CI does: `uv run python3 tests/tasks/test_ftf_0702_p2.py`.
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.util
 import json
@@ -45,8 +46,9 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -575,6 +577,639 @@ def store_suite() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# D: the store and the production provider on an in-process database (the same code paths the
+#    PostgreSQL proof runs; row-level security itself is proven there)
+# ---------------------------------------------------------------------------------------------
+
+ORG = uuid.UUID("0eaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1")
+PROJECT = uuid.UUID("0ebbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2")
+MANIFEST = uuid.UUID("0ecccccc-cccc-4ccc-8ccc-ccccccccccc3")
+FROZEN = "f" * 64
+ACTOR = inputs_store.RecordingActor("training-worker", "req-p2")
+
+
+def _canonical_hash(content: dict[str, Any]) -> str:
+    from workers.data.canonical_conversation_normalizer import SCHEMA_VERSION
+
+    body = {"schema_version": SCHEMA_VERSION, **content}
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _content(words: int, tag: int) -> dict[str, Any]:
+    return {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": " ".join(["hello"] * words)}]},
+            {"role": "assistant", "content": [{"type": "text", "text": f"world {tag}"}]},
+        ],
+        "metadata": {"n": tag},
+    }
+
+
+class DbWorld:
+    """SQLite tables of the three ORM classes and the certified reads the store calls, replaced by
+    recorded doubles (artifact read, FTF-0519 training read, audit writer)."""
+
+    def __init__(self) -> None:
+        import sqlalchemy
+        from sqlalchemy.orm import Session
+
+        self.engine = sqlalchemy.create_engine("sqlite://")
+        inputs_store.Base.metadata.create_all(
+            self.engine,
+            tables=[
+                inputs_store.AutoModelFactsRow.__table__,
+                inputs_store.AutoTokenStatisticsRow.__table__,
+                inputs_store.WorkerHardwareProfileRow.__table__,
+            ],
+        )
+        self.session = Session(self.engine)
+        self.ctx = SimpleNamespace(organization_id=ORG)
+        self.audit: list[dict[str, Any]] = []
+        self.orgs: list[uuid.UUID] = []
+        self.artifacts: dict[uuid.UUID, Any] = {}
+        self.split_error: str | None = None
+        self.records: dict[str, dict[str, Any]] = {}
+        self.saved = {
+            name: getattr(inputs_store, name)
+            for name in (
+                "execute_tenant_scoped",
+                "get_artifact",
+                "load_training_split",
+                "write_audit_event",
+            )
+        }
+
+    def __enter__(self) -> DbWorld:
+        def scoped(
+            session: Any, organization_id: uuid.UUID, statement: Any, params: Any = None
+        ) -> Any:
+            self.orgs.append(organization_id)
+            return session.execute(statement)
+
+        def get_artifact(session: Any, context: Any, artifact_id: uuid.UUID) -> Any:
+            if artifact_id not in self.artifacts:
+                raise inputs_store.ArtifactNotFoundError(str(artifact_id))
+            return self.artifacts[artifact_id]
+
+        def load_training_split(
+            session: Any, context: Any, *, project_id: uuid.UUID, manifest_id: uuid.UUID
+        ) -> Any:
+            if self.split_error is not None:
+                raise inputs_store.SplitManifestError(self.split_error)
+            rows = tuple(
+                SimpleNamespace(role="train", record_id=rid, normalized_sha256=_canonical_hash(c))
+                for rid, c in self.records.items()
+            ) + (SimpleNamespace(role="validation", record_id="v:0", normalized_sha256="0" * 64),)
+            return SimpleNamespace(
+                manifest_id=manifest_id, version=1, frozen_manifest_sha256=FROZEN, rows=rows
+            )
+
+        def audit(session: Any, **kwargs: Any) -> None:
+            self.audit.append(kwargs)
+
+        inputs_store.execute_tenant_scoped = scoped
+        inputs_store.get_artifact = get_artifact
+        inputs_store.load_training_split = load_training_split
+        inputs_store.write_audit_event = audit
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for name, value in self.saved.items():
+            setattr(inputs_store, name, value)
+        self.session.close()
+        self.engine.dispose()
+
+    def artifact(self, facts: deriv.DerivedModelFacts, **over: Any) -> uuid.UUID:
+        artifact_id = uuid.UUID(facts.artifact_id)
+        values = {
+            "id": artifact_id,
+            "status": "ready",
+            "license_accepted_at": datetime.now(UTC),
+            "weights_digest": facts.weights_digest,
+        }
+        values.update(over)
+        self.artifacts[artifact_id] = SimpleNamespace(**values)
+        return artifact_id
+
+    def count(self, orm: Any) -> int:
+        from sqlalchemy import func, select
+
+        return int(self.session.execute(select(func.count()).select_from(orm)).scalar() or 0)
+
+
+def _store_code(fn: Callable[[], Any]) -> str | None:
+    try:
+        fn()
+    except inputs_store.AutoInputsRecordError as exc:
+        return exc.code
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _ask(facts: deriv.DerivedModelFacts, **over: Any) -> dict[str, Any]:
+    values = {
+        "artifact_id": facts.artifact_id,
+        "weights_digest": facts.weights_digest[len("sha256:") :],
+        "split_manifest_id": str(MANIFEST),
+        "frozen_manifest_sha256": FROZEN,
+        "tokenizer_revision": "rev-1",
+    }
+    values.update(over)
+    return values
+
+
+def db_suite() -> None:
+    loaded = verify(build())
+    facts = deriv.derive_model_facts(loaded)
+    tokenizer = deriv.analysis_tokenizer(loaded)
+    lengths = [3 + (i * 7) % 40 for i in range(240)] + [1500, 1600]
+    with DbWorld() as w:
+        provider = inputs_store.RecordedAutoInputs(w.session, w.ctx)
+        empty = provider.auto_inputs(**_ask(facts))
+        check(
+            "D",
+            "nothing recorded: every input is None",
+            (empty.model, empty.hardware, empty.tokens) == (None, None, None),
+        )
+        # -- model facts
+        check(
+            "D",
+            "an unknown artifact: artifact_not_found",
+            _store_code(
+                lambda: inputs_store.record_model_facts(w.session, w.ctx, facts, actor=ACTOR)
+            )
+            == "artifact_not_found",
+        )
+        for label, over in (
+            ("not ready", {"status": "registered"}),
+            ("license not accepted", {"license_accepted_at": None}),
+            ("another digest", {"weights_digest": "sha256:" + "9" * 64}),
+        ):
+            w.artifact(facts, **over)
+            got = _store_code(
+                lambda: inputs_store.record_model_facts(w.session, w.ctx, facts, actor=ACTOR)
+            )
+            check(
+                "D",
+                f"artifact {label}: artifact_not_approved ({got})",
+                got == "artifact_not_approved",
+            )
+        w.artifact(facts)
+        for label, actor in (
+            ("not an actor", ("training-worker", "r")),
+            ("an empty actor id", inputs_store.RecordingActor("", "r")),
+            ("a 201-character actor id", inputs_store.RecordingActor("a" * 201, "r")),
+            ("an empty request id", inputs_store.RecordingActor("w", "")),
+            ("a non-string request id", inputs_store.RecordingActor("w", 1)),  # type: ignore[arg-type]
+        ):
+            got = _store_code(
+                lambda actor=actor: inputs_store.record_model_facts(
+                    w.session, w.ctx, facts, actor=actor
+                )
+            )
+            check("D", f"{label}: invalid_actor ({got})", got == "invalid_actor")
+        check(
+            "D",
+            "a 200-character actor id is accepted",
+            inputs_store._actor(inputs_store.RecordingActor("a" * 200, "r")).actor_id == "a" * 200,
+        )
+        row = inputs_store.record_model_facts(
+            w.session, w.ctx, facts, actor=ACTOR, now=lambda: datetime(2026, 12, 1, tzinfo=UTC)
+        )
+        check(
+            "D",
+            "the stored facts are the derived facts",
+            row.organization_id == ORG
+            and str(row.trainable_artifact_id) == facts.artifact_id
+            and row.weights_digest == facts.weights_digest
+            and row.parameter_count == facts.parameter_count
+            and row.max_context_tokens == facts.max_context_tokens
+            and row.method_support == list(facts.method_support)
+            and row.quantization_support == list(facts.quantization_support)
+            and row.supports_gradient_checkpointing is facts.supports_gradient_checkpointing
+            and row.tokenizer_json_sha256 == facts.tokenizer_json_sha256
+            and row.chat_template_sha256 == facts.chat_template_sha256
+            and row.source_files == [list(p) for p in facts.source_files]
+            and row.source_files_sha256 == facts.source_files_sha256
+            and row.derivation_version == "model_facts.v1"
+            and row.recorded_by == "training-worker",
+        )
+        check(
+            "D",
+            "one content-free audit row for the facts",
+            [a["action"] for a in w.audit] == ["auto_model_facts.record"]
+            and w.audit[0]["details"]
+            == {
+                "trainable_artifact_id": facts.artifact_id,
+                "derivation_version": "model_facts.v1",
+                "source_files_sha256": facts.source_files_sha256,
+            }
+            and w.audit[0]["actor_type"] == "worker"
+            and w.audit[0]["resource_type"] == "auto_model_facts"
+            and w.audit[0]["resource_id"] == str(row.id)
+            and w.audit[0]["organization_id"] == ORG
+            and w.audit[0]["request_id"] == "req-p2",
+        )
+        again = inputs_store.record_model_facts(w.session, w.ctx, facts, actor=ACTOR)
+        check(
+            "D",
+            "the same facts again: the same row, nothing written",
+            again.id == row.id
+            and w.count(inputs_store.AutoModelFactsRow) == 1
+            and len(w.audit) == 1,
+        )
+        changed = deriv.DerivedModelFacts(**{**facts.__dict__, "max_context_tokens": 8192})
+        check(
+            "D",
+            "other facts for the same artifact and digest: model_facts_conflict",
+            _store_code(
+                lambda: inputs_store.record_model_facts(w.session, w.ctx, changed, actor=ACTOR)
+            )
+            == "model_facts_conflict",
+        )
+        check(
+            "D",
+            "a malformed artifact id: artifact_not_found",
+            _store_code(
+                lambda: inputs_store.record_model_facts(
+                    w.session,
+                    w.ctx,
+                    deriv.DerivedModelFacts(**{**facts.__dict__, "artifact_id": "x"}),
+                    actor=ACTOR,
+                )
+            )
+            in ("artifact_not_found", "invalid_model_facts"),
+        )
+        got = provider.auto_inputs(**_ask(facts))
+        check(
+            "D",
+            "the provider returns the recorded facts as the engine's ModelFacts",
+            got.model is not None
+            and got.model.artifact_id == facts.artifact_id
+            and got.model.weights_digest == facts.weights_digest[len("sha256:") :]
+            and got.model.model_family == "llama"
+            and got.model.parameter_count == facts.parameter_count
+            and got.model.max_context_tokens == facts.max_context_tokens
+            and got.model.method_support == facts.method_support
+            and got.model.quantization_support == facts.quantization_support
+            and got.model.supports_gradient_checkpointing is True,
+        )
+        check(
+            "D", "every provider read is scoped to the caller's organization", set(w.orgs) == {ORG}
+        )
+        for label, over in (
+            ("another artifact", {"artifact_id": str(uuid.uuid4())}),
+            ("another digest", {"weights_digest": "8" * 64}),
+            ("a malformed artifact id", {"artifact_id": "nope"}),
+        ):
+            check(
+                "D",
+                f"facts asked for {label}: None",
+                provider.auto_inputs(**_ask(facts, **over)).model is None,
+            )
+        # -- token statistics
+        w.records = {f"d:{i}": _content(n, i) for i, n in enumerate(lengths)}
+        record = functools.partial(
+            inputs_store.record_token_statistics,
+            w.session,
+            w.ctx,
+            project_id=PROJECT,
+            split_manifest_id=MANIFEST,
+            tokenizer=tokenizer,
+            tokenizer_revision="rev-1",
+            actor=ACTOR,
+        )
+        check(
+            "D",
+            "an alias tokenizer: tokenizer_not_exact",
+            _store_code(lambda: record(train_records=w.records, tokenizer=object()))
+            == "tokenizer_not_exact",
+        )
+        for bad in ("", "r" * 201, 7):
+            check(
+                "D",
+                f"tokenizer revision {bad!r}: invalid_tokenizer_revision",
+                _store_code(lambda bad=bad: record(train_records=w.records, tokenizer_revision=bad))
+                == "invalid_tokenizer_revision",
+            )
+        check(
+            "D",
+            "a 200-character revision is accepted by the shape check",
+            _store_code(lambda: record(train_records={}, tokenizer_revision="r" * 200))
+            == "token_records_mismatch",
+        )
+        w.split_error = "manifest_not_locked"
+        check(
+            "D",
+            "the FTF-0519 read refuses: split_<code>",
+            _store_code(lambda: record(train_records=w.records)) == "split_manifest_not_locked",
+        )
+        w.split_error = None
+        first = sorted(w.records)[0]
+        for label, supplied in (
+            ("a record missing", {k: v for k, v in w.records.items() if k != first}),
+            ("an extra record", {**w.records, "x:1": _content(3, 999)}),
+            ("a changed record", {**w.records, first: _content(4, 12345)}),
+            ("a record with an extra key", {**w.records, first: {**w.records[first], "x": 1}}),
+            ("a record that is not a mapping", {**w.records, first: ["messages"]}),
+            (
+                "a record that is not JSON",
+                {**w.records, first: {"messages": {1, 2}, "metadata": {}}},
+            ),
+            ("not a mapping at all", list(w.records)),
+        ):
+            got = _store_code(lambda supplied=supplied: record(train_records=supplied))
+            check("D", f"{label}: token_records_mismatch ({got})", got == "token_records_mismatch")
+        saved_records = w.records
+        w.records = {}
+        check(
+            "D",
+            "no train record: token_records_mismatch",
+            _store_code(lambda: record(train_records={})) == "token_records_mismatch",
+        )
+        w.records = {"d:0": {"messages": [{"role": "user", "content": "plain"}], "metadata": {}}}
+        check(
+            "D",
+            "an analysis that refuses: token_analysis_failed",
+            _store_code(lambda: record(train_records=w.records)) == "token_analysis_failed",
+        )
+        w.records = saved_records
+        before = len(w.audit)
+        trow = record(train_records=w.records, now=lambda: datetime(2026, 12, 1, tzinfo=UTC))
+        report = analyze_for(tokenizer, w.records)
+        totals = sorted(c.total_token_count for c in report.conversations)
+        rank = lambda pct: totals[min(len(totals), max(1, -(-pct * len(totals) // 100))) - 1]  # noqa: E731
+        check(
+            "D",
+            "the stored statistics are the analyzer's own (count, p50, p95, max, per-bucket over)",
+            trow.record_count == len(lengths)
+            and trow.p50_tokens == rank(50)
+            and trow.p95_tokens == rank(95)
+            and trow.max_tokens == totals[-1]
+            and trow.records_over
+            == [sum(1 for t in totals if t > b) for b in (1024, 2048, 4096, 8192, 16384)]
+            and trow.project_id == PROJECT
+            and trow.split_manifest_id == MANIFEST
+            and trow.frozen_manifest_sha256 == FROZEN
+            and trow.tokenizer_revision == "rev-1"
+            and trow.tokenizer_json_sha256 == facts.tokenizer_json_sha256
+            and trow.chat_template_sha256 == facts.chat_template_sha256
+            and trow.organization_id == ORG
+            and trow.report_sha256
+            == hashlib.sha256(
+                json.dumps(
+                    {
+                        "totals": totals,
+                        "tokenizer_json_sha256": facts.tokenizer_json_sha256,
+                        "chat_template_sha256": facts.chat_template_sha256,
+                        "frozen_manifest_sha256": FROZEN,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest(),
+        )
+        check(
+            "D",
+            "one content-free audit row for the statistics",
+            len(w.audit) == before + 1
+            and w.audit[-1]["action"] == "auto_token_statistics.record"
+            and w.audit[-1]["details"]
+            == {
+                "split_manifest_id": str(MANIFEST),
+                "record_count": len(lengths),
+                "report_sha256": trow.report_sha256,
+            },
+        )
+        check(
+            "D",
+            "the same records again: the same row",
+            record(train_records=w.records).id == trow.id
+            and w.count(inputs_store.AutoTokenStatisticsRow) == 1,
+        )
+        w.records = {**w.records, first: _content(2, 777)}
+        check(
+            "D",
+            "other contents measured for the same manifest and tokenizer: token_statistics_conflict",
+            _store_code(lambda: record(train_records=w.records)) == "token_statistics_conflict",
+        )
+        w.records = saved_records
+        got = provider.auto_inputs(**_ask(facts))
+        check(
+            "D",
+            "the provider returns the recorded statistics",
+            got.tokens is not None
+            and got.tokens.record_count == trow.record_count
+            and got.tokens.p95_tokens == trow.p95_tokens
+            and got.tokens.max_tokens == trow.max_tokens
+            and got.tokens.records_over == tuple(trow.records_over)
+            and got.tokens.frozen_manifest_sha256 == FROZEN
+            and got.tokens.tokenizer_revision == "rev-1"
+            and got.tokens.tokenizer_json_sha256 == facts.tokenizer_json_sha256
+            and got.tokens.chat_template_sha256 == facts.chat_template_sha256,
+        )
+        for label, over in (
+            ("another manifest", {"split_manifest_id": str(uuid.uuid4())}),
+            ("a malformed manifest id", {"split_manifest_id": "nope"}),
+            ("another frozen hash", {"frozen_manifest_sha256": "e" * 64}),
+            ("another tokenizer revision", {"tokenizer_revision": "rev-2"}),
+        ):
+            got = provider.auto_inputs(**_ask(facts, **over))
+            check(
+                "D",
+                f"statistics asked for {label}: None",
+                got.model is not None and got.tokens is None,
+            )
+        other_tok = deriv.DerivedModelFacts(
+            **{
+                **facts.__dict__,
+                "artifact_id": str(uuid.uuid4()),
+                "tokenizer_json_sha256": "7" * 64,
+            }
+        )
+        other_tpl = deriv.DerivedModelFacts(
+            **{**facts.__dict__, "artifact_id": str(uuid.uuid4()), "chat_template_sha256": "6" * 64}
+        )
+        for label, other in (("tokenizer", other_tok), ("chat template", other_tpl)):
+            w.artifact(other)
+            inputs_store.record_model_facts(w.session, w.ctx, other, actor=ACTOR)
+            got = provider.auto_inputs(**_ask(other))
+            check(
+                "D",
+                f"facts of an artifact with another {label}: its statistics are None",
+                got.model is not None and got.tokens is None,
+            )
+        # -- hardware profiles
+        for label, result, worker, code in (
+            ("not a result", {"status": "SUPPORTED"}, "w", "invalid_hardware_profile"),
+            ("an empty worker id", supported_profile(), "", "invalid_worker_id"),
+            ("a 201-character worker id", supported_profile(), "w" * 201, "invalid_worker_id"),
+            ("a worker id with a newline", supported_profile(), "w\n1", "invalid_worker_id"),
+            ("a non-string worker id", supported_profile(), 5, "invalid_worker_id"),
+        ):
+            got = _store_code(
+                lambda result=result, worker=worker: inputs_store.record_hardware_profile(
+                    w.session, w.ctx, result=result, worker_id=worker, actor=ACTOR
+                )
+            )
+            check("D", f"profile {label}: {code} ({got})", got == code)
+        odd = SupportedNvidiaProfile(
+            **{**supported_profile().__dict__, "qualified_device_indices": [0]}
+        )
+        check(
+            "D",
+            "a profile that does not round-trip exactly: invalid_hardware_profile",
+            _store_code(
+                lambda: inputs_store.record_hardware_profile(
+                    w.session, w.ctx, result=odd, worker_id="w", actor=ACTOR
+                )
+            )
+            == "invalid_hardware_profile",
+        )
+        check(
+            "D", "no profile: hardware None", provider.auto_inputs(**_ask(facts)).hardware is None
+        )
+        t0 = datetime(2026, 12, 1, 8, tzinfo=UTC)
+        hw = inputs_store.record_hardware_profile(
+            w.session,
+            w.ctx,
+            result=supported_profile(),
+            worker_id="w" * 200,
+            actor=ACTOR,
+            now=lambda: t0,
+        )
+        check(
+            "D",
+            "a SUPPORTED profile is stored with its worker, time, expiry and digest",
+            hw.status == "SUPPORTED"
+            and hw.failed_probe is None
+            and hw.worker_id == "w" * 200
+            and hw.organization_id == ORG
+            and hw.recorded_at == t0
+            and hw.expires_at == t0 + inputs_store.HARDWARE_PROFILE_TTL
+            and hw.profile_json == supported_profile().to_dict()
+            and hw.profile_sha256
+            == hashlib.sha256(
+                json.dumps(
+                    supported_profile().to_dict(), sort_keys=True, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+            and hw.recorded_by == "training-worker",
+        )
+        check(
+            "D",
+            "its audit row is content-free",
+            w.audit[-1]["action"] == "worker_hardware_profile.record"
+            and w.audit[-1]["details"]
+            == {"status": "SUPPORTED", "blocked": False, "profile_sha256": hw.profile_sha256},
+        )
+
+        def at(moment: datetime) -> Any:
+            return (
+                inputs_store.RecordedAutoInputs(w.session, w.ctx, now=lambda: moment)
+                .auto_inputs(**_ask(facts))
+                .hardware
+            )
+
+        expiry = t0 + inputs_store.HARDWARE_PROFILE_TTL
+        check(
+            "D",
+            "before expiry: the SUPPORTED profile",
+            at(expiry - timedelta(seconds=1)) == supported_profile(),
+        )
+        check("D", "at expiry: None", at(expiry) is None)
+        check("D", "after expiry: None", at(expiry + timedelta(hours=1)) is None)
+        t1 = t0 + timedelta(hours=1)
+        blocked = inputs_store.record_hardware_profile(
+            w.session, w.ctx, result=blocked_profile(), worker_id="w2", actor=ACTOR, now=lambda: t1
+        )
+        check(
+            "D",
+            "a BLOCKED profile stores its failed probe",
+            blocked.status == "BLOCKED" and blocked.failed_probe == "nvidia_smi",
+        )
+        check("D", "its audit row says blocked", w.audit[-1]["details"]["blocked"] is True)
+        check(
+            "D",
+            "the latest profile wins: BLOCKED",
+            at(t1 + timedelta(minutes=1)) == blocked_profile(),
+        )
+        t2 = t1 + timedelta(hours=1)
+        inputs_store.record_hardware_profile(
+            w.session,
+            w.ctx,
+            result=supported_profile(40960),
+            worker_id="w3",
+            actor=ACTOR,
+            now=lambda: t2,
+        )
+        check(
+            "D",
+            "a newer SUPPORTED profile wins again",
+            at(t2 + timedelta(minutes=1)) == supported_profile(40960),
+        )
+        t3 = t2 + timedelta(hours=1)
+        tie = inputs_store.record_hardware_profile(
+            w.session, w.ctx, result=blocked_profile(), worker_id="w4", actor=ACTOR, now=lambda: t3
+        )
+        late = inputs_store.record_hardware_profile(
+            w.session,
+            w.ctx,
+            result=supported_profile(20480),
+            worker_id="w5",
+            actor=ACTOR,
+            now=lambda: t3,
+        )
+        newest = max((tie, late), key=lambda r: str(r.id))
+        want = supported_profile(20480) if newest is late else blocked_profile()
+        check(
+            "D",
+            "two profiles at the same instant: the larger id is the latest (deterministic)",
+            at(t3 + timedelta(minutes=1)) == want,
+        )
+        t4 = t3 + timedelta(hours=1)
+        broken = inputs_store.record_hardware_profile(
+            w.session,
+            w.ctx,
+            result=supported_profile(),
+            worker_id="w6",
+            actor=ACTOR,
+            now=lambda: t4,
+        )
+        broken.profile_json = {"status": "SUPPORTED"}
+        w.session.flush()
+        check(
+            "D",
+            "a stored profile that no longer parses: None",
+            at(t4 + timedelta(minutes=1)) is None,
+        )
+        broken.profile_json = blocked_profile().to_dict()
+        w.session.flush()
+        check(
+            "D",
+            "a stored profile whose status differs from its row: None",
+            at(t4 + timedelta(minutes=1)) is None,
+        )
+        trow.records_over = {"x": 1}
+        w.session.flush()
+        check(
+            "D",
+            "stored over-length counts that are not a list are not trusted",
+            provider.auto_inputs(**_ask(facts)).tokens.records_over == (),
+        )
+
+
+def analyze_for(tokenizer: Any, records: dict[str, dict[str, Any]]) -> Any:
+    from workers.data.tokenization_analysis import analyze_tokenization
+
+    ordered = [{"content": records[k]} for k in sorted(records)]
+    return analyze_tokenization(ordered, tokenizer=tokenizer, max_sequence_length=2**31 - 1)
+
+
+# ---------------------------------------------------------------------------------------------
 # C: the worker CLI refuses usage errors before any probe or database call
 # ---------------------------------------------------------------------------------------------
 
@@ -666,6 +1301,380 @@ def cli_suite() -> None:
         f"validate-environment --record-organization-id without a worker identity: exit 2 before probing ({got.returncode})",
         got.returncode == 2 and "SOVRA_TRAINING_WORKER_ID" in got.stderr and got.stdout == "",
     )
+
+
+def cli_inprocess_suite() -> None:
+    """The recording branches of the worker entry, in process, with the database step replaced by a
+    recorder (the PostgreSQL proof runs the real one as a subprocess)."""
+    import contextlib
+    import io
+
+    import test_ftf_0705 as t5
+    from workers.training import __main__ as entry
+    from workers.training import auto_input_recording as recording
+    from workers.training.auto_input_derivation import AutoInputDerivationError
+
+    names = (
+        "session_factory_from_environment",
+        "record_hardware_profile_result",
+        "record_artifact_inputs",
+    )
+    saved = {n: getattr(recording, n) for n in names}
+    calls: list[dict[str, Any]] = []
+
+    def run(
+        argv: list[str], env: dict[str, str], host: Any = None
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = entry.main(argv, env, host)
+        text = out.getvalue().strip()
+        return rc, (json.loads(text) if text.startswith("{") else None), err.getvalue()
+
+    org = str(ORG)
+    validate = [
+        "validate-environment",
+        "--min-gpu-vram-gb",
+        "16",
+        "--precision",
+        "bf16",
+        "--min-free-storage-gb",
+        "1",
+        "--work-dir",
+        "/work",
+    ]
+    try:
+        recording.session_factory_from_environment = lambda env: (
+            "factory",
+            env.get("SOVRA_DATABASE_URL"),
+        )
+
+        def record_hw(
+            factory: Any, organization_id: Any, result: Any, *, worker_id: str, request_id: str
+        ) -> uuid.UUID:
+            calls.append(
+                {
+                    "factory": factory,
+                    "org": organization_id,
+                    "result": result,
+                    "worker": worker_id,
+                    "request": request_id,
+                }
+            )
+            return uuid.UUID(int=7)
+
+        recording.record_hardware_profile_result = record_hw
+        rc, printed, _ = run(
+            [*validate, "--record-organization-id", org],
+            {"SOVRA_TRAINING_WORKER_ID": "w-1", "SOVRA_DATABASE_URL": "db"},
+            t5.Host(),
+        )
+        status = (printed or {}).get("status")
+        check(
+            "C",
+            f"validate-environment --record-organization-id: exit code follows the result ({rc} {status})",
+            rc == {"SUPPORTED": 0, "BLOCKED": 3}.get(status),
+        )
+        check(
+            "C",
+            "the printed result is the recorded one, with the recorded profile id",
+            printed is not None
+            and printed.get("recorded_profile_id") == str(uuid.UUID(int=7))
+            and len(calls) == 1
+            and calls[0]["result"].to_dict()
+            == {k: v for k, v in printed.items() if k != "recorded_profile_id"},
+        )
+        check(
+            "C",
+            "recorded for that organization, by this worker, through the environment's database",
+            calls[0]["org"] == ORG
+            and calls[0]["worker"] == "w-1"
+            and calls[0]["factory"] == ("factory", "db")
+            and calls[0]["request"].startswith("validate-environment-"),
+        )
+        rc, printed, _ = run(validate, {"SOVRA_TRAINING_WORKER_ID": "w-1"}, t5.Host())
+        check(
+            "C",
+            "without the flag nothing is recorded and the output is unchanged",
+            len(calls) == 1 and printed is not None and "recorded_profile_id" not in printed,
+        )
+        rc, printed, _ = run(
+            [*validate, "--record-organization-id", org.upper()],
+            {"SOVRA_TRAINING_WORKER_ID": "w"},
+            t5.Host(),
+        )
+        check("C", f"a non-canonical organization id: exit 2 ({rc})", rc == 2 and len(calls) == 1)
+        recording.session_factory_from_environment = saved["session_factory_from_environment"]
+        rc, printed, err = run(
+            [*validate, "--record-organization-id", org],
+            {"SOVRA_TRAINING_WORKER_ID": "w-1"},
+            t5.Host(),
+        )
+        check(
+            "C",
+            f"recording with no database URL: exit 2 ({rc} {err[-120:]})",
+            rc == 2 and "SOVRA_DATABASE_URL" in err and len(calls) == 1,
+        )
+        recording.session_factory_from_environment = lambda env: (
+            "factory",
+            env.get("SOVRA_DATABASE_URL"),
+        )
+
+        # record-auto-inputs
+        work = tempfile.mkdtemp(prefix="ftf0702p2-cli-")
+        lines = [
+            {"record_id": "d:0", "messages": [{"role": "user", "content": "a"}], "metadata": {}},
+            {
+                "record_id": "d:1",
+                "messages": [{"role": "user", "content": "b"}],
+                "metadata": {"k": 1},
+            },
+        ]
+        jsonl = Path(work) / "train.jsonl"
+        jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n\n")
+        ids = {k: str(uuid.uuid4()) for k in ("project", "artifact", "manifest")}
+        argv = [
+            "record-auto-inputs",
+            "--organization-id",
+            org,
+            "--project-id",
+            ids["project"],
+            "--artifact-id",
+            ids["artifact"],
+            "--split-manifest-id",
+            ids["manifest"],
+            "--train-records",
+            str(jsonl),
+            "--artifact-bucket",
+            "sovra-models",
+            "--tenant-key-prefix",
+            "org-7",
+            "--work-dir",
+            work,
+        ]
+        env = {
+            "SOVRA_DATABASE_URL": "db",
+            "SOVRA_STORAGE_S3_SCHEME": "https",
+            "SOVRA_STORAGE_S3_HOST": "s3.internal",
+            "SOVRA_STORAGE_S3_PORT": "9000",
+            "SOVRA_STORAGE_S3_REGION": "eu-1",
+            "SOVRA_STORAGE_S3_ACCESS_KEY": "ak",
+            "SOVRA_STORAGE_S3_SECRET_KEY": "sk",
+        }
+        seen: list[dict[str, Any]] = []
+        outcome: list[Any] = [recording.RecordedArtifactInputs(uuid.UUID(int=1), uuid.UUID(int=2))]
+
+        def record_artifact(factory: Any, organization_id: Any, **kwargs: Any) -> Any:
+            seen.append({"factory": factory, "org": organization_id, **kwargs})
+            if isinstance(outcome[0], Exception):
+                raise outcome[0]
+            return outcome[0]
+
+        recording.record_artifact_inputs = record_artifact
+        rc, printed, err = run(argv, env)
+        check(
+            "C",
+            f"record-auto-inputs: exit 0 and the recorded row ids ({rc} {printed} {err[-200:]})",
+            rc == 0
+            and printed
+            == {
+                "status": "RECORDED",
+                "model_facts_id": str(uuid.UUID(int=1)),
+                "token_statistics_id": str(uuid.UUID(int=2)),
+            },
+        )
+        got = seen[0] if seen else {}
+        conn = got.get("connection")
+        check(
+            "C",
+            "the ids, records, work directory and object-store connection reach the recorder exactly",
+            got.get("org") == ORG
+            and got.get("factory") == ("factory", "db")
+            and got.get("project_id") == uuid.UUID(ids["project"])
+            and got.get("artifact_id") == uuid.UUID(ids["artifact"])
+            and got.get("split_manifest_id") == uuid.UUID(ids["manifest"])
+            and got.get("train_records")
+            == {
+                x["record_id"]: {"messages": x["messages"], "metadata": x["metadata"]}
+                for x in lines
+            }
+            and got.get("work_dir") == Path(work)
+            and str(got.get("request_id", "")).startswith("record-auto-inputs-")
+            and conn is not None
+            and (conn.endpoint.scheme, conn.endpoint.host, conn.endpoint.port, conn.endpoint.region)
+            == ("https", "s3.internal", 9000, "eu-1")
+            and (conn.credentials.access_key, conn.credentials.secret_key) == ("ak", "sk")
+            and (conn.expected_bucket, conn.tenant_key_prefix) == ("sovra-models", "org-7"),
+        )
+        rc, printed, _ = run(
+            [a if a != work else "" for a in argv[:-2]], {**env, "SOVRA_TRAINING_WORK_DIR": work}
+        )
+        check("C", f"the work directory may come from SOVRA_TRAINING_WORK_DIR ({rc})", rc == 0)
+        for error in (
+            inputs_store.AutoInputsRecordError("artifact_not_found"),
+            AutoInputDerivationError("context_limit_unknown"),
+            bal.BaseArtifactLoadError("digest_mismatch", "x"),
+        ):
+            outcome[0] = error
+            rc, printed, _ = run(argv, env)
+            check(
+                "C",
+                f"a typed refusal ({error.code}): exit 3 with the code ({rc} {printed})",
+                rc == 3 and printed == {"status": "REFUSED", "code": error.code},
+            )
+        outcome[0] = recording.RecordedArtifactInputs(uuid.UUID(int=1), uuid.UUID(int=2))
+        before = len(seen)
+        for label, edit_env, text in (
+            ("a non-numeric S3 port", {"SOVRA_STORAGE_S3_PORT": "x"}, None),
+            ("an empty S3 host", {"SOVRA_STORAGE_S3_HOST": " "}, None),
+            (
+                "a duplicate record id",
+                {},
+                json.dumps(lines[0]) + "\n" + json.dumps(lines[0]) + "\n",
+            ),
+            ("a non-string record id", {}, json.dumps({**lines[0], "record_id": 1}) + "\n"),
+            ("a line that is not an object", {}, "[1]\n"),
+            ("a line with an extra key", {}, json.dumps({**lines[0], "x": 1}) + "\n"),
+            ("a line that is not JSON", {}, "{\n"),
+        ):
+            if text is not None:
+                jsonl.write_text(text)
+            rc, printed, err = run(argv, {**env, **edit_env})
+            check(
+                "C",
+                f"record-auto-inputs, {label}: exit 2 before any recording ({rc})",
+                rc == 2 and "USAGE_ERROR" in err and len(seen) == before,
+            )
+            jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+        for flag in ("--project-id", "--artifact-id", "--split-manifest-id"):
+            bad = list(argv)
+            bad[bad.index(flag) + 1] = bad[bad.index(flag) + 1].upper()
+            rc, printed, err = run(bad, env)
+            check("C", f"a non-canonical {flag}: exit 2 ({rc})", rc == 2 and len(seen) == before)
+        recording.session_factory_from_environment = saved["session_factory_from_environment"]
+        rc, printed, err = run(argv, {k: v for k, v in env.items() if k != "SOVRA_DATABASE_URL"})
+        check(
+            "C",
+            f"no database URL: exit 2 ({rc})",
+            rc == 2 and "SOVRA_DATABASE_URL" in err and len(seen) == before,
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(recording, name, value)
+
+
+def impact_suite() -> None:
+    """Section 15.2 on the real router + store (the FTF-0702 SQLite world): the truncation
+    refusal's 409 carries the impact; every other AUTO refusal stays exactly `{detail}`."""
+    os.environ["FTF_0702_NO_MAIN"] = "1"
+    import test_ftf_0702 as t2
+
+    p2 = t2.p2
+    saved = t2.routes.tenant_scoped_session_for, p2.create_engine
+    saved_guard = inputs_store.execute_tenant_scoped
+    p2.create_engine = t2._threadsafe_sqlite
+    try:
+        with p2.sqlite_world() as world:
+            inputs_store.Base.metadata.create_all(
+                world.session.get_bind(),
+                tables=[
+                    inputs_store.AutoModelFactsRow.__table__,
+                    inputs_store.AutoTokenStatisticsRow.__table__,
+                    inputs_store.WorkerHardwareProfileRow.__table__,
+                ],
+            )
+            inputs_store.execute_tenant_scoped = p2.passthrough
+            world.roles[0].record_count = 1200
+            stats = t2.tokens_for([100] * 1150 + [1500] * 50, frozen_manifest_sha256=p2.SHA_FROZEN)
+            model = t2.model(artifact_id=str(world.artifact.id), weights_digest=p2.WEIGHTS)
+            path = (
+                f"/api/v1/organizations/{p2.ORG1}/projects/{world.project_id}/training/experiments"
+            )
+
+            def post(hardware: Any, key: str, **over: Any) -> Any:
+                client = t2._client(
+                    world, t2.Captured(t2.engine.AutoInputs(model, hardware, stats))
+                )
+                body = {
+                    "name": "auto-i",
+                    "idempotency_key": key,
+                    "config": t2.auto_body(world, **over),
+                }
+                return client.post(path, json=body)
+
+            got = post(t2.A100_80GB, "i-1")
+            check(
+                "I",
+                f"records over the p95 bucket: 409 with the Section 15.2 impact ({got.status_code} {got.text[:200]})",
+                got.status_code == 409
+                and got.json()
+                == {
+                    "detail": "auto_sequence_length_decision_required",
+                    "impact": {
+                        "selected_max_seq_length": 1024,
+                        "records_over": 50,
+                        "max_tokens": 1500,
+                        "model_max_context_tokens": 4096,
+                        "fit_longest_max_seq_length": 2048,
+                    },
+                },
+            )
+            got = post(t2.GPU_4GB, "i-2", sequence_length_policy="fit_longest")
+            check(
+                "I",
+                f"another AUTO refusal that carries an impact internally stays {{detail}} ({got.text[:120]})",
+                got.status_code == 409 and got.json() == {"detail": "auto_insufficient_gpu_memory"},
+            )
+            got = post(None, "i-3")
+            check(
+                "I",
+                "a missing profile: exactly {detail}",
+                got.status_code == 409
+                and got.json() == {"detail": "auto_hardware_profile_unavailable"},
+            )
+            got = t2._client(world, None).post(
+                path,
+                json={"name": "auto-d", "idempotency_key": "i-4", "config": t2.auto_body(world)},
+            )
+            check(
+                "I",
+                "the production default provider (nothing recorded) names the facts",
+                got.status_code == 409 and got.json() == {"detail": "auto_model_facts_unavailable"},
+            )
+            err = inputs_store_error_with_impact()
+            check("I", "a store error without an impact has impact None", err is None)
+    finally:
+        t2.routes.tenant_scoped_session_for, p2.create_engine = saved
+        inputs_store.execute_tenant_scoped = saved_guard
+
+
+def inputs_store_error_with_impact() -> Any:
+    from app.training.training_experiment_store import TrainingExperimentError
+
+    return TrainingExperimentError("not_found").impact
+
+
+def regression_0706_suite() -> None:
+    """Law 15: this slice changed `base_artifact_loading.py` (the job checks became optional for
+    `verify_base_artifact`), so the FTF-0706 proof runs here unchanged as a regression: CI runs only
+    the proofs a change touches, and its mutants must be killed by this file too."""
+    import logging
+
+    logging.disable(logging.CRITICAL)
+    before = len(t6.FAILURES)
+    for suite in (
+        t6.acceptance_suite,
+        t6.hardening_suite,
+        t6.record_suite,
+        t6.remote_code_suite,
+        t6.consistency_suite,
+        t6.fail_closed_suite,
+        t6.workspace_suite,
+    ):
+        suite()
+    logging.disable(logging.NOTSET)
+    failed = t6.FAILURES[before:]
+    check("R", f"the FTF-0706 proof passes unchanged ({failed[:3]})", failed == [])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -845,7 +1854,11 @@ def main() -> int:
     tokenizer_suite()
     hardware_suite()
     store_suite()
+    db_suite()
     cli_suite()
+    cli_inprocess_suite()
+    impact_suite()
+    regression_0706_suite()
     wiring_suite()
     fault_suite()
     if FAILURES:
