@@ -3254,7 +3254,7 @@ def test_f1_unenumerable_descriptors_refuse_the_run() -> None:
     def no_dup(_fd: int) -> int:
         raise OSError(24, "Too many open files")
 
-    os.dup = no_dup  # type: ignore[assignment]
+    os.dup = no_dup
     try:
         got = _code(bridge._connected_non_local_sockets)
     finally:
@@ -3423,7 +3423,7 @@ def test_f1_scan_exemption_is_cleared_and_per_thread() -> None:
     def no_dup(_fd: int) -> int:
         raise OSError(24, "Too many open files")
 
-    os.dup = no_dup  # type: ignore[assignment]
+    os.dup = no_dup
     try:
         failed = _code(bridge._connected_non_local_sockets)
     finally:
