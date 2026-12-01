@@ -482,6 +482,23 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
             endpoints.append(endpoint)
         surfaces[surface] = tuple(sorted(endpoints, key=lambda e: e.name))
 
+    # The telemetry collector accepts only FTF-0903 events. If its destination were
+    # also declared on another surface, a raw POST through that surface would reach
+    # the same collector (FTF-H027-P1 L2 round 1), so it is exclusive to telemetry.
+    # Compared by port and address range, never by spelling: a DNS name, an IP
+    # literal and an alias in a wider network can all reach the same collector.
+    other_surfaces = dict(surfaces)
+    del other_surfaces["telemetry"]
+    others = [e for endpoints_on_surface in other_surfaces.values() for e in endpoints_on_surface]
+    for collector in surfaces["telemetry"]:
+        if any(
+            e.port == collector.port
+            and e.network.version == collector.network.version
+            and e.network.overlaps(collector.network)
+            for e in others
+        ):
+            raise _manifest_error("a telemetry collector is also declared on another surface")
+
     ordered_exclusions = tuple(sorted(exclusions))
     frozen_surfaces = MappingProxyType(surfaces)
     digest = hashlib.sha256(
@@ -492,15 +509,33 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     )
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """`yaml.SafeLoader` that refuses a repeated mapping key. Plain `safe_load`
+    silently keeps the last one, so a second `profile:` or `judge:` line could
+    lower the floor or add an endpoint that a reader of the file never sees."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught too.
+        self.flatten_mapping(node)
+        keys = [self.construct_object(key_node) for key_node, _ in node.value]
+        try:
+            unique = set(keys)
+        except TypeError as exc:  # an unhashable key (a YAML list or mapping used as a key)
+            raise _manifest_error("boundary manifest has an unhashable key") from exc
+        if len(unique) != len(keys):
+            raise _manifest_error("boundary manifest repeats a key")
+        return super().construct_mapping(node, True)  # deep: nested values built now
+
+
 def load_private_boundary(path: str | Path) -> PrivateBoundary:
-    """Read and validate a boundary file with `yaml.safe_load` only."""
+    """Read and validate a boundary file with a SafeLoader that refuses repeated keys."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise _manifest_error("boundary manifest cannot be read") from exc
     try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        document = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 -- SafeLoader subclass
+    except (yaml.YAMLError, RecursionError) as exc:
         raise _manifest_error("boundary manifest is not valid YAML") from exc
     return parse_private_boundary(document)
 
