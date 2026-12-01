@@ -1,6 +1,6 @@
 # Security architecture (FTF-1803)
 
-Status of this document: written against `main` at the merge base of PR #1155 (2026-12-01).
+Status of this document: written against `main` at f897b2e4 (2026-12-01; round 2 of FTF-1803).
 It describes what the code on `main` does, not what the Release 1 specification asks for. Every
 control below names the file and symbol that implements it and the test that proves it. The test
 `tests/documentation/test_ftf_1803.py` parses the control map at the end of this page and fails
@@ -59,8 +59,8 @@ or `not-built` is open in a running deployment today; section 5 carries it as a 
 | T04 | A third-party site makes the browser send a state-changing request (CSRF) | TB1 | C-CSRF-01 |
 | T05 | A secret (API key, token) is stored in plain text, logged or written to audit | TB2, TB7 | C-SEC-01, C-LOG-01, C-AUD-01, C-SCAN-01 |
 | T06 | A server-side request reaches cloud metadata, a private address or a rebound DNS name (SSRF) | TB5 | C-OUT-01 |
-| T07 | A private project's data or prompts reach a managed or external model or judge | TB4, TB10 | C-PROF-01, C-PROF-02, C-PROF-03 |
-| T08 | A training or evaluation pod opens a connection outside the allowed set | TB6, TB10 | C-NET-01, C-PROV-01 |
+| T07 | A private project's data or prompts reach a managed or external model or judge | TB4, TB10 | C-PROF-01, C-PROF-02, C-PROF-03, C-EVAL-01 |
+| T08 | A training or evaluation pod opens a connection outside the allowed set | TB6, TB10 | C-NET-01, C-PROV-01, C-EVAL-01 |
 | T09 | Prompt or record content leaks into telemetry, logs or workflow history | TB7 | C-TEL-01, C-LOG-01, C-PRIV-01 |
 | T10 | A zero-egress claim is made without evidence, or from stale or forged evidence | TB10 | C-EGR-01, C-EGR-02 |
 | T11 | Two jobs, or two tenants, hold the same GPU at once | TB6 | C-GPU-01 |
@@ -91,13 +91,14 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-AUD-01 Audit events with detail redaction | certified | live | `apps/api/app/auth/audit_event_writer.py` :: `write_audit_event` |
 | C-OUT-01 Shared outbound URL and credential guard | certified | live | `packages/security/outbound_guard.py` :: `guarded_fetch` |
 | C-PROF-01 Project security profile selection | certified | live | `apps/api/app/services/project_security_profile.py` :: `enforce_security_profile_selection` |
-| C-PROF-02 Effect-level profile enforcement | certified | operator-cli | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
+| C-PROF-02 Effect-level profile enforcement | certified | live (storage path, opt-in) | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
 | C-PROF-03 External provider and judge denial | certified | operator-cli | `packages/security/external_provider_denial.py` :: `authorize_external_provider` |
 | C-NET-01 Network-policy templates | certified | library-only | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
 | C-TEL-01 Content-free telemetry | certified | library-only | `packages/security/content_free_telemetry.py` :: `emit_event` |
 | C-EGR-01 Canary secrets and egress verification | certified | library-only | `packages/security/egress_capture_verification.py` :: `verify_egress` |
-| C-EGR-02 Zero-egress qualification report | provisional | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
-| C-PRIV-01 Declared private boundary and metadata-only workflow history | certified | library-only | `packages/security/privacy_boundary.py` :: `load_private_boundary` |
+| C-EGR-02 Zero-egress qualification report | certified | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
+| C-PRIV-01 Declared private boundary and metadata-only workflow history | certified | live (storage path, opt-in) | `packages/security/privacy_boundary.py` :: `load_private_boundary` |
+| C-EVAL-01 Inspect runtime network guard and model-request screen | certified | library-only | `workers/evaluation/adapters/inspect_adapter/runtime_bridge.py` :: `run_suite_through_runtime` |
 | C-MOD-01 Authorized catalog and revocation | certified | live | `packages/litellm_client/access_guard.py` :: `require_model_access` |
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
@@ -122,19 +123,22 @@ current behavior.
 | ID | Risk | Basis | Control | Owner task |
 |---|---|---|---|---|
 | R01 | CSRF: the CSRF check is built and tested but no `/api/v1` route uses it. The only mitigation in the running app is the `Secure`, `HttpOnly`, `SameSite=Lax` session cookie set by `build_oidc_login_router`, which stops cross-site POST from carrying the cookie on current browsers but is not a token check. | by-construction | C-CSRF-01 | FTF-1503 follow-up wiring |
-| R02 | Effect-level profile enforcement, and external provider and judge denial, run only inside the zero-egress qualification command (and inside `propose_split_manifest`, which nothing calls yet); and content-free telemetry and the private boundary have no live caller. A private project's protection today rests on the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not on per-effect checks for every surface. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4, FTF-R012 |
-| R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
-| R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Its L2 certification is pending (PR #1154). | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
-| R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). | tested | C-GPU-01 | FTF-0802, FTF-0803 |
-| R06 | Provisioning security policies are merged but not yet independently reviewed. | by-construction | C-PROV-01 | FTF-0805 |
+| R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen, the zero-egress judge policy and the split-leakage engine call `enforce_effect` but have no live entry point; content-free telemetry and the workflow payload policy have no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
+| R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. Pinned by `tests/integration/test_ftf_0902_network_policy_enforcement.py` and `tests/integration/test_ftf_0805_provisioning_security.py`. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
+| R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Follow-up FTF-0909-F1 residuals: the evidence digest is a self-digest, so a writer with access to the evidence directory can rewrite evidence and digest together; a `qualified` verdict is unreachable today because five probes are hard-coded as not runnable (cloud node, GPU node, owner gateway key, Temporal history, the FTF-H027-P3 cluster tests). Pinned by `tests/tasks/test_ftf_0909.py`. | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
+| R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py`. | tested | C-GPU-01 | FTF-0802, FTF-0803 |
+| R06 | Provisioning security policies are not certified on main yet (round 2 merged in PR #1156; certification recorded by tracker PR #1160). | by-construction | C-PROV-01 | FTF-0805 |
 | R07 | Review identity and queue integrity are proven against a real Argilla server in CI, but no API route exposes review yet, and no export exists, so export integrity is unproven. | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
 | R08 | No container image scan, SBOM or artifact signing exists, so a vulnerable base image or a swapped artifact is not detected before release. | by-construction | C-SCAN-03 | FTF-1507, FTF-1508, FTF-1509 |
-| R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; but the read-side key validator has no live caller, and there is no cache or model-serving path to test yet. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
+| R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; but the read-side key validator has no live caller, and there is no cache or model-serving path to test yet. Pinned by `tests/security/tenant_isolation_suite.py`. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
 | R10 | The in-memory session revocation and refresh-token stores are per process; a multi-instance deployment does not share revocations. | by-construction | C-AUTH-01 | FTF-1812 |
 | R11 | There is no dedicated injection suite. SQL tenant context uses a parameterized `set_config` call and SQLAlchemy bound parameters, but no test fuzzes routes for injection. | by-construction | C-INJ-01 | FTF-1502, FTF-R012 |
 | R12 | Route attestation and catalog revocation are certified, but attestation is not on a live request path; a substituted route is detected only where a caller runs `attest_route`. | by-construction | C-MOD-02 | FTF-H024 |
 | R13 | The untrusted-source boundary scan is certified but no route or worker entry point runs it, so a repository acquired today is not scanned by it. | by-construction | C-SRC-01 | FTF-04A08 follow-up wiring |
 | R14 | The API's OIDC client secret and session-signing key come from plain environment variables, not from OpenBao (the `*_secret_ref` settings are validated but not resolved), so they sit in the deployment's environment and a process dump or misconfigured env export exposes them. | by-construction | C-SEC-01 | FTF-0202 follow-up wiring |
+| R15 | The private boundary is opt-in: with `SOVRA_PRIVATE_BOUNDARY` unset, the storage client takes its old path with no boundary, and a deployment that forgets the variable runs without the boundary. Only object storage is routed through it. Pinned by `tests/tasks/test_ftf_h027_p4a.py` (the unset case is the old path byte-for-byte). | tested | C-PRIV-01, C-PROF-02 | FTF-H027-P4b |
+| R16 | The Inspect runtime network guard counts connected sockets by walking garbage-collector objects; on Python 3.11 a socket can be missed that way (found 2026-12-01). The fix, scanning OS descriptors, is open in PR #1159 and is not on main. | by-construction | C-EVAL-01 | FTF-R004-P3-F1 |
+| R17 | The Inspect runtime guard is in-process (an audit hook and an allowlist): code in the same process can tamper with it, and OS-level network denial is deferred to section 77 / FTF-H020. The three git commands Inspect runs are allowed only with a pinned environment (`GIT_DIR=/dev/null`, no system or global config) after the round-1 GIT-ALLOWLIST-ESCAPE finding; any new allowlisted process needs the same review. Pinned by `tests/tasks/test_ftf_r004_p3.py`. | tested | C-EVAL-01 | FTF-H020 |
 
 ## 6. What this document does not claim
 
@@ -341,10 +345,10 @@ controls:
       - packages/security/security_profile_enforcement.py::enforce_effect
     tests:
       - tests/tasks/test_ftf_0901.py
-    wiring: operator-cli
-    entry: [apps/api/app/services/zero_egress_qualification.py]
-    proof: Profile by surface by destination matrix; no private-to-managed switch. The zero-egress qualification command reaches it through the provider-denial probes; the split-leakage engine also asks it before the semantic (embedding) stage, inside propose_split_manifest.
-    limits: No live route reaches it - propose_split_manifest has no caller yet (the split-manifest routes only record requests and approve or reject proposals) - so no surface is checked on a live product path; see R02.
+    wiring: live
+    entry: [apps/api/app/datasets/direct_object_storage_upload_routes.py, apps/api/app/datasets/dataset_mapping_routes.py]
+    proof: Profile by surface by destination matrix; no private-to-managed switch. Live on the data surface through the private boundary's admission (FTF-H027-P4a, PR #1153) for every object-storage request; also run by the zero-egress qualification command's provider-denial probes.
+    limits: Live only for object-storage requests, and only when SOVRA_PRIVATE_BOUNDARY is set (unset, the storage client takes the old path with no boundary); the P4a wiring is merged but not yet independently reviewed. Library-level callers with no live entry point - workers/evaluation/adapters/inspect_adapter/provider_boundary.py, workers/evaluation/zero_egress_judge_policy.py and the split-leakage engine inside propose_split_manifest (no caller); see R02 and R15.
   - id: C-PROF-03
     title: External provider and external judge denial
     areas: [private_data_path, zero_egress_qualification]
@@ -406,7 +410,7 @@ controls:
   - id: C-EGR-02
     title: Zero-egress qualification report built only from digested probe evidence
     areas: [zero_egress_qualification]
-    status: provisional
+    status: certified
     tasks: [FTF-0909]
     implementation:
       - packages/security/zero_egress_qualification_report.py::build_qualification_report
@@ -417,7 +421,7 @@ controls:
     wiring: operator-cli
     entry: [apps/api/app/services/zero_egress_qualification.py]
     proof: Missing, failed, stale, unreadable, duplicate or not-run probes never qualify; round 2 (PR #1148) pins the required checks and raw evidence per probe; wording with absolute claims is refused.
-    limits: L2 certification pending (PR #1154); probes run on the CI kind cluster, not a production node; see R04.
+    limits: Probes run on the CI kind cluster, not a production node; the evidence digest is a self-digest; a qualified verdict is unreachable today because five probes are not runnable; see R04.
   - id: C-PRIV-01
     title: Declared private boundary and metadata-only Temporal workflow history
     areas: [private_data_path, prompt_telemetry_leakage]
@@ -432,9 +436,26 @@ controls:
       - tests/tasks/test_ftf_h027_p2.py
       - tests/integration/test_ftf_h027_private_data_path.py
       - tests/integration/test_ftf_h027_p2_temporal_history.py
+      - tests/tasks/test_ftf_h027_p4a.py
+      - tests/integration/test_ftf_h027_p4a_storage_boundary.py
+    wiring: live
+    entry: [apps/api/app/datasets/direct_object_storage_upload_routes.py, apps/api/app/datasets/dataset_mapping_routes.py]
+    proof: Closed manifest, destination kind from the boundary never the caller, real loopback sockets including IPv6; no canary in any encoding in a real Temporal 1.24.2 history. Since FTF-H027-P4a (PR #1153) the object-storage client streams every request through open_boundary_stream (real SeaweedFS step tests/integration/test_ftf_h027_p4a_storage_boundary.py).
+    limits: The parent FTF-H027 is not certified and the P4a wiring is not yet independently reviewed. Only object storage goes through the boundary, and only when SOVRA_PRIVATE_BOUNDARY is set; LiteLLM, GitHub, Hugging Face and other outbound calls are not routed through it (FTF-H027-P4b). The workflow payload and history policies have no live caller; see R15.
+  - id: C-EVAL-01
+    title: Inspect runtime network guard and outbound model-request screen
+    areas: [network_egress_policy, private_data_path]
+    status: certified
+    tasks: [FTF-R004-P3]
+    implementation:
+      - workers/evaluation/adapters/inspect_adapter/runtime_bridge.py::run_suite_through_runtime
+      - workers/evaluation/adapters/inspect_adapter/provider_boundary.py::screen_outbound_model_request
+    tests:
+      - tests/tasks/test_ftf_r004_p3.py
+      - tests/integration/test_inspect_target_bridge.py
     wiring: library-only
-    proof: Closed manifest, destination kind from the boundary never the caller, real loopback sockets including IPv6; no canary in any encoding in a real Temporal 1.24.2 history.
-    limits: The parent FTF-H027 is not certified; routing the real outbound calls through the boundary (FTF-H027-P4) is not built.
+    proof: An audit hook refuses any connection, send or unallowlisted process during a suite run (outbound_call_blocked, network_attempts counted); all three GIT-ALLOWLIST-ESCAPE routes refused against an outside listener; the provider screen applies FTF-0901 before any model request.
+    limits: No route or worker entry point runs a suite yet; in-process guard only (OS-level denial deferred to FTF-H020); the Python 3.11 socket-walk gap is open until PR #1159 merges; see R16 and R17.
   - id: C-MOD-01
     title: Authorized LiteLLM catalog and revocation
     areas: [private_data_path]
@@ -493,7 +514,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: On kind with Calico, admission turns red naming the control when the NetworkPolicy, Pod Security level, cluster-admin binding, ResourceQuota or token automount is wrong; on kindnet it is BLOCKED.
-    limits: Merged in PR #1145, not yet independently reviewed; local kind cluster only; see R03 and R06.
+    limits: Merged in PR #1145 and round 2 PR #1156 (merge 36d8ad45); its L2 certification is recorded by tracker PR #1160, and this page moves to certified once that is on main (the test warns until then); local kind cluster only; see R03 and R06.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
@@ -609,5 +630,5 @@ controls:
     wiring: none
     limits: See R11.
 threats: [T01, T02, T03, T04, T05, T06, T07, T08, T09, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19]
-risks: [R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14]
+risks: [R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14, R15, R16, R17]
 ```
