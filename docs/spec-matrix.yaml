@@ -9913,16 +9913,21 @@ FTF-0803:
   proving_symbol: LocalNvidiaProvider
   proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: BYOCKubernetesProvider
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
+    FTF-0803, FTF-0805. P1 (PR #1161): BYOCKubernetesProvider submit/status/logs/cancel for a CPU job,
+    every submission behind FTF-0805 admit_provisioning, tenant/project scoped by labels; worker entry
+    byoc-kubernetes; real kind+Calico proof is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL:
+    the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path).
+    P2 GPU qualification and P3 estimate/cost/reconciliation hooks remain. PROVISIONAL; independent
+    L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: BYOCKubernetesProvider
+  proving_test: tests/tasks/test_ftf_0804.py
 FTF-0805:
   certification_state: NONE
   criticality: MUST
