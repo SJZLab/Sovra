@@ -243,16 +243,23 @@ def host_for(work: str) -> t5.Host:
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
+    # Downgrade by name, not "-1": later migrations sit on top of 0044, and the round trip must
+    # still drop and restore the lease table (FTF-0603-F1 precedent).
+    for args in (
+        ["upgrade", "head"],
+        ["downgrade", "0043_review_queues"],
+        ["upgrade", "head"],
+    ):
         done = _alembic(args, migration_url)
         check(
             f"alembic {' '.join(args)} runs cleanly\n{done.stdout}\n{done.stderr}",
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
+    history = _alembic(["history"], migration_url)
     check(
-        f"exactly one head, 0044 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0044_compute_device_leases", "(head)"],
+        f"exactly one head, with 0044 on its chain ({heads.stdout.strip()})",
+        heads.stdout.count("(head)") == 1 and "0044_compute_device_leases" in history.stdout,
     )
     if FAILURES:
         _finish()
