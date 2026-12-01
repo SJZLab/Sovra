@@ -580,11 +580,12 @@ class CsvEventStream(Iterator[ImportEvent]):
         width: int | None,
         assembler: GroupAssembler,
     ) -> list[GroupedRecord | RowRejection]:
-        """A row of a grouped source: a row that cannot be read is its own rejection and
-        poisons the open group (it may have been one of its turns)."""
+        """A row of a grouped source: a row that cannot be read is its own rejection. When its
+        group key can still be read the failure is attributed to that group (FTF-H011-P5 r3,
+        a short row included); otherwise it poisons the open group and the next one."""
         if len(row) != width:
-            assembler.poison()
-            return [RowRejection(locator, "column_count_mismatch")]
+            closed = assembler.fail(locator, grouped_row_key(self._mapping, row, headers))
+            return [*closed, RowRejection(locator, "column_count_mismatch")]
         total = 0
         for name, position in positions:
             if "\x00" in row[position]:
