@@ -160,6 +160,7 @@ class FakeCluster:
             }
         ]
         self.fail_get: dict[str, R] = {}  # resource -> forced result
+        self.fail_target_namespace: R | None = None
         self.mutate = None  # dry-run mutating webhook
         self.dry_run_result: R | None = None
         self.create_override: dict[str, R] = {}  # probe-suffix -> forced create result
@@ -180,6 +181,8 @@ class FakeCluster:
             if len(args) > args.index("get") + 2 and args[args.index("get") + 2] != "-o"
             else None
         )
+        if resource == "namespace" and name == NS and self.fail_target_namespace is not None:
+            return self.fail_target_namespace
         if resource == "namespace":
             obj = (
                 self.kube_system
@@ -1595,6 +1598,46 @@ def section_k() -> None:
     c = FakeCluster()
     c.connect[("10.0.0.6", 8080)] = ["00"]
     check("K14", "exit code 00 parses as a connection", "egress_probe_escaped" in codes(admit(c)))
+    for bad in (
+        dict(control="Namespace", code="namespace_missing", outcome="violated"),
+        dict(control="namespace", code="namespace_missing", outcome="Violated"),
+    ):
+        try:
+            psp.ControlFinding(detail="", **bad)
+        except ValueError:
+            check("K15", f"ControlFinding is exact: {bad}", True)
+        else:
+            check("K15", f"ControlFinding is exact: {bad}", False)
+    c = FakeCluster()
+    c.api_ok = False
+    r = admit(c)
+    check(
+        "K16",
+        "an unreachable API is ONE finding (no second read after the failure)",
+        len(r.findings) == 1 and sum(1 for x in c.calls if x[0][:1] == ("version",)) == 0,
+    )
+    c = FakeCluster()
+    c.fail_target_namespace = R(1, "", "Error from server (Forbidden): namespaces is forbidden")
+    r = admit(c)
+    check(
+        "K17",
+        "an unreadable target namespace is indeterminate, never 'missing', and stops",
+        codes(r) == {"kubernetes_api_unavailable"}
+        and findings_of(r)["kubernetes_api_unavailable"].control == "namespace"
+        and len(r.findings) == 1,
+    )
+    check(
+        "K18",
+        "probes carry no privileged key unless they are the privileged probe",
+        "privileged"
+        not in psp._probe_pod(target(), "r", "host_path")["spec"]["containers"][0][
+            "securityContext"
+        ]
+        and psp._probe_pod(target(), "r", "privileged")["spec"]["containers"][0]["securityContext"][
+            "privileged"
+        ]
+        is True,
+    )
 
 
 # ------------------------------------------------------------------------------------------------

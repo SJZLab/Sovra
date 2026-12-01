@@ -236,7 +236,7 @@ class ProvisioningTarget:
         if not isinstance(self.job_labels, Mapping) or not self.job_labels:
             raise ValueError("job_labels must be a non-empty mapping")
         for key, value in self.job_labels.items():
-            if not isinstance(key, str) or not _LABEL_KEY.fullmatch(key) or key == PROBE_LABEL:
+            if not isinstance(key, str) or not _LABEL_KEY.fullmatch(key) or key in (PROBE_LABEL,):
                 raise ValueError("job_labels has an invalid key")
             if not isinstance(value, str) or not _LABEL_VALUE.fullmatch(value):
                 raise ValueError("job_labels has an invalid value")
@@ -390,7 +390,6 @@ def _digest(obj: object) -> str:
 def _container_security(read_only_root: bool) -> dict[str, object]:
     return {
         "allowPrivilegeEscalation": False,
-        "privileged": False,
         "readOnlyRootFilesystem": read_only_root,
         "runAsNonRoot": True,
         "capabilities": {"drop": ["ALL"]},
@@ -461,10 +460,6 @@ _PROBE_RESOURCES: Mapping[str, object] = {
 }
 
 
-def _compliant(spec: dict, container: dict) -> None:
-    """The positive control: no violation."""
-
-
 def _privileged(spec: dict, container: dict) -> None:
     container["securityContext"]["privileged"] = True
 
@@ -507,7 +502,9 @@ def _probe_pod(target: ProvisioningTarget, run_id: str, probe: str) -> dict[str,
     spec = pod["spec"]
     assert isinstance(spec, dict)
     spec["terminationGracePeriodSeconds"] = 1  # `sleep` ignores SIGTERM; cleanup stays quick
-    _PROBE_VIOLATIONS.get(probe, _compliant)(spec, spec["containers"][0])
+    violate = _PROBE_VIOLATIONS.get(probe)  # None: the compliant positive control
+    if violate is not None:
+        violate(spec, spec["containers"][0])
     return pod
 
 
