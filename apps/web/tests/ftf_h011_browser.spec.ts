@@ -189,6 +189,89 @@ const PREVIEWED: Step[] = [...MAP, { tid: "preview-button" }];
 const PROBED = { method: "POST", path: "/mapping-probe", body: PROBE };
 const PREVIEWS = { method: "POST", path: "/mapping-preview", body: PREVIEW };
 
+// FTF-H011-P7 fixtures: the worksheet listing and a grouped CSV source.
+const LONG_SHEET = `Sheet${"Q".repeat(195)}`;
+const SHEETS_OK: Route = {
+  method: "POST",
+  path: "/mapping-worksheets",
+  body: {
+    state: "completed",
+    failure_code: null,
+    masked: false,
+    sheets: [
+      { name: "البيانات الرئيسية للمحادثات", state: "visible", hidden: false },
+      { name: LONG_SHEET, state: "visible", hidden: false },
+      { name: "Archive", state: "veryHidden", hidden: true },
+    ],
+  },
+};
+const G_ROW = (turn: string, speaker: string, text: string) => ({
+  conv: `conversation_${"z".repeat(56)}`,
+  turn,
+  speaker,
+  text,
+  lang: "العربية",
+});
+const G_PROBED: Route = {
+  method: "POST",
+  path: "/mapping-probe",
+  body: {
+    state: "completed",
+    failure_code: null,
+    complete: true,
+    masked: false,
+    headers: ["conv", "turn", "speaker", "text", "lang"],
+    rows: [Object.values(G_ROW("1", "عميل", "مرحبا")), Object.values(G_ROW("2", "وكيل", LONG))],
+  },
+};
+const G_PREVIEW = {
+  ...PREVIEW,
+  counts: { seen: 2, accepted: 1, rejected: 1, "rejected:incomplete_group": 1 },
+  observed_role_values: ["عميل", "وكيل"],
+  rows: [
+    {
+      locator: "record:1",
+      outcome: "accepted",
+      code: null,
+      slot: null,
+      raw_row: G_ROW("1", "عميل", "مرحبا"),
+      raw_rows: [G_ROW("1", "عميل", "مرحبا"), G_ROW("2", "وكيل", LONG)],
+      not_mapped: [],
+      candidate: { messages: [{ role: "user", content: "مرحبا" }] },
+      comparison: [{ slot: "messages", raw_type: "rows", canonical_type: "list", identical: true }],
+    },
+    {
+      locator: "record:2",
+      outcome: "rejected",
+      code: "incomplete_group",
+      slot: null,
+      raw_row: G_ROW("1", "عميل", "وحيد"),
+      raw_rows: [G_ROW("1", "عميل", "وحيد")],
+      not_mapped: [],
+      candidate: null,
+      comparison: [],
+    },
+  ],
+};
+const GROUPED: Step[] = [
+  { radio: /CSV/ },
+  { tid: "probe-button" },
+  { radio: /One message per row|رسالة واحدة في كل صف/ },
+  { select: [/^(Conversation group ID|معرّف مجموعة المحادثة)/, "0"] },
+  { select: [/^(Turn order column|عمود ترتيب الأدوار)/, "1"] },
+  { select: [/^(Speaker column|عمود المتحدث)/, "2"] },
+  { select: [/^(Message text column|عمود نص الرسالة)/, "3"] },
+  { type: [/(Raw role value|قيمة الدور الأصلية) 1/, "عميل"] },
+  { select: [/(Maps to|يُعيَّن إلى) \((role|الدور) 1\)/, "user"] },
+  { tid: "add-role" },
+  { type: [/(Raw role value|قيمة الدور الأصلية) 2/, "وكيل"] },
+  { select: [/(Maps to|يُعيَّن إلى) \((role|الدور) 2\)/, "assistant"] },
+  { select: [/^(Language|اللغة)/, "4"] },
+  { tid: "add-label-language" },
+  { type: [/^(Value in the file|القيمة في الملف) 1/, "العربية"] },
+  { type: [/^(Label|التسمية) 1/, "ar"] },
+];
+
 const STATES: UiState[] = [
   { id: "empty dataset (Draft)", routes: [EMPTY], ready: '[data-testid="mapping-versions-empty"]' },
   {
@@ -242,18 +325,104 @@ const STATES: UiState[] = [
     ready: '[data-testid="probe-loading"]',
   },
   {
+    // FTF-H011-P7: XLSX lists its worksheets first; the server's refusal arrives there.
     id: "xlsx blocked by the server",
     routes: [
       EMPTY,
       {
         method: "POST",
-        path: "/mapping-probe",
+        path: "/mapping-worksheets",
         status: 409,
         body: { detail: "importer_unavailable" },
       },
     ],
-    steps: [{ radio: /Excel/ }, { tid: "probe-button" }],
-    ready: '[data-testid="probe-error"]',
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheets-error"]',
+  },
+  {
+    id: "loading the worksheets",
+    routes: [EMPTY, { method: "POST", path: "/mapping-worksheets", pending: true }],
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheets-loading"]',
+  },
+  {
+    id: "worksheets listed (long and Arabic names, a hidden sheet)",
+    routes: [EMPTY, SHEETS_OK],
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheet-options"]',
+  },
+  {
+    id: "no worksheet chosen (field error)",
+    routes: [EMPTY, SHEETS_OK],
+    steps: [{ radio: /Excel/ }, { wait: 50 }, { tid: "probe-button" }],
+    ready: '[data-testid="sheet-options"] [role="alert"]',
+  },
+  {
+    id: "workbook refused by the importer",
+    routes: [
+      EMPTY,
+      {
+        method: "POST",
+        path: "/mapping-worksheets",
+        body: { state: "failed", failure_code: "xlsx_malformed", masked: false, sheets: [] },
+      },
+    ],
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheets-failed"]',
+  },
+  {
+    id: "worksheet names masked for the role",
+    routes: [
+      EMPTY,
+      {
+        method: "POST",
+        path: "/mapping-worksheets",
+        body: {
+          state: "completed",
+          failure_code: null,
+          masked: true,
+          sheets: [{ name: { masked: true, chars: 9 }, state: "visible", hidden: false }],
+        },
+      },
+    ],
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheets-masked"]',
+  },
+  {
+    id: "workbook with no importable worksheet",
+    routes: [
+      EMPTY,
+      {
+        method: "POST",
+        path: "/mapping-worksheets",
+        body: { state: "completed", failure_code: null, masked: false, sheets: [] },
+      },
+    ],
+    steps: [{ radio: /Excel/ }],
+    ready: '[data-testid="sheets-empty"]',
+  },
+  {
+    id: "grouped rows with a label map (map step)",
+    routes: [EMPTY, G_PROBED],
+    steps: GROUPED,
+    ready: '[data-testid="label-map-language"]',
+  },
+  {
+    id: "grouped rows: missing columns (field errors)",
+    routes: [EMPTY, G_PROBED],
+    steps: [
+      { radio: /CSV/ },
+      { tid: "probe-button" },
+      { radio: /One message per row|رسالة واحدة في كل صف/ },
+      { tid: "preview-button" },
+    ],
+    ready: '[data-testid="grouped-fields"] [role="alert"]',
+  },
+  {
+    id: "grouped preview with every source row of a conversation",
+    routes: [EMPTY, G_PROBED, { method: "POST", path: "/mapping-preview", body: G_PREVIEW }],
+    steps: [...GROUPED, { tid: "preview-button" }],
+    ready: '[data-testid="preview-row-0-group"]',
   },
   {
     id: "probe read but failed (Validation required)",
