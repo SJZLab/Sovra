@@ -59,10 +59,13 @@ blank-`proving_symbol` precedent).
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -78,8 +81,10 @@ from app.services.project_security_profile import (
 )
 from packages.security.content_free_telemetry import ContentRef, TelemetryEvent, emit_event
 from packages.security.outbound_guard import (
+    GuardedResponse,
     OutboundGuardError,
     _build_connection,
+    guarded_fetch,
     resolve_and_validate,
 )
 from packages.security.security_profile_enforcement import (
@@ -87,6 +92,7 @@ from packages.security.security_profile_enforcement import (
     EffectDecision,
     EffectRequest,
     RouteAuthorization,
+    SecurityProfileEnforcementError,
     enforce_effect,
 )
 from packages.security.url_policy import (
@@ -96,6 +102,7 @@ from packages.security.url_policy import (
     OutboundPolicyError,
     normalize_host_literal,
     validate_resolved_address,
+    validate_url_shape,
 )
 
 __all__ = [
@@ -129,6 +136,9 @@ __all__ = [
     "open_boundary_stream",
     "boundary_profiles",
     "runtime_private_boundary",
+    "BoundaryURLResponse",
+    "urlopen_in_boundary",
+    "guarded_fetch_in_boundary",
 ]
 
 # The goal's surfaces (source, previews, data, embeddings, training, judge,
@@ -144,6 +154,7 @@ BOUNDARY_SURFACES: tuple[str, ...] = (
     "history",
     "browser",
     "telemetry",
+    "identity",
 )
 # Each boundary surface is policed under the FTF-0901 surface it belongs to.
 SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
@@ -158,6 +169,11 @@ SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
         "history": "history",
         "browser": "browser",
         "telemetry": "history",
+        # The organization's identity provider (OIDC discovery, JWKS, token): an
+        # outside system the organization owns that the Factory reads from, so FTF-0901
+        # `source` (Control-plane ruling, FTF-H027-P4b). Evidence labels it `identity`,
+        # never as a dataset source.
+        "identity": "source",
     }
 )
 ENDPOINT_SCHEMES: tuple[str, ...] = ("http", "https", "tcp")
@@ -1033,3 +1049,119 @@ def runtime_private_boundary() -> PrivateBoundary | None:
         # Set but empty is a misconfiguration, not "unset": fail closed on it too.
         _RUNTIME["boundary"] = None if path is None else load_private_boundary(path)
     return _RUNTIME["boundary"]
+
+
+class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
+    """The slice of `http.client.HTTPResponse` urllib callers read (`status`,
+    `headers`, `read`, `close`, context manager), over a `BoundaryStream`. A transport
+    failure mid-read surfaces as `OSError`, as it would on the urllib path."""
+
+    def __init__(self, stream: BoundaryStream) -> None:
+        self._stream = stream
+        self.status = stream.status
+        self.headers = stream.headers
+
+    def read(self, amt: int | None = None) -> bytes:
+        try:
+            return self._stream.read(amt)
+        except BoundaryTransportError:
+            raise OSError("in-boundary read failed") from None
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def urlopen_in_boundary(
+    request: urllib.request.Request,
+    *,
+    boundary: PrivateBoundary | None,
+    surface: str,
+    timeout: float,
+) -> Any:
+    """`urllib.request.urlopen` for code that has one, through the declared boundary.
+
+    No boundary: plain urllib, exactly as before. With one: `open_boundary_stream` on
+    `surface` at the boundary's own profile, and the urllib error shapes kept so every
+    caller's handling is unchanged -- a non-2xx answer (redirects included: none is
+    followed off the declared endpoint) raises `urllib.error.HTTPError`, a failed
+    connection `urllib.error.URLError`. A boundary refusal is never one of those: it
+    raises its own coded error (`PrivacyBoundaryError` or FTF-0901's), so it can never
+    be read or retried as an outage."""
+    if boundary is None:
+        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
+    headers = {k: v for k, v in request.header_items() if k.lower() != "host"}
+    try:
+        stream = open_boundary_stream(
+            boundary,
+            surface,
+            request.full_url,
+            method=request.get_method(),
+            headers=headers,
+            body=cast("bytes | None", request.data),
+            timeout=timeout,
+            **boundary_profiles(boundary),
+        )
+    except BoundaryTransportError:
+        raise urllib.error.URLError("in-boundary connection failed") from None
+    if stream.status >= 300:
+        try:
+            body = stream.read()
+        except BoundaryTransportError:
+            body = b""
+        finally:
+            stream.close()
+        raise urllib.error.HTTPError(
+            request.full_url, stream.status, stream.reason, stream.headers, io.BytesIO(body)
+        )
+    return BoundaryURLResponse(stream)
+
+
+def guarded_fetch_in_boundary(
+    url: str,
+    policy: ConnectionPolicy,
+    *,
+    surface: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> GuardedResponse:
+    """FTF-H006 `guarded_fetch`'s signature and result, through the process boundary.
+
+    No process boundary (`SOVRA_PRIVATE_BOUNDARY` unset): `guarded_fetch` itself,
+    unchanged. With one: the caller's own H006 policy still shapes the URL (scheme,
+    port, userinfo), then the request goes through `open_boundary_stream` on `surface`
+    and the whole body is read (artifacts can exceed the 1 MiB fetch cap). A refusal
+    maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
+    transport failure to `OutboundGuardError`, so callers keep their handling."""
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        return guarded_fetch(
+            url, policy, method=method, headers=headers, body=body, timeout=timeout
+        )
+    validate_url_shape(url, policy)
+    try:
+        with open_boundary_stream(
+            boundary,
+            surface,
+            url,
+            method=method,
+            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            body=body,
+            timeout=timeout,
+            **boundary_profiles(boundary),
+        ) as stream:
+            data = stream.read()
+            return GuardedResponse(
+                status=stream.status,
+                headers=dict(stream.headers.items()),
+                body=data,
+                final_url=url,
+            )
+    except BoundaryTransportError:
+        raise OutboundGuardError("in-boundary connection failed") from None
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise OutboundPolicyError("destination is outside the declared private boundary") from None

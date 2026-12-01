@@ -67,7 +67,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -220,13 +222,54 @@ def validate_id_token(
     )
 
 
+_IDP_TIMEOUT_SECONDS = 10.0
+_OUTSIDE_BOUNDARY = "identity_provider_outside_boundary"
+
+
+def _is_boundary_refusal(exc: BaseException) -> bool:
+    """A refusal by the declared private boundary (FTF-H027-P4b), never an outage.
+    The boundary modules are only consulted once something has imported them: a
+    process that never routed through the boundary cannot have been refused by it."""
+    if "packages.security.privacy_boundary" not in sys.modules:
+        return False
+    from packages.security.privacy_boundary import PrivacyBoundaryError
+    from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
+
+    return isinstance(exc, PrivacyBoundaryError | SecurityProfileEnforcementError)
+
+
+def identity_provider_opener(request: urllib.request.Request) -> Any:
+    """The default transport for every identity-provider call (token exchange,
+    refresh, JWKS): plain urllib with no private boundary configured, through the
+    declared boundary on the `identity` surface when `SOVRA_PRIVATE_BOUNDARY` is set.
+    The identity provider must then be named exactly in the manifest; any other host
+    is refused before a connection opens and the login fails closed with
+    `identity_provider_outside_boundary`."""
+    if "SOVRA_PRIVATE_BOUNDARY" not in os.environ:
+        return urllib.request.urlopen(request)  # noqa: S310 -- exactly the previous default
+    from packages.security.privacy_boundary import runtime_private_boundary, urlopen_in_boundary
+
+    return urlopen_in_boundary(
+        request,
+        boundary=runtime_private_boundary(),
+        surface="identity",
+        timeout=_IDP_TIMEOUT_SECONDS,
+    )
+
+
+def _outside_boundary() -> TokenValidationError:
+    return TokenValidationError(
+        _OUTSIDE_BOUNDARY, "the identity provider is not a declared identity endpoint"
+    )
+
+
 def exchange_code_for_tokens(
     settings: OidcSettings,
     *,
     code: str,
     code_verifier: str,
     client_secret: str,
-    http_opener: Callable[[urllib.request.Request], Any] = urllib.request.urlopen,
+    http_opener: Callable[[urllib.request.Request], Any] = identity_provider_opener,
 ) -> dict[str, Any]:
     """Real form-encoded POST to the token endpoint (stdlib only -- no extra
     HTTP-client dependency beyond the owner-approved authlib/itsdangerous)."""
@@ -253,6 +296,10 @@ def exchange_code_for_tokens(
         raise TokenValidationError(
             "token_exchange_failed", f"token endpoint returned {exc.code}"
         ) from exc
+    except Exception as exc:
+        if _is_boundary_refusal(exc):
+            raise _outside_boundary() from None
+        raise
     if "id_token" not in payload:
         raise TokenValidationError(
             "token_exchange_failed", "token endpoint response has no id_token"
@@ -265,7 +312,7 @@ def exchange_refresh_token(
     *,
     refresh_token: str,
     client_secret: str,
-    http_opener: Callable[[urllib.request.Request], Any] = urllib.request.urlopen,
+    http_opener: Callable[[urllib.request.Request], Any] = identity_provider_opener,
 ) -> dict[str, Any]:
     """Real form-encoded POST to the token endpoint's refresh_token grant --
     same shape as `exchange_code_for_tokens`, no extra HTTP-client
@@ -293,6 +340,10 @@ def exchange_refresh_token(
         raise TokenValidationError(
             "refresh_failed", f"token endpoint returned {exc.code} for refresh_token grant"
         ) from exc
+    except Exception as exc:
+        if _is_boundary_refusal(exc):
+            raise _outside_boundary() from None
+        raise
     if "id_token" not in payload:
         raise TokenValidationError("refresh_failed", "refresh_token grant response has no id_token")
     return payload
@@ -301,12 +352,17 @@ def exchange_refresh_token(
 def fetch_jwks(
     jwks_uri: str,
     *,
-    http_opener: Callable[[urllib.request.Request], Any] = urllib.request.urlopen,
+    http_opener: Callable[[urllib.request.Request], Any] = identity_provider_opener,
 ) -> dict[str, Any]:
     request = urllib.request.Request(jwks_uri, method="GET")
-    with http_opener(request) as response:
-        result: dict[str, Any] = json.loads(response.read())
-        return result
+    try:
+        with http_opener(request) as response:
+            result: dict[str, Any] = json.loads(response.read())
+            return result
+    except Exception as exc:
+        if _is_boundary_refusal(exc):
+            raise _outside_boundary() from None
+        raise
 
 
 def build_authorization_redirect_url(
@@ -429,7 +485,7 @@ def build_oidc_login_router(
     client_secret: str,
     signing_key: bytes,
     membership_lookup: MembershipStatusLookup = default_membership_lookup,
-    http_opener: Callable[[urllib.request.Request], Any] = urllib.request.urlopen,
+    http_opener: Callable[[urllib.request.Request], Any] = identity_provider_opener,
     revocations: SessionRevocationStore | None = None,
 ) -> APIRouter:
     """Real FastAPI router for the /auth/* OIDC login surface (FTF-0101).

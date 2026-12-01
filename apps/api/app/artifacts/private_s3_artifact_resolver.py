@@ -121,9 +121,11 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.privacy_boundary import guarded_fetch_in_boundary
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import TrainableArtifact, validate_source_uri
@@ -145,6 +147,12 @@ __all__ = [
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 
 GuardedFetchFn = Callable[..., GuardedResponse]
+
+
+def _fetch_in_boundary(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+    """FTF-H006 `guarded_fetch` when no private boundary is configured; through the
+    declared boundary on the `registry` surface when one is (FTF-H027-P4b)."""
+    return guarded_fetch_in_boundary(url, policy, surface="registry", **kwargs)
 
 
 class PrivateS3ResolutionError(ValueError):
@@ -256,7 +264,7 @@ def resolve_private_s3_object(
     connection: PrivateS3ConnectionConfig,
     expected_size_bytes: int | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = _fetch_in_boundary,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PrivateS3ResolutionResult:
     """Resolves and verifies exactly one pinned object version from a real
@@ -343,7 +351,7 @@ def resolve_and_verify_private_s3_artifact(
     connection: PrivateS3ConnectionConfig,
     expected_size_bytes: int | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = _fetch_in_boundary,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PrivateS3ResolutionResult:
     """The approved-artifact entry point, mirroring
