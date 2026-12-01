@@ -53,7 +53,7 @@ FAILURES: list[str] = []
 CHECKS = [0]
 CID = "FTF-1504-F1"
 REAL_CHECK = conn_crud.get_target_application_connection
-ROUTE_MODULES = (snap_routes, cand_routes, sel_routes, gh_routes)
+ROUTE_MODULES: tuple[Any, ...] = (snap_routes, cand_routes, sel_routes, gh_routes)
 
 
 def check(description: str, condition: bool) -> None:
