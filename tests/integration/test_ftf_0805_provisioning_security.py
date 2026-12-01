@@ -25,8 +25,10 @@ and then each control is removed one at a time and the command must turn RED nam
   ingress-open        an extra allow-all ingress policy -> network_policy_ingress_open
   egress-all-ns       an extra egress policy to every   -> network_policy_egress_open
                       namespace (namespaceSelector {})
-  egress-split        an extra egress policy to          -> network_policy_egress_open (and the
-                      0.0.0.0/1 + 128.0.0.0/1               live probe gets out)
+  egress-split        an extra egress policy to          -> network_policy_egress_open
+                      0.0.0.0/1 + 128.0.0.0/1
+  egress-all-ns-exists an extra egress policy to every  -> network_policy_egress_open
+                      namespace via `Exists` on kubernetes.io/metadata.name
   quota-removed       ResourceQuota deleted            -> resource_quota_missing
   sa-automount        SA token automount turned on     -> service_account_token_automount
   broken-positive     allowed endpoint is a dead port  -> positive_egress_control_failed
@@ -461,6 +463,12 @@ def stage_enforcing() -> None:
             (
                 "egress-all-ns",
                 "policyTypes: [Egress]\n  egress:\n    - to: [{namespaceSelector: {}}]",
+                "network_policy_egress_open",
+            ),
+            (
+                "egress-all-ns-exists",
+                "policyTypes: [Egress]\n  egress:\n    - to: [{namespaceSelector:"
+                " {matchExpressions: [{key: kubernetes.io/metadata.name, operator: Exists}]}}]",
                 "network_policy_egress_open",
             ),
             (

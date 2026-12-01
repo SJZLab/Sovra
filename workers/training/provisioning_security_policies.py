@@ -572,14 +572,20 @@ _SELECTOR_KEYS = frozenset({"matchLabels", "matchExpressions"})
 
 
 def _selector_empty_or_bad(selector: object) -> bool:
-    """True for a selector that matches everything ({} or only empty clauses) or that is not a
-    selector shape this module understands (fail closed)."""
+    """True unless the selector provably narrows the set: it needs at least one positive clause
+    (a matchLabels pair, or an `In` expression with values -- clauses are ANDed, so one positive
+    clause bounds the set). `{}`, only-empty clauses and purely negative or existence clauses
+    (`Exists` on kubernetes.io/metadata.name, which every namespace carries; `NotIn`;
+    `DoesNotExist`) can match every namespace, so they are open; an unknown shape is too."""
     if not isinstance(selector, dict) or not set(selector) <= _SELECTOR_KEYS:
         return True
     labels, exprs = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
     if not isinstance(labels, dict) or not isinstance(exprs, list):
         return True
-    return not labels and not exprs
+    if not all(isinstance(e, dict) for e in exprs):
+        return True
+    positive = [e for e in exprs if e.get("operator") == "In" and e.get("values")]
+    return not labels and not positive
 
 
 def _cidr_open(block: object) -> bool:
@@ -597,8 +603,9 @@ def _cidr_open(block: object) -> bool:
 
 def _peer_open(peer: object) -> bool:
     """One `to` / `from` peer. Recognised shapes only: an ipBlock alone (private CIDR), or a
-    podSelector and/or a non-empty namespaceSelector. An empty namespaceSelector is every
-    namespace; any other shape is refused rather than guessed at."""
+    podSelector and/or a namespaceSelector with a positive clause. A namespaceSelector that can
+    match every namespace is open; any other shape is refused rather than guessed at. A podSelector
+    alone (even `{}`) stays inside the job's own namespace and is accepted."""
     if not isinstance(peer, dict) or not peer:
         return True
     keys = set(peer)

@@ -2014,6 +2014,94 @@ def section_r() -> None:
             f"egress to {why} is not open",
             isinstance(admit(_with_policy({"egress": [{"to": peers}]})), psp.ProvisioningAdmitted),
         )
+    name_key = "kubernetes.io/metadata.name"
+    for tag, sel, why in (
+        (
+            "R59",
+            {"matchExpressions": [{"key": name_key, "operator": "Exists"}]},
+            "Exists on the name every namespace carries",
+        ),
+        (
+            "R60",
+            {
+                "matchExpressions": [
+                    {"key": name_key, "operator": "NotIn", "values": ["no-such-ns"]}
+                ]
+            },
+            "NotIn a namespace that does not exist",
+        ),
+        (
+            "R61",
+            {"matchExpressions": [{"key": "never-set", "operator": "DoesNotExist"}]},
+            "DoesNotExist on a key no namespace has",
+        ),
+        (
+            "R62",
+            {"matchExpressions": [{"key": name_key, "operator": "In", "values": []}]},
+            "In with no values",
+        ),
+        ("R63", {"matchExpressions": [{"key": name_key, "operator": "In"}]}, "In without values"),
+        ("R64", {"matchExpressions": ["In"]}, "an expression that is not an object"),
+        (
+            "R65",
+            {
+                "matchExpressions": [
+                    {"key": name_key, "operator": "Exists"},
+                    {"key": "x", "operator": "NotIn", "values": ["y"]},
+                ]
+            },
+            "only negative/existence clauses",
+        ),
+    ):
+        check(
+            tag,
+            f"namespaceSelector {why} is open (egress to and ingress from)",
+            psp._egress_rule_open({"to": [{"namespaceSelector": sel}]})
+            and psp._ingress_rule_open({"from": [{"namespaceSelector": sel}]}),
+        )
+    blocked(
+        "R66",
+        "egress to every namespace via Exists",
+        _with_policy(
+            {
+                "egress": [
+                    {
+                        "to": [
+                            {
+                                "namespaceSelector": {
+                                    "matchExpressions": [{"key": name_key, "operator": "Exists"}]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ),
+        {"network_policy_egress_open"},
+    )
+    check(
+        "R67",
+        "one In clause bounds the set even beside negative clauses",
+        not psp._egress_rule_open(
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchExpressions": [
+                                {"key": "x", "operator": "DoesNotExist"},
+                                {"key": name_key, "operator": "In", "values": ["ml"]},
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+    )
+    check(
+        "R68",
+        "ingress from every pod of the job's own namespace is accepted",
+        not psp._ingress_rule_open({"from": [{"podSelector": {}}]}),
+    )
     both = {
         "matchLabels": {"team": "ml"},
         "matchExpressions": [{"key": "tier", "operator": "Exists"}],
