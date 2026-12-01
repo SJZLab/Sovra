@@ -1768,6 +1768,274 @@ def section_h() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# R round 2 (L2 return): RBAC User subject, open ingress, open egress peers (fail closed)
+# ------------------------------------------------------------------------------------------------
+
+
+def _with_policy(spec_update: dict) -> FakeCluster:
+    c = FakeCluster()
+    c.netpols[0]["spec"].update(spec_update)
+    return c
+
+
+def section_r() -> None:
+    user = {
+        "kind": "User",
+        "name": f"system:serviceaccount:{NS}:{SA}",
+        "apiGroup": "rbac.authorization.k8s.io",
+    }
+    c = FakeCluster()
+    c.clusterrolebindings.append(
+        {
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "as-user"},
+            "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
+            "subjects": [user],
+        }
+    )
+    r = blocked(
+        "R1",
+        "cluster-admin bound to the SA's RBAC username (User subject)",
+        c,
+        {"rbac_binding_grants_job_identity"},
+    )
+    check(
+        "R1b",
+        "the binding is named",
+        getattr(findings_of(r).get("rbac_binding_grants_job_identity"), "detail", None)
+        == "as-user -> cluster-admin",
+    )
+    c = FakeCluster()
+    c.rolebindings.append(
+        {
+            "kind": "RoleBinding",
+            "metadata": {"name": "rb-user", "namespace": NS},
+            "roleRef": {"kind": "ClusterRole", "name": "edit"},
+            "subjects": [user],
+        }
+    )
+    blocked(
+        "R2",
+        "a namespaced RoleBinding to the SA's User name",
+        c,
+        {"rbac_binding_grants_job_identity"},
+    )
+    c = FakeCluster()
+    b = copy.deepcopy(c.clusterrolebindings[3])
+    b["subjects"] = [user]
+    c.clusterrolebindings = [b]
+    blocked(
+        "R3",
+        "even a platform-default binding naming the SA's User name",
+        c,
+        {"rbac_binding_grants_job_identity"},
+    )
+    for tag, name in (
+        ("R4", f"system:serviceaccount:other-ns:{SA}"),
+        ("R5", f"system:serviceaccount:{NS}:other-sa"),
+        ("R6", f"system:serviceaccount:{NS}:{SA.upper()}"),
+        ("R7", f"system:serviceaccount:{NS}:{SA} "),
+        ("R8", f"system:serviceaccounts:{NS}:{SA}"),
+    ):
+        check(
+            tag,
+            f"User {name!r} is not the job identity",
+            not psp._grants_job_identity({"kind": "User", "name": name}, NS, SA, False),
+        )
+    check(
+        "R9",
+        "a Group with the SA's User name is not a User",
+        not psp._grants_job_identity(
+            {"kind": "Group", "name": f"system:serviceaccount:{NS}:{SA}"}, NS, SA, False
+        ),
+    )
+
+    # Ingress: an allow-all rule is refused (presence of the policy type is not enough).
+    for tag, ingress, why in (
+        ("R10", [{}], "ingress: [{}] (every source)"),
+        ("R11", [{"from": []}], "an empty `from`"),
+        ("R12", [{"ports": [{"port": 8080}]}], "a rule with ports but no `from`"),
+        ("R13", [{"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}], "from 0.0.0.0/0"),
+        ("R14", [{"from": [{"ipBlock": {"cidr": "::/0"}}]}], "from ::/0"),
+        ("R15", [{"from": [{"namespaceSelector": {}}]}], "from every namespace"),
+        (
+            "R16",
+            [{"from": [{"namespaceSelector": {}, "podSelector": {}}]}],
+            "from every pod in every namespace",
+        ),
+        ("R17", ["not-a-rule"], "an unrecognised rule"),
+    ):
+        r = blocked(
+            tag,
+            f"ingress {why}",
+            _with_policy({"ingress": ingress}),
+            {"network_policy_ingress_open"},
+        )
+        check(
+            tag + "b",
+            "the policy is named",
+            getattr(findings_of(r).get("network_policy_ingress_open"), "detail", None)
+            == "jobs-egress",
+        )
+    for tag, ingress, why in (
+        ("R18", [], "no ingress rules (deny all)"),
+        (
+            "R19",
+            [{"from": [{"podSelector": {"matchLabels": {"app": "x"}}}]}],
+            "from one same-namespace app",
+        ),
+        (
+            "R20",
+            [{"from": [{"namespaceSelector": {"matchLabels": {"team": "ml"}}}]}],
+            "from one labelled namespace",
+        ),
+        ("R21", [{"from": [{"ipBlock": {"cidr": "10.0.0.0/24"}}]}], "from a private CIDR"),
+    ):
+        check(
+            tag,
+            f"ingress {why} is not open",
+            isinstance(admit(_with_policy({"ingress": ingress})), psp.ProvisioningAdmitted),
+        )
+    c = FakeCluster()
+    c.netpols.append(
+        {
+            "metadata": {"name": "open-in"},
+            "spec": {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{}]},
+        }
+    )
+    r = blocked(
+        "R22",
+        "a second, empty-selector allow-all ingress policy",
+        c,
+        {"network_policy_ingress_open"},
+    )
+    check(
+        "R22b",
+        "the second policy is named",
+        getattr(findings_of(r).get("network_policy_ingress_open"), "detail", None) == "open-in",
+    )
+
+    # Egress peers: every shape that reaches beyond explicit in-cluster peers is open.
+    for tag, peers, why in (
+        ("R23", [{"namespaceSelector": {}}], "every namespace"),
+        ("R24", [{"namespaceSelector": {}, "podSelector": {}}], "every pod in every namespace"),
+        (
+            "R25",
+            [{"namespaceSelector": {"matchLabels": {}}}],
+            "a namespaceSelector with only empty clauses",
+        ),
+        (
+            "R26",
+            [{"namespaceSelector": {"matchLabels": {}, "matchExpressions": []}}],
+            "both clauses empty",
+        ),
+        (
+            "R27",
+            [{"ipBlock": {"cidr": "0.0.0.0/1"}}, {"ipBlock": {"cidr": "128.0.0.0/1"}}],
+            "split halves of IPv4",
+        ),
+        ("R28", [{"ipBlock": {"cidr": "0.0.0.0/1"}}], "half of IPv4"),
+        ("R29", [{"ipBlock": {"cidr": "8.8.8.0/24"}}], "a public range"),
+        ("R30", [{"ipBlock": {"cidr": "169.254.169.254/32"}}], "the cloud metadata address"),
+        ("R31", [{"ipBlock": {"cidr": "10.0.0.0/7"}}], "wider than 10/8"),
+        ("R32", [{"ipBlock": {"cidr": "fc00::/6"}}], "wider than fc00::/7"),
+        ("R33", [{"ipBlock": {"cidr": "2001:db8::/32"}}], "a global IPv6 range"),
+        ("R34", [{"ipBlock": {"cidr": "not-a-cidr"}}], "a malformed CIDR"),
+        ("R35", [{"ipBlock": {}}], "an ipBlock without a cidr"),
+        ("R36", [{"ipBlock": {"cidr": 10}}], "a non-string cidr"),
+        ("R37", [{"ipBlock": "10.0.0.0/8"}], "an ipBlock that is not an object"),
+        (
+            "R38",
+            [{"ipBlock": {"cidr": "10.0.0.5/32"}, "podSelector": {}}],
+            "an ipBlock mixed with a selector",
+        ),
+        ("R39", [{"serviceSelector": {"matchLabels": {"a": "b"}}}], "an unknown peer kind"),
+        ("R40", [{}], "an empty peer"),
+        ("R41", ["10.0.0.5"], "a peer that is not an object"),
+        ("R42", [{"namespaceSelector": "all"}], "a namespaceSelector that is not an object"),
+        (
+            "R43",
+            [{"namespaceSelector": {"matchLabels": {"a": "b"}, "matchFields": []}}],
+            "a selector with an unknown clause",
+        ),
+        ("R44", [{"namespaceSelector": {"matchLabels": ["a"]}}], "matchLabels that is not a map"),
+        (
+            "R45",
+            [{"namespaceSelector": {"matchExpressions": {"key": "a"}}}],
+            "matchExpressions that is not a list",
+        ),
+        ("R46", [{"podSelector": "app=x"}], "a podSelector that is not an object"),
+        (
+            "R47",
+            [{"ipBlock": {"cidr": "10.0.0.5/32"}}, {"namespaceSelector": {}}],
+            "one open peer among closed ones",
+        ),
+    ):
+        r = blocked(
+            tag,
+            f"egress to {why}",
+            _with_policy({"egress": [{"to": peers}]}),
+            {"network_policy_egress_open"},
+        )
+    for tag, peers, why in (
+        ("R48", [{"ipBlock": {"cidr": "10.0.0.0/8"}}], "10/8"),
+        ("R49", [{"ipBlock": {"cidr": "172.16.0.0/12"}}], "172.16/12"),
+        ("R50", [{"ipBlock": {"cidr": "192.168.3.4/32"}}], "a 192.168 host"),
+        ("R51", [{"ipBlock": {"cidr": "fd12::/64"}}], "a unique-local IPv6 range"),
+        ("R52", [{"ipBlock": {"cidr": "10.0.0.5"}}], "a bare private address"),
+        ("R53", [{"podSelector": {}}], "every pod of the job's own namespace"),
+        (
+            "R54",
+            [
+                {
+                    "namespaceSelector": {
+                        "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                    },
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                }
+            ],
+            "kube-dns",
+        ),
+        (
+            "R55",
+            [
+                {
+                    "namespaceSelector": {
+                        "matchExpressions": [{"key": "team", "operator": "In", "values": ["ml"]}]
+                    }
+                }
+            ],
+            "namespaces chosen by an expression",
+        ),
+    ):
+        check(
+            tag,
+            f"egress to {why} is not open",
+            isinstance(admit(_with_policy({"egress": [{"to": peers}]})), psp.ProvisioningAdmitted),
+        )
+    check(
+        "R56",
+        "a rule that is not an object, or whose peers are not a list, is open",
+        psp._egress_rule_open("x")
+        and psp._egress_rule_open({"to": {"podSelector": {}}})
+        and psp._ingress_rule_open({"from": "all"}),
+    )
+    check(
+        "R57",
+        "egress and ingress read their own peer key",
+        not psp._egress_rule_open({"to": [{"podSelector": {}}], "from": []})
+        and not psp._ingress_rule_open({"from": [{"podSelector": {}}], "to": []}),
+    )
+    c = _with_policy({"egress": [{"to": [{"namespaceSelector": {}}]}], "ingress": [{}]})
+    blocked(
+        "R58",
+        "open egress and open ingress are both named",
+        c,
+        {"network_policy_egress_open", "network_policy_ingress_open"},
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -1780,6 +2048,7 @@ def main() -> None:
         section_g,
         section_h,
         section_k,
+        section_r,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
