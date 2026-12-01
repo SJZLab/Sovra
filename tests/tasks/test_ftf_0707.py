@@ -178,6 +178,7 @@ def plain(*turns: tuple[str, str]) -> dict[str, Any]:
 # -- the artifact the worker loads ---------------------------------------------------------------
 
 VOCAB_TEXT = (
+    "bot end Sunny 22C "
     "system user assistant tool you are a weather helper in Paris it is sunny thanks welcome "
     "hello world again call_1 get_weather city type object function name parameters properties "
     'string required additionalProperties false id arguments call_id content {" ": ", "}, '
@@ -519,7 +520,10 @@ def inst_variant(old: str, new: str) -> str:
 def doubled_special_suite() -> None:
     golden = [canonical(GOLDEN_RAW)]
     # BOS emitted per user turn (the template adds it again on every turn).
-    per_turn_bos = inst_variant("[INST] {{ m.content }}", "{{ bos_token }}[INST] {{ m.content }}")
+    per_turn_bos = inst_variant(
+        "[INST] {{ m.content }}",
+        "{% if not loop.first %}{{ bos_token }}{% endif %}[INST] {{ m.content }}",
+    )
     expect_refused(
         "BOS per turn",
         prepare(artifact_files(INST, per_turn_bos), golden),
@@ -604,8 +608,20 @@ def assistant_mask_suite() -> None:
         "{% if add_generation_prompt %}bot{% endif %}",
     )
     expect_refused(
-        "token straddles the assistant boundary",
+        "answer glued to the generation prompt",
         prepare(artifact_files(CHATML, glued), golden),
+        "train_inference_mismatch",
+        before_mount=True,
+    )
+    # The next user turn is glued to the answer: a token straddles the end of the assistant span.
+    glued_end = (
+        "{% for m in messages %}{% if m.role == 'user' %}{{ m.content }}\n"
+        "{% else %}bot : {{ m.content }}{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}bot : {% endif %}"
+    )
+    expect_refused(
+        "token straddles the end of the assistant span",
+        prepare(artifact_files(CHATML, glued_end), golden),
         "mask_boundary_unaligned",
         before_mount=True,
     )
@@ -649,6 +665,15 @@ def tool_format_suite() -> None:
     simple = canonical(plain(("user", "hello"), ("assistant", "world")), tools={})
     out = prepare(artifact_files(CHATML, no_tools), [simple])
     check("tool-less template, tool-less data: prepared", out.prepared is not None)
+    # A template that renders only the function object of each tool still preserves the schema.
+    function_only = chatml_variant("{{ t | tojson }}", "{{ t.function | tojson }}")
+    out = prepare(artifact_files(CHATML, function_only), golden)
+    check(f"tool schema as the function object: prepared ({out.error})", out.prepared is not None)
+    check(
+        "tojson keeps non-ASCII text as is (transformers filter)",
+        ctv._tojson({"city": "Zürich"}) == '{"city": "Zürich"}'
+        and ctv._tojson([1], indent=2) == "[\n  1\n]",
+    )
 
 
 def role_suite() -> None:
@@ -736,6 +761,14 @@ def template_suite() -> None:
         "template calls an undefined global",
         prepare(artifact_files(CHATML, "{{ strftime_now('%Y') }}" + CHATML_TEMPLATE), golden),
         "chat_template_invalid",
+        before_mount=True,
+    )
+    # The render up to a user turn is not a prefix of the render that adds the answer.
+    trailing = CHATML_TEMPLATE + "{% if messages[-1].role == 'user' %}end\n{% endif %}"
+    expect_refused(
+        "a trailing marker only after user turns",
+        prepare(artifact_files(CHATML, trailing), golden),
+        "template_prefix_unstable",
         before_mount=True,
     )
     unstable = "{{ messages | length }}\n" + CHATML_TEMPLATE
@@ -872,6 +905,28 @@ def shape_suite() -> None:
             (user, with_call, result, _msg("assistant", tool_calls=[_call()])),
             TOOL_SCHEMAS,
         ),
+        "role in another case": ((_msg("User"), answer), TOOL_SCHEMAS),
+        "role with whitespace": ((_msg(" user"), answer), TOOL_SCHEMAS),
+        "content a tuple": (
+            ({"role": "user", "content": ({"type": "text", "text": "hello"},)}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "part type in another case": (
+            ({"role": "user", "content": [{"type": "Text", "text": "hello"}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "json part type with whitespace": (
+            ({"role": "user", "content": [{"type": " json", "value": 1}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "tool result id in another case": (
+            (user, with_call, _msg("tool", tool_call_id="C1")),
+            TOOL_SCHEMAS,
+        ),
+        "tool name in another case": (
+            (user, _msg("assistant", tool_calls=[_call(name="Get_weather")])),
+            TOOL_SCHEMAS,
+        ),
         "tool undeclared": ((user, _msg("assistant", tool_calls=[_call(name="x")])), TOOL_SCHEMAS),
         "tool name not a string": (
             (user, _msg("assistant", tool_calls=[_call(name=1)])),
@@ -959,6 +1014,48 @@ def shape_suite() -> None:
         [m.get("tool_call_id") for m in multi] == [None, None, "b", "a", None]
         and [c["id"] for c in cast("list[dict[str, Any]]", multi[1]["tool_calls"])] == ["a", "b"],
     )
+    # Ids that differ only in case are distinct calls, each answered by its own result.
+    cased = ctv.TrainingConversation(
+        messages=(
+            user,
+            _msg("assistant", "", tool_calls=[_call("a"), _call("A")]),
+            _msg("tool", "Sunny 22C", tool_call_id="A"),
+            _msg("tool", "Sunny", tool_call_id="a"),
+            answer,
+        ),
+        tool_schemas=TOOL_SCHEMAS,
+    )
+    try:
+        renderer.build_training_example(cased, max_seq_length=1024)
+        got = None
+    except ctv.ChatTemplateValidationError as exc:
+        got = exc.code
+    check(
+        f"shape: case-distinct call ids and capitalised results accepted (got {got})", got is None
+    )
+    # A template that trims message text (as Llama 3's does) still renders it.
+    trim = (
+        "{% for m in messages %}{{ m.role }} : {{ m.content | trim }}\n{% endfor %}"
+        "{% if add_generation_prompt %}assistant : {% endif %}"
+    )
+    padded = ctv.TrainingConversation(
+        messages=(_msg("user", "  hello  "), _msg("assistant", "  world  ")), tool_schemas={}
+    )
+    out = prepare(artifact_files(CHATML, trim), [padded])
+    check(
+        f"shape: padded text under a trimming template accepted ({out.error})",
+        out.prepared is not None,
+    )
+    # The verified tokenizer_config.json must still be readable at render-build time.
+    out = prepare(artifact_files(CHATML), [canonical(GOLDEN_RAW)])
+    if out.prepared is not None:
+        (out.prepared.base.directory / "tokenizer_config.json").unlink()
+        try:
+            ctv.ChatRenderer.from_base(out.prepared.base)
+            got = None
+        except ctv.ChatTemplateValidationError as exc:
+            got = exc.code
+        check("verified template file removed: refused", got == "chat_template_digest_mismatch")
     try:
         renderer.inference_prompt_ids(
             ctv.TrainingConversation(messages=(user, answer), tool_schemas={})

@@ -240,14 +240,14 @@ def _template_messages(
             if type(message["name"]) is not str:
                 raise _fail("conversation_invalid", "name_not_a_string")
             item["name"] = message["name"]
-        if role != "tool":
+        if item["role"] != "tool":
             # Only the turn right before may be answered: any other turn closes open calls.
             open_calls = set()
-        if role == "assistant" and "tool_calls" in message:
+        if item["role"] == "assistant" and "tool_calls" in message:
             calls = _tool_calls(message["tool_calls"], conversation, seen_calls)
             item["tool_calls"] = calls
             open_calls = {str(call["id"]) for call in calls}
-        if role == "tool":
+        if item["role"] == "tool":
             call_id = message.get("tool_call_id")
             if type(call_id) is not str or call_id not in open_calls:
                 raise _fail("conversation_invalid", "tool_result_without_open_call")
@@ -359,16 +359,11 @@ class ChatRenderer:
             if added.special:
                 special_ids.add(token_id)
                 texts.add(added.content)
-        for text in texts:
-            token_id = base.tokenizer.token_to_id(text)
-            if token_id is not None:
-                special_ids.add(token_id)
+        special_ids |= {base.tokenizer.token_to_id(text) for text in texts} - {None}
         # Unknown and padding tokens legitimately repeat; they are not control tokens a template or
         # tokenizer could add twice.
-        for key in ("unk_token", "pad_token"):
-            token_id = base.tokenizer.token_to_id(tokens.get(key, "")) if key in tokens else None
-            if token_id is not None:
-                special_ids.discard(token_id)
+        repeatable = (tokens.get("unk_token"), tokens.get("pad_token"))
+        special_ids -= {base.tokenizer.token_to_id(t) for t in repeatable if t} - {None}
         for index, text in enumerate(sorted(texts - set(tokens.values()))):
             tokens[f"additional_{index}"] = text
         bos = tokens.get("bos_token")
@@ -441,7 +436,7 @@ class ChatRenderer:
             before = self.render(messages[:k], tools, add_generation_prompt=False)
             upto = self.render(messages[: k + 1], tools, add_generation_prompt=False)
             prompt = self.render(messages[:k], tools, add_generation_prompt=True)
-            if not (full.startswith(before) and full.startswith(upto)):
+            if not (full.startswith(upto) and upto.startswith(before)):
                 raise _fail("template_prefix_unstable", "turn_render_not_a_prefix_of_full_render")
             if len(prompt) < len(before) or len(before) < previous_end:
                 raise _fail("mask_covers_non_assistant", "assistant_span_starts_in_other_turn")
@@ -452,11 +447,18 @@ class ChatRenderer:
             previous_end = len(upto)
 
         ids, offsets = self._ids(full)
-        for j in range(len(ids)):
-            if ids[j] in self._special_ids and j > 0 and ids[j - 1] == ids[j]:
+        for left, right in zip(ids, ids[1:], strict=False):
+            if left == right and right in self._special_ids:
                 raise _fail("special_token_doubled", "same_special_token_twice_in_a_row")
-        if self._bos_id is not None and ids.count(self._bos_id) > 1:
+        if ids.count(self._bos_id) > 1:  # type: ignore[arg-type]
             raise _fail("special_token_doubled", "bos_token_more_than_once")
+
+        # Train vs inference: the ids the serving path builds for the prompt are exactly the ids the
+        # trainer sees before the assistant turn.
+        for prompt in prompts:
+            prompt_ids, _ = self._ids(prompt)
+            if ids[: len(prompt_ids)] != prompt_ids:
+                raise _fail("train_inference_mismatch", "prompt_token_ids_differ_from_training")
 
         mask = [0] * len(ids)
         for _k, start, end in spans:
@@ -464,7 +466,7 @@ class ChatRenderer:
             for j, (s, e) in enumerate(offsets):
                 if s < start < e or s < end < e:
                     raise _fail("mask_boundary_unaligned", "token_straddles_assistant_boundary")
-                if start <= s and e <= end and e > s:
+                if start <= s and e <= end:
                     mask[j] = 1
                     supervised += 1
             if supervised == 0:
@@ -472,18 +474,10 @@ class ChatRenderer:
 
         self._check_rendered(full, messages, tools, spans)
 
-        for (_k, start, _end), prompt in zip(spans, prompts, strict=True):
-            prompt_ids, _ = self._ids(prompt)
-            n = len(prompt_ids)
-            if ids[:n] != prompt_ids or (n < len(offsets) and offsets[n][0] < start):
-                raise _fail("train_inference_mismatch", "prompt_token_ids_differ_from_training")
-
-        truncated = 0
-        if len(ids) > max_seq_length:
-            if any(mask[max_seq_length:]):
-                raise _fail("assistant_turn_truncated", "cut_drops_a_supervised_token")
-            truncated = len(ids) - max_seq_length
-            ids, mask = ids[:max_seq_length], mask[:max_seq_length]
+        if any(mask[max_seq_length:]):
+            raise _fail("assistant_turn_truncated", "cut_drops_a_supervised_token")
+        truncated = max(0, len(ids) - max_seq_length)
+        ids, mask = ids[:max_seq_length], mask[:max_seq_length]
         labels = tuple(t if m else IGNORE_INDEX for t, m in zip(ids, mask, strict=True))
         return TrainingExample(
             input_ids=tuple(ids),
@@ -523,13 +517,12 @@ class ChatRenderer:
         for k, message in enumerate(messages):
             start, end = regions[k]
             part = full[start:end]
-            role = message["role"]
             text = str(message["content"]).strip()
-            if role == "tool":
+            if message["role"] == "tool":
                 if str(message["tool_call_id"]) not in part or (text and text not in part):
                     raise _fail("tool_format_unsupported", "tool_result_not_rendered")
                 continue
-            if not part.strip() or (text and text not in part):
+            if not part.split() or (text and text not in part):
                 raise _fail("role_unhandled", "message_not_rendered")
             calls = cast("list[dict[str, object]]", message.get("tool_calls", []))
             for call in calls:
