@@ -141,6 +141,11 @@ __all__ = [
 EXPORT_MAPPING_SHA256 = canonical_sha256(EXPORT_MAPPING_DOCUMENT)
 _RESOURCE = "review_export"
 _SOURCE_CODES = {"source_unreadable": "source_unreadable"}
+# FTF-0519 role -> its role class (an exact lookup: any other role is the sealed final suite).
+_ROLE_CLASS = {
+    **{role: TRAINING_ROLES for role in TRAINING_ROLES},
+    **{role: DEVELOPMENT_ROLES for role in DEVELOPMENT_ROLES},
+}
 _LOCK_NOT_AVAILABLE = "55P03"
 _TERMINAL = frozenset(
     {
@@ -219,9 +224,13 @@ _QUEUE_COLUMNS = (
 
 
 class _Stop(Exception):  # noqa: N818 - internal control flow carrying a code
+    """`transient` is decided once, here, by exact membership: an outage stays `pending`
+    (resumable), every other code ends the export `failed`."""
+
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+        self.transient = code in _TRANSIENT
 
 
 def _export_of(row: Any) -> ReviewExportRecord:
@@ -264,10 +273,11 @@ def locked_role_verdict(role: str, same_project: bool, target_purpose: str) -> s
     role outside train / validation / development_eval (the final suite) is never exported from
     any project; within the project, content never crosses between the training roles and the
     development role."""
-    if role not in (*TRAINING_ROLES, *DEVELOPMENT_ROLES):
+    role_class = _ROLE_CLASS.get(role)
+    if role_class is None:
         return "sealed_content_refused"
     target_class = DEVELOPMENT_ROLES if pinned_role_for_purpose(target_purpose) else TRAINING_ROLES
-    if same_project and role not in target_class:
+    if same_project and role_class is not target_class:
         return "split_role_conflict"
     return None
 
@@ -728,7 +738,7 @@ def _run(
         try:
             again = _read(session, organization_id, queue, owner_api)
         except _Stop as stop:
-            if stop.code in _TRANSIENT:
+            if stop.transient:
                 raise
             raise _Stop("export_source_changed") from None
         if again != read:
@@ -829,12 +839,13 @@ def _record_stop(
     session_factory: Callable[[], Session],
     organization_id: uuid.UUID,
     export_id: uuid.UUID,
-    code: str,
+    stop: _Stop,
     actor: UploadActor,
 ) -> None:
     """A verdict ends the export `failed`; an outage keeps it `pending` with `last_error`."""
+    code = stop.code
     with tenant_scoped_session(session_factory, organization_id) as session:
-        if code in _TERMINAL:
+        if not stop.transient:
             changed = execute_tenant_scoped(
                 session,
                 organization_id,
@@ -940,7 +951,7 @@ def create_review_export(
     except _Stop as stop:
         for target in written:
             _abort_best_effort(upload_storage, target)
-        _record_stop(session_factory, organization_id, export.id, stop.code, actor)
+        _record_stop(session_factory, organization_id, export.id, stop, actor)
         raise ReviewExportError(stop.code) from None
     except BaseException:
         # Anything unexpected rolled the transaction back too: never leave the bytes behind.

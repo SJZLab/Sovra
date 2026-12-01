@@ -551,6 +551,7 @@ class MemoryS3:
         self.put_error: BaseException | None = None
         self.corrupt: bytes | None = None
         self.head_error: BaseException | None = None
+        self.head_calls = 0
         self.delete_error: BaseException | None = None
         self.deleted: list[str] = []
 
@@ -564,6 +565,7 @@ class MemoryS3:
         return []
 
     def head_object(self, bucket: str, key: str) -> dict[str, str]:
+        self.head_calls += 1
         if self.head_error is not None:
             raise self.head_error
         if key not in self.objects:
@@ -1354,6 +1356,12 @@ def test_g_outages() -> None:
                     row["status"] == status and q2_env.counts()[1:4] == (0, 0, 0),
                 )
                 check("G", f"{label}: nothing left in storage", q2_env.s3.objects == {})
+                if label == "put fails":
+                    check(
+                        "G",
+                        "a failed put is reported at once, never verified as if stored",
+                        q2_env.s3.head_calls == 0,
+                    )
             finally:
                 q2_env.close()
 
@@ -1655,6 +1663,20 @@ def test_g_mutation_pins() -> None:
             "I",
             f"an unreadable source is an outage: source_unreadable, pending ({got})",
             got == "source_unreadable" and env.row("unreadable")["status"] == "pending",
+        )
+
+        # the server refuses the listing (not an outage): a verdict, failed
+        class Refusing(rm.ArgillaReviewApi):
+            def list_records(self, dataset_id: str) -> Any:
+                raise P2T.ArgillaRejectedError("refused")
+
+        got = xcode(
+            lambda: env.export(queue, "refused", owner_api=Refusing(env.owner_client.transport))
+        )
+        check(
+            "I",
+            f"a refused listing is argilla_rejected and failed ({got})",
+            got == "argilla_rejected" and env.row("refused")["status"] == "failed",
         )
         # a create_upload_session refusal after the preflight passed
         env.session_create_error = DatasetSourceAuthorizationError("revoked")
