@@ -1350,9 +1350,11 @@
       "blockers": []
     },
     "FTF-0907": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "d259111baaac41e09f7d7ed9904a192a427f5e3b"
+      ],
       "independent_review": null,
       "blockers": []
     },
