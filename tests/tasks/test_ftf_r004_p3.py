@@ -3258,7 +3258,7 @@ def test_f1_unenumerable_descriptors_refuse_the_run() -> None:
     try:
         got = _code(bridge._connected_non_local_sockets)
     finally:
-        os.dup = real_dup  # type: ignore[assignment]
+        os.dup = real_dup
     check(
         "FTF-R004-P3-F1",
         f"a descriptor that cannot be duplicated for inspection -> refused (got {got})",
@@ -3276,7 +3276,7 @@ def test_f1_unenumerable_descriptors_refuse_the_run() -> None:
     try:
         got = _code(getattr(bridge, "_is_connected_non_local", lambda _fd: None), dup)
     finally:
-        bridge.socket = real_socket  # type: ignore[assignment]
+        bridge.socket = real_socket
     check(
         "FTF-R004-P3-F1",
         f"a socket descriptor that cannot be wrapped -> refused, its duplicate closed (got {got})",
