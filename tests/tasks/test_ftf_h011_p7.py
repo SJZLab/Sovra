@@ -15,7 +15,7 @@ Grouped, label-mapped and XLSX mappings are stored, previewed and approved throu
 - ROLES: the raw role values of a grouped source are observed from its role column.
 - CRIT: the grouped critical checks (`user` and `assistant` targets; no `tool` target).
 - FIT: a grouped mapping runs on CSV only; an XLSX mapping must name its worksheet.
-- MIG: migration 0041 chains on 0040, admits xlsx, and wraps both new CHECKs in COALESCE(..., false).
+- MIG: migration 0042 chains on 0041_evaluation_runs, admits xlsx, and wraps both new CHECKs in COALESCE(..., false).
 - CON: the 05 contract carries the grouped shape, `label_enum_map`, `raw_rows` (not required) and the
   `mapping-worksheets` path; the routes serialize `raw_rows` and the worksheet listing.
 - SHEETS: the worksheet listing refuses a non-XLSX dataset before any byte is read.
@@ -305,8 +305,12 @@ def test_fit() -> None:
 
 
 def test_migration() -> None:
-    src = (ROOT / "apps/api/alembic/versions/0041_dataset_mappings_p7.py").read_text()
-    check("MIG-1", "0041 chains on 0040", 'down_revision = "0040_training_experiments"' in src)
+    src = (ROOT / "apps/api/alembic/versions/0042_dataset_mappings_p7.py").read_text()
+    check(
+        "MIG-1",
+        "0042 chains on 0041_evaluation_runs",
+        'down_revision = "0041_evaluation_runs"' in src,
+    )
     check(
         "MIG-2",
         "the importer CHECK admits xlsx",
@@ -689,8 +693,8 @@ def test_migration_offline_sql() -> None:
         )
         return ran.stdout if ran.returncode == 0 else f"FAILED {ran.stderr[-300:]}"
 
-    up = sql("0040_training_experiments:0041_dataset_mappings_p7")
-    down = sql("0041_dataset_mappings_p7:0040_training_experiments", "downgrade")
+    up = sql("0041_evaluation_runs:0042_dataset_mappings_p7")
+    down = sql("0042_dataset_mappings_p7:0041_evaluation_runs", "downgrade")
     check(
         "MIG-5",
         f"upgrade drops and re-adds the importer CHECK with xlsx ({up[-400:]})",

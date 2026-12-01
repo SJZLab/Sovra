@@ -18,8 +18,8 @@ Row-level security is untouched: `dataset_mappings` keeps ENABLE + FORCE row-lev
 CHECK and drops the two new ones; it fails closed (a check violation) while any `xlsx` row exists,
 because the older schema cannot hold one.
 
-Revision ID: 0041_dataset_mappings_p7
-Revises: 0040_training_experiments
+Revision ID: 0042_dataset_mappings_p7
+Revises: 0041_evaluation_runs
 Create Date: 2026-12-01
 """
 
@@ -27,8 +27,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0041_dataset_mappings_p7"
-down_revision = "0040_training_experiments"
+revision = "0042_dataset_mappings_p7"
+down_revision = "0041_evaluation_runs"
 branch_labels = None
 depends_on = None
 
