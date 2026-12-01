@@ -647,6 +647,43 @@ def part_u() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+def part_r() -> None:
+    """Rounding: an estimated amount is rounded UP, so a positive rate is never priced at zero
+    and a cost just above a limit is never rounded down into it."""
+    tiny = est(
+        rate_profile=rate(rate_amount=Decimal("0.000001")),
+        config=resolved(**{"budget.max_wall_clock_seconds": 60}),
+        throughput=throughput(tokens_per_second=10**9),
+    ).to_dict()["cost"]
+    check(
+        "R1",
+        "a tiny positive rate is never priced at zero (max)",
+        tiny["max"]["amount"] == "0.0001",
+    )
+    check(
+        "R2",
+        "a tiny positive rate is never priced at zero (min)",
+        tiny["min"]["amount"] == "0.0001",
+    )
+    flip = est(
+        rate_profile=rate(rate_amount=Decimal("0.0066")),
+        config=resolved(**{"budget.max_wall_clock_seconds": 60}),
+        budget=budget(total=Decimal("0.0001"), reserved=Decimal("0")),
+    ).to_dict()
+    check(
+        "R3",
+        "0.00011 rounds up to 0.0002 and exceeds a 0.0001 headroom (never rounded down into it)",
+        flip["cost"]["max"]["amount"] == "0.0002"
+        and flip["budget"]["policy_headroom"]["status"] == "exceeds",
+    )
+    for tag, bad in (("R4", Decimal("NaN")), ("R5", Decimal("Infinity")), ("R6", 2.4)):
+        check(
+            tag,
+            f"a non-finite or non-Decimal rate ({bad!r}) -> BLOCKED rate_profile_invalid",
+            blocked_code(est(rate_profile=rate(rate_amount=bad))) == "rate_profile_invalid",
+        )
+
+
 def part_b() -> None:
     d = est().to_dict()["budget"]
     check(
@@ -1426,6 +1463,15 @@ def clauses(m: Any) -> dict[str, bool]:
         "not a settlement": not _settles(e().cost_max),
         "kind estimate": d()["kind"] == "estimate" and d(rate_profile=None)["kind"] == "estimate",
         "unknown device refused": code(device_uuid="GPU-nope") == "device_not_in_inventory",
+        "rounded up, never to zero": m.estimate_compute(
+            (device(),),
+            request(
+                m,
+                rate_profile=rate(m, rate_amount=Decimal("0.000001")),
+                config=resolved(**{"budget.max_wall_clock_seconds": 60}),
+            ),
+        ).to_dict()["cost"]["max"]["amount"]
+        == "0.0001",
         "unqualified device refused": m.estimate_compute(
             (device(qualified=False),), request(m)
         ).status
@@ -1546,6 +1592,17 @@ FAULTS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     ("F15", "unqualified device refused", [("    if not device.qualified:", "    if False:")]),
+    (
+        "F16",
+        "rounded up, never to zero",
+        [
+            ("rounding=ROUND_CEILING)", "rounding=ROUND_HALF_EVEN)"),
+            (
+                "from decimal import ROUND_CEILING, Decimal",
+                "from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal",
+            ),
+        ],
+    ),
 ]
 
 
@@ -1573,6 +1630,7 @@ def main() -> None:
         tmp = Path(raw)
         part_e()
         part_u()
+        part_r()
         part_b()
         part_s()
         part_p(tmp)

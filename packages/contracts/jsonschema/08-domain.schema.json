@@ -496,6 +496,7 @@
         "model_facts_mismatch",
         "rate_profile_unavailable",
         "rate_profile_wrong_unit",
+        "rate_profile_invalid",
         "rate_profile_zero",
         "rate_profile_not_yet_effective",
         "rate_profile_expired"

@@ -81,6 +81,7 @@ ESTIMATE_BLOCKED_CODES: tuple[str, ...] = (
     "model_facts_mismatch",
     "rate_profile_unavailable",
     "rate_profile_wrong_unit",
+    "rate_profile_invalid",
     "rate_profile_zero",
     "rate_profile_not_yet_effective",
     "rate_profile_expired",
@@ -268,6 +269,8 @@ def _check_rate(rate: RateProfile | None, as_of: datetime) -> RateProfile | Bloc
             f"rate {rate.profile_id} is {rate.profile_type}/{rate.rate_unit}, "
             f"local compute needs {LOCAL_RATE_TYPE}/{LOCAL_RATE_UNIT}",
         )
+    if type(rate.rate_amount) is not Decimal or not rate.rate_amount.is_finite():
+        return _blocked("rate_profile_invalid", f"rate {rate.profile_id} is not a finite amount")
     if rate.rate_amount <= 0:
         return _blocked(
             "rate_profile_zero", f"rate {rate.profile_id} is zero; local compute is not free"
