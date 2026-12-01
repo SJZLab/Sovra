@@ -541,7 +541,7 @@ def guard_suite() -> None:
             del short[key]
             refused(
                 f"config without {key}",
-                lambda c=short: cc.check_axolotl_config(c, jd),
+                functools.partial(cc.check_axolotl_config, short, jd),
                 "config_value_invalid",
             )
         for key in (" base_model", "BASE_MODEL", "Datasets"):
