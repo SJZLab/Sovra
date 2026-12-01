@@ -41,7 +41,8 @@ Order (each step refuses with a typed `BaseArtifactLoadError` before the next on
      pickle-capable files are `unsafe_weight_format`, anything else off the list is
      `artifact_file_unexpected`, a required file absent is `artifact_file_missing`. `tokenizer.json`
      is required (the worker loads a fast tokenizer only).
-  4. the artifact prefix is listed; a current object the manifest does not name is
+  4. the artifact prefix is listed (ListObjectVersions); a current object the manifest does not
+     name is
      `artifact_file_unexpected`, so the prefix holds exactly the approved set.
   5. every file is fetched at its pinned version through FTF-0303 (bucket and tenant prefix
      checks, exact size) and its sha256 compared (`artifact_file_missing`,
@@ -344,13 +345,20 @@ def _list_current_keys(
     policy: ConnectionPolicy,
     fetch: FetchFn,
 ) -> set[str]:
-    """Every current object key under `prefix` (ListObjectsV2, paginated, bounded)."""
+    """Every key under `prefix` whose latest version is an object, not a delete marker
+    (ListObjectVersions, paginated, bounded). ListObjectVersions, not ListObjectsV2: the artifact
+    bucket is versioned, and on the pinned SeaweedFS 3.99 ListObjectsV2 returns doubled keys for a
+    versioned bucket (seen live in this task's integration job), while ListObjectVersions returns
+    exact keys (FTF-0500B's live suite asserts this on the same image)."""
     keys: set[str] = set()
-    token: str | None = None
+    key_marker: str | None = None
+    version_marker: str | None = None
     for _page in range(LIST_MAX_PAGES):
-        query = {"list-type": "2", "prefix": prefix}
-        if token is not None:
-            query["continuation-token"] = token
+        query = {"versions": "", "prefix": prefix}
+        if key_marker is not None:
+            query["key-marker"] = key_marker
+            if version_marker:
+                query["version-id-marker"] = version_marker
         signed = sign_request(
             method="GET",
             endpoint=connection.endpoint,
@@ -368,22 +376,24 @@ def _list_current_keys(
             raise _blocked("listing_refused")
         try:
             root = ET.fromstring(response.body)
-            if root.tag != f"{_S3_NS}ListBucketResult":
+            if root.tag != f"{_S3_NS}ListVersionsResult":
                 raise ValueError
-            for contents in root.findall(f"{_S3_NS}Contents"):
-                key = contents.findtext(f"{_S3_NS}Key")
+            for version in root.findall(f"{_S3_NS}Version"):
+                key = version.findtext(f"{_S3_NS}Key")
                 if key is None:
                     raise ValueError
-                keys.add(key)
+                if version.findtext(f"{_S3_NS}IsLatest") == "true":
+                    keys.add(key)
             truncated = root.findtext(f"{_S3_NS}IsTruncated") == "true"
-            token = root.findtext(f"{_S3_NS}NextContinuationToken")
+            key_marker = root.findtext(f"{_S3_NS}NextKeyMarker")
+            version_marker = root.findtext(f"{_S3_NS}NextVersionIdMarker")
         except (ET.ParseError, ValueError):
             raise _blocked("listing_unreadable") from None
         if len(keys) > LIST_MAX_KEYS:
             raise _fail("artifact_file_unexpected", "prefix_holds_too_many_objects")
         if not truncated:
             return keys
-        if not token:
+        if not key_marker:
             raise _blocked("listing_unreadable")
     raise _blocked("listing_unbounded")
 

@@ -125,6 +125,7 @@ class Store:
     page_size: int = 2
     requests: list[str] = field(default_factory=list)
     policies: list[Any] = field(default_factory=list)
+    markers: set[tuple[str, str]] = field(default_factory=set)
     fail: Callable[[str], GuardedResponse | None] | None = None
 
     def put(self, key: str, body: bytes) -> str:
@@ -142,11 +143,11 @@ class Store:
             if injected is not None:
                 return injected
         parts = urlsplit(url)
-        query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
         bucket, _, key = parts.path.lstrip("/").partition("/")
         if bucket != BUCKET:
             return GuardedResponse(status=404, headers={}, body=b"", final_url=url)
-        if not key and query.get("list-type") == "2":
+        if not key and "versions" in query:
             return self._list(url, query)
         for version, body in self.objects.get(key, []):
             if version == query.get("versionId"):
@@ -156,17 +157,36 @@ class Store:
         return GuardedResponse(status=404, headers={}, body=b"", final_url=url)
 
     def _list(self, url: str, query: dict[str, str]) -> GuardedResponse:
-        keys = sorted(k for k in self.objects if k.startswith(query.get("prefix", "")))
-        start = int(query.get("continuation-token", "0"))
-        page = keys[start : start + self.page_size]
-        more = start + self.page_size < len(keys)
-        body = f'<?xml version="1.0"?><ListBucketResult xmlns="{S3_NS}">'
-        body += "".join(f"<Contents><Key>{saxutils.escape(k)}</Key></Contents>" for k in page)
+        """ListObjectVersions: every version, newest first per key, the last put IsLatest."""
+        rows = [
+            (k, v, i == len(vs) - 1)
+            for k in sorted(self.objects)
+            if k.startswith(query.get("prefix", ""))
+            for vs in [self.objects[k]]
+            for i, (v, _b) in reversed(list(enumerate(vs)))
+        ]
+        start = int(query.get("key-marker", "0"))
+        page = rows[start : start + self.page_size]
+        more = start + self.page_size < len(rows)
+        body = f'<?xml version="1.0"?><ListVersionsResult xmlns="{S3_NS}">'
+        for k, v, latest in page:
+            tag = "DeleteMarker" if (k, v) in self.markers else "Version"
+            body += (
+                f"<{tag}><Key>{saxutils.escape(k)}</Key><VersionId>{v}</VersionId>"
+                f"<IsLatest>{'true' if latest else 'false'}</IsLatest></{tag}>"
+            )
         body += f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"
         if more:
-            body += f"<NextContinuationToken>{start + self.page_size}</NextContinuationToken>"
-        body += "</ListBucketResult>"
+            body += f"<NextKeyMarker>{start + self.page_size}</NextKeyMarker>"
+            body += "<NextVersionIdMarker>m</NextVersionIdMarker>"
+        body += "</ListVersionsResult>"
         return GuardedResponse(status=200, headers={}, body=body.encode(), final_url=url)
+
+    def delete_marker(self, key: str) -> None:
+        """A delete marker becomes the latest version: the key is no longer current."""
+        version = f"dm-{uuid.uuid4().hex[:6]}"
+        self.objects.setdefault(key, []).append((version, b""))
+        self.markers.add((key, version))
 
 
 CONNECTION = PrivateS3ConnectionConfig(
@@ -449,7 +469,7 @@ def acceptance_suite() -> None:
     # Pagination of the listing is followed (page size 2, five objects).
     check(
         "listing: continuation pages were requested",
-        any("continuation-token" in u for u in case.store.requests),
+        any("key-marker" in u for u in case.store.requests),
     )
 
 
@@ -618,6 +638,20 @@ def consistency_suite() -> None:
         run(build_case(extra_objects={PREFIX + "notes.txt": b"x"})),
         "artifact_file_unexpected",
     )
+    deleted = build_case(extra_objects={PREFIX + "notes.txt": b"x"})
+    deleted.store.delete_marker(PREFIX + "notes.txt")
+    check(
+        "listing: a key whose latest version is a delete marker is not a current object",
+        run(deleted).error is None,
+    )
+    revived = build_case(extra_objects={PREFIX + "notes.txt": b"x"})
+    revived.store.delete_marker(PREFIX + "notes.txt")
+    revived.store.put(PREFIX + "notes.txt", b"y")
+    expect_refused(
+        "listing: a key re-created after a delete marker is current again",
+        run(revived),
+        "artifact_file_unexpected",
+    )
     expect_refused(
         "manifest pins a version that does not exist",
         run(build_case(entry_over={"tokenizer.json": {"version_id": "v9-gone"}})),
@@ -744,7 +778,7 @@ def fail_closed_suite() -> None:
     case = build_case()
     case.store.fail = lambda url: (
         GuardedResponse(status=500, headers={}, body=b"", final_url=url)
-        if "list-type" in url
+        if "versions=" in url
         else None
     )
     expect_refused("listing 500", run(case), "object_store_unavailable", "blocked")
@@ -752,7 +786,7 @@ def fail_closed_suite() -> None:
     case = build_case()
     case.store.fail = lambda url: (
         GuardedResponse(status=200, headers={}, body=b"<oops", final_url=url)
-        if "list-type" in url
+        if "versions=" in url
         else None
     )
     expect_refused("listing unreadable", run(case), "object_store_unavailable", "blocked")
@@ -934,7 +968,7 @@ def hardening_suite() -> None:
     # Listing failures are blocked; listing limits are enforced with their own reasons.
     def listing(response: Callable[[str], GuardedResponse | None]) -> Case:
         c = build_case()
-        c.store.fail = lambda url: response(url) if "list-type" in url else None
+        c.store.fail = lambda url: response(url) if "versions=" in url else None
         return c
 
     def unreachable_listing(url: str) -> GuardedResponse | None:
@@ -955,8 +989,8 @@ def hardening_suite() -> None:
         "listing_refused",
     )
     no_key = (
-        f'<ListBucketResult xmlns="{S3_NS}"><Contents></Contents>'
-        "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        f'<ListVersionsResult xmlns="{S3_NS}"><Version></Version>'
+        "<IsTruncated>false</IsTruncated></ListVersionsResult>"
     )
     expect_refused(
         "listing entry without a key",
@@ -969,7 +1003,7 @@ def hardening_suite() -> None:
         "blocked",
         "listing_unreadable",
     )
-    no_ns = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+    no_ns = "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>"
     expect_refused(
         "listing without the S3 namespace (unknown shape)",
         run(
@@ -982,7 +1016,7 @@ def hardening_suite() -> None:
         "listing_unreadable",
     )
     no_token = (
-        f'<ListBucketResult xmlns="{S3_NS}"><IsTruncated>true</IsTruncated></ListBucketResult>'
+        f'<ListVersionsResult xmlns="{S3_NS}"><IsTruncated>true</IsTruncated></ListVersionsResult>'
     )
     expect_refused(
         "truncated listing without a continuation token",
