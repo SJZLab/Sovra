@@ -71,7 +71,15 @@ package = false
 # - fastmcp < 4 (axolotl fork, via openenv-core 0.2.1): the constraint keeps the resolver off it
 #   (openenv-core resolves to 0.2.0, which does not depend on fastmcp);
 # - semver 3.1.0 (inspect-ai, default env) GHSA-3qgw-g8j9-rcg4, fixed in 3.1.3.
-constraint-dependencies = ["fastmcp>=4.2.6", "semver>=3.1.3"]
+# - joserfc 1.7.5 (default env) GHSA-9pg5-8c7x-5hfx, fixed in 1.7.6.
+constraint-dependencies = ["fastmcp>=4.2.6", "semver>=3.1.3", "joserfc>=1.7.6"]
+# lm-eval is pulled in only by axolotl 0.21.1 (`lm_eval==0.4.11`) for its optional lm_eval
+# evaluation integration. The Factory never evaluates through Axolotl (evaluation is Inspect AI,
+# docs/architecture/REFERENCE_REPOSITORIES.md), and lm-eval brings sqlitedict 2.1.0 (HIGH
+# GHSA-g4r7-86gm-pgqc / PYSEC-2026-1939, no fixed release). Excluded from the resolution;
+# config_compiler.py refuses any lm_eval integration key, and tests/tasks/test_ftf_r003_p1.py
+# fails if lm-eval or sqlitedict reappears in uv.lock.
+exclude-dependencies = ["lm-eval"]
 # Axolotl 0.21.1's own exact pins hold vulnerable versions, so they are overridden:
 # - pillow 12.3.0 (gradio==6.29.1 caps pillow < 13; 58 advisories, all fixed in 13.0.0);
 # - fsspec 2025.10.0 (GHSA-27vj-qcqg-25rc / PYSEC-2026-4217, fixed in 2026.6.0), held there by

@@ -557,6 +557,16 @@ def guard_suite() -> None:
             "config_value_invalid",
         )
         accepted("qlora with a 4-bit load", with_(adapter="qlora", load_in_4bit=True))
+        lm_eval_plugin = "axolotl.integrations.lm_eval.LMEvalPlugin"
+        for label, over in (
+            ("lm_eval plugin", {"plugins": [lm_eval_plugin]}),
+            ("lm_eval plugin as a string", {"plugins": lm_eval_plugin}),
+            ("lm_eval_tasks", {"lm_eval_tasks": ["hellaswag"]}),
+            ("lm_eval_batch_size", {"lm_eval_batch_size": 8}),
+            ("do_causal_lm_eval", {"do_causal_lm_eval": True}),
+        ):
+            refused(label, with_(**over), "lm_eval_integration_refused")
+        refused("a non-lm_eval plugin", with_(plugins=["x.Y"]), "plugin_refused")
         missing = copy.deepcopy(base)
         del missing["datasets"]
         refused(
@@ -953,6 +963,23 @@ def installed_suite() -> None:
         ]
         faults += [
             (
+                "validator enables do_causal_lm_eval",
+                lambda r: r.__setitem__("do_causal_lm_eval", True),
+                "lm_eval_integration_refused",
+            ),
+            (
+                "validator adds lm_eval tasks",
+                lambda r: r.__setitem__("lm_eval_tasks", ["hellaswag"]),
+                "lm_eval_integration_refused",
+            ),
+            (
+                "validator adds the lm_eval plugin",
+                lambda r: r.__setitem__("plugins", ["axolotl.integrations.lm_eval.LMEvalPlugin"]),
+                "lm_eval_integration_refused",
+            ),
+        ]
+        faults += [
+            (
                 "validator lowercases the base model path",
                 lambda r: r.__setitem__("base_model", r["base_model"].lower()),
                 "axolotl_config_drifted",
@@ -1052,6 +1079,28 @@ def installed_suite() -> None:
         job.close()
 
 
+def lock_suite() -> None:
+    """lm-eval (and the sqlitedict 2.1.0 it pulls in: HIGH advisories, no fixed release) stays out
+    of the lock; the Factory never evaluates through Axolotl (Control-plane ruling)."""
+    import importlib.util
+    import tomllib
+
+    names = {p["name"] for p in tomllib.loads((ROOT / "uv.lock").read_text())["package"]}
+    for name in ("lm-eval", "sqlitedict"):
+        check(f"{name} is not in uv.lock", name not in names)
+    check("axolotl is locked", "axolotl" in names)
+    uv = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]
+    check(
+        "lm-eval is excluded from the resolution",
+        "lm-eval" in uv.get("exclude-dependencies", []),
+    )
+    for module in ("lm_eval", "sqlitedict"):
+        check(
+            f"{module} is not importable in the training environment",
+            importlib.util.find_spec(module) is None,
+        )
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     acceptance_suite()
@@ -1059,6 +1108,7 @@ def main() -> None:
     data_suite()
     integrity_suite()
     installed_suite()
+    lock_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} {CID} check(s) failed")
