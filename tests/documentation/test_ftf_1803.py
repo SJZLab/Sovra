@@ -10,11 +10,10 @@ Checks on the machine-readable `security-controls` block:
   1. Every `path::symbol` implementation exists and the symbol is a top-level def, class or
      assignment in that file (parsed with ast, never grep).
   2. Every cited test file exists.
-  3. Status is never above the tracker: `certified` needs every task CERTIFIED in
-     docs/spec-matrix.yaml or a `**<id>: CERTIFIED (L2)**` line in docs/certifications/ledger.md;
-     `provisional` needs every task at least PROVISIONAL (or certified); `merged-unreviewed` needs
-     merged code; `not-built` controls cite no implementation. Every task id exists in the matrix
-     (a child slice's parent must).
+  3. Status is never ABOVE the tracker (an overclaim fails): `certified` needs every task
+     CERTIFIED in docs/spec-matrix.yaml or a `**<id>: CERTIFIED (L2)**` ledger line; `provisional`
+     needs every task at least PROVISIONAL; `not-built` cites no code. A page BEHIND the tracker
+     (a task certified since) only prints a WARN, so a certification never reddens this gate.
   4. Wiring is real: a `live` or `operator-cli` control names entry points (API app factory, a
      `*_routes.py` module, or a module with a `__main__` guard) that sit on a real use chain of
      the first implementation symbol -- a reverse call graph at top-level-definition granularity
@@ -23,11 +22,14 @@ Checks on the machine-readable `security-controls` block:
      tests are run by ci.yml, and the section 4 table agrees with the block.
   5. Every control area the packet requires (section 51 security tests plus the architecture
      scope) is addressed by at least one control.
-  6. Threats and risks: every threat and risk id in the block has a row in the page, every
-     threat row names controls that exist, and every control id in a row exists.
+  6. Threats and risks: every threat row names existing controls; the risks list is R01..Rn
+     with a row for each and no extra rows; a `tested` risk names a test file that exists.
   7. Negative acceptance: the page states that a private-cloud label or canary result is not a
-     blanket no-leak guarantee, and no line makes an absolute no-leak claim.
-  8. Fault injection: each check is shown able to fail on a mutated copy of the page.
+     blanket no-leak guarantee, and no sentence makes an absolute no-leak claim unless a negation
+     of that claim comes before it in the same sentence.
+  8. Fault injection: each check is shown able to fail on a mutated copy of the page, against a
+     synthetic tracker built from the clean page (never the live tracker, so a certification
+     elsewhere can never stop a fault from firing).
 
 Run directly: python3 tests/documentation/test_ftf_1803.py
 """
@@ -81,14 +83,18 @@ NEGATIVE_ACCEPTANCE = (
     "  no-leak guarantee."
 )
 ABSOLUTE_CLAIM = re.compile(
-    r"guarantee|leak-free|no leakage|cannot leak|never leaks|zero leakage|proves no leak", re.I
-)
-NEGATION_BEFORE = re.compile(
-    r"\b(not|never|no)\b[^.]*?(guarantee|leak-free|leakage|cannot leak|never leaks|proves no leak)",
+    r"guarantee|leak-free|no leakage|zero leakage|cannot leak|never leaks|proves no leak"
+    r"|cannot leave|never leaves|no data leaves|nothing leaves|no data can leave",
     re.I,
 )
+# A claim is allowed only when a negation of the claim itself comes before it in the same
+# sentence ("is not a blanket no-leak guarantee"). "no" is not a negator here: "no doubt ...
+# leak-free" and "no data leaves" are claims, not negations.
+NEGATOR = re.compile(r"\b(not|never|nor|without)\b", re.I)
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n\|")
 
 _failures: list[str] = []
+_warnings: list[str] = []
 
 
 def check(tag: str, condition: object, detail: str = "") -> None:
@@ -122,7 +128,10 @@ def top_level_names(path: Path) -> set[str]:
     return names
 
 
-def tracker_states() -> tuple[dict[str, str], set[str]]:
+Tracker = tuple[dict[str, str], set[str]]
+
+
+def tracker_states() -> Tracker:
     matrix = yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
     states = {
         k: v["certification_state"]
@@ -282,14 +291,18 @@ def all_entry_points() -> list[Path]:
 # -- the document checks ----------------------------------------------------------------------
 
 
-def check_document(text: str) -> list[str]:
-    """Every drift finding for `text`; empty when the page is true to the code."""
+def check_document(text: str, tracker: Tracker) -> list[str]:
+    """Every drift finding for `text` against `tracker`; empty when the page is true to the code.
+    A page BEHIND the tracker (a task certified since the page was written) is a warning in
+    `_warnings`, never a failure, so a certification elsewhere never reddens this gate; a page
+    ABOVE the tracker (an overclaim) always fails."""
     _failures.clear()
+    _warnings.clear()
     try:
         data = control_block(text)
     except (ValueError, yaml.YAMLError) as exc:
         return [f"block: {exc}"]
-    states, certified_children = tracker_states()
+    states, certified_children = tracker
     controls = data["controls"]
     ids = [c.get("id") for c in controls]
     check("ids-unique", len(ids) == len(set(ids)), "duplicate control id")
@@ -364,6 +377,13 @@ def check_document(text: str) -> list[str]:
                 )
         if status == "not-built":
             check(f"{cid}-not-built", not impls and wiring == "none", "not-built cites code")
+        task_certified = [
+            states.get(t) == "CERTIFIED" or t in certified_children for t in tasks if t
+        ]
+        if status in {"provisional", "merged-unreviewed"} and tasks and all(task_certified):
+            _warnings.append(f"{cid}: every task is now certified; the page says {status}")
+        elif status == "merged-unreviewed" and any(states.get(t) == "PROVISIONAL" for t in tasks):
+            _warnings.append(f"{cid}: a task is now PROVISIONAL; the page says merged-unreviewed")
 
         # 4: wiring
         entries = [ROOT / e for e in (c.get("entry") or [])]
@@ -410,12 +430,22 @@ def check_document(text: str) -> list[str]:
             check(f"{tid}-controls", refs, "threat names no control")
             for r in refs:
                 check(f"{tid}-ref", r in id_set, f"{r} is not a control")
-    for rid in data.get("risks") or []:
+    risks = list(data.get("risks") or [])
+    expected_risks = [f"R{i:02d}" for i in range(1, len(risks) + 1)]
+    check("risks-list", risks == expected_risks, "risks must be R01..Rn with none removed")
+    rows = re.findall(r"^\| (R\d+) \|", text, re.M)
+    check("risks-rows", sorted(rows) == sorted(risks), f"rows {sorted(rows)} != list")
+    for rid in risks:
         row = re.search(rf"^\| {rid} \|(.*)$", text, re.M)
         check(f"{rid}-row", row, "risk has no row")
         if row:
             cells = [x.strip() for x in row.group(1).split("|")]
             check(f"{rid}-basis", "tested" in cells or "by-construction" in cells, "no basis")
+            if "tested" in cells:
+                cited = re.findall(r"`(tests/[\w./-]+\.py)`", row.group(1))
+                check(f"{rid}-tested", cited, "a tested risk must name its test")
+                for t in cited:
+                    check(f"{rid}-tested", (ROOT / t).is_file(), f"{t} does not exist")
             for r in re.findall(r"C-[A-Z]+-\d+", row.group(1)):
                 check(f"{rid}-ref", r in id_set, f"{r} is not a control")
     for r in set(re.findall(r"\bC-[A-Z]+-\d+\b", text)):
@@ -423,10 +453,29 @@ def check_document(text: str) -> list[str]:
 
     # 7: negative acceptance
     check("neg-statement", NEGATIVE_ACCEPTANCE in text, "negative-acceptance statement missing")
-    for line in text.splitlines():
-        if ABSOLUTE_CLAIM.search(line) and not NEGATION_BEFORE.search(line):
-            check("absolute-claim", False, line.strip()[:120])
+    for sentence in SENTENCE_END.split(text):
+        for claim in ABSOLUTE_CLAIM.finditer(sentence):
+            if not NEGATOR.search(sentence[: claim.start()]):
+                check("absolute-claim", False, " ".join(sentence.split())[:120])
     return list(_failures)
+
+
+def synthetic_tracker(text: str) -> Tracker:
+    """A tracker that agrees exactly with the clean page, built here, so the built-in faults
+    never depend on live tracker state (a certification elsewhere cannot stop one firing)."""
+    states: dict[str, str] = {}
+    children: set[str] = set()
+    for c in control_block(text)["controls"]:
+        state = {"certified": "CERTIFIED", "provisional": "PROVISIONAL"}.get(c["status"], "NONE")
+        for t in c.get("tasks") or []:
+            if re.search(r"-(P\d+[a-z]?|F\d+|S\d+|W\d+)$", t):
+                parent = re.sub(r"-(P\d+[a-z]?|F\d+|S\d+|W\d+)$", "", t)
+                states.setdefault(parent, "NONE")
+                if state == "CERTIFIED" or c["status"] == "provisional":
+                    children.add(t)
+            elif state == "CERTIFIED" or states.get(t) != "CERTIFIED":
+                states[t] = state
+    return states, children
 
 
 # -- fault injection --------------------------------------------------------------------------
@@ -437,7 +486,81 @@ def _mutate(text: str, old: str, new: str) -> str:
     return text.replace(old, new, 1)
 
 
-FAULTS: list[tuple[str, Callable[[str], str], str]] = [
+def _demote(task: str, to: str = "NONE") -> Callable[[Tracker], Tracker]:
+    def apply(tracker: Tracker) -> Tracker:
+        states, children = dict(tracker[0]), set(tracker[1])
+        states[task] = to
+        children.discard(task)
+        return states, children
+
+    return apply
+
+
+def _same(text: str) -> str:
+    return text
+
+
+# (name, page mutation, tracker mutation or None, expected finding tag)
+# (name, page mutation, [tracker mutation,] expected finding tag)
+FAULTS: list[tuple[Any, ...]] = [
+    (
+        "certified control whose task is not certified",
+        _same,
+        _demote("FTF-1503"),
+        "C-CSRF-01-certified",
+    ),
+    (
+        "certified control whose child slice is not certified",
+        _same,
+        _demote("FTF-H027-P1"),
+        "C-PRIV-01-certified",
+    ),
+    (
+        "provisional control whose task is not even provisional",
+        _same,
+        _demote("FTF-0803"),
+        "C-GPU-01-provisional",
+    ),
+    (
+        "tested risk loses its test",
+        lambda t: re.sub(
+            r"(\| R03 \|[^\n]*?)`tests/[\w./-]+\.py`", r"\1`tests/nope.py`", t, count=1
+        ),
+        None,
+        "R03-tested",
+    ),
+    (
+        "R14 row removed",
+        lambda t: re.sub(r"^\| R14 \|[^\n]*\n", "", t, count=1, flags=re.M),
+        None,
+        "R14-row",
+    ),
+    (
+        "R14 removed from the risks list",
+        lambda t: _mutate(t, ", R14,", ","),
+        None,
+        "risks-list",
+    ),
+    (
+        "claim with no negation before it",
+        lambda t: _mutate(
+            t,
+            "## 6. What this document",
+            "No doubt the private path is leak-free.\n\n## 6. What this document",
+        ),
+        None,
+        "absolute-claim",
+    ),
+    (
+        "no data leaves claim",
+        lambda t: _mutate(
+            t,
+            "## 6. What this document",
+            "With the boundary set, no data leaves the deployment.\n\n## 6. What this document",
+        ),
+        None,
+        "absolute-claim",
+    ),
     (
         "live entry imports the module but never uses the symbol",
         lambda t: _mutate(
@@ -492,24 +615,6 @@ FAULTS: list[tuple[str, Callable[[str], str], str]] = [
         "C-CSRF-01-test-path",
     ),
     (
-        "unreviewed control claimed certified",
-        lambda t: _mutate(
-            t,
-            "    status: merged-unreviewed\n    tasks: [FTF-0805]",
-            "    status: certified\n    tasks: [FTF-0805]",
-        ),
-        "C-PROV-01-certified",
-    ),
-    (
-        "provisional control claimed certified",
-        lambda t: _mutate(
-            t,
-            "    status: provisional\n    tasks: [FTF-0909]",
-            "    status: certified\n    tasks: [FTF-0909]",
-        ),
-        "C-EGR-02-certified",
-    ),
-    (
         "unwired CSRF claimed live",
         lambda t: _mutate(
             t,
@@ -535,7 +640,9 @@ FAULTS: list[tuple[str, Callable[[str], str], str]] = [
     ),
     (
         "threat cites unknown control",
-        lambda t: _mutate(t, "| TB6, TB10 | C-NET-01, C-PROV-01 |", "| TB6, TB10 | C-NET-09 |"),
+        lambda t: _mutate(
+            t, "| TB6, TB10 | C-NET-01, C-PROV-01, C-EVAL-01 |", "| TB6, TB10 | C-NET-09 |"
+        ),
         "T08-ref",
     ),
     (
@@ -567,7 +674,9 @@ FAULTS: list[tuple[str, Callable[[str], str], str]] = [
 
 def main() -> int:
     text = DOC.read_text(encoding="utf-8")
-    findings = check_document(text)
+    findings = check_document(text, tracker_states())
+    for w in _warnings:
+        print(f"WARN {w} (page is behind the tracker; update it at the next edit)")
     for f in findings:
         print(f"FAIL {f}")
     if findings:
@@ -576,9 +685,17 @@ def main() -> int:
     controls = control_block(text)["controls"]
     print(f"ok   document true to code: {len(controls)} controls, {len(REQUIRED_AREAS)} areas")
 
+    synthetic = synthetic_tracker(text)
+    baseline = check_document(text, synthetic)
+    if baseline:
+        print(f"FAIL clean page fails against its own synthetic tracker: {baseline[:3]}")
+        return 1
     missed = 0
-    for name, mutate, expected in FAULTS:
-        got = check_document(mutate(text))
+    for fault in FAULTS:
+        name, mutate, expected = fault[0], fault[1], fault[-1]
+        tracker_fault = fault[2] if len(fault) == 4 else None
+        tracker = tracker_fault(synthetic) if tracker_fault else synthetic
+        got = check_document(mutate(text), tracker)
         hit = any(g.startswith(f"{expected}:") for g in got)
         print(
             f"{'ok  ' if hit else 'FAIL'} fault '{name}' -> RED ({expected})"
@@ -586,7 +703,7 @@ def main() -> int:
             else f"FAIL fault '{name}' not detected; got {got[:3]}"
         )
         missed += 0 if hit else 1
-    if check_document(text):
+    if check_document(text, tracker_states()):
         print("FAIL clean page no longer passes after fault runs")
         return 1
     if missed:
