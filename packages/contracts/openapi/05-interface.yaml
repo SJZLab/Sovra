@@ -37,10 +37,11 @@ info:
     text or a storage key.
 
     FTF-H011-P3 adds the dataset field mapping surface under
-    `.../projects/{project_id}/datasets/{dataset_id}`: `mapping-probe`, `mapping-preview`,
+    `.../projects/{project_id}/datasets/{dataset_id}`: `mapping-probe`, `mapping-worksheets` (FTF-H011-P7), `mapping-preview`,
     `mappings` (propose, list), `mappings/{mapping_id}` (get), and `approve` / `reject`. The
     `DatasetMappingSpec` component mirrors the certified FTF-0502-P1 grammar
-    (`mapping_from_object`): a document is schema-valid exactly when that parser accepts it.
+    (`mapping_from_object`): a document is schema-valid exactly when that parser accepts it, except
+    the one cross-field rule of `label_enum_map` (a mapped label field must also be in `metadata`).
     Values of a probe or preview are masked (`{"masked": true, "chars": n}`) unless the caller is an
     admin or an ml_engineer on a public or internal connection, and a stored mapping's document and
     rationale are then withheld. Responses never carry an object key, a bucket or a credential.
@@ -1108,6 +1109,46 @@ paths:
           description: '`request_too_large`.'
         '503':
           description: '`storage_unavailable` or `storage_not_configured`.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/datasets/{dataset_id}/mapping-worksheets:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: dataset_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: >-
+        The importable worksheets of an XLSX dataset, for the mapping wizard's sheet picker
+        (FTF-H011-P7). Read-only; the body is the empty object. The audit event
+        `dataset_mapping.worksheets_probed` carries ids, a sheet count and the masked flag, never a
+        name.
+      operationId: listDatasetMappingWorksheets
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: The worksheet verdict (`state` completed, or failed with the importer's code).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetMappingWorksheets'
+        '400':
+          description: '`invalid_body`.'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          description: '`role_not_authorized`, `actor_not_auditable` or `purpose_not_authorized`.'
+        '404':
+          description: '`not_found`, identical for a missing, foreign and hidden held-out dataset.'
+        '409':
+          description: '`importer_unavailable` (the dataset is not XLSX) or `source_changed`.'
+        '413':
+          description: '`request_too_large`.'
+        '503':
+          description: '`storage_unavailable` or `storage_not_configured`.'
   /api/v1/organizations/{organization_id}/projects/{project_id}/datasets/{dataset_id}/mapping-preview:
     parameters:
       - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -2085,10 +2126,47 @@ components:
         source_record_id: {$ref: '#/components/schemas/DatasetMappingSlot'}
         event_timestamp: {$ref: '#/components/schemas/DatasetMappingSlot'}
       additionalProperties: false
+    DatasetMappingLabelTable:
+      description: >-
+        One exact label map (FTF-H011-P5): raw value -> label, looked up exactly, nothing
+        normalized; a raw value with no entry is the row rejection `unmapped_label`.
+      type: object
+      minProperties: 1
+      maxProperties: 64
+      propertyNames: {minLength: 1, maxLength: 256}
+      additionalProperties: {$ref: '#/components/schemas/DatasetMappingName'}
+    DatasetMappingLabelMap:
+      description: >-
+        `label_enum_map` (FTF-H011-P5; stored and approved since FTF-H011-P7). Only `language` and
+        `task_category` may be mapped (Section 67.2: `consent` and `quality_label` are always copied
+        verbatim), and each named field must also be mapped in `metadata`; a label map for an
+        unmapped field is `mapping_invalid` (a cross-field rule this schema does not express).
+      type: object
+      minProperties: 1
+      properties:
+        language: {$ref: '#/components/schemas/DatasetMappingLabelTable'}
+        task_category: {$ref: '#/components/schemas/DatasetMappingLabelTable'}
+      additionalProperties: false
+    DatasetMappingGroupRows:
+      description: >-
+        The grouping definition of a `grouped_multi_row` mapping (FTF-H011-P5): the column every
+        row of one conversation shares, and the column that orders its rows (`int`: consecutive
+        integers; `rfc3339`: strictly increasing timestamps with an offset).
+      type: object
+      properties:
+        group_key: {$ref: '#/components/schemas/DatasetMappingSlot'}
+        order_key: {$ref: '#/components/schemas/DatasetMappingSlot'}
+        order_type: {type: string, enum: [int, rfc3339]}
+      required: [group_key, order_key, order_type]
+      additionalProperties: false
     DatasetMappingSpec:
       description: >-
-        The FTF-0502-P1 MappingSpec grammar. `grouped_rows` and `grouped_multi_row` are recognised
-        but unsupported and are not valid here (`mapping_unsupported`).
+        The FTF-0502-P1 MappingSpec grammar, with FTF-H011-P5's `grouped_multi_row` shape and
+        `label_enum_map` (stored, previewed and approved since FTF-H011-P7). `grouped_rows` is
+        recognised but unsupported and is not valid here (`mapping_unsupported`). A
+        `grouped_multi_row` mapping runs on a CSV dataset only (any other importer:
+        `mapping_unsupported`), and a mapping of an XLSX dataset must carry its `xlsx` block naming
+        the worksheet (`mapping_invalid` otherwise).
       oneOf:
         - type: object
           properties:
@@ -2103,6 +2181,7 @@ components:
             name_key: {$ref: '#/components/schemas/DatasetMappingName'}
             group_key: {$ref: '#/components/schemas/DatasetMappingSlot'}
             metadata: {$ref: '#/components/schemas/DatasetMappingMetadata'}
+            label_enum_map: {$ref: '#/components/schemas/DatasetMappingLabelMap'}
             csv: {$ref: '#/components/schemas/DatasetMappingCsvOptions'}
             xlsx: {$ref: '#/components/schemas/DatasetMappingXlsxOptions'}
             json: {$ref: '#/components/schemas/DatasetMappingJsonOptions'}
@@ -2122,6 +2201,7 @@ components:
             name_key: {$ref: '#/components/schemas/DatasetMappingName'}
             group_key: {$ref: '#/components/schemas/DatasetMappingSlot'}
             metadata: {$ref: '#/components/schemas/DatasetMappingMetadata'}
+            label_enum_map: {$ref: '#/components/schemas/DatasetMappingLabelMap'}
             csv: {$ref: '#/components/schemas/DatasetMappingCsvOptions'}
             xlsx: {$ref: '#/components/schemas/DatasetMappingXlsxOptions'}
             json: {$ref: '#/components/schemas/DatasetMappingJsonOptions'}
@@ -2135,10 +2215,25 @@ components:
             system: {$ref: '#/components/schemas/DatasetMappingSlot'}
             group_key: {$ref: '#/components/schemas/DatasetMappingSlot'}
             metadata: {$ref: '#/components/schemas/DatasetMappingMetadata'}
+            label_enum_map: {$ref: '#/components/schemas/DatasetMappingLabelMap'}
             csv: {$ref: '#/components/schemas/DatasetMappingCsvOptions'}
             xlsx: {$ref: '#/components/schemas/DatasetMappingXlsxOptions'}
             json: {$ref: '#/components/schemas/DatasetMappingJsonOptions'}
           required: [shape, prompt, completion]
+          additionalProperties: false
+        - type: object
+          properties:
+            shape: {const: grouped_multi_row}
+            group_rows: {$ref: '#/components/schemas/DatasetMappingGroupRows'}
+            role: {$ref: '#/components/schemas/DatasetMappingSlot'}
+            content: {$ref: '#/components/schemas/DatasetMappingSlot'}
+            role_map: {$ref: '#/components/schemas/DatasetMappingRoleMap'}
+            metadata: {$ref: '#/components/schemas/DatasetMappingMetadata'}
+            label_enum_map: {$ref: '#/components/schemas/DatasetMappingLabelMap'}
+            csv: {$ref: '#/components/schemas/DatasetMappingCsvOptions'}
+            xlsx: {$ref: '#/components/schemas/DatasetMappingXlsxOptions'}
+            json: {$ref: '#/components/schemas/DatasetMappingJsonOptions'}
+          required: [shape, group_rows, role, content, role_map]
           additionalProperties: false
     DatasetMappingRequest:
       type: object
@@ -2204,6 +2299,40 @@ components:
               - {type: array}
       required: [state, failure_code, complete, masked, headers, rows]
       additionalProperties: false
+    DatasetMappingWorksheets:
+      description: >-
+        The importable worksheets of an XLSX dataset, in workbook order, for the wizard's sheet
+        picker (FTF-H011-P7). Chartsheets and sheets the importer cannot read are not listed;
+        hidden and veryHidden sheets are listed with `hidden: true`. A name is a masked marker when
+        `masked` is true.
+      type: object
+      properties:
+        state: {type: string, enum: [completed, failed]}
+        failure_code:
+          oneOf:
+            - {type: string}
+            - {type: 'null'}
+        masked: {type: boolean}
+        sheets:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                oneOf:
+                  - {type: string}
+                  - {$ref: '#/components/schemas/DatasetMappingMaskedValue'}
+              state:
+                description: >-
+                  The sheet's OOXML state (`visible` when absent). Any other value in the workbook
+                  is source text and is reported as `hidden`, never echoed.
+                type: string
+                enum: [visible, hidden, veryHidden]
+              hidden: {type: boolean}
+            required: [name, state, hidden]
+            additionalProperties: false
+      required: [state, failure_code, masked, sheets]
+      additionalProperties: false
     DatasetMappingPreviewComparison:
       type: object
       properties:
@@ -2239,6 +2368,18 @@ components:
         comparison:
           type: array
           items: {$ref: '#/components/schemas/DatasetMappingPreviewComparison'}
+        raw_rows:
+          description: >-
+            FTF-H011-P7 (additive): for a `grouped_multi_row` mapping, every source row of a
+            group-level outcome (an assembled conversation, or a quarantined group) in source order,
+            masked like `raw_row` (which is then the group's first row); null for every other row.
+          oneOf:
+            - type: array
+              items:
+                oneOf:
+                  - {type: object}
+                  - {type: array}
+            - {type: 'null'}
       required: [locator, outcome, code, slot, raw_row, not_mapped, candidate, comparison]
       additionalProperties: false
     DatasetMappingPreview:

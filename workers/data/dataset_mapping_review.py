@@ -60,6 +60,7 @@ from workers.data.import_common import (
     Row,
     RowRejection,
     Slot,
+    grouped_row_key,
     resolve_pointer,
 )
 from workers.data.json_importer import json_events
@@ -128,6 +129,11 @@ class MappingPreviewRow:
     not_mapped: tuple[object, ...]
     candidate: Mapping[str, object] | None
     comparison: tuple[ComparisonCell, ...]
+    # FTF-H011-P7 (additive): for a `grouped_multi_row` mapping, a group-level outcome (an
+    # accepted conversation, or a whole group quarantined) covers several source rows: every
+    # one of them, in source order, masked like `raw_row` (which is then the group's first
+    # row). None for every other row, so a non-grouped preview is unchanged.
+    raw_rows: tuple[Mapping[str, object] | tuple[object, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         if self.outcome == "accepted":
@@ -325,7 +331,12 @@ def _top_level_slots(mapping: ImportMapping) -> tuple[Slot, ...]:
         mapping.system,
         mapping.messages_slot,
         mapping.group_key,
+        # FTF-H011-P7: a `grouped_multi_row` mapping's own columns (None for every other shape).
+        mapping.role_slot,
+        mapping.content_slot,
     ]
+    if mapping.group_rows is not None:
+        slots.extend((mapping.group_rows.group_key, mapping.group_rows.order_key))
     slots.extend(slot for _name, slot in mapping.metadata_slots)
     return tuple(slot for slot in slots if slot is not None)
 
@@ -394,7 +405,11 @@ def _read_top_level(slot: Slot, row: Row, headers: Sequence[str] | None) -> obje
 
 
 def _comparison_cells(
-    mapping: ImportMapping, row: Row, headers: Sequence[str] | None, candidate: Mapping[str, object]
+    mapping: ImportMapping,
+    row: Row,
+    headers: Sequence[str] | None,
+    candidate: Mapping[str, object],
+    group_size: int = 1,
 ) -> tuple[ComparisonCell, ...]:
     content = candidate["content"]
     assert isinstance(content, dict)
@@ -438,6 +453,9 @@ def _comparison_cells(
         cell("system", mapping.system, message_content("system"))
         cell("prompt", mapping.prompt, message_content("user"))
         cell("completion", mapping.completion, message_content("assistant"))
+    elif mapping.group_rows is not None:
+        # FTF-H011-P7: one message per source row; the group's row count beside its messages.
+        cells.append(ComparisonCell("messages", "rows", "list", group_size == len(messages)))
     elif mapping.messages_slot is not None:
         raw = _read_top_level(mapping.messages_slot, row, headers)
         raw_type = _type_name(raw) if raw is not _MISSING else "missing"
@@ -488,6 +506,10 @@ def _raw_message_roles(
     resolution failure that raises instead (a non-pair tuple `dict()` cannot build, for one) is
     caught the same way. There is deliberately no second, separate early-exit for each of those
     cases -- one that can only ever reach the same `return ()` this one already would."""
+    if mapping.role_slot is not None:
+        # FTF-H011-P7: a `grouped_multi_row` row carries its one raw role in its own column.
+        value = _read_top_level(mapping.role_slot, row, headers)
+        return (value,) if type(value) is str else ()
     keys = mapping.message_keys
     if keys is None:
         return ()
@@ -635,7 +657,9 @@ def run_worksheet_probe(
     sheets: tuple[Mapping[str, object], ...] = tuple(
         {
             "name": sheet.name if reveal else _mask_marker(sheet.name),
-            "state": sheet.state,
+            # FTF-H011-P7 (WS-STATE-LEAK): `state` is the workbook's own attribute text, so only
+            # the three OOXML values pass; any other text is source data and is never echoed.
+            "state": sheet.state if sheet.state in SHEET_STATES else "hidden",
             "hidden": sheet.hidden,
         }
         for sheet in listing.sheets
@@ -659,6 +683,50 @@ def _present_row(
     masked = _mask_named_row(row, headers)
     assert masked is not None
     return masked
+
+
+# FTF-H011-P7: how the CSV importer's grouped path (FTF-H011-P5) emits events. A group-level
+# outcome -- an assembled conversation, or a whole group quarantined -- is one of these codes (or an
+# `AcceptedRecord`); a row that never reached `apply_mapping` (so the tap never saw it) is one of
+# the untapped codes; every other rejection is the row the tap saw last.
+GROUP_LEVEL_CODES: Final = frozenset(
+    {"incomplete_group", "group_metadata_conflict", "record_too_large", "canonical_schema_invalid"}
+)
+# The OOXML `ST_SheetState` values a worksheet listing may show (FTF-H011-P7).
+SHEET_STATES: Final = frozenset({"visible", "hidden", "veryHidden"})
+GROUPED_UNTAPPED_CODES: Final = frozenset({"column_count_mismatch", "nul_character"})
+
+
+def _grouped_pairing(
+    mapping: ImportMapping,
+    event: object,
+    captured: list[tuple[Row, Sequence[str] | None]],
+) -> tuple[Row | None, Sequence[str] | None, list[tuple[Row, Sequence[str] | None]] | None]:
+    """The raw row(s) one event of a `grouped_multi_row` preview covers. `captured` holds, in
+    source order, every row the tap saw that no event has claimed yet: the rows of the group still
+    open, and possibly the row being read. Rows of one group are contiguous and a group closes
+    before the next row's own rejection is emitted, so a group-level event claims the leading run
+    of rows sharing the first row's group key, and a row-level rejection claims the last row seen.
+    Returns `(first row, its headers, every row of the group)` for a group-level event, `(row,
+    headers, None)` for a row-level one, and nothing for a row the tap never saw."""
+    if isinstance(event, AcceptedRecord) or (
+        isinstance(event, RowRejection) and event.code in GROUP_LEVEL_CODES
+    ):
+        if not captured:
+            return None, None, []
+        key = grouped_row_key(mapping, *captured[0])
+        size = 1
+        while size < len(captured) and grouped_row_key(mapping, *captured[size]) == key:
+            size += 1
+        group = captured[:size]
+        del captured[:size]
+        return group[0][0], group[0][1], group
+    if isinstance(event, RowRejection) and event.code in GROUPED_UNTAPPED_CODES:
+        return None, None, None
+    if not captured:
+        return None, None, None
+    row, headers = captured.pop()
+    return row, headers, None
 
 
 def run_mapping_preview(
@@ -722,18 +790,34 @@ def run_mapping_preview(
                 truncated = True
                 break
             locator_index += 1
-            row, row_headers = captured.pop() if captured else (None, None)
-            captured.clear()
+            group: list[tuple[Row, Sequence[str] | None]] | None = None
+            if mapping.group_rows is None:
+                row, row_headers = captured.pop() if captured else (None, None)
+                captured.clear()
+            else:
+                row, row_headers, group = _grouped_pairing(mapping, event, captured)
             counts["seen"] += 1
             masked_row = _present_row(row, row_headers, reveal) if row is not None else None
+            raw_rows = (
+                None
+                if group is None
+                else tuple(_present_row(member, names, reveal) for member, names in group)
+            )
             not_mapped_real = _not_mapped(mapping, row, row_headers) if row is not None else ()
             not_mapped = not_mapped_real if reveal else _mask_names(not_mapped_real)
-            if row is not None:
-                role_values.update(_raw_message_roles(mapping, row, row_headers))
+            for member, names in group if group is not None else ((row, row_headers),):
+                if member is not None:
+                    role_values.update(_raw_message_roles(mapping, member, names))
             if isinstance(event, AcceptedRecord):
                 counts["accepted"] += 1
                 comparison = (
-                    _comparison_cells(mapping, row, row_headers, event.candidate)
+                    _comparison_cells(
+                        mapping,
+                        row,
+                        row_headers,
+                        event.candidate,
+                        len(group) if group is not None else 1,
+                    )
                     if row is not None
                     else ()
                 )
@@ -753,6 +837,7 @@ def run_mapping_preview(
                         # `normalized_sha256` values.
                         candidate=event.candidate,
                         comparison=comparison,
+                        raw_rows=raw_rows,
                     )
                 )
             else:
@@ -769,6 +854,7 @@ def run_mapping_preview(
                         not_mapped=not_mapped,
                         candidate=None,
                         comparison=(),
+                        raw_rows=raw_rows,
                     )
                 )
     except ImportAborted as exc:

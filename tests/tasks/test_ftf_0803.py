@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index"
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,method-assign,misc"
 """FTF-0803-P1 negative-test proof: the local_nvidia ComputeProvider, its phase-08 contract and the
 isolation of GPU control from the web/API (no GPU, database or network required).
 
@@ -25,6 +25,16 @@ E  REAL machine: the provider and the worker entry (`python -m workers.training
    compute-inventory`) on this machine. With no NVIDIA GPU (CI, this container) the result is
    BLOCKED with `blocked_external` -- never AVAILABLE -- and the real-GPU qualification script
    reports BLOCKED_EXTERNAL with exit 2, never a pass.
+
+F  (FTF-0803-P2) the durable lease through the provider's `LeaseStore` port: no store -> every lease
+   operation is `lease_store_not_configured` (no fabricated lease); a malformed request or lease id
+   never reaches the store; a BLOCKED machine (no GPU, unapproved path) gets its `ProviderBlocked`
+   and never a lease; only QUALIFIED devices are offered to the store; the store's row, replay flag
+   and every refusal code come back unchanged; `get_status` / `terminate` never probe the GPU and
+   work with a dead driver; a store that claims success without a released lease is not believed;
+   every real lease result validates against 08-domain and a tampered one does not; the worker
+   entry `device-lease` maps results to exit codes 0 / 3 / 2. The database half (exclusivity, RLS,
+   one-way lifecycle) is `tests/integration/test_ftf_0803_p2_device_leases.py` on real Postgres.
 
 Run: `uv run python3 tests/tasks/test_ftf_0803.py`
 """
@@ -460,6 +470,7 @@ def _type_ok(kind: str | None, value: Any) -> bool:
         "boolean": type(value) is bool,
         "object": isinstance(value, dict),
         "array": isinstance(value, list),
+        "null": value is None,
         None: True,
     }[kind]
 
@@ -483,6 +494,16 @@ def validate(schema: dict[str, Any], defs: dict[str, Any], value: Any) -> bool:
         return False
     if type(value) is int and value < schema.get("minimum", value):
         return False
+    if isinstance(value, str) and len(value) < schema.get("minLength", 0):
+        return False
+    if isinstance(value, str) and schema.get("format") == "date-time":
+        from datetime import datetime
+
+        try:
+            if datetime.fromisoformat(value).tzinfo is None:
+                return False
+        except ValueError:
+            return False
     if isinstance(value, dict):
         props = schema.get("properties", {})
         if schema.get("additionalProperties") is False and set(value) - set(props):
@@ -1564,6 +1585,620 @@ def part_e_real(tmp: Path) -> None:
     check("E17", "never reported as a pass", "PASS" not in done.stdout and "OK " not in done.stdout)
 
 
+# --------------------------------------------------------------------------------------------
+# F: the lease through the provider's LeaseStore port (FTF-0803-P2)
+# --------------------------------------------------------------------------------------------
+
+LEASE_A = "6f1d2c3b-1111-4222-8333-444455556666"
+LEASE_B = "7a2e3d4c-aaaa-4bbb-8ccc-ddddeeeeffff"
+REAL_UUID = "GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab"
+
+
+def lease_row(**kw: Any) -> lp.LeaseRow:
+    values: dict[str, Any] = {
+        "lease_id": LEASE_A,
+        "holder_ref": "job-1",
+        "state": "active",
+        "device_index": 0,
+        "device_uuid": REAL_UUID,
+        "device_name": "NVIDIA A100-SXM4-80GB",
+        "device_memory_total_bytes": 80 * GIB,
+        "min_vram_bytes": 10 * GIB,
+        "fencing_epoch": 7,
+        "acquired_at": "2026-12-01T10:00:00+00:00",
+        "released_at": None,
+    }
+    values.update(kw)
+    return lp.LeaseRow(**values)
+
+
+class FakeLeaseStore:
+    """Records every call; returns / raises what the test configures. Not a model of the
+    database: exclusivity, RLS and the lifecycle are proven on real Postgres."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.acquire_result: Any = (lease_row(), False)
+        self.get_result: Any = lease_row()
+        self.release_result: Any = (
+            lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+            False,
+        )
+
+    def _out(self, value: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def acquire(self, holder_ref: str, min_vram_bytes: int, devices: Any) -> Any:
+        self.calls.append(("acquire", (holder_ref, min_vram_bytes, tuple(devices))))
+        return self._out(self.acquire_result)
+
+    def get(self, lease_id: Any) -> Any:
+        self.calls.append(("get", (lease_id,)))
+        return self._out(self.get_result)
+
+    def release(self, lease_id: Any) -> Any:
+        self.calls.append(("release", (lease_id,)))
+        return self._out(self.release_result)
+
+
+def expect_lease_refused(tag: str, result: Any, operation: str, code: str) -> None:
+    check(
+        tag,
+        f"REFUSED {code} (got {type(result).__name__} {getattr(result, 'code', '')})",
+        isinstance(result, lp.LeaseRefused),
+    )
+    if isinstance(result, lp.LeaseRefused):
+        check(tag, f"code {code}", result.code == code)
+        check(tag, f"operation {operation}", result.operation == operation)
+        check(
+            tag, "status/provider", result.status == "REFUSED" and result.provider == "local_nvidia"
+        )
+        check(tag, "detail is non-empty", bool(result.detail))
+
+
+def two_device_host(work: str) -> t5.Host:
+    host = host_for(work)
+    host.commands["nvidia-smi"] = nv.CommandResult(0, SMI_TWO, "")
+    host.commands[sys.executable] = nv.CommandResult(
+        0,
+        t5.torch_report(
+            devices=[
+                {
+                    "index": 0,
+                    "name": "NVIDIA A100-SXM4-80GB",
+                    "capability": [8, 0],
+                    "total_bytes": 80 * GIB,
+                    "free_bytes": 79 * GIB,
+                },
+                {
+                    "index": 1,
+                    "name": "NVIDIA T400",
+                    "capability": [7, 5],
+                    "total_bytes": 512 * 1024 * 1024,
+                    "free_bytes": 500 * 1024 * 1024,
+                },
+            ]
+        ),
+        "",
+    )
+    return host
+
+
+def part_f_lease(tmp: Path) -> None:
+    root = tmp / "approved-f"
+    work = root / "work"
+    work.mkdir(parents=True)
+    real_work = os.path.realpath(work)
+    request = lp.ComputeRequest(holder_ref="job-1", min_vram_bytes=10 * GIB)
+
+    # F1 no store configured: nothing is fabricated, nothing is probed
+    host = host_for(real_work)
+    bare = provider(str(work), (str(root),), host)
+    expect_lease_refused(
+        "F1", asyncio.run(bare.provision(request)), "provision", "lease_store_not_configured"
+    )
+    expect_lease_refused(
+        "F1", asyncio.run(bare.get_status(LEASE_A)), "get_status", "lease_store_not_configured"
+    )
+    expect_lease_refused(
+        "F1", asyncio.run(bare.terminate(LEASE_A)), "terminate", "lease_store_not_configured"
+    )
+    check("F1", "no probe ran without a store", host.calls == [])
+
+    # F2 malformed requests never reach the store (or the machine)
+    store = FakeLeaseStore()
+    host = host_for(real_work)
+    p = provider(str(work), (str(root),), host, lease_store=store)
+    bad_requests: list[Any] = [
+        lp.ComputeRequest("", GIB),
+        lp.ComputeRequest("h" * 129, GIB),
+        lp.ComputeRequest("job-1", 0),
+        lp.ComputeRequest("job-1", -1),
+        lp.ComputeRequest("job-1", True),
+        lp.ComputeRequest("job-1", 1.5),
+        lp.ComputeRequest("job-1", "10"),
+        lp.ComputeRequest(None, GIB),
+        {"holder_ref": "job-1", "min_vram_bytes": GIB},
+        None,
+    ]
+    for i, bad in enumerate(bad_requests):
+        expect_lease_refused(f"F2.{i}", p.provision_now(bad), "provision", "invalid_request")
+    check(
+        "F2",
+        "no malformed request reached the store or the machine",
+        store.calls == [] and host.calls == [],
+    )
+
+    # F3 a BLOCKED machine never leases
+    h = host_for(real_work)
+    del h.commands["nvidia-smi"]
+    blocked = provider(str(work), (str(root),), h, lease_store=store).provision_now(request)
+    expect_blocked("F3", blocked, "nvidia_smi", "nvidia_smi_not_found", True)
+    unapproved = provider(
+        str(tmp), (str(root),), host_for(real_work), lease_store=store
+    ).provision_now(request)
+    expect_blocked("F3", unapproved, "local_path", "local_path_not_approved", False)
+    check("F3", "the store was never asked for a lease on a BLOCKED machine", store.calls == [])
+
+    # F4 only QUALIFIED devices are offered, with their real inventory numbers
+    two = provider(str(work), (str(root),), two_device_host(real_work), lease_store=store)
+    result = asyncio.run(two.provision(request))
+    check(
+        "F4",
+        f"provision on the two-device machine leases (got {type(result).__name__})",
+        isinstance(result, lp.ComputeLease),
+    )
+    check("F4", "the store was asked exactly once", [c[0] for c in store.calls] == ["acquire"])
+    if store.calls:
+        holder, vram, devices = store.calls[0][1]
+        check("F4", "holder and request passed through", holder == "job-1" and vram == 10 * GIB)
+        check("F4", "only the qualified device is offered", [d.index for d in devices] == [0])
+        check(
+            "F4",
+            "its numbers are the probed numbers",
+            devices[0] == two.validate_now().devices[0]
+            and devices[0].uuid == REAL_UUID
+            and devices[0].memory_free_bytes > 10 * GIB,
+        )
+    if isinstance(result, lp.ComputeLease):
+        check(
+            "F5",
+            "the lease mirrors the store row",
+            result.lease_id == LEASE_A
+            and result.fencing_epoch == 7
+            and result.device_uuid == REAL_UUID
+            and result.state == "active"
+            and result.status == "LEASED",
+        )
+        check("F5", "a fresh lease is not a replay", result.replayed is False)
+    store.acquire_result = (lease_row(), True)
+    replay = two.provision_now(request)
+    check(
+        "F5",
+        "a replay is flagged as one",
+        isinstance(replay, lp.ComputeLease) and replay.replayed is True,
+    )
+
+    # F6 every store refusal comes back as the typed refusal with its code
+    for code in (
+        "invalid_request",
+        "no_device_with_capacity",
+        "device_busy",
+        "holder_conflict",
+        "lease_not_found",
+        "lease_store_not_configured",
+    ):
+        store.acquire_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F6.{code}", two.provision_now(request), "provision", code)
+    try:
+        lp.LeaseStoreRefused("made_up")
+        check("F6", "an unknown refusal code is refused at construction", False)
+    except ValueError:
+        check("F6", "an unknown refusal code is refused at construction", True)
+    # a database fault is not a refusal: it propagates (Law 17)
+    store.acquire_result = RuntimeError("database down")
+    try:
+        two.provision_now(request)
+        check("F6", "a store fault propagates instead of becoming a lease or a refusal", False)
+    except RuntimeError:
+        check("F6", "a store fault propagates instead of becoming a lease or a refusal", True)
+    # the machine with no qualified device
+    low = host_for(real_work)
+    low.commands["nvidia-smi"] = nv.CommandResult(0, SMI_TWO.splitlines(keepends=True)[1], "")
+    low.commands[sys.executable] = nv.CommandResult(
+        0,
+        t5.torch_report(
+            devices=[
+                {
+                    "index": 1,
+                    "name": "NVIDIA T400",
+                    "capability": [7, 5],
+                    "total_bytes": 512 * 1024 * 1024,
+                    "free_bytes": 500 * 1024 * 1024,
+                }
+            ]
+        ),
+        "",
+    )
+    store.calls.clear()
+    none = provider(str(work), (str(root),), low, lease_store=store).provision_now(request)
+    check(
+        "F7",
+        "a machine whose only device is below the inventory minimum is not a lease",
+        not isinstance(none, lp.ComputeLease),
+    )
+    check("F7", "and the store is not asked for an empty device list", store.calls == [])
+
+    # F8 get_status / terminate: id validation, store only, no GPU probe even with a dead driver
+    dead = host_for(real_work)
+    del dead.commands["nvidia-smi"]
+    store2 = FakeLeaseStore()
+    q = provider(str(work), (str(root),), dead, lease_store=store2)
+    for i, bad in enumerate(
+        [
+            "",
+            "x",
+            LEASE_A.upper(),
+            LEASE_A.replace("-", ""),
+            LEASE_A + " ",
+            "{" + LEASE_A + "}",
+            None,
+            5,
+            b"x",
+        ]
+    ):
+        expect_lease_refused(f"F8.s{i}", q.get_status_now(bad), "get_status", "invalid_request")
+        expect_lease_refused(f"F8.t{i}", q.terminate_now(bad), "terminate", "invalid_request")
+    check("F8", "no bad id reached the store", store2.calls == [])
+    status = asyncio.run(q.get_status(LEASE_A))
+    check(
+        "F8",
+        f"get_status works with a dead driver (got {type(status).__name__})",
+        isinstance(status, lp.ComputeStatus),
+    )
+    if isinstance(status, lp.ComputeStatus):
+        check(
+            "F8",
+            "status mirrors the row",
+            status.lease_id == LEASE_A
+            and status.state == "active"
+            and status.released_at is None
+            and status.fencing_epoch == 7,
+        )
+    done = asyncio.run(q.terminate(LEASE_A))
+    check(
+        "F8",
+        f"terminate works with a dead driver (got {type(done).__name__})",
+        isinstance(done, lp.TerminationResult),
+    )
+    if isinstance(done, lp.TerminationResult):
+        check(
+            "F8",
+            "terminated, first time",
+            done.state == "released"
+            and done.already_released is False
+            and done.status == "TERMINATED",
+        )
+    check("F8", "no GPU or storage probe ran for status/terminate", dead.calls == [])
+    store2.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        True,
+    )
+    again = q.terminate_now(LEASE_A)
+    check(
+        "F8",
+        "a second terminate is a flagged replay",
+        isinstance(again, lp.TerminationResult) and again.already_released is True,
+    )
+    store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    rel = q.get_status_now(LEASE_A)
+    check(
+        "F8",
+        "a released lease reads as released with its time",
+        isinstance(rel, lp.ComputeStatus)
+        and rel.state == "released"
+        and rel.released_at == "2026-12-01T11:00:00+00:00",
+    )
+    for code in ("lease_not_found", "invalid_request"):
+        store2.get_result = lp.LeaseStoreRefused(code)
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F9.s.{code}", q.get_status_now(LEASE_B), "get_status", code)
+        expect_lease_refused(f"F9.t.{code}", q.terminate_now(LEASE_B), "terminate", code)
+    store2.release_result = (lease_row(state="active"), False)
+    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
+    store2.release_result = (lease_row(state="released", released_at=None), False)
+    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
+
+    # F10 contract: enums equal the module, real results validate, tampered ones do not
+    schema = json.loads(SCHEMA_PATH.read_text())
+    defs = schema["$defs"]
+    check(
+        "F10",
+        "LeaseRefusalCode equals the module",
+        defs["LeaseRefusalCode"]["enum"] == list(lp.LEASE_REFUSAL_CODES),
+    )
+    check(
+        "F10",
+        "LeaseOperation equals the module",
+        defs["LeaseOperation"]["enum"] == list(lp.LEASE_OPERATIONS),
+    )
+    check(
+        "F10", "LeaseState equals the module", defs["LeaseState"]["enum"] == list(lp.LEASE_STATES)
+    )
+    store.acquire_result = (lease_row(), False)
+    leased = two.provision_now(request)
+    store2.get_result = lease_row()
+    store2.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        False,
+    )
+    status_active = q.get_status_now(LEASE_A)
+    terminated = q.terminate_now(LEASE_A)
+    store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    status_released = q.get_status_now(LEASE_A)
+    refused = q.get_status_now("nope")
+    for tag, obj, shape, union in (
+        ("F11a", leased, "ComputeLease", "ProvisionResult"),
+        ("F11b", blocked, "ProviderBlocked", "ProvisionResult"),
+        ("F11c", refused, "LeaseRefused", "ProvisionResult"),
+        ("F11d", status_active, "ComputeStatus", "StatusResult"),
+        ("F11e", status_released, "ComputeStatus", "StatusResult"),
+        ("F11f", refused, "LeaseRefused", "StatusResult"),
+        ("F11g", terminated, "TerminationResult", "TerminateResult"),
+        ("F11h", refused, "LeaseRefused", "TerminateResult"),
+    ):
+        d = obj.to_dict()
+        check(
+            tag, f"real {type(obj).__name__} validates as {shape}", validate(defs[shape], defs, d)
+        )
+        check(tag, f"and as exactly one {union} branch", validate(defs[union], defs, d))
+        check(
+            tag,
+            "to_dict keys equal the schema properties",
+            set(d) == set(defs[shape]["properties"]) == set(defs[shape]["required"]),
+        )
+        check(tag, "round-trips through JSON", json.loads(json.dumps(d)) == d)
+    req_ok = {"holder_ref": request.holder_ref, "min_vram_bytes": request.min_vram_bytes}
+    check("F11", "a real ComputeRequest validates", validate(defs["ComputeRequest"], defs, req_ok))
+    for tag, mutate in (
+        ("F12a", lambda d: d.update(extra=1)),
+        ("F12b", lambda d: d.update(status="LEASED2")),
+        ("F12c", lambda d: d.update(state="released")),
+        ("F12d", lambda d: d.update(lease_id="not-a-uuid")),
+        ("F12e", lambda d: d.update(fencing_epoch=0)),
+        ("F12f", lambda d: d.update(device_uuid="not-gpu")),
+        ("F12g", lambda d: d.pop("replayed")),
+        ("F12h", lambda d: d.update(acquired_at="yesterday")),
+    ):
+        d = copy.deepcopy(leased.to_dict())
+        mutate(d)
+        check(
+            tag,
+            "a tampered ComputeLease is refused",
+            not validate(defs["ProvisionResult"], defs, d),
+        )
+    for tag, mutate in (
+        ("F12i", lambda d: d.update(code="bad_code")),
+        ("F12j", lambda d: d.update(operation="estimate")),
+        ("F12k", lambda d: d.update(status="BLOCKED")),
+    ):
+        d = copy.deepcopy(refused.to_dict())
+        mutate(d)
+        check(
+            tag, "a tampered LeaseRefused is refused", not validate(defs["StatusResult"], defs, d)
+        )
+    for tag, mutate in (
+        ("F12l", lambda d: d.update(released_at=None)),
+        ("F12m", lambda d: d.update(state="active")),
+        ("F12n", lambda d: d.pop("already_released")),
+    ):
+        d = copy.deepcopy(terminated.to_dict())
+        mutate(d)
+        check(
+            tag,
+            "a tampered TerminationResult is refused",
+            not validate(defs["TerminateResult"], defs, d),
+        )
+    d = copy.deepcopy(status_active.to_dict())
+    d["released_at"] = "not-a-time"
+    check("F12o", "a malformed released_at is refused", not validate(defs["StatusResult"], defs, d))
+
+    api = yaml.safe_load(OPENAPI_PATH.read_text())
+    ops = api["x-compute-provider"]["operations"]
+    check(
+        "F13",
+        "the lease operations are declared with their result unions",
+        all(
+            ops[o]["result"].endswith(r)
+            for o, r in (
+                ("provision", "ProvisionResult"),
+                ("get_status", "StatusResult"),
+                ("terminate", "TerminateResult"),
+            )
+        ),
+    )
+    local = api["x-compute-provider"]["providers"]["local_nvidia"]
+    check(
+        "F13",
+        "the declared store module and table exist",
+        (ROOT / local["lease_store"]).is_file() and local["lease_table"] == "compute_device_leases",
+    )
+    migration = (
+        ROOT / "apps" / "api" / "alembic" / "versions" / "0044_compute_device_leases.py"
+    ).read_text()
+    check(
+        "F13",
+        "the declared table is the one migration 0044 creates",
+        f'TABLE = "{local["lease_table"]}"' in migration,
+    )
+    check(
+        "F13",
+        "the lease worker entry names the real command",
+        local["lease_worker_entry"] == "python -m workers.training device-lease",
+    )
+
+    # F15 boundaries, an empty qualified list, and stored states are exact
+    store3 = FakeLeaseStore()
+    p3 = provider(str(work), (str(root),), host_for(real_work), lease_store=store3)
+    ok = p3.provision_now(lp.ComputeRequest("h" * 128, 1))
+    check(
+        "F15",
+        f"a 128-char holder and a 1-byte request are accepted (got {type(ok).__name__})",
+        isinstance(ok, lp.ComputeLease),
+    )
+    expect_lease_refused(
+        "F15", p3.provision_now(lp.ComputeRequest("h" * 129, 1)), "provision", "invalid_request"
+    )
+    inv = p3.validate_now()
+    none_qualified = lp.ComputeInventory(
+        **{
+            **{f: getattr(inv, f) for f in inv.__dataclass_fields__},
+            "devices": tuple(
+                lp.InventoryDevice(
+                    d.index,
+                    d.name,
+                    d.uuid,
+                    d.driver_version,
+                    d.memory_total_bytes,
+                    d.memory_free_bytes,
+                    d.compute_capability,
+                    False,
+                )
+                for d in inv.devices
+            ),
+        }
+    )
+    store3.calls.clear()
+    p3.validate_now = lambda: none_qualified
+    expect_lease_refused(
+        "F15",
+        p3.provision_now(lp.ComputeRequest("job-1", GIB)),
+        "provision",
+        "no_device_with_capacity",
+    )
+    check(
+        "F15", "an inventory with no qualified device never reaches the store", store3.calls == []
+    )
+    for bad_state in (
+        "Released",
+        " released",
+        "RELEASED",
+        "released ",
+        "active ",
+        "Active",
+        "",
+        "paused",
+    ):
+        store3.release_result = (
+            lease_row(state=bad_state, released_at="2026-12-01T11:00:00+00:00"),
+            False,
+        )
+        expect_lease_refused(
+            f"F15.t{bad_state!r}", p3.terminate_now(LEASE_A), "terminate", "lease_not_found"
+        )
+        store3.get_result = lease_row(state=bad_state)
+        try:
+            p3.get_status_now(LEASE_A)
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", False)
+        except KeyError:
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", True)
+
+    # F14 the worker entry
+    from workers.training import __main__ as entry
+
+    org = "1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e"
+    env = {"SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(root), "SOVRA_TRAINING_WORK_DIR": str(work)}
+    estore = FakeLeaseStore()
+
+    def run(
+        *argv: str, e: dict[str, str] | None = None, h: Any = None, s: Any = None
+    ) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = entry.main(
+                list(argv),
+                e if e is not None else env,
+                h if h is not None else host_for(real_work),
+                s,
+            )
+        return code, out.getvalue()
+
+    entry.probe_from_environment = lambda _env: (
+        t5.Store()
+    )  # the S3 endpoint; the GPU/lease path is real
+    base = (
+        "device-lease",
+        "provision",
+        "--organization-id",
+        org,
+        "--holder-ref",
+        "job-1",
+        "--min-vram-gb",
+        "10",
+        "--min-free-storage-gb",
+        "10",
+    )
+    code, out = run(*base, s=estore)
+    check(
+        "F14",
+        f"provision exits 0 and prints the lease (exit {code})",
+        code == 0 and json.loads(out)["status"] == "LEASED",
+    )
+    check("F14", "the entry asked for 10 GiB", estore.calls and estore.calls[0][1][1] == 10 * GIB)
+    estore.acquire_result = lp.LeaseStoreRefused("device_busy")
+    code, out = run(*base, s=estore)
+    check(
+        "F14",
+        "a refusal exits 3 with its code",
+        code == 3 and json.loads(out)["code"] == "device_busy",
+    )
+    h2 = host_for(real_work)
+    del h2.commands["nvidia-smi"]
+    code, out = run(*base, h=h2, s=FakeLeaseStore())
+    check(
+        "F14",
+        "a BLOCKED machine exits 3 with BLOCKED",
+        code == 3 and json.loads(out)["status"] == "BLOCKED",
+    )
+    code, out = run(
+        "device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "status exits 0", code == 0 and json.loads(out)["status"] == "STATUS")
+    code, out = run(
+        "device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "terminate exits 0", code == 0 and json.loads(out)["status"] == "TERMINATED")
+    code, out = run(
+        "device-lease", "terminate", "--organization-id", org, "--lease-id", "nope", s=estore
+    )
+    check(
+        "F14",
+        "a bad lease id exits 3 invalid_request",
+        code == 3 and json.loads(out)["code"] == "invalid_request",
+    )
+    code, _ = run(
+        "device-lease", "status", "--organization-id", "not-a-uuid", "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "a bad organization id is a usage error (2)", code == 2)
+    code, _ = run(
+        "device-lease", "status", "--organization-id", org.upper(), "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "a non-canonical organization id is a usage error (2)", code == 2)
+    code, _ = run("device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, e={})
+    check(
+        "F14",
+        "no store and no SOVRA_DATABASE_URL is a usage error (2), never a fake lease",
+        code == 2,
+    )
+    code, _ = run("device-lease", "provision", "--organization-id", org)
+    check("F14", "missing arguments are a usage error (2)", code == 2)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(os.path.realpath(raw))
@@ -1572,6 +2207,7 @@ def main() -> None:
         part_c_contract(tmp)
         part_d_isolation()
         part_e_real(tmp)
+        part_f_lease(tmp)
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

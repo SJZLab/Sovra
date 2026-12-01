@@ -41,8 +41,10 @@ from workers.data.dataset_mapping_review import (
     PREVIEW_LIMITS,
     MappingPreviewResult,
     ProbeResult,
+    WorksheetProbeResult,
     run_mapping_preview,
     run_mapping_probe,
+    run_worksheet_probe,
 )
 from workers.data.import_common import ChunkReader, ImportLimits, ImportMapping
 
@@ -57,7 +59,7 @@ from app.db.tenant_context import TenantContext
 from app.services.json_schema_tool_validation import validate_instance
 from app.tools.tool_definition_crud import list_tool_definitions
 
-__all__ = ["preview_dataset_mapping", "probe_dataset_source"]
+__all__ = ["list_dataset_worksheets", "preview_dataset_mapping", "probe_dataset_source"]
 
 
 def _live_tool_schemas(
@@ -183,6 +185,43 @@ def preview_dataset_mapping(
         dataset_sha256=source.expected_sha256,
         tool_schemas=_live_tool_schemas(session, context, project_id),
         tool_argument_validator=validate_instance,
+        reveal=reveal,
+        limits=limits,
+    )
+
+
+def list_dataset_worksheets(
+    session: Session,
+    context: TenantContext,
+    *,
+    project_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    include_held_out: bool,
+    storage: DatasetObjectStorage,
+    reveal: bool,
+    limits: ImportLimits = PREVIEW_LIMITS,
+) -> WorksheetProbeResult:
+    """The importable worksheets of an XLSX dataset, for the wizard's sheet picker (FTF-H011-P7
+    wires FTF-H011-P6's `run_worksheet_probe`). Same authorization and byte path as a probe; a
+    dataset that is not XLSX is `MappingPreviewUnavailableError`."""
+    _dataset, source = _authorize_and_open(
+        session,
+        context,
+        project_id=project_id,
+        dataset_id=dataset_id,
+        include_held_out=include_held_out,
+        storage=storage,
+    )
+    reader = ChunkReader(
+        source.chunks,
+        expected_size=source.expected_size,
+        expected_sha256=source.expected_sha256,
+        limits=limits,
+    )
+    return run_worksheet_probe(
+        reader,
+        verified_content_type=source.verified_content_type,
+        dataset_sha256=source.expected_sha256,
         reveal=reveal,
         limits=limits,
     )

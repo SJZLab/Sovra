@@ -539,7 +539,13 @@ def contract_findings(openapi_text: str, schema_text: str, mod: ModuleType) -> l
                 "minLength": 1,
                 "maxLength": store.IDEMPOTENCY_KEY_MAX_LENGTH,
             },
-            "config": {"$ref": "#/$defs/TrainingConfigV1"},
+            # FTF-0702 lifted the AUTO narrowing: an AUTO request is its own closed shape.
+            "config": {
+                "oneOf": [
+                    {"$ref": "#/$defs/TrainingConfigV1"},
+                    {"$ref": "#/$defs/AutoTrainingConfigV1"},
+                ]
+            },
         },
         "required": ["name", "idempotency_key", "config"],
         "additionalProperties": False,
@@ -839,7 +845,10 @@ def route_suite(mod: ModuleType) -> None:
             "POST",
             "name, config and key reach the store exactly as sent",
             (
-                set(kwargs) == {"name", "config_body", "idempotency_key", "actor"}
+                # FTF-0702: the router also hands the store its AUTO inputs provider (the
+                # production default here: nothing recorded, so AUTO refuses typed).
+                set(kwargs) == {"name", "config_body", "idempotency_key", "actor", "auto_inputs"}
+                and kwargs["auto_inputs"] is mod.NO_RECORDED_AUTO_INPUTS
                 and kwargs["name"] == "exp é"
                 and kwargs["idempotency_key"] == " key ~"
                 and kwargs["config_body"] == body["config"]

@@ -456,8 +456,7 @@ def write_zero_egress_evidence(
     for verdict in report.flow_verdicts:
         check = {
             "check_id": f"flow_{verdict.flow_id.lower()}",
-            "kind": "network",
-            "expected": "passed",
+            "ref": "verify-egress-report.txt",
         }
         if verdict.status == "incomplete":
             check.update(observed="not_run", reason="incomplete: " + ",".join(verdict.codes))
@@ -470,17 +469,13 @@ def write_zero_egress_evidence(
         checks.append(
             {
                 "check_id": f"canary_scan_{sink}",
-                "kind": "canary_scan",
-                "expected": "not_found",
                 "observed": "found" if leaked else "not_found",
-                "scan_ref": f"scanned-{sink}.bin",
+                "ref": f"scanned-{sink}.bin",
             }
         )
     checks.append(
         {
             "check_id": "workflow_history_scan",
-            "kind": "canary_scan",
-            "expected": "not_found",
             "observed": "not_run",
             "reason": "no Temporal workflow history exists yet",
         }
@@ -493,12 +488,13 @@ def write_zero_egress_evidence(
         checks.append(
             {
                 "check_id": check_id,
-                "kind": "fault_detection",
-                "expected": "detected",
                 "observed": "detected" if detected else "missed",
+                "ref": "fault-detection.txt",
             }
         )
     raw["verify-egress-report.txt"] = repr(report).encode()
+    raw["fault-detection.txt"] = f"{leak_demo!r}\n{bypass!r}\n".encode()
+    raw["connection-policy.txt"] = policy_repr.encode()
     write_probe_evidence(
         Path(out_dir),
         "process_egress_capture",
