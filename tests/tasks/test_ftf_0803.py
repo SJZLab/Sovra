@@ -662,15 +662,64 @@ PRODUCT_KEYS = frozenset(
         "expose",
     }
 )
-# service -> the only mounts it may have: (source, target, read_only). The raw form is the
-# literal written in the compose file; the resolved form is what `docker compose config` prints
-# (source made absolute against the repository).
-ALLOWED_MOUNTS_RAW: dict[str, tuple[tuple[str, str, bool], ...]] = {
-    "api": (("../../apps/api", "/app/apps/api", True),),
+# (file, service) -> the only mounts it may have: (type, source, target, read_only). Every
+# service is covered, infrastructure included. The raw form is the literal written in the file;
+# in the resolved form (what `docker compose config` prints) a bind source is relative to the
+# repository root and made absolute before comparing.
+Mount = tuple[str, str, str, bool]
+ALLOWED_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): (
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): (
+        ("volume", "s3_data", "/data", False),
+        ("bind", "./seaweedfs-s3-identity.json", "/etc/seaweedfs/s3-identity.json", True),
+    ),
+    ("infra/docker/docker-compose.yml", "api"): (
+        ("bind", "../../apps/api", "/app/apps/api", True),
+    ),
 }
-ALLOWED_MOUNTS_RESOLVED: dict[str, tuple[tuple[str, str, bool], ...]] = {
-    "api": (("apps/api", "/app/apps/api", True),),  # source relative to the repository root
+ALLOWED_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): (
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): (
+        ("volume", "s3_data", "/data", False),
+        (
+            "bind",
+            "infra/docker/seaweedfs-s3-identity.json",
+            "/etc/seaweedfs/s3-identity.json",
+            True,
+        ),
+    ),
+    ("infra/docker/docker-compose.yml", "api"): (("bind", "apps/api", "/app/apps/api", True),),
 }
+_ANY = object()
+# file -> its only top-level keys and their exact values (_ANY: checked elsewhere or inert data).
+ALLOWED_TOP_RAW: dict[str, dict[str, object]] = {
+    "infra/docker/docker-compose.yml": {
+        "name": "sovra-local-stack",
+        "services": _ANY,
+        "volumes": {"postgres_data": None, "s3_data": None},
+    },
+    "infra/docker/argilla/docker-compose.yml": {
+        "name": "sovra-argilla",
+        "services": _ANY,
+        "x-argilla-env": _ANY,
+    },
+}
+
+
+def _allowed_top(rel: str, resolved: bool) -> dict[str, object]:
+    top = dict(ALLOWED_TOP_RAW[rel])
+    if resolved:
+        project = top["name"]
+        top["networks"] = {"default": {"name": f"{project}_default", "ipam": {}}}
+        if isinstance(top.get("volumes"), dict):
+            top["volumes"] = {k: {"name": f"{project}_{k}"} for k in top["volumes"]}
+    return top
+
+
 # service -> its only allowed build {context, dockerfile}; no product service builds today.
 ALLOWED_BUILDS: dict[str, dict[str, str]] = {}
 _PRODUCT_USER = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
@@ -702,9 +751,6 @@ RESOLVE_ENV = {
     "ARGILLA_AUTH_SECRET_KEY": "resolved-config-check",
     "ARGILLA_OWNER_PASSWORD": "resolved-config-check",
 }
-_SKIP_PARTS = frozenset({"node_modules", ".git", ".venv", "__pycache__"})
-_COMPOSE_NAME = re.compile(r"compose.*\.ya?ml$")
-_TOP_LEVEL_COMPOSE_KEY = re.compile(r"(?m)^(services|include)\s*:")
 GPU_MODULES = (
     "local_nvidia_provider",
     "nvidia_environment_validation",
@@ -718,27 +764,43 @@ def _present(svc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in svc.items() if v is not None}
 
 
-def _mount(volume: object) -> tuple[str, str, bool] | None:
-    """(source, target, read_only) of a bind mount written in short or long syntax; None for any
-    other shape, which therefore can never equal an allowed mount."""
+def _mount(volume: object) -> Mount | None:
+    """(type, source, target, read_only) of a mount in short or long syntax; None for any other
+    shape, which therefore can never equal an allowed mount."""
     if isinstance(volume, str):
         parts = volume.split(":")
-        if len(parts) == 2:
-            return (parts[0], parts[1], False)
         if len(parts) == 3 and parts[2] in ("ro", "rw"):
-            return (parts[0], parts[1], parts[2] == "ro")
-        return None
+            source, target, read_only = parts[0], parts[1], parts[2] == "ro"
+        elif len(parts) == 2:
+            source, target, read_only = parts[0], parts[1], False
+        else:
+            return None
+        kind = "bind" if source.startswith((".", "/", "~")) else "volume"
+        return (kind, source, target, read_only)
     if isinstance(volume, dict):
-        keys = set(_present(volume))
-        if not keys <= {"type", "source", "target", "read_only", "bind"}:
+        if not set(_present(volume)) <= {"type", "source", "target", "read_only", "bind", "volume"}:
             return None
-        if volume.get("type") != "bind" or volume.get("bind") not in (None, {}):
+        if volume.get("bind") not in (None, {}) or volume.get("volume") not in (None, {}):
             return None
-        source, target = volume.get("source"), volume.get("target")
+        d_kind, d_source, d_target = volume.get("type"), volume.get("source"), volume.get("target")
         read_only = volume.get("read_only", False)
-        if isinstance(source, str) and isinstance(target, str) and type(read_only) is bool:
-            return (source, target, read_only)
+        if (
+            d_kind in ("bind", "volume")
+            and isinstance(d_source, str)
+            and isinstance(d_target, str)
+            and type(read_only) is bool
+        ):
+            return (str(d_kind), d_source, d_target, read_only)
     return None
+
+
+def _allowed_mounts(rel: str, name: str, resolved: bool, repo: Path) -> tuple[Mount, ...]:
+    if not resolved:
+        return ALLOWED_MOUNTS_RAW.get((rel, name), ())
+    return tuple(
+        (kind, str(repo / src) if kind == "bind" else src, tgt, ro)
+        for kind, src, tgt, ro in ALLOWED_MOUNTS_RESOLVED.get((rel, name), ())
+    )
 
 
 def _socket_or_host_docker(text: str) -> bool:
@@ -746,7 +808,7 @@ def _socket_or_host_docker(text: str) -> bool:
 
 
 def service_violations(
-    name: str, svc: object, *, product: bool, resolved: bool, repo: Path
+    name: str, svc: object, *, product: bool, resolved: bool, repo: Path, rel: str = MAIN_COMPOSE
 ) -> list[str]:
     if not isinstance(svc, dict):
         return [f"{name}: not a mapping"]
@@ -755,6 +817,10 @@ def service_violations(
     found: list[str] = []
     if _socket_or_host_docker(text):
         found.append(f"{name}: names the Docker socket or DOCKER_HOST")
+    allowed = _allowed_mounts(rel, name, resolved, repo)
+    for volume in keys.get("volumes") or []:
+        if _mount(volume) not in allowed:
+            found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
     if not product:
         found.extend(f"{name}: forbidden key {k}" for k in sorted(INFRA_FORBIDDEN_KEYS & set(keys)))
         return found
@@ -764,15 +830,6 @@ def service_violations(
     user = keys.get("user")
     if not isinstance(user, str) or _PRODUCT_USER.match(user) is None:
         found.append(f"{name}: user {user!r} is not a literal non-zero uid:gid")
-    if resolved:
-        allowed = tuple(
-            (str(repo / src), tgt, ro) for src, tgt, ro in ALLOWED_MOUNTS_RESOLVED.get(name, ())
-        )
-    else:
-        allowed = ALLOWED_MOUNTS_RAW.get(name, ())
-    for volume in keys.get("volumes") or []:
-        if _mount(volume) not in allowed:
-            found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
     if "build" in keys and keys["build"] != ALLOWED_BUILDS.get(name):
         found.append(f"{name}: build {keys['build']!r} is not an allowed build")
     networks = keys.get("networks")
@@ -789,12 +846,16 @@ def compose_violations(
         return [f"{rel}: compose file not in the allow-list"]
     if not isinstance(compose, dict):
         return [f"{rel}: not a mapping"]
-    project, services_allowed, products = ALLOWED_COMPOSE_FILES[rel]
+    _project, services_allowed, products = ALLOWED_COMPOSE_FILES[rel]
     found: list[str] = []
-    if "include" in compose:
-        found.append(f"{rel}: include")
-    if compose.get("name") != project:
-        found.append(f"{rel}: project name {compose.get('name')!r} is not {project!r}")
+    top = _allowed_top(rel, resolved)
+    for key in sorted(set(compose) - set(top)):
+        found.append(f"{rel}: top-level key {key} is not allowed")
+    for key, expected in top.items():
+        if expected is not _ANY and compose.get(key) != expected:
+            found.append(f"{rel}: top-level {key} {compose.get(key)!r} is not {expected!r}")
+    if "docker.sock" in json.dumps(compose) or "DOCKER_HOST" in json.dumps(compose):
+        found.append(f"{rel}: names the Docker socket or DOCKER_HOST")
     services = compose.get("services") or {}
     if set(services) != services_allowed:
         found.append(
@@ -804,26 +865,103 @@ def compose_violations(
         found.extend(
             f"{rel}: {v}"
             for v in service_violations(
-                name, svc, product=name in products, resolved=resolved, repo=repo
+                name, svc, product=name in products, resolved=resolved, repo=repo, rel=rel
             )
         )
     return found
 
 
+def _repository_files(repo: Path) -> list[Path]:
+    """Every file Git would see (tracked or untracked, not ignored); every file of a plain copy."""
+    if (repo / ".git").exists():
+        done = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return [repo / n for n in done.stdout.decode().split("\0") if n]
+    return [p for p in repo.rglob("*") if p.is_file()]
+
+
+def _documents(path: Path) -> list[object]:
+    try:
+        text = path.read_text(errors="replace")
+        if path.suffix == ".json":
+            return [json.loads(text)]
+        return list(yaml.safe_load_all(text))
+    except (ValueError, yaml.YAMLError):
+        return []  # Compose cannot load what does not parse
+
+
+def _compose_shaped(doc: object) -> bool:
+    """A top-level `services` key, or an `include` that names compose files (a tsconfig
+    `include` of source globs is not one)."""
+    if not isinstance(doc, dict):
+        return False
+    if "services" in doc:
+        return True
+    include = doc.get("include")
+    if include is None or "include" not in doc:
+        return False
+    items = include if isinstance(include, list) else [include]
+    return any(
+        not isinstance(i, str) or i.endswith((".yml", ".yaml", ".json")) or "compose" in i
+        for i in items
+    )
+
+
 def compose_shaped_files(repo: Path) -> list[str]:
-    """Every YAML file in the repository that Compose could load: a compose-like name, or a
-    top-level `services:` / `include:` key."""
+    """Every YAML/JSON file in the repository with a top-level `services` or `include` key in
+    any document, whatever its name or syntax (quoted keys and flow style included)."""
     out: list[str] = []
-    for path in repo.rglob("*"):
-        if path.suffix not in (".yml", ".yaml") or not path.is_file():
+    for path in _repository_files(repo):
+        if path.suffix not in (".yml", ".yaml", ".json") or not path.is_file():
             continue
-        if _SKIP_PARTS & set(path.relative_to(repo).parts):
-            continue
-        if _COMPOSE_NAME.search(path.name) or _TOP_LEVEL_COMPOSE_KEY.search(
-            path.read_text(errors="replace")
-        ):
+        if any(_compose_shaped(d) for d in _documents(path)):
             out.append(path.relative_to(repo).as_posix())
     return sorted(out)
+
+
+_COMPOSE_ENV = re.compile(r"(?m)^\s*(export\s+)?COMPOSE_[A-Z_]*\s*=")
+_COMPOSE_F = re.compile(r"compose\b[^\n]*?\s(?:-f|--file)[ =]+(\S+)")
+
+
+def compose_redirect_violations(repo: Path) -> list[str]:
+    """Ways to make Compose load something other than the allowed files: a COMPOSE_* variable in
+    any env file, any env file next to a compose file, or `docker compose -f` naming another file."""
+    found: list[str] = []
+    for path in _repository_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if not path.is_file():
+            continue
+        if ".env" in path.name:
+            text = path.read_text(errors="replace")
+            if _COMPOSE_ENV.search(text):
+                found.append(f"{rel}: sets a COMPOSE_* variable")
+            if rel.startswith("infra/"):
+                found.append(f"{rel}: env file beside the compose files")
+        if rel.startswith((".github/", "scripts/", "infra/", "tools/")) and path.suffix in (
+            ".yml",
+            ".yaml",
+            ".sh",
+            ".py",
+            ".md",
+            "",
+        ):
+            for target in _COMPOSE_F.findall(path.read_text(errors="replace")):
+                cleaned = target.strip("\"'")
+                if cleaned not in ALLOWED_COMPOSE_FILES:
+                    found.append(f"{rel}: docker compose -f {cleaned} is not an allowed file")
+    return found
 
 
 def repository_violations(repo: Path) -> list[str]:
@@ -834,6 +972,7 @@ def repository_violations(repo: Path) -> list[str]:
         for rel in shaped
         if rel not in ALLOWED_COMPOSE_FILES
     )
+    found.extend(compose_redirect_violations(repo))
     for rel in ALLOWED_COMPOSE_FILES:
         path = repo / rel
         if not path.is_file():
@@ -1005,6 +1144,28 @@ def part_d_isolation() -> None:
         ("D77", lambda c: c["services"]["temporal"].update(network_mode="host")),
         ("D78", lambda c: c["services"]["s3"].update(pid="host")),
         ("D79", lambda c: c["services"]["temporal"].update(extends={"service": "api"})),
+        ("D91", lambda c: c.update(networks={"default": {"name": "host", "external": True}})),
+        ("D92", lambda c: c["services"]["postgres"]["volumes"].append("/var/run:/hostrun")),
+        ("D93", lambda c: c["services"]["postgres"]["volumes"].append("/:/host")),
+        (
+            "D94",
+            lambda c: c["volumes"].update(
+                postgres_data={"driver_opts": {"type": "none", "o": "bind", "device": "/var/run"}}
+            ),
+        ),
+        (
+            "D95",
+            lambda c: c["services"]["postgres"].update(
+                volumes=["${PGD:-postgres_data}:/var/lib/postgresql/data"]
+            ),
+        ),
+        (
+            "D96",
+            lambda c: c["services"]["s3"]["volumes"].__setitem__(
+                1, "./seaweedfs-s3-identity.json:/etc/seaweedfs/s3-identity.json"
+            ),
+        ),
+        ("D97", lambda c: c.update({"x-anything": {"a": 1}})),
     ):
         faulty = copy.deepcopy(compose)
         mutate(faulty)
@@ -1040,10 +1201,24 @@ def part_d_isolation() -> None:
             ("D52", "infra/extra/compose.yaml", {"services": {"web": {"image": "x"}}}),
             ("D58", "deploy/stack.yml", {"services": {"api": {"image": "x"}}}),
             ("D81", "apps/api/app/settings.yaml", {"include": ["x.yml"]}),
+            ("D85", "docs/x/a.yaml", '"services":\n  api: {privileged: true}\n'),
+            ("D86", ".github/b.yml", "{services: {api: {image: x, privileged: true}}}\n"),
+            (
+                "D87",
+                "infra/docker/stack.json",
+                '{"services": {"api": {"privileged": true, "user": "0:0"}}}',
+            ),
+            ("D88", "infra/docker/.env", "COMPOSE_FILE=stack.json\n"),
+            ("D89", "deploy.env", "export COMPOSE_PROJECT_NAME=sovra-local-stack\n"),
+            (
+                "D90",
+                ".github/workflows/x.yml",
+                "jobs: {a: {steps: [{run: docker compose -f infra/docker/other.yml up}]}}\n",
+            ),
         ):
             target = repo / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(yaml.safe_dump(content))
+            target.write_text(content if isinstance(content, str) else yaml.safe_dump(content))
             check(tag, f"{rel} turns RED", any(rel in v for v in repository_violations(repo)))
             target.unlink()
         main = repo / MAIN_COMPOSE
