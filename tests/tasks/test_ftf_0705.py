@@ -87,10 +87,19 @@ def torch_report(**overrides: Any) -> str:
                 "free_bytes": 79 * GIB,
             }
         ],
-        "bf16_native": True,
-        "bf16_matmul_ok": True,
     }
+    # bf16 evidence is per device. A device that does not state it gets what the real probe
+    # script would report for its capability; a bf16_* override applies to every device.
+    bf16 = {k: overrides.pop(k) for k in ("bf16_native", "bf16_matmul_ok") if k in overrides}
     report.update(overrides)
+    if isinstance(report.get("devices"), list):
+        for d in report["devices"]:
+            if not isinstance(d, dict):
+                continue
+            capable = isinstance(d.get("capability"), list) and d["capability"] >= [8, 0]
+            d.setdefault("bf16_native", capable)
+            d.setdefault("bf16_matmul_ok", True if capable else None)
+            d.update(bf16)
     return json.dumps(report) + "\n"
 
 
@@ -316,7 +325,7 @@ def part_v_supported() -> None:
         probe(result, "nvidia_smi").detail == "1 device(s)"
         and probe(result, "driver").detail == "535.104.05"
         and probe(result, "gpu_memory").detail == "devices [0]"
-        and probe(result, "bf16").detail == "supported"
+        and probe(result, "bf16").detail == "devices [0]"
         and probe(result, "object_store").detail == "bucket sovra-training",
     )
 
@@ -828,15 +837,16 @@ def part_v_cuda() -> None:
     check(
         "T13",
         "parse devices",
-        rep.devices == (nv.TorchDevice(0, "NVIDIA A100-SXM4-80GB", (8, 0), 80 * GIB, 79 * GIB),),
+        rep.devices
+        == (nv.TorchDevice(0, "NVIDIA A100-SXM4-80GB", (8, 0), 80 * GIB, 79 * GIB, True, True),),
     )
     check(
         "T13",
         "parse flags",
         (
             rep.cuda_available,
-            rep.bf16_native,
-            rep.bf16_matmul_ok,
+            rep.devices[0].bf16_native,
+            rep.devices[0].bf16_matmul_ok,
             rep.cuda_version,
             rep.torch_version,
         )
@@ -846,7 +856,7 @@ def part_v_cuda() -> None:
     check(
         "T13",
         "null bf16 flags parse as None",
-        rep.bf16_native is None and rep.bf16_matmul_ok is None,
+        rep.devices[0].bf16_native is None and rep.devices[0].bf16_matmul_ok is None,
     )
     rep = nv.parse_torch_report("\n  \n" + torch_report() + "\n\t\n")
     check("T13", "blank lines around one JSON line are fine", rep.importable)
@@ -876,7 +886,12 @@ def part_v_bf16() -> None:
     ):
         r = run(h)
         expect_blocked(f"B1 {name}", r, "bf16", "bf16_unsupported")
-        check("B1", "memory still probed", probe(r, "gpu_memory").passed)
+        check(
+            "B1",
+            "memory not run after a bf16 failure",
+            probe(r, "gpu_memory").status == "not_run"
+            and probe(r, "gpu_memory").detail == "needs bf16",
+        )
         r = run(h, require_bf16=False)
         expect_supported(f"B2 {name} not required", r)
         check("B2", "profile says bf16 unsupported", getattr(r, "bf16_supported", True) is False)
@@ -887,7 +902,7 @@ def part_v_bf16() -> None:
         "bf16 reported supported even when not required",
         getattr(r, "bf16_supported", False) is True,
     )
-    check("B3", "detail supported", probe(r, "bf16").detail == "supported")
+    check("B3", "detail not required", probe(r, "bf16").detail == "not required")
     expect_supported(
         "B4 capability 8.0 exact",
         run(
@@ -948,7 +963,83 @@ def part_v_bf16() -> None:
             "free_bytes": 80 * GIB,
         },
     ]
-    expect_supported("B6 one capable device", run(with_(devices=mixed)))
+    r = run(with_(devices=mixed))
+    expect_supported("B6 one capable device", r)
+    check(
+        "B6", "only the bf16 device qualifies", getattr(r, "qualified_device_indices", None) == (1,)
+    )
+    check("B6", "bf16 detail names it", probe(r, "bf16").detail == "devices [1]")
+
+    def gpu(index, cap, gib, native=None, matmul=None):
+        d = {
+            "index": index,
+            "name": f"g{index}",
+            "capability": list(cap),
+            "total_bytes": gib * GIB,
+            "free_bytes": gib * GIB,
+        }
+        if native is not None:
+            d["bf16_native"] = native
+            d["bf16_matmul_ok"] = matmul
+        return d
+
+    # Review finding (1): bf16 proven on a small Ampere card, memory found on a big Turing card.
+    small_ampere_big_turing = [gpu(0, (8, 6), 8), gpu(1, (7, 5), 24)]
+    r = run(with_(devices=small_ampere_big_turing), min_gpu_vram_gb=16)
+    expect_blocked(
+        "B7 bf16 and memory on different cards", r, "gpu_memory", "gpu_memory_insufficient"
+    )
+    check(
+        "B7",
+        "detail says bf16-capable",
+        getattr(r, "detail", None) == "no bf16-capable device has 16 GiB total memory",
+    )
+    r = run(with_(devices=small_ampere_big_turing), min_gpu_vram_gb=16, require_bf16=False)
+    expect_supported("B8 same host, fp16 job", r)
+    check("B8", "the Turing card qualifies", getattr(r, "qualified_device_indices", None) == (1,))
+    check("B8", "profile does not claim bf16", getattr(r, "bf16_supported", True) is False)
+    # the other direction: big Ampere, small Turing -> the Ampere card qualifies
+    r = run(with_(devices=[gpu(0, (7, 5), 8), gpu(1, (8, 0), 24)]), min_gpu_vram_gb=16)
+    expect_supported("B9 big Ampere, small Turing", r)
+    check("B9", "the Ampere card qualifies", getattr(r, "qualified_device_indices", None) == (1,))
+    check("B9", "bf16 claimed", getattr(r, "bf16_supported", False) is True)
+    # per-device evidence: capability alone, native alone or matmul alone never qualifies
+    for name, dev0 in (
+        ("turing claiming native+matmul", gpu(0, (7, 5), 80, True, True)),
+        ("ampere native false", gpu(0, (8, 0), 80, False, None)),
+        ("ampere matmul false", gpu(0, (8, 0), 80, True, False)),
+        ("ampere matmul null", gpu(0, (8, 0), 80, True, None)),
+    ):
+        r = run(with_(devices=[dev0, gpu(1, (7, 5), 80, False, None)]))
+        expect_blocked(f"B10 {name}", r, "bf16", "bf16_unsupported")
+    # free memory is also taken on the bf16 device only
+    busy = gpu(0, (8, 0), 80)
+    busy["free_bytes"] = 1 * GIB
+    r = run(with_(devices=[busy, gpu(1, (7, 5), 80)]))
+    expect_blocked("B11 bf16 device busy, other card free", r, "gpu_memory", "gpu_memory_in_use")
+    check("B11", "detail", getattr(r, "detail", None) == "no bf16-capable device has 24 GiB free")
+    r = run(with_(devices=[busy, gpu(1, (7, 5), 80)]), require_bf16=False)
+    check(
+        "B11", "fp16 job uses the free card", getattr(r, "qualified_device_indices", None) == (1,)
+    )
+    # bf16_supported describes every qualified device, not just any
+    r = run(with_(devices=[gpu(0, (8, 0), 80), gpu(1, (7, 5), 80)]), require_bf16=False)
+    check(
+        "B12",
+        "mixed qualified set is not bf16",
+        getattr(r, "qualified_device_indices", None) == (0, 1)
+        and getattr(r, "bf16_supported", True) is False,
+    )
+    r = run(with_(devices=[gpu(0, (8, 0), 80), gpu(1, (9, 0), 80)]), require_bf16=False)
+    check("B12", "all-bf16 qualified set is bf16", getattr(r, "bf16_supported", False) is True)
+    check(
+        "B13",
+        "TorchDevice.bf16_ok",
+        nv.TorchDevice(0, "x", (8, 0), 1, 1, True, True).bf16_ok
+        and not nv.TorchDevice(0, "x", (7, 9), 1, 1, True, True).bf16_ok
+        and not nv.TorchDevice(0, "x", (8, 0), 1, 1, None, True).bf16_ok
+        and not nv.TorchDevice(0, "x", (8, 0), 1, 1, True, None).bf16_ok,
+    )
 
 
 def part_v_memory() -> None:
@@ -969,10 +1060,10 @@ def part_v_memory() -> None:
     expect_supported("M1 exactly 24 GiB", run(with_devices([dev(0, 24 * GIB, 24 * GIB)])))
     r = run(with_devices([dev(0, 24 * GIB - 1, 24 * GIB - 1)]))
     expect_blocked("M2 one byte short", r, "gpu_memory", "gpu_memory_insufficient")
-    check("M2", "detail", r.detail == "no visible device has 24 GiB total memory")
+    check("M2", "detail", r.detail == "no bf16-capable device has 24 GiB total memory")
     r = run(with_devices([dev(0, 80 * GIB, 24 * GIB - 1)]))
     expect_blocked("M3 free one byte short", r, "gpu_memory", "gpu_memory_in_use")
-    check("M3", "detail", r.detail == "no visible device has 24 GiB free")
+    check("M3", "detail", getattr(r, "detail", None) == "no bf16-capable device has 24 GiB free")
     r = run(
         with_devices(
             [
@@ -1220,6 +1311,7 @@ def _fake_torch(
     available: bool = True,
     caps=((8, 0),),
     native=True,
+    natives=None,
     emulation_kw=True,
     matmul_value=512.0,
     matmul_raises=False,
@@ -1229,12 +1321,23 @@ def _fake_torch(
     torch.version = types.SimpleNamespace(cuda=cuda)
     torch.bfloat16 = "bf16"
     calls: list[Any] = []
+    current = [None]
+    placed: list[Any] = []
+    synced: list[Any] = []
+
+    @contextlib.contextmanager
+    def device(index):
+        current[0] = index
+        try:
+            yield
+        finally:
+            current[0] = None
 
     def is_bf16_supported(*args, **kwargs):
-        calls.append(kwargs)
+        calls.append((current[0], kwargs))
         if not emulation_kw and kwargs:
             raise TypeError("unexpected keyword")
-        return native
+        return natives[current[0]] if natives is not None else native
 
     class Tensor:
         def __matmul__(self, other):
@@ -1251,7 +1354,13 @@ def _fake_torch(
         def item(self):
             return matmul_value
 
-    torch.ones = lambda shape, dtype=None, device=None: Tensor()
+    def ones(shape, dtype=None, device=None):
+        placed.append(device)
+        return Tensor()
+
+    torch.ones = ones
+    torch.placed = placed
+    torch.synced = synced
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: available,
         device_count=lambda: len(caps),
@@ -1259,7 +1368,8 @@ def _fake_torch(
         mem_get_info=lambda i: (10 * GIB, 40 * GIB),
         get_device_name=lambda i: f"GPU{i}",
         is_bf16_supported=is_bf16_supported,
-        synchronize=lambda i: None,
+        synchronize=synced.append,
+        device=device,
     )
     return torch, calls
 
@@ -1300,11 +1410,7 @@ def part_p_script() -> None:
     check(
         "P2",
         "good report",
-        out["torch_importable"]
-        and out["cuda_version"] == "12.4"
-        and out["cuda_available"]
-        and out["bf16_native"] is True
-        and out["bf16_matmul_ok"] is True,
+        out["torch_importable"] and out["cuda_version"] == "12.4" and out["cuda_available"],
     )
     check(
         "P2",
@@ -1317,40 +1423,75 @@ def part_p_script() -> None:
                 "capability": [8, 0],
                 "total_bytes": 40 * GIB,
                 "free_bytes": 10 * GIB,
+                "bf16_native": True,
+                "bf16_matmul_ok": True,
             }
         ],
     )
-    check("P2", "emulation excluded", calls == [{"including_emulation": False}])
-    check("P2", "parses", nv.parse_torch_report(json.dumps(out)).bf16_matmul_ok is True)
+    check(
+        "P2",
+        "emulation excluded, asked on device 0",
+        calls == [(0, {"including_emulation": False})],
+    )
+    check(
+        "P2", "matmul on cuda:0, synchronized", torch.placed == ["cuda:0"] and torch.synced == [0]
+    )
+    check("P2", "parses", nv.parse_torch_report(json.dumps(out)).devices[0].bf16_ok)
     torch, calls = _fake_torch(emulation_kw=False)
     out = _exec_probe(torch)
     check(
         "P3",
         "old torch fallback",
-        out["bf16_native"] is True and calls == [{"including_emulation": False}, {}],
+        out["devices"][0]["bf16_native"] is True
+        and calls == [(0, {"including_emulation": False}), (0, {})],
     )
     out = _exec_probe(_fake_torch(available=False)[0])
     check(
         "P4",
         "no cuda -> no devices, no bf16",
-        out["devices"] == [] and out["bf16_native"] is None and out["bf16_matmul_ok"] is None,
+        out["devices"] == [] and "bf16_native" not in out,
     )
     out = _exec_probe(_fake_torch(native=False)[0])
     check(
         "P5",
         "native false skips matmul",
-        out["bf16_native"] is False and out["bf16_matmul_ok"] is None,
+        out["devices"][0]["bf16_native"] is False and out["devices"][0]["bf16_matmul_ok"] is None,
     )
     out = _exec_probe(_fake_torch(matmul_value=511.0)[0])
-    check("P6", "wrong matmul value", out["bf16_matmul_ok"] is False)
+    check("P6", "wrong matmul value", out["devices"][0]["bf16_matmul_ok"] is False)
     out = _exec_probe(_fake_torch(matmul_raises=True)[0])
     check(
-        "P7", "matmul error", out["bf16_matmul_ok"] is False and out["bf16_error"] == "RuntimeError"
+        "P7",
+        "matmul error",
+        out["devices"][0]["bf16_matmul_ok"] is False and out["bf16_error"] == "RuntimeError",
     )
     out = _exec_probe(_fake_torch(cuda=None, available=False)[0])
     check("P8", "cpu build reports null cuda", out["cuda_version"] is None)
     out = _exec_probe(_fake_torch(caps=((8, 0), (9, 0)))[0])
     check("P9", "two devices", [d["capability"] for d in out["devices"]] == [[8, 0], [9, 0]])
+    torch, calls = _fake_torch(caps=((8, 6), (7, 5), (8, 0)), natives=[True, False, True])
+    out = _exec_probe(torch)
+    check("P11", "bf16 asked on each device", [c[0] for c in calls] == [0, 1, 2])
+    check(
+        "P11",
+        "matmul on each native device, on that device",
+        torch.placed == ["cuda:0", "cuda:2"] and torch.synced == [0, 2],
+    )
+    check(
+        "P11",
+        "per-device evidence",
+        [(d["bf16_native"], d["bf16_matmul_ok"]) for d in out["devices"]]
+        == [(True, True), (False, None), (True, True)],
+    )
+    check(
+        "P11", "no top-level bf16 field", "bf16_native" not in out and "bf16_matmul_ok" not in out
+    )
+    parsed = nv.parse_torch_report(json.dumps(out))
+    check(
+        "P11",
+        "parsed bf16_ok per device",
+        [d.bf16_ok for d in parsed.devices] == [True, False, True],
+    )
     check("P10", "script never imported torch into this process", "torch" not in sys.modules)
 
 

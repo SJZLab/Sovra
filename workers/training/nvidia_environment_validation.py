@@ -16,9 +16,12 @@ is built only when every probe passed (Laws 11 and 17). The probes run in this f
                     `torch.cuda.is_available()` and at least one device; the driver must meet the
                     floor for that CUDA major version. A CPU-only build is refused (CPU simulation
                     is not GPU qualification).
-6. `bf16`           (when the requirement asks for bf16) compute capability >= 8.0 on a visible
-                    device, native support without emulation, and a real bf16 matmul on the device.
-7. `gpu_memory`     a visible device has total and free memory >= the capability's minimum.
+6. `bf16`           (when the requirement asks for bf16) proven PER DEVICE: compute capability
+                    >= 8.0, native support without emulation, and a real bf16 matmul run on that
+                    same device.
+7. `gpu_memory`     a device has total and free memory >= the capability's minimum; for a bf16
+                    job only devices that proved bf16 themselves count, so the qualified devices
+                    are the intersection of the two probes.
 8. `storage`        the work directory exists, is writable and has the required free bytes.
 9. `object_store`   a probe object is written to, read back from and deleted in the configured
                     bucket of the real S3-compatible store.
@@ -133,28 +136,26 @@ if report["cuda_available"]:
     for index in range(torch.cuda.device_count()):
         major, minor = torch.cuda.get_device_capability(index)
         free, total = torch.cuda.mem_get_info(index)
+        with torch.cuda.device(index):
+            try:
+                native = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            except TypeError:
+                native = bool(torch.cuda.is_bf16_supported())
+        matmul = None
+        if native:
+            try:
+                a = torch.ones((8, 8), dtype=torch.bfloat16, device=f"cuda:{index}")
+                value = float((a @ a).float().sum().item())
+                torch.cuda.synchronize(index)
+                matmul = value == 512.0
+            except Exception as exc:
+                report["bf16_error"] = type(exc).__name__
+                matmul = False
         devices.append({"index": index, "name": torch.cuda.get_device_name(index),
                         "capability": [int(major), int(minor)],
-                        "total_bytes": int(total), "free_bytes": int(free)})
+                        "total_bytes": int(total), "free_bytes": int(free),
+                        "bf16_native": native, "bf16_matmul_ok": matmul})
 report["devices"] = devices
-native = None
-if report["cuda_available"] and devices:
-    try:
-        native = bool(torch.cuda.is_bf16_supported(including_emulation=False))
-    except TypeError:
-        native = bool(torch.cuda.is_bf16_supported())
-report["bf16_native"] = native
-matmul = None
-if native:
-    try:
-        a = torch.ones((8, 8), dtype=torch.bfloat16, device="cuda:0")
-        value = float((a @ a).float().sum().item())
-        torch.cuda.synchronize(0)
-        matmul = value == 512.0
-    except Exception as exc:
-        report["bf16_error"] = type(exc).__name__
-        matmul = False
-report["bf16_matmul_ok"] = matmul
 print(json.dumps(report))
 """
 
@@ -203,6 +204,18 @@ class TorchDevice:
     capability: tuple[int, int]
     total_bytes: int
     free_bytes: int
+    bf16_native: bool | None
+    bf16_matmul_ok: bool | None
+
+    @property
+    def bf16_ok(self) -> bool:
+        """bf16 proven on THIS device: compute capability >= 8.0, native support without
+        emulation, and a real bf16 matmul on the device that returned the right value."""
+        return (
+            self.capability >= BF16_MIN_COMPUTE_CAPABILITY
+            and self.bf16_native is True
+            and self.bf16_matmul_ok is True
+        )
 
 
 @dataclass(frozen=True)
@@ -484,8 +497,6 @@ class _TorchReport:
     cuda_version: str | None
     cuda_available: bool
     devices: tuple[TorchDevice, ...]
-    bf16_native: bool | None
-    bf16_matmul_ok: bool | None
 
 
 def _strict_bool(value: object, *, optional: bool = False) -> bool | None:
@@ -514,7 +525,7 @@ def parse_torch_report(stdout: str) -> _TorchReport:
         raise _ParseError("not a JSON object")
     importable = _strict_bool(raw.get("torch_importable"))
     if not importable:
-        return _TorchReport(False, "", None, False, (), None, None)
+        return _TorchReport(False, "", None, False, ())
     version = raw.get("torch_version")
     if not isinstance(version, str) or not version:
         raise _ParseError("torch_version missing")
@@ -545,6 +556,8 @@ def parse_torch_report(stdout: str) -> _TorchReport:
                 capability=(_strict_int(capability[0]), _strict_int(capability[1])),
                 total_bytes=total,
                 free_bytes=free,
+                bf16_native=_strict_bool(item.get("bf16_native"), optional=True),
+                bf16_matmul_ok=_strict_bool(item.get("bf16_matmul_ok"), optional=True),
             )
         )
     return _TorchReport(
@@ -553,8 +566,6 @@ def parse_torch_report(stdout: str) -> _TorchReport:
         cuda_version=cuda_version,
         cuda_available=bool(_strict_bool(raw.get("cuda_available"))),
         devices=tuple(devices),
-        bf16_native=_strict_bool(raw.get("bf16_native"), optional=True),
-        bf16_matmul_ok=_strict_bool(raw.get("bf16_matmul_ok"), optional=True),
     )
 
 
@@ -735,41 +746,42 @@ def _probe_cuda(host: HostAccess, st: _State) -> ProbeOutcome:
     return _ok("cuda_runtime", f"torch {report.torch_version}, CUDA {report.cuda_version}")
 
 
-def _bf16_ok(st: _State) -> bool:
+def _probe_bf16(req: EnvironmentRequirements, st: _State) -> ProbeOutcome:
     torch = st.torch
     assert torch is not None
-    capable = any(d.capability >= BF16_MIN_COMPUTE_CAPABILITY for d in torch.devices)
-    return capable and torch.bf16_native is True and torch.bf16_matmul_ok is True
-
-
-def _probe_bf16(req: EnvironmentRequirements, st: _State) -> ProbeOutcome:
-    supported = _bf16_ok(st)
-    if req.require_bf16 and not supported:
+    capable = [d.index for d in torch.devices if d.bf16_ok]
+    if req.require_bf16 and not capable:
         return _fail(
             "bf16",
             "bf16_unsupported",
-            "bf16 needs compute capability >= 8.0, native support and a real bf16 matmul",
+            "no visible device has compute capability >= 8.0, native bf16 and a real bf16 matmul",
         )
-    return _ok("bf16", "supported" if supported else "not required")
+    if not req.require_bf16:
+        return _ok("bf16", "not required")
+    return _ok("bf16", f"devices {capable}")
 
 
 def _probe_memory(req: EnvironmentRequirements, st: _State) -> ProbeOutcome:
     torch = st.torch
     assert torch is not None
     need = req.min_gpu_vram_gb * 1024 * MIB
-    big_enough = [d for d in torch.devices if d.total_bytes >= need]
+    # A bf16 job may only run on a device that proved bf16 itself: memory is qualified on the
+    # same devices, never on a different card than the one that passed the bf16 test.
+    pool = [d for d in torch.devices if d.bf16_ok or not req.require_bf16]
+    kind = "bf16-capable device" if req.require_bf16 else "visible device"
+    big_enough = [d for d in pool if d.total_bytes >= need]
     if not big_enough:
         return _fail(
             "gpu_memory",
             "gpu_memory_insufficient",
-            f"no visible device has {req.min_gpu_vram_gb} GiB total memory",
+            f"no {kind} has {req.min_gpu_vram_gb} GiB total memory",
         )
     qualified = tuple(d.index for d in big_enough if d.free_bytes >= need)
     if not qualified:
         return _fail(
             "gpu_memory",
             "gpu_memory_in_use",
-            f"no visible device has {req.min_gpu_vram_gb} GiB free",
+            f"no {kind} has {req.min_gpu_vram_gb} GiB free",
         )
     st.qualified = qualified
     return _ok("gpu_memory", f"devices {list(qualified)}")
@@ -840,8 +852,10 @@ def validate_nvidia_environment(
     else:
         cuda_ok = record(_not_run("cuda_runtime", "driver"))
     if cuda_ok:
-        record(_probe_bf16(requirements, st))
-        record(_probe_memory(requirements, st))
+        if record(_probe_bf16(requirements, st)):
+            record(_probe_memory(requirements, st))
+        else:
+            record(_not_run("gpu_memory", "bf16"))
     else:
         record(_not_run("bf16", "cuda_runtime"))
         record(_not_run("gpu_memory", "cuda_runtime"))
@@ -873,7 +887,7 @@ def validate_nvidia_environment(
         torch_version=torch.torch_version,
         gpus=st.gpus,
         qualified_device_indices=st.qualified,
-        bf16_supported=_bf16_ok(st),
+        bf16_supported=all(d.bf16_ok for d in torch.devices if d.index in st.qualified),
         storage_path=requirements.storage_path,
         storage_free_bytes=st.storage_free,
         object_store_bucket=store.bucket,
