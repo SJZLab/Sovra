@@ -140,6 +140,7 @@ __all__ = [
 
 EXPORT_MAPPING_SHA256 = canonical_sha256(EXPORT_MAPPING_DOCUMENT)
 _RESOURCE = "review_export"
+_SOURCE_CODES = {"source_unreadable": "source_unreadable"}
 _LOCK_NOT_AVAILABLE = "55P03"
 _TERMINAL = frozenset(
     {
@@ -556,9 +557,9 @@ def _source_items(
             keep_content=True,
         )
     except ReviewQueueError as exc:
-        raise _Stop(
-            "source_unreadable" if exc.code == "source_unreadable" else "export_source_changed"
-        ) from None
+        # An unreadable source is an outage (resumable); any other refusal of the re-read means
+        # the bytes no longer give the queued records.
+        raise _Stop(_SOURCE_CODES.get(exc.code, "export_source_changed")) from None
     by_id = {item.record_id: item for item in read}
     if by_id.keys() != {item["record_id"] for item in items}:
         raise _Stop("export_source_changed")
@@ -617,9 +618,7 @@ def _write_object(settings: UploadStorageSettings, target: UploadTarget, body: b
         raise _Stop("storage_unavailable") from None
 
 
-def _abort_best_effort(settings: UploadStorageSettings, target: UploadTarget | None) -> None:
-    if target is None:
-        return
+def _abort_best_effort(settings: UploadStorageSettings, target: UploadTarget) -> None:
     try:
         abort_upload(settings.client(), settings, target)
     except Exception:  # noqa: BLE001, S110 - the outage is already the reported failure
@@ -727,12 +726,12 @@ def _run(
         # Drift between read and write: Argilla must still hold exactly what was read. Any
         # difference, drift included, is a change after the read.
         try:
-            again = _read(session, organization_id, queue, owner_api).digest
+            again = _read(session, organization_id, queue, owner_api)
         except _Stop as stop:
             if stop.code in _TRANSIENT:
                 raise
             raise _Stop("export_source_changed") from None
-        if again != read.digest:
+        if again != read:
             raise _Stop("export_source_changed")
         try:
             dataset = record_upload_verified_and_create_dataset(

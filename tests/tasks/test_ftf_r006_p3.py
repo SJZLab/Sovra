@@ -68,6 +68,9 @@ CID = "FTF-R006-P3"
 FAILURES: list[str] = []
 CHECKS = 0
 MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0046_review_exports.py"
+# sha256 of the recorded upgrade + downgrade calls of 0046 (test H). Any change to the migration's
+# DDL changes it; update it only together with a reviewed migration change.
+MIGRATION_FINGERPRINT = "0fd82b7e5fe5c90209289e8d3705b8fab0b934a9d40527a22e7cfbbcb06295a8"
 
 
 def check(section: str, description: str, condition: bool) -> None:
@@ -631,6 +634,8 @@ class XEnv(P2T.Env):
         self.session_missing = False
         self.finalize_error: BaseException | None = None
         self.lock_busy = False
+        self.session_create_error: BaseException | None = None
+        self.on_lock: Any = None
         self.lock_error_state: str | None = "55P03"
         self.after_first_list: Any = None
         self.x_audits: list[dict[str, Any]] = []
@@ -643,6 +648,9 @@ class XEnv(P2T.Env):
                 raise AssertionError("a statement was scoped to the wrong organization")
             raw = statement.text if hasattr(statement, "text") else str(statement)
             env.x_statements.append(raw)
+            if env.on_lock is not None and "FOR UPDATE NOWAIT" in raw:
+                hook, env.on_lock = env.on_lock, None
+                hook(session)
             if env.lock_busy and "FOR UPDATE NOWAIT" in raw:
                 orig = SimpleNamespace(sqlstate=env.lock_error_state)
                 raise OperationalError(raw, {}, orig)  # type: ignore[arg-type]
@@ -673,6 +681,8 @@ class XEnv(P2T.Env):
             return SimpleNamespace()
 
         def create_session(session: Any, context: Any, **kw: Any) -> Any:
+            if env.session_create_error is not None:
+                raise env.session_create_error
             authorize(session, context, kw["project_id"], kw["connection_id"], kw["purpose"])
             sid = uuid.uuid4()
             key = f"tenants/{env.org}/uploads/{sid}/source"
@@ -1559,6 +1569,603 @@ def test_g_partial_unique_race() -> None:
         )
 
 
+def test_g_mutation_pins() -> None:
+    """Each branch the first mutation-gate run showed unpinned, pinned by its own observable."""
+    for bad in ("Duplicate_Export", " duplicate_export", "duplicate_export "):
+        try:
+            xstore.ReviewExportError(bad)
+            refused = False
+        except ValueError:
+            refused = True
+        check("I", f"ReviewExportError({bad!r}) is refused (exact codes only)", refused)
+    check(
+        "I",
+        "a case variant of a locked role is treated as sealed",
+        xstore.locked_role_verdict("Train", True, "training") == "sealed_content_refused",
+    )
+    check(
+        "I",
+        "a padded locked role is treated as sealed",
+        xstore.locked_role_verdict(" train", False, "training") == "sealed_content_refused",
+    )
+    with xenv(records=3) as env:
+        bob = env.reviewer("bob")
+        queue = reviewed(env, {p: [(bob, "accept")] for p in range(3)})
+        env.sql("UPDATE review_queues SET status = 'Ready'")
+        check(
+            "I",
+            "a case-variant queue status is not ready",
+            xcode(lambda: env.export(queue, "case-status")) == "queue_not_ready",
+        )
+        env.sql("UPDATE review_queues SET status = 'ready'")
+        env.purpose = "Training"
+        check(
+            "I",
+            "a case-variant source purpose is sealed_purpose_refused",
+            xcode(lambda: env.export(queue, "case-purpose")) == "sealed_purpose_refused",
+        )
+        env.purpose = "training"
+        # excluded positions whose hash differs while the queued records stay the same
+        env.excluded = (99,)
+        check(
+            "I",
+            "a changed exclusion set is export_source_changed even when the records match",
+            xcode(lambda: env.export(queue, "excl-99")) == "export_source_changed",
+        )
+        env.excluded = ()
+        stored = env.sql("SELECT excluded_positions_sha256 FROM review_queues")[0][0]
+        env.sql("UPDATE review_queues SET excluded_positions_sha256 = :s", s=stored.upper())
+        check(
+            "I",
+            "the exclusion hash is compared exactly",
+            xcode(lambda: env.export(queue, "excl-case")) == "export_source_changed",
+        )
+        env.sql("UPDATE review_queues SET excluded_positions_sha256 = :s", s=stored)
+        # the re-read gives one record fewer / one changed record (the importer itself agreed)
+        real_reader = xstore._read_queue_items
+        for label, edit in (
+            ("one record fewer", lambda items: items[:-1]),
+            (
+                "a changed group id",
+                lambda items: [dataclasses.replace(items[0], group_id="0" * 64), *items[1:]],
+            ),
+            (
+                "a changed rendered text",
+                lambda items: [dataclasses.replace(items[0], fields_sha256="0" * 64), *items[1:]],
+            ),
+            (
+                "a changed record hash",
+                lambda items: [dataclasses.replace(items[0], record_sha256="0" * 64), *items[1:]],
+            ),
+        ):
+            xstore._read_queue_items = lambda *a, edit=edit, **k: edit(real_reader(*a, **k))
+            try:
+                got = xcode(lambda label=label: env.export(queue, f"reread-{label}"))
+            finally:
+                xstore._read_queue_items = real_reader
+            check(
+                "I",
+                f"a re-read with {label} is export_source_changed ({got})",
+                got == "export_source_changed",
+            )
+        env.source_error = UploadSessionNotFoundError("gone")
+        got = xcode(lambda: env.export(queue, "unreadable"))
+        env.source_error = None
+        check(
+            "I",
+            f"an unreadable source is an outage: source_unreadable, pending ({got})",
+            got == "source_unreadable" and env.row("unreadable")["status"] == "pending",
+        )
+        # a create_upload_session refusal after the preflight passed
+        env.session_create_error = DatasetSourceAuthorizationError("revoked")
+        got = xcode(lambda: env.export(queue, "session-refused"))
+        env.session_create_error = None
+        check(
+            "I",
+            f"a grant revoked before the upload session is grant_changed ({got})",
+            got == "grant_changed" and env.row("session-refused")["status"] == "failed",
+        )
+        # the second Argilla read fails as an outage: stays an outage, never a 'change'
+        env.after_first_list = lambda: setattr(env.server, "healthy", False)
+        got = xcode(lambda: env.export(queue, "second-read-down"))
+        env.server.healthy = True
+        env.after_first_list = None
+        check(
+            "I",
+            f"an outage on the re-read is argilla_unavailable and pending ({got})",
+            got == "argilla_unavailable" and env.row("second-read-down")["status"] == "pending",
+        )
+        check("I", "... and the object it wrote is gone", env.s3.objects == {})
+        # a re-read that differs without any drift (only the digest shows it)
+        real_read = xstore._read
+        calls = {"n": 0}
+
+        def differing(*a: Any, **k: Any) -> Any:
+            calls["n"] += 1
+            got_read = real_read(*a, **k)
+            return got_read if calls["n"] == 1 else dataclasses.replace(got_read, digest="0" * 64)
+
+        xstore._read = differing
+        try:
+            got = xcode(lambda: env.export(queue, "digest-differs"))
+        finally:
+            xstore._read = real_read
+        check(
+            "I",
+            f"a re-read with another digest is export_source_changed ({got})",
+            got == "export_source_changed",
+        )
+        # an export whose row is no longer pending when the lock is taken is returned as it is
+        export_calls = len(env.server.review_calls)
+
+        def finished_meanwhile(session: Any) -> None:
+            session.execute(
+                text(
+                    "UPDATE review_exports SET status = 'Pending' WHERE idempotency_key = 'meanwhile'"
+                )
+            )
+
+        env.on_lock = finished_meanwhile
+        got_row = env.export(queue, "meanwhile")
+        check(
+            "I",
+            f"a row that left 'pending' before the lock is returned untouched ({got_row.status})",
+            got_row.status == "Pending" and len(env.server.review_calls) == export_calls,
+        )
+        nowait = sum("FOR UPDATE NOWAIT" in s for s in env.x_statements)
+        again = env.export(queue, "meanwhile")
+        check(
+            "I",
+            "a replay of a non-pending row never reaches the locked run",
+            again.status == "Pending"
+            and sum("FOR UPDATE NOWAIT" in s for s in env.x_statements) == nowait,
+        )
+        # the duplicate pre-check stops before any upload (the index is only the backstop)
+        done = env.export(queue, "first")
+        sessions, deleted = env.counts()[3], list(env.s3.deleted)
+        check(
+            "I",
+            "the same read again is duplicate_export",
+            xcode(lambda: env.export(queue, "second")) == "duplicate_export",
+        )
+        check(
+            "I",
+            "... refused before any upload session or object",
+            env.counts()[3] == sessions
+            and env.s3.deleted == deleted
+            and done.status == "completed",
+        )
+    # the size bound: exactly the limit is allowed, one byte under it is export_too_large
+    sizes = {}
+    for label in ("measure", "at-limit", "over-limit"):
+        with xenv(records=2) as env:
+            bob = env.reviewer("bob")
+            queue = reviewed(env, {0: [(bob, "accept")]})
+            saved = xstore.MAX_UPLOAD_BYTES
+            if label != "measure":
+                xstore.MAX_UPLOAD_BYTES = sizes["measure"] - (1 if label == "over-limit" else 0)
+            try:
+                got = xcode(lambda queue=queue, label=label: env.export(queue, label))
+            finally:
+                xstore.MAX_UPLOAD_BYTES = saved
+            sizes[label] = len(next(iter(env.s3.objects.values()), b""))
+            want = "export_too_large" if label == "over-limit" else None
+            check("I", f"size bound, {label}: {want} ({got})", got == want)
+
+
+# =================================================================== H: migration 0046 executed
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def record(*args: Any, **kwargs: Any) -> None:
+            self.calls.append((name, args, kwargs))
+
+        return record
+
+
+def _migration() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("migration_0046", MIGRATION)
+    assert spec is not None and spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _describe(item: Any) -> object:
+    """A canonical, comparable description of one schema item a migration hands to `op`."""
+    kind = item.__class__.__name__
+    if kind == "Column":
+        default = item.server_default
+        return [
+            "column",
+            item.name,
+            str(item.type),
+            item.nullable,
+            item.primary_key,
+            None if default is None else str(default.arg),
+            sorted(fk.target_fullname for fk in item.foreign_keys),
+            sorted(str(fk.ondelete) for fk in item.foreign_keys),
+            sorted(str(fk.name) for fk in item.foreign_keys),
+        ]
+    if kind == "ForeignKeyConstraint":
+        return [
+            "fk",
+            item.name,
+            list(item._colspec_names if hasattr(item, "_colspec_names") else []),
+            [str(e._colspec) for e in item.elements],
+            [str(c) for c in item._pending_colargs] if hasattr(item, "_pending_colargs") else [],
+            item.ondelete,
+        ]
+    if kind == "UniqueConstraint":
+        return ["unique", item.name, [str(c) for c in item._pending_colargs]]
+    if kind == "CheckConstraint":
+        return ["check", item.name, str(item.sqltext)]
+    return [kind, repr(item)]
+
+
+def _fingerprint(calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]]) -> list[object]:
+    out: list[object] = []
+    for name, args, kwargs in calls:
+        if name == "create_table":
+            out.append([name, args[0], [_describe(a) for a in args[1:]]])
+        else:
+            out.append(
+                [
+                    name,
+                    [a if isinstance(a, str | int | list) else repr(a) for a in args],
+                    {
+                        k: v if isinstance(v, str | bool | list) else str(v)
+                        for k, v in kwargs.items()
+                    },
+                ]
+            )
+    return out
+
+
+def test_h_migration_executed() -> None:
+    mod = _migration()
+    rec = _Recorder()
+    mod.op = rec
+    mod.upgrade()
+    created = {a[0]: a[1:] for n, a, _ in rec.calls if n == "create_table"}
+    check(
+        "H",
+        "upgrade adds the queue's (org, project, id) key, then creates exports before approvals",
+        [n for n, _a, _k in rec.calls][:1] == ["create_unique_constraint"]
+        and rec.calls[0][1]
+        == (
+            "uq_review_queues_org_project_id",
+            "review_queues",
+            ["organization_id", "project_id", "id"],
+        )
+        and list(created) == ["review_exports", "review_export_approvals"],
+    )
+    for table, items in created.items():
+        columns = {c.name: c for c in items if c.__class__.__name__ == "Column"}
+        check(
+            "H",
+            f"{table}.id is the uuid primary key defaulting to gen_random_uuid()",
+            columns["id"].primary_key is True
+            and "gen_random_uuid()" in str(columns["id"].server_default.arg),
+        )
+        org = columns["organization_id"]
+        check(
+            "H",
+            f"{table}.organization_id is NOT NULL and references organizations (cascade)",
+            org.nullable is False
+            and [fk.target_fullname for fk in org.foreign_keys] == ["organizations.id"]
+            and [fk.ondelete for fk in org.foreign_keys] == ["CASCADE"],
+        )
+        check(
+            "H",
+            f"{table}.created_at is NOT NULL defaulting to now()",
+            columns["created_at"].nullable is False
+            and "now()" in str(columns["created_at"].server_default.arg),
+        )
+    exports = {c.name: c for c in created["review_exports"] if c.__class__.__name__ == "Column"}
+    required = (
+        "project_id",
+        "queue_id",
+        "idempotency_key",
+        "target_purpose",
+        "target_dataset_name",
+        "export_mapping_sha256",
+        "status",
+        "created_by",
+        "updated_at",
+    )
+    optional = (
+        "failure_code",
+        "last_error",
+        "read_sha256",
+        "content_sha256",
+        "record_count",
+        "upload_session_id",
+        "dataset_id",
+        "dataset_version",
+        "completed_at",
+    )
+    check(
+        "H",
+        "review_exports: identity, target and status are NOT NULL",
+        all(exports[c].nullable is False for c in required),
+    )
+    check(
+        "H",
+        "review_exports: progress columns stay NULL until set",
+        all(exports[c].nullable is True for c in optional),
+    )
+    check(
+        "H",
+        "review_exports.status defaults to pending",
+        str(exports["status"].server_default.arg) == "pending",
+    )
+    approvals = {
+        c.name: c for c in created["review_export_approvals"] if c.__class__.__name__ == "Column"
+    }
+    check(
+        "H",
+        "review_export_approvals: every column but id/created_at is NOT NULL",
+        all(c.nullable is False for n, c in approvals.items()),
+    )
+    constraints = {
+        getattr(i, "name", None): i
+        for items in created.values()
+        for i in items
+        if i.__class__.__name__ in ("ForeignKeyConstraint", "UniqueConstraint", "CheckConstraint")
+    }
+    lineage = constraints["fk_review_exports_dataset_lineage"]
+    check(
+        "H",
+        "the export's dataset is pinned by the whole lineage key (purpose, version, sha included)",
+        [str(e._colspec) for e in lineage.elements]
+        == [
+            "datasets.organization_id",
+            "datasets.project_id",
+            "datasets.id",
+            "datasets.name",
+            "datasets.purpose",
+            "datasets.version",
+            "datasets.verified_sha256",
+        ]
+        and list(lineage._pending_colargs)
+        == [
+            "organization_id",
+            "project_id",
+            "dataset_id",
+            "target_dataset_name",
+            "target_purpose",
+            "dataset_version",
+            "content_sha256",
+        ]
+        and lineage.ondelete == "RESTRICT",
+    )
+    for name, target in (
+        (
+            "fk_review_exports_org_project_queue",
+            ["review_queues.organization_id", "review_queues.project_id", "review_queues.id"],
+        ),
+        (
+            "fk_review_exports_org_upload_session",
+            ["dataset_upload_sessions.organization_id", "dataset_upload_sessions.id"],
+        ),
+        (
+            "fk_review_export_approvals_org_export",
+            ["review_exports.organization_id", "review_exports.id"],
+        ),
+        (
+            "fk_review_export_approvals_org_queue_item",
+            ["review_items.organization_id", "review_items.queue_id", "review_items.id"],
+        ),
+        (
+            "fk_review_export_approvals_org_response",
+            ["review_responses.organization_id", "review_responses.id"],
+        ),
+        (
+            "fk_review_export_approvals_org_identity",
+            ["argilla_reviewer_identities.organization_id", "argilla_reviewer_identities.id"],
+        ),
+    ):
+        fk = constraints[name]
+        check(
+            "H",
+            f"{name} carries organization_id and refuses deletes",
+            [str(e._colspec) for e in fk.elements] == target
+            and fk.ondelete == "RESTRICT"
+            and list(fk._pending_colargs)[0] == "organization_id",
+        )
+    for name, cols in (
+        ("uq_review_exports_org_id", ["organization_id", "id"]),
+        ("uq_review_exports_queue_key", ["organization_id", "queue_id", "idempotency_key"]),
+        ("uq_review_exports_dataset_id", ["dataset_id"]),
+        ("uq_review_export_approvals_export_response", ["export_id", "response_id"]),
+    ):
+        check(
+            "H",
+            f"{name} is unique on {cols}",
+            [str(c) for c in constraints[name]._pending_colargs] == cols,
+        )
+    sqltext = {
+        n: str(c.sqltext)
+        for n, c in constraints.items()
+        if c.__class__.__name__ == "CheckConstraint"
+    }
+    for name, needles in (
+        ("ck_review_exports_status", ["'pending'", "'completed'", "'failed'"]),
+        (
+            "ck_review_exports_target_purpose",
+            ["'training'", "'validation'", "'candidate_development'"],
+        ),
+        (
+            "ck_review_exports_completed_complete",
+            [
+                "status = 'completed'",
+                "dataset_id IS NOT NULL",
+                "dataset_version IS NOT NULL",
+                "read_sha256 IS NOT NULL",
+                "content_sha256 IS NOT NULL",
+                "record_count IS NOT NULL",
+                "completed_at IS NOT NULL",
+            ],
+        ),
+        ("ck_review_exports_failed_has_code", ["(status = 'failed') = (failure_code IS NOT NULL)"]),
+        ("ck_review_exports_record_count", ["BETWEEN 1 AND 100000"]),
+        ("ck_review_exports_failure_code_shape", ["^[a-z][a-z_]{0,63}$"]),
+        ("ck_review_exports_last_error_shape", ["^[a-z][a-z_]{0,63}$"]),
+        (
+            "ck_review_exports_text_not_blank",
+            ["idempotency_key <> ''", "target_dataset_name <> ''", "created_by <> ''"],
+        ),
+        ("ck_review_exports_mapping_sha_shape", ["export_mapping_sha256 ~ '^[0-9a-f]{64}$'"]),
+        (
+            "ck_review_exports_read_sha256_shape",
+            ["read_sha256 IS NULL OR read_sha256 ~ '^[0-9a-f]{64}$'"],
+        ),
+        (
+            "ck_review_exports_content_sha256_shape",
+            ["content_sha256 IS NULL OR content_sha256 ~ '^[0-9a-f]{64}$'"],
+        ),
+        ("ck_review_export_approvals_decision", ["decision = 'accept'"]),
+        ("ck_review_export_approvals_position", ["line_position >= 0"]),
+        (
+            "ck_review_export_approvals_argilla_ids_shape",
+            ["argilla_response_id ~", "argilla_user_id ~", "[0-9a-f]{12}$"],
+        ),
+        (
+            "ck_review_export_approvals_sha_shape",
+            ["record_sha256 ~", "line_sha256 ~", "response_sha256 ~"],
+        ),
+    ):
+        check("H", f"{name}: {needles}", all(n in sqltext.get(name, "") for n in needles))
+    index = [(a, k) for n, a, k in rec.calls if n == "create_index"]
+    check(
+        "H",
+        "a completed read is unique per (queue, purpose) through a partial unique index",
+        len(index) == 1
+        and index[0][0]
+        == (
+            "uq_review_exports_completed_read",
+            "review_exports",
+            ["organization_id", "queue_id", "target_purpose", "read_sha256"],
+        )
+        and index[0][1]["unique"] is True
+        and str(index[0][1]["postgresql_where"]) == "status = 'completed'",
+    )
+    executed = [a[0] for n, a, _ in rec.calls if n == "execute"]
+    tenant = "NULLIF(current_setting('app.current_organization_id', true), '')::uuid"
+    expected = [
+        'GRANT SELECT, INSERT, UPDATE ON review_exports TO "sovra_app"',
+        "ALTER TABLE review_exports ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE review_exports FORCE ROW LEVEL SECURITY",
+        f"CREATE POLICY tenant_isolation ON review_exports FOR ALL USING (organization_id = {tenant}) WITH CHECK (organization_id = {tenant})",
+        'GRANT SELECT, INSERT ON review_export_approvals TO "sovra_app"',
+        "ALTER TABLE review_export_approvals ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE review_export_approvals FORCE ROW LEVEL SECURITY",
+        f"CREATE POLICY tenant_isolation ON review_export_approvals FOR ALL USING (organization_id = {tenant}) WITH CHECK (organization_id = {tenant})",
+    ]
+    check(
+        "H", "grants, ENABLE + FORCE RLS and the tenant policies, exactly", executed[:8] == expected
+    )
+    guard, approvals_guard = executed[8], executed[10]
+    progress = [
+        "status",
+        "failure_code",
+        "last_error",
+        "read_sha256",
+        "content_sha256",
+        "record_count",
+        "upload_session_id",
+        "dataset_id",
+        "dataset_version",
+        "completed_at",
+        "updated_at",
+    ]
+    check(
+        "H",
+        "the export guard freezes everything but the progress columns, and a final row entirely",
+        guard.startswith("CREATE FUNCTION review_exports_update_guard()")
+        and "IF OLD.status <> 'pending' THEN" in guard
+        and guard.count("(to_jsonb(NEW) - " + " - ".join(f"'{c}'" for c in progress) + ")") == 1
+        and guard.count("(to_jsonb(OLD) - " + " - ".join(f"'{c}'" for c in progress) + ")") == 1
+        and "tr_review_exports_update_guard_final" in guard
+        and "tr_review_exports_update_guard_frozen" in guard
+        and guard.count("RAISE EXCEPTION") == 2,
+    )
+    check(
+        "H",
+        "the export guard is a BEFORE UPDATE row trigger",
+        executed[9]
+        == "CREATE TRIGGER tr_review_exports_update_guard BEFORE UPDATE ON review_exports FOR EACH ROW EXECUTE FUNCTION review_exports_update_guard()",
+    )
+    check(
+        "H",
+        "provenance may be inserted only while its export (same organization) is pending",
+        "e.id = NEW.export_id" in approvals_guard
+        and "e.organization_id = NEW.organization_id" in approvals_guard
+        and "e.status = 'pending'" in approvals_guard
+        and "IF NOT EXISTS" in approvals_guard,
+    )
+    check(
+        "H",
+        "the provenance guard is a BEFORE INSERT row trigger",
+        executed[11]
+        == "CREATE TRIGGER tr_review_export_approvals_insert_guard BEFORE INSERT ON review_export_approvals FOR EACH ROW EXECUTE FUNCTION review_export_approvals_insert_guard()",
+    )
+    check("H", "nothing else is executed on upgrade", len(executed) == 12)
+    check("H", "_in renders a quoted list", mod._in(("a", "b")) == "('a', 'b')")
+    sha_check = mod._sha_check("t", "c")
+    check(
+        "H",
+        "_sha_check allows NULL or 64 hex",
+        sha_check.name == "ck_t_c_shape"
+        and str(sha_check.sqltext) == "c IS NULL OR c ~ '^[0-9a-f]{64}$'",
+    )
+    down = _Recorder()
+    mod.op = down
+    mod.downgrade()
+    names = [n for n, _a, _k in down.calls]
+    downs = [a[0] if a else None for _n, a, _k in down.calls]
+    check(
+        "H",
+        "downgrade drops triggers, functions, policies, grants, tables, the index and the key, in order",
+        downs
+        == [
+            "DROP TRIGGER IF EXISTS tr_review_export_approvals_insert_guard ON review_export_approvals",
+            "DROP FUNCTION IF EXISTS review_export_approvals_insert_guard()",
+            "DROP TRIGGER IF EXISTS tr_review_exports_update_guard ON review_exports",
+            "DROP FUNCTION IF EXISTS review_exports_update_guard()",
+            "DROP POLICY IF EXISTS tenant_isolation ON review_export_approvals",
+            'REVOKE ALL ON review_export_approvals FROM "sovra_app"',
+            "DROP POLICY IF EXISTS tenant_isolation ON review_exports",
+            'REVOKE ALL ON review_exports FROM "sovra_app"',
+            "review_export_approvals",
+            "uq_review_exports_completed_read",
+            "review_exports",
+            "uq_review_queues_org_project_id",
+        ]
+        and names[-4:] == ["drop_table", "drop_index", "drop_table", "drop_constraint"]
+        and down.calls[-3][2] == {"table_name": "review_exports"}
+        and down.calls[-1][1][1] == "review_queues"
+        and down.calls[-1][2] == {"type_": "unique"},
+    )
+    digest = hashlib.sha256(
+        json.dumps(
+            _fingerprint(rec.calls) + _fingerprint(down.calls), sort_keys=True, default=str
+        ).encode()
+    ).hexdigest()
+    check(
+        "H",
+        f"the whole recorded DDL is the reviewed one (fingerprint {digest})",
+        digest == MIGRATION_FINGERPRINT,
+    )
+
+
 def main() -> None:
     for fn in (
         test_a_approval_rule,
@@ -1575,6 +2182,8 @@ def main() -> None:
         test_g_unexpected_error_cleans_storage,
         test_g_law12,
         test_g_partial_unique_race,
+        test_g_mutation_pins,
+        test_h_migration_executed,
     ):
         fn()
     FAILURES.extend(P2T.FAILURES)
