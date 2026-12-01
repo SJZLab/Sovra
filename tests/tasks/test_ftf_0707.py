@@ -33,7 +33,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -803,6 +803,174 @@ def template_suite() -> None:
         )
 
 
+def _msg(role: str, text: str = "hello", **extra: Any) -> dict[str, Any]:
+    return {"role": role, "content": [{"type": "text", "text": text}], **extra}
+
+
+def _call(call_id: Any = "c1", name: Any = "get_weather", arguments: Any = None) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "name": name,
+        "arguments": {"city": "Paris"} if arguments is None else arguments,
+    }
+
+
+def shape_suite() -> None:
+    """Strict FTF-0506 canonical shape: anything else is `conversation_invalid`, never guessed."""
+    renderer = renderer_for(CHATML)
+    user, answer = _msg("user"), _msg("assistant", "world")
+    with_call = _msg("assistant", "", tool_calls=[_call()])
+    result = _msg("tool", "sunny", tool_call_id="c1")
+    cases: dict[str, tuple[Any, Any]] = {
+        "messages a string": ("abc", TOOL_SCHEMAS),
+        "messages empty": ((), TOOL_SCHEMAS),
+        "message not an object": (("x", answer), TOOL_SCHEMAS),
+        "role missing": (({"content": []}, answer), TOOL_SCHEMAS),
+        "role unknown": ((_msg("human"), answer), TOOL_SCHEMAS),
+        "content missing": (({"role": "user"}, answer), TOOL_SCHEMAS),
+        "unexpected key": ((_msg("user", extra=1), answer), TOOL_SCHEMAS),
+        "content a bare string": (({"role": "user", "content": "hello"}, answer), TOOL_SCHEMAS),
+        "content part a bare string": (
+            ({"role": "user", "content": ["hello"]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "text part not a string": (
+            ({"role": "user", "content": [{"type": "text", "text": 1}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "text part extra key": (
+            ({"role": "user", "content": [{"type": "text", "text": "a", "x": 1}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "json part extra key": (
+            ({"role": "user", "content": [{"type": "json", "value": 1, "x": 1}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "image part": (
+            ({"role": "user", "content": [{"type": "image", "url": "x"}]}, answer),
+            TOOL_SCHEMAS,
+        ),
+        "name not a string": ((_msg("user", name=1), answer), TOOL_SCHEMAS),
+        "tool_calls on a user turn": ((_msg("user", tool_calls=[_call()]), answer), TOOL_SCHEMAS),
+        "tool_calls not a list": ((user, _msg("assistant", tool_calls="x")), TOOL_SCHEMAS),
+        "tool_calls empty": ((user, _msg("assistant", tool_calls=[])), TOOL_SCHEMAS),
+        "tool call not an object": ((user, _msg("assistant", tool_calls=["x"])), TOOL_SCHEMAS),
+        "tool call missing a key": (
+            (user, _msg("assistant", tool_calls=[{"id": "c1", "name": "get_weather"}])),
+            TOOL_SCHEMAS,
+        ),
+        "tool call id not a string": (
+            (user, _msg("assistant", tool_calls=[_call(1)])),
+            TOOL_SCHEMAS,
+        ),
+        "tool call id empty": ((user, _msg("assistant", tool_calls=[_call("")])), TOOL_SCHEMAS),
+        "tool call id repeated": (
+            (user, _msg("assistant", tool_calls=[_call(), _call()])),
+            TOOL_SCHEMAS,
+        ),
+        "tool call id reused later": (
+            (user, with_call, result, _msg("assistant", tool_calls=[_call()])),
+            TOOL_SCHEMAS,
+        ),
+        "tool undeclared": ((user, _msg("assistant", tool_calls=[_call(name="x")])), TOOL_SCHEMAS),
+        "tool name not a string": (
+            (user, _msg("assistant", tool_calls=[_call(name=1)])),
+            TOOL_SCHEMAS,
+        ),
+        "arguments not an object": (
+            (user, _msg("assistant", tool_calls=[_call(arguments=[1])])),
+            TOOL_SCHEMAS,
+        ),
+        "tool result without a call": ((user, answer, result), TOOL_SCHEMAS),
+        "tool result id not a string": (
+            (user, with_call, _msg("tool", tool_call_id=1)),
+            TOOL_SCHEMAS,
+        ),
+        "tool result answered twice": ((user, with_call, result, result), TOOL_SCHEMAS),
+        "tool result after a plain answer": (
+            (
+                user,
+                _msg("assistant", "", tool_calls=[_call("a"), _call("b")]),
+                _msg("tool", tool_call_id="a"),
+                answer,
+                _msg("tool", tool_call_id="b"),
+            ),
+            TOOL_SCHEMAS,
+        ),
+        "tool result after a later turn": (
+            (
+                user,
+                with_call,
+                result,
+                _msg("assistant", "x"),
+                user,
+                _msg("tool", tool_call_id="c1"),
+            ),
+            TOOL_SCHEMAS,
+        ),
+        "tool_schemas not a mapping": ((user, answer), [("get_weather", WEATHER_SCHEMA)]),
+        "tool schema name empty": ((user, answer), {"": WEATHER_SCHEMA}),
+        "tool schema name not a string": ((user, answer), {1: WEATHER_SCHEMA}),
+        "tool schema not an object": ((user, answer), {"get_weather": "x"}),
+    }
+    for label, (messages, schemas) in cases.items():
+        try:
+            renderer.build_training_example(
+                ctv.TrainingConversation(messages=messages, tool_schemas=schemas),
+                max_seq_length=1024,
+            )
+            got: Any = None
+        except ctv.ChatTemplateValidationError as exc:
+            got = exc.code
+        except Exception as exc:  # noqa: BLE001
+            got = type(exc).__name__
+        check(f"shape: {label} -> conversation_invalid (got {got})", got == "conversation_invalid")
+    # Lossless content: a JSON part renders as sorted compact-free JSON text, a name is kept.
+    json_part = ctv.TrainingConversation(
+        messages=(
+            {
+                "role": "user",
+                "content": [{"type": "json", "value": {"b": 1, "a": "x"}}],
+                "name": "u",
+            },
+            answer,
+        ),
+        tool_schemas={},
+    )
+    messages, _tools = ctv._template_messages(json_part)
+    check(
+        "shape: json part rendered losslessly and name kept",
+        messages[0] == {"role": "user", "content": '{"a": "x", "b": 1}', "name": "u"},
+    )
+    multi = ctv._template_messages(
+        ctv.TrainingConversation(
+            messages=(
+                user,
+                _msg("assistant", "", tool_calls=[_call("a"), _call("b")]),
+                _msg("tool", "1", tool_call_id="b"),
+                _msg("tool", "2", tool_call_id="a"),
+                answer,
+            ),
+            tool_schemas=TOOL_SCHEMAS,
+        )
+    )[0]
+    check(
+        "shape: parallel calls answered in any order keep their ids",
+        [m.get("tool_call_id") for m in multi] == [None, None, "b", "a", None]
+        and [c["id"] for c in cast("list[dict[str, Any]]", multi[1]["tool_calls"])] == ["a", "b"],
+    )
+    try:
+        renderer.inference_prompt_ids(
+            ctv.TrainingConversation(messages=(user, answer), tool_schemas={})
+        )
+        got = None
+    except ctv.ChatTemplateValidationError as exc:
+        got = exc.code
+    check(
+        "inference: a prompt ending in an assistant turn is refused", got == "conversation_invalid"
+    )
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     golden_suite()
@@ -812,6 +980,7 @@ def main() -> None:
     role_suite()
     truncation_suite()
     template_suite()
+    shape_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0707 check(s) failed")

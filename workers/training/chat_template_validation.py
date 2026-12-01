@@ -64,7 +64,7 @@ import hmac
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, cast
 
 import jinja2
 from jinja2.ext import loopcontrols
@@ -240,9 +240,13 @@ def _template_messages(
             if type(message["name"]) is not str:
                 raise _fail("conversation_invalid", "name_not_a_string")
             item["name"] = message["name"]
+        if role != "tool":
+            # Only the turn right before may be answered: any other turn closes open calls.
+            open_calls = set()
         if role == "assistant" and "tool_calls" in message:
-            item["tool_calls"] = _tool_calls(message["tool_calls"], conversation, seen_calls)
-            open_calls = {str(call["id"]) for call in item["tool_calls"]}  # type: ignore[attr-defined]
+            calls = _tool_calls(message["tool_calls"], conversation, seen_calls)
+            item["tool_calls"] = calls
+            open_calls = {str(call["id"]) for call in calls}
         if role == "tool":
             call_id = message.get("tool_call_id")
             if type(call_id) is not str or call_id not in open_calls:
@@ -363,7 +367,8 @@ class ChatRenderer:
         # tokenizer could add twice.
         for key in ("unk_token", "pad_token"):
             token_id = base.tokenizer.token_to_id(tokens.get(key, "")) if key in tokens else None
-            special_ids.discard(token_id)  # type: ignore[arg-type]
+            if token_id is not None:
+                special_ids.discard(token_id)
         for index, text in enumerate(sorted(texts - set(tokens.values()))):
             tokens[f"additional_{index}"] = text
         bos = tokens.get("bos_token")
@@ -526,8 +531,9 @@ class ChatRenderer:
                 continue
             if not part.strip() or (text and text not in part):
                 raise _fail("role_unhandled", "message_not_rendered")
-            for call in message.get("tool_calls", ()):  # type: ignore[attr-defined]
-                function = call["function"]
+            calls = cast("list[dict[str, object]]", message.get("tool_calls", []))
+            for call in calls:
+                function = cast("dict[str, object]", call["function"])
                 if (
                     str(call["id"]) not in part
                     or str(function["name"]) not in part
