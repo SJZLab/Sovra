@@ -22,18 +22,34 @@ This slice (FTF-0803-P1) builds:
   is absolute, resolves (symlinks followed) inside one approved root, and is an existing
   directory. With no approved root every path is refused.
 
-FTF-0803-P2 adds the durable, exclusive device lease (`provision`, `get_status`, `terminate`)
-under the same `contracts:08` lock. `estimate` is FTF-0806 and `get_cost` is FTF-0807; neither
-is declared here because neither is built (no placeholder).
+FTF-0803-P2 (this module's second slice) adds the durable, exclusive device lease:
+
+- `provision(request)`: re-probes the real machine (`validate_now`), offers only the QUALIFIED
+  devices whose real free VRAM covers the request to the lease store, and returns the
+  `ComputeLease` the store granted. A BLOCKED machine returns its `ProviderBlocked` (no lease is
+  ever granted on a machine that cannot prove its GPU); every other refusal is a typed
+  `LeaseRefused`.
+- `get_status(lease_id)` and `terminate(lease_id)`: store-only. They never probe the GPU, so a
+  lease can always be read and released even when the driver is gone. Another organization's
+  lease and an unknown id are the same `lease_not_found`.
+
+Exclusivity, tenant isolation and the one-way lifecycle belong to the database (migration
+0043, `app.compute.device_lease_store`, bound for the worker by
+`workers/training/device_lease_binding.py`); this module sees the store only through the
+`LeaseStore` port, so it carries no SQL and does not import the API package. With no store
+configured every lease operation is `lease_store_not_configured`, never a fabricated lease.
+`estimate` is FTF-0806 and `get_cost` is FTF-0807; neither is declared here because neither is
+built (no placeholder).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping
+import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from workers.training.nvidia_environment_validation import (
     PROBE_ORDER,
@@ -50,6 +66,18 @@ __all__ = [
     "APPROVED_ROOTS_ENV",
     "AVAILABLE",
     "BLOCKED",
+    "LEASE_OPERATIONS",
+    "LEASE_REFUSAL_CODES",
+    "LEASE_STATES",
+    "ComputeLease",
+    "ComputeRequest",
+    "ComputeStatus",
+    "LeaseRefused",
+    "LeaseRow",
+    "LeaseStore",
+    "LeaseStoreRefused",
+    "ProvisionResult",
+    "TerminationResult",
     "LOCAL_PATH_PROBE",
     "PROVIDER_BLOCKED_CODES",
     "PROVIDER_KIND",
@@ -80,6 +108,18 @@ PROVIDER_BLOCKED_CODES: tuple[str, ...] = (
 # The worker needs at least one GiB of VRAM to list a device as usable at all; a job's own
 # minimum is checked again when it asks for a lease (FTF-0803-P2).
 INVENTORY_MIN_GPU_VRAM_GB = 1
+LEASE_OPERATIONS: tuple[str, ...] = ("provision", "get_status", "terminate")
+LEASE_STATES: tuple[str, ...] = ("active", "released")
+# The store's refusals, passed through unchanged, plus the provider's own.
+LEASE_REFUSAL_CODES: tuple[str, ...] = (
+    "invalid_request",
+    "lease_store_not_configured",
+    "no_device_with_capacity",
+    "device_busy",
+    "holder_conflict",
+    "lease_not_found",
+)
+MAX_HOLDER_REF_CHARS = 128
 MAX_APPROVED_ROOTS = 16
 MAX_PATH_CHARS = 4096
 
@@ -284,6 +324,193 @@ def _blocked(result: BlockedEnvironment) -> ProviderBlocked:
 
 
 # --------------------------------------------------------------------------------------------
+# Leases (frozen in packages/contracts/jsonschema/08-domain.schema.json)
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ComputeRequest:
+    """What a job asks of the machine: one device with at least `min_vram_bytes` free. `holder_ref`
+    is the job's own printable reference; asking again with the same reference replays the lease."""
+
+    holder_ref: str
+    min_vram_bytes: int
+
+
+@dataclass(frozen=True)
+class LeaseRow:
+    """One stored lease as plain values (the `LeaseStore` port's currency)."""
+
+    lease_id: str
+    holder_ref: str
+    state: str
+    device_index: int
+    device_uuid: str
+    device_name: str
+    device_memory_total_bytes: int
+    min_vram_bytes: int
+    fencing_epoch: int
+    acquired_at: str
+    released_at: str | None
+
+
+class LeaseStoreRefused(Exception):
+    """A store refusal; `code` is one of `LEASE_REFUSAL_CODES`."""
+
+    def __init__(self, code: str) -> None:
+        if code not in LEASE_REFUSAL_CODES:
+            raise ValueError(f"unknown lease refusal code {code!r}")
+        self.code = code
+        super().__init__(code)
+
+
+class LeaseStore(Protocol):
+    """The durable store the provider leases through. The implementation owns exclusivity and
+    tenant isolation (database constraints and row-level security); it is bound to one
+    organization, so no method takes one. Methods block; the provider runs them off the loop."""
+
+    def acquire(
+        self, holder_ref: str, min_vram_bytes: int, devices: Sequence[InventoryDevice]
+    ) -> tuple[LeaseRow, bool]: ...
+
+    def get(self, lease_id: uuid.UUID) -> LeaseRow: ...
+
+    def release(self, lease_id: uuid.UUID) -> tuple[LeaseRow, bool]: ...
+
+
+@dataclass(frozen=True)
+class ComputeLease:
+    provider: Literal["local_nvidia"]
+    status: Literal["LEASED"]
+    lease_id: str
+    holder_ref: str
+    state: Literal["active"]
+    device_index: int
+    device_uuid: str
+    device_name: str
+    device_memory_total_bytes: int
+    min_vram_bytes: int
+    fencing_epoch: int
+    acquired_at: str
+    replayed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "lease_id": self.lease_id,
+            "holder_ref": self.holder_ref,
+            "state": self.state,
+            "device_index": self.device_index,
+            "device_uuid": self.device_uuid,
+            "device_name": self.device_name,
+            "device_memory_total_bytes": self.device_memory_total_bytes,
+            "min_vram_bytes": self.min_vram_bytes,
+            "fencing_epoch": self.fencing_epoch,
+            "acquired_at": self.acquired_at,
+            "replayed": self.replayed,
+        }
+
+
+@dataclass(frozen=True)
+class ComputeStatus:
+    provider: Literal["local_nvidia"]
+    status: Literal["STATUS"]
+    lease_id: str
+    holder_ref: str
+    state: Literal["active", "released"]
+    device_index: int
+    device_uuid: str
+    fencing_epoch: int
+    acquired_at: str
+    released_at: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "lease_id": self.lease_id,
+            "holder_ref": self.holder_ref,
+            "state": self.state,
+            "device_index": self.device_index,
+            "device_uuid": self.device_uuid,
+            "fencing_epoch": self.fencing_epoch,
+            "acquired_at": self.acquired_at,
+            "released_at": self.released_at,
+        }
+
+
+@dataclass(frozen=True)
+class TerminationResult:
+    provider: Literal["local_nvidia"]
+    status: Literal["TERMINATED"]
+    lease_id: str
+    state: Literal["released"]
+    released_at: str
+    already_released: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "lease_id": self.lease_id,
+            "state": self.state,
+            "released_at": self.released_at,
+            "already_released": self.already_released,
+        }
+
+
+@dataclass(frozen=True)
+class LeaseRefused:
+    provider: Literal["local_nvidia"]
+    status: Literal["REFUSED"]
+    operation: str
+    code: str
+    detail: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "operation": self.operation,
+            "code": self.code,
+            "detail": self.detail,
+        }
+
+
+ProvisionResult = ComputeLease | ProviderBlocked | LeaseRefused
+
+_REFUSAL_DETAILS: dict[str, str] = {
+    "invalid_request": "the request is malformed",
+    "lease_store_not_configured": "no durable lease store is configured for this provider",
+    "no_device_with_capacity": "no qualified device has enough free VRAM",
+    "device_busy": "every eligible device already carries an active lease",
+    "holder_conflict": "the holder already holds an active lease for a different request",
+    "lease_not_found": "no such lease",
+}
+
+
+def _refused(operation: str, code: str) -> LeaseRefused:
+    return LeaseRefused(
+        provider="local_nvidia",
+        status="REFUSED",
+        operation=operation,
+        code=code,
+        detail=_REFUSAL_DETAILS[code],
+    )
+
+
+def _lease_uuid(lease_id: object) -> uuid.UUID | None:
+    if not isinstance(lease_id, str) or len(lease_id) != 36:
+        return None
+    try:
+        parsed = uuid.UUID(lease_id)
+    except ValueError:
+        return None
+    return parsed if str(parsed) == lease_id else None
+
+
+# --------------------------------------------------------------------------------------------
 # Provider
 # --------------------------------------------------------------------------------------------
 
@@ -303,6 +530,7 @@ class LocalNvidiaProvider:
         object_store: ObjectStoreProbe | None,
         allow_development_host: bool = False,
         host: HostAccess | None = None,
+        lease_store: LeaseStore | None = None,
     ) -> None:
         if type(min_free_storage_bytes) is not int or min_free_storage_bytes < 1:
             raise ValueError("min_free_storage_bytes must be a positive int")
@@ -312,6 +540,7 @@ class LocalNvidiaProvider:
         self._object_store = object_store
         self._allow_development_host = allow_development_host
         self._host = host
+        self._lease_store = lease_store
 
     async def validate(self) -> ProviderValidation:
         """Section 18 `validate`: the machine's real inventory, or BLOCKED. The probes block on
@@ -343,3 +572,101 @@ class LocalNvidiaProvider:
         if isinstance(result, SupportedNvidiaProfile):
             return _inventory(result)
         return _blocked(result)
+
+    async def provision(self, request: ComputeRequest) -> ProvisionResult:
+        """Section 18 `provision`: lease one qualified device with enough real free VRAM, or a
+        typed refusal. The machine is probed again here, so the device list is never stale."""
+        return await asyncio.to_thread(self.provision_now, request)
+
+    def provision_now(self, request: ComputeRequest) -> ProvisionResult:
+        if self._lease_store is None:
+            return _refused("provision", "lease_store_not_configured")
+        if (
+            not isinstance(request, ComputeRequest)
+            or not isinstance(request.holder_ref, str)
+            or not 0 < len(request.holder_ref) <= MAX_HOLDER_REF_CHARS
+            or type(request.min_vram_bytes) is not int
+            or request.min_vram_bytes < 1
+        ):
+            return _refused("provision", "invalid_request")
+        inventory = self.validate_now()
+        if isinstance(inventory, ProviderBlocked):
+            return inventory
+        devices = tuple(d for d in inventory.devices if d.qualified)
+        if not devices:
+            return _refused("provision", "no_device_with_capacity")
+        try:
+            row, replayed = self._lease_store.acquire(
+                request.holder_ref, request.min_vram_bytes, devices
+            )
+        except LeaseStoreRefused as refused:
+            return _refused("provision", refused.code)
+        return ComputeLease(
+            provider="local_nvidia",
+            status="LEASED",
+            lease_id=row.lease_id,
+            holder_ref=row.holder_ref,
+            state="active",
+            device_index=row.device_index,
+            device_uuid=row.device_uuid,
+            device_name=row.device_name,
+            device_memory_total_bytes=row.device_memory_total_bytes,
+            min_vram_bytes=row.min_vram_bytes,
+            fencing_epoch=row.fencing_epoch,
+            acquired_at=row.acquired_at,
+            replayed=replayed,
+        )
+
+    async def get_status(self, lease_id: str) -> ComputeStatus | LeaseRefused:
+        """Section 18 `get_status`: the stored lease. Never probes the GPU."""
+        return await asyncio.to_thread(self.get_status_now, lease_id)
+
+    def get_status_now(self, lease_id: str) -> ComputeStatus | LeaseRefused:
+        if self._lease_store is None:
+            return _refused("get_status", "lease_store_not_configured")
+        parsed = _lease_uuid(lease_id)
+        if parsed is None:
+            return _refused("get_status", "invalid_request")
+        try:
+            row = self._lease_store.get(parsed)
+        except LeaseStoreRefused as refused:
+            return _refused("get_status", refused.code)
+        return ComputeStatus(
+            provider="local_nvidia",
+            status="STATUS",
+            lease_id=row.lease_id,
+            holder_ref=row.holder_ref,
+            state="released" if row.state == "released" else "active",
+            device_index=row.device_index,
+            device_uuid=row.device_uuid,
+            fencing_epoch=row.fencing_epoch,
+            acquired_at=row.acquired_at,
+            released_at=row.released_at,
+        )
+
+    async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused:
+        """Section 18 `terminate`: release the lease (once; a second call is a replay). Never
+        probes the GPU, so a lease on a machine whose driver is gone can still be released."""
+        return await asyncio.to_thread(self.terminate_now, lease_id)
+
+    def terminate_now(self, lease_id: str) -> TerminationResult | LeaseRefused:
+        if self._lease_store is None:
+            return _refused("terminate", "lease_store_not_configured")
+        parsed = _lease_uuid(lease_id)
+        if parsed is None:
+            return _refused("terminate", "invalid_request")
+        try:
+            row, already = self._lease_store.release(parsed)
+        except LeaseStoreRefused as refused:
+            return _refused("terminate", refused.code)
+        if row.state != "released" or row.released_at is None:
+            # A store that reports success without a released lease must never read as released.
+            return _refused("terminate", "lease_not_found")
+        return TerminationResult(
+            provider="local_nvidia",
+            status="TERMINATED",
+            lease_id=row.lease_id,
+            state="released",
+            released_at=row.released_at,
+            already_released=already,
+        )

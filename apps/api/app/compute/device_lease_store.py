@@ -1,8 +1,8 @@
 """Durable, exclusive compute device leases (FTF-0803-P2; Sections 17, 18, 19, 65.1, 77.6).
 
 The persistence behind the local_nvidia ComputeProvider's `provision`, `get_status` and
-`terminate` (`workers/training/local_nvidia_provider.py` calls it; nothing in the web or API
-process does). Every call runs in the caller's one tenant-scoped transaction
+`terminate` (the training worker's local_nvidia provider calls it, through
+`workers/training/device_lease_binding.py`; nothing in the web or API process does). Every call runs in the caller's one tenant-scoped transaction
 (`tenant_scoped_session_for`), so a row of another organization is invisible by row-level security
 and a missing lease and another organization's lease are the same `lease_not_found`.
 

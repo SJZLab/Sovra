@@ -16,6 +16,13 @@ the work directory must resolve inside a root approved by `SOVRA_LOCAL_COMPUTE_A
 (path-separator list), then the real machine is probed. It prints the typed `ComputeInventory` or
 `ProviderBlocked` as one JSON object and exits 0 for AVAILABLE, 3 for BLOCKED (an unapproved path
 included) and 2 for a usage error.
+
+`device-lease provision|status|terminate` is the same provider's durable, exclusive device lease
+(FTF-0803-P2, Section 18 `provision` / `get_status` / `terminate`): it needs `--organization-id`
+and the app-role `SOVRA_DATABASE_URL`, prints the typed `ComputeLease` / `ComputeStatus` /
+`TerminationResult` (or the `ProviderBlocked` / `LeaseRefused`) as one JSON object and exits 0 when
+the operation succeeded, 3 when it was blocked or refused, and 2 for a usage error. `status` and
+`terminate` never probe the GPU.
 """
 
 from __future__ import annotations
@@ -25,12 +32,19 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from workers.training.local_nvidia_provider import (
     ApprovedLocalPaths,
     ComputeInventory,
+    ComputeLease,
+    ComputeRequest,
+    ComputeStatus,
+    LeaseStore,
     LocalNvidiaProvider,
+    TerminationResult,
 )
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -67,7 +81,76 @@ def _parser() -> argparse.ArgumentParser:
     inventory.add_argument("--work-dir", default=None)
     inventory.add_argument("--allow-development-host", action="store_true")
     inventory.set_defaults(handler=_compute_inventory)
+    lease = commands.add_parser(
+        "device-lease", help="the local_nvidia provider's durable, exclusive device lease"
+    )
+    lease_ops = lease.add_subparsers(dest="lease_command", required=True)
+    provision = lease_ops.add_parser("provision", help="lease one qualified GPU for a holder")
+    provision.add_argument("--organization-id", required=True)
+    provision.add_argument("--holder-ref", required=True)
+    provision.add_argument("--min-vram-gb", type=int, required=True)
+    provision.add_argument("--min-free-storage-gb", type=int, required=True)
+    provision.add_argument("--work-dir", default=None)
+    provision.add_argument("--allow-development-host", action="store_true")
+    for name, text in (("status", "read a lease"), ("terminate", "release a lease")):
+        op = lease_ops.add_parser(name, help=text)
+        op.add_argument("--organization-id", required=True)
+        op.add_argument("--lease-id", required=True)
+    lease.set_defaults(handler=_device_lease)
     return parser
+
+
+def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
+    """The durable store, built only for the lease commands: it needs `apps/api` importable."""
+    api_root = str(Path(__file__).resolve().parents[2] / "apps" / "api")
+    if api_root not in sys.path:
+        sys.path.insert(0, api_root)
+    from workers.training.device_lease_binding import SqlLeaseStore
+
+    return SqlLeaseStore.from_environment(
+        environ, organization_id, request_id=f"device-lease-{uuid.uuid4()}"
+    )
+
+
+def _device_lease(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+    lease_store: LeaseStore | None = None,
+) -> int:
+    try:
+        organization_id = uuid.UUID(args.organization_id)
+        if str(organization_id) != args.organization_id:
+            raise ValueError("organization id must be a canonical lowercase UUID")
+        store = lease_store or _sql_lease_store(environ, organization_id)
+        is_provision = args.lease_command == "provision"
+        provider = LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=(args.work_dir if is_provision else None)
+            or environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=(args.min_free_storage_gb * GIB) if is_provision else 1,
+            object_store=probe_from_environment(environ) if is_provision else None,
+            allow_development_host=bool(is_provision and args.allow_development_host),
+            host=host,
+            lease_store=store,
+        )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result: object
+    if args.lease_command == "provision":
+        result = asyncio.run(
+            provider.provision(
+                ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
+            )
+        )
+    elif args.lease_command == "status":
+        result = asyncio.run(provider.get_status(args.lease_id))
+    else:
+        result = asyncio.run(provider.terminate(args.lease_id))
+    print(json.dumps(result.to_dict(), sort_keys=True))  # type: ignore[attr-defined]
+    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
+    return EXIT_SUPPORTED if ok else EXIT_BLOCKED
 
 
 def _compute_inventory(
@@ -94,6 +177,7 @@ def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     host: HostAccess | None = None,
+    lease_store: LeaseStore | None = None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -101,6 +185,8 @@ def main(
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_SUPPORTED
     handler = getattr(args, "handler", None)
+    if handler is _device_lease:
+        return _device_lease(args, environ, host, lease_store)
     if handler is not None:
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
