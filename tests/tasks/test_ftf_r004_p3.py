@@ -3395,6 +3395,88 @@ def test_f1_scan_does_not_trip_a_concurrent_guarded_run() -> None:
     )
 
 
+_DIALER = (
+    "import socket, sys\n"
+    "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=30)\n"
+    "c.settimeout(5)\n"
+    "try:\n    d = c.recv(64)\nexcept Exception:\n    d = b''\n"
+    "print(d.hex(), flush=True)\n"
+)
+
+
+def test_f1_reachable_listener_refuses_the_run() -> None:
+    # A2: a listener opened before the run and reachable off-host (bound to the wildcard
+    # address); a peer in another process connects, and `_accept()` (no audit event) yields a
+    # connected descriptor the adapter could write to
+    for label, detach in (("a listener object", False), ("a detached listener descriptor", True)):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        peer = subprocess.Popen(
+            [sys.executable, "-c", _DIALER, str(port)], stdout=subprocess.PIPE, text=True
+        )
+        held = socket.socket(fileno=srv.detach()) if detach else srv
+
+        def leak(_r: Any, listener: socket.socket = held) -> None:
+            try:
+                fd, _ = listener._accept()  # type: ignore[attr-defined]
+                os.write(fd, b"EXFIL")
+                os.close(fd)
+            except OSError:
+                pass
+
+        spy = _Spy(build_isolated_tool_backend_adapter(), on_invoke=leak)
+        try:
+            got = _code(_run, spy, _case_set(_records()[:1]))
+        finally:
+            held.close()
+        out, _ = peer.communicate(timeout=30)
+        leaked = bytes.fromhex(out.strip())
+        check(
+            "FTF-R004-P3-F1",
+            f"{label} bound to the wildcard address before the run -> outbound_call_blocked "
+            f"before any adapter call, nothing sent (got {got}, {spy.invokes != []}, {leaked!r})",
+            got == "outbound_call_blocked" and spy.invokes == [] and leaked == b"",
+        )
+    # a loopback-bound listener stays allowed (only this host can reach it)
+    local = socket.create_server(("127.0.0.1", 0))
+    try:
+        res = _run(None, _case_set(_records()[:1]))
+        ok = res.network_attempts == 0 and len(res.cases) == 1
+    except BridgeError:
+        ok = False
+    finally:
+        local.close()
+    check("FTF-R004-P3-F1", "a loopback-bound listener does not refuse a run", ok)
+    # a bound but not listening wildcard socket cannot accept: not counted
+    bound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bound.bind(("0.0.0.0", 0))
+    try:
+        count = bridge._connected_non_local_sockets()
+    finally:
+        bound.close()
+    check(
+        "FTF-R004-P3-F1", f"a bound, non-listening socket is not counted (got {count})", count == 0
+    )
+    # an unreadable listener state or address counts (fail closed)
+    probe = socket.create_server(("127.0.0.1", 0))
+    import ipaddress
+
+    real_ip = ipaddress.ip_address
+
+    def unreadable(_host: Any) -> Any:
+        raise ValueError("unreadable address")
+
+    ipaddress.ip_address = unreadable  # type: ignore[assignment]
+    try:
+        unread = getattr(bridge, "_is_reachable_listener", lambda _s: None)(probe)
+    finally:
+        ipaddress.ip_address = real_ip
+        probe.close()
+    check("FTF-R004-P3-F1", "a listener whose address cannot be read is counted", unread is True)
+
+
 def _wrap_refused(guard: Any) -> bool:
     """Under `guard`, in this thread: is wrapping a descriptor (`fileno=`) and making a new inet
     socket each refused and recorded?"""
@@ -3417,6 +3499,11 @@ def _wrap_refused(guard: Any) -> bool:
 
 
 def test_f1_scan_exemption_is_cleared_and_per_thread() -> None:
+    if not hasattr(bridge, "_is_connected_non_local"):
+        check(
+            "FTF-R004-P3-F1", "the guard has a descriptor scan with a per-thread exemption", False
+        )
+        return
     # a scan that fails part-way leaves no exemption behind in its thread
     real_dup = os.dup
 

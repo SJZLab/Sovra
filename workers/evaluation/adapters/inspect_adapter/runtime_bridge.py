@@ -62,6 +62,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -449,7 +450,21 @@ def _is_connected_non_local(dup: int) -> bool:
         try:
             sock.getpeername()
         except OSError:
-            return False  # a listener or unconnected: it cannot send without an audited call
+            # unconnected: it cannot send without an audited call -- unless it is a listener a
+            # remote peer can reach, whose `_accept()` yields a connected descriptor unaudited
+            return _is_reachable_listener(sock)
+        return True
+
+
+def _is_reachable_listener(sock: socket.socket) -> bool:
+    """A listening socket not bound to a loopback address (an unreadable state or address counts
+    as reachable: fail closed)."""
+    try:
+        if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            return False
+        host = sock.getsockname()[0]
+        return not ipaddress.ip_address(host).is_loopback
+    except (OSError, ValueError, TypeError, IndexError):
         return True
 
 
@@ -522,13 +537,18 @@ class _NetworkGuard:
       implementation, so it sees the raw `_socket` type, `os.system`, `os.posix_spawn` and
       `ctypes` too. The caller's GIT_* variables are replaced by that environment from the first
       concurrent run in to the last run out;
-    * a run refuses to START while the process holds any connected non-AF_UNIX socket
-      descriptor (plain, raw `_socket`, TLS, detached, or opened by a C extension -- found from
-      the OS descriptor table, never from Python objects, and refused if that table cannot be
-      read): a socket opened before the run, such as a keep-alive HTTPS pool, could otherwise
-      carry data out through sends on an already-connected socket, which raise no audit event.
+    * a run refuses to START while the process holds any connected non-AF_UNIX socket, or any
+      listening one not bound to a loopback address, as a descriptor (plain, raw `_socket`,
+      TLS, detached, or opened by a C extension -- found from the OS descriptor table, never
+      from Python objects, and refused if that table cannot be read): a socket opened before
+      the run, such as a keep-alive HTTPS pool, could otherwise carry data out through sends
+      on an already-connected socket, which raise no audit event.
       Creating a non-AF_UNIX socket during the run (including wrapping an existing descriptor
-      with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook.
+      with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook. A
+      pre-opened listener's private `_accept()` returns a raw connected descriptor without that
+      event, so a listener a remote peer can reach (not bound to loopback) refuses the run at
+      start; a loopback listener stays allowed (only a process on this host can connect to it:
+      the residual, with libc-level calls, belongs to the FTF-H020 OS-level denial).
 
     Every attempt is counted, and a run with any attempt is refused even if the adapter caught
     the error. Native code that calls libc directly to open a connection during the run, and a
@@ -903,7 +923,14 @@ def run_suite_through_runtime(
     workspace_parent: Path | None = None,
 ) -> BridgeRunResult:
     """Runs every case of one locked development suite through `adapter` under Inspect, or
-    raises `BridgeError`. See the module docstring for the refusals."""
+    raises `BridgeError`. See the module docstring for the refusals.
+
+    Caller contract: the process must hold no connected non-local socket (and no listener
+    reachable off-host) when the run starts, or it is refused with `outbound_call_blocked`. A
+    live caller therefore runs the bridge -- and the FTF-R004-P4 re-check, which runs under the
+    same guard -- on a database engine with no open connections (`NullPool`, or
+    `engine.dispose()` first), before it opens any tenant session; see
+    `evaluation_run_recorder.record_bridge_run`."""
     if not isinstance(hook, BridgeHook):
         raise BridgeError(CODE_INVALID_REQUEST, "hook")
     if not isinstance(case_set, SuiteCaseSet) or not case_set.cases:

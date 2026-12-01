@@ -37,6 +37,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import uuid
@@ -2094,8 +2095,25 @@ def part_k() -> None:
 
     session, ctx = object(), TenantContext(organization_id=ORG1)
     version = uuid.uuid4()
+    opened: list[Any] = []
+    held: list[Any] = []
+
+    @contextlib.contextmanager
+    def open_session() -> Iterator[Any]:
+        # stands in for a tenant session: it holds a connected inet socket while open, so the
+        # composer only succeeds if it opens the session AFTER the guarded normalization
+        listener = socket.create_server(("127.0.0.1", 0))
+        conn = socket.create_connection(listener.getsockname())
+        held.append(conn)
+        opened.append(session)
+        try:
+            yield session
+        finally:
+            conn.close()
+            listener.close()
+
     got = recorder.record_bridge_run(
-        session,
+        open_session,
         ctx,
         result,
         case_set,
@@ -2107,8 +2125,11 @@ def part_k() -> None:
     )
     check(
         "COMPOSE",
-        "the sink's result is returned, called once with the session, context and actor",
+        "the sink's result is returned, called once with the session (opened once, after the "
+        "guarded normalization, while it holds a connection), context and actor",
         got is sentinel
+        and opened == [session]
+        and len(held) == 1
         and len(sink_calls) == 1
         and sink_calls[0][0] is session
         and sink_calls[0][1] is ctx
@@ -2161,7 +2182,7 @@ def part_k() -> None:
     )
     catalog = uuid.uuid4()
     recorder.record_bridge_run(
-        session,
+        open_session,
         ctx,
         result,
         case_set,
@@ -2181,9 +2202,10 @@ def part_k() -> None:
     original = Path(result.log_path).read_bytes()
     Path(result.log_path).write_bytes(original + b"x")
     calls_before = len(sink_calls)
+    opened_before = len(opened)
     try:
         recorder.record_bridge_run(
-            session,
+            open_session,
             ctx,
             result,
             case_set,
@@ -2200,8 +2222,43 @@ def part_k() -> None:
         Path(result.log_path).write_bytes(original)
     check(
         "COMPOSE",
-        f"a tampered log is refused by P4 and nothing reaches the store ({refused})",
-        refused == "score_log_tampered" and len(sink_calls) == calls_before,
+        f"a tampered log is refused by P4, the session is never opened and nothing reaches the "
+        f"store ({refused})",
+        refused == "score_log_tampered"
+        and len(sink_calls) == calls_before
+        and len(opened) == opened_before,
+    )
+    # a connection already open when the composer is called (a pooled or open database
+    # connection) is refused by the network guard: no session opened, nothing written
+    from workers.evaluation.adapters.inspect_adapter.runtime_bridge import BridgeError
+
+    proc, port = p3._external_peer()
+    open_conn = socket.create_connection(("127.0.0.1", port))
+    try:
+        recorder.record_bridge_run(
+            open_session,
+            ctx,
+            result,
+            case_set,
+            adapter,
+            purpose="development",
+            actor=WRITER,
+            model_version_id=version,
+            recorder=sink,
+        )
+        blocked = "NO_RAISE"
+    except BridgeError as exc:
+        blocked = exc.code
+    finally:
+        open_conn.close()
+        p3._peer_received(proc)
+    check(
+        "COMPOSE",
+        f"called while a connection is open -> outbound_call_blocked, the session is never opened "
+        f"and nothing reaches the store ({blocked})",
+        blocked == "outbound_call_blocked"
+        and len(sink_calls) == calls_before
+        and len(opened) == opened_before,
     )
     check(
         "COMPOSE",
