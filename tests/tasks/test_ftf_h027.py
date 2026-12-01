@@ -546,6 +546,35 @@ def test_manifest() -> None:
         "a telemetry collector also declared as tcp on history",
         lambda d: d["surfaces"]["history"].append(_ep("collector-3", SINK_T.port, scheme="tcp")),
     )
+    bad(
+        "the collector's IP declared on data under a DNS name",
+        lambda d: (
+            d["surfaces"]["telemetry"].__setitem__(
+                0, _ep("collector", 4318, host="10.0.0.5", network="10.0.0.5/32")
+            ),
+            d["surfaces"]["data"].append(
+                _ep("alias", 4318, host="collector.internal", network="10.0.0.5/32")
+            ),
+        ),
+    )
+    bad(
+        "an alias for the collector in a wider network",
+        lambda d: (
+            d["surfaces"]["telemetry"].__setitem__(
+                0, _ep("collector", 4318, host="10.0.0.5", network="10.0.0.5/32")
+            ),
+            d["surfaces"]["data"].append(
+                _ep("alias", 4318, host="alias.internal", network="10.0.0.0/24")
+            ),
+        ),
+    )
+    ok_v6 = _document()
+    ok_v6["surfaces"]["source"] = [_ep("v6", SINK_T.port, host="::1", network="::1/128")]
+    check(
+        "FTF-H027-B",
+        "the collector port on an IPv6 network is not the IPv4 collector",
+        not _raises(Exception, parse_private_boundary, ok_v6),
+    )
     ok_doc = _document()
     ok_doc["surfaces"]["data"].append(
         _ep("other-port", SINK_T.port + 1 if SINK_T.port < 65535 else 1)
@@ -619,6 +648,12 @@ def test_manifest() -> None:
             "FTF-H027-B",
             "the same file without repeats still loads (the check is narrow)",
             load_private_boundary(tmp).profile == "standard",
+        )
+        tmp.write_text("[" * 5000, encoding="utf-8")
+        check(
+            "FTF-H027-B",
+            "a very deep document is a coded manifest error",
+            _raises(InvalidBoundaryManifestError, load_private_boundary, tmp),
         )
         tmp.write_bytes(b"\xff\xfe")
         check(
@@ -1653,6 +1688,12 @@ BOUNDARY_MODULE = ROOT / "packages" / "security" / "privacy_boundary.py"
 PAYLOAD_MODULE = ROOT / "packages" / "security" / "workflow_payload_policy.py"
 
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        BOUNDARY_MODULE,
+        "telemetry exclusivity compared by host spelling",
+        r"e\.network\.overlaps\(collector\.network\)",
+        "e.host == collector.host",
+    ),
     (
         BOUNDARY_MODULE,
         "repeated YAML keys accepted (last one silently wins)",

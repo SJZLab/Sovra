@@ -485,11 +485,18 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     # The telemetry collector accepts only FTF-0903 events. If its destination were
     # also declared on another surface, a raw POST through that surface would reach
     # the same collector (FTF-H027-P1 L2 round 1), so it is exclusive to telemetry.
-    telemetry_destinations = {(e.host, e.port) for e in surfaces["telemetry"]}
+    # Compared by port and address range, never by spelling: a DNS name, an IP
+    # literal and an alias in a wider network can all reach the same collector.
     other_surfaces = dict(surfaces)
     del other_surfaces["telemetry"]
-    for endpoints_on_surface in other_surfaces.values():
-        if any((e.host, e.port) in telemetry_destinations for e in endpoints_on_surface):
+    others = [e for endpoints_on_surface in other_surfaces.values() for e in endpoints_on_surface]
+    for collector in surfaces["telemetry"]:
+        if any(
+            e.port == collector.port
+            and e.network.version == collector.network.version
+            and e.network.overlaps(collector.network)  # type: ignore[arg-type]
+            for e in others
+        ):
             raise _manifest_error("a telemetry collector is also declared on another surface")
 
     ordered_exclusions = tuple(sorted(exclusions))
@@ -528,7 +535,7 @@ def load_private_boundary(path: str | Path) -> PrivateBoundary:
         raise _manifest_error("boundary manifest cannot be read") from exc
     try:
         document = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 -- SafeLoader subclass
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         raise _manifest_error("boundary manifest is not valid YAML") from exc
     return parse_private_boundary(document)
 
