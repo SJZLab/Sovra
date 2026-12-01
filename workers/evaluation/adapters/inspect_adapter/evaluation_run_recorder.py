@@ -10,7 +10,9 @@
          session (the store re-validates everything and derives the counts itself).
 
 The compatibility tuple is the run's pinned `RuntimeAttestation` fingerprints (Section 66.5; the
-observation time is not a fingerprint and is left out) plus the pinned Inspect version.
+observation time is not a fingerprint and is left out) plus the pinned Inspect version and, since
+FTF-R004-P6, `inspect_ai_lock_sha256`: the sha256 of the inspect_ai ComponentVersionLock entry the
+bridge verified at run start (`component_lock.lock_entry_sha256`).
 
 The pattern -- a worker module calling a tenant-scoped `apps/api` store with the caller's
 `Session` and `TenantContext` -- is the one `case_adapter.load_locked_development_suite` already
@@ -45,9 +47,16 @@ from workers.evaluation.adapters.inspect_adapter.result_reader import (
 )
 from workers.evaluation.adapters.inspect_adapter.runtime_bridge import BridgeRunResult
 
-__all__ = ["INSPECT_VERSION_KEY", "compatibility_tuple", "record_bridge_run", "run_input"]
+__all__ = [
+    "INSPECT_LOCK_KEY",
+    "INSPECT_VERSION_KEY",
+    "compatibility_tuple",
+    "record_bridge_run",
+    "run_input",
+]
 
 INSPECT_VERSION_KEY = "inspect_version"
+INSPECT_LOCK_KEY = "inspect_ai_lock_sha256"
 _NOT_A_FINGERPRINT = "observed_at_epoch_seconds"
 
 Recorder = Callable[..., RecordedRun]
@@ -60,6 +69,7 @@ def compatibility_tuple(result: BridgeRunResult) -> tuple[tuple[str, str | None]
     }
     del view[_NOT_A_FINGERPRINT]  # the observation time is not a fingerprint
     view[INSPECT_VERSION_KEY] = result.inspect_version
+    view[INSPECT_LOCK_KEY] = result.inspect_ai_lock_sha256
     return tuple(sorted(view.items()))
 
 
