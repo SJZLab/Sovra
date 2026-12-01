@@ -2544,7 +2544,9 @@ fault(
 )
 fault(
     "F32 judge model id sent is not the approved id",
-    "            judge_model_id=approval.judge_model_id,\n            candidate_model_id",
+    # FTF-0907 r4: the call is now `send(route)` inside `guarded_judge_call`; the id sent is the
+    # admitted route's (built from `approval.judge_model_id`). Same fault, re-anchored.
+    "            judge_model_id=route.judge_model_id,\n            candidate_model_id",
     "            judge_model_id=approval.resolved_model,\n            candidate_model_id",
     [sc_run_verdicts],
 )

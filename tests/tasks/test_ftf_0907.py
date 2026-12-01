@@ -1151,6 +1151,228 @@ def test_fault_injection() -> None:
         )
 
 
+# -- Round 4: the repository's judge call path goes through the denial (ACC-2, NEG-1) -----------
+#
+# FTF-0617 `decide_judge_plan` admits the approved route with `admit_judge_route` and
+# `run_private_judge` calls FTF-0616 `grade_llm_judge` only as the `send` of `guarded_judge_call`.
+# Exercised over the certified FTF-0617 harness (real FTF-0901/H005/0616 code and a real local TLS
+# gateway; only the DB boundary is the harness's tenant-scoped in-memory fake). Each protection has
+# a fault -> RED row: the FTF-0617 module source is mutated in memory and the scenario must fail.
+
+_WIRE_GUARD = (
+    "        result = guarded_judge_call(\n"
+    "            plan.judge_admission,\n"
+    "            _judge_route(approval),\n"
+    "            ProfilesInForce(organization_profile, project_profile, job_profile),\n"
+    "            send,\n"
+    "        )"
+)
+
+
+def _t17() -> Any:
+    tasks = str(ROOT / "tests" / "tasks")
+    if tasks not in sys.path:
+        sys.path.insert(0, tasks)
+    import test_ftf_0617 as t17  # the certified FTF-0617 harness (starts the local TLS gateway)
+
+    return t17
+
+
+def _wire_problems(mod: Any, t17: Any) -> list[str]:
+    """Every wiring property on `mod` (the real FTF-0617 module or a mutant of it)."""
+    problems: list[str] = []
+    G = t17.G
+
+    # 1. An admitted private plan judges, once, through the guard.
+    plan = t17._private_plan(mod)
+    if type(plan.judge_admission) is not JudgeAdmission:
+        problems.append("W1: the private plan carries no FTF-0907 admission")
+    outcome = t17.run(mod, plan)
+    if outcome.blocked or outcome.passed is not True or G.candidate_requests != 1:
+        problems.append(
+            f"W1: admitted judge did not judge once ({outcome}, {G.candidate_requests})"
+        )
+
+    # 2. A route that is not the admitted one (external, unknown, malformed) is blocked before any
+    #    request carries candidate content; the blocked outcome carries no verdict (Law 17).
+    for label, upstream, want in (
+        (
+            "external",
+            mod.JudgeDestinationRecord("external", "acme"),
+            "external_judge_route_changed",
+        ),
+        (
+            "managed",
+            mod.JudgeDestinationRecord("managed_provider", "acme"),
+            "external_judge_route_changed",
+        ),
+        ("unknown", None, "external_judge_route_changed"),
+        (
+            "internal with provider",
+            mod.JudgeDestinationRecord("internal", "acme"),
+            "external_judge_invalid_request",
+        ),
+    ):
+        plan = t17._private_plan(mod)
+        object.__setattr__(plan, "approval", dataclasses.replace(plan.approval, upstream=upstream))
+        outcome = t17.run(mod, plan)
+        if (
+            not outcome.blocked
+            or outcome.code != want
+            or outcome.result is not None
+            or outcome.passed is not None
+            or G.requests
+        ):
+            problems.append(
+                f"W2 {label}: {(outcome.blocked, outcome.code, outcome.passed)}, {len(G.requests)} requests"
+            )
+
+    # 3. A missing or foreign admission is blocked, nothing is sent.
+    plan = t17._private_plan(mod)
+    other = admit_judge_route(
+        JudgeRoute("another-judge", INTERNAL, (), True), _profiles("zero_egress")
+    )
+    for label, admission, want in (
+        ("missing", None, "external_judge_admission_missing"),
+        (
+            "hand-built",
+            JudgeAdmission(JudgeRoute("private-judge", INTERNAL, (), True), "zero_egress"),
+            "external_judge_admission_missing",
+        ),
+        ("issued for another route", other, "external_judge_route_changed"),
+    ):
+        object.__setattr__(plan, "judge_admission", admission)
+        G.requests.clear()
+        outcome = t17.run(mod, plan)
+        if not outcome.blocked or outcome.code != want or G.requests:
+            problems.append(
+                f"W3 {label}: {(outcome.blocked, outcome.code)}, {len(G.requests)} requests"
+            )
+
+    # 4. A denial at admission is never a private plan: the plan falls through to human review /
+    #    blocked with the denial code as the approval defect, and no candidate content is sent.
+    real_admit = mod.admit_judge_route
+    mod.admit_judge_route = lambda route, profiles: real_admit(
+        dataclasses.replace(route, upstream=EXTERNAL), profiles
+    )
+    try:
+        t17.reset()
+        t17.add_all_roles()
+        plan = t17.decide(mod)
+    finally:
+        mod.admit_judge_route = real_admit
+    if (
+        plan.mode is not mod.JudgeMode.BLOCKED
+        or plan.approval_defect != "external_judge_upstream_external"
+        or plan.judge_admission is not None
+        or G.candidate_requests
+    ):
+        problems.append(f"W4: admission denial issued {plan.mode.value}/{plan.approval_defect}")
+    return problems
+
+
+_WIRE_FAULTS: list[tuple[str, str, str]] = [
+    (
+        "WF1 guard removed: grade_llm_judge called directly",
+        _WIRE_GUARD,
+        "        result = send(_judge_route(approval))",
+    ),
+    (
+        "WF2 plan issued without its admission",
+        "                        judge_admission=admitted,\n",
+        "                        judge_admission=None,\n",
+    ),
+    (
+        "WF3 admission denial ignored",
+        "                if isinstance(admitted, str):\n                    defect = admitted\n",
+        "                if False:\n                    defect = admitted\n",
+    ),
+    (
+        "WF4 denial turned into a verdict",
+        "        return _blocked(exc.code)\n",
+        "        return JudgeOutcome(False, None)\n",
+    ),
+    (
+        "WF5 route built from the plan, not re-read from the approval",
+        "            _judge_route(approval),\n            ProfilesInForce",
+        "            plan.judge_admission.route if plan.judge_admission is not None else None,\n            ProfilesInForce",
+    ),
+]
+
+
+def test_r5_wired_judge_path() -> None:
+    t17 = _t17()
+    if t17.PORT == 0:
+        check("FTF-0907-WIRE", "BLOCKED_EXTERNAL: the local TLS gateway could not start", False)
+        return
+    import workers.evaluation.zero_egress_judge_policy as zm
+
+    t17.install(zm)
+    for problem in _wire_problems(zm, t17):
+        check("FTF-0907-WIRE", problem, False)
+    for label, old, new in _WIRE_FAULTS:
+        try:
+            mutant = t17.load_mutant(old, new)
+        except AssertionError as exc:
+            check("FTF-0907-WIRE-FAULT", f"{label}: anchor missing ({exc})", False)
+            continue
+        try:
+            red = bool(_wire_problems(mutant, t17))
+        except Exception:  # noqa: BLE001
+            red = True
+        check("FTF-0907-WIRE-FAULT", f"{label}: stayed GREEN", red)
+
+
+def test_r5_invalid_effect_request_is_a_denial() -> None:
+    """Advisory: an FTF-0901 `InvalidEffectRequestError` raised inside `enforce_effect` is this
+    module's own denial, never a raw error. Fault: drop it from the caught set -> RED."""
+    import types
+
+    from packages.security.security_profile_enforcement import InvalidEffectRequestError
+
+    def outcome_of(mod: Any) -> str:
+        def raiser(*_a: Any, **_k: Any) -> None:
+            raise InvalidEffectRequestError("x")
+
+        real = mod.enforce_effect
+        mod.enforce_effect = raiser
+        try:
+            mod.admit_judge_route(_route(), _profiles("standard"))
+        except mod.ExternalJudgeDeniedError as exc:
+            return exc.code
+        except Exception as exc:  # noqa: BLE001
+            return f"EXC:{type(exc).__name__}"
+        finally:
+            mod.enforce_effect = real
+        return "allowed"
+
+    import packages.security.external_judge_denial as ejd
+
+    check(
+        "FTF-0907-A3",
+        "InvalidEffectRequestError inside enforce_effect is external_judge_upstream_external",
+        outcome_of(ejd) == "external_judge_upstream_external",
+    )
+    text = MODULE.read_text(encoding="utf-8")
+    old = "RouteNotAuthorizedError, InvalidEffectRequestError):"
+    check("FTF-0907-A3-FAULT", "anchor present once", text.count(old) == 1)
+    mutant = types.ModuleType("external_judge_denial_mutant_a3")
+    mutant.__file__ = str(MODULE)
+    sys.modules[mutant.__name__] = mutant
+    try:
+        exec(
+            compile(text.replace(old, "RouteNotAuthorizedError):"), str(MODULE), "exec"),
+            mutant.__dict__,
+        )  # noqa: S102
+    finally:
+        sys.modules.pop(mutant.__name__, None)
+    check(
+        "FTF-0907-A3-FAULT",
+        "dropping InvalidEffectRequestError from the caught set stays GREEN",
+        outcome_of(mutant) != "external_judge_upstream_external",
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
