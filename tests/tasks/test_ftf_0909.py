@@ -460,6 +460,8 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
             w("external_judge_denial", jc, {**jraw, "../x": b"1"}, jcfg),
             w("external_judge_denial", [dict(jc[0], check_id="Bad Id"), *jc[1:]], jraw, jcfg),
             w("external_judge_denial", jc, {"probe.log": b"x"}, jcfg),
+            w("external_judge_denial", jc, jraw, jcfg.upper()),
+            w("external_judge_denial", jc, jraw, f" {jcfg}"),
         ]
         out["writer_pins_expected"] = err(
             lambda: mod.write_probe_evidence(
@@ -554,7 +556,7 @@ EXPECTED: dict[str, Any] = {
     "validate_unknown_verdict": "ZeroEgressReportError",
     "validate_full_ok": "accepted",
     "booleans": ["InvalidEvidenceError", "InvalidEvidenceError", "InvalidEvidenceError"],
-    "writer": ["InvalidEvidenceError"] * 13,
+    "writer": ["InvalidEvidenceError"] * 15,
     "writer_pins_expected": "accepted",
     "writer_pinned_values": True,
     "target": ["InvalidEvidenceError"] * 3,

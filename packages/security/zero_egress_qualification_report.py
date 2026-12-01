@@ -520,8 +520,11 @@ def _load_probe(
         return probe_id, {**entry, "status": "unexpected", "reasons": ["not a runnable probe"]}
     if spec.policy_modules and pol != policy_digest(probe_id, root):
         reasons.append("evidence policy digest differs from the current policy modules")
-    config_path = f"raw/{probe_id}/{spec.config_file}"
-    config = _resolve(evidence_dir, config_path) if config_path in ok_refs else None
+    config = (
+        _resolve(evidence_dir, f"raw/{probe_id}/{spec.config_file}")
+        if f"raw/{probe_id}/{spec.config_file}" in ok_refs
+        else None
+    )
     if config is None or _sha256_file(config) != body.get("config_digest"):
         reasons.append("config digest does not match the tested configuration file")
     by_id: dict[str, dict[str, Any]] = {}
