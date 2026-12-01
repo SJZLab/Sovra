@@ -368,6 +368,8 @@ def _list_current_keys(
             raise _blocked("listing_refused")
         try:
             root = ET.fromstring(response.body)
+            if root.tag != f"{_S3_NS}ListBucketResult":
+                raise ValueError
             for contents in root.findall(f"{_S3_NS}Contents"):
                 key = contents.findtext(f"{_S3_NS}Key")
                 if key is None:
@@ -487,6 +489,8 @@ def _validated_contents(
     index = contents.get("model.safetensors.index.json")
     if index is not None:
         _check_index(index, weights)
+    elif len(weights) > 1:
+        raise _fail("weights_index_inconsistent", "several_weight_files_without_index")
     return model_config, tokenizer_config, tuple(weights)
 
 
@@ -496,7 +500,12 @@ def _check_index(index: bytes, weights: list[tuple[str, SafetensorsHeader]]) -> 
     weight_map = obj.get("weight_map") if obj is not None else None
     if type(weight_map) is not dict:
         raise _fail("weights_index_inconsistent", "weight_map_missing")
-    actual = {tensor: shard for shard, header in weights for tensor, _info in header.tensors}
+    actual: dict[str, str] = {}
+    for shard, header in weights:
+        for tensor, _info in header.tensors:
+            if tensor in actual:
+                raise _fail("weights_index_inconsistent", "tensor_in_several_shards")
+            actual[tensor] = shard
     if weight_map != actual:
         raise _fail("weights_index_inconsistent", "weight_map_differs_from_shards")
 

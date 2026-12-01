@@ -49,6 +49,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import yaml  # noqa: E402
+from packages.security.outbound_guard import guarded_fetch  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
@@ -264,6 +265,16 @@ def run_suite(live: Live) -> None:
     files = fx.base_files()
     bucket, prefix, artifact, _ = live.publish(files)
     out = live.prepare(bucket, artifact)
+    if out.error is not None:
+        # Diagnosis, not a pass: the exact keys the live listing returned under the prefix.
+        listed = bal._list_current_keys(
+            bucket,
+            prefix,
+            connection=live.connection(bucket),
+            policy=live.policy,
+            fetch=guarded_fetch,
+        )
+        print("live listing under the prefix:", sorted(k[len(prefix) :] for k in listed))
     check(
         f"acceptance: live load succeeds (error={getattr(out.error, 'code', None)})",
         out.error is None,

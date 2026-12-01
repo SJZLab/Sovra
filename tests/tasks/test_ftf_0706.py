@@ -679,6 +679,31 @@ def consistency_suite() -> None:
     files["model.safetensors.index.json"] = json.dumps(good_index).encode()
     out = run(build_case(files))
     check("sharded artifact with a consistent index loads", out.error is None)
+    expect_refused(
+        "two weight files without an index",
+        run(build_case(dict(shards))),
+        "weights_index_inconsistent",
+        reason="several_weight_files_without_index",
+    )
+    files = base_files()
+    files["model-00001-of-00001.safetensors"] = safetensors_bytes("x.weight")
+    expect_refused(
+        "a stray extra weight file next to model.safetensors",
+        run(build_case(files)),
+        "weights_index_inconsistent",
+        reason="several_weight_files_without_index",
+    )
+    dup = dict(shards)
+    dup["model-00002-of-00002.safetensors"] = safetensors_bytes("a.weight")
+    dup["model.safetensors.index.json"] = json.dumps(
+        {"weight_map": {"a.weight": "model-00002-of-00002.safetensors"}}
+    ).encode()
+    expect_refused(
+        "one tensor in two shards",
+        run(build_case(dup)),
+        "weights_index_inconsistent",
+        reason="tensor_in_several_shards",
+    )
     bad_index = {"weight_map": {"a.weight": "model-00002-of-00002.safetensors"}}
     files = dict(shards)
     files["model.safetensors.index.json"] = json.dumps(bad_index).encode()
@@ -944,6 +969,18 @@ def hardening_suite() -> None:
         "blocked",
         "listing_unreadable",
     )
+    no_ns = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+    expect_refused(
+        "listing without the S3 namespace (unknown shape)",
+        run(
+            listing(
+                lambda u: GuardedResponse(status=200, headers={}, body=no_ns.encode(), final_url=u)
+            )
+        ),
+        "object_store_unavailable",
+        "blocked",
+        "listing_unreadable",
+    )
     no_token = (
         f'<ListBucketResult xmlns="{S3_NS}"><IsTruncated>true</IsTruncated></ListBucketResult>'
     )
@@ -1059,10 +1096,14 @@ def hardening_suite() -> None:
     check("an empty (0-byte) allowed file loads", run(build_case(with_readme)).error is None)
 
     shards = {
-        f"model-{i:05d}-of-00253.safetensors": safetensors_bytes(f"t{i}.weight")
-        for i in range(1, 254)
+        f"model-{i:05d}-of-00252.safetensors": safetensors_bytes(f"t{i}.weight")
+        for i in range(1, 253)
+    }
+    index = {
+        "weight_map": {f"t{i}.weight": f"model-{i:05d}-of-00252.safetensors" for i in range(1, 253)}
     }
     full = {**{k: v for k, v in base_files().items() if k != "model.safetensors"}, **shards}
+    full["model.safetensors.index.json"] = json.dumps(index).encode()
     cap_case = build_case(full)
     cap_case.store.page_size = 1000
     check(
