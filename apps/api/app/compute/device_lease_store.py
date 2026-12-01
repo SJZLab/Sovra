@@ -1,0 +1,338 @@
+"""Durable, exclusive compute device leases (FTF-0803-P2; Sections 17, 18, 19, 65.1, 77.6).
+
+The persistence behind the local_nvidia ComputeProvider's `provision`, `get_status` and
+`terminate` (`workers/training/local_nvidia_provider.py` calls it; nothing in the web or API
+process does). Every call runs in the caller's one tenant-scoped transaction
+(`tenant_scoped_session_for`), so a row of another organization is invisible by row-level security
+and a missing lease and another organization's lease are the same `lease_not_found`.
+
+- `acquire_device_lease`: validates the request, then tries the eligible devices (real inventory
+  supplied by the caller, free VRAM at least the request) in index order. Exclusivity is the
+  database's, not this module's: the partial unique index `uq_compute_device_leases_active_device`
+  refuses a second active lease on the same physical device whichever organization asks, so two
+  concurrent callers can never both win. A device that loses the race is skipped; when none is
+  left the refusal is `device_busy`. A holder that already holds an active lease replays it
+  (same request) or is refused `holder_conflict` (different request): no second device is ever
+  granted to the same holder.
+- `get_device_lease`: the lease, or `lease_not_found`.
+- `release_device_lease`: the one-way `active` -> `released` transition, by a conditional UPDATE
+  (the trigger in migration 0043 refuses every other change). Releasing a released lease is a
+  replay (`already_released`), never a second release time.
+
+Every refusal is a `DeviceLeaseError` whose text is its stable code only. A database error that is
+not an exclusivity or idempotency race propagates as itself (Law 17). Audit rows are content-free
+(ids, device index, epoch) and share the mutation's transaction.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from sqlalchemy import BigInteger, DateTime, Integer, String, func, select, update
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from app.auth.audit_event_writer import write_audit_event
+from app.auth.organization_workspace_schema import Base
+from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+from app.db.tenant_context import TenantContext
+
+__all__ = [
+    "ACTIVE",
+    "ERROR_CODES",
+    "PROVIDER",
+    "RELEASED",
+    "AcquiredLease",
+    "ComputeDeviceLease",
+    "DeviceCandidate",
+    "DeviceLeaseActor",
+    "DeviceLeaseError",
+    "ReleasedLease",
+    "acquire_device_lease",
+    "get_device_lease",
+    "release_device_lease",
+]
+
+PROVIDER: Final = "local_nvidia"
+ACTIVE: Final = "active"
+RELEASED: Final = "released"
+_HOLDER_REF: Final = re.compile(r"[\x21-\x7e]{1,128}")
+_DEVICE_UUID: Final = re.compile(r"[\x21-\x7e]{1,64}")
+_MAX_CANDIDATES: Final = 64
+_MAX_VRAM_BYTES: Final = 2**50
+_DEVICE_CONSTRAINT: Final = "uq_compute_device_leases_active_device"
+_HOLDER_CONSTRAINT: Final = "uq_compute_device_leases_active_holder"
+_RESOURCE: Final = "compute_device_lease"
+
+ERROR_CODES: Final[Mapping[str, str]] = {
+    "invalid_request": "the holder reference, VRAM request or device list is malformed",
+    "no_device_with_capacity": "no listed device is qualified with enough free VRAM",
+    "device_busy": "every eligible device already carries an active lease",
+    "holder_conflict": "the holder already holds an active lease for a different request",
+    "lease_not_found": "no lease with that id exists for this organization",
+}
+
+
+class DeviceLeaseError(Exception):
+    """A refusal with a stable `code`; the text is the code and nothing else."""
+
+    def __init__(self, code: str) -> None:
+        if code not in ERROR_CODES:
+            raise ValueError("unknown device lease error code")
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class DeviceLeaseActor:
+    """The worker's own identity, never a request body."""
+
+    actor_type: str
+    actor_id: str
+    request_id: str
+
+
+@dataclass(frozen=True)
+class DeviceCandidate:
+    """One device of the REAL inventory the provider just probed."""
+
+    index: int
+    name: str
+    uuid: str
+    memory_total_bytes: int
+    memory_free_bytes: int
+
+
+class ComputeDeviceLease(Base):
+    """One device lease (`0043_compute_device_leases.py`)."""
+
+    __tablename__ = "compute_device_leases"
+    __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    device_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
+    device_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    device_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    device_memory_total_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    min_vram_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    fencing_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=func.nextval("compute_device_lease_epoch_seq")
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+
+
+@dataclass(frozen=True)
+class AcquiredLease:
+    lease: ComputeDeviceLease
+    replayed: bool
+
+
+@dataclass(frozen=True)
+class ReleasedLease:
+    lease: ComputeDeviceLease
+    already_released: bool
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _check_request(
+    holder_ref: object, min_vram_bytes: object, candidates: object
+) -> tuple[DeviceCandidate, ...]:
+    if not isinstance(holder_ref, str) or _HOLDER_REF.fullmatch(holder_ref) is None:
+        raise DeviceLeaseError("invalid_request")
+    if not _is_int(min_vram_bytes) or not 0 < int(min_vram_bytes) <= _MAX_VRAM_BYTES:  # type: ignore[call-overload]
+        raise DeviceLeaseError("invalid_request")
+    if not isinstance(candidates, Sequence) or isinstance(candidates, str | bytes):
+        raise DeviceLeaseError("invalid_request")
+    if not 0 < len(candidates) <= _MAX_CANDIDATES:
+        raise DeviceLeaseError("invalid_request")
+    seen: set[str] = set()
+    seen_index: set[int] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, DeviceCandidate):
+            raise DeviceLeaseError("invalid_request")
+        if (
+            not _is_int(candidate.index)
+            or candidate.index < 0
+            or not isinstance(candidate.name, str)
+            or not 0 < len(candidate.name) <= 200
+            or not isinstance(candidate.uuid, str)
+            or _DEVICE_UUID.fullmatch(candidate.uuid) is None
+            or not _is_int(candidate.memory_total_bytes)
+            or not _is_int(candidate.memory_free_bytes)
+            or not 0 <= candidate.memory_free_bytes <= candidate.memory_total_bytes
+            or candidate.uuid in seen
+            or candidate.index in seen_index
+        ):
+            raise DeviceLeaseError("invalid_request")
+        seen.add(candidate.uuid)
+        seen_index.add(candidate.index)
+    return tuple(candidates)
+
+
+def _find_active_for_holder(
+    session: Session, context: TenantContext, holder_ref: str
+) -> ComputeDeviceLease | None:
+    statement = select(ComputeDeviceLease).where(
+        ComputeDeviceLease.organization_id == context.organization_id,
+        ComputeDeviceLease.holder_ref == holder_ref,
+        ComputeDeviceLease.state == ACTIVE,
+    )
+    found: ComputeDeviceLease | None = (
+        execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
+    )
+    return found
+
+
+def _replay_or_conflict(existing: ComputeDeviceLease, min_vram_bytes: int) -> AcquiredLease:
+    if existing.min_vram_bytes != min_vram_bytes:
+        raise DeviceLeaseError("holder_conflict")
+    return AcquiredLease(lease=existing, replayed=True)
+
+
+def _constraint(exc: IntegrityError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+def acquire_device_lease(
+    session: Session,
+    context: TenantContext,
+    actor: DeviceLeaseActor,
+    *,
+    holder_ref: str,
+    min_vram_bytes: int,
+    candidates: Sequence[DeviceCandidate],
+) -> AcquiredLease:
+    checked = _check_request(holder_ref, min_vram_bytes, candidates)
+    existing = _find_active_for_holder(session, context, holder_ref)
+    if existing is not None:
+        return _replay_or_conflict(existing, min_vram_bytes)
+    eligible = sorted(
+        (
+            c
+            for c in checked
+            if c.memory_total_bytes >= min_vram_bytes and c.memory_free_bytes >= min_vram_bytes
+        ),
+        key=lambda c: c.index,
+    )
+    if not eligible:
+        raise DeviceLeaseError("no_device_with_capacity")
+    for device in eligible:
+        lease = ComputeDeviceLease(
+            id=uuid.uuid4(),
+            organization_id=context.organization_id,
+            provider=PROVIDER,
+            device_uuid=device.uuid,
+            device_index=device.index,
+            device_name=device.name,
+            device_memory_total_bytes=device.memory_total_bytes,
+            holder_ref=holder_ref,
+            min_vram_bytes=min_vram_bytes,
+            state=ACTIVE,
+            created_by=actor.actor_id,
+        )
+        try:
+            with session.begin_nested():
+                session.add(lease)
+                session.flush()
+        except IntegrityError as exc:
+            name = _constraint(exc)
+            if name == _DEVICE_CONSTRAINT:
+                continue
+            if name == _HOLDER_CONSTRAINT:
+                raced = _find_active_for_holder(session, context, holder_ref)
+                if raced is None:
+                    raise
+                return _replay_or_conflict(raced, min_vram_bytes)
+            raise
+        write_audit_event(
+            session,
+            organization_id=context.organization_id,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            action="compute_device_lease.acquire",
+            resource_type=_RESOURCE,
+            resource_id=str(lease.id),
+            request_id=actor.request_id,
+            details={
+                "provider": PROVIDER,
+                "device_index": lease.device_index,
+                "fencing_epoch": lease.fencing_epoch,
+            },
+        )
+        return AcquiredLease(lease=lease, replayed=False)
+    raise DeviceLeaseError("device_busy")
+
+
+def get_device_lease(
+    session: Session, context: TenantContext, lease_id: uuid.UUID
+) -> ComputeDeviceLease:
+    if not isinstance(lease_id, uuid.UUID):
+        raise DeviceLeaseError("invalid_request")
+    statement = select(ComputeDeviceLease).where(
+        ComputeDeviceLease.organization_id == context.organization_id,
+        ComputeDeviceLease.id == lease_id,
+    )
+    found: ComputeDeviceLease | None = (
+        execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
+    )
+    if found is None:
+        raise DeviceLeaseError("lease_not_found")
+    return found
+
+
+def release_device_lease(
+    session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
+) -> ReleasedLease:
+    lease = get_device_lease(session, context, lease_id)
+    if lease.state == RELEASED:
+        return ReleasedLease(lease=lease, already_released=True)
+    statement = (
+        update(ComputeDeviceLease)
+        .where(
+            ComputeDeviceLease.organization_id == context.organization_id,
+            ComputeDeviceLease.id == lease_id,
+            ComputeDeviceLease.state == ACTIVE,
+        )
+        .values(state=RELEASED, released_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
+    result = execute_tenant_scoped(session, context.organization_id, statement)
+    session.refresh(lease)
+    if result.rowcount != 1:
+        # Released by a concurrent caller between the read and the update: a replay.
+        return ReleasedLease(lease=lease, already_released=True)
+    write_audit_event(
+        session,
+        organization_id=context.organization_id,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        action="compute_device_lease.release",
+        resource_type=_RESOURCE,
+        resource_id=str(lease.id),
+        request_id=actor.request_id,
+        details={
+            "provider": PROVIDER,
+            "device_index": lease.device_index,
+            "fencing_epoch": lease.fencing_epoch,
+        },
+    )
+    return ReleasedLease(lease=lease, already_released=False)
