@@ -615,10 +615,13 @@ def test_plain_mappings_are_unchanged() -> None:
     )
 
 
-# --- STORE: the review/approval path does not accept the new grammar yet ------------------------
+# --- STORE: since FTF-H011-P7 the review/approval path stores the new grammar ------------------
+# (P5 round 1 pinned it as `mapping_unsupported` in the store; P7 is the slice that admits it, and
+# keeps the refusal of what still cannot run: `grouped_rows`, and a grouped mapping on any
+# importer but CSV.)
 
 
-def test_store_keeps_the_new_grammar_unsupported() -> None:
+def test_store_accepts_the_new_grammar() -> None:
     sys.path.insert(0, str(ROOT / "apps" / "api"))
     import app.datasets.dataset_mapping_store as store
 
@@ -637,10 +640,10 @@ def test_store_keeps_the_new_grammar_unsupported() -> None:
         "label_enum_map": {"language": {"Arabic": "ar"}},
     }
     for label, document, expected in (
-        ("a complete grouped_multi_row mapping", grouped(), "mapping_unsupported"),
-        ("a bare grouped_multi_row shape", {"shape": "grouped_multi_row"}, "mapping_unsupported"),
+        ("a complete grouped_multi_row mapping", grouped(), None),
+        ("a bare grouped_multi_row shape", {"shape": "grouped_multi_row"}, "mapping_invalid"),
         ("grouped_rows", {"shape": "grouped_rows"}, "mapping_unsupported"),
-        ("a label_enum_map", labelled, "mapping_unsupported"),
+        ("a label_enum_map", labelled, None),
         ("a list shape", {"shape": ["grouped_multi_row"]}, "mapping_invalid"),
         ("a dict shape", {"shape": {}}, "mapping_invalid"),
         ("a padded grouped shape", {"shape": " grouped_multi_row"}, "mapping_invalid"),
@@ -648,6 +651,24 @@ def test_store_keeps_the_new_grammar_unsupported() -> None:
     ):
         got = code(document)
         check("STORE-1", f"{label}: {expected} (got {got})", got == expected)
+
+    def fit(document: object, importer: str) -> str | None:
+        try:
+            store.check_importer_fit(store._parse_document(document), importer)
+        except store.MappingStoreError as exc:
+            return exc.code
+        return None
+
+    for importer, expected in (
+        ("csv", None),
+        ("json", "mapping_unsupported"),
+        ("jsonl", "mapping_unsupported"),
+        ("xlsx", "mapping_unsupported"),
+    ):
+        got = fit(grouped(), importer)
+        check(
+            "STORE-2", f"a grouped mapping on {importer}: {expected} (got {got})", got == expected
+        )
 
 
 # --- Mutation-gate pins (each a behaviour, not an implementation detail) ----------------------
