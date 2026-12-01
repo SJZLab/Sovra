@@ -66,6 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     inventory.add_argument("--min-free-storage-gb", type=int, required=True)
     inventory.add_argument("--work-dir", default=None)
     inventory.add_argument("--allow-development-host", action="store_true")
+    inventory.set_defaults(handler=_compute_inventory)
     return parser
 
 
@@ -99,8 +100,9 @@ def main(
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_SUPPORTED
-    if args.command == "compute-inventory":
-        return _compute_inventory(args, environ, host)
+    handler = getattr(args, "handler", None)
+    if handler is not None:
+        return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
     try:
         requirements = EnvironmentRequirements(
