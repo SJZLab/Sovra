@@ -227,6 +227,10 @@ def main() -> None:
     print("W1 event types:", types)
     audit1 = audit_history(CONTRACT, w1, doc1)
     print("W1 audit:", audit1)
+    if not audit1.content_free:
+        # W1 holds no canary (asserted below), so its real shape is safe to print.
+        for event in doc1.get("history", {}).get("events", []):
+            print("W1 event:", json.dumps(event, sort_keys=True)[:1500])
     check("FTF-H027-P2-ACC", "W1 history is content-free under its contract", audit1.content_free)
     check(
         "FTF-H027-P2-ACC",
