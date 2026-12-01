@@ -454,19 +454,27 @@ def _canonical_uuid(value: object) -> str | None:
     return value if str(parsed) == value else None
 
 
+class _Malformed(Exception):
+    """A cluster answer whose shape is not what the Kubernetes API serves."""
+
+
 def _largest_gpu_node(nodes: Mapping[str, object] | None) -> int:
     """The most `nvidia.com/gpu` one Ready, schedulable node advertises. A malformed node list
-    raises (AttributeError / TypeError); the caller turns that into BLOCKED."""
+    raises _Malformed; the caller turns that into BLOCKED."""
     best = 0
     items = (nodes or {}).get("items", [])
     if not isinstance(items, list):
-        raise TypeError("items is not a list")
+        raise _Malformed("items is not a list")
     for node in items:
         status = _object(node, "status")
-        ready = any(
-            c.get("type") == "Ready" and c.get("status") == "True"
-            for c in status.get("conditions") or []
-        )
+        conditions = status.get("conditions") or []
+        if not isinstance(conditions, list):
+            raise _Malformed("conditions is not a list")
+        ready = False
+        for c in conditions:
+            if not isinstance(c, dict):
+                raise _Malformed("a node condition is not an object")
+            ready = ready or (c.get("type") == "Ready" and c.get("status") == "True")
         if not ready or _object(node, "spec").get("unschedulable"):
             continue
         raw = _object(status, "allocatable").get(GPU_RESOURCE, "0")
@@ -475,14 +483,14 @@ def _largest_gpu_node(nodes: Mapping[str, object] | None) -> int:
 
 
 def _object(parent: object, key: str) -> dict:
-    """`parent[key]` as a JSON object ({} when absent or null); anything else raises TypeError."""
+    """`parent[key]` as a JSON object ({} when absent or null); anything else raises _Malformed."""
     if not isinstance(parent, dict):
-        raise TypeError(f"{key}: parent is not an object")
+        raise _Malformed(f"{key}: parent is not an object")
     value = parent.get(key)
     if value is None:
         return {}
     if not isinstance(value, dict):
-        raise TypeError(f"{key} is not an object")
+        raise _Malformed(f"{key} is not an object")
     return value
 
 
@@ -672,7 +680,7 @@ class BYOCKubernetesProvider:
             return _blocked("provision", "cluster_unreachable", str(exc))
         try:
             best = _largest_gpu_node(nodes)
-        except (AttributeError, TypeError) as exc:
+        except _Malformed as exc:
             return _blocked("provision", "cluster_unreachable", f"malformed node list: {exc}")
         if best < gpu_count:
             return _blocked(
@@ -742,8 +750,9 @@ class BYOCKubernetesProvider:
         assigned = self._tenant_labels()
         seen = {key: labels.get(key) for key in assigned}
         if seen != assigned:
-            if seen[ORGANIZATION_LABEL] == assigned[ORGANIZATION_LABEL] and (
-                PROJECT_LABEL not in labels
+            if (
+                seen[ORGANIZATION_LABEL] == assigned[ORGANIZATION_LABEL]
+                and seen[PROJECT_LABEL] is None
             ):
                 return _refused(
                     "provision",

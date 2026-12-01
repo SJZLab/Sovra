@@ -2071,6 +2071,7 @@ def section_l() -> None:
             },
         ),
         ("L6", "conditions not a list", {"conditions": {"type": "Complete"}}),
+        ("L6b", "conditions a number", {"conditions": 5}),
         ("L7", "a non-object condition", {"conditions": ["junk"]}),
         ("L8", "a condition without a type", {"conditions": [{"status": "True"}]}),
         (
@@ -2180,6 +2181,13 @@ def section_l() -> None:
     # A4: malformed node lists and a raising / empty admission are typed BLOCKED.
     for tag, desc, nodes_out in (
         ("L23", "items is an object", {"items": {"a": 1}}),
+        ("L23b", "items is a number", {"items": 5}),
+        ("L23c", "conditions is a number", {"items": [{"status": {"conditions": 5}}]}),
+        (
+            "L23d",
+            "conditions is an object",
+            {"items": [{"status": {"conditions": {"type": "Ready"}}}]},
+        ),
         ("L24", "a node is a string", {"items": ["node"]}),
         ("L25", "a node status is a list", {"items": [{"status": []}]}),
         ("L26", "conditions hold a string", {"items": [{"status": {"conditions": ["x"]}}]}),
@@ -2208,6 +2216,22 @@ def section_l() -> None:
             and "malformed node list" in r.detail
             and not aa.calls,
         )
+
+    kk = FakeK8s()
+    kk.nodes = [
+        {
+            "spec": None,
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {psp.GPU_RESOURCE: "1"},
+            },
+        }
+    ]
+    check(
+        "L27b",
+        "null spec on a Ready GPU node counts as absent (the node is used)",
+        isinstance(provider(kk).provision_now(request(gpu_count=1)), bk.KubernetesJobLease),
+    )
 
     class Boom(Admit):
         def __call__(self, *a, **kw):
