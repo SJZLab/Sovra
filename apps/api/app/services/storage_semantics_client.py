@@ -28,6 +28,7 @@ import io
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -327,7 +328,7 @@ def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
 _FROM_ENVIRONMENT = object()
 
 
-class _BoundaryResponse:
+class _BoundaryResponse(AbstractContextManager["_BoundaryResponse"]):
     """The slice of `http.client.HTTPResponse` this client reads, over a
     `BoundaryStream`; a transport failure mid-read surfaces as `OSError` exactly
     as the urllib path's would."""
@@ -345,9 +346,6 @@ class _BoundaryResponse:
 
     def close(self) -> None:
         self._stream.close()
-
-    def __enter__(self) -> _BoundaryResponse:
-        return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()

@@ -146,7 +146,10 @@ def _s3_server(host: str) -> tuple[ThreadingHTTPServer, _S3State]:
                 return
             rng = self.headers.get("Range")
             if rng:
-                if self.headers.get("If-Match") not in (None, state.etag):
+                if state.mode != "ignore_ifmatch" and self.headers.get("If-Match") not in (
+                    None,
+                    state.etag,
+                ):
                     self._send(412, b"")
                     return
                 first, last = (int(x) for x in rng.removeprefix("bytes=").split("-"))
@@ -641,18 +644,22 @@ def test_client_edges() -> None:
         "a size change between windows is S3ObjectChanged",
         type(e) is S3ObjectChanged,
     )
-    gen = client.stream_object_windows("b", "obj", window_bytes=1_000_000)
-    next(gen)
-    STATE_A.etag = '"ETAG-1"'
-    try:
-        e = _err(lambda: list(gen))
-    finally:
-        STATE_A.etag = '"etag-1"'
-    check(
-        "FTF-H027-P4-C",
-        "an ETag differing only in case is a changed object",
-        type(e) is S3ObjectChanged,
-    )
+    for first, later in (('"etag-1"', '"ETAG-1"'), ('"ETAG-1"', '"etag-1"')):
+        STATE_A.mode = "ignore_ifmatch"
+        STATE_A.etag = first
+        try:
+            gen = client.stream_object_windows("b", "obj", window_bytes=1_000_000)
+            next(gen)
+            STATE_A.etag = later
+            e = _err(lambda g=gen: list(g))
+        finally:
+            STATE_A.etag = '"etag-1"'
+            STATE_A.mode = "ok"
+        check(
+            "FTF-H027-P4-C",
+            f"an ETag differing only in case is a changed object ({first})",
+            type(e) is S3ObjectChanged,
+        )
     url = f"http://127.0.0.1:{PORT_A}/b/o"
     STATE_A.mode = "badchunk"
     try:
@@ -684,16 +691,29 @@ def test_client_edges() -> None:
         "boundary_fetch: a truncated body is a coded failure",
         type(trunc) is BoundaryTransportError,
     )
+    st0 = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
+    with st0:
+        check(
+            "FTF-H027-P4-S", "an unread stream holds its connection", not st0._response.isclosed()
+        )
+    check(
+        "FTF-H027-P4-S",
+        "leaving an unread stream's context closes its connection",
+        st0._response.isclosed(),
+    )
     st = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
     with st as entered:
         check("FTF-H027-P4-S", "a stream's context manager yields the stream", entered is st)
         entered.read()
     check(
-        "FTF-H027-P4-S", "leaving the stream's context closes its connection", st._conn.sock is None
+        "FTF-H027-P4-S",
+        "leaving the stream's context closes its connection",
+        st._response.isclosed(),
     )
     st2 = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
+    check("FTF-H027-P4-S", "before close() the unread stream is open", not st2._response.isclosed())
     st2.close()
-    check("FTF-H027-P4-S", "close() closes the connection", st2._conn.sock is None)
+    check("FTF-H027-P4-S", "close() closes the connection", st2._response.isclosed())
     import urllib.request as ur
 
     req = ur.Request(url, method="GET")
@@ -706,14 +726,31 @@ def test_client_edges() -> None:
     check(
         "FTF-H027-P4-C",
         "leaving the client response closes the connection",
-        r._stream._conn.sock is None,
+        r._stream._response.isclosed(),
+    )
+    r0 = client._open(req)
+    with r0:
+        check(
+            "FTF-H027-P4-C",
+            "an unread client response holds its connection",
+            not r0._stream._response.isclosed(),
+        )
+    check(
+        "FTF-H027-P4-C",
+        "leaving an unread client response closes the connection",
+        r0._stream._response.isclosed(),
     )
     r2 = client._open(req)
+    check(
+        "FTF-H027-P4-C",
+        "before close() the client response is open",
+        not r2._stream._response.isclosed(),
+    )
     r2.close()
     check(
         "FTF-H027-P4-C",
         "the client response's close() closes the connection",
-        r2._stream._conn.sock is None,
+        r2._stream._response.isclosed(),
     )
 
 

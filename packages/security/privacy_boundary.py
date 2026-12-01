@@ -64,6 +64,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPResponse
 from pathlib import Path
@@ -200,6 +201,10 @@ _MAX_TIMEOUT_SECONDS = 60.0
 _FETCH_METHODS = ("GET", "POST", "PUT")
 _STREAM_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
 BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+# Only the telemetry surface refuses a raw body (FTF-0903 events only).
+_ACCEPTS_RAW_BODY: Mapping[str, bool] = MappingProxyType(
+    {surface: surface != "telemetry" for surface in BOUNDARY_SURFACES}
+)
 # Request target: printable ASCII only (no space, control or non-ASCII byte), so
 # http.client never raises an exception that echoes the path.
 _REQUEST_TARGET_RE = re.compile(r"/[\x21-\x7e]*")
@@ -819,7 +824,7 @@ def _admit(
     boundary floor. Shared by `boundary_fetch` and `open_boundary_stream`."""
     checked = _checked_boundary(boundary)
     name = _surface(surface)
-    if name == "telemetry" and not allow_telemetry:
+    if not allow_telemetry and not _ACCEPTS_RAW_BODY[name]:
         raise RawTelemetryRefusedError("the telemetry surface accepts only content-free events")
     if type(url) is not str:
         raise InvalidBoundaryRequestError("url must be a string")
@@ -911,7 +916,7 @@ def send_boundary_telemetry(
     )
 
 
-class BoundaryStream:
+class BoundaryStream(AbstractContextManager["BoundaryStream"]):
     """An open in-boundary response whose body the caller reads in pieces.
 
     It went through exactly the same destination work as `boundary_fetch`:
@@ -951,10 +956,10 @@ class BoundaryStream:
         return data
 
     def close(self) -> None:
+        # The response owns the socket file once the server answered
+        # `Connection: close`; closing only the connection would leak it.
+        self._response.close()
         self._conn.close()
-
-    def __enter__(self) -> BoundaryStream:
-        return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()

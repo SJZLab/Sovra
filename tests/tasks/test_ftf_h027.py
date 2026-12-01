@@ -1066,6 +1066,14 @@ def test_fetch() -> None:
 
     class BigHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/cut":
+                # declares 10 bytes more than the cap but sends exactly the cap, then closes
+                self.send_response(200)
+                self.send_header("Content-Length", str(1_048_586))
+                self.end_headers()
+                self.wfile.write(b"x" * 1_048_576)
+                self.close_connection = True
+                return
             size = 1_048_576 if self.path == "/exact" else 1_048_577
             self.send_response(200)
             self.send_header("Content-Length", str(size))
@@ -1083,6 +1091,12 @@ def test_fetch() -> None:
         "FTF-H027-F",
         "an oversized response is refused, not truncated into success",
         _code_of(boundary_fetch, big_boundary, "source", f"http://127.0.0.1:{big.port}/", **ZERO)
+        == BoundaryTransportError.code,
+    )
+    check(
+        "FTF-H027-F",
+        "a body cut exactly at the 1 MiB cap is a coded failure, never a short success",
+        _code_of(boundary_fetch, big_boundary, "source", f"http://127.0.0.1:{big.port}/cut", **ZERO)
         == BoundaryTransportError.code,
     )
     exact = boundary_fetch(big_boundary, "source", f"http://127.0.0.1:{big.port}/exact", **ZERO)
@@ -1774,7 +1788,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "raw telemetry accepted",
-        r'if name == "telemetry" and not allow_telemetry:',
+        r"if not allow_telemetry and not _ACCEPTS_RAW_BODY\[name\]:",
         "if False:",
     ),
     (
