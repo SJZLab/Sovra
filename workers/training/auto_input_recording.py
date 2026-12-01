@@ -4,7 +4,7 @@ There is no worker-to-API network path today: no route accepts a worker submissi
 service identity exists. The one path a worker already uses to write the API's store is the
 tenant-scoped app-role database session of the device lease (FTF-0803-P2): `SOVRA_DATABASE_URL` is
 the restricted `sovra_app` URL the API uses too, every unit of work sets the tenant before its first
-statement, and row-level security (migration 0046) decides what it can see or write. This module
+statement, and row-level security (migration 0047) decides what it can see or write. This module
 uses exactly that path; it invents no authentication. A network submission (a worker identity
 authenticated by the API, Section 77.6 "service identity") is UNWIRED and belongs to the job
 dispatch / worker runtime task (FTF-0801).

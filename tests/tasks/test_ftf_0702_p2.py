@@ -2121,7 +2121,7 @@ def regression_0706_suite() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# G: migration 0046 as the SQL it renders (alembic --sql, offline: no server needed). Every
+# G: migration 0047 as the SQL it renders (alembic --sql, offline: no server needed). Every
 #    statement equals the reviewed text; Law 18 is restated independently below.
 # ---------------------------------------------------------------------------------------------
 
@@ -2153,7 +2153,7 @@ EXPECTED_UP: tuple[str, ...] = (
     "ALTER TABLE worker_hardware_profiles ENABLE ROW LEVEL SECURITY;",
     "ALTER TABLE worker_hardware_profiles FORCE ROW LEVEL SECURITY;",
     "CREATE POLICY tenant_isolation ON worker_hardware_profiles FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
-    "UPDATE alembic_version SET version_num='0046_auto_config_inputs' WHERE alembic_version.version_num = '0045_dataset_mappings_p7';",
+    "UPDATE alembic_version SET version_num='0047_auto_config_inputs' WHERE alembic_version.version_num = '0046_review_exports';",
 )
 
 EXPECTED_DOWN: tuple[str, ...] = (
@@ -2178,7 +2178,7 @@ EXPECTED_DOWN: tuple[str, ...] = (
     "DROP TABLE auto_token_statistics;",
     "DROP INDEX ix_auto_model_facts_organization_id;",
     "DROP TABLE auto_model_facts;",
-    "UPDATE alembic_version SET version_num='0045_dataset_mappings_p7' WHERE alembic_version.version_num = '0046_auto_config_inputs';",
+    "UPDATE alembic_version SET version_num='0046_review_exports' WHERE alembic_version.version_num = '0047_auto_config_inputs';",
 )
 
 
@@ -2198,7 +2198,7 @@ def _rendered(action: str, revisions: str) -> list[str]:
 
 
 def migration_suite() -> None:
-    up = _rendered("upgrade", "0045_dataset_mappings_p7:0046_auto_config_inputs")
+    up = _rendered("upgrade", "0046_review_exports:0047_auto_config_inputs")
     check(
         "G",
         f"upgrade renders exactly the reviewed statements ({len(up)})",
@@ -2208,7 +2208,7 @@ def migration_suite() -> None:
         if want != got:
             check("G", f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False)
             break
-    down = _rendered("downgrade", "0046_auto_config_inputs:0045_dataset_mappings_p7")
+    down = _rendered("downgrade", "0047_auto_config_inputs:0046_review_exports")
     check(
         "G",
         f"downgrade renders exactly the reviewed statements ({len(down)})",
@@ -2236,8 +2236,8 @@ def migration_suite() -> None:
     )
     check(
         "G",
-        "the chain is 0045_dataset_mappings_p7 -> 0046",
-        "'0046_auto_config_inputs' WHERE alembic_version.version_num = '0045_dataset_mappings_p7'"
+        "the chain is 0046_review_exports -> 0047",
+        "'0047_auto_config_inputs' WHERE alembic_version.version_num = '0046_review_exports'"
         in up[-1],
     )
 
@@ -2304,14 +2304,14 @@ def wiring_suite() -> None:
     )
     check(
         "W",
-        f"data_exposure_check (CI flags) passes with migration 0046 ({exposure.stdout[-300:]})",
+        f"data_exposure_check (CI flags) passes with migration 0047 ({exposure.stdout[-300:]})",
         exposure.returncode == 0,
     )
-    migration = (ROOT / "apps/api/alembic/versions/0046_auto_config_inputs.py").read_text()
+    migration = (ROOT / "apps/api/alembic/versions/0047_auto_config_inputs.py").read_text()
     check(
         "W",
-        "the migration chains on 0045_dataset_mappings_p7 and forces RLS with a tenant policy on all three tables",
-        'down_revision = "0045_dataset_mappings_p7"' in migration
+        "the migration chains on 0046_review_exports and forces RLS with a tenant policy on all three tables",
+        'down_revision = "0046_review_exports"' in migration
         and "FORCE ROW LEVEL SECURITY" in migration
         and "USING (organization_id = {_TENANT})" in migration
         and migration.count("FORCE ROW LEVEL SECURITY") == 3,

@@ -959,7 +959,7 @@ jobs:
         run: uv run python3 tests/integration/test_audit_event_writer.py
 
   auto-config-inputs-integration:
-    # FTF-0702-P2: migration 0046 (auto_model_facts, auto_token_statistics, worker_hardware_profiles)
+    # FTF-0702-P2: migration 0047 (auto_model_facts, auto_token_statistics, worker_hardware_profiles)
     # on real Postgres -- RLS forced, SELECT + INSERT only, insert guards and immutability; the
     # worker records model facts from a verified base artifact, the FTF-0510 token report of a
     # locked manifest and (the real validate-environment entry) its BLOCKED profile; the live

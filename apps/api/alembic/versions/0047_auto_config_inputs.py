@@ -20,8 +20,8 @@ All three: `sovra_app` has SELECT and INSERT only (no UPDATE, no DELETE), and a 
 UPDATE and DELETE for every role, so a recorded input is immutable. ENABLE + FORCE row-level
 security with the `tenant_isolation` policy every prior migration uses (Section 65.1).
 
-Revision ID: 0046_auto_config_inputs
-Revises: 0045_dataset_mappings_p7
+Revision ID: 0047_auto_config_inputs
+Revises: 0046_review_exports
 Create Date: 2026-12-01
 """
 
@@ -34,8 +34,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0046_auto_config_inputs"
-down_revision = "0045_dataset_mappings_p7"
+revision = "0047_auto_config_inputs"
+down_revision = "0046_review_exports"
 branch_labels = None
 depends_on = None
 

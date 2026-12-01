@@ -4,7 +4,7 @@
 """FTF-0702-P2 real proof: the recorded AUTO inputs on a live PostgreSQL 16, through the REAL
 `create_app()` and the live FTF-0103A auth path, as the restricted `sovra_app` role.
 
-Migration 0046 runs (upgrade head, downgrade -1, upgrade head). Then:
+Migration 0047 runs (upgrade head, downgrade to 0046_review_exports by name, upgrade head). Then:
 
 - catalog: the three tables have row-level security ENABLED and FORCED, one non-allow-all
   `tenant_isolation` policy, SELECT + INSERT only for `sovra_app`, the insert guards and the
@@ -917,15 +917,36 @@ def section_faults(env: Any, fx: Any, foreign: Any, art: Artifact, state: dict[s
 def main() -> None:
     migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
+    # Downgrade by name, not "-1": later migrations will sit on top of 0047, and the round trip
+    # must still drop and restore this migration's tables (PR #1152 precedent).
+    owner = create_engine(migration_url)
+    for args in (["upgrade", "head"], ["downgrade", "0046_review_exports"], ["upgrade", "head"]):
         result = split_proof._alembic(args, migration_url)
         check(f"alembic {' '.join(args)}\n{result.stdout}\n{result.stderr}", result.returncode == 0)
         if result.returncode != 0:
             _finish()
-    heads = split_proof._alembic(["heads"], migration_url)
+        with owner.connect() as conn:
+            present = {
+                name
+                for (name,) in conn.execute(
+                    text(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename"
+                        " IN ('auto_model_facts', 'auto_token_statistics',"
+                        " 'worker_hardware_profiles')"
+                    )
+                )
+            }
+        expected = 0 if args[0] == "downgrade" else 3
+        check(
+            f"after alembic {' '.join(args)}: {expected} of the 0047 tables ({sorted(present)})",
+            len(present) == expected,
+        )
+    owner.dispose()
+    heads = split_proof._alembic(["heads"], migration_url).stdout
+    history = split_proof._alembic(["history"], migration_url).stdout
     check(
-        f"exactly one Alembic head: {heads.stdout!r}",
-        heads.stdout.count("(head)") == 1 and "0046_auto_config_inputs" in heads.stdout,
+        f"exactly one Alembic head, with 0047 on its chain ({heads!r})",
+        heads.count("(head)") == 1 and "0046_review_exports -> 0047_auto_config_inputs" in history,
     )
 
     env = split_proof.Env()

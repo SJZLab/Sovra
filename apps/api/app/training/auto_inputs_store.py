@@ -3,7 +3,7 @@
 The FTF-0702 rule engine needs three inputs the API cannot compute itself (Section 70.2 keeps GPU
 access and the base-artifact bytes in the training worker). The training worker records them here,
 through the same tenant-scoped app-role database path its device lease uses (FTF-0803-P2); the
-tables, guards and grants are migration 0046.
+tables, guards and grants are migration 0047.
 
 - `record_model_facts`: the `model_facts.v1` facts the worker derived from the verified base
   artifact (`workers/training/auto_input_derivation.py`). The artifact must be the caller's own,
