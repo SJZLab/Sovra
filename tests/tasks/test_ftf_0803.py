@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index"
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,method-assign,misc"
 """FTF-0803-P1 negative-test proof: the local_nvidia ComputeProvider, its phase-08 contract and the
 isolation of GPU control from the web/API (no GPU, database or network required).
 

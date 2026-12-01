@@ -154,7 +154,7 @@ def _device_lease(
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     result = args.lease_run(provider, args)
-    print(json.dumps(result.to_dict(), sort_keys=True))  # type: ignore[attr-defined]
+    print(json.dumps(result.to_dict(), sort_keys=True))
     ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
     return EXIT_SUPPORTED if ok else EXIT_BLOCKED
 
