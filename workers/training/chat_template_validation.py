@@ -239,7 +239,11 @@ def _template_messages(
         if not set(message) <= _MESSAGE_KEYS[role] or "content" not in message:
             raise _fail("conversation_invalid", "message_fields_unexpected")
         item: dict[str, object] = {"role": role, "content": _text_of(message["content"])}
-        if role == "assistant" and "tool_calls" not in message and not str(item["content"]).strip():
+        if (
+            item["role"] == "assistant"
+            and "tool_calls" not in message
+            and not str(item["content"]).split()
+        ):
             # It would train only on the end-of-turn token.
             raise _fail("assistant_turn_empty", "assistant_turn_has_no_content_or_tool_call")
         if "name" in message:
@@ -466,9 +470,10 @@ class ChatRenderer:
                 raise _fail("mask_covers_non_assistant", "assistant_span_starts_in_other_turn")
             if not upto.startswith(prompt):
                 raise _fail("train_inference_mismatch", "generation_prompt_differs_from_training")
-            content = str(messages[k]["content"]).strip()
-            header = upto[len(prompt) :].split(content, 1)[0] if content else ""
-            if prompt == before and content in upto[len(prompt) :] and header.strip():
+            words = str(messages[k]["content"]).split()
+            answer = upto[len(prompt) :]
+            header = answer.split(words[0], 1)[0] if words and words[0] in answer else ""
+            if prompt == before and header.split():
                 # The template ignores `add_generation_prompt`: the serving prompt lacks the
                 # assistant header the trainer sees (and supervises) before the answer.
                 raise _fail("generation_prompt_ignored", "inference_prompt_lacks_assistant_header")
@@ -491,27 +496,25 @@ class ChatRenderer:
                 raise _fail("train_inference_mismatch", "prompt_token_ids_differ_from_training")
 
         mask = [0] * len(ids)
+        members: list[list[int]] = []
         for _k, start, end in spans:
-            supervised = 0
+            supervised: list[int] = []
             for j, (s, e) in enumerate(offsets):
                 if s < start < e or s < end < e:
                     raise _fail("mask_boundary_unaligned", "token_straddles_assistant_boundary")
                 if start <= s and e <= end:
                     mask[j] = 1
-                    supervised += 1
-            if supervised == 0:
+                    supervised.append(j)
+            if not supervised:
                 raise _fail("assistant_mask_empty", "assistant_turn_has_no_supervised_token")
+            members.append(supervised)
 
         self._check_rendered(full, messages, tools, spans)
 
-        for _k, start, end in spans:
+        for supervised in members:
             # The turn must teach the model to stop: its last non-blank supervised token is an
             # end-of-turn control token (EOS, `<|im_end|>`, ...), not plain text.
-            last = [
-                ids[j]
-                for j, (s, e) in enumerate(offsets)
-                if start <= s and e <= end and full[s:e].strip()
-            ]
+            last = [ids[j] for j in supervised if full[offsets[j][0] : offsets[j][1]].split()]
             if not last or last[-1] not in self._special_ids:
                 raise _fail("assistant_end_not_supervised", "assistant_turn_has_no_end_token")
 
