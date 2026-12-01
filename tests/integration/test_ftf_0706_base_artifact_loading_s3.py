@@ -242,6 +242,7 @@ class Live:
                 connection=connection or self.connection(bucket),
                 workspace_root=root,
                 mount_datasets=mount_datasets,
+                training_conversations=fx.training_conversations,
                 policy=self.policy,
             )
         except bal.BaseArtifactLoadError as exc:
@@ -348,6 +349,19 @@ def run_suite(live: Live) -> None:
         live.prepare(b, art, config=cfg),
         "digest_mismatch",
     )
+
+    for marker_key in ("model.safetensors", bal.MANIFEST_NAME):
+        b, p, art, _ = live.publish(files)
+        marker = live.client.delete_object(b, p + marker_key)
+        check(
+            f"setup: a real delete marker was written on {marker_key}",
+            marker["delete_marker"] == "true",
+        )
+        expect_refused(
+            f"delete marker on {marker_key} (latest version is not an object)",
+            live.prepare(b, art),
+            "artifact_file_missing",
+        )
 
     b, _, art, _ = live.publish(files)
     wrong = live.connection(

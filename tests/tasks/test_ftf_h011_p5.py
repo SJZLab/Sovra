@@ -1044,6 +1044,75 @@ def test_round_2_mutation_pins() -> None:
     check("R2-6", "a plain mapping has no group key", ic.grouped_row_key(plain, ["q", "a"]) is None)
 
 
+def test_round_3_pins() -> None:
+    # L2 round-3 finding: a SHORT first row of a non-adjacent group (its key is readable) is
+    # attributed to its own group, so the rest of C later fails the import instead of being
+    # accepted without its first turn. Also the invalid_order_key variant (round-2 advisory).
+    for order_type, a, b, c in (
+        ("int", "1", "2", "3"),
+        ("rfc3339", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"),
+    ):
+        for label, first_of_c in (
+            ("short row", ["C", a, "u"]),
+            ("invalid_order_key", ["C", "not-an-order", "u", "q1"]),
+        ):
+            rows = [
+                ["A", a, "u", "q1"],
+                ["A", b, "a", "r1"],
+                first_of_c,
+                ["B", a, "u", "q"],
+                ["B", b, "a", "r"],
+                ["C", b, "u", "q2"],
+                ["C", c, "a", "r2"],
+            ]
+            report, _ = run_csv(csv_bytes(rows), grouped(order_type))
+            check(
+                "R3-1" if label == "short row" else "R3-2",
+                f"{order_type}: a {label} first row of non-adjacent C fails the import "
+                f"({report.state}/{report.failure_code})",
+                (report.state, report.failure_code) == ("failed", "non_contiguous_group"),
+            )
+            # adjacent: the failed first row quarantines C only, A is kept
+            rows = [
+                ["A", a, "u", "q1"],
+                ["A", b, "a", "r1"],
+                first_of_c,
+                ["C", b, "u", "q2"],
+                ["C", c, "a", "r2"],
+            ]
+            report, accepted = run_csv(csv_bytes(rows), grouped(order_type))
+            got = sorted(rejections(report))
+            code = "column_count_mismatch" if label == "short row" else "invalid_order_key"
+            check(
+                "R3-3" if label == "short row" else "R3-4",
+                f"{order_type}: an adjacent {label} first row quarantines C, keeps A ({got})",
+                report.state != "failed"
+                and got == sorted([("line:4", code), ("line:4", "incomplete_group")])
+                and [texts(x) for x in accepted] == [[("user", "q1"), ("assistant", "r1")]],
+            )
+    # a short row whose key cannot be read still poisons both neighbouring groups
+    rows = [
+        ["c1", "1", "u", "q"],
+        ["c1", "2", "a", "r"],
+        ["", "3"],
+        ["c2", "1", "u", "q"],
+        ["c2", "2", "a", "r"],
+    ]
+    report, accepted = run_csv(csv_bytes(rows), grouped())
+    got = sorted(rejections(report))
+    check(
+        "R3-5",
+        f"a short row with no readable key poisons both neighbours ({got})",
+        got
+        == [
+            ("line:2", "incomplete_group"),
+            ("line:4", "column_count_mismatch"),
+            ("line:5", "incomplete_group"),
+        ]
+        and not accepted,
+    )
+
+
 def main() -> int:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

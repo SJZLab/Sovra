@@ -1694,7 +1694,14 @@ def contract_suite(m: Any) -> None:
     base = valid_body()
     res = m.resolve_training_config(m.parse_training_config_request(base), make_facts(m))
     check("H5", "resolved server keys byte-equal", set(res.doc["server"]) == server_keys)
-    check("H5", "resolved top-level keys", set(res.doc) == set(resolved["properties"]))
+    # FTF-0702 lifted the AUTO narrowing: `auto_resolution` is the AUTO-only, optional key; an
+    # ADVANCED resolution has every other key and never that one.
+    check(
+        "H5",
+        "resolved top-level keys",
+        set(res.doc) == set(resolved["properties"]) - {"auto_resolution"}
+        and "auto_resolution" not in resolved["required"],
+    )
     check(
         "H5",
         "resolved doc validates against the schema",
@@ -2319,7 +2326,8 @@ FAULTS: list[tuple[str, str, str]] = [
         '    if template["packing"] is not False:\n        raise _fail("packing_not_qualified")\n',
         "",
     ),
-    ("seed-default", "DEFAULT_SEED: Final = 3407", "DEFAULT_SEED: Final = 42"),
+    # FTF-0702: the value 3407 now lives in the one versioned rule table; the fault is the same.
+    ("seed-default", 'DEFAULT_SEED: Final = RULE_TABLE["seed"]', "DEFAULT_SEED: Final = 42"),
     (
         "seed-not-stored",
         'DEFAULT_SEED if "seed" not in hyper else',
@@ -3194,8 +3202,8 @@ def resolved_schema_suite(m: Any) -> None:
         check("L2", f"resolved schema parity: {key}", value == twin)
     check(
         "L2",
-        "resolved doc has only the request keys plus server",
-        set(res["properties"]) == set(cfg["properties"]) | {"server"},
+        "resolved doc has only the request keys plus server (and FTF-0702's auto_resolution)",
+        set(res["properties"]) == set(cfg["properties"]) | {"server", "auto_resolution"},
     )
     r = m.resolve_training_config(m.parse_training_config_request(valid_body()), make_facts(m))
     srv = r.doc["server"]

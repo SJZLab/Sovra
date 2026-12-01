@@ -19,9 +19,10 @@ info:
 
     `x-compute-provider` below is the internal ComputeProvider interface
     (Section 18), listing only the operations that are really built, each with
-    the module that implements it. FTF-0803-P2 adds `provision`, `get_status`
-    and `terminate` (the durable exclusive device lease) under the same lock;
-    `estimate` belongs to FTF-0806 and `get_cost` to FTF-0807, and each extends
+    the module that implements it. `validate` is FTF-0803-P1; `provision`,
+    `get_status` and `terminate` (the durable exclusive device lease, migration
+    0044) are FTF-0803-P2. `estimate` is FTF-0806 (a typed estimate, `kind:
+    estimate`, never a settlement); `get_cost` belongs to FTF-0807 and extends
     this file when it is built. The result shapes are in
     `08-domain.schema.json`; `tests/tasks/test_ftf_0803.py` byte-compares this
     file and the schema with the module constants and validates real provider
@@ -33,11 +34,33 @@ x-compute-provider:
       module: workers/training/local_nvidia_provider.py
       class: LocalNvidiaProvider
       worker_entry: python -m workers.training compute-inventory
+      lease_worker_entry: python -m workers.training device-lease
+      estimate_worker_entry: python -m workers.training compute-estimate
+      estimate_module: workers/training/compute_estimation.py
+      lease_store: apps/api/app/compute/device_lease_store.py
+      lease_table: compute_device_leases
       approved_roots_env: SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS
   operations:
     validate:
-      signature: async def validate(self) -> ProviderValidation
+      signature: 'async def validate(self) -> ProviderValidation'
       result: '#/components/schemas/ProviderValidation'
+      owner: FTF-0803
+    estimate:
+      signature: 'async def estimate(self, request: EstimateRequest) -> ComputeEstimate | BlockedEstimate'
+      result: '#/components/schemas/EstimateResult'
+      owner: FTF-0806
+    provision:
+      signature: 'async def provision(self, request: ComputeRequest) -> ProvisionResult'
+      request: '#/components/schemas/ComputeRequest'
+      result: '#/components/schemas/ProvisionResult'
+      owner: FTF-0803
+    get_status:
+      signature: 'async def get_status(self, lease_id: str) -> ComputeStatus | LeaseRefused'
+      result: '#/components/schemas/StatusResult'
+      owner: FTF-0803
+    terminate:
+      signature: 'async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused'
+      result: '#/components/schemas/TerminateResult'
       owner: FTF-0803
 components:
   schemas:
@@ -47,3 +70,25 @@ components:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeInventory'
     ProviderBlocked:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/ProviderBlocked'
+    ComputeRequest:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeRequest'
+    ComputeLease:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeLease'
+    ComputeStatus:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeStatus'
+    TerminationResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/TerminationResult'
+    LeaseRefused:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/LeaseRefused'
+    ProvisionResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProvisionResult'
+    StatusResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/StatusResult'
+    TerminateResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/TerminateResult'
+    ComputeEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeEstimate'
+    BlockedEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/BlockedEstimate'
+    EstimateResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'

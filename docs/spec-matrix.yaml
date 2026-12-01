@@ -9077,10 +9077,10 @@ FTF-0602:
   proving_symbol: EvaluationCaseEditorImport
   proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: ''
+  evidence_hash: 8d1555229719969d3240fd25af421302c0d6a9ea
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
@@ -9100,7 +9100,7 @@ FTF-0603:
     (journey suite-validation) mounts it. Real-Chromium UX evidence:
     apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
     docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: SuiteValidationLocking
   proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
@@ -9654,15 +9654,18 @@ FTF-0701:
   proving_symbol: build_training_experiment_router
   proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: AUTO config rule engine
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
+    PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
+    hardware profile and token statistics are recorded where the API can read them. PROVISIONAL; independent
+    L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: resolve_auto_training_config
+  proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
   certification_state: NONE
   criticality: MUST
@@ -9695,31 +9698,41 @@ FTF-0705:
     or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
     (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
     the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
-    when a GPU is present. PROVISIONAL; independent L2 pending.'
+    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
+    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
+    it is the first acceptance clause of the task (Law 2).'
   proof_state: L1-PROVEN
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Base artifact loading
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0306, FTF-0701
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 42fa013b4ec8d65af9ba1f4a52801634ba7505c7
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0306, FTF-0701.
+    PR #1112 (merge ec939d89): workers/training/base_artifact_loading.py, called by prepare_training_job
+    in workers/training/training_job_preparation.py before any dataset mount; real SeaweedFS proof
+    tests/integration/test_ftf_0706_base_artifact_loading_s3.py. Disclosed: prepare_training_job has no
+    caller yet (the signed job-spec receive and dispatcher are FTF-0801 / FTF-R003).
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2 (PR #1140, merge 42fa013b): the listing
+    must equal the manifest files plus the manifest, and the remote-code scan is recursive and case-folded.'
+  proof_state: L2-CERTIFIED
+  proving_symbol: load_base_artifact
+  proving_test: tests/tasks/test_ftf_0706.py
 FTF-0707:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Chat template validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
-    FTF-0706
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3c9341c3c739dc777cdacb22fa08939b7a93ec0d
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
+    FTF-0706. PR #1134 (merge 3c9341c3): workers/training/chat_template_validation.py, called by
+    prepare_training_job after the verified base load and before mount_datasets.
+    PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: validate_chat_template
+  proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
   certification_state: NONE
   criticality: MUST
@@ -9884,16 +9897,19 @@ FTF-0802:
   proving_symbol: ''
   proving_test: ''
 FTF-0803:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LocalNvidiaProvider
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
-    FTF-0403
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 904b8fbec3596126be4e84a9c6305b56e5d42e17
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
+    FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) CERTIFIED 2026-12-01; P2 (the
+    durable exclusive device lease, PR #1127, merge 904b8fbe) merged, in review. Lease expiry and reaping
+    belong to FTF-0802. BLOCKED_EXTERNAL: real inventory and lease on a real NVIDIA GPU (QUEUE.md Owner
+    actions 2026-12-01); the task stays PROVISIONAL and uncounted until that run.'
+  proof_state: L1-PROVEN
+  proving_symbol: LocalNvidiaProvider
+  proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
   certification_state: NONE
   criticality: MUST
@@ -10775,16 +10791,17 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
-    FTF-0908
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
+    FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
+    apps/api/app/services/zero_egress_qualification.py main. PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_qualification_report
+  proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
   certification_state: CERTIFIED
   criticality: MUST
@@ -14443,16 +14460,21 @@ FTF-R003:
   proving_symbol: ''
   proving_test: ''
 FTF-R004:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Integrate Inspect with actual target application and sealed evaluation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-11, CAP-19; scenarios=Q16, Q17, Q18, Q35; deps=FTF-R002,
-    FTF-0601, FTF-04A25, FTF-04A26, FTF-0210
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2f277396c75dc9a1bd831060c86623bcf710aa46
+  implementation_state: IMPLEMENTED
+  notes: 'kind=reuse_architecture; requirements=CAP-11, CAP-19; scenarios=Q16, Q17, Q18, Q35; deps=FTF-R002,
+    FTF-0601, FTF-04A25, FTF-04A26, FTF-0210. Child slices P1-P6 are each CERTIFIED (ledger 2026-11-28 and
+    2026-12-01; last merge 2f277396). The parent stays PROVISIONAL and uncounted: BLOCKED_EXTERNAL the real
+    model route and gateway-side enforcement (owner LiteLLM gateway key); BLOCKED_DEPENDENCY the sealed final
+    run (FTF-H020), statistics (FTF-H021, FTF-0618), the job runner, recorder wiring and raw-output references
+    (FTF-0614), the persistent ComponentVersionLock (FTF-R008, FTF-R009) and the Q35 journey (FTF-R010).
+    Dependents may start on this state.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_evaluation_run_router
+  proving_test: tests/tasks/test_ftf_r004_p5.py
 FTF-R005:
   certification_state: CERTIFIED
   criticality: MUST

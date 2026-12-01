@@ -15,7 +15,7 @@ Grouped, label-mapped and XLSX mappings are stored, previewed and approved throu
 - ROLES: the raw role values of a grouped source are observed from its role column.
 - CRIT: the grouped critical checks (`user` and `assistant` targets; no `tool` target).
 - FIT: a grouped mapping runs on CSV only; an XLSX mapping must name its worksheet.
-- MIG: migration 0042 chains on 0041_evaluation_runs, admits xlsx, and wraps both new CHECKs in COALESCE(..., false).
+- MIG: migration 0045 chains on 0044_compute_device_leases, admits xlsx, and wraps both new CHECKs in COALESCE(..., false).
 - CON: the 05 contract carries the grouped shape, `label_enum_map`, `raw_rows` (not required) and the
   `mapping-worksheets` path; the routes serialize `raw_rows` and the worksheet listing.
 - SHEETS: the worksheet listing refuses a non-XLSX dataset before any byte is read.
@@ -102,7 +102,7 @@ SOURCE = (
     + "B,2,a,r,English\n"
     + "D,1,u,q,English\n"  # D: no assistant turn -> incomplete_group
     + "E,1,u,q\n"  # a short row: column_count_mismatch, never seen by the mapping
-    + "F,1,u,q,English\n"  # F: three rows, accepted (after the poison it is quarantined)
+    + "F,1,u,q,English\n"  # F: accepted (a short row with a readable key poisons nothing else)
     + "F,2,a,r,English\n"
 )
 
@@ -123,10 +123,11 @@ def test_pairing() -> None:
         ("accepted", None, [("A", "1"), ("A", "2")]),
         ("rejected", "unmapped_role", []),
         ("accepted", None, [("B", "1"), ("B", "2")]),
-        # the short row is rejected at once, while D is still open (D closes when F starts)
-        ("rejected", "column_count_mismatch", []),
+        # FTF-H011-P5 r3: the short row's readable key E closes D first, then E's own rejection;
+        # F is not poisoned by it and is accepted.
         ("rejected", "incomplete_group", [("D", "1")]),
-        ("rejected", "incomplete_group", [("F", "1"), ("F", "2")]),
+        ("rejected", "column_count_mismatch", []),
+        ("accepted", None, [("F", "1"), ("F", "2")]),
     ]
     check("PAIR-1", f"every outcome carries exactly its group's rows: {shape}", shape == expected)
     rows = result.rows
@@ -145,7 +146,7 @@ def test_pairing() -> None:
     check(
         "PAIR-4",
         "a row the mapping never saw shows no row at all (never a neighbour's)",
-        rows[3].raw_row is None and rows[3].raw_rows is None,
+        rows[4].raw_row is None and rows[4].raw_rows is None,
     )
     check(
         "PAIR-5",
@@ -305,11 +306,11 @@ def test_fit() -> None:
 
 
 def test_migration() -> None:
-    src = (ROOT / "apps/api/alembic/versions/0042_dataset_mappings_p7.py").read_text()
+    src = (ROOT / "apps/api/alembic/versions/0045_dataset_mappings_p7.py").read_text()
     check(
         "MIG-1",
-        "0042 chains on 0041_evaluation_runs",
-        'down_revision = "0041_evaluation_runs"' in src,
+        "0045 chains on 0044_compute_device_leases",
+        'down_revision = "0044_compute_device_leases"' in src,
     )
     check(
         "MIG-2",
@@ -693,8 +694,8 @@ def test_migration_offline_sql() -> None:
         )
         return ran.stdout if ran.returncode == 0 else f"FAILED {ran.stderr[-300:]}"
 
-    up = sql("0041_evaluation_runs:0042_dataset_mappings_p7")
-    down = sql("0042_dataset_mappings_p7:0041_evaluation_runs", "downgrade")
+    up = sql("0044_compute_device_leases:0045_dataset_mappings_p7")
+    down = sql("0045_dataset_mappings_p7:0044_compute_device_leases", "downgrade")
     check(
         "MIG-5",
         f"upgrade drops and re-adds the importer CHECK with xlsx ({up[-400:]})",
@@ -711,6 +712,24 @@ def test_migration_offline_sql() -> None:
         and "DROP CONSTRAINT ck_dataset_mappings_xlsx_sheet" in down
         and "DROP CONSTRAINT ck_dataset_mappings_grouped_csv" in down,
     )
+
+
+def test_untapped_row_inside_an_open_group_shows_no_row() -> None:
+    """A short row and a NUL row of the group still open: each rejection shows no row (the mapping
+    never saw it), never the open group's buffered row; the group then carries only its own rows."""
+    for label, bad in (("short", "A,2,a\n"), ("nul", "A,2,a,r\x00,English\n")):
+        data = HEAD + "A,1,u,q,English\n" + bad + "B,1,u,q,English\nB,2,a,r,English\n"
+        result = preview(data.encode(), grouped_doc())
+        shape = [(r.outcome, r.code, r.raw_row is None, raw_turns(r)) for r in result.rows]
+        check(
+            "PAIR-18",
+            f"{label}: the untapped rejection shows nothing; A keeps its own row ({shape})",
+            len(shape) == 3
+            and shape[0][2] is True
+            and shape[0][3] == []
+            and shape[1] == ("rejected", "incomplete_group", False, [("A", "1")])
+            and shape[2] == ("accepted", None, False, [("B", "1"), ("B", "2")]),
+        )
 
 
 def main() -> int:

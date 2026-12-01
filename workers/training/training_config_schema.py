@@ -32,6 +32,8 @@ from decimal import Context, Decimal
 from types import MappingProxyType
 from typing import Any, Final
 
+from workers.training.auto_config_rule_table import RULE_TABLE
+
 __all__ = [
     "DEFAULT_SEED",
     "ENABLED_METHODS",
@@ -57,7 +59,8 @@ __all__ = [
 ]
 
 SCHEMA_VERSION: Final = "training_config.v1"
-DEFAULT_SEED: Final = 3407
+# Section 15.5; the one versioned rule table (FTF-0702) owns every training-setting default.
+DEFAULT_SEED: Final = RULE_TABLE["seed"]
 MODES: Final = ("advanced", "auto")
 METHODS: Final = ("lora", "qlora", "full_sft", "seq_cls_lora")
 ENABLED_METHODS: Final = ("lora", "qlora")
@@ -156,6 +159,20 @@ ERROR_CODES: Final = MappingProxyType(
                 "budget_currency_mismatch",
                 "budget_limit_exceeds_policy",
                 "idempotency_key_reused",
+                # FTF-0702 AUTO refusals: a missing, blocked or stale input, or a dataset the
+                # versioned rules cannot configure without a user decision. Never a guess.
+                "auto_model_facts_unavailable",
+                "auto_model_family_unsupported",
+                "auto_hardware_profile_unavailable",
+                "auto_hardware_profile_blocked",
+                "auto_token_statistics_unavailable",
+                "auto_token_statistics_stale",
+                "auto_dataset_too_small",
+                "auto_sequence_length_unsupported",
+                "auto_sequence_length_decision_required",
+                "auto_no_supported_method",
+                "auto_insufficient_gpu_memory",
+                "auto_oom_retry_exhausted",
                 # Server-built facts failed validation: refused, never resolved or crashed.
                 "invalid_facts",
             ),
