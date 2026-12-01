@@ -500,6 +500,13 @@ def _refused(operation: str, code: str) -> LeaseRefused:
     )
 
 
+# A stored lease state is exactly one of the two; anything else is a store fault (KeyError).
+_LEASE_STATE: dict[str, Literal["active", "released"]] = {
+    "active": "active",
+    "released": "released",
+}
+
+
 def _lease_uuid(lease_id: object) -> uuid.UUID | None:
     if not isinstance(lease_id, str) or len(lease_id) != 36:
         return None
@@ -636,7 +643,7 @@ class LocalNvidiaProvider:
             status="STATUS",
             lease_id=row.lease_id,
             holder_ref=row.holder_ref,
-            state="released" if row.state == "released" else "active",
+            state=_LEASE_STATE[row.state],
             device_index=row.device_index,
             device_uuid=row.device_uuid,
             fencing_epoch=row.fencing_epoch,

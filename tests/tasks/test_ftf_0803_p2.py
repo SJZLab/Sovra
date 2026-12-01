@@ -30,6 +30,10 @@ K  `SqlLeaseStore`: rows map to the provider's `LeaseRow` field for field, the s
    become `LeaseStoreRefused` with the same code, a database fault propagates, `from_environment`
    refuses a missing URL and builds the engine with the pool reset guard.
 
+N  boundaries and variants: error codes are exact (no case / whitespace tolerance), request bounds are
+   inclusive at their edge, holders are exact strings, a replay attempts no write, constraint names
+   are matched exactly, release validates its id, the binding and the worker entry carry the
+   request id and organization.
 M  migration 0043 as the SQL `alembic --sql` renders (offline): every statement equals the reviewed
    text, the chain is 0041 -> 0043, and Law 18 is restated independently (RLS enabled + forced, a
    tenant policy, no allow-all, no DELETE / TRUNCATE grant, UPDATE only on the lifecycle columns).
@@ -112,8 +116,10 @@ class PgLikeSession(Session):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.rivals: list[Any] = []
+        self.savepoints = 0
 
     def begin_nested(self):
+        self.savepoints += 1
         if self.rivals:
             rival = self.rivals.pop(0)
             if rival is not None:
@@ -1094,6 +1100,192 @@ def part_m_migration() -> None:
     )
 
 
+def part_n_boundaries_and_variants() -> None:
+    # error codes are exact: no case or whitespace tolerance
+    for variant in (
+        "DEVICE_BUSY",
+        " device_busy",
+        "device_busy ",
+        "Device_Busy",
+        "device_busy\n",
+        "",
+    ):
+        check(
+            "N1",
+            f"DeviceLeaseError refuses the code variant {variant!r}",
+            _raises(ValueError, lambda v=variant: store.DeviceLeaseError(v)),
+        )
+        check(
+            "N1",
+            f"LeaseStoreRefused refuses the code variant {variant!r}",
+            _raises(ValueError, lambda v=variant: lp.LeaseStoreRefused(v)),
+        )
+    for code in store.ERROR_CODES:
+        check("N1", f"DeviceLeaseError accepts {code}", store.DeviceLeaseError(code).code == code)
+    for code in lp.LEASE_REFUSAL_CODES:
+        check("N1", f"LeaseStoreRefused accepts {code}", lp.LeaseStoreRefused(code).code == code)
+
+    with sqlite_world() as w:
+        # request bounds are inclusive at their edge
+        top = 2**50
+        got = code_of(lambda: w.acquire(w.ctx1, "n1", top, cands((0, "GPU-n-0001", top, top))))
+        check("N2", f"a request of exactly 2**50 bytes is accepted (got {got})", got is None)
+        got = code_of(
+            lambda: w.acquire(
+                w.ctx1,
+                "n2",
+                GIB,
+                tuple(cands((i, f"GPU-n-{i:04d}", GIB, GIB))[0] for i in range(64)),
+            )
+        )
+        check("N2", f"exactly 64 devices are accepted (got {got})", got is None)
+        got = code_of(lambda: w.acquire(w.ctx1, "n3", GIB, cands((0, "GPU-n-9001", GIB, 0))))
+        check(
+            "N2",
+            f"a device with 0 bytes free is a valid candidate (ineligible, not malformed) (got {got})",
+            got == "no_device_with_capacity",
+        )
+        got = code_of(lambda: w.acquire(w.ctx1, "n4", GIB, cands((0, "GPU-n-9002", GIB, GIB))))
+        check(
+            "N2",
+            f"a device whose total == free == the request is eligible (got {got})",
+            got is None,
+        )
+        # holders are exact strings: case matters, nothing is normalized
+        three = cands(
+            (0, "GPU-n-9003", GIB, GIB), (1, "GPU-n-9004", GIB, GIB), (2, "GPU-n-9005", GIB, GIB)
+        )
+        a = w.acquire(w.ctx1, "Job-X", GIB, three)
+        b = w.acquire(w.ctx1, "job-x", GIB, three)
+        check(
+            "N3",
+            "Job-X and job-x are different holders (the second is not a replay)",
+            a.replayed is False and b.replayed is False and a.lease.id != b.lease.id,
+        )
+        check(
+            "N3",
+            "and each replays only itself",
+            w.acquire(w.ctx1, "Job-X", GIB, ONE).lease.id == a.lease.id
+            and w.acquire(w.ctx1, "job-x", GIB, ONE).lease.id == b.lease.id,
+        )
+        # a replay is decided before any insert is attempted (no savepoint, no failed INSERT)
+        before = w.session.savepoints
+        again = w.acquire(w.ctx1, "Job-X", GIB, ONE)
+        check(
+            "N4",
+            "a replay opens no savepoint (no write is attempted)",
+            again.replayed is True and w.session.savepoints == before,
+        )
+        # the constraint name is matched exactly: variants are not the exclusivity indexes
+        original = PgLikeSession.flush
+        for variant in (
+            "UQ_COMPUTE_DEVICE_LEASES_ACTIVE_DEVICE",
+            " uq_compute_device_leases_active_device",
+            "uq_compute_device_leases_active_holder ",
+            "UQ_compute_device_leases_active_holder",
+        ):
+
+            def fail(self, objects=None, variant=variant):
+                if not _pending_lease(self):
+                    return original(self, objects)
+                raise IntegrityError("INSERT", {}, PgOrig(variant))
+
+            PgLikeSession.flush = fail
+            try:
+                got = code_of(lambda: w.acquire(w.ctx1, "n-var", GIB, ONE))
+            finally:
+                PgLikeSession.flush = original
+            check(
+                "N5",
+                f"constraint name {variant!r} is not an exclusivity index: the error propagates (got {got})",
+                got is not None and got.startswith("IntegrityError"),
+            )
+        # release validates its id like get does
+        for bad in ("x", None, 5, a.lease.id.hex, str(a.lease.id)):
+            check(
+                "N6",
+                f"release with a non-UUID {bad!r} is invalid_request",
+                code_of(lambda bad=bad: store.release_device_lease(w.session, w.ctx1, ACTOR, bad))
+                == "invalid_request",
+            )
+        check("N6", "and released nothing", all(r["state"] == "active" for r in w.rows()))
+
+    # binding details
+    check(
+        "N7",
+        "_iso's refusal names the problem",
+        _message(TypeError, lambda: binding._iso("2026-12-01"))
+        == "lease timestamp is not a datetime",
+    )
+    check(
+        "N7",
+        "_iso refuses None",
+        _message(TypeError, lambda: binding._iso(None)) == "lease timestamp is not a datetime",
+    )
+    built = binding.SqlLeaseStore(lambda: None, ORG1, request_id="req-n")
+    check(
+        "N8",
+        "the store keeps its request id for the audit actor",
+        built._actor.request_id == "req-n"
+        and built._actor.actor_id == "training-worker"
+        and built._actor.actor_type == "worker",
+    )
+    saved = binding.install_tenant_pool_reset_guard
+    binding.install_tenant_pool_reset_guard = lambda engine: None
+    try:
+        env_built = binding.SqlLeaseStore.from_environment(
+            {"SOVRA_DATABASE_URL": "sqlite://"}, ORG1, request_id="req-env"
+        )
+    finally:
+        binding.install_tenant_pool_reset_guard = saved
+    check(
+        "N8",
+        "from_environment passes the request id through",
+        env_built._actor.request_id == "req-env",
+    )
+
+    # the worker entry builds the durable store for the organization with a fresh request id
+    from workers.training import __main__ as entry
+
+    captured: list[tuple[Any, ...]] = []
+
+    def fake_from_environment(cls, env, organization_id, *, request_id):
+        captured.append((dict(env), organization_id, request_id))
+        return "store"
+
+    saved_fe = binding.SqlLeaseStore.from_environment
+    binding.SqlLeaseStore.from_environment = classmethod(fake_from_environment)
+    try:
+        got1 = entry._sql_lease_store({"X": "1"}, ORG2)
+        got2 = entry._sql_lease_store({"X": "1"}, ORG2)
+    finally:
+        binding.SqlLeaseStore.from_environment = saved_fe
+    check(
+        "N9",
+        "the entry hands the environment and organization to the store",
+        got1 == "store" and captured[0][:2] == ({"X": "1"}, ORG2) and got2 == "store",
+    )
+    check(
+        "N9",
+        "every call uses a fresh, labelled request id",
+        captured[0][2].startswith("device-lease-")
+        and captured[0][2] != captured[1][2]
+        and len(captured[0][2]) > len("device-lease-") + 8,
+    )
+    api_root = str(ROOT / "apps" / "api")
+    check("N9", "apps/api is importable for the lease commands", api_root in sys.path)
+
+
+def _message(kind: type[BaseException], fn: Any) -> str | None:
+    try:
+        fn()
+    except kind as exc:
+        return str(exc)
+    except BaseException as exc:  # noqa: BLE001
+        return f"other: {type(exc).__name__}"
+    return None
+
+
 def main() -> None:
     part_g_requests_and_happy_path()
     part_h_eligibility()
@@ -1101,6 +1293,7 @@ def main() -> None:
     part_j_get_and_release()
     part_k_binding()
     part_m_migration()
+    part_n_boundaries_and_variants()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

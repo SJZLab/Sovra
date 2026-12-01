@@ -92,24 +92,40 @@ def _parser() -> argparse.ArgumentParser:
     provision.add_argument("--min-free-storage-gb", type=int, required=True)
     provision.add_argument("--work-dir", default=None)
     provision.add_argument("--allow-development-host", action="store_true")
-    for name, text in (("status", "read a lease"), ("terminate", "release a lease")):
+    provision.set_defaults(lease_run=_lease_provision)
+    for name, text, run in (
+        ("status", "read a lease", _lease_status),
+        ("terminate", "release a lease", _lease_terminate),
+    ):
         op = lease_ops.add_parser(name, help=text)
         op.add_argument("--organization-id", required=True)
         op.add_argument("--lease-id", required=True)
+        op.set_defaults(lease_run=run)
     lease.set_defaults(handler=_device_lease)
     return parser
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
     """The durable store, built only for the lease commands: it needs `apps/api` importable."""
-    api_root = str(Path(__file__).resolve().parents[2] / "apps" / "api")
-    if api_root not in sys.path:
-        sys.path.insert(0, api_root)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
     from workers.training.device_lease_binding import SqlLeaseStore
 
     return SqlLeaseStore.from_environment(
         environ, organization_id, request_id=f"device-lease-{uuid.uuid4()}"
     )
+
+
+def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
+    return asyncio.run(provider.provision(request))
+
+
+def _lease_status(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_status(args.lease_id))
+
+
+def _lease_terminate(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.terminate(args.lease_id))
 
 
 def _device_lease(
@@ -118,36 +134,26 @@ def _device_lease(
     host: HostAccess | None,
     lease_store: LeaseStore | None = None,
 ) -> int:
+    probes_machine = args.lease_run is _lease_provision
     try:
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
             raise ValueError("organization id must be a canonical lowercase UUID")
         store = lease_store or _sql_lease_store(environ, organization_id)
-        is_provision = args.lease_command == "provision"
         provider = LocalNvidiaProvider(
             approved_paths=ApprovedLocalPaths.from_environment(environ),
-            work_dir=(args.work_dir if is_provision else None)
+            work_dir=(args.work_dir if probes_machine else None)
             or environ.get("SOVRA_TRAINING_WORK_DIR", ""),
-            min_free_storage_bytes=(args.min_free_storage_gb * GIB) if is_provision else 1,
-            object_store=probe_from_environment(environ) if is_provision else None,
-            allow_development_host=bool(is_provision and args.allow_development_host),
+            min_free_storage_bytes=(args.min_free_storage_gb * GIB) if probes_machine else 1,
+            object_store=probe_from_environment(environ) if probes_machine else None,
+            allow_development_host=probes_machine and args.allow_development_host,
             host=host,
             lease_store=store,
         )
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    result: object
-    if args.lease_command == "provision":
-        result = asyncio.run(
-            provider.provision(
-                ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
-            )
-        )
-    elif args.lease_command == "status":
-        result = asyncio.run(provider.get_status(args.lease_id))
-    else:
-        result = asyncio.run(provider.terminate(args.lease_id))
+    result = args.lease_run(provider, args)
     print(json.dumps(result.to_dict(), sort_keys=True))  # type: ignore[attr-defined]
     ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
     return EXIT_SUPPORTED if ok else EXIT_BLOCKED

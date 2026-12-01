@@ -1440,6 +1440,72 @@ def part_f_lease(tmp: Path) -> None:
         local["lease_worker_entry"] == "python -m workers.training device-lease",
     )
 
+    # F15 boundaries, an empty qualified list, and stored states are exact
+    store3 = FakeLeaseStore()
+    p3 = provider(str(work), (str(root),), host_for(real_work), lease_store=store3)
+    ok = p3.provision_now(lp.ComputeRequest("h" * 128, 1))
+    check(
+        "F15",
+        f"a 128-char holder and a 1-byte request are accepted (got {type(ok).__name__})",
+        isinstance(ok, lp.ComputeLease),
+    )
+    expect_lease_refused(
+        "F15", p3.provision_now(lp.ComputeRequest("h" * 129, 1)), "provision", "invalid_request"
+    )
+    inv = p3.validate_now()
+    none_qualified = lp.ComputeInventory(
+        **{
+            **{f: getattr(inv, f) for f in inv.__dataclass_fields__},
+            "devices": tuple(
+                lp.InventoryDevice(
+                    d.index,
+                    d.name,
+                    d.uuid,
+                    d.driver_version,
+                    d.memory_total_bytes,
+                    d.memory_free_bytes,
+                    d.compute_capability,
+                    False,
+                )
+                for d in inv.devices
+            ),
+        }
+    )
+    store3.calls.clear()
+    p3.validate_now = lambda: none_qualified
+    expect_lease_refused(
+        "F15",
+        p3.provision_now(lp.ComputeRequest("job-1", GIB)),
+        "provision",
+        "no_device_with_capacity",
+    )
+    check(
+        "F15", "an inventory with no qualified device never reaches the store", store3.calls == []
+    )
+    for bad_state in (
+        "Released",
+        " released",
+        "RELEASED",
+        "released ",
+        "active ",
+        "Active",
+        "",
+        "paused",
+    ):
+        store3.release_result = (
+            lease_row(state=bad_state, released_at="2026-12-01T11:00:00+00:00"),
+            False,
+        )
+        expect_lease_refused(
+            f"F15.t{bad_state!r}", p3.terminate_now(LEASE_A), "terminate", "lease_not_found"
+        )
+        store3.get_result = lease_row(state=bad_state)
+        try:
+            p3.get_status_now(LEASE_A)
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", False)
+        except KeyError:
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", True)
+
     # F14 the worker entry
     from workers.training import __main__ as entry
 

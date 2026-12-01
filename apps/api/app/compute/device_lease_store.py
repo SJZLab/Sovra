@@ -16,9 +16,11 @@ organization's lease are the same `lease_not_found`.
   (same request) or is refused `holder_conflict` (different request): no second device is ever
   granted to the same holder.
 - `get_device_lease`: the lease, or `lease_not_found`.
-- `release_device_lease`: the one-way `active` -> `released` transition, by a conditional UPDATE
-  (the trigger in migration 0043 refuses every other change). Releasing a released lease is a
-  replay (`already_released`), never a second release time.
+- `release_device_lease`: the one-way `active` -> `released` transition, by ONE conditional UPDATE
+  that matches only an active lease of this organization (the trigger in migration 0043 refuses
+  every other change). Whatever it does not match (already released, released concurrently) is a
+  replay (`already_released`), never a second release time; an id that is not this organization's
+  is `lease_not_found`.
 
 Every refusal is a `DeviceLeaseError` whose text is its stable code only. A database error that is
 not an exclusivity or idempotency race propagates as itself (Law 17). Audit rows are content-free
@@ -67,8 +69,8 @@ _HOLDER_REF: Final = re.compile(r"[\x21-\x7e]{1,128}")
 _DEVICE_UUID: Final = re.compile(r"[\x21-\x7e]{1,64}")
 _MAX_CANDIDATES: Final = 64
 _MAX_VRAM_BYTES: Final = 2**50
-_DEVICE_CONSTRAINT: Final = "uq_compute_device_leases_active_device"
-_HOLDER_CONSTRAINT: Final = "uq_compute_device_leases_active_holder"
+_DEVICE_INDEXES: Final = frozenset({"uq_compute_device_leases_active_device"})
+_HOLDER_INDEXES: Final = frozenset({"uq_compute_device_leases_active_holder"})
 _RESOURCE: Final = "compute_device_lease"
 
 ERROR_CODES: Final[Mapping[str, str]] = {
@@ -190,10 +192,8 @@ def _check_request(
 def _find_active_for_holder(
     session: Session, context: TenantContext, holder_ref: str
 ) -> ComputeDeviceLease | None:
-    statement = select(ComputeDeviceLease).where(
-        ComputeDeviceLease.organization_id == context.organization_id,
-        ComputeDeviceLease.holder_ref == holder_ref,
-        ComputeDeviceLease.state == ACTIVE,
+    statement = select(ComputeDeviceLease).filter_by(
+        organization_id=context.organization_id, holder_ref=holder_ref, state=ACTIVE
     )
     found: ComputeDeviceLease | None = (
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
@@ -256,7 +256,7 @@ def acquire_device_lease(
                 session.flush()
         except IntegrityError as exc:
             name = _constraint(exc)
-            if name not in (_DEVICE_CONSTRAINT, _HOLDER_CONSTRAINT):
+            if name not in _DEVICE_INDEXES | _HOLDER_INDEXES:
                 raise
             # Two concurrent calls for one holder collide on the device index first (the loser
             # waits for the winner's commit, then fails). Whatever index fired, the holder may
@@ -264,7 +264,7 @@ def acquire_device_lease(
             raced = _find_active_for_holder(session, context, holder_ref)
             if raced is not None:
                 return _replay_or_conflict(raced, min_vram_bytes)
-            if name == _HOLDER_CONSTRAINT:
+            if name in _HOLDER_INDEXES:
                 raise
             continue
         write_audit_event(
@@ -306,23 +306,20 @@ def get_device_lease(
 def release_device_lease(
     session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
 ) -> ReleasedLease:
-    lease = get_device_lease(session, context, lease_id)
-    if lease.state == RELEASED:
-        return ReleasedLease(lease=lease, already_released=True)
+    if not isinstance(lease_id, uuid.UUID):
+        raise DeviceLeaseError("invalid_request")
+    # One conditional UPDATE decides who released it: only an active lease of this organization
+    # matches, so a second (or concurrent) release matches nothing and is a replay.
     statement = (
         update(ComputeDeviceLease)
-        .where(
-            ComputeDeviceLease.organization_id == context.organization_id,
-            ComputeDeviceLease.id == lease_id,
-            ComputeDeviceLease.state == ACTIVE,
-        )
+        .filter_by(organization_id=context.organization_id, id=lease_id, state=ACTIVE)
         .values(state=RELEASED, released_at=func.now())
         .execution_options(synchronize_session=False)
     )
     result = execute_tenant_scoped(session, context.organization_id, statement)
+    lease = get_device_lease(session, context, lease_id)
     session.refresh(lease)
     if result.rowcount != 1:
-        # Released by a concurrent caller between the read and the update: a replay.
         return ReleasedLease(lease=lease, already_released=True)
     write_audit_event(
         session,
