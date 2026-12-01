@@ -9668,15 +9668,21 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
+    PR #1119 (merge 3525b223): workers/training/nvidia_environment_validation.py, called by
+    workers/training/__main__.py. Proven here: the negative clause (no GPU, an incompatible driver report
+    or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
+    (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
+    the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
+    when a GPU is present. PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: validate_nvidia_environment
+  proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
   certification_state: NONE
   criticality: MUST
