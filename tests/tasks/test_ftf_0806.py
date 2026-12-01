@@ -415,6 +415,9 @@ def part_e() -> None:
         "model": est(model=model(parameter_count=PARAMS_7B + 1)),
         "count": est(train_record_count=1201),
         "throughput": est(throughput=throughput(tokens_per_second=2049)),
+        "throughput_device": est(throughput=throughput(device_name="Tesla T4")),
+        "throughput_source": est(throughput=throughput(source="another measured run")),
+        "throughput_measured_at": est(throughput=throughput(measured_at=NOW - timedelta(days=3))),
         "as_of": est(as_of=NOW + timedelta(seconds=1)),
         "no_model": est(model=None),
         "no_budget": est(budget=None),
@@ -575,6 +578,14 @@ def part_u() -> None:
         m2["status"] == "unknown"
         and m2["unknown_reason"] == "method_not_in_memory_rules"
         and m2["required_bytes"] is None,
+    )
+    doc["method"] = " LORA"
+    cased = schema.ResolvedTrainingConfig(doc=doc, config_sha256=schema.compute_config_sha256(doc))
+    m3 = est(config=cased).to_dict()["memory_fit"]
+    check(
+        "U10b",
+        "a method is matched exactly (no case or whitespace folding)",
+        m3["status"] == "unknown" and m3["unknown_reason"] == "method_not_in_memory_rules",
     )
     for tag, over, reason in (
         ("U11", {"throughput": None}, "throughput_unavailable"),
@@ -854,6 +865,11 @@ def part_p(tmp: Path) -> None:
         == "model_facts_mismatch",
     )
     check(
+        "P20b",
+        "the model artifact id is matched exactly (no case folding)",
+        blocked_code(est(model=model(artifact_id=ART.upper()))) == "model_facts_mismatch",
+    )
+    check(
         "P21",
         "every blocked code is a declared one",
         {blocked_code(x) for x in (est(rate_profile=None), est(model=model(artifact_id="x")))}
@@ -971,7 +987,13 @@ def _run_entry(
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = entry.main(argv, env, host, estimate_inputs=loader)
+        saved = entry._stored_inputs_loader
+        if loader is not None:
+            entry._stored_inputs_loader = lambda environ: loader
+        try:
+            code = entry.main(argv, env, host)
+        finally:
+            entry._stored_inputs_loader = saved
     return code, out.getvalue(), err.getvalue()
 
 
@@ -1129,6 +1151,16 @@ def part_w(tmp: Path) -> None:
             "W12",
             "a partial facts file is accepted (model unknown)",
             code == 0 and json.loads(out)["memory_fit"]["status"] == "unknown",
+        )
+        tiny = tmp / "tiny.json"
+        tiny.write_text(
+            json.dumps({"model": {**json.loads(facts.read_text())["model"], "parameter_count": 1}})
+        )
+        code, out, _ = _run_entry([*argv, "--declared-facts", str(tiny)], env, host, loader)
+        check(
+            "W12b",
+            "the smallest positive parameter count is accepted",
+            code == 0 and json.loads(out)["memory_fit"]["status"] == "fits",
         )
 
         def refusing(organization_id: Any, **ids: Any) -> Any:

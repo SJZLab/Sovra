@@ -327,10 +327,11 @@ def _expected_seconds(
 
 
 def _limit(
-    cost: EstimatedMoney, limit: Decimal | None, currency: str | None, missing: str
+    cost: EstimatedMoney, bound: tuple[Decimal, str] | None, missing: str
 ) -> dict[str, object]:
-    if limit is None or currency is None:
+    if bound is None:
         return {"status": "unknown", "limit": None, "unknown_reason": missing}
+    limit, currency = bound
     shown = {"amount": str(limit), "currency": currency}
     if currency != cost.currency:
         return {"status": "unknown", "limit": shown, "unknown_reason": "currency_mismatch"}
@@ -407,14 +408,12 @@ def estimate_compute(
         "policy_id": None if budget is None else budget.policy_id,
         "policy_headroom": _limit(
             cost_max,
-            None if budget is None else budget.total - budget.reserved,
-            None if budget is None else budget.currency,
+            None if budget is None else (budget.total - budget.reserved, budget.currency),
             "budget_policy_unavailable",
         ),
         "job_max_cost": _limit(
             cost_max,
-            Decimal(job_limit["max_cost"]),
-            job_limit["currency"],
+            (Decimal(job_limit["max_cost"]), job_limit["currency"]),
             "budget_policy_unavailable",
         ),
     }

@@ -254,7 +254,6 @@ def _compute_estimate(
     args: argparse.Namespace,
     environ: Mapping[str, str],
     host: HostAccess | None,
-    load: EstimateInputsLoader | None = None,
 ) -> int:
     try:
         organization_id = _canonical_uuid(args.organization_id)
@@ -272,7 +271,7 @@ def _compute_estimate(
             allow_development_host=args.allow_development_host,
             host=host,
         )
-        stored = (load or _stored_inputs_loader(environ))(organization_id, **ids)
+        stored = _stored_inputs_loader(environ)(organization_id, **ids)
     except (ValueError, TypeError, OSError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
@@ -316,7 +315,6 @@ def main(
     env: Mapping[str, str] | None = None,
     host: HostAccess | None = None,
     lease_store: LeaseStore | None = None,
-    estimate_inputs: EstimateInputsLoader | None = None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -326,8 +324,6 @@ def main(
     handler = getattr(args, "handler", None)
     if handler is _device_lease:
         return _device_lease(args, environ, host, lease_store)
-    if handler is _compute_estimate:
-        return _compute_estimate(args, environ, host, estimate_inputs)
     if handler is not None:
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
