@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,no-untyped-def,assignment,misc,return-value,list-item,unused-ignore,operator,call-overload"
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,no-untyped-def,assignment,misc,return-value,list-item,unused-ignore,operator,call-overload,func-returns-value"
 # ruff: noqa: E501
 """FTF-0702-P2 CPU proof: the AUTO inputs are derived from verified bytes and recorded, and the
 production provider is wired (the live PostgreSQL 16 proof is
