@@ -626,39 +626,85 @@ def part_c_contract(tmp: Path) -> None:
 # D: isolation of GPU control from web/API
 # --------------------------------------------------------------------------------------------
 
-# The third-party infrastructure images of FTF-0004; every other service is product code (the API,
-# a future web service, or anything renamed) and is held to the isolation rule.
-INFRA_SERVICES = ("postgres", "temporal", "s3")
-FORBIDDEN_KEYS = (
-    "privileged",
-    "cap_add",
-    "devices",
-    "device_cgroup_rules",
-    "security_opt",
-    "deploy",
-    "gpus",
-    "group_add",
-    "env_file",
-    "extends",
-    "volumes_from",
-    "cgroup_parent",
-    "sysctls",
-)
-HOST_NAMESPACE_KEYS = ("pid", "ipc", "network_mode", "userns_mode", "uts", "cgroup")
-# A product service may bind-mount only repository code, read from inside `apps/`.
-ALLOWED_BIND_DIR = "apps"
-# A literal, numeric, non-zero uid with an optional numeric, non-zero gid. Names, variables and
-# zero are refused: none of them can be shown not to be root from the file alone.
-_LITERAL_USER = re.compile(r"^([0-9]{1,10}):([0-9]{1,10})$")
-# Other compose files under infra/: separately named projects of pinned third-party images
-# (FTF-0004's Argilla stack). Any other compose file is an override or include and may not
-# define a service at all.
-THIRD_PARTY_STACKS: dict[str, tuple[str, set[str]]] = {
-    "docker/argilla/docker-compose.yml": (
+# Default-deny compose isolation (Control-plane ruling, round 3): every compose file in the
+# repository, every service it may define, every key a product service may use and every mount
+# it may have are enumerated below. Anything not listed is a violation, so no path arithmetic,
+# variable or relative form can slip through a pattern.
+MAIN_COMPOSE = "infra/docker/docker-compose.yml"
+ARGILLA_COMPOSE = "infra/docker/argilla/docker-compose.yml"
+# rel path -> (Compose project name, exact service set, product services in it)
+ALLOWED_COMPOSE_FILES: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
+    MAIN_COMPOSE: (
+        "sovra-local-stack",
+        frozenset({"postgres", "temporal", "s3", "api"}),
+        frozenset({"api"}),
+    ),
+    ARGILLA_COMPOSE: (
         "sovra-argilla",
-        {"opensearch", "redis", "argilla-postgres", "argilla-server", "argilla-worker"},
+        frozenset({"opensearch", "redis", "argilla-postgres", "argilla-server", "argilla-worker"}),
+        frozenset(),
     ),
 }
+PRODUCT_KEYS = frozenset(
+    {
+        "image",
+        "build",
+        "working_dir",
+        "user",
+        "volumes",
+        "command",
+        "environment",
+        "ports",
+        "depends_on",
+        "networks",
+        "healthcheck",
+        "restart",
+        "expose",
+    }
+)
+# service -> the only mounts it may have: (source, target, read_only). The raw form is the
+# literal written in the compose file; the resolved form is what `docker compose config` prints
+# (source made absolute against the repository).
+ALLOWED_MOUNTS_RAW: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    "api": (("../../apps/api", "/app/apps/api", True),),
+}
+ALLOWED_MOUNTS_RESOLVED: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    "api": (("apps/api", "/app/apps/api", True),),  # source relative to the repository root
+}
+# service -> its only allowed build {context, dockerfile}; no product service builds today.
+ALLOWED_BUILDS: dict[str, dict[str, str]] = {}
+_PRODUCT_USER = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
+# Keys no service may use, product or not: every service shares the product's network.
+INFRA_FORBIDDEN_KEYS = frozenset(
+    {
+        "privileged",
+        "cap_add",
+        "devices",
+        "security_opt",
+        "pid",
+        "ipc",
+        "network_mode",
+        "userns_mode",
+        "uts",
+        "cgroup",
+        "cgroup_parent",
+        "volumes_from",
+        "runtime",
+        "gpus",
+        "extends",
+    }
+)
+# Placeholder values ONLY so `docker compose config` can render the Argilla file, whose secrets
+# are required variables; nothing is started and the values never reach a service.
+RESOLVE_ENV = {
+    "ARGILLA_DB_PASSWORD": "resolved-config-check",
+    "ARGILLA_OWNER_API_KEY": "resolved-config-check",
+    "ARGILLA_AUTH_SECRET_KEY": "resolved-config-check",
+    "ARGILLA_OWNER_PASSWORD": "resolved-config-check",
+}
+_SKIP_PARTS = frozenset({"node_modules", ".git", ".venv", "__pycache__"})
+_COMPOSE_NAME = re.compile(r"compose.*\.ya?ml$")
+_TOP_LEVEL_COMPOSE_KEY = re.compile(r"(?m)^(services|include)\s*:")
 GPU_MODULES = (
     "local_nvidia_provider",
     "nvidia_environment_validation",
@@ -667,134 +713,165 @@ GPU_MODULES = (
 )
 
 
-def _user_violation(user: object) -> str | None:
-    if not isinstance(user, str | int) or isinstance(user, bool):
-        return f"runs as root (no literal user: {user!r})"
-    match = _LITERAL_USER.match(str(user))
-    if match is None:
-        return f"runs as root or unverifiable user {user!r}"
-    if int(match.group(1)) == 0 or int(match.group(2)) == 0:
-        return f"runs as root (uid/gid 0 in {user!r})"
-    return None
+def _present(svc: dict[str, Any]) -> dict[str, Any]:
+    """Keys with a value (`docker compose config` prints some keys as null)."""
+    return {k: v for k, v in svc.items() if v is not None}
 
 
-def _is_root(user: str) -> bool:
-    return _user_violation(user) is not None
-
-
-def _volume_violation(
-    volume: object, compose: dict[str, Any], compose_dir: Path, repo_root: Path
-) -> str | None:
-    """None only for a bind of repository code under apps/ or a plain named volume."""
-    text = volume if isinstance(volume, str) else json.dumps(volume)
-    if "$" in text:
-        return f"variable volume source {text}"
-    if "docker.sock" in text:
-        return f"host socket/system mount {text}"
-    if isinstance(volume, dict):
-        if volume.get("type") not in (None, "bind", "volume"):
-            return f"volume type {volume.get('type')!r} {text}"
-        source = str(volume.get("source", ""))
-    elif isinstance(volume, str):
-        source = volume.split(":")[0] if ":" in volume else ""
-    else:
-        return f"unreadable volume {text}"
-    if not source:
-        return None  # anonymous volume: container-local storage, no host path
-    if source.startswith(("/", ".", "~")):
-        if source.startswith("~"):
-            return f"host system mount {text}"
-        # realpath follows symlinks: a link under apps/ that points at the host is refused
-        resolved = Path(os.path.realpath(compose_dir / source))
-        allowed = os.path.realpath(repo_root / ALLOWED_BIND_DIR)
-        if os.path.commonpath([allowed, str(resolved)]) != allowed:
-            return f"host socket/system mount {text} (resolves to {resolved})"
+def _mount(volume: object) -> tuple[str, str, bool] | None:
+    """(source, target, read_only) of a bind mount written in short or long syntax; None for any
+    other shape, which therefore can never equal an allowed mount."""
+    if isinstance(volume, str):
+        parts = volume.split(":")
+        if len(parts) == 2:
+            return (parts[0], parts[1], False)
+        if len(parts) == 3 and parts[2] in ("ro", "rw"):
+            return (parts[0], parts[1], parts[2] == "ro")
         return None
-    named = (compose.get("volumes") or {}).get(source)
-    if isinstance(named, dict) and (
-        named.get("driver_opts") or named.get("driver") or named.get("external")
-    ):
-        return f"named volume {source} binds or imports host storage"
+    if isinstance(volume, dict):
+        keys = set(_present(volume))
+        if not keys <= {"type", "source", "target", "read_only", "bind"}:
+            return None
+        if volume.get("type") != "bind" or volume.get("bind") not in (None, {}):
+            return None
+        source, target = volume.get("source"), volume.get("target")
+        read_only = volume.get("read_only", False)
+        if isinstance(source, str) and isinstance(target, str) and type(read_only) is bool:
+            return (source, target, read_only)
     return None
 
 
-def compose_violations(
-    compose: dict[str, Any], compose_dir: Path | None = None, repo_root: Path = ROOT
+def _socket_or_host_docker(text: str) -> bool:
+    return "docker.sock" in text or "DOCKER_HOST" in text
+
+
+def service_violations(
+    name: str, svc: object, *, product: bool, resolved: bool, repo: Path
 ) -> list[str]:
-    """Every way a web/API (non-infrastructure) service could reach host Docker, GPU or root."""
-    base = compose_dir if compose_dir is not None else COMPOSE_PATH.parent
+    if not isinstance(svc, dict):
+        return [f"{name}: not a mapping"]
+    keys = _present(svc)
+    text = json.dumps(svc, sort_keys=True)
     found: list[str] = []
-    if "include" in compose:
-        found.append("compose: include pulls in services this checker cannot see")
-    services = compose.get("services") or {}
-    if "api" not in services:
-        found.append("no api service to check")
-    for name, svc in services.items():
-        if name in INFRA_SERVICES:
-            continue
-        if "$" in json.dumps(svc):
-            # Compose interpolates `${VAR:-default}` anywhere in a service; a product service's
-            # effective value must be readable from the file alone
-            found.append(f"{name}: variable interpolation in the service definition")
-        for volume in svc.get("volumes") or []:
-            problem = _volume_violation(volume, compose, base, repo_root)
-            if problem is not None:
-                found.append(f"{name}: {problem}")
-        for key in FORBIDDEN_KEYS:
-            if key in svc:
-                found.append(f"{name}: {key}")
-        for key in HOST_NAMESPACE_KEYS:
-            if str(svc.get(key, "")).startswith("host"):
-                found.append(f"{name}: {key} host")
-        if "runtime" in svc:
-            found.append(f"{name}: runtime {svc['runtime']}")
-        problem = _user_violation(svc.get("user"))
-        if problem is not None:
-            found.append(f"{name}: {problem}")
-        for kind in ("secrets", "configs"):
-            for ref in svc.get(kind) or []:
-                ref_name = ref.get("source") if isinstance(ref, dict) else ref
-                top = (compose.get(kind) or {}).get(ref_name)
-                if not isinstance(top, dict) or "file" in top:
-                    found.append(f"{name}: {kind} {ref_name!r} reads a host file")
-        env = svc.get("environment") or {}
-        pairs = env.items() if isinstance(env, dict) else (e.partition("=")[::2] for e in env)
-        for key, value in pairs:
-            if key == "DOCKER_HOST" or "docker.sock" in str(value):
-                found.append(f"{name}: DOCKER_HOST")
+    if _socket_or_host_docker(text):
+        found.append(f"{name}: names the Docker socket or DOCKER_HOST")
+    if not product:
+        found.extend(f"{name}: forbidden key {k}" for k in sorted(INFRA_FORBIDDEN_KEYS & set(keys)))
+        return found
+    if not resolved and "$" in text:
+        found.append(f"{name}: variable interpolation in the service definition")
+    found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - PRODUCT_KEYS))
+    user = keys.get("user")
+    if not isinstance(user, str) or _PRODUCT_USER.match(user) is None:
+        found.append(f"{name}: user {user!r} is not a literal non-zero uid:gid")
+    if resolved:
+        allowed = tuple(
+            (str(repo / src), tgt, ro) for src, tgt, ro in ALLOWED_MOUNTS_RESOLVED.get(name, ())
+        )
+    else:
+        allowed = ALLOWED_MOUNTS_RAW.get(name, ())
+    for volume in keys.get("volumes") or []:
+        if _mount(volume) not in allowed:
+            found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
+    if "build" in keys and keys["build"] != ALLOWED_BUILDS.get(name):
+        found.append(f"{name}: build {keys['build']!r} is not an allowed build")
+    networks = keys.get("networks")
+    if networks is not None and networks not in ({"default": None}, ["default"]):
+        found.append(f"{name}: networks {networks!r} is not the default network")
     return found
 
 
-def infra_violations(infra: Path) -> list[str]:
-    """Every compose file under `infra`: the main stack is checked in full; any other compose
-    file (an override, an included or extended file) may not define or change a product service,
-    because Compose merges it into the stack."""
+def compose_violations(
+    compose: object, rel: str = MAIN_COMPOSE, repo: Path = ROOT, *, resolved: bool = False
+) -> list[str]:
+    """Violations of one compose document against its allow-list entry."""
+    if rel not in ALLOWED_COMPOSE_FILES:
+        return [f"{rel}: compose file not in the allow-list"]
+    if not isinstance(compose, dict):
+        return [f"{rel}: not a mapping"]
+    project, services_allowed, products = ALLOWED_COMPOSE_FILES[rel]
     found: list[str] = []
-    files = sorted(
-        p for p in infra.rglob("*") if p.is_file() and re.search(r"compose.*\.ya?ml$", p.name)
-    )
-    main = infra / "docker" / "docker-compose.yml"
-    if main not in files:
-        found.append("the main compose file is missing")
-    for path in files:
-        doc = yaml.safe_load(path.read_text()) or {}
-        if path == main:
-            found.extend(compose_violations(doc, path.parent, infra.parent))
-            continue
-        rel = path.relative_to(infra).as_posix()
-        if "include" in doc:
-            found.append(f"{rel}: include")
-        services = doc.get("services") or {}
-        stack = THIRD_PARTY_STACKS.get(rel)
-        if stack is not None and doc.get("name") == stack[0] and set(services) == stack[1]:
-            # a separately named Compose project of pinned third-party images, never merged
-            # into the product stack; it still may not extend anything
-            found.extend(
-                f"{rel}: {n} extends" for n, svc in services.items() if "extends" in (svc or {})
+    if "include" in compose:
+        found.append(f"{rel}: include")
+    if compose.get("name") != project:
+        found.append(f"{rel}: project name {compose.get('name')!r} is not {project!r}")
+    services = compose.get("services") or {}
+    if set(services) != services_allowed:
+        found.append(
+            f"{rel}: services {sorted(services)} are not exactly {sorted(services_allowed)}"
+        )
+    for name, svc in services.items():
+        found.extend(
+            f"{rel}: {v}"
+            for v in service_violations(
+                name, svc, product=name in products, resolved=resolved, repo=repo
             )
+        )
+    return found
+
+
+def compose_shaped_files(repo: Path) -> list[str]:
+    """Every YAML file in the repository that Compose could load: a compose-like name, or a
+    top-level `services:` / `include:` key."""
+    out: list[str] = []
+    for path in repo.rglob("*"):
+        if path.suffix not in (".yml", ".yaml") or not path.is_file():
             continue
-        for name in services:
-            found.append(f"{rel}: defines product service {name}")
+        if _SKIP_PARTS & set(path.relative_to(repo).parts):
+            continue
+        if _COMPOSE_NAME.search(path.name) or _TOP_LEVEL_COMPOSE_KEY.search(
+            path.read_text(errors="replace")
+        ):
+            out.append(path.relative_to(repo).as_posix())
+    return sorted(out)
+
+
+def repository_violations(repo: Path) -> list[str]:
+    found: list[str] = []
+    shaped = compose_shaped_files(repo)
+    found.extend(
+        f"{rel}: compose file not in the allow-list"
+        for rel in shaped
+        if rel not in ALLOWED_COMPOSE_FILES
+    )
+    for rel in ALLOWED_COMPOSE_FILES:
+        path = repo / rel
+        if not path.is_file():
+            found.append(f"{rel}: allowed compose file is missing")
+            continue
+        found.extend(compose_violations(yaml.safe_load(path.read_text()), rel, repo))
+    return found
+
+
+def docker_compose_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    done = subprocess.run(
+        ["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False
+    )
+    return done.returncode == 0
+
+
+def resolved_violations(repo: Path) -> list[str]:
+    """The same allow-list applied to what Compose itself resolves for each allowed file."""
+    found: list[str] = []
+    env = {**os.environ, **RESOLVE_ENV}
+    for rel in ALLOWED_COMPOSE_FILES:
+        done = subprocess.run(
+            ["docker", "compose", "-f", str(repo / rel), "config", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=env,
+        )
+        if done.returncode != 0:
+            found.append(f"{rel}: docker compose config failed: {done.stderr.strip()[:300]}")
+            continue
+        found.extend(
+            f"resolved {v}"
+            for v in compose_violations(json.loads(done.stdout), rel, repo, resolved=True)
+        )
     return found
 
 
@@ -802,268 +879,236 @@ def part_d_isolation() -> None:
     compose = yaml.safe_load(COMPOSE_PATH.read_text())
     check(
         "D1",
-        f"compose web/API services isolated: {compose_violations(compose)}",
+        f"compose services isolated: {compose_violations(compose)}",
         compose_violations(compose) == [],
     )
     check(
         "D2",
-        "the api service runs as a fixed non-root uid",
-        not _is_root(str(compose["services"]["api"].get("user", ""))),
+        "the api service runs as a literal non-zero uid:gid",
+        _PRODUCT_USER.match(str(compose["services"]["api"].get("user"))) is not None,
     )
 
-    for tag, mutate, needle in (
-        (
-            "D3",
-            lambda s: s["volumes"].append("/var/run/docker.sock:/var/run/docker.sock"),
-            "docker.sock",
-        ),
-        ("D4", lambda s: s.update(privileged=True), "privileged"),
-        ("D5", lambda s: s.update(user="0:0"), "root"),
-        ("D6", lambda s: s.pop("user"), "root"),
-        ("D7", lambda s: s.update(cap_add=["SYS_ADMIN"]), "cap_add"),
-        ("D8", lambda s: s.update(devices=["/dev/nvidia0:/dev/nvidia0"]), "devices"),
-        ("D9", lambda s: s.update(pid="host"), "pid host"),
-        ("D10", lambda s: s.update(network_mode="host"), "network_mode host"),
-        ("D11", lambda s: s.update(runtime="nvidia"), "runtime"),
-        (
-            "D12",
-            lambda s: s.update(environment={"DOCKER_HOST": "unix:///var/run/docker.sock"}),
-            "DOCKER_HOST",
-        ),
-        ("D13", lambda s: s.update(user="root"), "root"),
-        ("D14", lambda s: s["volumes"].append("/:/host"), "system mount"),
+    def api_red(tag: str, mutate: Any) -> None:
+        faulty = copy.deepcopy(compose)
+        mutate(faulty)
+        got = compose_violations(faulty)
+        check(tag, f"injected fault turns the checker RED (got {got})", got != [])
+
+    api_faults: list[tuple[str, Any]] = [
+        ("D3", lambda s: s["volumes"].append("/var/run/docker.sock:/var/run/docker.sock")),
+        ("D4", lambda s: s.update(privileged=True)),
+        ("D5", lambda s: s.update(user="0:0")),
+        ("D6", lambda s: s.pop("user")),
+        ("D7", lambda s: s.update(cap_add=["SYS_ADMIN"])),
+        ("D8", lambda s: s.update(devices=["/dev/nvidia0:/dev/nvidia0"])),
+        ("D9", lambda s: s.update(pid="host")),
+        ("D10", lambda s: s.update(network_mode="host")),
+        ("D11", lambda s: s.update(runtime="nvidia")),
+        ("D12", lambda s: s.update(environment={"DOCKER_HOST": "unix:///var/run/docker.sock"})),
+        ("D13", lambda s: s.update(user="root")),
+        ("D14", lambda s: s["volumes"].append("/:/host")),
         (
             "D15",
             lambda s: s.update(
                 deploy={"resources": {"reservations": {"devices": [{"capabilities": ["gpu"]}]}}}
             ),
-            "deploy",
         ),
-        ("D19", lambda s: s.update(gpus="all"), "gpus"),
-        ("D20", lambda s: s.update(group_add=["docker"]), "group_add"),
-        (
-            "D21",
-            lambda s: s["volumes"].append({"type": "bind", "source": "/", "target": "/h"}),
-            "system mount",
-        ),
-        ("D22", lambda s: s.update(user="00"), "root"),
-        ("D23", lambda s: s["volumes"].append("/var/lib/docker:/d"), "system mount"),
-        ("D24", lambda s: s.update(env_file=[".env"]), "env_file"),
-        (
-            "D27",
-            lambda s: s["volumes"].append("../../../../../../../../var/run:/hostrun"),
-            "system mount",
-        ),
-        ("D28", lambda s: s["volumes"].append("${HOST_RUN:-/var/run}:/hostrun"), "variable"),
-        ("D29", lambda s: s.update(user="${SOVRA_API_UID:-0}"), "root"),
-        ("D30", lambda s: s.update(user="1000:0"), "root"),
-        ("D31", lambda s: s.update(user="app"), "root"),
-        ("D32", lambda s: s.update(volumes_from=["postgres"]), "volumes_from"),
-        ("D33", lambda s: s.update(cgroup_parent="/"), "cgroup_parent"),
-        ("D34", lambda s: s.update(sysctls={"kernel.x": 1}), "sysctls"),
-        ("D35", lambda s: s.update(extends={"file": "x.yml", "service": "y"}), "extends"),
-        ("D36", lambda s: s["volumes"].append("~/.docker:/d"), "system mount"),
-        ("D37", lambda s: s["volumes"].append("../..:/repo"), "system mount"),
+        ("D19", lambda s: s.update(gpus="all")),
+        ("D20", lambda s: s.update(group_add=["docker"])),
+        ("D21", lambda s: s["volumes"].append({"type": "bind", "source": "/", "target": "/h"})),
+        ("D22", lambda s: s.update(user="00:00")),
+        ("D23", lambda s: s["volumes"].append("/var/lib/docker:/d")),
+        ("D24", lambda s: s.update(env_file=[".env"])),
+        ("D27", lambda s: s["volumes"].append("../../../../../../../../var/run:/hostrun")),
+        ("D28", lambda s: s["volumes"].append("${HOST_RUN:-/var/run}:/hostrun")),
+        ("D29", lambda s: s.update(user="${SOVRA_API_UID:-0}")),
+        ("D30", lambda s: s.update(user="1000:0")),
+        ("D31", lambda s: s.update(user="app")),
+        ("D32", lambda s: s.update(volumes_from=["postgres"])),
+        ("D33", lambda s: s.update(cgroup_parent="/")),
+        ("D34", lambda s: s.update(sysctls={"kernel.x": 1})),
+        ("D35", lambda s: s.update(extends={"file": "x.yml", "service": "y"})),
+        ("D36", lambda s: s["volumes"].append("~/.docker:/d")),
+        ("D37", lambda s: s["volumes"].append("../..:/repo")),
         (
             "D38",
             lambda s: s["volumes"].append(
                 {"type": "bind", "source": "../../../etc", "target": "/e"}
             ),
-            "system mount",
         ),
+        ("D39", lambda s: s["volumes"].append({"type": "tmpfs", "target": "/t"})),
+        ("D40", lambda s: s.update(environment={"X": "unix:///var/run/docker.sock"})),
+        ("D41", lambda s: s.update(user=0)),
+        ("D59", lambda s: s.update(pid="${P:-host}")),
+        ("D60", lambda s: s.update(network_mode="${NM:-host}")),
+        ("D61", lambda s: s.update(ipc="$IPC")),
+        ("D62", lambda s: s.update(user="1000")),
         (
-            "D39",
-            lambda s: s["volumes"].append({"type": "tmpfs", "target": "/t", "source": "/var/run"}),
-            "volume type",
-        ),
-        (
-            "D40",
-            lambda s: s.update(environment={"X": "unix:///var/run/docker.sock"}),
-            "DOCKER_HOST",
-        ),
-        ("D41", lambda s: s.update(user=0), "root"),
-        ("D59", lambda s: s.update(pid="${P:-host}"), "variable interpolation"),
-        ("D60", lambda s: s.update(network_mode="${NM:-host}"), "variable interpolation"),
-        ("D61", lambda s: s.update(ipc="$IPC"), "variable interpolation"),
-        ("D62", lambda s: s.update(user="1000"), "root"),
-    ):
-        faulty = copy.deepcopy(compose)
-        mutate(faulty["services"]["api"])
-        got = compose_violations(faulty)
-        check(
-            tag, f"injected fault ({needle}) turns the checker RED", any(needle in v for v in got)
-        )
-    web = copy.deepcopy(compose)
-    web["services"]["web"] = {
-        "image": "x",
-        "volumes": ["/var/run/docker.sock:/var/run/docker.sock"],
-        "user": "1000",
-    }
-    check(
-        "D16",
-        "a future web service is checked too",
-        any(v.startswith("web:") for v in compose_violations(web)),
-    )
-    renamed = copy.deepcopy(compose)
-    renamed["services"]["factory-api"] = {"image": "x", "privileged": True, "user": "1000"}
-    check(
-        "D25",
-        "a renamed product service is checked too",
-        any(v.startswith("factory-api:") for v in compose_violations(renamed)),
-    )
-    for tag, extra, mount, needle in (
-        (
-            "D42",
-            {
-                "volumes": {
-                    "hostrun": {
-                        "driver_opts": {"type": "none", "o": "bind", "device": "/var/run"},
-                    }
+            "D65",
+            lambda s: s["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "apps/../../../../../../../var/run",
+                    "target": "/hostrun",
                 }
-            },
-            "hostrun:/hostrun",
-            "named volume",
+            ),
         ),
-        ("D43", {"volumes": {"ext": {"external": True}}}, "ext:/e", "named volume"),
-        ("D63", {"volumes": {"drv": {"driver": "local"}}}, "drv:/d", "named volume"),
-        ("D44", {"secrets": {"s": {"file": "/var/run/docker.sock"}}}, None, "secrets"),
-        ("D45", {"configs": {"c": {"file": "/etc/shadow"}}}, None, "configs"),
-        ("D46", {"include": ["other.yml"]}, None, "include"),
-    ):
-        faulty = copy.deepcopy(compose)
-        faulty.update(extra)
-        api = faulty["services"]["api"]
-        if mount is not None:
-            api["volumes"].append(mount)
-        if needle in ("secrets", "configs"):
-            api[needle] = ["s" if needle == "secrets" else "c"]
-        check(
-            tag,
-            f"injected fault ({needle}) turns the checker RED",
-            any(needle in v for v in compose_violations(faulty)),
-        )
-    plain = copy.deepcopy(compose)
-    plain["volumes"]["scratch"] = None
-    plain["services"]["api"]["volumes"].append("scratch:/scratch")
+        (
+            "D66",
+            lambda s: s["volumes"].append(
+                {"type": "bind", "source": "var/run", "target": "/hostrun"}
+            ),
+        ),
+        ("D67", lambda s: s.update(develop={"watch": []})),
+        ("D68", lambda s: s.update(some_future_key=True)),
+        ("D69", lambda s: s["volumes"].__setitem__(0, "../../apps/api:/app/apps/api")),
+        ("D70", lambda s: s["volumes"].__setitem__(0, "../../apps:/app/apps:ro")),
+        ("D71", lambda s: s["volumes"].append("scratch:/scratch")),
+        ("D72", lambda s: s.update(build={"context": "../..", "dockerfile": "x"})),
+        ("D73", lambda s: s.update(networks={"default": {"aliases": ["x"]}, "host": None})),
+        (
+            "D74",
+            lambda s: s["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "../../apps/api",
+                    "target": "/app/apps/api",
+                    "read_only": True,
+                    "bind": {"propagation": "rshared"},
+                }
+            ),
+        ),
+    ]
+    for tag, mutate in api_faults:
+        api_red(tag, lambda c, m=mutate: m(c["services"]["api"]))
+    long_form = copy.deepcopy(compose)
+    long_form["services"]["api"]["volumes"] = [
+        {"type": "bind", "source": "../../apps/api", "target": "/app/apps/api", "read_only": True}
+    ]
     check(
         "D47",
-        "a plain named volume and the repository bind are allowed",
-        compose_violations(plain) == [],
+        "the allowed mount in long syntax is the same allowed mount",
+        compose_violations(long_form) == [],
     )
 
-    stray = [
-        str(p.relative_to(ROOT))
-        for p in ROOT.rglob("*")
-        if re.search(r"compose.*\.ya?ml$", p.name)
-        and p.is_file()
-        and not {"node_modules", ".git", ".venv"} & set(p.parts)
-        and ROOT / "infra" not in p.parents
-    ]
-    check("D58", f"no compose file outside infra/ escapes the checker: {stray}", stray == [])
+    for tag, mutate in (
+        ("D16", lambda c: c["services"].__setitem__("web", {"image": "x", "user": "1000:1000"})),
+        (
+            "D25",
+            lambda c: c["services"].__setitem__("factory-api", {"image": "x", "user": "1000:1000"}),
+        ),
+        ("D26", lambda c: c["services"].pop("s3")),
+        ("D46", lambda c: c.update(include=["other.yml"])),
+        ("D55", lambda c: c.update(name="other-project")),
+        ("D75", lambda c: c["services"]["postgres"].update(privileged=True)),
+        ("D76", lambda c: c["services"]["postgres"]["volumes"].append("/var/run/docker.sock:/s")),
+        ("D77", lambda c: c["services"]["temporal"].update(network_mode="host")),
+        ("D78", lambda c: c["services"]["s3"].update(pid="host")),
+        ("D79", lambda c: c["services"]["temporal"].update(extends={"service": "api"})),
+    ):
+        faulty = copy.deepcopy(compose)
+        mutate(faulty)
+        check(
+            tag, "injected file-level fault turns the checker RED", compose_violations(faulty) != []
+        )
+    check(
+        "D80",
+        "an unlisted compose file is RED by itself",
+        compose_violations(compose, "infra/x/compose.yml") != [],
+    )
+
     check(
         "D48",
-        f"every compose file under infra/ is clean: {infra_violations(ROOT / 'infra')}",
-        infra_violations(ROOT / "infra") == [],
+        f"the repository's compose files are exactly the allowed ones, all clean: {repository_violations(ROOT)}",
+        repository_violations(ROOT) == [],
     )
     with tempfile.TemporaryDirectory() as raw:
-        copy_root = Path(raw) / "infra"
-        shutil.copytree(ROOT / "infra", copy_root)
+        repo = Path(raw)
+        shutil.copytree(ROOT / "infra", repo / "infra")
         check(
             "D57",
-            f"the unmodified copy is clean: {infra_violations(copy_root)}",
-            infra_violations(copy_root) == [],
+            f"an unmodified copy is clean: {repository_violations(repo)}",
+            repository_violations(repo) == [],
         )
-        override = copy_root / "docker" / "docker-compose.override.yml"
-        override.write_text(
-            yaml.safe_dump(
-                {
-                    "services": {
-                        "api": {"privileged": True, "user": "0", "volumes": ["/var/run:/hostrun"]}
-                    }
-                }
-            )
-        )
-        check(
-            "D49",
-            "an override file that changes api turns RED",
-            any("override" in v and "api" in v for v in infra_violations(copy_root)),
-        )
-        override.write_text(
-            yaml.safe_dump(
-                {"services": {"postgres": {"extends": {"file": "x.yml", "service": "api"}}}}
-            )
-        )
-        check(
-            "D50",
-            "an override that extends into an infra service turns RED",
-            any("postgres" in v for v in infra_violations(copy_root)),
-        )
-        override.write_text(yaml.safe_dump({"include": ["../other.yml"]}))
-        check(
-            "D51",
-            "an override with include turns RED",
-            any("include" in v for v in infra_violations(copy_root)),
-        )
-        override.unlink()
-        nested = copy_root / "extra" / "compose.yaml"
-        nested.parent.mkdir()
-        nested.write_text(yaml.safe_dump({"services": {"web": {"image": "x", "user": "1000"}}}))
-        check(
-            "D52",
-            "a second compose file defining a product service turns RED",
-            any("extra" in v and "web" in v for v in infra_violations(copy_root)),
-        )
-        nested.unlink()
-        link = Path(raw) / "apps" / "api" / "hostlink"
-        link.parent.mkdir(parents=True)
-        link.symlink_to("/var/run", target_is_directory=True)
-        linked = yaml.safe_load((copy_root / "docker" / "docker-compose.yml").read_text())
-        linked["services"]["api"]["volumes"].append("../../apps/api/hostlink:/h")
-        check(
-            "D64",
-            "a symlink under apps/ pointing at the host turns RED",
-            any(
-                "hostlink" in v for v in compose_violations(linked, copy_root / "docker", Path(raw))
+        for tag, rel, content in (
+            (
+                "D49",
+                "infra/docker/docker-compose.override.yml",
+                {"services": {"api": {"privileged": True}}},
             ),
-        )
-        argilla = copy_root / "docker" / "argilla" / "docker-compose.yml"
-        original = argilla.read_text()
-        argilla.write_text(original.replace("name: sovra-argilla", "name: sovra-local-stack"))
-        check(
-            "D55",
-            "a third-party stack renamed into the product project turns RED",
-            any("argilla" in v for v in infra_violations(copy_root)),
-        )
-        doc = yaml.safe_load(original)
-        doc["services"]["api"] = {"image": "x", "user": "0"}
-        argilla.write_text(yaml.safe_dump(doc))
-        check(
-            "D56",
-            "a third-party stack that gains an api service turns RED",
-            any("argilla" in v and "api" in v for v in infra_violations(copy_root)),
-        )
-        argilla.write_text(original)
-        main = copy_root / "docker" / "docker-compose.yml"
+            ("D51", "infra/docker/compose.override.yaml", {"include": ["../other.yml"]}),
+            ("D52", "infra/extra/compose.yaml", {"services": {"web": {"image": "x"}}}),
+            ("D58", "deploy/stack.yml", {"services": {"api": {"image": "x"}}}),
+            ("D81", "apps/api/app/settings.yaml", {"include": ["x.yml"]}),
+        ):
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(yaml.safe_dump(content))
+            check(tag, f"{rel} turns RED", any(rel in v for v in repository_violations(repo)))
+            target.unlink()
+        main = repo / MAIN_COMPOSE
         before = main.read_text()
-        main.write_text(before.replace('user: "65534:65534"', 'user: "0"'))
+        main.write_text(before.replace('user: "65534:65534"', 'user: "0:0"'))
         check("D53a", "the D53 fault was really applied", main.read_text() != before)
         check(
             "D53",
-            "the main file read from disk is checked in full",
-            any("root" in v for v in infra_violations(copy_root)),
+            "the main file is read from disk and checked",
+            any("user" in v for v in repository_violations(repo)),
         )
-        main.unlink()
+        main.write_text(before)
+        argilla = repo / ARGILLA_COMPOSE
+        doc = yaml.safe_load(argilla.read_text())
+        doc["services"]["api"] = {"image": "x"}
+        argilla.write_text(yaml.safe_dump(doc))
+        check(
+            "D56",
+            "the Argilla file gaining a service turns RED",
+            any(ARGILLA_COMPOSE in v for v in repository_violations(repo)),
+        )
+        argilla.unlink()
         check(
             "D54",
-            "a missing main compose file turns RED",
-            "the main compose file is missing" in infra_violations(copy_root),
+            "a missing allowed file turns RED",
+            any("missing" in v for v in repository_violations(repo)),
         )
 
-    check(
-        "D26",
-        "the services are exactly FTF-0004's infrastructure plus api",
-        set(compose["services"]) == {*INFRA_SERVICES, "api"},
-    )
+    if not docker_compose_available():
+        print(
+            "NOTE [FTF-0803/D82-D84] docker compose is not on PATH here: the resolved-config allow-list check did NOT run on this machine (CI runs it)"
+        )
+    else:
+        got = resolved_violations(ROOT)
+        check(
+            "D82",
+            f"docker compose config of every allowed file passes the same allow-list: {got}",
+            got == [],
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            shutil.copytree(ROOT / "infra", repo / "infra")
+            main = repo / MAIN_COMPOSE
+            doc = yaml.safe_load(main.read_text())
+            doc["services"]["api"]["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "apps/../../../../../../../var/run",
+                    "target": "/hostrun",
+                }
+            )
+            main.write_text(yaml.safe_dump(doc))
+            check(
+                "D83",
+                "the resolved long-syntax relative escape turns RED",
+                any(v.startswith("resolved") and "mount" in v for v in resolved_violations(repo)),
+            )
+            doc["services"]["api"]["volumes"].pop()
+            doc["services"]["postgres"]["privileged"] = True
+            main.write_text(yaml.safe_dump(doc))
+            check(
+                "D84",
+                "a resolved privileged infra service turns RED",
+                any("privileged" in v for v in resolved_violations(repo)),
+            )
 
     deploy_files = [p for p in ROOT.joinpath("infra").rglob("*") if p.is_file()]
     deploy_files += [p for p in ROOT.rglob("Dockerfile*") if "node_modules" not in p.parts]
