@@ -350,6 +350,8 @@ PROJECT_KINDS = (
     "evaluation_case",
     "dataset_split_manifest",
     "model_import_job",
+    "training_experiment",
+    "evaluation_run",
 )
 
 
@@ -373,6 +375,34 @@ def _insert(
     params = ", ".join(f":{c}" for c in cols)
     conn.execute(text(f'INSERT INTO "{table}" ({names}) VALUES ({params})'), cols)  # noqa: S608
     return row_id
+
+
+def ensure_budget_policy(conn: Any, org: Any, project_id: Any) -> uuid.UUID:
+    """The project's one budget policy (`uq_budget_policies_project_id`), created on first use
+    and linked to the project; later callers (the experiment seeder, the extras) reuse it."""
+    existing = conn.execute(
+        text("SELECT id FROM budget_policies WHERE project_id = :p AND organization_id = :o"),
+        {"p": project_id, "o": org},
+    ).scalar()
+    if existing is not None:
+        return existing
+    policy_id = _insert(
+        conn,
+        "budget_policies",
+        {
+            "organization_id": org,
+            "project_id": project_id,
+            "total_amount": 100,
+            "currency": "USD",
+            "scopes_json": "[]",
+            "created_by": "seed",
+        },
+    )
+    conn.execute(
+        text("UPDATE projects SET budget_policy_id = :b WHERE id = :p AND organization_id = :o"),
+        {"b": policy_id, "p": project_id, "o": org},
+    )
+    return policy_id
 
 
 def seed_org_kind(conn: Any, kind: str, tenant: dict[str, Any], tag: str) -> uuid.UUID:
@@ -742,6 +772,210 @@ def seed_project_kind(
                 "created_by": marker(tag, "importjob"),
             },
         )
+    if kind == "training_experiment":
+        # The insert guard (0040) demands a LOCKED manifest of this project, a READY artifact
+        # with an accepted licence and the project's own budget policy; each is seeded here
+        # for this experiment alone so the other kinds' rows stay as the matrix expects them.
+        manifest_id = uuid.uuid4()
+        frozen = marker_sha256(tag, "frozen")
+        _insert(
+            conn,
+            "dataset_split_manifests",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "name": marker(tag, "split-locked"),
+                "version": 1,
+                "strategy": "sha256_group_hash_v1",
+                "seed": "1",
+                "ratios": [70, 10, 10, 10],
+                "normalization_version": "v1",
+                "split_manifest_sha256": marker_sha256(tag, "lsplitsha"),
+                "proposal_sha256": marker_sha256(tag, "lproposal"),
+                "leakage_report": "{}",
+                "leakage_report_sha256": marker_sha256(tag, "lleaksha"),
+                "leakage_status": "clear",
+                "created_by": "seed",
+            },
+            manifest_id,
+        )
+        # A manifest is inserted as proposed (guard trigger), given its source, four roles
+        # and one assignment per role, and only then locked by one UPDATE (the 0030 guard).
+        dataset_id = deps["dataset"]
+        report_id = conn.execute(
+            text("SELECT id FROM dataset_quality_reports WHERE dataset_id = :d"),
+            {"d": dataset_id},
+        ).scalar_one()
+        purposes = ["training", "validation", "candidate_development", "held_out_evaluation"]
+        _insert(
+            conn,
+            "dataset_split_manifest_sources",
+            {
+                "organization_id": org,
+                "manifest_id": manifest_id,
+                "project_id": project_id,
+                "dataset_id": dataset_id,
+                "dataset_name": marker(tag, "dataset"),
+                "dataset_purpose": "training",
+                "dataset_version": 1,
+                "dataset_sha256": marker_sha256(tag, "dataset"),
+                "dataset_source_connection_id": deps["dataset_source_connection"],
+                "allowed_purposes_snapshot": purposes,
+                "quality_report_id": report_id,
+                "quality_report_sha256": marker_sha256(tag, "reportsha"),
+                "excluded_positions_sha256": marker_sha256(tag, "excluded"),
+            },
+        )
+        for position, (role, purpose) in enumerate(
+            zip(
+                ("train", "validation", "development_eval", "final_qualification"),
+                purposes,
+                strict=True,
+            )
+        ):
+            _insert(
+                conn,
+                "dataset_split_manifest_roles",
+                {
+                    "organization_id": org,
+                    "manifest_id": manifest_id,
+                    "role": role,
+                    "purpose": purpose,
+                    "record_count": 1,
+                    "group_count": 1,
+                    "role_sha256": marker_sha256(tag, f"role-{role}"),
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO dataset_split_assignments (organization_id, manifest_id, "
+                    "record_id, source_dataset_id, batch_position, role, group_id, "
+                    "record_sha256, normalized_sha256) VALUES (:o, :m, :r, :d, :p, :role, "
+                    ":g, :rs, :ns)"
+                ),
+                {
+                    "o": org,
+                    "m": manifest_id,
+                    "r": f"{dataset_id}:{position}",
+                    "d": dataset_id,
+                    "p": position,
+                    "role": role,
+                    "g": marker(tag, f"group-{role}"),
+                    "rs": marker_sha256(tag, f"rec-{role}"),
+                    "ns": marker_sha256(tag, f"norm-{role}"),
+                },
+            )
+        conn.execute(
+            text(
+                "UPDATE dataset_split_manifests SET status = 'locked', locked_at = now(), "
+                "approved_by = 'seed', frozen_manifest_sha256 = :frozen, "
+                "reviewed_leakage_report_sha256 = :reviewed WHERE id = :id"
+            ),
+            {"frozen": frozen, "reviewed": marker_sha256(tag, "lleaksha"), "id": manifest_id},
+        )
+        artifact_id = _insert(
+            conn,
+            "trainable_artifacts",
+            {
+                "organization_id": org,
+                "display_name": marker(tag, "exp-artifact"),
+                "source_type": "huggingface",
+                "source_uri": f"hf://{marker(tag, 'exp-uri')}",
+                "model_family": "llama",
+                "base_model_revision": "r1",
+                "license_id": "apache-2.0",
+                "license_accepted_by": "seed",
+                "license_accepted_at": datetime.now(UTC),
+                "status": "ready",
+            },
+        )
+        policy_id = ensure_budget_policy(conn, org, project_id)
+        config = {
+            "schema_version": "training_config.v1",
+            "method": "lora",
+            "data": {
+                "train": {"role": "train", "split_manifest_id": str(manifest_id)},
+                "validation": {"role": "validation", "split_manifest_id": str(manifest_id)},
+            },
+        }
+        return _insert(
+            conn,
+            "training_experiments",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "name": marker(tag, "experiment"),
+                "version": 1,
+                "method": "lora",
+                "config_schema_version": "training_config.v1",
+                "config_json": json.dumps(config),
+                "config_sha256": marker_sha256(tag, "expconfig"),
+                "trainable_artifact_id": artifact_id,
+                "split_manifest_id": manifest_id,
+                "frozen_manifest_sha256": frozen,
+                "budget_policy_id": policy_id,
+                "max_cost": 10,
+                "currency": "USD",
+                "security_profile": "standard",
+                "requested_by": marker(tag, "expby"),
+                "request_id": marker(tag, "expreq"),
+                "idempotency_key": marker(tag, "expidem"),
+                "request_sha256": marker_sha256(tag, "expreqsha"),
+            },
+        )
+    if kind == "evaluation_run":
+        from app.evaluation.evaluation_run_store import (
+            EvaluationCaseResult,
+            EvaluationRun,
+            canonical_sha256,
+            result_document,
+        )
+
+        run_id = uuid.uuid4()
+        run_values: dict[str, Any] = {
+            "organization_id": org,
+            "project_id": project_id,
+            "suite_id": deps["evaluation_suite"],
+            "model_version_id": deps["model_version"],
+            "purpose": "development",
+            "status": "completed",
+            "suite_sha256": marker_sha256(tag, "runsuite"),
+            "log_sha256": marker_sha256(tag, "runlog"),
+            "bridge_run_id": marker(tag, "bridge"),
+            "total_cases": 1,
+            "passed_cases": 1,
+            "failed_cases": 0,
+            "critical_failures": 0,
+            "task_denominator": 1,
+            "independent_group_count": 1,
+            "compatibility_tuple": {},
+            "blocking_codes": [],
+            "created_by": marker(tag, "runby"),
+        }
+        case_values: dict[str, Any] = {
+            "organization_id": org,
+            "project_id": project_id,
+            "evaluation_run_id": run_id,
+            "case_id": deps["evaluation_case"],
+            "status": "pass",
+            "score": 1,
+            "failure_reason": None,
+        }
+        # `result_sha256` is the hash the store recomputes on every read, so the seeded row is
+        # served (200) and an unverifiable row would hide the isolation under a 500.
+        run_values["result_sha256"] = canonical_sha256(
+            result_document(
+                EvaluationRun(id=run_id, **run_values), [EvaluationCaseResult(**case_values)]
+            )
+        )
+        _insert(
+            conn,
+            "evaluation_runs",
+            {**run_values, "compatibility_tuple": "{}", "blocking_codes": "[]"},
+            run_id,
+        )
+        _insert(conn, "evaluation_case_results", case_values)
+        return run_id
     raise IdorSuiteError(f"no project-level seeder for kind {kind!r}")
 
 
@@ -752,22 +986,7 @@ def seed_project_extras(
     an own project answers the same as a missing one (empty list / 404), so a
     positive control could not tell a working route from a missing project."""
     org = tenant["organization_id"]
-    policy_id = _insert(
-        conn,
-        "budget_policies",
-        {
-            "organization_id": org,
-            "project_id": project_id,
-            "total_amount": 100,
-            "currency": "USD",
-            "scopes_json": "[]",
-            "created_by": "seed",
-        },
-    )
-    conn.execute(
-        text("UPDATE projects SET budget_policy_id = :b WHERE id = :p AND organization_id = :o"),
-        {"b": policy_id, "p": project_id, "o": org},
-    )
+    ensure_budget_policy(conn, org, project_id)
     _insert(
         conn,
         "model_import_jobs",
