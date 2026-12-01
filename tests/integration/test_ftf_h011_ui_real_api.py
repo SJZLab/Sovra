@@ -59,10 +59,10 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
 import test_ftf_0505 as t505  # noqa: E402  (FTF-H011-P7: the XLSX fixture builder)
-from workers.data.ooxml_safety import XLSX_CONTENT_TYPE  # noqa: E402
 from fastapi import FastAPI, Response  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from workers.data.ooxml_safety import XLSX_CONTENT_TYPE  # noqa: E402
 
 from app.auth.organization_workspace_schema import Organization, Workspace  # noqa: E402
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402

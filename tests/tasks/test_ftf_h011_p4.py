@@ -322,6 +322,30 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "malformed raw_rows",
     ),
     (
+        "P7: switching away from CSV keeps the grouped shape",
+        '...(f !== "csv" && draft.shape === "grouped_multi_row" ? { shape: "" } : {}),',
+        "",
+        "switching away from CSV drops the grouped shape",
+    ),
+    (
+        "P7: the grouped role map is not validated",
+        'need("contentColumn", d.contentColumn, "contentColumnLabel", true);\n    roleProblems(d, locale, out);',
+        'need("contentColumn", d.contentColumn, "contentColumnLabel", true);',
+        "the grouped role map is validated",
+    ),
+    (
+        "P7: English in the label-map legend under ar",
+        'ar: "قيم التسمية لـ {field}"',
+        'ar: "Label values for {field}"',
+        "no English system string under ar",
+    ),
+    (
+        "P7: English in the grouped row count under ar",
+        'ar: "صفوف المصدر لهذه المحادثة: {n}"',
+        'ar: "{n} source rows of this conversation:"',
+        "no English system string under ar",
+    ),
+    (
         "P7: an English string under ar",
         'needSheet: { en: "Choose the worksheet.", ar: "اختر ورقة العمل." },',
         'needSheet: { en: "Choose the worksheet.", ar: "Choose the worksheet." },',

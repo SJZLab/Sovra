@@ -1188,20 +1188,20 @@ async function toGroupedMap(locale: "en" | "ar" = "en") {
   await screen.findByTestId("mapping-step-map");
 }
 function fillGrouped() {
-  fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
-  pick(/^Conversation group ID/, "0");
-  pick(/^Turn order column/, "1");
-  pick(/^Speaker column/, "2");
-  pick(/^Message text column/, "3");
-  type(/Raw role value 1/, "عميل");
-  pick(/Maps to \(role 1\)/, "user");
+  fireEvent.click(screen.getByRole("radio", { name: /One message per row|رسالة واحدة في كل صف/ }));
+  pick(/^(Conversation group ID|معرّف مجموعة المحادثة)/, "0");
+  pick(/^(Turn order column|عمود ترتيب الأدوار)/, "1");
+  pick(/^(Speaker column|عمود المتحدث)/, "2");
+  pick(/^(Message text column|عمود نص الرسالة)/, "3");
+  type(/(Raw role value|قيمة الدور الأصلية) 1/, "عميل");
+  pick(/(Maps to \(role|يُعيَّن إلى \(الدور) 1\)/, "user");
   fireEvent.click(screen.getByTestId("add-role"));
-  type(/Raw role value 2/, "وكيل");
-  pick(/Maps to \(role 2\)/, "assistant");
-  pick(/^Language/, "4");
+  type(/(Raw role value|قيمة الدور الأصلية) 2/, "وكيل");
+  pick(/(Maps to \(role|يُعيَّن إلى \(الدور) 2\)/, "assistant");
+  pick(/^(Language|اللغة)/, "4");
   fireEvent.click(screen.getByTestId("add-label-language"));
-  type(/^Value in the file 1/, "العربية");
-  type(/^Label 1/, "ar");
+  type(/^(Value in the file|القيمة في الملف) 1/, "العربية");
+  type(/^(Label|التسمية) 1/, "ar");
 }
 
 describe("[H011-P7] XLSX worksheet picker", () => {
@@ -1406,6 +1406,38 @@ describe("[H011-P7] grouped rows and label maps", () => {
     expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
   });
 
+  test("switching away from CSV drops the grouped shape (grouped is CSV-only)", async () => {
+    await toGroupedMap();
+    fillGrouped();
+    fireEvent.click(screen.getByTestId("step-1"));
+    routes.push({ method: "POST", path: "/mapping-probe", body: PROBE });
+    fireEvent.click(screen.getByRole("radio", { name: /JSON Lines/ }));
+    fireEvent.click(screen.getByTestId("probe-button"));
+    await screen.findByTestId("mapping-step-map");
+    expect(screen.queryByRole("radio", { name: /One message per row/ })).toBeNull();
+    expect(screen.queryByTestId("grouped-fields")).toBeNull();
+    fireEvent.click(screen.getByTestId("preview-button"));
+    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toContain(
+      "Choose how conversations are stored.",
+    );
+    expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
+  });
+
+  test("the grouped role map is validated: an empty raw role and a missing target are field errors", async () => {
+    await toGroupedMap();
+    fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
+    pick(/^Conversation group ID/, "0");
+    pick(/^Turn order column/, "1");
+    pick(/^Speaker column/, "2");
+    pick(/^Message text column/, "3");
+    fireEvent.click(screen.getByTestId("preview-button"));
+    const raw = screen.getByLabelText(/Raw role value 1/);
+    expect(raw.getAttribute("aria-invalid")).toBe("true");
+    const alerts = within(screen.getByTestId("grouped-fields")).getAllByRole("alert");
+    expect(alerts.map((a) => a.textContent).join(" ")).toContain("raw role value 1");
+    expect(sent.some((x) => x.url.endsWith("/mapping-preview"))).toBe(false);
+  });
+
   test("grouped columns missing: one field error per column, each role=alert", async () => {
     await toGroupedMap();
     fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
@@ -1426,7 +1458,8 @@ describe("[H011-P7] grouped rows and label maps", () => {
     for (const bad of ["x", [1], [null], { a: 1 }])
       expect(parsePreview({ ...GPREVIEW, rows: [{ ...base, raw_rows: bad }] })).toBeNull();
     expect(parsePreview({ ...GPREVIEW, rows: [{ ...base, raw_rows: null }] })).not.toBeNull();
-    const { raw_rows: _omit, ...without } = base;
+    const without: Record<string, unknown> = { ...base };
+    delete without.raw_rows;
     expect(parsePreview({ ...GPREVIEW, rows: [without] })!.rows[0]!.rawRows).toBeNull();
   });
 });
@@ -1550,6 +1583,85 @@ describe("[H011-P7] P4 follow-ups", () => {
           fireEvent.click(screen.getAllByRole("radio")[2]!);
           fireEvent.click(screen.getByTestId("probe-button"));
           await screen.findByTestId("probe-failed");
+        },
+      ],
+      [
+        "worksheets masked",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-worksheets",
+            body: SHEETS({ masked: true, sheets: [] }),
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-masked");
+        },
+      ],
+      [
+        "worksheets empty",
+        async () => {
+          routes.push(LIST(), {
+            method: "POST",
+            path: "/mapping-worksheets",
+            body: SHEETS({ sheets: [] }),
+          });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-empty");
+        },
+      ],
+      [
+        "worksheets network error",
+        async () => {
+          routes.push(LIST(), { method: "POST", path: "/mapping-worksheets", reject: true });
+          mount("ar");
+          await screen.findByTestId("mapping-versions-empty");
+          fireEvent.click(screen.getAllByRole("radio")[3]!);
+          await screen.findByTestId("sheets-error");
+        },
+      ],
+      [
+        "label map editor with label-row errors",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          fireEvent.click(screen.getByTestId("add-label-language"));
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("label-map-language");
+        },
+      ],
+      [
+        "grouped preview",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          routes.push({ method: "POST", path: "/mapping-preview", body: GPREVIEW });
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("preview-row-0-group");
+        },
+      ],
+      [
+        "saved grouped mapping (approve step)",
+        async () => {
+          await toGroupedMap("ar");
+          fillGrouped();
+          routes.push(
+            { method: "POST", path: "/mapping-preview", body: GPREVIEW },
+            {
+              method: "POST",
+              path: "/mappings",
+              status: 201,
+              body: { ...mappingBody({ mapping_document: GDOC }), replayed: false, created: true },
+            },
+          );
+          fireEvent.click(screen.getByTestId("preview-button"));
+          await screen.findByTestId("preview-result");
+          fireEvent.click(screen.getByTestId("to-propose"));
+          fireEvent.click(screen.getByTestId("save-mapping"));
+          await screen.findByTestId("mapping-step-approve");
         },
       ],
       [

@@ -384,8 +384,8 @@ const M = {
     ar: "مفتاح واحد في كل سطر. مفاتيح بجانب السجلات ليست بيانات.",
   },
   xlsxNotice: {
-    en: "Choose the worksheet to import. Only worksheets the importer can read are listed.",
-    ar: "اختر ورقة العمل المراد استيرادها. تُعرض فقط أوراق العمل التي يمكن للمستورد قراءتها.",
+    en: "Choose the worksheet to import. Only worksheets the importer can read are listed; hidden ones are marked.",
+    ar: "اختر ورقة العمل المراد استيرادها. تُعرض فقط أوراق العمل التي يمكن للمستورد قراءتها، وتُميَّز المخفية منها.",
   },
   sheetsLoading: { en: "Loading the worksheets…", ar: "جارٍ تحميل أوراق العمل…" },
   sheetsFailed: {
@@ -2285,7 +2285,11 @@ function Inner({
                   setPreview({ state: "idle" });
                   setBlocker(null);
                   if (f === "xlsx") void loadSheets();
-                  else setSheets({ state: "idle" });
+                  else {
+                    // a listing still in flight for the previous choice must not land later
+                    sheetSeq.current++;
+                    setSheets({ state: "idle" });
+                  }
                 }}
                 style={{ inlineSize: "var(--target-min)", blockSize: "var(--target-min)" }}
               />
