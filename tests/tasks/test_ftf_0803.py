@@ -780,7 +780,11 @@ def _mount(volume: object) -> Mount | None:
     if isinstance(volume, dict):
         if not set(_present(volume)) <= {"type", "source", "target", "read_only", "bind", "volume"}:
             return None
-        if volume.get("bind") not in (None, {}) or volume.get("volume") not in (None, {}):
+        # older Compose prints a short-syntax bind's default `create_host_path: true`; any other
+        # bind or volume option (propagation, selinux, nocopy, subpath) is refused
+        if volume.get("bind") not in (None, {}, {"create_host_path": True}) or volume.get(
+            "volume"
+        ) not in (None, {}):
             return None
         d_kind, d_source, d_target = volume.get("type"), volume.get("source"), volume.get("target")
         read_only = volume.get("read_only", False)
