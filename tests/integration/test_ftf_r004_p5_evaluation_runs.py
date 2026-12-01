@@ -690,7 +690,9 @@ def main() -> None:
         and run_row["bridge_run_id"] == bridge.run_id
         and run_row["suite_sha256"] == plan_sha
         and run_row["model_version_id"] == versions[p_main]
-        and run_row["compatibility_tuple"]["inspect_version"] == bridge.inspect_version,
+        and run_row["compatibility_tuple"]["inspect_version"] == bridge.inspect_version
+        and run_row["compatibility_tuple"]["inspect_ai_lock_sha256"]
+        == bridge.inspect_ai_lock_sha256,
     )
     check(
         "result_sha256 equals this proof's independent recompute from the raw rows",
