@@ -174,7 +174,7 @@ def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> 
 
 def _api_on_path() -> None:
     api = str(Path(__file__).resolve().parents[2] / "apps" / "api")
-    if api not in sys.path:
+    if sys.path.count(api) == 0:
         sys.path.insert(0, api)
 
 
@@ -188,8 +188,8 @@ def _canonical_id(value: str, name: str) -> uuid.UUID:
 def _train_records(path: str) -> dict[str, dict[str, object]]:
     records: dict[str, dict[str, object]] = {}
     with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
+        for line in handle.read().splitlines():
+            if not line or line.isspace():
                 continue
             item = json.loads(line)
             if type(item) is not dict or set(item) != {"record_id", "messages", "metadata"}:

@@ -198,7 +198,8 @@ def derive_model_facts(loaded: LoadedBaseArtifact) -> DerivedModelFacts:
     methods, quantization, checkpointing = _method_facts(loaded, family)
     weight_names = sorted(name for name, _header in loaded.weights)
     index = "model.safetensors.index.json"
-    names = sorted({*_SOURCE_NAMES, *weight_names, *([index] if index in expected else [])})
+    indexed = [index] if expected.get(index) is not None else []
+    names = sorted({*_SOURCE_NAMES, *weight_names, *indexed})
     source_files = tuple((name, expected[name]) for name in names)
     source_sha = hashlib.sha256(
         json.dumps([list(p) for p in source_files], separators=(",", ":")).encode()

@@ -1469,7 +1469,7 @@ def cli_inprocess_suite() -> None:
             },
         ]
         jsonl = Path(work) / "train.jsonl"
-        jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n\n")
+        jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n   \n\n")
         ids = {k: str(uuid.uuid4()) for k in ("project", "artifact", "manifest")}
         argv = [
             "record-auto-inputs",
@@ -1690,6 +1690,270 @@ def inputs_store_error_with_impact() -> Any:
     from app.training.training_experiment_store import TrainingExperimentError
 
     return TrainingExperimentError("not_found").impact
+
+
+# ---------------------------------------------------------------------------------------------
+# K: derivation refusals on a verified artifact whose record is altered after verification, the
+#    worker recording plumbing, and the other worker-entry commands (Law 15 regressions)
+# ---------------------------------------------------------------------------------------------
+
+
+def derivation_edges_suite() -> None:
+    import dataclasses
+
+    from app.model_versions.import_artifact_validators import SafetensorsHeader, TensorInfo
+
+    loaded = verify(build())
+    without = dataclasses.replace(
+        loaded, files=tuple(f for f in loaded.files if f.path != "config.json")
+    )
+    got = code_of(lambda: deriv.derive_model_facts(without))
+    check(
+        "K",
+        f"a source file the manifest does not list: source_file_missing ({got})",
+        got == "source_file_missing",
+    )
+    for label, mc_over, code in (
+        ("a family the config does not name", {"model_type": "mistral"}, "model_family_unknown"),
+        ("an empty family", {"model_type": ""}, "model_family_unknown"),
+        ("a family that is not a string", {"model_type": 7}, "model_family_unknown"),
+    ):
+        odd = dataclasses.replace(
+            loaded, model_config=dataclasses.replace(loaded.model_config, **mc_over)
+        )
+        got = code_of(lambda odd=odd: deriv.derive_model_facts(odd))
+        check("K", f"{label}: {code} ({got})", got == code)
+    empty = SafetensorsHeader(
+        tensors=(("x", TensorInfo("F32", (0, 4), 0, 0)),), metadata=(), header_size=8, data_size=0
+    )
+    zero = dataclasses.replace(loaded, weights=(("model.safetensors", empty),))
+    got = code_of(lambda: deriv.derive_model_facts(zero))
+    check(
+        "K",
+        f"tensors with zero parameters: parameter_count_unknown ({got})",
+        got == "parameter_count_unknown",
+    )
+    for label, tpl, code in (
+        ("no template digest", None, "chat_template_missing"),
+        ("a template digest the file does not have", "0" * 64, "tokenizer_unusable"),
+    ):
+        odd = dataclasses.replace(
+            loaded,
+            tokenizer_config=dataclasses.replace(loaded.tokenizer_config, chat_template_sha256=tpl),
+        )
+        got = code_of(lambda odd=odd: deriv.analysis_tokenizer(odd))
+        check("K", f"analysis tokenizer, {label}: {code} ({got})", got == code)
+    check(
+        "K",
+        "keys differing only in case are distinct keys",
+        deriv._json_object(b'{"A": 1, "a": 2}') == {"A": 1, "a": 2},
+    )
+    for label, body in (
+        ("a duplicate key", b'{"a": 1, "a": 2}'),
+        ("a JSON array", b"[1]"),
+        ("not UTF-8", b"\xff"),
+    ):
+        got = code_of(lambda body=body: deriv._json_object(body))
+        check("K", f"{label}: source_file_unreadable ({got})", got == "source_file_unreadable")
+    indexed = llama_files()
+    names = [n for n, _ in deriv.derive_model_facts(verify(build(indexed))).source_files]
+    check(
+        "K",
+        "without an index file the source files are the four read files",
+        names == sorted(indexed),
+    )
+
+
+def recording_suite() -> None:
+    import contextlib
+
+    from workers.training import auto_input_recording as recording
+
+    names = (
+        "tenant_scoped_session_for",
+        "get_artifact",
+        "verify_base_artifact",
+        "derive_model_facts",
+        "analysis_tokenizer",
+        "record_model_facts",
+        "record_token_statistics",
+        "record_hardware_profile",
+    )
+    saved = {n: getattr(recording, n) for n in names}
+    calls: list[tuple[str, Any]] = []
+    session = SimpleNamespace(expunge=lambda obj: calls.append(("expunge", obj)))
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Any:
+        calls.append(("session", (factory, context.organization_id)))
+        yield session
+
+    artifact = SimpleNamespace(id=uuid.uuid4(), base_model_revision="rev-9")
+    work = Path(tempfile.mkdtemp(prefix="ftf0702p2-rec-"))
+    try:
+        recording.tenant_scoped_session_for = scoped
+        recording.record_hardware_profile = lambda s, c, **kw: (
+            calls.append(("hw", (s, c.organization_id, kw))),
+            SimpleNamespace(id=uuid.UUID(int=3)),
+        )[1]
+        got = recording.record_hardware_profile_result(
+            "factory", ORG, blocked_profile(), worker_id="w-7", request_id="req-7"
+        )
+        hw = next(c for c in calls if c[0] == "hw")[1]
+        check(
+            "K",
+            "record_hardware_profile_result: one tenant session, the result, worker and request id, the row id back",
+            got == uuid.UUID(int=3)
+            and ("session", ("factory", ORG)) in calls
+            and hw[0] is session
+            and hw[1] == ORG
+            and hw[2]["result"] == blocked_profile()
+            and hw[2]["worker_id"] == "w-7"
+            and hw[2]["actor"] == inputs_store.RecordingActor("training-worker", "req-7"),
+        )
+        calls.clear()
+        recording.get_artifact = (
+            lambda s, c, artifact_id: artifact
+            if artifact_id == artifact.id
+            else (_ for _ in ()).throw(inputs_store.ArtifactNotFoundError("x"))
+        )
+        seen_dir: list[Path] = []
+
+        def fake_verify(
+            art: Any, *, connection: Any, directory: Path, policy: Any, fetch: Any
+        ) -> Any:
+            directory.mkdir()
+            (directory / "f").write_text("x")
+            seen_dir.append(directory)
+            calls.append(("verify", (art, connection, policy, fetch)))
+            return "loaded"
+
+        recording.verify_base_artifact = fake_verify
+        recording.derive_model_facts = lambda loaded: ("facts", loaded)
+        recording.analysis_tokenizer = lambda loaded: ("tok", loaded)
+        recording.record_model_facts = lambda s, c, facts, *, actor: (
+            calls.append(("facts", (facts, actor))),
+            SimpleNamespace(id=uuid.UUID(int=4)),
+        )[1]
+        recording.record_token_statistics = lambda s, c, **kw: (
+            calls.append(("tokens", kw)),
+            SimpleNamespace(id=uuid.UUID(int=5)),
+        )[1]
+        got = recording.record_artifact_inputs(
+            "factory",
+            ORG,
+            project_id=PROJECT,
+            artifact_id=artifact.id,
+            split_manifest_id=MANIFEST,
+            train_records={"d:0": {}},
+            connection="conn",
+            work_dir=work,
+            request_id="req-8",
+            policy="pol",
+            fetch="fetch",
+        )
+        tokens = dict(calls).get("tokens", {})
+        check(
+            "K",
+            "record_artifact_inputs: verifies the artifact with the given connection, records facts then statistics",
+            got == recording.RecordedArtifactInputs(uuid.UUID(int=4), uuid.UUID(int=5))
+            and ("expunge", artifact) in calls
+            and dict(calls)["verify"] == (artifact, "conn", "pol", "fetch")
+            and dict(calls)["facts"]
+            == (("facts", "loaded"), inputs_store.RecordingActor("training-worker", "req-8"))
+            and tokens.get("tokenizer") == ("tok", "loaded")
+            and tokens.get("tokenizer_revision") == "rev-9"
+            and tokens.get("project_id") == PROJECT
+            and tokens.get("split_manifest_id") == MANIFEST
+            and tokens.get("train_records") == {"d:0": {}}
+            and tokens.get("actor") == inputs_store.RecordingActor("training-worker", "req-8"),
+        )
+        check(
+            "K",
+            "the verified files are removed afterwards",
+            bool(seen_dir) and not seen_dir[0].exists() and seen_dir[0].parent == work,
+        )
+
+        def refuse(art: Any, **kw: Any) -> Any:
+            kw["directory"].mkdir()
+            seen_dir.append(kw["directory"])
+            raise bal.BaseArtifactLoadError("digest_mismatch", "x")
+
+        recording.verify_base_artifact = refuse
+        got = None
+        try:
+            recording.record_artifact_inputs(
+                "factory",
+                ORG,
+                project_id=PROJECT,
+                artifact_id=artifact.id,
+                split_manifest_id=MANIFEST,
+                train_records={},
+                connection="conn",
+                work_dir=work,
+                request_id="r",
+            )
+        except bal.BaseArtifactLoadError as exc:
+            got = exc.code
+        check(
+            "K",
+            "a refused verification propagates and still removes the files",
+            got == "digest_mismatch" and not seen_dir[-1].exists(),
+        )
+        got = None
+        try:
+            recording.record_artifact_inputs(
+                "factory",
+                ORG,
+                project_id=PROJECT,
+                artifact_id=uuid.uuid4(),
+                split_manifest_id=MANIFEST,
+                train_records={},
+                connection="conn",
+                work_dir=work,
+                request_id="r",
+            )
+        except inputs_store.AutoInputsRecordError as exc:
+            got = exc.code
+        check(
+            "K",
+            f"an artifact the organization does not have: artifact_not_found ({got})",
+            got == "artifact_not_found",
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(recording, name, value)
+    check(
+        "K",
+        "session_factory_from_environment refuses a missing database URL",
+        _store_code_any(lambda: recording.session_factory_from_environment({})) == "ValueError",
+    )
+
+
+def _store_code_any(fn: Callable[[], Any]) -> str | None:
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        return type(exc).__name__
+    return None
+
+
+def entry_regression_suite() -> None:
+    """Law 15: the worker entry gained two commands; every other command's proof still passes."""
+    for test in ("test_ftf_0705.py", "test_ftf_0803.py", "test_ftf_0803_p2.py", "test_ftf_0806.py"):
+        run = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "tasks" / test)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        check(
+            "R",
+            f"{test} passes unchanged ({run.returncode} {run.stdout[-160:]})",
+            run.returncode == 0,
+        )
 
 
 def regression_0706_suite() -> None:
@@ -2025,7 +2289,10 @@ def main() -> int:
     cli_suite()
     cli_inprocess_suite()
     impact_suite()
+    derivation_edges_suite()
+    recording_suite()
     regression_0706_suite()
+    entry_regression_suite()
     migration_suite()
     wiring_suite()
     fault_suite()
