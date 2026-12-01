@@ -1,0 +1,49 @@
+openapi: 3.1.0
+info:
+  title: Sovra Phase 08 Interface (ComputeProvider)
+  version: 0.1.0
+  description: >-
+    Frozen shared phase interface for Phase 8 (Compute providers and durable
+    job admission, Sections 18-20, 41-43, 70, 77.6) at the declared owner paths
+    (`packages/contracts/openapi/08-interface.yaml` +
+    `packages/contracts/jsonschema/08-domain.schema.json`). FTF-0803
+    ("LocalNvidiaProvider") is this phase's contract owner
+    (`contract_owner: FTF-0803`, lock `contracts:08`).
+
+    This file declares ZERO HTTP paths. The task's API contract is
+    "ComputeProvider and durable job-admission/activity contracts; internal
+    signed worker API only": a compute provider runs inside the worker (the
+    isolated local runtime agent of Section 70.2), never behind a browser-facing
+    route, and nothing in `apps/api` or `apps/web` imports it. Declaring a route
+    would be a placeholder endpoint (Law 11).
+
+    `x-compute-provider` below is the internal ComputeProvider interface
+    (Section 18), listing only the operations that are really built, each with
+    the module that implements it. FTF-0803-P2 adds `provision`, `get_status`
+    and `terminate` (the durable exclusive device lease) under the same lock;
+    `estimate` belongs to FTF-0806 and `get_cost` to FTF-0807, and each extends
+    this file when it is built. The result shapes are in
+    `08-domain.schema.json`; `tests/tasks/test_ftf_0803.py` byte-compares this
+    file and the schema with the module constants and validates real provider
+    output against the schema, so neither can drift.
+paths: {}
+x-compute-provider:
+  providers:
+    local_nvidia:
+      module: workers/training/local_nvidia_provider.py
+      class: LocalNvidiaProvider
+      worker_entry: python -m workers.training compute-inventory
+      approved_roots_env: SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS
+  operations:
+    validate:
+      signature: async def validate(self) -> ProviderValidation
+      result: '#/components/schemas/ProviderValidation'
+      owner: FTF-0803
+components:
+  schemas:
+    ProviderValidation:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProviderValidation'
+    ComputeInventory:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeInventory'
+    ProviderBlocked:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProviderBlocked'

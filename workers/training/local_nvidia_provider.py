@@ -103,7 +103,7 @@ class LocalPathRefused(Exception):
 def _plain_absolute(path: object) -> bool:
     return (
         isinstance(path, str)
-        and 0 < len(path) <= MAX_PATH_CHARS
+        and len(path) <= MAX_PATH_CHARS
         and "\x00" not in path
         and os.path.isabs(path)
     )
@@ -128,7 +128,7 @@ class ApprovedLocalPaths:
     @classmethod
     def from_environment(cls, env: Mapping[str, str]) -> ApprovedLocalPaths:
         raw = env.get(APPROVED_ROOTS_ENV, "")
-        return cls(tuple(part for part in raw.split(os.pathsep) if part.strip()))
+        return cls(tuple(part for part in raw.split(os.pathsep) if part))
 
     def resolve(self, path: object) -> str:
         """The real directory `path` names, or `LocalPathRefused`."""

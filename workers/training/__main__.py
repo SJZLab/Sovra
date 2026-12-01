@@ -10,16 +10,28 @@ Requirements come from the model's Section 13 `TrainingCapability` (`--min-gpu-v
 `SOVRA_TRAINING_WORK_DIR` (or `--work-dir`) and the `SOVRA_STORAGE_S3_*` /
 `SOVRA_TRAINING_OBJECT_STORE_BUCKET` variables read by `object_store_probe.probe_from_environment`.
 Secrets are never printed.
+
+`compute-inventory` is the local_nvidia ComputeProvider's `validate()` (FTF-0803, Section 18-19):
+the work directory must resolve inside a root approved by `SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS`
+(path-separator list), then the real machine is probed. It prints the typed `ComputeInventory` or
+`ProviderBlocked` as one JSON object and exits 0 for AVAILABLE, 3 for BLOCKED (an unapproved path
+included) and 2 for a usage error.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
 
+from workers.training.local_nvidia_provider import (
+    ApprovedLocalPaths,
+    ComputeInventory,
+    LocalNvidiaProvider,
+)
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
     HostAccess,
@@ -48,7 +60,33 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument("--min-free-storage-gb", type=int, required=True)
     validate.add_argument("--work-dir", default=None)
     validate.add_argument("--allow-development-host", action="store_true")
+    inventory = commands.add_parser(
+        "compute-inventory", help="the local_nvidia provider's real GPU inventory"
+    )
+    inventory.add_argument("--min-free-storage-gb", type=int, required=True)
+    inventory.add_argument("--work-dir", default=None)
+    inventory.add_argument("--allow-development-host", action="store_true")
     return parser
+
+
+def _compute_inventory(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        provider = LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=args.min_free_storage_gb * GIB,
+            object_store=probe_from_environment(environ),
+            allow_development_host=args.allow_development_host,
+            host=host,
+        )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = asyncio.run(provider.validate())
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(result, ComputeInventory) else EXIT_BLOCKED
 
 
 def main(
@@ -61,6 +99,8 @@ def main(
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_SUPPORTED
+    if args.command == "compute-inventory":
+        return _compute_inventory(args, environ, host)
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
     try:
         requirements = EnvironmentRequirements(
