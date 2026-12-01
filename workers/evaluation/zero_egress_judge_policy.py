@@ -52,7 +52,9 @@ Disclosed (not hidden): no EvaluationRun or workflow calls this yet (UNWIRED;
 first callers FTF-R004-P3/P4 and FTF-0618); the approval is caller-supplied
 plain JSON until an approval store exists; a real private judge behind the org
 gateway is BLOCKED_EXTERNAL and is proven here only against the local TLS
-gateway stand-in; non-bypassable network-layer denial is FTF-0907/0906/0902.
+gateway stand-in; non-bypassable network-layer denial is FTF-0906/0902. FTF-0907:
+`decide_judge_plan` admits the approved route (`admit_judge_route`) and `run_private_judge`
+calls `grade_llm_judge` only through `guarded_judge_call`; a denial is a blocked outcome.
 """
 
 from __future__ import annotations
@@ -75,6 +77,14 @@ from packages.litellm_client.route_attestation import (
 )
 from packages.litellm_client.secret_manager_integration import OpenBaoConfig
 from packages.model_catalog.route_snapshot import RouteQualificationInvalidError, pin_route_identity
+from packages.security.external_judge_denial import (
+    ExternalJudgeError,
+    JudgeAdmission,
+    JudgeRoute,
+    ProfilesInForce,
+    admit_judge_route,
+    guarded_judge_call,
+)
 from packages.security.outbound_guard import OutboundGuardError
 from packages.security.security_profile_enforcement import (
     _BOUNDARY_ONLY_PROFILES as STRICT_PROFILES,
@@ -599,6 +609,9 @@ class JudgePlan:
     approval_defect: str | None = None
     human_reviewer_roles: frozenset[Role] = frozenset()
     approval: PrivateJudgeApproval | None = None
+    # FTF-0907: the security-layer admission of the approved judge route, issued with the plan.
+    # `run_private_judge` reaches the judge only through `guarded_judge_call` with it.
+    judge_admission: JudgeAdmission | None = field(default=None, compare=False, repr=False)
     # init=False: `dataclasses.replace` / `copy.replace` rebuild through __init__, so they
     # cannot carry the issuer sentinel across (`run_private_judge` refuses a replaced plan).
     _issued: object = field(default=None, init=False, repr=False, compare=False)
@@ -615,6 +628,7 @@ def _plan(
     approval_defect: str | None = None,
     human_reviewer_roles: frozenset[Role] = frozenset(),
     approval: PrivateJudgeApproval | None = None,
+    judge_admission: JudgeAdmission | None = None,
 ) -> JudgePlan:
     _log.info(
         "judge_plan",
@@ -635,6 +649,7 @@ def _plan(
         approval_defect,
         human_reviewer_roles,
         approval,
+        judge_admission,
     )
     object.__setattr__(plan, "_issued", _ISSUER)
     return plan
@@ -673,6 +688,31 @@ def _attestation_defect(
     ):
         return "judge_admission_mismatch"
     return None
+
+
+def _judge_route(approval: PrivateJudgeApproval) -> JudgeRoute:
+    """The FTF-0907 route of an approved private judge, built only from the server-side parsed
+    approval (never from a caller-supplied destination). The approval refuses every fallback
+    (`judge_fallback_not_permitted`), so its fallback list is fully enumerated and empty.
+    Raises FTF-0907 `ExternalJudgeError` or FTF-0901 `SecurityProfileEnforcementError` on a
+    record that is not a valid destination."""
+    upstream = approval.upstream
+    return JudgeRoute(
+        approval.judge_model_id,
+        None if upstream is None else Destination(upstream.kind, upstream.provider),
+        (),
+        True,
+    )
+
+
+def _admit(approval: PrivateJudgeApproval, profiles: ProfilesInForce) -> JudgeAdmission | str:
+    """FTF-0907 admission of the approved route, or the stable code of its denial."""
+    try:
+        return admit_judge_route(_judge_route(approval), profiles)
+    except ExternalJudgeError as exc:
+        return exc.code
+    except SecurityProfileEnforcementError:
+        return "external_judge_invalid_request"
 
 
 def decide_judge_plan(
@@ -760,7 +800,18 @@ def decide_judge_plan(
             except (OutboundGuardError, OutboundPolicyError):
                 defect = "judge_route_identity_unverified"
             if defect is None:
-                return issue(JudgeMode.PRIVATE_LLM_JUDGE, "private_judge_attested", approval=parsed)
+                admitted = _admit(
+                    parsed, ProfilesInForce(organization_profile, project_profile, job_profile)
+                )
+                if isinstance(admitted, str):
+                    defect = admitted
+                else:
+                    return issue(
+                        JudgeMode.PRIVATE_LLM_JUDGE,
+                        "private_judge_attested",
+                        approval=parsed,
+                        judge_admission=admitted,
+                    )
 
     authorized_roles: set[Role] = set()
     for reviewer in reviewers:
@@ -836,7 +887,7 @@ def run_private_judge(
         raise JudgePlanError()
     if plan.organization_id != context.organization_id:
         raise JudgePlanError()
-    _organization_profile, _project_profile, profile = load_profiles_in_force(
+    organization_profile, project_profile, profile = load_profiles_in_force(
         session, context, plan.project_id, job_profile
     )
     if security_profile_rank(profile) != security_profile_rank(plan.profile) or not _is_strict(
@@ -846,10 +897,12 @@ def run_private_judge(
     if approval.expires_at <= now or approval.approved_at > now:
         return _blocked("judge_approval_expired")
     base_url, secret_ref = _load_connection(session, context, plan.connection_id)
-    try:
-        result = grade_llm_judge(
+
+    def send(route: JudgeRoute) -> LlmJudgeResult:
+        # `route` is FTF-0907's admitted snapshot, re-checked against the profile in force now.
+        return grade_llm_judge(
             base_url=base_url,
-            judge_model_id=approval.judge_model_id,
+            judge_model_id=route.judge_model_id,
             candidate_model_id=candidate_model_id,
             # Recorded design deviation (see the submission): the design approves `judge_model_id`
             # only, but FTF-0616 refuses an echo outside this set, so an alias judge could never
@@ -865,8 +918,22 @@ def run_private_judge(
             policy=policy,
             now=now,
         )
+
+    try:
+        result = guarded_judge_call(
+            plan.judge_admission,
+            _judge_route(approval),
+            ProfilesInForce(organization_profile, project_profile, job_profile),
+            send,
+        )
     except LlmJudgeGraderError:
         raise JudgeCallRefusedError() from None
+    except ExternalJudgeError as exc:
+        # FTF-0907 denial (missing/forged admission, changed route, profile now denies):
+        # visible as blocked, never as a verdict, and nothing was sent (Law 17).
+        return _blocked(exc.code)
+    except SecurityProfileEnforcementError:
+        return _blocked("external_judge_invalid_request")
     if result.state is LlmJudgeState.PASSED or result.state is LlmJudgeState.FAILED:
         if (
             result.route_identity_state is not RouteIdentityState.VERIFIED
