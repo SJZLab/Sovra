@@ -68,6 +68,9 @@ VOCAB = {"[UNK]": 0, "<s>": 1, "</s>": 2, "hello": 3, "world": 4}
 def tokenizer_json(vocab: dict[str, int] | None = None) -> bytes:
     tok = Tokenizer(models.WordLevel(vocab=dict(vocab or VOCAB), unk_token="[UNK]"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    # BOS/EOS are control tokens (matched whole), as in a real tokenizer.json: the FTF-0707
+    # preflight requires each assistant turn to end with one.
+    tok.add_special_tokens([t for t in ("<s>", "</s>") if t in (vocab or VOCAB)])
     return tok.to_str().encode("utf-8")
 
 
@@ -85,7 +88,8 @@ def config_json(**over: Any) -> bytes:
 
 
 CHAT_TEMPLATE = (
-    "{% for m in messages %}{{ m['role'] }} : {{ m['content'] }}\n{% endfor %}"
+    "{% for m in messages %}{{ m['role'] }} : {{ m['content'] }}"
+    "{% if m['role'] == 'assistant' %}{{ eos_token }}{% endif %}\n{% endfor %}"
     "{% if add_generation_prompt %}assistant : {% endif %}"
 )
 

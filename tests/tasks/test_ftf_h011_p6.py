@@ -498,6 +498,8 @@ def test_worksheet_probe_content_type_is_exact() -> None:
 
 def test_unrecognised_sheet_state_is_kept_exact_and_flagged_hidden() -> None:
     # `hidden` is True for anything but the exact string `visible`; the state is never folded.
+    # FTF-H011-P7 (review WS-STATE-LEAK): a state outside the OOXML values is workbook text, so it
+    # is reported as `hidden` instead of verbatim; `Visible` is still never folded to `visible`.
     data = t505.book(
         extra_sheets=[("Odd", "rId2", "Visible")],
         rel_extra=(
@@ -507,9 +509,9 @@ def test_unrecognised_sheet_state_is_kept_exact_and_flagged_hidden() -> None:
     result = sheets(data)
     check(
         "SHEET-15",
-        "a state that is not exactly `visible` is kept verbatim and flagged hidden",
+        "a state that is not exactly `visible` is never folded: reported hidden and flagged hidden",
         [(s["state"], s["hidden"]) for s in result.sheets]
-        == [("visible", False), ("Visible", True)],
+        == [("visible", False), ("hidden", True)],
     )
 
 
@@ -1249,33 +1251,47 @@ def test_probe_rows_are_additive() -> None:
         )
 
 
-# The P2 table's CHECK admits csv/json/jsonl only: an XLSX proposal is refused up front.
-def test_xlsx_proposal_is_refused_until_the_schema_admits_it() -> None:
+# FTF-H011-P7 (was: "the P2 table's CHECK admits csv/json/jsonl only: an XLSX proposal is refused
+# up front"): migration 0041 admits xlsx, so an XLSX proposal that names its worksheet reaches the
+# real preview, and one that names none is refused before any byte is read.
+def test_xlsx_proposal_needs_a_worksheet() -> None:
     import re
     import uuid
 
     import app.datasets.dataset_mapping_store as store
 
-    migration = next((ROOT / "apps/api/alembic/versions").glob("*_dataset_mappings.py")).read_text()
+    setters = sorted(
+        path
+        for path in (ROOT / "apps/api/alembic/versions").glob("*.py")
+        if "ck_dataset_mappings_importer" in path.read_text()
+        and re.search(r"^_IMPORTERS = ", path.read_text(), re.M)
+    )
+    migration = setters[-1].read_text() if setters else ""
     m = re.search(r"^_IMPORTERS = \((.*?)\)$", migration, re.M)
     in_migration = frozenset(re.findall(r'"([a-z]+)"', m.group(1))) if m else frozenset()
     check(
         "STORE-1",
-        f"STORABLE_IMPORTERS equals the migration's CHECK ({sorted(in_migration)})",
-        store.STORABLE_IMPORTERS == in_migration and "xlsx" not in in_migration,
+        f"STORABLE_IMPORTERS equals the latest migration's CHECK ({sorted(in_migration)})",
+        store.STORABLE_IMPORTERS == in_migration and "xlsx" in in_migration,
     )
-    calls: list[str] = []
     orig = (
         store._authorized_dataset,
         store._finished_preview,
         store._require_actor,
         store._require_ids,
     )
-    store._require_actor = lambda *a, **k: None
-    store._require_ids = lambda *a, **k: None
-    store._authorized_dataset = lambda *a, **k: (None, None, None, "xlsx")
-    store._finished_preview = lambda *a, **k: calls.append("preview")  # type: ignore[assignment]
-    try:
+
+    class _Stop(Exception):
+        pass
+
+    def propose(document: dict[str, object]) -> tuple[str | None, list[str]]:
+        calls: list[str] = []
+
+        def fake_preview(*_a: object, **_k: object) -> None:
+            calls.append("preview")
+            raise _Stop
+
+        store._finished_preview = fake_preview  # type: ignore[assignment]
         code = None
         try:
             store.propose_dataset_mapping(
@@ -1283,17 +1299,23 @@ def test_xlsx_proposal_is_refused_until_the_schema_admits_it() -> None:
                 None,  # type: ignore[arg-type]
                 project_id=uuid.uuid4(),
                 dataset_id=uuid.uuid4(),
-                mapping_document={
-                    "shape": "prompt_completion",
-                    "prompt": {"index": 0},
-                    "completion": {"index": 1},
-                    "xlsx": {"sheet_name": "Data", "header_row": 0},
-                },
+                mapping_document=document,
                 storage=None,  # type: ignore[arg-type]
                 actor=store.MappingActor("user", "u", "workspace_admin", "r"),
             )
         except store.MappingStoreError as exc:
             code = exc.code
+        except _Stop:
+            code = None
+        return code, calls
+
+    store._require_actor = lambda *a, **k: None
+    store._require_ids = lambda *a, **k: None
+    store._authorized_dataset = lambda *a, **k: (None, None, None, "xlsx")
+    base = {"shape": "prompt_completion", "prompt": {"index": 0}, "completion": {"index": 1}}
+    try:
+        named = propose({**base, "xlsx": {"sheet_name": "Data", "header_row": 0}})
+        unnamed = propose(dict(base))
     finally:
         (
             store._authorized_dataset,
@@ -1303,8 +1325,13 @@ def test_xlsx_proposal_is_refused_until_the_schema_admits_it() -> None:
         ) = orig
     check(
         "STORE-2",
-        f"an XLSX proposal is importer_unavailable before any byte is read (got {code}, {calls})",
-        code == "importer_unavailable" and calls == [],
+        f"an XLSX proposal naming its sheet reaches the real preview (got {named})",
+        named == (None, ["preview"]),
+    )
+    check(
+        "STORE-2",
+        f"an XLSX proposal naming no sheet is mapping_invalid, no byte read (got {unnamed})",
+        unnamed == ("mapping_invalid", []),
     )
 
 
