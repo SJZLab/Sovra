@@ -1579,6 +1579,31 @@ def test_g_partial_unique_race() -> None:
 
 def test_g_mutation_pins() -> None:
     """Each branch the first mutation-gate run showed unpinned, pinned by its own observable."""
+    check(
+        "I",
+        "only an exact outage code is transient",
+        xstore._Stop("argilla_unavailable").transient
+        and not xstore._Stop(" argilla_unavailable").transient
+        and not xstore._Stop("Argilla_Unavailable").transient,
+    )
+    check(
+        "I",
+        "a verdict code is never transient",
+        not any(xstore._Stop(c).transient for c in xstore._TERMINAL),
+    )
+    for name in ("Language", " language", "language "):
+        try:
+            ex.export_line(
+                content={"messages": [{"role": "user", "content": []}], "metadata": {name: "en"}},
+                group_id="0" * 64,
+                record_id="r",
+                record_sha256="1" * 64,
+                approvals=[APPROVAL],
+            )
+            refused = False
+        except ValueError:
+            refused = True
+        check("I", f"a variant metadata name {name!r} is refused, never normalized", refused)
     for bad in ("Duplicate_Export", " duplicate_export", "duplicate_export "):
         try:
             xstore.ReviewExportError(bad)
