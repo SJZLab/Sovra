@@ -1091,6 +1091,52 @@ def hardening_suite() -> None:
             "blocked",
             "listing_unreadable",
         )
+
+    def rewritten_listing(c: Case, edit: Callable[[str], str]) -> Case:
+        """The store's real listing for this case, edited (all other requests pass through)."""
+
+        def respond(u: str) -> GuardedResponse | None:
+            if "versions=" not in u:
+                return None
+            parts = urlsplit(u)
+            q = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
+            real = c.store._list(u, q).body.decode()
+            return GuardedResponse(status=200, headers={}, body=edit(real).encode(), final_url=u)
+
+        c.store.fail = respond
+        c.store.page_size = 1000
+        return c
+
+    expect_refused(
+        "a complete listing under the wrong root element",
+        run(
+            rewritten_listing(
+                build_case(), lambda x: x.replace("ListVersionsResult", "ListBucketResult")
+            )
+        ),
+        "object_store_unavailable",
+        "blocked",
+        "listing_unreadable",
+    )
+    expect_refused(
+        "a complete listing plus one keyless version",
+        run(
+            rewritten_listing(
+                build_case(),
+                lambda x: x.replace(
+                    "<IsTruncated>", "<Version><IsLatest>true</IsLatest></Version><IsTruncated>", 1
+                ),
+            )
+        ),
+        "object_store_unavailable",
+        "blocked",
+        "listing_unreadable",
+    )
+    check(
+        "an unedited real listing passed through the same hook loads",
+        run(rewritten_listing(build_case(), lambda x: x)).error is None,
+    )
+
     for label, key in (
         ("a delete marker on model.safetensors", "model.safetensors"),
         ("a delete marker on the manifest", bal.MANIFEST_NAME),
@@ -1289,6 +1335,11 @@ def hardening_suite() -> None:
             "tokenizer_config nested auto_map",
             "tokenizer_config.json",
             tokenizer_config_json(processor={"auto_map": {"AutoTokenizer": "t.T"}}),
+        ),
+        (
+            "a key equal only under full case folding (long s)",
+            "config.json",
+            config_json(**{"tru\u017ft_remote_code": True}),
         ),
         (
             "tokenizer_config Trust_Remote_Code",
