@@ -55,13 +55,12 @@ Recorder = Callable[..., RecordedRun]
 
 def compatibility_tuple(result: BridgeRunResult) -> tuple[tuple[str, str | None], ...]:
     attestation = result.pinned_attestation
-    pairs: list[tuple[str, str | None]] = [
-        (f.name, getattr(attestation, f.name))
-        for f in fields(attestation)
-        if f.name != _NOT_A_FINGERPRINT
-    ]
-    pairs.append((INSPECT_VERSION_KEY, result.inspect_version))
-    return tuple(sorted(pairs))
+    view: dict[str, str | None] = {
+        f.name: getattr(attestation, f.name) for f in fields(attestation)
+    }
+    del view[_NOT_A_FINGERPRINT]  # the observation time is not a fingerprint
+    view[INSPECT_VERSION_KEY] = result.inspect_version
+    return tuple(sorted(view.items()))
 
 
 def run_input(

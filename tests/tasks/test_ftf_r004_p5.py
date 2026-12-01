@@ -342,6 +342,11 @@ def part_m_sql() -> None:
         for needle in (
             "CREATE TABLE evaluation_runs (",
             "CREATE TABLE evaluation_case_results (",
+            "project_id UUID NOT NULL, suite_id UUID NOT NULL, model_version_id UUID, baseline_catalog_entry_id UUID,",
+            "candidate_freeze_id UUID, cost NUMERIC(18, 6),",
+            "project_id UUID NOT NULL, evaluation_run_id UUID NOT NULL, case_id UUID NOT NULL,",
+            "created_by VARCHAR(200) NOT NULL, created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,",
+            "inference_cost NUMERIC(18, 6), created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,",
             "CONSTRAINT ck_evaluation_runs_one_target CHECK (num_nonnulls(model_version_id, baseline_catalog_entry_id) = 1)",
             "CONSTRAINT fk_evaluation_runs_suite FOREIGN KEY(organization_id, project_id, suite_id) REFERENCES evaluation_suites (organization_id, project_id, id) ON DELETE RESTRICT",
             "CONSTRAINT fk_evaluation_runs_model_version FOREIGN KEY(organization_id, project_id, model_version_id) REFERENCES model_versions (organization_id, project_id, id) ON DELETE RESTRICT",
@@ -1016,7 +1021,15 @@ def part_s_refusals() -> None:
             w,
             "not an EvaluationRunInput",
             "invalid_evaluation_run",
-            lambda: record(w, SimpleNamespace(**dataclasses.asdict(run_input(w)))),
+            lambda: record(
+                w,
+                SimpleNamespace(
+                    **{
+                        f.name: getattr(run_input(w, bridge_run_id="ns-1"), f.name)
+                        for f in dataclasses.fields(store.EvaluationRunInput)
+                    }
+                ),
+            ),
         )
         refuses(
             w,
@@ -1026,6 +1039,8 @@ def part_s_refusals() -> None:
         )
         bad: list[tuple[str, dict[str, Any]]] = [
             ("unknown purpose", {"purpose": "final"}),
+            ("final purpose with whitespace", {"purpose": "final_qualification "}),
+            ("final purpose in another case", {"purpose": "Final_Qualification"}),
             ("purpose with whitespace", {"purpose": "development "}),
             ("project id as text", {"project_id": str(w.project)}),
             ("suite id as text", {"suite_id": str(w.suite)}),
@@ -1128,6 +1143,22 @@ def part_s_refusals() -> None:
             "SHAPE",
             "boundaries accepted: 128-char bridge run id, 512-char value, 32 entries",
             ok.replayed is False,
+        )
+        one = record(
+            w,
+            run_input(
+                w, bridge_run_id="one-pair", compatibility_tuple=(("inspect_version", "0.3.269"),)
+            ),
+        )
+        check("SHAPE", "a one-entry compatibility tuple is accepted", one.replayed is False)
+        upper = record(w, run_input(w, bridge_run_id="Run-UPPER"))
+        upper_again = record(w, run_input(w, bridge_run_id="Run-UPPER"))
+        check(
+            "IDEMPOTENT",
+            "a bridge run id is matched exactly (mixed case replays itself)",
+            upper.replayed is False
+            and upper_again.replayed is True
+            and upper_again.run.id == upper.run.id,
         )
         refuses(
             w,

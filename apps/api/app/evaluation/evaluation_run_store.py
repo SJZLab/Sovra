@@ -116,7 +116,8 @@ _SCORE: Final[Mapping[str, int | None]] = {
 _INCOMPLETE: Final = frozenset({"cancelled", "not_run"})
 _INCOMPLETE_RUN: Final = "incomplete_run"
 PURPOSES: Final = ("development", "final_qualification", "runtime_probe")
-_FINAL: Final = "final_qualification"
+# purposes whose run is sealed: refused on write in P5, redacted on read
+_SEALED: Final[Mapping[str, bool]] = {"final_qualification": True}
 # run purpose -> the only suite purpose it may run (final content is sealed behind FTF-H020)
 _SUITE_PURPOSE: Final[Mapping[str, str]] = {
     "development": "development",
@@ -131,7 +132,6 @@ _MAX_COMPAT_ENTRIES: Final = 32
 _MAX_COMPAT_VALUE: Final = 512
 _RESOURCE: Final = "evaluation_run"
 _AUDIT_ACTION: Final = "evaluation_run.record"
-_BRIDGE_RUN_UNIQUE: Final = "uq_evaluation_runs_bridge_run"
 
 STORE_ERROR_CODES: Final[Mapping[str, int]] = {
     "not_found": 404,
@@ -352,13 +352,15 @@ def _compatibility(pairs: object) -> dict[str, str | None]:
         if type(pair) is not tuple or len(pair) != 2:
             raise _fail("invalid_evaluation_run")
         key, value = pair
-        if type(key) is not str or _COMPAT_KEY.fullmatch(key) is None or key in out:
+        if type(key) is not str or _COMPAT_KEY.fullmatch(key) is None:
             raise _fail("invalid_evaluation_run")
         if value is not None and (
             type(value) is not str or not 1 <= len(value) <= _MAX_COMPAT_VALUE
         ):
             raise _fail("invalid_evaluation_run")
         out[key] = value
+    if len(out) != len(pairs):  # a repeated key
+        raise _fail("invalid_evaluation_run")
     return out
 
 
@@ -386,10 +388,10 @@ class _Checked:
 def _checked(record: object) -> tuple[EvaluationRunInput, _Checked]:
     if type(record) is not EvaluationRunInput:
         raise _fail("invalid_evaluation_run")
+    if _SEALED.get(record.purpose, False):
+        raise _fail("final_qualification_requires_sealed_run")
     if record.purpose not in PURPOSES:
         raise _fail("invalid_evaluation_run")
-    if record.purpose == _FINAL:
-        raise _fail("final_qualification_requires_sealed_run")
     for value in (record.project_id, record.suite_id):
         if type(value) is not uuid.UUID:
             raise _fail("invalid_evaluation_run")
@@ -548,7 +550,7 @@ def record_evaluation_run(
         raise _fail("incomplete_case_accounting")
 
     now = datetime.now(UTC)
-    passed = sum(1 for category in checked.categories.values() if category == "pass")
+    passed = sum(1 for category in checked.categories.values() if _SCORE[category] == 1)
     total = len(checked.categories)
     run = EvaluationRun(
         id=uuid.uuid4(),
@@ -570,7 +572,7 @@ def record_evaluation_run(
         critical_failures=sum(
             1
             for case_id, category in checked.categories.items()
-            if category != "pass" and suite_cases[case_id][0]
+            if _SCORE[category] != 1 and suite_cases[case_id][0]
         ),
         task_denominator=total,
         independent_group_count=len({group for _, group in suite_cases.values()}),
@@ -594,7 +596,7 @@ def record_evaluation_run(
             case_id=case_id,
             status=category,
             score=_SCORE[category],
-            failure_reason=None if category == "pass" else category,
+            failure_reason=None if _SCORE[category] == 1 else category,
             latency_ms=None,
             input_tokens=None,
             output_tokens=None,
@@ -616,7 +618,7 @@ def record_evaluation_run(
             session.flush()
     except IntegrityError as exc:
         diag = getattr(exc.orig, "diag", None)
-        if getattr(diag, "constraint_name", None) != _BRIDGE_RUN_UNIQUE:
+        if getattr(diag, "constraint_name", None) != "uq_evaluation_runs_bridge_run":
             raise
         raced = _find_by_bridge_run(session, context, record.project_id, record.bridge_run_id)
         if raced is None:
@@ -727,6 +729,6 @@ def get_evaluation_engine_evidence(
         raise _fail("not_found")
     cases = _case_rows(session, context, run)
     _verified(run, cases)
-    if run.purpose == _FINAL:
+    if _SEALED.get(run.purpose, False):
         return {**_identity(run), "final_test_restricted": True}
     return _full_view(run, cases)
