@@ -107,9 +107,9 @@ RULE_TABLE: Final[Mapping[str, Any]] = _frozen(
         },
         "gradient_checkpointing": {"when_supported": True},
         "checkpoints": {"per_run": 10, "max_checkpoints": 3},
-        # Out-of-memory retry ladder. Allowed actions only: halve the micro batch while doubling
-        # gradient accumulation (same effective batch), then enable gradient checkpointing.
-        # Never the sequence length, never the data.
-        "oom_retry": {"max_steps": 4},
+        # Out-of-memory retry ladder (Section 68.3: "Retry an OOM at most twice"). Allowed actions
+        # only: halve the micro batch while doubling gradient accumulation (same effective batch),
+        # then enable gradient checkpointing. Never the sequence length, never the data.
+        "oom_retry": {"max_steps": 2},
     }
 )

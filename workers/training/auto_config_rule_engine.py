@@ -1,5 +1,5 @@
 """AUTO configuration rule engine (FTF-0702; FINE_TUNING_FACTORY_RELEASE_1.md Sections 13, 14.1,
-15.1-15.5, 16 step 9, 68.4, 70, 77.3).
+15.1-15.5, 16 step 9, 68.3, 70, 77.3).
 
 A pure, deterministic, versioned function. Inputs are real facts only:
 
@@ -389,7 +389,7 @@ def _explain(setting: str, value: Any, rule: str, **inputs: Any) -> dict[str, An
 
 
 def _sequence_length(
-    tokens: TokenStatistics, model: ModelFacts, policy: str
+    tokens: TokenStatistics, model: ModelFacts, fit_longest_policy: bool
 ) -> tuple[int, dict[str, Any]]:
     limit = model.max_context_tokens
     fitting = [b for b in SEQUENCE_BUCKETS if b <= limit]
@@ -397,7 +397,7 @@ def _sequence_length(
         raise _fail("auto_sequence_length_unsupported")
     longest = _round_up_bucket(tokens.max_tokens)
     fit_longest = longest if longest is not None and longest <= limit else 0
-    if policy == "fit_longest":
+    if fit_longest_policy:
         if fit_longest == 0:
             raise AutoConfigBlocked(
                 "auto_sequence_length_decision_required",
@@ -416,9 +416,11 @@ def _sequence_length(
             max_tokens=tokens.max_tokens,
             model_max_context_tokens=limit,
         )
-    p95_bucket = _round_up_bucket(tokens.p95_tokens)
-    # min(model_limit, round_up_supported_bucket(p95)), kept on a supported bucket
-    selected = p95_bucket if p95_bucket is not None and p95_bucket <= limit else fitting[-1]
+    # min(model_limit, round_up_supported_bucket(p95)), kept on a supported bucket: the largest
+    # bucket within the model limit that does not exceed the p95 bucket (a p95 above every bucket
+    # is capped by the largest one).
+    cap = _round_up_bucket(tokens.p95_tokens) or SEQUENCE_BUCKETS[-1]
+    selected = max(b for b in fitting if b <= cap)
     over = tokens.records_over[SEQUENCE_BUCKETS.index(selected)]
     if over > 0:
         raise AutoConfigBlocked(
@@ -529,7 +531,9 @@ def resolve_auto(
         )
 
     explanations: list[dict[str, Any]] = []
-    seq, why = _sequence_length(tokens, model, sequence_length_policy)
+    seq, why = _sequence_length(
+        tokens, model, sequence_length_policy == SEQUENCE_LENGTH_POLICIES[1]
+    )
     explanations.append(why)
 
     checkpointing = bool(
@@ -776,7 +780,7 @@ def _schema_probe() -> dict[str, Any]:
             "lora_rank": low["lora_rank"],
             "lora_alpha": low["lora_alpha"],
             "lora_dropout": low["lora_dropout"],
-            "target_modules": ["probe"],
+            "target_modules": list(TOP_KEYS[:1]),  # any valid identifier
         },
     }
 
@@ -809,10 +813,11 @@ def parse_auto_training_config_request(body: object) -> AutoTrainingConfigReques
 
 
 def resolve_auto_training_config(
-    request: AutoTrainingConfigRequest, facts: TrainingConfigFacts, inputs: AutoInputs
+    request: AutoTrainingConfigRequest, facts: TrainingConfigFacts, provider: AutoInputsProvider
 ) -> ResolvedTrainingConfig:
     """Resolve an AUTO request. Order (fixed): request shape; known rule-set version; every
-    FTF-0701 role and fact check; the rules; the FTF-0701 resolver again on the chosen values.
+    FTF-0701 role and fact check; only then the provider is asked for the AUTO inputs of the
+    verified artifact and manifest; the rules; the FTF-0701 resolver again on the chosen values.
     The stored document is mode `auto` with the `auto_resolution` record, hashed as a whole."""
     try:
         doc = parse_auto_training_config_request(_thaw(request.doc)).doc
@@ -827,6 +832,13 @@ def resolve_auto_training_config(
         TrainingConfigRequest(doc=_freeze(_advanced_body(doc, _schema_probe()))), facts
     )
     art, split = facts.artifact, facts.split
+    inputs = provider.auto_inputs(
+        artifact_id=art.artifact_id,
+        weights_digest=art.weights_digest,
+        split_manifest_id=split.manifest_id,
+        frozen_manifest_sha256=split.frozen_sha256,
+        tokenizer_revision=art.base_revision,
+    )
     resolution = resolve_auto(
         inputs,
         artifact_id=art.artifact_id,

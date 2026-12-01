@@ -54,13 +54,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -93,6 +95,7 @@ from workers.training.nvidia_environment_validation import (  # noqa: E402
 
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
 from app.training import training_experiment_routes as routes  # noqa: E402
+from app.training import training_experiment_store as store  # noqa: E402
 
 CID = "FTF-0702"
 FAILURES: list[str] = []
@@ -611,6 +614,157 @@ def blocked_suite(mod: Any = engine) -> None:
     )
 
 
+def _report(totals: list[int], *, exact: bool = True) -> Any:
+    conversations = tuple(SimpleNamespace(exact=exact, total_token_count=t) for t in totals)
+    return SimpleNamespace(
+        conversations=conversations,
+        issues=(),
+        tokenizer_json_sha256=TOK_SHA,
+        chat_template_sha256=TPL_SHA,
+    )
+
+
+def edges_suite() -> None:
+    """Exact types and every boundary the rules compare on."""
+    refused = {
+        "a float parameter count": inputs(m=model(parameter_count=7.0e9)),
+        "a bool parameter count": inputs(m=model(parameter_count=True)),
+        "method support as a list": inputs(m=model(method_support=["lora"])),
+        "quantization support of non-strings": inputs(m=model(quantization_support=(4,))),
+        "a non-bool checkpointing flag": inputs(m=model(supports_gradient_checkpointing=1)),
+        "a dict instead of a profile": inputs({"status": "SUPPORTED"}),
+        "a SUPPORTED profile whose status says BLOCKED": inputs(
+            SupportedNvidiaProfile(**{**A100_80GB.__dict__, "status": "BLOCKED"})
+        ),
+        "a device with 0 bytes": inputs(profile(0)),
+        "a non-bool bf16 flag": inputs(
+            SupportedNvidiaProfile(**{**A100_80GB.__dict__, "bf16_supported": "yes"})
+        ),
+        "a float p95": inputs(t=tokens_for(lengths(1200), p95_tokens=1900.0)),
+        "p95 above max": inputs(t=tokens_for([100] * 1200, p95_tokens=200)),
+        "records_over not a tuple": inputs(
+            t=tokens_for(lengths(1200), records_over=[120, 0, 0, 0, 0])
+        ),
+        "records_over above the count": inputs(
+            t=tokens_for(lengths(1200), records_over=(1201, 0, 0, 0, 0))
+        ),
+        "records_over increasing": inputs(
+            t=tokens_for([5000] * 1200, records_over=(1199, 1200, 1200, 0, 0))
+        ),
+    }
+    for label, ai in refused.items():
+        check(
+            "FTF-0702-E",
+            f"{label} -> invalid_facts",
+            code(functools.partial(run, ai)) == "invalid_facts",
+        )
+    for label, devices, qualified in (
+        ("no qualified device", (gpu(81920),), ()),
+        ("a qualified index with no device", (gpu(81920),), (0, 5)),
+    ):
+        prof = SupportedNvidiaProfile(
+            **{**A100_80GB.__dict__, "gpus": devices, "qualified_device_indices": qualified}
+        )
+        check(
+            "FTF-0702-E",
+            f"{label} -> auto_hardware_profile_blocked",
+            code(functools.partial(run, inputs(prof))) == "auto_hardware_profile_blocked",
+        )
+    shown = run(inputs()).record["inputs"]["hardware"]
+    check(
+        "FTF-0702-E",
+        "the recorded hardware inputs are the profile's own values",
+        dict(shown)
+        == {
+            "device_count": 1,
+            "min_device_memory_bytes": 81920 * MIB,
+            "bf16_supported": True,
+            "driver_version": "550.54.15",
+            "cuda_version": "12.4",
+        },
+    )
+    two = profile(0, devices=(gpu(81920, index=0), gpu(81920, index=1)))
+    check(
+        "FTF-0702-E",
+        "two qualified devices are recorded as 2",
+        run(inputs(two)).record["inputs"]["hardware"]["device_count"] == 2,
+    )
+    # every record over the first bucket: records_over[0] == record_count is valid
+    all_long = run(inputs(t=tokens_for([1500] * 1200)))
+    check(
+        "FTF-0702-E",
+        "every record over 1024 -> 2048, accepted",
+        hyper(all_long)["max_seq_length"] == 2048,
+    )
+    # exactly a bucket: not over it, rounds to it
+    exact = run(inputs(t=tokens_for([1024] * 1200)))
+    check(
+        "FTF-0702-E",
+        "records of exactly 1024 tokens fit the 1024 bucket",
+        hyper(exact)["max_seq_length"] == 1024,
+    )
+    stats = engine.token_statistics_from_report(
+        _report([1024] * 3 + [2048]), frozen_manifest_sha256=FROZEN, tokenizer_revision=REVISION
+    )
+    check(
+        "FTF-0702-E",
+        "a record of exactly a bucket is not counted over it",
+        stats.records_over == (1, 0, 0, 0, 0) and stats.max_tokens == 2048,
+    )
+    check(
+        "FTF-0702-E",
+        "a zero-token conversation in a report -> invalid_facts",
+        code(
+            lambda: engine.token_statistics_from_report(
+                _report([0, 10]), frozen_manifest_sha256=FROZEN, tokenizer_revision=REVISION
+            )
+        )
+        == "invalid_facts",
+    )
+    check(
+        "FTF-0702-E",
+        "an inexact conversation in a report -> auto_token_statistics_unavailable",
+        code(
+            lambda: engine.token_statistics_from_report(
+                _report([10], exact=False),
+                frozen_manifest_sha256=FROZEN,
+                tokenizer_revision=REVISION,
+            )
+        )
+        == "auto_token_statistics_unavailable",
+    )
+    # a model limit that is exactly a bucket keeps that bucket available
+    capped = outcome(
+        functools.partial(
+            run, inputs(m=model(max_context_tokens=2048), t=tokens_for([900] * 1100 + [3000] * 100))
+        )
+    )
+    check(
+        "FTF-0702-E",
+        "limit 2048, p95 3000: 2048 selected, 100 over -> decision required",
+        capped[:2] == ("refused", "auto_sequence_length_decision_required")
+        and capped[2]["selected_max_seq_length"] == 2048
+        and capped[2]["records_over"] == 100,
+    )
+    huge = outcome(
+        functools.partial(
+            run, inputs(m=model(max_context_tokens=32768), t=tokens_for([20000] * 1200))
+        )
+    )
+    check(
+        "FTF-0702-E",
+        "p95 above every bucket: capped at 16384, never truncated silently",
+        huge[:2] == ("refused", "auto_sequence_length_decision_required")
+        and huge[2]["selected_max_seq_length"] == 16384
+        and huge[2]["fit_longest_max_seq_length"] == 0,
+    )
+    check(
+        "FTF-0702-E",
+        "a policy outside the two -> invalid_facts",
+        code(functools.partial(run, inputs(), policy="P95_BUCKET")) == "invalid_facts",
+    )
+
+
 def real_hardware_suite() -> None:
     """The REAL FTF-0705 validator on this machine (CI has no NVIDIA GPU)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -751,12 +905,74 @@ def _setting_name(name: str) -> bool:
     return low in SETTINGS or (low.startswith("default_") and low[len("default_") :] in SETTINGS)
 
 
-def _literal(node: ast.AST | None) -> bool:
-    return (
-        isinstance(node, ast.Constant)
-        and type(node.value) in (int, float, str)
-        and type(node.value) is not bool
+_VALUE_WORDS = frozenset(
+    (
+        *schema.SCHEDULERS,
+        *schema.OPTIMIZERS,
+        *schema.COMPUTE_DTYPES,
+        *schema.QUANTIZATIONS,
+        *schema.METHODS,
     )
+)
+_DECIMAL_TEXT = re.compile(r"[0-9]+(\.[0-9]+)?")
+
+
+def _value_constant(node: ast.AST, in_list: bool = False) -> bool:
+    if not isinstance(node, ast.Constant) or type(node.value) is bool:
+        return False
+    if type(node.value) in (int, float):
+        return True
+    if type(node.value) is str:
+        text = node.value
+        return in_list or text in _VALUE_WORDS or _DECIMAL_TEXT.fullmatch(text) is not None
+    return False
+
+
+def _literal(node: ast.AST | None) -> bool:
+    """Whether a value expression carries a literal setting value anywhere a default could hide:
+    the value itself, either branch of `x if c else y`, an operand of `and`/`or` or arithmetic,
+    an argument of a call (`int("16")`, `max(3, 0)`), the fallback of `.get(key, fallback)`, or a
+    list element. Subscript keys (`RULE_TABLE["seed"]`) and `.get` keys are lookups, not values."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant):
+        return _value_constant(node)
+    if isinstance(node, ast.List | ast.Set):  # a tuple here is a (min, max) bound, never a value
+        return any(_value_constant(e, in_list=True) or _literal(e) for e in node.elts)
+    if isinstance(node, ast.IfExp):
+        return _literal(node.body) or _literal(node.orelse)
+    if isinstance(node, ast.BoolOp):
+        return any(_literal(v) for v in node.values)
+    if isinstance(node, ast.BinOp):
+        return _literal(node.left) or _literal(node.right)
+    if isinstance(node, ast.UnaryOp):
+        return _literal(node.operand)
+    if isinstance(node, ast.Subscript):
+        return _literal(node.value)
+    if isinstance(node, ast.Call):
+        args = list(node.args)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+            args = args[1:]
+        return (
+            any(_literal(a) for a in args)
+            or any(_literal(k.value) for k in node.keywords)
+            or (isinstance(node.func, ast.Attribute) and _literal(node.func.value))
+        )
+    return False
+
+
+def _target_name(target: ast.AST) -> str | None:
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if (
+        isinstance(target, ast.Subscript)
+        and isinstance(target.slice, ast.Constant)
+        and type(target.slice.value) is str
+    ):
+        return target.slice.value
+    return None
 
 
 def default_findings(source: str, label: str) -> list[str]:
@@ -767,11 +983,23 @@ def default_findings(source: str, label: str) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and _literal(node.value):
             for target in node.targets:
-                if isinstance(target, ast.Name) and _setting_name(target.id):
-                    out.append(f"{label}:{node.lineno} {target.id}")
-        elif isinstance(node, ast.AnnAssign) and _literal(node.value):
-            if isinstance(node.target, ast.Name) and _setting_name(node.target.id):
-                out.append(f"{label}:{node.lineno} {node.target.id}")
+                name = _target_name(target)
+                if name is not None and _setting_name(name):
+                    out.append(f"{label}:{node.lineno} {name}")
+        elif (
+            isinstance(node, ast.AnnAssign | ast.AugAssign)
+            and _literal(node.value)
+            # an ORM column declaration (`x: Mapped[str] = mapped_column(String(32))`) is a type
+            and not (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.annotation, ast.Subscript)
+                and isinstance(node.annotation.value, ast.Name)
+                and node.annotation.value.id == "Mapped"
+            )
+        ):
+            name = _target_name(node.target)
+            if name is not None and _setting_name(name):
+                out.append(f"{label}:{node.lineno} {name}")
         elif (
             isinstance(node, ast.keyword)
             and node.arg
@@ -864,6 +1092,20 @@ def _scenarios(mod: Any) -> list[Callable[[], Any]]:
     ]
 
 
+def explanations_match(fn: Callable[[], Any]) -> bool:
+    """A resolution's shown explanation values equal its stored values (a refusal has none)."""
+    try:
+        res = fn()
+    except Exception:  # noqa: BLE001
+        return True
+    flat: dict[str, Any] = {"method": res.sections["method"]}
+    for section in ("precision", "hyperparameters", "adapter"):
+        for key, value in res.sections[section].items():
+            flat[f"{section}.{key}"] = value
+    shown = {e["setting"]: e["value"] for e in res.record["settings"]}
+    return shown == flat
+
+
 def table_coverage_findings(mod: Any, rule_table: Any) -> list[str]:
     """Every leaf of the rule table, perturbed, must change the output of some scenario.
     Returns the leaves that changed nothing (hard-coded beside the table, or dead)."""
@@ -887,7 +1129,12 @@ def table_coverage_findings(mod: Any, rule_table: Any) -> list[str]:
                     target = target[part]
                 target[path[-1]] = new
                 mod.RULE_TABLE = table._frozen(changed)
-                if [outcome(s) for s in _scenarios(mod)] != baseline:
+                got = [outcome(s) for s in _scenarios(mod)]
+                for scenario in _scenarios(mod):
+                    if not explanations_match(scenario):
+                        dead.append("explanation != stored value under " + "/".join(map(str, path)))
+                        break
+                if got != baseline:
                     moved = True
                     break
             if not moved:
@@ -1020,6 +1267,8 @@ def oom_findings(mod: Any) -> list[str]:
             before = json.dumps(doc, sort_keys=True)
             base = doc["hyperparameters"]
             plan = doc["auto_resolution"]["oom_retry_plan"]
+            if len(plan) > 2:
+                out.append("more than two OOM retries (Section 68.3)")
             if not plan and base["micro_batch_size"] > 1:
                 out.append("a ladder is missing")
             prev = base
@@ -1058,7 +1307,7 @@ def oom_findings(mod: Any) -> list[str]:
                 out.append("an exhausted ladder is not refused")
             if json.dumps(doc, sort_keys=True) != before:
                 out.append("the stored document (data) was modified")
-    if walked < 10:
+    if walked < 6:
         out.append(f"only {walked} ladder steps walked")
     return out
 
@@ -1070,9 +1319,9 @@ def oom_suite() -> None:
     plan = res.record["oom_retry_plan"]
     check(
         "FTF-0702-N3",
-        "A100 ladder: 16x1 -> 8x2 -> 4x4 -> 2x8 -> 1x16 (shown in full)",
+        "A100 ladder, at most two retries (Section 68.3): 16x1 -> 8x2 -> 4x4 (shown in full)",
         [(s["micro_batch_size"], s["gradient_accumulation_steps"]) for s in plan]
-        == [(8, 2), (4, 4), (2, 8), (1, 16)],
+        == [(8, 2), (4, 4)],
     )
     no_gc = run(inputs(A100_80GB, model(supports_gradient_checkpointing=False)))
     check(
@@ -1143,6 +1392,56 @@ def auto_body(world: Any, **over: Any) -> dict[str, Any]:
     )
     body.update(over)
     return body
+
+
+PRECEDENCE_FAULT_HELD: list[bool] = []
+
+
+def precedence_cases(world: Any) -> list[tuple[str, dict[str, Any], int, str]]:
+    held = {**world.body()["data"]}
+    held["train"] = {"split_manifest_id": str(world.manifest_id), "role": "heldout_test"}
+    other = str(uuid.uuid4())
+    return [
+        (
+            "held-out train source",
+            auto_body(world, data=held),
+            403,
+            "heldout_training_source_denied",
+        ),
+        (
+            "unknown artifact",
+            auto_body(world, base={**world.body()["base"], "trainable_artifact_id": other}),
+            409,
+            "artifact_not_trainable",
+        ),
+    ]
+
+
+def precedence_holds(world: Any, path: str) -> bool:
+    """Fault F13: the engine without its pre-rules fact pass; the predicate must turn RED."""
+    stripped = load_copy(
+        ENGINE_PATH,
+        "ftf0702_no_fact_pass",
+        [
+            (
+                "    resolve_training_config(\n        TrainingConfigRequest(doc=_freeze(_advanced_body(doc, _schema_probe()))), facts\n    )\n",
+                "",
+            )
+        ],
+    )
+    saved = store.resolve_auto_training_config
+    store.resolve_auto_training_config = stripped.resolve_auto_training_config
+    try:
+        default = _client(world, None)
+        ok = True
+        for label, cfg_body, status, detail in precedence_cases(world):
+            r = default.post(
+                path, json={"name": "auto-f", "idempotency_key": "f-" + label, "config": cfg_body}
+            )
+            ok = ok and r.status_code == status and r.json() == {"detail": detail}
+        return ok
+    finally:
+        store.resolve_auto_training_config = saved
 
 
 def _threadsafe_sqlite(url: str) -> Any:
@@ -1304,6 +1603,34 @@ def api_suite() -> None:
                     f"{label} -> {status} {detail} ({r.status_code} {r.text[:80]})",
                     r.status_code == status and r.json() == {"detail": detail},
                 )
+            # Facts before the provider: with NO recorded inputs (the production default), the
+            # FTF-0701 refusals still win, and the provider is never asked for a refused request.
+            asked = len(provider.calls)
+            default = _client(world, None)
+            for label, cfg_body, status, detail in precedence_cases(world):
+                r = default.post(
+                    path, json={"name": "auto-p", "idempotency_key": label, "config": cfg_body}
+                )
+                check(
+                    "FTF-0702-A",
+                    f"default provider: {label} -> {status} {detail} ({r.status_code} {r.text[:80]})",
+                    r.status_code == status and r.json() == {"detail": detail},
+                )
+                r = _client(world, provider).post(
+                    path,
+                    json={"name": "auto-p", "idempotency_key": label + "-c", "config": cfg_body},
+                )
+                check(
+                    "FTF-0702-A",
+                    f"recording provider: {label} -> {status} {detail}",
+                    r.status_code == status and r.json() == {"detail": detail},
+                )
+            check(
+                "FTF-0702-A",
+                "the provider is not asked for a request the facts refuse",
+                len(provider.calls) == asked,
+            )
+            PRECEDENCE_FAULT_HELD.append(precedence_holds(world, path))
             world.artifact.status = "registered"
             r = client.post(
                 path,
@@ -1315,7 +1642,6 @@ def api_suite() -> None:
                 r.json() == {"detail": "artifact_not_trainable"},
             )
             world.artifact.status = "ready"
-            default = _client(world, None)
             r = default.post(
                 path,
                 json={"name": "auto-x", "idempotency_key": "r-def", "config": auto_body(world)},
@@ -1404,6 +1730,47 @@ def fault_suite() -> None:
     _red(
         "a parameter default",
         lambda: default_findings("def f(*, lora_rank=16):\n    pass\n", "p") == [],
+    )
+    for label, text in {
+        "G1 an if-expression default": 'quantization = "nf4" if method == "qlora" else "none"',
+        "G2 a call-wrapped default": 'x = {"lora_rank": int("16")}',
+        "G3 a .get fallback": 'optimizer = RULE_TABLE["optimizer"].get(method, "adamw_torch")',
+        "G4 an or-fallback": 'x = {"warmup_ratio": schedule.get("warmup_ratio") or "0.03"}',
+        "G5 a max() default": 'x = {"max_checkpoints": max(3, 0)}',
+        "F36 a conditional literal": 'x = {"lora_rank": 16 if adapter_rule else 0}',
+        "a list default": 'x = {"target_modules": ["q_proj"]}',
+        "an attribute default": "self.learning_rate = '0.0002'",
+        "a subscript default": 'hyper["seed"] = 3407',
+    }.items():
+        _red(label, functools.partial(lambda text: default_findings(text, "g") == [], text))
+    for label, old, new in (
+        (
+            "G2 engine ignores the table's rank",
+            '"lora_rank": adapter_rule["lora_rank"],',
+            '"lora_rank": int("16"),',
+        ),
+        (
+            "G5 engine ignores the table's checkpoint count",
+            '"max_checkpoints": checkpoints["max_checkpoints"],',
+            '"max_checkpoints": max(3, 0),',
+        ),
+    ):
+        copied = load_copy(ENGINE_PATH, "ftf0702_" + label[:2].lower(), [(old, new)])
+        _red(
+            label,
+            functools.partial(lambda m: table_coverage_findings(m, table.RULE_TABLE) == [], copied),
+        )
+    three = table._frozen({**_thaw(table.RULE_TABLE), "oom_retry": {"max_steps": 3}})
+    saved_table = engine.RULE_TABLE
+    engine.RULE_TABLE = three  # type: ignore[misc]
+    try:
+        _red("a third OOM retry", lambda: oom_findings(engine) == [])
+    finally:
+        engine.RULE_TABLE = saved_table  # type: ignore[misc]
+    check(
+        "FTF-0702-F",
+        "fault F13 (no fact pass before the rules) is detected (RED)",
+        PRECEDENCE_FAULT_HELD == [False],
     )
 
     hard_seed = load_copy(
@@ -1507,8 +1874,8 @@ def fault_suite() -> None:
         ],
         "p95 ignored": [
             (
-                "    p95_bucket = _round_up_bucket(tokens.p95_tokens)",
-                "    p95_bucket = SEQUENCE_BUCKETS[-1]",
+                "    cap = _round_up_bucket(tokens.p95_tokens) or SEQUENCE_BUCKETS[-1]",
+                "    cap = SEQUENCE_BUCKETS[-1]",
             )
         ],
     }.items():
@@ -1548,6 +1915,7 @@ def main() -> int:
     rules_suite()
     determinism_suite()
     blocked_suite()
+    edges_suite()
     real_hardware_suite()
     real_tokens_suite()
     no_defaults_suite()

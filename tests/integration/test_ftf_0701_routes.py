@@ -263,6 +263,26 @@ OWN_SCENARIO = {
     "budget_scope_not_authorized",
     "not_found",
 }
+# FTF-0702 AUTO refusals. On the live app the router's production provider records no AUTO
+# inputs, so an honest AUTO request reaches exactly `auto_model_facts_unavailable` (asserted below,
+# with its status, after the FTF-0701 fact refusals keep their precedence). Every other `auto_*`
+# code needs model facts, a hardware profile or token statistics that no task records for the API
+# yet; each is proven with its status at the engine and through the real router in
+# tests/tasks/test_ftf_0702.py.
+AUTO_LIVE = {"auto_model_facts_unavailable"}
+AUTO_ENGINE_PROOF_ONLY = {
+    "auto_model_family_unsupported",
+    "auto_hardware_profile_unavailable",
+    "auto_hardware_profile_blocked",
+    "auto_token_statistics_unavailable",
+    "auto_token_statistics_stale",
+    "auto_dataset_too_small",
+    "auto_sequence_length_unsupported",
+    "auto_sequence_length_decision_required",
+    "auto_no_supported_method",
+    "auto_insufficient_gpu_memory",
+    "auto_oom_retry_exhausted",
+}
 # Not reachable through a request against an honest database: each needs a corrupted row or a
 # concurrent writer. They are proven at the store against PostgreSQL in the FTF-0701-P2 proof and,
 # for the status mapping of every code on every operation, in tests/tasks/test_ftf_0701.py.
@@ -576,7 +596,9 @@ def section_bodies(env: Any, client: Client, fx: Any) -> None:
 
 def section_codes(env: Any, client: Client, fx: Any) -> None:
     base = base_path(fx)
-    covered = set(SHAPE_MUTATIONS) | OWN_SCENARIO | STORE_PROOF_ONLY
+    covered = (
+        set(SHAPE_MUTATIONS) | OWN_SCENARIO | STORE_PROOF_ONLY | AUTO_LIVE | AUTO_ENGINE_PROOF_ONLY
+    )
     check(
         f"every code of the table is accounted for: missing {sorted(set(store.STORE_ERROR_CODES) - covered)}, extra {sorted(covered - set(store.STORE_ERROR_CODES))}",
         covered == set(store.STORE_ERROR_CODES)
@@ -647,6 +669,53 @@ def section_codes(env: Any, client: Client, fx: Any) -> None:
         "an unlicensed artifact is 409 license_not_accepted",
         (got.status, got.json) == (409, {"detail": "license_not_accepted"}),
     )
+
+    # FTF-0702: an AUTO request on the live app (production provider: no recorded AUTO inputs).
+    def auto_post(key: str, **over: Any) -> dict[str, Any]:
+        body = post(fx, "exp-auto", key, **over)
+        cfg = {
+            k: v
+            for k, v in body["config"].items()
+            if k not in ("method", "precision", "hyperparameters", "adapter")
+        }
+        cfg.update(
+            {
+                "mode": "auto",
+                "auto_rule_version": "auto_rules.v1",
+                "sequence_length_policy": "p95_bucket",
+            }
+        )
+        return {**body, "config": cfg}
+
+    for label, over, status, code in (
+        (
+            "held-out train source keeps its 403 before any AUTO rule",
+            {"data__train__role": "heldout_test"},
+            403,
+            "heldout_training_source_denied",
+        ),
+        (
+            "a not-ready artifact keeps its 409 before any AUTO rule",
+            {"base__trainable_artifact_id": str(registered)},
+            409,
+            "license_not_accepted",
+        ),
+        (
+            "an honest AUTO request: no recorded inputs, typed refusal",
+            {},
+            409,
+            "auto_model_facts_unavailable",
+        ),
+    ):
+        before = counts(env)
+        got = client.call(
+            "POST", base, "org1:ml_engineer", auto_post(f"key-auto-{status}-{code}", **over)
+        )
+        check(
+            f"AUTO: {label} -> {status} {code} ({got.status} {got.json})",
+            (got.status, got.json) == (status, {"detail": code}),
+        )
+        check(f"AUTO: {label} wrote nothing", counts(env) == before)
 
 
 def section_isolation(env: Any, client: Client, fx: Any, foreign: Any, exp_id: str) -> None:

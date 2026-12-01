@@ -543,16 +543,9 @@ def create_training_experiment(
     facts = _build_facts(session, context, project, request.doc)
     try:
         if isinstance(request, AutoTrainingConfigRequest):
-            # FTF-0702: the versioned rules choose the engine-owned sections from real inputs.
-            art, split = facts.artifact, facts.split
-            inputs = auto_inputs.auto_inputs(
-                artifact_id=art.artifact_id,
-                weights_digest=art.weights_digest,
-                split_manifest_id=split.manifest_id,
-                frozen_manifest_sha256=split.frozen_sha256,
-                tokenizer_revision=art.base_revision,
-            )
-            resolved = resolve_auto_training_config(request, facts, inputs)
+            # FTF-0702: the versioned rules choose the engine-owned sections from real inputs,
+            # which the provider is asked for only after every FTF-0701 fact check passed.
+            resolved = resolve_auto_training_config(request, facts, auto_inputs)
         else:
             resolved = resolve_training_config(request, facts)
     except TrainingConfigError as exc:
