@@ -294,13 +294,15 @@ _PATH_KEYS: Final[Mapping[str, tuple[bool, bool]]] = MappingProxyType(
     }
 )
 _DATASET_LIST_KEYS: Final = ("datasets", "test_datasets")
+_REQUIRED_KEYS: Final = frozenset({"base_model", "output_dir", "dataset_prepared_path", "datasets"})
 ALLOWED_KEYS: Final = (
     frozenset(_VALUE_CHECKS) | frozenset(_PATH_KEYS) | frozenset(_DATASET_LIST_KEYS)
 )
 
 
 def _matches(key: str, names: tuple[str, ...]) -> bool:
-    return any(key == n or (n.endswith("_") and key.startswith(n)) for n in names)
+    """`key` is one of `names`, or starts with one of its `..._` prefixes (case-sensitive)."""
+    return key in names or key.startswith(tuple(n for n in names if n.endswith("_")))
 
 
 def _refuse_unlisted(key: str) -> AxolotlConfigError:
@@ -344,15 +346,12 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
             raise _refuse_unlisted(key)
     if config.get("trust_remote_code", False) is not False:
         raise _fail("remote_code_refused", "trust_remote_code_enabled")
-    for key in ("base_model", "output_dir", "dataset_prepared_path", "datasets"):
-        if key not in config:
-            raise _fail("config_value_invalid", "required_key_missing")
-    for key, (directory, inputs) in _PATH_KEYS.items():
-        if key in config:
-            _check_path(config[key], job_directory, directory=directory, inputs=inputs)
-    for key in _DATASET_LIST_KEYS:
-        if key not in config:
-            continue
+    if _REQUIRED_KEYS - config.keys():
+        raise _fail("config_value_invalid", "required_key_missing")
+    for key in sorted(_PATH_KEYS.keys() & config.keys()):
+        directory, inputs = _PATH_KEYS[key]
+        _check_path(config[key], job_directory, directory=directory, inputs=inputs)
+    for key in sorted(config.keys() & set(_DATASET_LIST_KEYS)):
         entries = config[key]
         if type(entries) is not list or len(entries) != 1:
             raise _fail("config_value_invalid", "dataset_list_must_hold_one_entry")
@@ -365,8 +364,8 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
             if entry.get("ds_type") != "json" or entry.get("split") != "train":
                 raise _fail("config_value_invalid", "dataset_must_be_local_json")
             _check_path(entry.get("path"), job_directory, directory=False, inputs=True)
-    for key, check in _VALUE_CHECKS.items():
-        if key in config and not check(config[key]):
+    for key in sorted(_VALUE_CHECKS.keys() & config.keys()):
+        if not _VALUE_CHECKS[key](config[key]):
             raise _fail("config_value_invalid", "value_outside_enumerated_range")
     if config.get("adapter") == "qlora" and config.get("load_in_4bit") is not True:
         raise _fail("config_value_invalid", "qlora_requires_4bit_load")

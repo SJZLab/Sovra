@@ -527,6 +527,23 @@ def guard_suite() -> None:
             "dataset directory: reason is dataset_is_not_a_file",
             exc is not None and exc.reason == "dataset_is_not_a_file",
         )
+        exc = refused(
+            "base model is a file",
+            with_(base_model=str(job.prepared.base.directory / "config.json")),
+            "path_not_local",
+        )
+        check(
+            "base model file: reason is path_is_not_a_directory",
+            exc is not None and exc.reason == "path_is_not_a_directory",
+        )
+        for key in ("output_dir", "dataset_prepared_path"):
+            short = copy.deepcopy(base)
+            del short[key]
+            refused(
+                f"config without {key}",
+                lambda c=short: cc.check_axolotl_config(c, jd),
+                "config_value_invalid",
+            )
         for key in (" base_model", "BASE_MODEL", "Datasets"):
             refused(f"key {key!r}", with_(**{key: "x"}), "config_key_not_allowed")
         refused(
@@ -677,6 +694,25 @@ def data_suite() -> None:
         )
         ok = ctv.TrainingExample((5, 6, 7, 8), (-100, -100, 7, 8), (0, 0, 1, 1), 0)
         check("row exactly max_seq_length long is accepted", cc._check_example(ok, 4) == (4, 2))
+        check(
+            "token id 0 is a valid id",
+            cc._check_example(ctv.TrainingExample((0, 7), (-100, 7), (0, 1), 0), 4) == (2, 1),
+        )
+
+        class Sneaky(str):
+            """A str subclass: compares equal to "train" but is not the canonical role string."""
+
+        refused(
+            "role is a str subclass",
+            functools.partial(
+                job.compile,
+                splits=[
+                    cc.DatasetSplit(Sneaky("train"), TRAIN_SHA, job.train),
+                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                ],
+            ),
+            "dataset_role_invalid",
+        )
         refused(
             "row longer than max_seq_length", lambda: cc._check_example(ok, 3), "token_mask_invalid"
         )
