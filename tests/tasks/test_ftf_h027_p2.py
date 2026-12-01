@@ -521,6 +521,8 @@ def test_audit() -> None:
         ('{"code":"x","correlation_id":5}', "non-string correlation id"),
         ('{"correlation_id":"' + CID + '", "code":"x"}', "non-canonical form"),
         ('["x"]', "JSON list"),
+        ('{"code":"x","correlation_id":"' + CID + '"} ', "trailing space"),
+        (' {"code":"x","correlation_id":"' + CID + '"}', "leading space"),
     ):
         bad(
             f"terminate reason {why}",
@@ -580,6 +582,20 @@ def test_audit() -> None:
             and not audit.content_free
             and audit.event_count == 0,
         )
+    big = _history()
+    sched = big["history"]["events"][1]
+    big["history"]["events"] = big["history"]["events"][:1] + [sched] * 9_999
+    audit = audit_history(CONTRACT, WID, big)
+    check(
+        "FTF-H027-P2-A",
+        "a 10000-event history is read (bound inclusive)",
+        audit.content_free and audit.event_count == 10_000,
+    )
+    bad(
+        "task queue with an extra key",
+        "task_queue_undeclared",
+        lambda h: _attrs(h, 0).__setitem__("taskQueue", {"name": "data-prep", "kind": "x"}),
+    )
     check(
         "FTF-H027-P2-A",
         "audit of another kind's workflow id is refused",
@@ -597,8 +613,9 @@ MODULE = ROOT / "packages" / "security" / "temporal_history_policy.py"
 FAULTS: list[tuple[str, str, str]] = [
     (
         "workflow type not checked",
-        r'!= contract\.kind:\n        out\.append\("workflow_type_undeclared"\)',
-        ": pass  # !=\n        pass",
+        r'    if attrs\.get\("workflowType"\) != expected_type:\n'
+        r'        out\.append\("workflow_type_undeclared"\)',
+        "    if False:\n        pass",
     ),
     (
         "input payload not decoded",
