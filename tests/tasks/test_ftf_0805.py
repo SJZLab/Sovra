@@ -1376,7 +1376,12 @@ def run_cli(argv, kubectl):
 
     seen: list[str] = []
     saved = wm.KUBECTL_FACTORY
-    wm.KUBECTL_FACTORY = lambda context: (seen.append(context), kubectl)[1]
+
+    def factory(context):
+        seen.append(context)
+        return kubectl
+
+    wm.KUBECTL_FACTORY = factory
     out, err = io.StringIO(), io.StringIO()
     try:
         with redirect_stdout(out), redirect_stderr(err):
