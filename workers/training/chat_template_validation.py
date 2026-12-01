@@ -515,7 +515,7 @@ class ChatRenderer:
         changed = json.loads(json.dumps(messages))
         marker = edit(changed)
         other = self.render(changed, tools, add_generation_prompt=False)
-        return other != full and marker in other
+        return other.count(marker) > full.count(marker)
 
     def _check_rendered(
         self,
