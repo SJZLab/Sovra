@@ -347,7 +347,7 @@ controls:
       - tests/tasks/test_ftf_0901.py
     wiring: live
     entry: [apps/api/app/datasets/direct_object_storage_upload_routes.py, apps/api/app/datasets/dataset_mapping_routes.py]
-    proof: Profile by surface by destination matrix; no private-to-managed switch. Live on the data surface through the private boundary's admission (FTF-H027-P4a, PR #1153) for every object-storage request; also run by the zero-egress qualification command's provider-denial probes.
+    proof: Profile by surface by destination matrix; no private-to-managed switch. Live on the data surface through the private boundary's admission (FTF-H027-P4a, PR #1153) for every request of the platform storage client (S3Client); the S3 source preview and the private S3 artifact resolver use guarded_fetch instead; also run by the zero-egress qualification command's provider-denial probes.
     limits: Live only for object-storage requests, and only when SOVRA_PRIVATE_BOUNDARY is set (unset, the storage client takes the old path with no boundary); the P4a wiring is merged but not yet independently reviewed. Library-level callers with no live entry point - workers/evaluation/adapters/inspect_adapter/provider_boundary.py, workers/evaluation/zero_egress_judge_policy.py and the split-leakage engine inside propose_split_manifest (no caller); see R02 and R15.
   - id: C-PROF-03
     title: External provider and external judge denial
