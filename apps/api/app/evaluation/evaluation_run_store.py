@@ -163,7 +163,6 @@ ARTIFACT_URI_PATTERN: Final = re.compile(
     rf"(?P<key>organizations/(?P<organization>{_UUID_TEXT})/{ARTIFACT_RESOURCE_TYPE}/"
     rf"(?P<case>{_UUID_TEXT})/[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})"
 )
-_MAX_ARTIFACT_URI: Final = 512
 _AUDIT_ACTION: Final = "evaluation_run.record"
 
 STORE_ERROR_CODES: Final[Mapping[str, int]] = {
@@ -432,7 +431,8 @@ def _artifact(reference: object, case_id: uuid.UUID) -> tuple[str, str] | None:
     if type(reference) is not ArtifactReference or not _is_hex64(reference.sha256):
         raise _fail("invalid_evaluation_run")
     uri = reference.uri
-    if type(uri) is not str or len(uri) > _MAX_ARTIFACT_URI:
+    # the pattern bounds the length (at most 311 characters, under the 512 column)
+    if type(uri) is not str:
         raise _fail("invalid_evaluation_run")
     match = ARTIFACT_URI_PATTERN.fullmatch(uri)
     if match is None or match.group("case") != str(case_id):

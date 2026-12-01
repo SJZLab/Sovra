@@ -421,6 +421,34 @@ def part_s_refusals() -> None:
                 refuses(
                     w, f"{label} ({kind})", "invalid_evaluation_run", lambda d=data: P5.record(w, d)
                 )
+        for label, category in (("an upper-case category", "PASS"), ("a padded category", " pass")):
+            data = P5.run_input(
+                w,
+                cases=tuple(
+                    store.CaseResultInput(
+                        case_id=x,
+                        category=category if i == 0 else "pass",
+                        raw_output=ref(x) if i == 0 else None,
+                    )
+                    for i, x in enumerate(c)
+                ),
+            )
+            refuses(
+                w,
+                f"{label} with a reference",
+                "invalid_evaluation_run",
+                lambda d=data: P5.record(w, d),
+            )
+        longest = (
+            "s3://"
+            + "b" * 63
+            + uri(c[0]).split(BUCKET, 1)[1].replace("0123abcd.raw_output.json", "f" * 128)
+        )
+        check(
+            "STORE",
+            f"the longest valid reference ({len(longest)} chars) fits the 512 column",
+            len(longest) < 512 and store.ARTIFACT_URI_PATTERN.fullmatch(longest) is not None,
+        )
         blocked = P5.CATEGORIES_BLOCKED  # case 5 is not_run
         for kind in KINDS:
             data = with_refs(w, {5: {kind: ref(c[5], kind)}}, blocked)
@@ -704,6 +732,23 @@ def part_w_config() -> None:
         )
         == ("http", "127.0.0.1", 8333, "us-east-1", BUCKET, "access-id", "secret-value", KEY),
     )
+    padded = writer.CaseArtifactStorage.from_env(
+        {**{k: f"  {v}  " for k, v in ENV.items()}, "SOVRA_EVALUATION_S3_REGION": "  eu-west-1  "}
+    )
+    check(
+        "WRITER",
+        "surrounding whitespace is stripped from every value",
+        (
+            padded.endpoint.host,
+            padded.bucket,
+            padded.credentials.access_key,
+            padded.credentials.secret_key,
+            padded.sse_c_key,
+            padded.endpoint.region,
+        )
+        == ("127.0.0.1", BUCKET, "access-id", "secret-value", KEY, "eu-west-1"),
+    )
+    check("WRITER", "the client has a 30 s timeout", s.client()._timeout == 30.0)
     check(
         "WRITER",
         "unconfigured -> None",
@@ -938,6 +983,8 @@ def part_w_write() -> None:
 
     for label, over, code in (
         ("an unknown kind", {"kind": "raw"}, writer.CODE_INVALID_REQUEST),
+        ("an upper-case kind", {"kind": "RAW_OUTPUT"}, writer.CODE_INVALID_REQUEST),
+        ("a padded kind", {"kind": " raw_output"}, writer.CODE_INVALID_REQUEST),
         ("a list document", {"document": [1]}, writer.CODE_INVALID_REQUEST),
         ("a non-JSON value", {"document": {"a": object()}}, writer.CODE_INVALID_REQUEST),
         ("NaN", {"document": {"a": float("nan")}}, writer.CODE_INVALID_REQUEST),
