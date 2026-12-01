@@ -1064,7 +1064,7 @@ def test_fetch() -> None:
         ([(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "10.9.9.9")], "second answer outside"),
         ([(socket.AF_INET, "10.9.9.9"), (socket.AF_INET, "127.0.0.1")], "first answer outside"),
     ):
-        pb.resolve_and_validate = lambda *_a, ans=answers: ans  # type: ignore[assignment,misc]
+        pb.resolve_and_validate = lambda *_a, ans=answers: ans
         try:
             ep = pb.BoundaryEndpoint(
                 "multi", "http", "multi.boundary.test", 80, ipaddress.ip_network("127.0.0.1/32")
@@ -1082,7 +1082,7 @@ def test_fetch() -> None:
             f"multi-answer resolution refused: {why}",
             code == ResolvedOutsideBoundaryError.code,
         )
-    pb.resolve_and_validate = lambda *_a: [  # type: ignore[assignment]
+    pb.resolve_and_validate = lambda *_a: [
         (socket.AF_INET, "127.0.0.1"),
         (socket.AF_INET, "127.0.0.1"),
     ]
@@ -1668,7 +1668,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "telemetry collector reusable on another surface",
-        r'            raise _manifest_error\('
+        r"            raise _manifest_error\("
         r'"a telemetry collector is also declared on another surface"\)',
         "            pass",
     ),
