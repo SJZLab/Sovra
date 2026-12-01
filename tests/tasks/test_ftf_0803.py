@@ -874,6 +874,36 @@ def part_e_real(tmp: Path) -> None:
     done = _entry(roots_env, "--min-free-storage-gb", "0", "--work-dir", str(work))
     check("E13", f"zero storage -> exit 2 (got {done.returncode})", done.returncode == 2)
 
+    # the shared entry keeps FTF-0705's validate-environment work-dir fallback intact
+    full = {k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")}
+    full["SOVRA_TRAINING_WORK_DIR"] = str(work)
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "workers.training",
+            "validate-environment",
+            "--min-gpu-vram-gb",
+            "1",
+            "--precision",
+            "fp16",
+            "--min-free-storage-gb",
+            "1",
+        ],
+        cwd=ROOT,
+        env=full,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if _no_nvidia_here():
+        check(
+            "E18",
+            f"validate-environment takes SOVRA_TRAINING_WORK_DIR (exit 3, not usage 2; got {done.returncode})",
+            done.returncode == 3,
+        )
+
     script = ROOT / "tests" / "integration" / "test_ftf_0803_real_gpu.py"
     check("E14", "real-GPU qualification script exists", script.is_file())
     if not _no_nvidia_here():
