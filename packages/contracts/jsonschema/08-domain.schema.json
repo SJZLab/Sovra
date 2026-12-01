@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sovra.internal/contracts/phase-08/domain.schema.json",
   "title": "Sovra Phase 08 Domain Schemas (FTF-0803 - LocalNvidiaProvider)",
-  "description": "Frozen shared domain schema for the Section 18 ComputeProvider results. Enums are byte-checked against workers/training/local_nvidia_provider.py by tests/tasks/test_ftf_0803.py, which also validates the provider's real output against these shapes. `ProviderBlocked.code` is one of ProviderBlockedCode (the provider's own path refusals, failed_probe `local_path`) or the FTF-0705 probe code passed through unchanged (workers/training/nvidia_environment_validation.py). FTF-0803-P2 adds the lease shapes under the same contracts:08 lock.",
+  "description": "Frozen shared domain schema for the Section 18 ComputeProvider results. Enums are byte-checked against workers/training/local_nvidia_provider.py by tests/tasks/test_ftf_0803.py, which also validates the provider's real output against these shapes. `ProviderBlocked.code` is one of ProviderBlockedCode (the provider's own path refusals, failed_probe `local_path`) or the FTF-0705 probe code passed through unchanged (workers/training/nvidia_environment_validation.py). FTF-0803-P2 adds the lease shapes (ComputeRequest, ComputeLease, ComputeStatus, TerminationResult, LeaseRefused and the three per-operation result unions) under the same contracts:08 lock; their enums are byte-checked the same way.",
   "$defs": {
     "ProviderKind": {
       "type": "string",
@@ -201,6 +201,283 @@
         },
         {
           "$ref": "#/$defs/ProviderBlocked"
+        }
+      ]
+    },
+    "LeaseOperation": {
+      "type": "string",
+      "enum": [
+        "provision",
+        "get_status",
+        "terminate"
+      ]
+    },
+    "LeaseState": {
+      "type": "string",
+      "enum": [
+        "active",
+        "released"
+      ]
+    },
+    "LeaseRefusalCode": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "lease_store_not_configured",
+        "no_device_with_capacity",
+        "device_busy",
+        "holder_conflict",
+        "lease_not_found"
+      ]
+    },
+    "HolderRef": {
+      "type": "string",
+      "pattern": "^[\\x21-\\x7e]{1,128}$"
+    },
+    "ComputeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "holder_ref",
+        "min_vram_bytes"
+      ],
+      "properties": {
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "min_vram_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "ComputeLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "holder_ref",
+        "state",
+        "device_index",
+        "device_uuid",
+        "device_name",
+        "device_memory_total_bytes",
+        "min_vram_bytes",
+        "fencing_epoch",
+        "acquired_at",
+        "replayed"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "LEASED"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "state": {
+          "type": "string",
+          "const": "active"
+        },
+        "device_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "device_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "device_memory_total_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_vram_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fencing_epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "acquired_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "replayed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ComputeStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "holder_ref",
+        "state",
+        "device_index",
+        "device_uuid",
+        "fencing_epoch",
+        "acquired_at",
+        "released_at"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "STATUS"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "state": {
+          "$ref": "#/$defs/LeaseState"
+        },
+        "device_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "fencing_epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "acquired_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "released_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "TerminationResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "state",
+        "released_at",
+        "already_released"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "TERMINATED"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "state": {
+          "type": "string",
+          "const": "released"
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "already_released": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LeaseRefused": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "operation",
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "REFUSED"
+        },
+        "operation": {
+          "$ref": "#/$defs/LeaseOperation"
+        },
+        "code": {
+          "$ref": "#/$defs/LeaseRefusalCode"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "ProvisionResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeLease"
+        },
+        {
+          "$ref": "#/$defs/ProviderBlocked"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
+        }
+      ]
+    },
+    "StatusResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeStatus"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
+        }
+      ]
+    },
+    "TerminateResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TerminationResult"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
         }
       ]
     }

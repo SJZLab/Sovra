@@ -9661,8 +9661,8 @@ FTF-0702:
   implementation_state: ABSENT
   notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705
   proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  proving_symbol: resolve_auto_training_config
+  proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
   certification_state: NONE
   criticality: MUST
@@ -9712,21 +9712,24 @@ FTF-0706:
     in workers/training/training_job_preparation.py before any dataset mount; real SeaweedFS proof
     tests/integration/test_ftf_0706_base_artifact_loading_s3.py. Disclosed: prepare_training_job has no
     caller yet (the signed job-spec receive and dispatcher are FTF-0801 / FTF-R003).
-    PROVISIONAL; independent L2 pending.'
+    Independent L2 review 2026-12-01: RETURNED (round 1 -> 2), two findings: the object listing check is
+    one-sided and the remote-code scan is top-level and case-exact. Stays PROVISIONAL.'
   proof_state: L1-PROVEN
   proving_symbol: load_base_artifact
   proving_test: tests/tasks/test_ftf_0706.py
 FTF-0707:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Chat template validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
-    FTF-0706
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3c9341c3c739dc777cdacb22fa08939b7a93ec0d
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
+    FTF-0706. PR #1134 (merge 3c9341c3): workers/training/chat_template_validation.py, called by
+    prepare_training_job after the verified base load and before mount_datasets.
+    PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: validate_chat_template
+  proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
   certification_state: NONE
   criticality: MUST
@@ -10782,16 +10785,17 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
-    FTF-0908
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
+    FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
+    apps/api/app/services/zero_egress_qualification.py main. PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_qualification_report
+  proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
   certification_state: CERTIFIED
   criticality: MUST
