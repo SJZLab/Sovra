@@ -719,8 +719,9 @@ def section_revoke(world: World) -> None:
         not in world.fake_server.memberships,
     )
     check(
-        "the Argilla user account itself is left provisioned (not deleted) so prior annotations keep a real author",
-        identity.argilla_user_id in world.fake_server.users,
+        "revoke deletes the Argilla user, so its API key stops working (FTF-R006-P2, P1b advisory "
+        "2); the Factory keeps the identity row as the author's provenance",
+        identity.argilla_user_id not in world.fake_server.users,
     )
 
     # Idempotent: revoking again is a no-op, not an error, and makes zero real Argilla calls

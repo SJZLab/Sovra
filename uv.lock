@@ -2916,11 +2916,15 @@ name = "sovra-worker-training"
 version = "0.0.0"
 source = { virtual = "workers/training" }
 dependencies = [
+    { name = "jinja2" },
     { name = "tokenizers" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "tokenizers", specifier = ">=0.20.3,<0.21" }]
+requires-dist = [
+    { name = "jinja2", specifier = ">=3.1.4,<3.2" },
+    { name = "tokenizers", specifier = ">=0.20.3,<0.21" },
+]
 
 [[package]]
 name = "sqlalchemy"

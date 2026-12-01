@@ -2119,7 +2119,13 @@ def part_k() -> None:
     attestation = dataclasses.asdict(result.pinned_attestation)
     attestation.pop("observed_at_epoch_seconds")
     expected_compat = tuple(
-        sorted({**attestation, "inspect_version": result.inspect_version}.items())
+        sorted(
+            {
+                **attestation,
+                "inspect_version": result.inspect_version,
+                "inspect_ai_lock_sha256": result.inspect_ai_lock_sha256,
+            }.items()
+        )
     )
     check(
         "COMPOSE",
@@ -2142,9 +2148,10 @@ def part_k() -> None:
     )
     check(
         "COMPOSE",
-        f"the compatibility tuple is the pinned attestation (no observation time) plus the pinned Inspect version: {rec.compatibility_tuple}",
+        f"the compatibility tuple is the pinned attestation (no observation time) plus the pinned Inspect version and the P6 lock digest: {rec.compatibility_tuple}",
         rec.compatibility_tuple == expected_compat
         and ("inspect_version", "0.3.269") in rec.compatibility_tuple
+        and len(result.inspect_ai_lock_sha256) == 64
         and all(k != "observed_at_epoch_seconds" for k, _ in rec.compatibility_tuple),
     )
     check(

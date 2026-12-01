@@ -98,7 +98,7 @@ CODE_INVALID_REQUEST = "result_reader_invalid_request"
 JUDGE_ROUTE_METADATA_KEY = "judge_route_fingerprint"
 
 # The exact scorer name P3 writes (runtime_bridge `_SCORER_NAME`); the model-less id P3 runs
-# under is compared as the literal "none/none" (runtime_bridge `_MODEL_LESS`).
+# under is compared as the literal "none/none" (`component_lock.INSPECT_EVAL_CONFIGURATION`).
 _P3_SCORER = "adapter_reported_status"
 
 _ERROR = object()  # the category of an `error` record comes from its error classification
