@@ -416,7 +416,7 @@ class CompiledAxolotlInputs:
 
 
 def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
 def _check_example(example: TrainingExample, max_seq_length: int) -> tuple[int, int]:
@@ -508,6 +508,9 @@ def _float(text: object) -> float:
     return float(Decimal(str(text)))
 
 
+_QUANTIZED: Final = MappingProxyType({"lora": False, "qlora": True})
+
+
 def _axolotl_config(
     doc: Mapping[str, Any],
     *,
@@ -519,11 +522,12 @@ def _axolotl_config(
 ) -> dict[str, Any]:
     hyper, adapter, precision = doc["hyperparameters"], doc["adapter"], doc["precision"]
     method = doc["method"]
+    quantized = _QUANTIZED[method]
     config: dict[str, Any] = {
         "base_model": str(base_directory),
         "trust_remote_code": False,
         "adapter": method,
-        "load_in_4bit": method == "qlora",
+        "load_in_4bit": quantized,
         "load_in_8bit": False,
         "lora_r": int(adapter["lora_rank"]),
         "lora_alpha": int(adapter["lora_alpha"]),
@@ -597,6 +601,9 @@ _EFFECTIVE_KEYS: Final = (
 # -- the installed release -----------------------------------------------------------------------
 
 
+_PINNED_VERSIONS: Final = frozenset({AXOLOTL_PINNED_VERSION})
+
+
 def installed_dependency_tuple() -> dict[str, str]:
     """The installed versions of the libraries that decide the run (Section 68.4), plus Python.
     A missing distribution is `axolotl_not_installed` (state `blocked`), never a guessed value."""
@@ -610,7 +617,7 @@ def installed_dependency_tuple() -> dict[str, str]:
                 "training_extra_not_installed",
                 state=STATE_BLOCKED,
             ) from None
-    if versions[AXOLOTL_DISTRIBUTION] != AXOLOTL_PINNED_VERSION:
+    if versions[AXOLOTL_DISTRIBUTION] not in _PINNED_VERSIONS:
         raise _fail("axolotl_version_mismatch", "installed_axolotl_is_not_the_pinned_release")
     return versions
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ci-extra: axolotl
 """FTF-R003-P1 -- Axolotl config compiler (no-network task tests; needs the `axolotl` extra).
 
 Everything runs through the real path: FTF-0706 `prepare_training_job` loads a small real base
@@ -131,7 +132,7 @@ class Job:
 
 def refused(label: str, action: Callable[[], object], code: str) -> cc.AxolotlConfigError | None:
     try:
-        action()
+        result = action()
     except cc.AxolotlConfigError as exc:
         check(f"{label}: refused {code} (got {exc.code})", exc.code == code)
         check(f"{label}: code is declared", exc.code in cc.AXOLOTL_CONFIG_ERROR_CODES)
@@ -140,6 +141,8 @@ def refused(label: str, action: Callable[[], object], code: str) -> cc.AxolotlCo
         check(f"{label}: refused {code} (got {type(exc).__name__})", False)
         return None
     check(f"{label}: refused {code} (got no refusal)", False)
+    if isinstance(result, cc.CompiledAxolotlInputs):  # keep later cases independent
+        shutil.rmtree(result.directory, ignore_errors=True)
     return None
 
 
@@ -448,6 +451,95 @@ def guard_suite() -> None:
                     and "rm -rf" not in str(exc)
                     and "touch" not in str(exc),
                 )
+
+        # Inclusive bounds and exact enumerations (each accepted value is a boundary).
+        def accepted(label: str, action: Callable[[], None]) -> None:
+            try:
+                action()
+            except cc.AxolotlConfigError as exc:
+                check(f"{label}: accepted (got {exc.code})", False)
+
+        for key, low, high in (
+            ("lora_r", 1, 256),
+            ("lora_alpha", 1, 1024),
+            ("save_steps", 1, 1000000),
+        ):
+            accepted(f"{key}={low}", with_(**{key: low}))
+            accepted(f"{key}={high}", with_(**{key: high}))
+            refused(f"{key}={low - 1}", with_(**{key: low - 1}), "config_value_invalid")
+            refused(f"{key}={high + 1}", with_(**{key: high + 1}), "config_value_invalid")
+        for key, flow, fhigh in (
+            ("warmup_ratio", 0.0, 0.5),
+            ("weight_decay", 0.0, 1.0),
+            ("lora_dropout", 0.0, 0.5),
+        ):
+            accepted(f"{key}={flow}", with_(**{key: flow}))
+            accepted(f"{key}={fhigh}", with_(**{key: fhigh}))
+            refused(f"{key} above {fhigh}", with_(**{key: fhigh + 0.01}), "config_value_invalid")
+            refused(f"{key} below {flow}", with_(**{key: flow - 0.01}), "config_value_invalid")
+        for value in ("COSINE", " cosine", "cosine "):
+            refused(f"scheduler {value!r}", with_(lr_scheduler=value), "config_value_invalid")
+        accepted("one target module", with_(lora_target_modules=["q_proj"]))
+        accepted("32 target modules", with_(lora_target_modules=[f"m{i}" for i in range(32)]))
+        refused(
+            "33 target modules",
+            with_(lora_target_modules=[f"m{i}" for i in range(33)]),
+            "config_value_invalid",
+        )
+        refused("no target module", with_(lora_target_modules=[]), "config_value_invalid")
+        refused(
+            "target module with a space",
+            with_(lora_target_modules=["q proj"]),
+            "config_value_invalid",
+        )
+        refused("val_set_size int 0", with_(val_set_size=0), "config_value_invalid")
+        refused("val_set_size 0.1", with_(val_set_size=0.1), "config_value_invalid")
+        refused("two dataloader workers", with_(dataloader_num_workers=2), "config_value_invalid")
+        refused("dataloader workers 0.0", with_(dataloader_num_workers=0.0), "config_value_invalid")
+        # Keys are case-sensitive in Axolotl: a case/space variant is simply not on the list.
+        for key in ("HUB_MODEL_ID", " hub_model_id", "Use_Wandb", "PLUGINS"):
+            refused(f"key {key!r}", with_(**{key: "x"}), "config_key_not_allowed")
+        exc = refused(
+            "base model directory missing", with_(base_model=f"{jd}/no-such-base"), "path_not_local"
+        )
+        check(
+            "missing base: reason is path_does_not_exist",
+            exc is not None and exc.reason == "path_does_not_exist",
+        )
+        cfg_missing = copy.deepcopy(base)
+        cfg_missing["datasets"][0]["path"] = f"{jd}/axolotl/missing.jsonl"
+        exc = refused(
+            "dataset file missing",
+            lambda: cc.check_axolotl_config(cfg_missing, jd),
+            "path_not_local",
+        )
+        check(
+            "missing dataset: reason is path_does_not_exist",
+            exc is not None and exc.reason == "path_does_not_exist",
+        )
+        (jd / "axolotl" / "a-directory").mkdir()
+        exc = refused(
+            "dataset path is a directory",
+            dataset(path=f"{jd}/axolotl/a-directory"),
+            "path_not_local",
+        )
+        check(
+            "dataset directory: reason is dataset_is_not_a_file",
+            exc is not None and exc.reason == "dataset_is_not_a_file",
+        )
+        for key in (" base_model", "BASE_MODEL", "Datasets"):
+            refused(f"key {key!r}", with_(**{key: "x"}), "config_key_not_allowed")
+        refused(
+            "dataset entry is a string", with_(datasets=["train.jsonl"]), "config_value_invalid"
+        )
+        refused("dataset key 'PATH'", dataset(PATH="x"), "config_key_not_allowed")
+        refused("dataset key ' path'", dataset(**{" path": "x"}), "config_key_not_allowed")
+        refused(
+            "qlora without a 4-bit load",
+            with_(adapter="qlora", load_in_4bit=False),
+            "config_value_invalid",
+        )
+        accepted("qlora with a 4-bit load", with_(adapter="qlora", load_in_4bit=True))
         missing = copy.deepcopy(base)
         del missing["datasets"]
         refused(
@@ -560,6 +652,44 @@ def data_suite() -> None:
         )
         check("count mismatch: compile directory removed", not compile_dir.exists())
 
+        for bad_role in (None, " train", "TRAIN", "Final_Qualification "):
+            refused(
+                f"role {bad_role!r}",
+                functools.partial(
+                    job.compile,
+                    splits=[
+                        cc.DatasetSplit(bad_role, TRAIN_SHA, job.train),  # type: ignore[arg-type]
+                        cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ],
+                ),
+                "dataset_role_invalid",
+            )
+        refused(
+            "identity differs only by case",
+            functools.partial(
+                job.compile,
+                splits=[
+                    cc.DatasetSplit("train", TRAIN_SHA.upper(), job.train),
+                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                ],
+            ),
+            "dataset_identity_mismatch",
+        )
+        ok = ctv.TrainingExample((5, 6, 7, 8), (-100, -100, 7, 8), (0, 0, 1, 1), 0)
+        check("row exactly max_seq_length long is accepted", cc._check_example(ok, 4) == (4, 2))
+        refused(
+            "row longer than max_seq_length", lambda: cc._check_example(ok, 3), "token_mask_invalid"
+        )
+        refused(
+            "negative token id",
+            lambda: cc._check_example(ctv.TrainingExample((5, -1), (-100, -1), (0, 1), 0), 8),
+            "token_mask_invalid",
+        )
+        refused(
+            "non-integer token id",
+            lambda: cc._check_example(ctv.TrainingExample((5, "6"), (-100, "6"), (0, 1), 0), 8),  # type: ignore[arg-type]
+            "token_mask_invalid",
+        )
         real = job.prepared.chat_renderer
 
         def no_mask(ex: ctv.TrainingExample) -> ctv.TrainingExample:
@@ -606,10 +736,11 @@ def data_suite() -> None:
                 ]
             )
             check("conversation without an assistant turn refused", False)
-        except ctv.ChatTemplateValidationError as exc:
+        except Exception as exc:  # noqa: BLE001
             check(
                 "FTF-0707 refusal propagates (assistant_mask_empty)",
-                exc.code == "assistant_mask_empty",
+                isinstance(exc, ctv.ChatTemplateValidationError)
+                and exc.code == "assistant_mask_empty",
             )
         check("renderer refusal: compile directory removed", not compile_dir.exists())
     finally:
@@ -630,6 +761,40 @@ def integrity_suite() -> None:
             "job directory belongs to another config",
             lambda: job.compile(config=other),
             "job_config_mismatch",
+        )
+    finally:
+        job.close()
+    job = Job()
+    try:
+
+        def own_directory(config: Any, name: str | None = None) -> dict[str, Any]:
+            """A job directory named by `config`'s hash, holding a copy of the verified base."""
+            directory = job.root / (name or config.config_sha256)
+            directory.mkdir()
+            shutil.copytree(job.prepared.base.directory, directory / "base")
+            return {
+                "config": config,
+                "job_directory": directory,
+                "base_directory": directory / "base",
+            }
+
+        upper = own_directory(job.config, job.config.config_sha256.upper())
+        refused(
+            "job directory named by the hash in upper case",
+            lambda: job.compile(**upper),
+            "job_config_mismatch",
+        )
+        shouting = fx.rehash(job.config, lambda d: d.__setitem__("method", "LORA"))
+        refused(
+            "method 'LORA'", lambda: job.compile(**own_directory(shouting)), "method_not_supported"
+        )
+        # The compiler's own output passes through the guard: a value outside the guard's bounds
+        # that the installed Axolotl schema would accept is still refused.
+        wide = fx.rehash(job.config, lambda d: d["adapter"].__setitem__("lora_rank", 300))
+        refused(
+            "lora rank 300 reaches the guard",
+            lambda: job.compile(**own_directory(wide)),
+            "config_value_invalid",
         )
     finally:
         job.close()
@@ -697,6 +862,23 @@ def installed_suite() -> None:
                 "axolotl_config_drifted",
             ),
         ]
+        faults += [
+            (
+                "validator turns target modules into a string",
+                lambda r: r.__setitem__("lora_target_modules", "q_proj"),
+                "axolotl_config_drifted",
+            ),
+            (
+                "validator turns logging_steps 1 into True",
+                lambda r: r.__setitem__("logging_steps", True),
+                "axolotl_config_drifted",
+            ),
+            (
+                "validator changes the scheduler's case",
+                lambda r: r.__setitem__("lr_scheduler", "COSINE"),
+                "axolotl_config_drifted",
+            ),
+        ]
         for label, edit, code in faults:
             axcfg.validate_config = patched(edit)
             try:
@@ -707,6 +889,34 @@ def installed_suite() -> None:
                 f"{label}: compile directory removed",
                 not (job.prepared.job_directory / "axolotl").exists(),
             )
+
+        again = job.compile()
+        refused(
+            "config file missing",
+            lambda: cc.validate_with_installed_axolotl(
+                again.directory / "absent.yml", again.config_sha256
+            ),
+            "config_file_tampered",
+        )
+        refused(
+            "expected hash differs only by case",
+            lambda: cc.validate_with_installed_axolotl(
+                again.config_path, again.config_sha256.upper()
+            ),
+            "config_file_tampered",
+        )
+        saved = sys.modules.get("axolotl.utils.config")
+        sys.modules["axolotl.utils.config"] = None  # type: ignore[assignment]
+        try:
+            exc = refused(
+                "Axolotl import fails",
+                lambda: cc.validate_with_installed_axolotl(again.config_path, again.config_sha256),
+                "axolotl_not_installed",
+            )
+            check("import failure is state blocked", exc is not None and exc.state == "blocked")
+        finally:
+            sys.modules["axolotl.utils.config"] = saved  # type: ignore[assignment]
+        shutil.rmtree(again.directory)
 
         original = cc.metadata.version
 

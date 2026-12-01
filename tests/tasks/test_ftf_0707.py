@@ -1156,6 +1156,26 @@ def shape_suite() -> None:
     )
 
 
+def special_text_lookup_suite() -> None:
+    """A special-token text the tokenizer knows only as a plain vocabulary entry (not an added
+    special token) is still a special id (FTF-0706 already refuses a listed text missing from the
+    vocabulary, so `token_to_id` never yields None on this path). Pins `ChatRenderer.from_base`
+    against the tokenizers 0.23 `Optional[int]` lookup (FTF-R003-P1 moved tokenizers 0.20 to
+    0.23)."""
+    files = artifact_files(CHATML, additional_special_tokens=["Sunny"])
+    out = prepare(files, [canonical(plain(("user", "hello"), ("assistant", "world")))])
+    check(f"special lookup: prepared (got {out.error!r})", out.error is None)
+    if out.prepared is None:
+        return
+    renderer = out.prepared.chat_renderer
+    vocab_id = out.prepared.base.tokenizer.token_to_id("Sunny")
+    check(
+        "special lookup: plain-vocabulary special text is a special id",
+        vocab_id is not None and vocab_id in renderer._special_ids,
+    )
+    shutil.rmtree(out.root, ignore_errors=True)
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     golden_suite()
@@ -1166,6 +1186,7 @@ def main() -> None:
     truncation_suite()
     template_suite()
     shape_suite()
+    special_text_lookup_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0707 check(s) failed")
