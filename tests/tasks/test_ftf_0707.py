@@ -653,6 +653,66 @@ def tool_format_suite() -> None:
             "tool_format_unsupported",
             before_mount=False,
         )
+
+    # Short ids that also occur inside other text ("1" in "District 1", "0" in "10 degrees") must
+    # still be rendered by the template itself, and so must the tool name and the result text.
+    def short_ids(call_id: str, city: str, result: str) -> ctv.TrainingConversation:
+        return canonical(
+            {
+                "messages": [
+                    {"role": "user", "content": "weather"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": call_id, "name": "get_weather", "arguments": {"city": city}}
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "get_weather",
+                        "content": result,
+                    },
+                    {"role": "assistant", "content": "done"},
+                ],
+                "metadata": {},
+            }
+        )
+
+    numeric = [short_ids("1", "District 1", "1 sunny"), short_ids("0", "Paris", "10 degrees")]
+    for label, template in {
+        "short call id dropped": chatml_variant('{"id": c.id, ', "{"),
+        "short result id dropped": chatml_variant(
+            "<tool_response> {{ m.tool_call_id }}\n", "<tool_response>\n"
+        ),
+        "tool call name dropped": chatml_variant('"name": c.function.name, ', ""),
+        "tool result content dropped": chatml_variant(
+            "{{ m.content }}\n</tool_response>", "</tool_response>"
+        ),
+    }.items():
+        for index, conversation in enumerate(numeric):
+            expect_refused(
+                f"{label} (conversation {index})",
+                prepare(artifact_files(CHATML, template), [conversation]),
+                "tool_format_unsupported",
+                before_mount=False,
+            )
+    inst_no_ids = inst_variant(', "id": c.id}', "}").replace(
+        '{"call_id": m.tool_call_id, "content": m.content}', '{"content": m.content}'
+    )
+    for index, conversation in enumerate(numeric):
+        expect_refused(
+            f"INST ids dropped (short ids, conversation {index})",
+            prepare(artifact_files(INST, inst_no_ids), [conversation]),
+            "tool_format_unsupported",
+            before_mount=False,
+        )
+    for family in (CHATML, INST):
+        out = prepare(artifact_files(family), numeric)
+        check(
+            f"short ids rendered by {family.name}: prepared ({out.error})", out.prepared is not None
+        )
     inst_schema = inst_variant("{{ tools | tojson }}", "{{ tools | length }}")
     expect_refused(
         "INST tool schema not rendered",
@@ -738,6 +798,22 @@ def truncation_suite() -> None:
         len(example.input_ids) == 1024
         and example.truncated_tokens > 0
         and any(example.assistant_mask),
+    )
+    # Exact boundary: the last supervised token at index L-1 fits L, and L-1 cuts it.
+    short = canonical(plain(("user", "hello"), ("assistant", "world")), tools={})
+    whole = renderer.build_training_example(short, max_seq_length=1024)
+    n = len(whole.input_ids)
+    check("boundary: the last token is supervised", whole.assistant_mask[-1] == 1)
+    fits = renderer.build_training_example(short, max_seq_length=n)
+    check("boundary: a sequence of exactly L tokens fits L", fits == whole)
+    try:
+        renderer.build_training_example(short, max_seq_length=n - 1)
+        got: Any = None
+    except ctv.ChatTemplateValidationError as exc:
+        got = exc.code
+    check(
+        f"boundary: L-1 cuts the last supervised token (got {got})",
+        got == "assistant_turn_truncated",
     )
     out = prepare(artifact_files(CHATML), [long], max_seq=2048)
     check("the job's own max_seq_length is used (2048 fits)", out.prepared is not None)

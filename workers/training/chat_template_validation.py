@@ -64,7 +64,7 @@ import hmac
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import jinja2
 from jinja2.ext import loopcontrols
@@ -312,6 +312,22 @@ def _contains_json(text: str, wanted: object) -> bool:
     return any(value == wanted for value in _json_values(text))
 
 
+_MARKER: Final = "_sovra_probe_7f3a"
+
+
+def _set(k: int, path: tuple[str | int, ...]) -> Callable[[list[dict[str, object]]], str]:
+    """An edit for `ChatRenderer._renders`: appends a marker to the string at messages[k][path]."""
+
+    def edit(messages: list[dict[str, object]]) -> str:
+        holder: Any = messages[k]
+        for key in path[:-1]:
+            holder = holder[key]
+        holder[path[-1]] = str(holder[path[-1]]) + _MARKER
+        return str(holder[path[-1]])
+
+    return edit
+
+
 # -- the renderer -------------------------------------------------------------------------------
 
 
@@ -486,8 +502,23 @@ class ChatRenderer:
             truncated_tokens=truncated,
         )
 
-    @staticmethod
+    def _renders(
+        self,
+        full: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        edit: Callable[[list[dict[str, object]]], str],
+    ) -> bool:
+        """True when changing one value (by `edit`, on a deep copy) changes the render and the new
+        value appears in it: the template really renders that value, not text that merely
+        contains it (an id "1" inside "District 1")."""
+        changed = json.loads(json.dumps(messages))
+        marker = edit(changed)
+        other = self.render(changed, tools, add_generation_prompt=False)
+        return other != full and marker in other
+
     def _check_rendered(
+        self,
         full: str,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
@@ -519,18 +550,23 @@ class ChatRenderer:
             part = full[start:end]
             text = str(message["content"]).strip()
             if message["role"] == "tool":
-                if str(message["tool_call_id"]) not in part or (text and text not in part):
+                if not (
+                    self._renders(full, messages, tools, _set(k, ("tool_call_id",)))
+                    and self._renders(full, messages, tools, _set(k, ("content",)))
+                ):
                     raise _fail("tool_format_unsupported", "tool_result_not_rendered")
                 continue
             if not part.split() or (text and text not in part):
                 raise _fail("role_unhandled", "message_not_rendered")
             calls = cast("list[dict[str, object]]", message.get("tool_calls", []))
-            for call in calls:
+            for index, call in enumerate(calls):
                 function = cast("dict[str, object]", call["function"])
-                if (
-                    str(call["id"]) not in part
-                    or str(function["name"]) not in part
-                    or not _contains_json(part, function["arguments"])
+                if not (
+                    _contains_json(part, function["arguments"])
+                    and self._renders(full, messages, tools, _set(k, ("tool_calls", index, "id")))
+                    and self._renders(
+                        full, messages, tools, _set(k, ("tool_calls", index, "function", "name"))
+                    )
                 ):
                     raise _fail("tool_format_unsupported", "tool_call_not_rendered")
 
