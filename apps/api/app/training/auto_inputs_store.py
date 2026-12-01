@@ -179,7 +179,7 @@ def _now() -> datetime:
 
 
 def _aware(value: datetime) -> datetime:
-    """A stored timestamp as an aware UTC datetime (a driver without time zones returns it naive)."""
+    """A stored timestamp as an aware UTC datetime (a driver without zones returns it naive)."""
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
