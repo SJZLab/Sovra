@@ -1,8 +1,9 @@
 # PROGRESS — Sovra
 
 ## Current status (Control plane; refreshed in every CERT PR, read this block for reports)
-Updated: 2026-11-10T14:50Z. Source: `python3 scripts/status.py` on main.
-- **Status: 159/304 certified · 59 product-true** (FTF-H010 certified 2026-11-28, the first rise since 2026-11-10).
+Updated: 2026-12-01T12:30Z. Source: `python3 scripts/status.py` on main.
+- **Status: 160/304 certified · 60 product-true** (FTF-0701 Training config schema certified; verdict 2026-11-28, recorded 2026-12-01). 100 tasks waited on it; the two directly behind it, FTF-0705 and FTF-0706, are in work.
+- **2026-11-28T05:00Z to 2026-12-01T12:00Z: no work.** The account hit its weekly usage limit and every session stopped (workers, certifiers and the Control plane). Nothing merged in that window.
 - **2026-11-28 verdicts:** FTF-R006-P1b, FTF-R004-P4 and FTF-H011-P6 certified (child slices); the seven page-wired proving symbols confirmed 7 of 7 by an independent reviewer; FTF-R004-P3 returned (an allowed git command could send data out of an evaluation run) and FTF-H011-P5 returned (a truncated conversation was accepted). FTF-0701 (100 tasks wait on it) is one PR, #1056, in CI.
 - **Certified slices (2026-11-27): FTF-H010-P4, FTF-H010-P5, FTF-H011-P3.** FTF-H010 needs only P6 to close (+1). First verdicts under the bounded review rule; each converged in one round.
   status.py prints 48 product-true: it counts FTF-0309 and FTF-0501 through their live API routes, but their screens
