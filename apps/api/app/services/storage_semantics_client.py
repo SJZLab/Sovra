@@ -24,14 +24,24 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
+
+from packages.security.privacy_boundary import (
+    BoundaryStream,
+    BoundaryTransportError,
+    PrivateBoundary,
+    boundary_profiles,
+    open_boundary_stream,
+    runtime_private_boundary,
+)
 
 _ALGORITHM = "AWS4-HMAC-SHA256"
 _AWS4_REQUEST = "aws4_request"
@@ -314,6 +324,35 @@ def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
     return (a, b, t) if a <= b < t else None
 
 
+_FROM_ENVIRONMENT = object()
+
+
+class _BoundaryResponse:
+    """The slice of `http.client.HTTPResponse` this client reads, over a
+    `BoundaryStream`; a transport failure mid-read surfaces as `OSError` exactly
+    as the urllib path's would."""
+
+    def __init__(self, stream: BoundaryStream) -> None:
+        self._stream = stream
+        self.status = stream.status
+        self.headers = stream.headers
+
+    def read(self, amt: int | None = None) -> bytes:
+        try:
+            return self._stream.read(amt)
+        except BoundaryTransportError:
+            raise OSError("in-boundary read failed") from None
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __enter__(self) -> _BoundaryResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
 class S3Client:
     """Minimal, real SigV4-signed S3-compatible client -- exactly the
     operations FTF-R017's storage-semantics evidence needs, not a general
@@ -326,10 +365,23 @@ class S3Client:
         timeout_seconds: float = 10.0,
         *,
         debug: bool = False,
+        boundary: PrivateBoundary | None | object = _FROM_ENVIRONMENT,
+        surface: str = "data",
     ) -> None:
         self._endpoint = endpoint
         self._credentials = credentials
         self._timeout = timeout_seconds
+        # FTF-H027-P4a: with a declared private boundary (SOVRA_PRIVATE_BOUNDARY,
+        # or passed explicitly) every request goes through
+        # `open_boundary_stream` on `surface`: classified from the boundary,
+        # FTF-0901 at the boundary's own profile, the validated address pinned,
+        # no redirect followed. Without one the client works exactly as before.
+        self._boundary: PrivateBoundary | None = (
+            runtime_private_boundary()
+            if boundary is _FROM_ENVIRONMENT
+            else cast("PrivateBoundary | None", boundary)
+        )
+        self._surface = surface
         # FTF-R017 diagnosis aid only (default off): this task's CI hit a
         # real, unexplained "9/9 fail with S3-level 500/501" result where
         # every test's own exception is caught generically at the test-loop
@@ -340,6 +392,40 @@ class S3Client:
         # length) and the response status, which is exactly what's needed
         # to pin an InternalError/NotImplemented to one real call.
         self._debug = debug
+
+    def _open(self, request: urllib.request.Request) -> Any:
+        """urllib without a boundary; through the declared boundary with one.
+        Both raise `urllib.error.HTTPError` for a non-2xx answer and
+        `urllib.error.URLError` when the connection fails, so every caller's
+        handling is unchanged. A boundary refusal (undeclared endpoint, profile)
+        is never an outage: it propagates as its own coded error."""
+        if self._boundary is None:
+            return urllib.request.urlopen(request, timeout=self._timeout)  # noqa: S310
+        headers = {k: v for k, v in request.header_items() if k.lower() != "host"}
+        try:
+            stream = open_boundary_stream(
+                self._boundary,
+                self._surface,
+                request.full_url,
+                method=request.get_method(),
+                headers=headers,
+                body=cast("bytes | None", request.data),
+                timeout=self._timeout,
+                **boundary_profiles(self._boundary),
+            )
+        except BoundaryTransportError:
+            raise urllib.error.URLError("in-boundary connection failed") from None
+        if stream.status >= 300:  # no redirect is followed off the declared endpoint
+            try:
+                body = stream.read()
+            except BoundaryTransportError:
+                body = b""
+            finally:
+                stream.close()
+            raise urllib.error.HTTPError(
+                request.full_url, stream.status, stream.reason, stream.headers, io.BytesIO(body)
+            )
+        return _BoundaryResponse(stream)
 
     def _request(
         self,
@@ -373,7 +459,7 @@ class S3Client:
             signed.url, data=body if body else None, headers=signed.headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as resp:  # noqa: S310
+            with self._open(request) as resp:
                 response_body = resp.read()
                 if self._debug:
                     print(f"S3 response: {resp.status} (ok)", flush=True)
@@ -591,7 +677,7 @@ class S3Client:
             signed.url, headers=signed.headers, method="GET"
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as resp:  # noqa: S310
+            with self._open(request) as resp:
                 while True:
                     chunk = resp.read(chunk_size)
                     if not chunk:
@@ -639,7 +725,7 @@ class S3Client:
                 signed.url, headers=signed.headers, method="GET"
             )
             try:
-                resp = urllib.request.urlopen(request, timeout=self._timeout)  # noqa: S310
+                resp = self._open(request)
             except urllib.error.HTTPError as exc:
                 if exc.code == 412:
                     raise S3ObjectChanged from None
