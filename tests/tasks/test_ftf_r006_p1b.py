@@ -1658,19 +1658,19 @@ def test_p2_membership_status_vocabulary() -> None:
     )
 
 
-def test_p2_migration_0041_shapes() -> None:
-    """Migration 0041 (FTF-R006-P2): removal_pending status, argilla_user_deleted_at, and the
+def test_p2_migration_0042_shapes() -> None:
+    """Migration 0042 (FTF-R006-P2): removal_pending status, argilla_user_deleted_at, and the
     terminal-state trigger that admits exactly one stamp on a revoked row; downgrade reverts."""
     import importlib.util
 
-    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0041_argilla_revoke_completion.py"
-    spec = importlib.util.spec_from_file_location("migration_0041", path)
+    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0042_argilla_revoke_completion.py"
+    spec = importlib.util.spec_from_file_location("migration_0042", path)
     assert spec is not None and spec.loader is not None
     mod: Any = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     check(
-        "[P2-M] 0041 revises 0040_training_experiments",
-        mod.down_revision == "0040_training_experiments",
+        "[P2-M] 0042 revises 0041_evaluation_runs",
+        mod.down_revision == "0041_evaluation_runs",
     )
     rec = _Recorder()
     mod.op = rec

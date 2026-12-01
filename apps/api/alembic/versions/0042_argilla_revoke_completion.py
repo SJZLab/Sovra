@@ -15,8 +15,8 @@ FTF-R006-P1b certifier advisories of 2026-11-28T04:00Z; Section 65, 78.4, 80.3; 
    that still refuses every change to a revoked row EXCEPT setting this column once, from NULL to a
    time; `sovra_app` gets UPDATE on this one extra column only.
 
-Revision ID: 0041_argilla_revoke_completion
-Revises: 0040_training_experiments
+Revision ID: 0042_argilla_revoke_completion
+Revises: 0041_evaluation_runs
 Create Date: 2026-11-28
 """
 
@@ -26,8 +26,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0041_argilla_revoke_completion"
-down_revision = "0040_training_experiments"
+revision = "0042_argilla_revoke_completion"
+down_revision = "0041_evaluation_runs"
 branch_labels = None
 depends_on = None
 

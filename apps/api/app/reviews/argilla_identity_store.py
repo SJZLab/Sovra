@@ -104,7 +104,7 @@ DATASET_SOURCE_ROLES: frozenset[Role] = frozenset(
 )
 
 ARGILLA_COMPONENT_KEY = "argilla"
-# `removal_pending` (migration 0041): the real Argilla-side removal was started and has not been
+# `removal_pending` (migration 0042): the real Argilla-side removal was started and has not been
 # confirmed. Never read as "removed"; `revoke_reviewer_identity` re-drives it.
 MEMBERSHIP_STATUSES = ("active", "removal_pending", "revoked")
 # Matches tests/integration/test_ftf_0202_secret_manager.py / test_ftf_0500's own convention:
@@ -152,7 +152,7 @@ class ReviewerIdentityRecord:
     credential_secret_ref: str
     status: str
     # Set once the real Argilla user (and so its API key) is deleted; NULL on a revoked identity
-    # means the revocation is still pending on the Argilla side (migration 0041).
+    # means the revocation is still pending on the Argilla side (migration 0042).
     argilla_user_deleted_at: datetime | None = None
 
 

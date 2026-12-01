@@ -2274,7 +2274,7 @@ jobs:
   argilla-review-queue-integration:
     # FTF-R006-P2: the review queue and concurrency-controlled responses
     # (apps/api/app/reviews/review_queue_store.py, packages/integrations/argilla/review_mapping.py,
-    # migrations 0041/0042) on the REAL argilla-server v2.8.0 stack from
+    # migrations 0042/0043) on the REAL argilla-server v2.8.0 stack from
     # infra/docker/argilla/docker-compose.yml (OpenSearch 2.19.x, Redis 7.2.x, worker, telemetry
     # OFF, CI-generated bootstrap credentials), next to a real Postgres 16 (Sovra's own, migrated,
     # run as the restricted sovra_app role) and a real OpenBao built from the pinned commit --

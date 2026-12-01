@@ -2,7 +2,7 @@
 (FTF-R006-P2, Section 8-10, 65, 67, 77.3-77.6, 78.4, 80.1-80.4, 81).
 
 Backed by `review_queues` / `review_items` / `review_responses`
-(`apps/api/alembic/versions/0042_review_queues.py`) and the P1b scope / reviewer-identity tables
+(`apps/api/alembic/versions/0043_review_queues.py`) and the P1b scope / reviewer-identity tables
 (`argilla_review_scopes`, `argilla_reviewer_identities`, `argilla_workspace_members`). Argilla is
 reached only through `packages/integrations/argilla/review_mapping.py` (P1a's guarded transport);
 this module never imports an HTTP library.
@@ -1317,7 +1317,7 @@ def _item_responses(
 ) -> dict[str, Mapping[str, Any]]:
     """The recorded responses of one item, by identity id text, that Argilla is still expected to
     hold. A reviewer whose identity was revoked AND whose real Argilla user was deleted
-    (`argilla_user_deleted_at`, migration 0041) has no response on Argilla any more -- the server
+    (`argilla_user_deleted_at`, migration 0042) has no response on Argilla any more -- the server
     cascades it away with the user -- so its row stays in the Factory as provenance but is not
     expected back (never `response_missing` drift). Such a response is never counted for export
     (FTF-R006-P3 counts only active mapped annotators)."""
