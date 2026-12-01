@@ -498,6 +498,8 @@ def test_worksheet_probe_content_type_is_exact() -> None:
 
 def test_unrecognised_sheet_state_is_kept_exact_and_flagged_hidden() -> None:
     # `hidden` is True for anything but the exact string `visible`; the state is never folded.
+    # FTF-H011-P7 (review WS-STATE-LEAK): a state outside the OOXML values is workbook text, so it
+    # is reported as `hidden` instead of verbatim; `Visible` is still never folded to `visible`.
     data = t505.book(
         extra_sheets=[("Odd", "rId2", "Visible")],
         rel_extra=(
@@ -507,9 +509,9 @@ def test_unrecognised_sheet_state_is_kept_exact_and_flagged_hidden() -> None:
     result = sheets(data)
     check(
         "SHEET-15",
-        "a state that is not exactly `visible` is kept verbatim and flagged hidden",
+        "a state that is not exactly `visible` is never folded: reported hidden and flagged hidden",
         [(s["state"], s["hidden"]) for s in result.sheets]
-        == [("visible", False), ("Visible", True)],
+        == [("visible", False), ("hidden", True)],
     )
 
 
