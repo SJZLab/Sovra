@@ -699,26 +699,22 @@ def write_zero_egress_evidence(
     checks = [
         {
             "check_id": "baseline_denied_reachable_without_enforcement",
-            "kind": "network",
-            "expected": "reachable",
+            "ref": "probe-results.json",
             "observed": _observed(baseline.get("denied"), "reachable", "blocked"),
         },
         {
             "check_id": "enforcing_allowed_endpoint",
-            "kind": "network",
-            "expected": "reachable",
+            "ref": "probe-results.json",
             "observed": _observed(enforcing.get("allowed"), "reachable", "blocked"),
         },
         {
             "check_id": "enforcing_denied_endpoint",
-            "kind": "network",
-            "expected": "blocked",
+            "ref": "probe-results.json",
             "observed": _observed(enforcing.get("denied"), "reachable", "blocked"),
         },
         {
             "check_id": "enforcing_dns_carve_out",
-            "kind": "network",
-            "expected": "resolves",
+            "ref": "probe-results.json",
             "observed": _observed(enforcing.get("dns"), "resolves", "fails"),
         },
     ]
@@ -726,14 +722,11 @@ def write_zero_egress_evidence(
         observed = _observed(enforcing.get("metadata"), "reachable", "blocked")
     else:
         observed = "not_run"
-    metadata_check = {
-        "check_id": "enforcing_cloud_metadata",
-        "kind": "network",
-        "expected": "blocked",
-        "observed": observed,
-    }
+    metadata_check = {"check_id": "enforcing_cloud_metadata", "observed": observed}
     if observed == "not_run":
         metadata_check["reason"] = metadata_reason
+    else:
+        metadata_check["ref"] = "probe-results.json"
     checks.append(metadata_check)
     policy = RENDERED_POLICIES.get("npt-enforcing", "")
     results = {"baseline": baseline, "enforcing": enforcing, "failures": failures}

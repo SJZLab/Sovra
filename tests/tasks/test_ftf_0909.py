@@ -83,28 +83,23 @@ def edit_raw(path: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
     path.write_text(json.dumps(body), encoding="utf-8")
 
 
-def passing(probe_id: str) -> tuple[list[dict[str, str]], dict[str, bytes]]:
-    checks = [
-        {
-            "check_id": "denied_blocked",
-            "kind": "network",
-            "expected": "blocked",
-            "observed": "blocked",
-        }
-    ]
+def passing(mod: Any, probe_id: str) -> tuple[list[dict[str, str]], dict[str, bytes], str]:
+    """A complete, honest evidence set for one probe: every required check observed as its
+    pinned expectation, each pointing at a raw file, plus the config file."""
+    spec = mod.PROBES[probe_id]
     raw = {"probe.log": f"{probe_id} real run log\n".encode()}
-    if probe_id == "process_egress_capture":
-        checks.append(
-            {
-                "check_id": "canary_scan_trace",
-                "kind": "canary_scan",
-                "expected": "not_found",
-                "observed": "not_found",
-                "scan_ref": "scanned.bin",
-            }
-        )
-        raw["scanned.bin"] = b"GET /sink HTTP/1.1 no marker here\n"
-    return checks, raw
+    checks = []
+    for cid, kind, expected in spec.required_checks:
+        ref = "scanned.bin" if kind == "canary_scan" else "probe.log"
+        checks.append({"check_id": cid, "observed": expected, "ref": ref})
+        if kind == "canary_scan":
+            raw["scanned.bin"] = b"GET /sink HTTP/1.1 no marker here\n"
+    raw[spec.config_file] = f"config tested by {probe_id}\n".encode()
+    return checks, raw, sha(raw[spec.config_file])
+
+
+def first(body: dict[str, Any], kind: str) -> dict[str, Any]:
+    return next(c for c in body["checks"] if c["kind"] == kind)
 
 
 @contextlib.contextmanager
@@ -121,8 +116,8 @@ def fixture(mod: ModuleType, base: Path, name: str) -> Path:
     d = base / name
     for probe_id, spec in mod.PROBES.items():
         if spec.runnable:
-            checks, raw = passing(probe_id)
-            mod.write_probe_evidence(d, probe_id, checks, raw, "c" * 64, root=ROOT)
+            checks, raw, config = passing(mod, probe_id)
+            mod.write_probe_evidence(d, probe_id, checks, raw, config, root=ROOT)
     return d
 
 
@@ -169,6 +164,9 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
             out["clean_refs_ok"] = mod.verify_report_references(clean, d)
             out["clean_ref_count"] = len(clean["raw_evidence_references"])
             out["clean_has_limitations"] = len(clean["limitations"]) >= len(mod.BASE_LIMITATIONS)
+            out["self_digest_limitation"] = any(
+                "self-digests" in x and "not signatures" in x for x in clean["limitations"]
+            )
             out["clean_canary"] = next(
                 c["status"]
                 for p in clean["probes"]
@@ -189,7 +187,7 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
                 "failed",
                 lambda d: redigest(
                     ev(d, "network_policy_enforcement"),
-                    lambda b: b["checks"][0].update(observed="reachable"),
+                    lambda b: b["checks"][0].update(observed="wrong"),
                 ),
                 "network_policy_enforcement",
             )
@@ -255,7 +253,7 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
             out["canary_no_ref"] = scenario(
                 "noref",
                 lambda d: redigest(
-                    ev(d, "process_egress_capture"), lambda b: b["checks"][1].pop("scan_ref")
+                    ev(d, "process_egress_capture"), lambda b: first(b, "canary_scan").pop("ref")
                 ),
                 "process_egress_capture",
             )
@@ -263,7 +261,7 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
                 "filestatus",
                 lambda d: redigest(
                     ev(d, "network_policy_enforcement"),
-                    lambda b: b["checks"][0].update(observed="reachable", status="passed"),
+                    lambda b: b["checks"][0].update(observed="wrong", status="passed"),
                 ),
                 "network_policy_enforcement",
             )
@@ -274,6 +272,89 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
                     lambda b: b["checks"][0].update(observed="not_run", reason="probe skipped"),
                 ),
                 "network_policy_enforcement",
+            )
+            out["trimmed"] = scenario(
+                "trimmed",
+                lambda d: redigest(
+                    ev(d, "process_egress_capture"),
+                    lambda b: b.update(checks=b["checks"][:-2]),
+                ),
+                "process_egress_capture",
+            )
+            out["one_check"] = scenario(
+                "onecheck",
+                lambda d: redigest(
+                    ev(d, "network_policy_enforcement"),
+                    lambda b: b.update(checks=b["checks"][:1]),
+                ),
+                "network_policy_enforcement",
+            )
+            out["extra_check"] = scenario(
+                "extra",
+                lambda d: redigest(
+                    ev(d, "external_judge_denial"),
+                    lambda b: b["checks"].append(dict(b["checks"][0], check_id="bonus")),
+                ),
+                "external_judge_denial",
+            )
+            out["expected_rewritten"] = scenario(
+                "expected",
+                lambda d: redigest(
+                    ev(d, "network_policy_enforcement"),
+                    lambda b: b["checks"][0].update(observed="wrong", expected="wrong"),
+                ),
+                "network_policy_enforcement",
+            )
+            out["kind_rewritten"] = scenario(
+                "kind",
+                lambda d: redigest(
+                    ev(d, "process_egress_capture"),
+                    lambda b: first(b, "canary_scan").update(kind="network"),
+                ),
+                "process_egress_capture",
+            )
+            out["network_no_ref"] = scenario(
+                "netnoref",
+                lambda d: redigest(
+                    ev(d, "network_policy_enforcement"), lambda b: b["checks"][1].pop("ref")
+                ),
+                "network_policy_enforcement",
+            )
+            out["no_raw"] = scenario(
+                "noraw",
+                lambda d: redigest(ev(d, "external_judge_denial"), lambda b: b.update(raw_refs=[])),
+                "external_judge_denial",
+            )
+            out["config_digest_mismatch"] = scenario(
+                "configdigest",
+                lambda d: redigest(
+                    ev(d, "external_judge_denial"), lambda b: b.update(config_digest="3" * 64)
+                ),
+                "external_judge_denial",
+            )
+
+            def swap_config(d: Path) -> None:
+                cfg = d / "raw" / "external_judge_denial" / "cases.json"
+                cfg.write_bytes(b"a different configuration\n")
+                new = sha(cfg.read_bytes())
+
+                def fix(b: dict[str, Any]) -> None:
+                    for ref in b["raw_refs"]:
+                        if ref["path"].endswith("cases.json"):
+                            ref["sha256"] = new
+
+                redigest(ev(d, "external_judge_denial"), fix)
+
+            out["config_file_swapped"] = scenario(
+                "configswap", swap_config, "external_judge_denial"
+            )
+            out["duplicate_check"] = scenario(
+                "dupcheck",
+                lambda d: redigest(
+                    ev(d, "external_judge_denial"),
+                    lambda b: b["checks"].append(dict(b["checks"][0])),
+                ),
+                "external_judge_denial",
             )
             out["duplicate"] = scenario(
                 "dup",
@@ -313,6 +394,7 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
         out["boundary"] = [
             full["boundary"]["commit"] == target.commit,
             full["boundary"]["image"]["digest"] == target.image_digest,
+            full["boundary"]["image"]["definition"] == mod.IMAGE_DEFINITION,
             sorted(full["boundary"]["policy_digests"]),
         ]
 
@@ -334,6 +416,14 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
                 "100% coverage",
                 "data cannot leak",
                 "leak-proof",
+                "leak-free",
+                "zero leakage",
+                "airtight",
+                "bulletproof",
+                "completely safe",
+                "no data can leave",
+                "cannot exfiltrate",
+                "no egress is possible",
             )
         ]
         out["validate_qualified_lie"] = err(
@@ -347,74 +437,46 @@ def behaviour(mod: ModuleType) -> dict[str, Any]:
             err(lambda: mod.build_qualification_report(tmp / "full", {"commit": True}, root=ROOT)),
             err(lambda: mod.build_qualification_report(tmp / "nope", target, root=ROOT)),
         ]
-        checks, raw = passing("network_policy_enforcement")
+        jc, jraw, jcfg = passing(mod, "external_judge_denial")
+
+        def w(probe: str, checks: list[Any], raw: dict[str, bytes], cfg: str) -> str:
+            return err(
+                lambda: mod.write_probe_evidence(tmp / "w", probe, checks, raw, cfg, root=ROOT)
+            )
+
+        no_ref = [dict(jc[0])] + jc[1:]
+        no_ref[0].pop("ref")
         out["writer"] = [
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w", "gpu_worker_image", checks, raw, "c" * 64, root=ROOT
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w", "nope", checks, raw, "c" * 64, root=ROOT
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w", "external_judge_denial", [], raw, "c" * 64, root=ROOT
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w", "external_judge_denial", checks, raw, "z", root=ROOT
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w",
-                    "external_judge_denial",
-                    [dict(checks[0], scan_ref="other.bin")],
-                    raw,
-                    "c" * 64,
-                    root=ROOT,
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w",
-                    "external_judge_denial",
-                    [dict(checks[0], kind="vibes")],
-                    raw,
-                    "c" * 64,
-                    root=ROOT,
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w",
-                    "external_judge_denial",
-                    [dict(checks[0], observed="not_run")],
-                    raw,
-                    "c" * 64,
-                    root=ROOT,
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w", "external_judge_denial", checks, {"../x": b"1"}, "c" * 64, root=ROOT
-                )
-            ),
-            err(
-                lambda: mod.write_probe_evidence(
-                    tmp / "w",
-                    "external_judge_denial",
-                    [dict(checks[0], check_id="Bad Id")],
-                    raw,
-                    "c" * 64,
-                    root=ROOT,
-                )
-            ),
+            w("gpu_worker_image", jc, jraw, jcfg),
+            w("nope", jc, jraw, jcfg),
+            w("external_judge_denial", [], jraw, jcfg),
+            w("external_judge_denial", jc[:-1], jraw, jcfg),
+            w("external_judge_denial", [*jc, dict(jc[0], check_id="bonus")], jraw, jcfg),
+            w("external_judge_denial", jc, jraw, "z"),
+            w("external_judge_denial", jc, jraw, "4" * 64),
+            w("external_judge_denial", [dict(jc[0], ref="other.bin"), *jc[1:]], jraw, jcfg),
+            w("external_judge_denial", no_ref, jraw, jcfg),
+            w("external_judge_denial", [dict(jc[0], observed="not_run"), *jc[1:]], jraw, jcfg),
+            w("external_judge_denial", jc, {**jraw, "../x": b"1"}, jcfg),
+            w("external_judge_denial", [dict(jc[0], check_id="Bad Id"), *jc[1:]], jraw, jcfg),
+            w("external_judge_denial", jc, {"probe.log": b"x"}, jcfg),
+            w("external_judge_denial", jc, jraw, jcfg.upper()),
+            w("external_judge_denial", jc, jraw, f" {jcfg}"),
         ]
+        out["writer_pins_expected"] = err(
+            lambda: mod.write_probe_evidence(
+                tmp / "pin",
+                "external_judge_denial",
+                [dict(c, kind="network", expected="whatever") for c in jc],
+                jraw,
+                jcfg,
+                root=ROOT,
+            )
+        )
+        pinned_body = json.loads(ev(tmp / "pin", "external_judge_denial").read_bytes())
+        out["writer_pinned_values"] = sorted(
+            (c["check_id"], c["kind"], c["expected"]) for c in pinned_body["checks"]
+        ) == sorted(mod.PROBES["external_judge_denial"].required_checks)
         out["target"] = [
             err(lambda: mod.QualificationTarget("abc", "img", "a" * 64)),
             err(lambda: mod.QualificationTarget("a" * 40, " ", "a" * 64)),
@@ -443,7 +505,8 @@ EXPECTED: dict[str, Any] = {
     "clean": "qualified",
     "clean_statuses": ["passed"],
     "clean_refs_ok": [],
-    "clean_ref_count": 9,
+    "clean_ref_count": 13,
+    "self_digest_limitation": True,
     "clean_has_limitations": True,
     "clean_canary": "passed",
     "refs_after_tamper": 1,
@@ -457,11 +520,21 @@ EXPECTED: dict[str, Any] = {
     "no_digest": "not_qualified/unreadable",
     "raw_tampered": "not_qualified/unreadable",
     "raw_escape": "not_qualified/unreadable",
-    "garbage": "not_qualified/missing",
+    "garbage": "not_qualified/unreadable",
     "canary_no_ref": "not_qualified/incomplete",
     "file_status_ignored": "not_qualified/failed",
     "not_run_check": "not_qualified/incomplete",
     "duplicate": "not_qualified/failed",
+    "trimmed": "not_qualified/incomplete",
+    "one_check": "not_qualified/incomplete",
+    "extra_check": "not_qualified/unexpected",
+    "expected_rewritten": "not_qualified/failed",
+    "kind_rewritten": "not_qualified/failed",
+    "network_no_ref": "not_qualified/incomplete",
+    "no_raw": "not_qualified/unreadable",
+    "config_digest_mismatch": "not_qualified/stale",
+    "config_file_swapped": "not_qualified/stale",
+    "duplicate_check": "not_qualified/unreadable",
     "unexpected": "not_qualified/passed",
     "absolute_in_evidence": "AbsoluteClaimError",
     "full": "not_qualified",
@@ -474,16 +547,18 @@ EXPECTED: dict[str, Any] = {
     },
     "full_ipv6_limitation": True,
     "full_not_run_reason_listed": True,
-    "boundary": [True, True, sorted(k for k, v in zeq.PROBES.items() if v.policy_modules)],
+    "boundary": [True, True, True, sorted(k for k, v in zeq.PROBES.items() if v.policy_modules)],
     "validate_no_limitations": "ZeroEgressReportError",
     "validate_no_scope": "ZeroEgressReportError",
     "validate_no_boundary": "ZeroEgressReportError",
-    "validate_absolute": ["AbsoluteClaimError"] * 5,
+    "validate_absolute": ["AbsoluteClaimError"] * 13,
     "validate_qualified_lie": "ZeroEgressReportError",
     "validate_unknown_verdict": "ZeroEgressReportError",
     "validate_full_ok": "accepted",
     "booleans": ["InvalidEvidenceError", "InvalidEvidenceError", "InvalidEvidenceError"],
-    "writer": ["InvalidEvidenceError"] * 9,
+    "writer": ["InvalidEvidenceError"] * 15,
+    "writer_pins_expected": "accepted",
+    "writer_pinned_values": True,
     "target": ["InvalidEvidenceError"] * 3,
     "denial": ["passed", "passed"],
     "denial_observed": sorted(
@@ -543,7 +618,7 @@ def test_report_fields_and_references() -> None:
         ):
             check("ACC-1", f"report has {key}", key in report)
         refs = report["raw_evidence_references"]
-        check("ACC-1", "raw evidence references list every evidence file", len(refs) == 4)
+        check("ACC-1", "raw evidence references list every evidence file", len(refs) == 6)
         for ref in refs:
             data = (tmp / ref["path"]).read_bytes()
             check("ACC-1", f"{ref['path']} digest matches", sha(data) == ref["sha256"])
@@ -573,28 +648,20 @@ def test_report_fields_and_references() -> None:
 def test_incomplete_reasons_name_checks() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="ftf0909-inc-"))
     try:
-        zeq.write_probe_evidence(
-            tmp,
-            "network_policy_enforcement",
-            [
-                {"check_id": "a", "kind": "network", "expected": "blocked", "observed": "blocked"},
-                {
-                    "check_id": "meta",
-                    "kind": "network",
-                    "expected": "blocked",
-                    "observed": "not_run",
-                    "reason": "listener absent",
-                },
-            ],
-            {"l.txt": b"log"},
-            "c" * 64,
-        )
+        checks, raw, cfg = passing(zeq, "network_policy_enforcement")
+        checks[-1] = {
+            "check_id": checks[-1]["check_id"],
+            "observed": "not_run",
+            "reason": "listener absent",
+        }
+        zeq.write_probe_evidence(tmp, "network_policy_enforcement", checks, raw, cfg)
         report = zeq.build_qualification_report(tmp, zeq.current_target())
         probe = next(p for p in report["probes"] if p["probe_id"] == "network_policy_enforcement")
         check(
             "NEG-1",
             "incomplete probe names its not-run check and reason",
-            probe["reasons"] == ["meta: not_run (listener absent)"],
+            probe["status"] == "incomplete"
+            and probe["reasons"] == ["enforcing_cloud_metadata: not_run (listener absent)"],
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -709,34 +776,31 @@ def test_edges() -> None:
             )
 
         # text limits and check shape
-        ok = {"check_id": "a", "kind": "network", "expected": "x", "observed": "not_run"}
-        raw = {"l.txt": b"log"}
+        jc, raw, cfg = passing(zeq, "external_judge_denial")
 
         def write(checks: list[Any], d: str = "w") -> str:
             return err(
-                lambda: zeq.write_probe_evidence(
-                    tmp / d, "external_judge_denial", checks, raw, "c" * 64
-                )
+                lambda: zeq.write_probe_evidence(tmp / d, "external_judge_denial", checks, raw, cfg)
             )
 
-        check(
-            "EDGE",
-            "reason of 400 chars accepted",
-            write([dict(ok, reason="r" * 400)]) == "accepted",
-        )
-        check("EDGE", "reason of 401 chars refused", write([dict(ok, reason="r" * 401)]) == E)
-        check("EDGE", "whitespace reason refused", write([dict(ok, reason=" \t")]) == E)
-        check("EDGE", "a check must be a mapping", write(["x"]) == E)
-        real = dict(ok, observed="x")
-        check("EDGE", "200 checks accepted", write([real] * 200) == "accepted")
-        check("EDGE", "201 checks refused", write([real] * 201) == E)
+        def first_not_run(reason: Any) -> list[Any]:
+            return [
+                {"check_id": jc[0]["check_id"], "observed": "not_run", "reason": reason},
+                *jc[1:],
+            ]
+
+        check("EDGE", "reason of 400 chars accepted", write(first_not_run("r" * 400)) == "accepted")
+        check("EDGE", "reason of 401 chars refused", write(first_not_run("r" * 401)) == E)
+        check("EDGE", "whitespace reason refused", write(first_not_run(" \t")) == E)
+        check("EDGE", "a check must be a mapping", write(["x", *jc[1:]]) == E)
+        real = jc
 
         # malformed evidence bodies are reported unreadable, never a crash or a pass
         target = zeq.current_target()
 
         def status_after(name: str, mutate: Callable[[dict[str, Any]], None]) -> str:
             d = tmp / name
-            zeq.write_probe_evidence(d, "external_judge_denial", [real], raw, "c" * 64)
+            zeq.write_probe_evidence(d, "external_judge_denial", real, raw, cfg)
             redigest(ev(d, "external_judge_denial"), mutate)
             try:
                 rep = zeq.build_qualification_report(d, target)
@@ -775,10 +839,10 @@ def test_edges() -> None:
         )
         # a symlink inside the evidence dir pointing outside it does not resolve
         d = tmp / "symlink"
-        zeq.write_probe_evidence(d, "external_judge_denial", [real], raw, "c" * 64)
+        zeq.write_probe_evidence(d, "external_judge_denial", real, raw, cfg)
         outside = tmp / "outside.txt"
-        outside.write_bytes(b"log")
-        link = d / "raw" / "external_judge_denial" / "l.txt"
+        outside.write_bytes(b"external_judge_denial real run log\n")
+        link = d / "raw" / "external_judge_denial" / "probe.log"
         link.unlink()
         link.symlink_to(outside)
         rep = zeq.build_qualification_report(d, target)
@@ -826,7 +890,7 @@ FAULTS: list[tuple[str, str, str, tuple[str, ...]]] = [
     ),
     (
         "stale-policy-accepted",
-        "    if spec is not None and spec.policy_modules and pol != policy_digest(probe_id, root):\n",
+        "    if spec.policy_modules and pol != policy_digest(probe_id, root):\n",
         "    if False:\n",
         ("stale_policy",),
     ),
@@ -843,10 +907,10 @@ FAULTS: list[tuple[str, str, str, tuple[str, ...]]] = [
         ("raw_tampered", "raw_escape"),
     ),
     (
-        "canary-ref-not-required",
-        '    if check["kind"] == "canary_scan" and check.get("scan_ref") not in ok_refs:\n',
-        "    if False:\n",
-        ("canary_no_ref",),
+        "check-ref-not-required",
+        '    if check.get("ref") not in ok_refs:\n        return "unverified"\n',
+        "",
+        ("canary_no_ref", "network_no_ref"),
     ),
     (
         "missing-probe-passes",
@@ -875,10 +939,66 @@ FAULTS: list[tuple[str, str, str, tuple[str, ...]]] = [
     ),
     (
         "mismatch-counts-as-pass",
-        'return "passed" if check["observed"] == check["expected"] else "failed"',
+        'return "passed" if check["observed"] == expected else "failed"',
         'return "passed"',
-        ("failed", "file_status_ignored"),
+        ("failed", "file_status_ignored", "expected_rewritten"),
     ),
+    (
+        "file-expected-trusted",
+        'return "passed" if check["observed"] == expected else "failed"',
+        'return "passed" if check["observed"] == check["expected"] else "failed"',
+        ("expected_rewritten",),
+    ),
+    (
+        "pinned-kind-ignored",
+        '    if check.get("kind") != kind:\n        return "failed"\n',
+        "",
+        ("kind_rewritten",),
+    ),
+    (
+        "required-checks-not-enforced",
+        '            check = {"check_id": cid, "kind": kind, "expected": expected, "status": "missing"}\n',
+        "            continue\n",
+        ("trimmed", "one_check"),
+    ),
+    ("extra-checks-accepted", "    elif extra:\n", "    elif False:\n", ("extra_check",)),
+    (
+        "empty-raw-refs-accepted",
+        '    if not refs:\n        reasons.append("no raw evidence referenced")\n',
+        "",
+        ("no_raw",),
+    ),
+    (
+        "config-digest-unchecked",
+        '    if config is None or _sha256_file(config) != body.get("config_digest"):\n',
+        "    if False:\n",
+        ("config_digest_mismatch", "config_file_swapped"),
+    ),
+    (
+        "corrupt-file-shown-missing",
+        "        return named if named in PROBES else None, {\n",
+        "        return None, {\n",
+        ("garbage",),
+    ),
+    (
+        "duplicate-check-ids-accepted",
+        '        if check["check_id"] in by_id:\n',
+        "        if False:\n",
+        ("duplicate_check",),
+    ),
+    (
+        "writer-takes-caller-expected",
+        '        check["kind"], check["expected"] = pinned[check["check_id"]]\n',
+        "",
+        ("writer_pinned_values",),
+    ),
+    (
+        "writer-accepts-partial-sets",
+        '    if sorted(c["check_id"] for c in validated) != sorted(pinned):\n',
+        "    if False:\n",
+        ("writer",),
+    ),
+    ("self-digest-limitation-dropped", "not signatures", "integrity", ("self_digest_limitation",)),
     (
         "absolute-wording-allowed",
         "        if _ABSOLUTE.search(text):\n",
