@@ -86,12 +86,12 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-AUTH-02 RBAC on every `/api/v1` route | certified | live | `apps/api/app/auth/rbac_middleware.py` :: `require_role` |
 | C-AUTH-03 Live session principal and membership | certified | live | `apps/api/app/auth/session_principal.py` :: `SessionPrincipalResolver` |
 | C-CSRF-01 CSRF origin and token check | certified | library-only | `apps/api/app/auth/csrf_protection.py` :: `require_csrf_protection` |
-| C-SEC-01 Secret references resolved from OpenBao | certified | live | `packages/litellm_client/secret_manager_integration.py` :: `resolve_secret_ref` |
+| C-SEC-01 Connection secret references resolved from OpenBao | certified | live | `packages/litellm_client/secret_manager_integration.py` :: `resolve_secret_ref` |
 | C-LOG-01 Log redaction at ingress and sink | certified | live | `packages/security/log_redaction.py` :: `install_redaction` |
 | C-AUD-01 Audit events with detail redaction | certified | live | `apps/api/app/auth/audit_event_writer.py` :: `write_audit_event` |
 | C-OUT-01 Shared outbound URL and credential guard | certified | live | `packages/security/outbound_guard.py` :: `guarded_fetch` |
 | C-PROF-01 Project security profile selection | certified | live | `apps/api/app/services/project_security_profile.py` :: `enforce_security_profile_selection` |
-| C-PROF-02 Effect-level profile enforcement | certified | live (data surface only) | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
+| C-PROF-02 Effect-level profile enforcement | certified | operator-cli | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
 | C-PROF-03 External provider and judge denial | certified | operator-cli | `packages/security/external_provider_denial.py` :: `authorize_external_provider` |
 | C-NET-01 Network-policy templates | certified | library-only | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
 | C-TEL-01 Content-free telemetry | certified | library-only | `packages/security/content_free_telemetry.py` :: `emit_event` |
@@ -122,18 +122,19 @@ current behavior.
 | ID | Risk | Basis | Control | Owner task |
 |---|---|---|---|---|
 | R01 | CSRF: the CSRF check is built and tested but no `/api/v1` route uses it. The only mitigation in the running app is the `Secure`, `HttpOnly`, `SameSite=Lax` session cookie set by `build_oidc_login_router`, which stops cross-site POST from carrying the cookie on current browsers but is not a token check. | by-construction | C-CSRF-01 | FTF-1503 follow-up wiring |
-| R02 | Effect-level profile enforcement runs on one live path (the split-manifest embedding check). External provider and judge denial run only inside the qualification command, and content-free telemetry and the private boundary have no live caller. A private project's protection today rests on the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not on per-effect checks for every surface. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4, FTF-R012 |
+| R02 | Effect-level profile enforcement, and external provider and judge denial, run only inside the zero-egress qualification command (and inside `propose_split_manifest`, which nothing calls yet); and content-free telemetry and the private boundary have no live caller. A private project's protection today rests on the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not on per-effect checks for every surface. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4, FTF-R012 |
 | R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
 | R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Its L2 certification is pending (PR #1154). | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
-| R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). | tested | C-GPU-01 | FTF-0802, FTF-0803 |
+| R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). | tested | C-GPU-01 | FTF-0802, FTF-0803 |
 | R06 | Provisioning security policies are merged but not yet independently reviewed. | by-construction | C-PROV-01 | FTF-0805 |
 | R07 | Review identity and queue integrity are proven against a real Argilla server in CI, but no API route exposes review yet, and no export exists, so export integrity is unproven. | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
 | R08 | No container image scan, SBOM or artifact signing exists, so a vulnerable base image or a swapped artifact is not detected before release. | by-construction | C-SCAN-03 | FTF-1507, FTF-1508, FTF-1509 |
-| R09 | Tenant isolation is proven on API and database paths. Storage-key checks have no live caller, and there is no cache or model-serving path to test yet. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
+| R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; but the read-side key validator has no live caller, and there is no cache or model-serving path to test yet. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
 | R10 | The in-memory session revocation and refresh-token stores are per process; a multi-instance deployment does not share revocations. | by-construction | C-AUTH-01 | FTF-1812 |
 | R11 | There is no dedicated injection suite. SQL tenant context uses a parameterized `set_config` call and SQLAlchemy bound parameters, but no test fuzzes routes for injection. | by-construction | C-INJ-01 | FTF-1502, FTF-R012 |
 | R12 | Route attestation and catalog revocation are certified, but attestation is not on a live request path; a substituted route is detected only where a caller runs `attest_route`. | by-construction | C-MOD-02 | FTF-H024 |
 | R13 | The untrusted-source boundary scan is certified but no route or worker entry point runs it, so a repository acquired today is not scanned by it. | by-construction | C-SRC-01 | FTF-04A08 follow-up wiring |
+| R14 | The API's OIDC client secret and session-signing key come from plain environment variables, not from OpenBao (the `*_secret_ref` settings are validated but not resolved), so they sit in the deployment's environment and a process dump or misconfigured env export exposes them. | by-construction | C-SEC-01 | FTF-0202 follow-up wiring |
 
 ## 6. What this document does not claim
 
@@ -147,9 +148,11 @@ current behavior.
 
 Field rules (enforced by the test): `implementation` and `tests` are repository paths that exist;
 `implementation` entries are `path::symbol` where the symbol is a top-level definition in that
-file; for `live` and `operator-cli` controls, each `entry` file names the first implementation
-symbol, or names a module that does; for `library-only` controls, no API route file, app factory
-or `__main__` entry point names the first implementation symbol.
+file; for `live` and `operator-cli` controls, each `entry` file uses (not only imports) the first
+implementation symbol, or imports its way to a module that uses it; for `library-only` controls,
+no API route module, app factory or `__main__` entry point reaches a use of the first
+implementation symbol; `ci-gate` controls' tests are run by `.github/workflows/ci.yml`; the
+section 4 table agrees with the block. Only the first implementation symbol's wiring is checked.
 
 ```yaml security-controls
 controls:
@@ -164,6 +167,7 @@ controls:
       - apps/api/app/db/tenant_context.py::tenant_scoped_session_for
       - apps/api/alembic/versions/0001_org_workspace_schema.py::upgrade
       - scripts/data_exposure_check.py::check_postgres_rls
+      - scripts/data_exposure_check.py::check_s3_identity
     tests:
       - tests/tasks/test_ftf_0102.py
       - tests/tasks/test_ftf_0105.py
@@ -257,7 +261,7 @@ controls:
     proof: The dependency is proven on a demonstration app in tests/security/csrf_suite.py.
     limits: Not attached to any live route; see R01.
   - id: C-SEC-01
-    title: Secret references resolved from OpenBao, never stored in plain text
+    title: Connection secret references resolved from OpenBao at use (LiteLLM, GitHub, S3, judge credentials)
     areas: [secret_handling]
     status: certified
     tasks: [FTF-0202]
@@ -268,9 +272,9 @@ controls:
       - tests/tasks/test_ftf_0202.py
       - tests/integration/test_ftf_0202_secret_manager.py
     wiring: live
-    entry: [apps/api/app/main.py]
-    proof: Store, resolve and rotate against a real OpenBao server built from source in CI.
-    limits: Single OpenBao backend; no HSM or cloud KMS path.
+    entry: [apps/api/app/litellm/connection_routes.py]
+    proof: Store, resolve and rotate against a real OpenBao server built from source in CI; connection validation resolves the ref at call time.
+    limits: The API's own bootstrap secrets are NOT resolved through OpenBao - create_app in apps/api/app/main.py reads the OIDC client secret and the session-signing key as plain environment values (SOVRA_OIDC_CLIENT_SECRET_VALUE, SOVRA_SESSION_SIGNING_KEY_VALUE); see R14. Single OpenBao backend; no HSM or cloud KMS path.
   - id: C-LOG-01
     title: Log redaction at ingress and sink
     areas: [secret_handling, secret_leakage]
@@ -285,7 +289,7 @@ controls:
     wiring: live
     entry: [apps/api/app/main.py]
     proof: Real uvicorn factory over a socket never prints secret query parameters; redactor failure logs a constant marker.
-    limits: Covers the API process; worker processes install it only where they call it.
+    limits: Covers the API process only; no worker process installs redaction today.
   - id: C-AUD-01
     title: Audit events with detail redaction
     areas: [secret_handling]
@@ -337,10 +341,10 @@ controls:
       - packages/security/security_profile_enforcement.py::enforce_effect
     tests:
       - tests/tasks/test_ftf_0901.py
-    wiring: live
-    entry: [apps/api/app/datasets/dataset_split_manifest_routes.py]
-    proof: Profile by surface by destination matrix; no private-to-managed switch. Live on one path - the split-manifest route asks it before the semantic (embedding) leakage stage runs.
-    limits: That data-surface check is the only live caller; the source, model, judge, storage, browser, history and serving surfaces are not checked on any live path yet; see R02.
+    wiring: operator-cli
+    entry: [apps/api/app/services/zero_egress_qualification.py]
+    proof: Profile by surface by destination matrix; no private-to-managed switch. The zero-egress qualification command reaches it through the provider-denial probes; the split-leakage engine also asks it before the semantic (embedding) stage, inside propose_split_manifest.
+    limits: No live route reaches it - propose_split_manifest has no caller yet (the split-manifest routes only record requests and approve or reject proposals) - so no surface is checked on a live product path; see R02.
   - id: C-PROF-03
     title: External provider and external judge denial
     areas: [private_data_path, zero_egress_qualification]
@@ -605,5 +609,5 @@ controls:
     wiring: none
     limits: See R11.
 threats: [T01, T02, T03, T04, T05, T06, T07, T08, T09, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19]
-risks: [R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13]
+risks: [R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14]
 ```

@@ -16,9 +16,11 @@ Checks on the machine-readable `security-controls` block:
      merged code; `not-built` controls cite no implementation. Every task id exists in the matrix
      (a child slice's parent must).
   4. Wiring is real: a `live` or `operator-cli` control names entry points (API app factory, a
-     `*_routes.py` module, or a module with a `__main__` guard) whose import graph reaches the
-     first implementation file; a `library-only` control's first implementation file is reached
-     by no entry point in apps/ or workers/.
+     `*_routes.py` module, or a module with a `__main__` guard) that sit on a real use chain of
+     the first implementation symbol -- a reverse call graph at top-level-definition granularity
+     (each hop imports the next file and references the name, never an import alone); a
+     `library-only` control's first symbol is on no entry point's use chain. `ci-gate` controls'
+     tests are run by ci.yml, and the section 4 table agrees with the block.
   5. Every control area the packet requires (section 51 security tests plus the architecture
      scope) is addressed by at least one control.
   6. Threats and risks: every threat and risk id in the block has a row in the page, every
@@ -45,9 +47,10 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DOC = ROOT / "docs/operations/security_architecture.md"
 MATRIX = ROOT / "docs/spec-matrix.yaml"
 LEDGER = ROOT / "docs/certifications/ledger.md"
+CI_TEXT = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 IMPORT_ROOTS = (ROOT, ROOT / "apps/api")
 ENTRY_SCAN_DIRS = ("apps", "workers")
-MAX_IMPORT_DEPTH = 6
+MAX_IMPORT_DEPTH = 16
 
 STATUSES = {"certified", "provisional", "merged-unreviewed", "not-built"}
 WIRINGS = {"live", "operator-cli", "ci-gate", "library-only", "none"}
@@ -80,7 +83,10 @@ NEGATIVE_ACCEPTANCE = (
 ABSOLUTE_CLAIM = re.compile(
     r"guarantee|leak-free|no leakage|cannot leak|never leaks|zero leakage|proves no leak", re.I
 )
-NEGATION = re.compile(r"\b(not|never|no)\b", re.I)
+NEGATION_BEFORE = re.compile(
+    r"\b(not|never|no)\b[^.]*?(guarantee|leak-free|leakage|cannot leak|never leaks|proves no leak)",
+    re.I,
+)
 
 _failures: list[str] = []
 
@@ -165,23 +171,92 @@ def imported_files(path: Path) -> set[Path]:
 
 
 _IMPORT_CACHE: dict[Path, set[Path]] = {}
+_SOURCES: list[tuple[Path, str]] | None = None
+_TREES: dict[Path, ast.Module] = {}
 
 
-def reaches(entry: Path, target: Path) -> bool:
-    target = target.resolve()
-    frontier = {entry.resolve()}
-    seen = set(frontier)
-    for _ in range(MAX_IMPORT_DEPTH):
-        if target in frontier:
+def source_files() -> list[tuple[Path, str]]:
+    global _SOURCES
+    if _SOURCES is None:
+        _SOURCES = []
+        for d in ("apps", "workers", "packages"):
+            for p in sorted((ROOT / d).rglob("*.py")):
+                rel = p.relative_to(ROOT).as_posix()
+                if "/tests/" in f"/{rel}" or "/alembic/" in rel or "node_modules" in rel:
+                    continue
+                _SOURCES.append((p.resolve(), p.read_text(encoding="utf-8", errors="replace")))
+    return _SOURCES
+
+
+def _tree(path: Path, text: str) -> ast.Module | None:
+    if path not in _TREES:
+        try:
+            _TREES[path] = ast.parse(text)
+        except SyntaxError:
+            return None
+    return _TREES[path]
+
+
+def _subtree_uses(node: ast.AST, symbol: str) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id == symbol:
             return True
-        nxt: set[Path] = set()
-        for f in frontier:
-            if f not in _IMPORT_CACHE:
-                _IMPORT_CACHE[f] = imported_files(f)
-            nxt |= _IMPORT_CACHE[f] - seen
-        seen |= nxt
+        if isinstance(sub, ast.Attribute) and sub.attr == symbol:
+            return True
+    return False
+
+
+_USERS_CACHE: dict[tuple[Path, str], set[Path]] = {}
+
+
+def files_using(impl: Path, symbol: str) -> set[Path]:
+    """Every file on a real use chain of `symbol`: it imports the defining file and uses the
+    symbol (a call or reference, never an import alone), or does the same for a top-level
+    definition that is itself on the chain. A reverse call graph at top-level-definition
+    granularity, so importing a module for some unrelated name does not count."""
+    key = (impl.resolve(), symbol)
+    if key in _USERS_CACHE:
+        return _USERS_CACHE[key]
+    users: set[Path] = set()
+    seen_targets = {key}
+    frontier = [key]
+    for _ in range(MAX_IMPORT_DEPTH):
+        nxt: list[tuple[Path, str]] = []
+        for target_file, sym in frontier:
+            for path, text in source_files():
+                if sym not in text:
+                    continue
+                same_file = path == target_file
+                if not same_file:
+                    if path not in _IMPORT_CACHE:
+                        _IMPORT_CACHE[path] = imported_files(path)
+                    if target_file not in _IMPORT_CACHE[path]:
+                        continue
+                tree = _tree(path, text)
+                if tree is None or not _subtree_uses(tree, sym):
+                    continue
+                if not same_file:
+                    users.add(path)
+                for node in tree.body:
+                    name = getattr(node, "name", None)
+                    if (
+                        name
+                        and name != sym
+                        and _subtree_uses(node, sym)
+                        and (path, name) not in seen_targets
+                    ):
+                        seen_targets.add((path, name))
+                        nxt.append((path, name))
         frontier = nxt
-    return target in frontier
+        if not frontier:
+            break
+    _USERS_CACHE[key] = users
+    return users
+
+
+def reaches_use(entry: Path, impl: Path, symbol: str) -> bool:
+    """The entry is on a real use chain of the symbol."""
+    return entry.resolve() in files_using(impl, symbol)
 
 
 def is_entry_point(path: Path) -> bool:
@@ -251,6 +326,25 @@ def check_document(text: str) -> list[str]:
             )
         for t in tests:
             check(f"{cid}-test-path", (ROOT / t).is_file(), f"{t} does not exist")
+        first_path, _, first_symbol = str(impls[0]).partition("::") if impls else ("", "", "")
+        if impl_files and impl_files[0] != ROOT / first_path:
+            impl_files = []  # first implementation missing: already reported, skip wiring
+
+        # the section 4 summary row must agree with the block
+        row = re.search(rf"^\| {re.escape(cid)} [^|]*\| ([^|]+) \| ([^|]+) \|", text, re.M)
+        check(f"{cid}-summary-row", row, "no row in the section 4 table")
+        if row:
+            check(f"{cid}-summary-status", row.group(1).strip() == status, "table status differs")
+            check(
+                f"{cid}-summary-wiring",
+                str(row.group(2)).strip().split(" ")[0] == wiring,
+                "table wiring differs",
+            )
+        if status in {"certified", "provisional", "merged-unreviewed"}:
+            check(f"{cid}-built-wiring", wiring != "none", "built control with wiring none")
+        if wiring == "ci-gate":
+            for t in tests:
+                check(f"{cid}-ci-gate", t in CI_TEXT, f"{t} is not run by ci.yml")
         if status in {"certified", "provisional", "merged-unreviewed"}:
             check(f"{cid}-evidence", impls and tests, "built control needs code and tests")
 
@@ -283,8 +377,8 @@ def check_document(text: str) -> list[str]:
                 if impl_files:
                     check(
                         f"{cid}-entry-reaches",
-                        reaches(e, impl_files[0]),
-                        f"{e.relative_to(ROOT)} does not import its way to {impl_files[0].name}",
+                        reaches_use(e, impl_files[0], first_symbol),
+                        f"{e.relative_to(ROOT)} never reaches a use of {first_symbol}",
                     )
             if wiring == "live":
                 check(
@@ -295,11 +389,11 @@ def check_document(text: str) -> list[str]:
         if wiring == "library-only" and impl_files:
             if entries_cache is None:
                 entries_cache = all_entry_points()
-            reached_by = [e for e in entries_cache if reaches(e, impl_files[0])]
+            reached_by = [e for e in entries_cache if reaches_use(e, impl_files[0], first_symbol)]
             check(
                 f"{cid}-library-only",
                 not reached_by,
-                f"{impl_files[0].name} is reached by "
+                f"{first_symbol} is used on a path from "
                 + ", ".join(str(e.relative_to(ROOT)) for e in reached_by[:3]),
             )
 
@@ -330,7 +424,7 @@ def check_document(text: str) -> list[str]:
     # 7: negative acceptance
     check("neg-statement", NEGATIVE_ACCEPTANCE in text, "negative-acceptance statement missing")
     for line in text.splitlines():
-        if ABSOLUTE_CLAIM.search(line) and not NEGATION.search(line):
+        if ABSOLUTE_CLAIM.search(line) and not NEGATION_BEFORE.search(line):
             check("absolute-claim", False, line.strip()[:120])
     return list(_failures)
 
@@ -344,6 +438,42 @@ def _mutate(text: str, old: str, new: str) -> str:
 
 
 FAULTS: list[tuple[str, Callable[[str], str], str]] = [
+    (
+        "live entry imports the module but never uses the symbol",
+        lambda t: _mutate(
+            t,
+            "    entry: [apps/api/app/litellm/connection_routes.py]",
+            "    entry: [apps/api/app/datasets/dataset_source_connection_routes.py]",
+        ),
+        "C-SEC-01-entry-reaches",
+    ),
+    (
+        "summary table disagrees with the block",
+        lambda t: _mutate(
+            t,
+            "| C-CSRF-01 CSRF origin and token check | certified | library-only |",
+            "| C-CSRF-01 CSRF origin and token check | certified | live |",
+        ),
+        "C-CSRF-01-summary-wiring",
+    ),
+    (
+        "ci-gate control whose test CI never runs",
+        lambda t: _mutate(
+            t,
+            "      - tests/tasks/test_ftf_1506.py",
+            "      - tests/tasks/test_ftf_0104.py\n      - tests/security/csrf_suite.py",
+        ),
+        "C-SCAN-02-ci-gate",
+    ),
+    (
+        "absolute claim hidden behind a later negation",
+        lambda t: _mutate(
+            t,
+            "## 6. What this document",
+            "Isolation is guaranteed, not a guess.\n\n## 6. What this document",
+        ),
+        "absolute-claim",
+    ),
     (
         "renamed symbol",
         lambda t: _mutate(t, "::execute_tenant_scoped\n", "::execute_tenant_scoped_v2\n"),

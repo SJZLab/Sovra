@@ -13383,8 +13383,8 @@ FTF-1803:
     residual risk register) plus its machine-checked `security-controls` block; documentation only,
     no production code (packet `files` and `database_changes`). Proof tests/documentation/test_ftf_1803.py
     (packet path): every cited path::symbol and test exists, status never above the tracker, live /
-    operator-cli / library-only wiring checked on the real import graph, required areas covered, no
-    absolute no-leak claim; 12 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
+    operator-cli / library-only wiring checked on a reverse call graph, required areas covered, no
+    absolute no-leak claim; 16 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
     precedent), so the product-true count is unchanged.
   proof_state: L1-PROVEN
   proving_symbol: ''
