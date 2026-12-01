@@ -1,15 +1,13 @@
 """scripts/ci_gate_step.py: a gate proof step runs only when the pull request touches its inputs,
 and any doubt runs it."""
 
-import importlib.util
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-_spec = importlib.util.spec_from_file_location("ci_gate_step", ROOT / "scripts" / "ci_gate_step.py")
-gs = importlib.util.module_from_spec(_spec)
-sys.modules["ci_gate_step"] = gs
-_spec.loader.exec_module(gs)
+sys.path.insert(0, str(ROOT))
+
+from scripts import ci_gate_step as gs  # noqa: E402
 
 TEST = "tests/tasks/test_ftf_x.py"
 TEXT = (

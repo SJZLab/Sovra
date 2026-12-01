@@ -336,9 +336,9 @@ jobs:
       - name: FTF-0202 negative-test proof (Secret-manager integration catches real defects, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0202.py
       - name: FTF-1501 negative-test proof (Tenant isolation suite's own evidence/guard logic catches real defects, no DB required)
-        run: uv run python3 tests/tasks/test_ftf_1501.py
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1501.py
       - name: FTF-1504-F1 negative-test proof (7 target-connection child handlers 404 a foreign or random project id before any store call, existing error mappings unchanged; no DB required)
-        run: uv run python3 tests/tasks/test_ftf_1504_f1.py
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1504_f1.py
       - name: FTF-1505 negative-test proof (Secret scanning -- shape-only rule set, real git-history/allowlist fixtures, real FTF-0904 log-sample pipeline, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1505.py
       - name: FTF-1001 negative-test proof (ModelVersion schema/API catches real defects, real local sockets, no DB required)
