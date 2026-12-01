@@ -614,6 +614,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0516_p1.py
       - name: FTF-0103A negative-test proof (live session principal + Membership -- every /api/v1 route wired to the real resolver/role lookup, fail-closed resolver, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0103a.py
+      - name: FTF-1803 negative-test proof (security architecture -- every cited file, symbol and test exists, status never above the tracker, live/library-only wiring checked on the import graph, required control areas covered, no absolute no-leak claim, fault-injected page copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1803.py
       - name: FTF-1807 negative-test proof (LiteLLM outage runbook -- doc/code fidelity, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1807.py
       - name: FTF-H007 negative-test proof (source boundary -- executable hook/dangerous call/escaping symlink detection, no DB required)
@@ -647,6 +649,8 @@ jobs:
           python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H027-P2 negative-test proof (metadata-only Temporal histories -- declared workflow contracts, HTTP API request builders through the payload codec, sanitized terminate reasons, history audit over both payload JSON forms, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p2.py
+      - name: FTF-H027-P4a negative-test proof (streamed private data path through the declared boundary -- open_boundary_stream admission, no redirect followed, truncation is a coded failure, S3Client routed with urllib-equivalent errors, SOVRA_PRIVATE_BOUNDARY loaded once and fail closed, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4a.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -655,6 +659,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p5.py
       - name: FTF-H011-P4 negative-test proof (mapping wizard UI contract parity -- every P2/P3 refusal code and RBAC code has en+ar text, CSV/purpose/role/metadata/status vocabularies and the rationale/page caps equal the backend's, no eval/HTML injection/browser storage, and 13 fault-injected copies of the component each turn the jsdom spec RED; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h011_p4.py
+      - name: FTF-H011-P7 web fault matrix (16 faults in the wizard component, each turns the vitest spec RED; kept out of tests/tasks because the mutation-gate job has no pnpm)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/unit/test_ftf_h011_p7_web_faults.py
       - name: FTF-H010-P6 negative-test proof (model version panel contract parity -- every continuation reason code and P4 route error code has en+ar text, roles/actions equal the backend's, the FTF-1001 item carries the lineage fields, no effect route or placeholder digest, self-faulted copies; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p6.py
       - name: FTF-R004-P1 negative-test proof (Inspect bridge generation-config parity comparator, no DB required)
@@ -695,6 +701,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803.py
       - name: FTF-0803-P2 negative-test proof (durable exclusive device lease -- request validation, eligibility and index-order selection, the real SQLite unique indexes refusing a second active lease, every race branch (rival takes the device, same holder wins on either index, all devices taken, unrelated integrity error propagates), one-way release by a conditional UPDATE with replay, the SQL binding, the worker entry wiring, and migration 0043 pinned as the exact SQL alembic renders offline; the PostgreSQL half -- cross-tenant exclusivity, RLS, trigger, real concurrency -- is the device-lease-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803_p2.py
+      - name: FTF-0805 negative-test proof (provisioning security policies -- live-object validator decisions over a scripted kubectl, probes with positive controls, cleanup, CLI exit codes, 08 contract parity; the real-cluster half is the provisioning-security-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0805.py
       - name: FTF-0806 negative-test proof (compute estimation -- memory fit by FTF-0702's rule on a selected real inventory device, duration and cost ranges priced by the dated FTF-1301 rate with its id and effective date, missing/zero/expired/not-yet-effective rates BLOCKED, unknown model/throughput/budget/currency never zero or within, budget headroom exceeded and not clipped, estimates refused at the settlement boundary, the provider and worker entry wiring, 08 contract parity, injected faults RED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0806.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
@@ -1451,6 +1459,15 @@ jobs:
         run: pip install pyyaml --quiet
       - name: Prove the real storage semantics against the live S3 fixture
         run: python3 tests/integration/test_storage_semantics.py
+      - name: Requalify FTF-R017 storage semantics through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_storage_semantics.py
+      - name: Prove the storage client is routed through the declared boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+        run: python3 tests/integration/test_ftf_h027_p4a_storage_boundary.py
 
   s3-minio-versioned-source-integration:
     # FTF-0500B: real versioned-bucket S3/MinIO source validation +
@@ -1498,6 +1515,11 @@ jobs:
             echo "== consecutive run $run of 10"
             python3 tests/integration/test_ftf_0501_direct_upload_s3.py
           done
+      - name: Requalify the direct-upload evidence through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_ftf_0501_direct_upload_s3.py
 
   nvidia-environment-object-store-integration:
     # FTF-0705: the NVIDIA environment validator's object-store probe against the live SeaweedFS
@@ -4168,6 +4190,40 @@ jobs:
       - name: Prove real kind+Calico NetworkPolicy enforcement + the negative-acceptance contrast
         run: uv run python3 tests/integration/test_ftf_0902_network_policy_enforcement.py
 
+  provisioning-security-integration:
+    # FTF-0805: provisioning security policies proven on real kind clusters built by FTF-0902's
+    # own bootstrap (tests/integration/test_ftf_0902_network_policy_enforcement.py, imported):
+    # the worker's real `provisioning-security admit` command must ADMIT a fully configured
+    # namespace on kind+Calico with every denial probe refused/blocked and both positive controls
+    # passing, and turn RED naming the control when the NetworkPolicy is removed, the namespace is
+    # relabelled to privileged Pod Security, cluster-admin is bound to the job ServiceAccount, the
+    # ResourceQuota is removed, the SA token automounts, the allowed endpoint is dead or the
+    # cluster is unreachable. On kindnet (no NetworkPolicy enforcement) the same healthy namespace
+    # is BLOCKED with exactly egress_probe_escaped. Same pinned kind/kubectl as
+    # network-policy-enforcement-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' provisioning-security-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove live provisioning security controls, each present and absent, on real clusters
+        run: uv run python3 tests/integration/test_ftf_0805_provisioning_security.py
+
   candidate-selection-integration:
     # FTF-04A18: real Postgres candidate-selection + persisted-audit
     # evidence (Section 6.8C/6.24/7A.5/45/65-67/77/81) -- one real
@@ -5192,6 +5248,7 @@ jobs:
       - dataset-split-manifest-routes-integration
       - live-auth-path-integration
       - network-policy-enforcement-integration
+      - provisioning-security-integration
       - nvidia-environment-object-store-integration
       - object-storage-backup-integration
       - mlflow-projection-integration

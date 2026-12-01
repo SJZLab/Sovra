@@ -9722,17 +9722,17 @@ FTF-0706:
   proving_symbol: load_base_artifact
   proving_test: tests/tasks/test_ftf_0706.py
 FTF-0707:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Chat template validation
-  evidence_hash: 3c9341c3c739dc777cdacb22fa08939b7a93ec0d
+  evidence_hash: 7661407c901673a5eb8309e1f0b8973e649bd881
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
     FTF-0706. PR #1134 (merge 3c9341c3): workers/training/chat_template_validation.py, called by
     prepare_training_job after the verified base load and before mount_datasets.
-    Independent L2 review 2026-12-01: RETURNED (round 1 -> 2), two findings: an assistant turn without an
-    end-of-turn token is accepted, and non-special added tokens can be injected through content.'
-  proof_state: L1-PROVEN
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2 (PR #1146, merge 7661407c): an assistant
+    turn must end on a supervised end-of-turn control token, and every added token is checked for injection.'
+  proof_state: L2-CERTIFIED
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
@@ -9935,16 +9935,18 @@ FTF-0805:
   proving_symbol: ''
   proving_test: ''
 FTF-0806:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Compute estimation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
-    FTF-0803
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
+    FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by LocalNvidiaProvider.estimate_now and the
+    worker entry compute-estimate. An estimate under a live GPU is BLOCKED_EXTERNAL. PROVISIONAL;
+    independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: estimate_compute
+  proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
   certification_state: NONE
   criticality: MUST
@@ -10793,16 +10795,17 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  evidence_hash: ad60b999229f50fafa775c32052a190e4bae5479
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
     FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
-    apps/api/app/services/zero_egress_qualification.py main. Independent L2 review 2026-12-01: RETURNED (round 1 -> 2): evidence
-    with required checks missing or no raw files is accepted as passed.'
-  proof_state: L1-PROVEN
+    apps/api/app/services/zero_egress_qualification.py main. CERTIFIED 2026-12-01 by an independent L2 reviewer on
+    round 2 (PR #1148, merge ad60b999): every probe carries pinned required checks and re-hashed raw evidence.
+    The real report today reads not_qualified, honestly: five probes cannot run yet.'
+  proof_state: L2-CERTIFIED
   proving_symbol: build_qualification_report
   proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
@@ -13370,15 +13373,23 @@ FTF-1802:
   proving_symbol: ''
   proving_test: ''
 FTF-1803:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Security architecture
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001.
+    PR #1155. docs/operations/security_architecture.md (trust boundaries, threat model, 33-control map,
+    residual risk register) plus its machine-checked `security-controls` block; documentation only,
+    no production code (packet `files` and `database_changes`). Proof tests/documentation/test_ftf_1803.py
+    (packet path): every cited path::symbol and test exists, status never above the tracker, live /
+    operator-cli / library-only wiring checked on a reverse call graph, required areas covered, no
+    absolute no-leak claim; 16 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
+    precedent), so the product-true count is unchanged.
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
   certification_state: NONE
   criticality: MUST

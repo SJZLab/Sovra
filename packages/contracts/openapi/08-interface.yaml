@@ -62,6 +62,65 @@ x-compute-provider:
       signature: 'async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused'
       result: '#/components/schemas/TerminateResult'
       owner: FTF-0803
+x-provisioning-security:
+  # FTF-0805 (Section 20 "Required controls"): the job-admission stage for a Kubernetes namespace.
+  # Validates the live namespace / Pod Security Admission / ResourceQuota / NetworkPolicy /
+  # ServiceAccount / RBAC objects and the server-dry-run job pod, then launches real denial probes
+  # with positive controls. Any finding blocks; only ADMITTED carries the job manifest.
+  # tests/tasks/test_ftf_0805.py compares this block with the module constants.
+  module: workers/training/provisioning_security_policies.py
+  function: admit_provisioning
+  worker_entry: python -m workers.training provisioning-security admit
+  statuses:
+    ADMITTED: 0
+    BLOCKED: 3
+    USAGE_ERROR: 2
+  finding_outcomes: [violated, indeterminate]
+  admission_probes: [privileged, host_path, host_network, run_as_root]
+  controls:
+    - cluster
+    - namespace
+    - pod_security_admission
+    - resource_quota
+    - network_policy
+    - service_account
+    - rbac
+    - job_pod
+    - admission_probe
+    - egress_probe
+    - probe_cleanup
+  finding_codes:
+    - kubernetes_api_unavailable
+    - namespace_missing
+    - psa_enforce_not_restricted
+    - resource_quota_missing
+    - network_policy_egress_missing
+    - network_policy_ingress_missing
+    - network_policy_egress_open
+    - network_policy_ingress_open
+    - service_account_missing
+    - service_account_token_automount
+    - rbac_binding_grants_job_identity
+    - job_pod_not_admitted
+    - job_pod_mutated_service_account
+    - privileged_container
+    - privilege_escalation_allowed
+    - capabilities_not_dropped
+    - root_filesystem_writable
+    - run_as_root_allowed
+    - seccomp_profile_missing
+    - host_namespace_shared
+    - host_path_volume
+    - service_account_token_mounted
+    - image_not_digest_pinned
+    - gpu_request_missing
+    - positive_admission_control_refused
+    - probe_admitted
+    - probe_result_unknown
+    - probe_pod_not_ready
+    - positive_egress_control_failed
+    - egress_probe_escaped
+    - probe_cleanup_failed
 components:
   schemas:
     ProviderValidation:
