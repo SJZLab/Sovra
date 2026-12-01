@@ -66,6 +66,10 @@ exclude = ["\\.venv/", "^tools/r1_handoff\\.py$", "^\\.claude/skills/ui-ux-pro-m
 package = false
 # FTF-R003: resolve workers/training's optional `axolotl` extra in its own fork (see the note in
 # workers/training/pyproject.toml), so its pins never move the default environment.
+# FTF-R003: fastmcp < 4 (pulled into the axolotl fork by openenv-core 0.2.1) carries HIGH/CRITICAL
+# OSV advisories (dependency-scanning-integration); this keeps the resolver off it (openenv-core
+# resolves to 0.2.0, which does not depend on fastmcp).
+constraint-dependencies = ["fastmcp>=4.2.6"]
 conflicts = [
   [
     { package = "sovra-worker-training", extra = "axolotl" },
