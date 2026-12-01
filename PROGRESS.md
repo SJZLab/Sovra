@@ -1,8 +1,8 @@
 # PROGRESS — Sovra
 
 ## Current status (Control plane; refreshed in every CERT PR, read this block for reports)
-Updated: 2026-12-01T12:30Z. Source: `python3 scripts/status.py` on main.
-- **Status: 162/304 certified · 62 product-true** (FTF-0603 Suite validation/locking certified 2026-12-01; FTF-0907 certified 2026-12-01; FTF-0701 certified 2026-11-28). FTF-0705 passed its independent review on everything that can be built without a GPU and stays PROVISIONAL, uncounted, until its real-GPU clause runs.
+Updated: 2026-12-01T19:00Z. Source: `python3 scripts/status.py` on main.
+- **Status: 163/304 certified · 63 product-true** (FTF-0706 Base artifact loading certified 2026-12-01, PR #1112; FTF-0603 Suite validation/locking certified 2026-12-01; FTF-0907 certified 2026-12-01; FTF-0701 certified 2026-11-28). FTF-0705 passed its independent review on everything that can be built without a GPU and stays PROVISIONAL, uncounted, until its real-GPU clause runs.
 - **2026-12-01 later verdicts:** FTF-1504-F1 certified (the cross-project write is closed). Returned with one finding each: FTF-H011-P5 (a short first row of a non-adjacent group is still dropped silently), FTF-0803-P1 (the test that keeps the API away from the host can be bypassed), FTF-H027-P1 (a duplicated key in the boundary manifest silently widens it).
 - **2026-12-01 verdicts:** FTF-R004-P3 (round 4) and FTF-H011-P4 certified (child slices). FTF-1504-F1 returned: one more route (github-source-snapshot) let a caller write onto another project's connection. FTF-0907 returned: the external-judge denial was not called by the judge path; it is now being wired instead of disclosed as unwired. FTF-04A07, FTF-04A17 and FTF-04A18 requalified.
 - **2026-11-28T05:00Z to 2026-12-01T12:00Z: no work.** The account hit its weekly usage limit and every session stopped (workers, certifiers and the Control plane). Nothing merged in that window.

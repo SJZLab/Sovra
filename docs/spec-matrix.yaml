@@ -9702,7 +9702,7 @@ FTF-0705:
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Base artifact loading
   evidence_hash: ec939d89380f803e39e4aa13fb328950b8ec0730
@@ -9712,8 +9712,8 @@ FTF-0706:
     in workers/training/training_job_preparation.py before any dataset mount; real SeaweedFS proof
     tests/integration/test_ftf_0706_base_artifact_loading_s3.py. Disclosed: prepare_training_job has no
     caller yet (the signed job-spec receive and dispatcher are FTF-0801 / FTF-R003).
-    PROVISIONAL; independent L2 pending.'
-  proof_state: L1-PROVEN
+    CERTIFIED 2026-12-01 by an independent L2 reviewer (session_01TEaAUzDfMeg5662D3r5Sri) on the merge commit; CI ci-verdict green on PR head b33076cc.'
+  proof_state: L2-CERTIFIED
   proving_symbol: load_base_artifact
   proving_test: tests/tasks/test_ftf_0706.py
 FTF-0707:
