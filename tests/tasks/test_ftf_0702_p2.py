@@ -1024,6 +1024,14 @@ def db_suite() -> None:
             record(train_records=w.records).id == trow.id
             and w.count(inputs_store.AutoTokenStatisticsRow) == 1,
         )
+        upper = record(train_records=w.records, tokenizer_revision="REV-1 ")
+        check(
+            "D",
+            "a revision differing only in case and space is another identity (a new row)",
+            upper.id != trow.id
+            and upper.tokenizer_revision == "REV-1 "
+            and w.count(inputs_store.AutoTokenStatisticsRow) == 2,
+        )
         w.records = {**w.records, first: _content(2, 777)}
         check(
             "D",
@@ -1544,6 +1552,24 @@ def cli_inprocess_suite() -> None:
             and (conn.credentials.access_key, conn.credentials.secret_key) == ("ak", "sk")
             and (conn.expected_bucket, conn.tenant_key_prefix) == ("sovra-models", "org-7"),
         )
+        rc, printed, _ = run(argv, {**env, "SOVRA_STORAGE_S3_HOST": " s3.internal "})
+        padded = seen[-1]["connection"] if seen else None
+        check(
+            "C",
+            "S3 variables are trimmed on both sides",
+            rc == 0 and padded is not None and padded.endpoint.host == "s3.internal",
+        )
+        before_missing = len(seen)
+        rc, printed, err = run([*argv[:-1], work + "/absent"], env)
+        check(
+            "C",
+            f"a work directory that does not exist: exit 2, nothing recorded ({rc})",
+            rc == 2 and len(seen) == before_missing and "work directory" in err,
+        )
+        rc, printed, err = run(argv[:-2], env)
+        check(
+            "C", f"no work directory at all: exit 2 ({rc})", rc == 2 and len(seen) == before_missing
+        )
         rc, printed, _ = run(
             [a if a != work else "" for a in argv[:-2]], {**env, "SOVRA_TRAINING_WORK_DIR": work}
         )
@@ -1746,7 +1772,7 @@ def derivation_edges_suite() -> None:
     check(
         "K",
         "keys differing only in case are distinct keys",
-        deriv._json_object(b'{"A": 1, "a": 2}') == {"A": 1, "a": 2},
+        deriv._json_object(b'{"a": 1, "A": 2}') == {"a": 1, "A": 2},
     )
     for label, body in (
         ("a duplicate key", b'{"a": 1, "a": 2}'),
@@ -1927,6 +1953,14 @@ def recording_suite() -> None:
         "K",
         "session_factory_from_environment refuses a missing database URL",
         _store_code_any(lambda: recording.session_factory_from_environment({})) == "ValueError",
+    )
+    factory = recording.session_factory_from_environment(
+        {"SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/none"}
+    )
+    check(
+        "K",
+        "the worker's sessions keep loaded rows readable after commit (expire_on_commit off)",
+        factory.kw.get("expire_on_commit") is False,
     )
 
 

@@ -254,7 +254,7 @@ def _facts_shape_ok(facts: DerivedModelFacts) -> bool:
 
     return (
         type(facts) is DerivedModelFacts
-        and facts.derivation_version == MODEL_FACTS_DERIVATION_VERSION
+        and facts.derivation_version in (MODEL_FACTS_DERIVATION_VERSION,)
         and type(facts.model_family) is str
         and 0 < len(facts.model_family) <= 64
         and type(facts.parameter_count) is int
@@ -320,7 +320,7 @@ def record_model_facts(
     if (
         artifact.status != "ready"
         or artifact.license_accepted_at is None
-        or artifact.weights_digest != facts.weights_digest
+        or not hmac.compare_digest(str(artifact.weights_digest), facts.weights_digest)
     ):
         raise _fail("artifact_not_approved")
     columns = _facts_columns(facts)

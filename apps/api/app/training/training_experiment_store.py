@@ -40,6 +40,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Final
 
 from packages.litellm_client.alias_reconciliation import AliasReconciliationResult
@@ -116,7 +117,7 @@ MAX_PAGE_SIZE: Final = 200
 WRITER_ROLES: Final = frozenset({"ml_engineer", "organization_admin"})
 _RESOURCE: Final = "training_experiment"
 # The AUTO refusals whose response carries the impact (Section 15.2 "show truncation impact").
-_IMPACT_CODES: Final = frozenset({"auto_sequence_length_decision_required"})
+_SHOWS_IMPACT: Final = MappingProxyType({"auto_sequence_length_decision_required": True})
 _AUDIT_ACTION: Final = "training_experiment.create"
 _SHA_PREFIX: Final = "sha256:"
 _WEIGHTS_DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
@@ -558,7 +559,7 @@ def create_training_experiment(
         else:
             resolved = resolve_training_config(request, facts)
     except AutoConfigBlocked as exc:
-        impact = exc.impact if exc.code in _IMPACT_CODES else None
+        impact = exc.impact if _SHOWS_IMPACT.get(exc.code, False) else None
         raise TrainingExperimentError(_refined(exc.code, facts), impact) from None
     except TrainingConfigError as exc:
         raise _fail(_refined(exc.code, facts)) from None

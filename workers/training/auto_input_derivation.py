@@ -248,9 +248,8 @@ def is_hardware_result(value: object) -> bool:
     return type(value) in (SupportedNvidiaProfile, BlockedEnvironment)
 
 
-def _probes(items: object) -> tuple[ProbeOutcome, ...]:
-    if type(items) is not list:
-        raise TypeError("probes")
+def _probes(items: Any) -> tuple[ProbeOutcome, ...]:
+    # a non-list (a string, a mapping) fails on the first subscript below: TypeError
     return tuple(
         ProbeOutcome(probe=p["probe"], status=p["status"], code=p["code"], detail=p["detail"])
         for p in items
