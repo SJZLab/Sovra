@@ -497,29 +497,29 @@ def test_client() -> None:
     ]
     dead_b = parse_private_boundary({**_raw_doc(), "surfaces": surfaces})
     outage = S3Client(S3Endpoint("http", "127.0.0.1", dead_port), CREDS, boundary=dead_b)
-    exc: BaseException | None = None
+    outage_exc: BaseException | None = None
     try:
         outage.get_object("bucket", "obj")
     except BaseException as e:  # noqa: BLE001
-        exc = e
+        outage_exc = e
     check(
         "FTF-H027-P4-C",
         "a dead declared endpoint is a URLError outage, as on the urllib path",
-        type(exc) is urllib.error.URLError,
+        type(outage_exc) is urllib.error.URLError,
     )
     STATE_A.mode = "truncate"
     try:
-        exc = None
+        cut_exc: BaseException | None = None
         try:
             list(client.stream_object("bucket", "obj"))
         except BaseException as e:  # noqa: BLE001
-            exc = e
+            cut_exc = e
     finally:
         STATE_A.mode = "ok"
     check(
         "FTF-H027-P4-C",
         "a stream cut mid-read is an OSError, as on the urllib path",
-        isinstance(exc, OSError),
+        isinstance(cut_exc, OSError),
     )
     plain = S3Client(S3Endpoint("http", "127.0.0.1", PORT_A), CREDS, boundary=None)
     check(

@@ -58,19 +58,19 @@ def main() -> None:
     calls: list[str] = []
     real_open = client_module.open_boundary_stream
 
-    def counting_open(*args, **kwargs):  # type: ignore[no-untyped-def]
+    def counting_open(*args, **kwargs):
         calls.append(str(args[1]))
         return real_open(*args, **kwargs)
 
-    client_module.open_boundary_stream = counting_open  # type: ignore[assignment]
+    client_module.open_boundary_stream = counting_open
     sockets: list[str] = []
     real_socket_open = pb._open
 
-    def counting_socket_open(url, endpoint, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def counting_socket_open(url, endpoint, *args, **kwargs):
         sockets.append(endpoint.name)
         return real_socket_open(url, endpoint, *args, **kwargs)
 
-    pb._open = counting_socket_open  # type: ignore[assignment]
+    pb._open = counting_socket_open
     creds = S3Credentials(
         os.environ.get("SOVRA_STORAGE_S3_ACCESS_KEY", "sovra-local-test-access-key"),
         os.environ.get("SOVRA_STORAGE_S3_SECRET_KEY", "sovra_local_dev_only_secret_key_1234"),

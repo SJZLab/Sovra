@@ -68,7 +68,7 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPResponse
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import yaml
@@ -786,9 +786,9 @@ def _fetch(
     status, response_headers, raw = _perform(
         cast(str, url),
         endpoint,
-        cast(str, method),
+        method,
         request_headers,
-        cast("bytes | None", body),
+        body,
         cast(float, timeout),
     )
     return BoundaryFetchResult(
@@ -991,7 +991,7 @@ def open_boundary_stream(
     return BoundaryStream(name, endpoint.name, decision, conn, response)
 
 
-def boundary_profiles(boundary: PrivateBoundary) -> dict[str, str]:
+def boundary_profiles(boundary: PrivateBoundary) -> dict[str, Any]:
     """The boundary's own profile for organization, project and job: the floor a
     call site without its own request context passes (a stricter request-time
     profile can only tighten it)."""

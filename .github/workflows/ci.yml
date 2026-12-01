@@ -645,6 +645,8 @@ jobs:
           python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H027-P2 negative-test proof (metadata-only Temporal histories -- declared workflow contracts, HTTP API request builders through the payload codec, sanitized terminate reasons, history audit over both payload JSON forms, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p2.py
+      - name: FTF-H027-P4a negative-test proof (streamed private data path through the declared boundary -- open_boundary_stream admission, no redirect followed, truncation is a coded failure, S3Client routed with urllib-equivalent errors, SOVRA_PRIVATE_BOUNDARY loaded once and fail closed, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4a.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -1406,6 +1408,15 @@ jobs:
         run: pip install pyyaml --quiet
       - name: Prove the real storage semantics against the live S3 fixture
         run: python3 tests/integration/test_storage_semantics.py
+      - name: Requalify FTF-R017 storage semantics through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_storage_semantics.py
+      - name: Prove the storage client is routed through the declared boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+        run: python3 tests/integration/test_ftf_h027_p4a_storage_boundary.py
 
   s3-minio-versioned-source-integration:
     # FTF-0500B: real versioned-bucket S3/MinIO source validation +
@@ -1453,6 +1464,11 @@ jobs:
             echo "== consecutive run $run of 10"
             python3 tests/integration/test_ftf_0501_direct_upload_s3.py
           done
+      - name: Requalify the direct-upload evidence through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_ftf_0501_direct_upload_s3.py
 
   nvidia-environment-object-store-integration:
     # FTF-0705: the NVIDIA environment validator's object-store probe against the live SeaweedFS
