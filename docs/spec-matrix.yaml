@@ -10795,16 +10795,17 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  evidence_hash: ad60b999229f50fafa775c32052a190e4bae5479
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
     FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
-    apps/api/app/services/zero_egress_qualification.py main. Independent L2 review 2026-12-01: RETURNED (round 1 -> 2): evidence
-    with required checks missing or no raw files is accepted as passed.'
-  proof_state: L1-PROVEN
+    apps/api/app/services/zero_egress_qualification.py main. CERTIFIED 2026-12-01 by an independent L2 reviewer on
+    round 2 (PR #1148, merge ad60b999): every probe carries pinned required checks and re-hashed raw evidence.
+    The real report today reads not_qualified, honestly: five probes cannot run yet.'
+  proof_state: L2-CERTIFIED
   proving_symbol: build_qualification_report
   proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
