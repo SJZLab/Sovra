@@ -351,13 +351,16 @@ class ChatRenderer:
         template: jinja2.Template,
         special_tokens: Mapping[str, str],
         special_ids: frozenset[int],
+        end_ids: frozenset[int],
+        injection_texts: frozenset[str],
         bos_id: int | None,
     ) -> None:
         self._tokenizer = tokenizer
         self._template = template
         self._special_tokens = dict(special_tokens)
-        self._special_texts = tuple(sorted({t for t in special_tokens.values() if t}))
+        self._special_texts = tuple(sorted({t for t in injection_texts if t}))
         self._special_ids = special_ids
+        self._end_ids = end_ids
         self._bos_id = bos_id
 
     @classmethod
@@ -381,13 +384,17 @@ class ChatRenderer:
         tokens = dict(base.tokenizer_config.special_tokens)
         texts = set(tokens.values()) | set(base.tokenizer_config.additional_special_tokens)
         special_ids: set[int] = set()
+        # Every added token is matched whole before pre-tokenization, so its text in a message
+        # would become that control id whatever its `special` flag: all are refused in content.
+        injection = set(texts)
         for token_id, added in base.tokenizer.get_added_tokens_decoder().items():
-            # Every added token is matched whole before pre-tokenization, so its text in a message
-            # would become that control id whatever its `special` flag: all are refused in content.
-            texts.add(added.content)
+            injection.add(added.content)
             if added.special:
                 special_ids.add(token_id)
+                texts.add(added.content)
         special_ids |= {base.tokenizer.token_to_id(text) for text in texts} - {None}
+        # End-of-turn tokens: every special id, even when the pad token is the EOS token.
+        end_ids = frozenset(special_ids)
         # Unknown and padding tokens legitimately repeat; they are not control tokens a template or
         # tokenizer could add twice.
         repeatable = (tokens.get("unk_token"), tokens.get("pad_token"))
@@ -400,6 +407,8 @@ class ChatRenderer:
             template=template,
             special_tokens=tokens,
             special_ids=frozenset(special_ids),
+            end_ids=end_ids,
+            injection_texts=frozenset(injection),
             bos_id=None if bos is None else base.tokenizer.token_to_id(bos),
         )
 
@@ -515,7 +524,7 @@ class ChatRenderer:
             # The turn must teach the model to stop: its last non-blank supervised token is an
             # end-of-turn control token (EOS, `<|im_end|>`, ...), not plain text.
             last = [ids[j] for j in supervised if full[offsets[j][0] : offsets[j][1]].split()]
-            if not last or last[-1] not in self._special_ids:
+            if not last or last[-1] not in self._end_ids:
                 raise _fail("assistant_end_not_supervised", "assistant_turn_has_no_end_token")
 
         if any(mask[max_seq_length:]):

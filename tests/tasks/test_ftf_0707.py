@@ -1193,6 +1193,27 @@ def round2_suite() -> None:
             f"{family.name}: every supervised turn ends with its end-of-turn token ({ends})",
             set(ends) == {"<|im_end|>" if family is CHATML else "</s>"},
         )
+    # A pad token equal to the end-of-turn token (common for Llama/Mistral derivatives) is fine.
+    for family, pad in ((CHATML, "<|im_end|>"), (INST, "</s>")):
+        out = prepare(artifact_files(family, pad_token=pad), golden)
+        check(
+            f"{family.name}: pad token = end-of-turn accepted ({out.error})",
+            out.prepared is not None,
+        )
+    # A plain-text added token is not an end-of-turn token.
+    plain_end = Family(
+        "chatml-plain-end",
+        [t for t in CHATML_SPECIALS if t != "<|im_end|>"],
+        CHATML_TEMPLATE,
+        {},
+        plain_added=("<|im_end|>",),
+    )
+    expect_refused(
+        "answer ending on a non-special added token",
+        prepare(artifact_files(plain_end), golden),
+        "assistant_end_not_supervised",
+        before_mount=True,
+    )
     # (2) `<tool_call>` added with special=False is still matched whole by the tokenizer: user
     # text carrying it would inject the control id.
     added = Family(
