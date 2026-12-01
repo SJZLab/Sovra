@@ -17,7 +17,9 @@ info:
     endpoint here without a real backing implementation would be exactly
     the "placeholder endpoint" Law 11 forbids. Whichever later task adds its
     own real route extends this same file under this same contract-owner
-    lock (shared_lock_required: contracts:06).
+    lock (shared_lock_required: contracts:06). FTF-R004-P5 adds the read-only
+    engine-evidence view of one recorded evaluation run (Section 6.18/6.19/77.6);
+    runs are recorded by the evaluation worker, so no write route is declared.
 paths:
   /api/v1/organizations/{organization_id}/projects/{project_id}/evaluation-suites:
     parameters:
@@ -409,6 +411,52 @@ paths:
           description: Suite or case missing, foreign or in another project (`not_found`).
         '409':
           description: '`suite_locked`.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/evaluations/{evaluation_run_id}/engine-evidence:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: evaluation_run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: >-
+        FTF-R004-P5 (Section 6.18/6.19/30/77.6) -- the restricted engine-evidence view of one
+        evaluation run, re-verified against its result_sha256 on every read. A
+        final_qualification run shows identity, status and digests only, for every role.
+      operationId: getEvaluationEngineEvidence
+      responses:
+        '200':
+          description: The verified run record (or, for a final_qualification run, its restricted view).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationEngineEvidence'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          description: The authenticated principal's role does not permit reading this project's evaluations.
+        '404':
+          description: >-
+            Missing, belongs to a different organization, or belongs to a
+            different project than the one named in the path -- identical
+            in every case (`not_found`).
+        '500':
+          description: >-
+            `evaluation_run_integrity_failed` -- the stored run or one of its
+            case rows no longer hashes to its result_sha256; the row is not served.
 components:
   responses:
     NotAuthenticated:
@@ -918,3 +966,228 @@ components:
           items:
             $ref: '#/components/schemas/EvaluationCaseFieldError'
       required: [detail]
+    EvaluationRunPurpose:
+      type: string
+      enum: [development, final_qualification, runtime_probe]
+    EvaluationRunStatus:
+      type: string
+      description: '`blocked` exactly when blocking_codes is non-empty.'
+      enum: [completed, blocked]
+    EvaluationCaseResultStatus:
+      type: string
+      description: The FTF-R004-P4 normalized case category.
+      enum: [pass, model_fail, tool_fail, infra_error, timeout, cancelled, not_run]
+    EvaluationCaseResult:
+      type: object
+      description: >-
+        Section 6.19, content-free. score is 1 for pass, 0 for a scored
+        failure and null for cancelled/not_run; failure_reason is the
+        category for every non-pass case and null for pass. Measurements
+        not carried by the run are null.
+      properties:
+        case_id:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/EvaluationCaseResultStatus'
+        score:
+          type: [integer, 'null']
+          enum: [0, 1, null]
+        failure_reason:
+          type: [string, 'null']
+        latency_ms:
+          type: [integer, 'null']
+          minimum: 0
+        input_tokens:
+          type: [integer, 'null']
+          minimum: 0
+        output_tokens:
+          type: [integer, 'null']
+          minimum: 0
+        inference_cost:
+          type: [string, 'null']
+      required:
+        - case_id
+        - status
+        - score
+        - failure_reason
+        - latency_ms
+        - input_tokens
+        - output_tokens
+        - inference_cost
+      additionalProperties: false
+    EvaluationEngineEvidenceRestricted:
+      type: object
+      description: A final_qualification run -- identity, status and digests only.
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        suite_id:
+          type: string
+          format: uuid
+        purpose:
+          $ref: '#/components/schemas/EvaluationRunPurpose'
+        status:
+          $ref: '#/components/schemas/EvaluationRunStatus'
+        result_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        log_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        suite_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        final_test_restricted:
+          const: true
+      required:
+        - id
+        - organization_id
+        - project_id
+        - suite_id
+        - purpose
+        - status
+        - result_sha256
+        - log_sha256
+        - suite_sha256
+        - final_test_restricted
+      additionalProperties: false
+    EvaluationEngineEvidenceFull:
+      type: object
+      description: Section 6.18 -- the verified run with every case result.
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        suite_id:
+          type: string
+          format: uuid
+        purpose:
+          $ref: '#/components/schemas/EvaluationRunPurpose'
+        status:
+          $ref: '#/components/schemas/EvaluationRunStatus'
+        result_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        log_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        suite_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        final_test_restricted:
+          const: false
+        model_version_id:
+          type: [string, 'null']
+          format: uuid
+        baseline_catalog_entry_id:
+          type: [string, 'null']
+          format: uuid
+        bridge_run_id:
+          type: string
+        started_at:
+          type: [string, 'null']
+          format: date-time
+        finished_at:
+          type: [string, 'null']
+          format: date-time
+        total_cases:
+          type: integer
+          minimum: 1
+        passed_cases:
+          type: integer
+          minimum: 0
+        failed_cases:
+          type: integer
+          minimum: 0
+        critical_failures:
+          type: integer
+          minimum: 0
+        task_denominator:
+          type: integer
+          minimum: 1
+        independent_group_count:
+          type: integer
+          minimum: 1
+        blocking_codes:
+          type: array
+          items:
+            type: string
+            enum: [incomplete_run]
+        compatibility_tuple:
+          type: object
+          additionalProperties:
+            type: [string, 'null']
+        uncertainty_method:
+          type: [string, 'null']
+        candidate_freeze_id:
+          type: [string, 'null']
+          format: uuid
+        cost:
+          type: [string, 'null']
+        latency_p50_ms:
+          type: [integer, 'null']
+        latency_p95_ms:
+          type: [integer, 'null']
+        latency_p99_ms:
+          type: [integer, 'null']
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        cases:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvaluationCaseResult'
+      required:
+        - id
+        - organization_id
+        - project_id
+        - suite_id
+        - purpose
+        - status
+        - result_sha256
+        - log_sha256
+        - suite_sha256
+        - final_test_restricted
+        - model_version_id
+        - baseline_catalog_entry_id
+        - bridge_run_id
+        - started_at
+        - finished_at
+        - total_cases
+        - passed_cases
+        - failed_cases
+        - critical_failures
+        - task_denominator
+        - independent_group_count
+        - blocking_codes
+        - compatibility_tuple
+        - uncertainty_method
+        - candidate_freeze_id
+        - cost
+        - latency_p50_ms
+        - latency_p95_ms
+        - latency_p99_ms
+        - created_by
+        - created_at
+        - cases
+      additionalProperties: false
+    EvaluationEngineEvidence:
+      oneOf:
+        - $ref: '#/components/schemas/EvaluationEngineEvidenceFull'
+        - $ref: '#/components/schemas/EvaluationEngineEvidenceRestricted'

@@ -190,11 +190,16 @@ _MAIN_TREE_ENTRIES = [
 ]
 
 
+# Every request the GitHub fixture receives, so a check can prove a refused call made none.
+_GITHUB_REQUESTS: list[str] = []
+
+
 class _GitHubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
 
     def do_GET(self) -> None:  # noqa: N802
+        _GITHUB_REQUESTS.append(self.path)
         auth = self.headers.get("Authorization", "")
         token = auth.removeprefix("Bearer ")
         parsed = urllib.parse.urlsplit(self.path)
@@ -460,6 +465,21 @@ def _run_checks(
         session.add(connection1)
         session.flush()
         connection1_id = connection1.id
+
+        # FTF-1504-F1: a second project in the same organization that owns no connection.
+        project1b = Project(
+            organization_id=org1_id,
+            workspace_id=ws1.id,
+            name="acme-other-project",
+            project_type="agentic_product",
+            status="active",
+            security_profile="standard",
+            row_version=1,
+            created_by="seed",
+        )
+        session.add(project1b)
+        session.flush()
+        project1b_id = project1b.id
         session.commit()
 
     with Session(owner_engine) as session:
@@ -577,6 +597,93 @@ def _run_checks(
             )
             return
 
+        def snapshot_count(organization_id: uuid.UUID, connection_id: uuid.UUID) -> int:
+            with Session(owner_engine) as session:
+                set_tenant_context(session, organization_id)
+                return int(
+                    session.execute(
+                        text(
+                            "SELECT count(*) FROM target_source_snapshots "
+                            "WHERE target_application_connection_id = :cid"
+                        ),
+                        {"cid": connection_id},
+                    ).scalar_one()
+                )
+
+        def audit_rows_naming(organization_id: uuid.UUID, connection_id: uuid.UUID) -> int:
+            with Session(owner_engine) as session:
+                set_tenant_context(session, organization_id)
+                return int(
+                    session.execute(
+                        text(
+                            "SELECT count(*) FROM audit_events "
+                            "WHERE organization_id = :org AND details_json::text LIKE :needle"
+                        ),
+                        {"org": organization_id, "needle": f"%{connection_id}%"},
+                    ).scalar_one()
+                )
+
+        # -- FTF-1504-F1 round 2: the connection must belong to the project in the path. Each
+        # refused case is tried with a valid token (would write a snapshot row) and a revoked
+        # token (would write a `github_capture_denied` audit row naming the connection); both
+        # must be 404 before any GitHub call, with no snapshot row and no audit row. --
+        foreign_cases = [
+            (
+                "a same-organization project that does not own the connection",
+                capture_path(org1_id, project1b_id, connection1_id),
+                org1_id,
+                connection1_id,
+            ),
+            (
+                "a random project ID with a real connection of the caller's organization",
+                capture_path(org1_id, uuid.uuid4(), connection1_id),
+                org1_id,
+                connection1_id,
+            ),
+            (
+                "the caller's own project with another organization's connection",
+                capture_path(org1_id, project1_id, connection2_id),
+                org1_id,
+                connection2_id,
+            ),
+        ]
+        for label, path, audit_org, connection_id in foreign_cases:
+            for token in ("valid-token", "revoked-token"):
+                _GITHUB_REQUESTS.clear()
+                rows_before = snapshot_count(org1_id, connection1_id) + snapshot_count(
+                    org2_id, connection2_id
+                )
+                r = _post(
+                    base_url_local,
+                    path,
+                    principal=org1_admin,
+                    payload={"credential": token, "repository_identity": _REPO, "ref": "main"},
+                )
+                rows_after = snapshot_count(org1_id, connection1_id) + snapshot_count(
+                    org2_id, connection2_id
+                )
+                check(
+                    "FTF-1504-F1",
+                    f"{label} ({token}): 404 not_found (got {r.status} {r.body[:80]!r})",
+                    r.status == 404 and r.json() == {"detail": "not_found"},
+                )
+                check(
+                    "FTF-1504-F1",
+                    f"{label} ({token}): zero outbound GitHub calls (got {_GITHUB_REQUESTS})",
+                    _GITHUB_REQUESTS == [],
+                )
+                check(
+                    "FTF-1504-F1",
+                    f"{label} ({token}): zero snapshot rows written "
+                    f"(before {rows_before}, after {rows_after})",
+                    rows_after == rows_before,
+                )
+            check(
+                "FTF-1504-F1",
+                f"{label}: no audit row in the caller's organization names the connection",
+                audit_rows_naming(audit_org, connection_id) == 0,
+            )
+
         # -- cross-organization project ID: fails server-side, no row inserted --
         r = _post(
             base_url_local,
@@ -634,7 +741,8 @@ def _run_checks(
         check(
             "FTF-04A05",
             "acceptance: a real organization_admin request for a real project/connection "
-            "captures and persists a real GitHub source snapshot (201)",
+            "captures and persists a real GitHub source snapshot (201) "
+            f"(got {r.status} {r.body[:200]!r})",
             r.status == 201,
         )
         snapshot_id: str | None = None
