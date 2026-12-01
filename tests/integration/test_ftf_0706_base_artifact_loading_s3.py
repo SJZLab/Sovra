@@ -242,6 +242,7 @@ class Live:
                 connection=connection or self.connection(bucket),
                 workspace_root=root,
                 mount_datasets=mount_datasets,
+                training_conversations=fx.training_conversations,
                 policy=self.policy,
             )
         except bal.BaseArtifactLoadError as exc:
