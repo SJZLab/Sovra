@@ -392,7 +392,7 @@ def section_migration(env: Any, migration_url: str) -> None:
             _finish()
     heads = T._alembic(["heads"], migration_url)
     check(f"exactly one Alembic head: {heads.stdout!r}", heads.stdout.count("(head)") == 1)
-    # Downgrade to the revision below 0043 by name, not `-1`: a later migration (FTF-H011-P7's 0044)
+    # Downgrade to the revision below 0043 by name, not `-1`: a later migration (FTF-H011-P7's 0045)
     # sits on top, and `-1` would then undo that one instead of 0043.
     down = T._alembic(["downgrade", "0042_argilla_revoke_completion"], migration_url)
     gone = int(
