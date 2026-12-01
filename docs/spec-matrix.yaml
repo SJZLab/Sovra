@@ -10676,10 +10676,10 @@ FTF-0906:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0906.py
 FTF-0907:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: External judge denial
-  evidence_hash: ''
+  evidence_hash: d259111baaac41e09f7d7ed9904a192a427f5e3b
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901,
@@ -10703,7 +10703,7 @@ FTF-0907:
     InvalidEffectRequestError inside enforce_effect is a denial (A3, fault RED). Disclosed:
     `run_private_judge` itself has no EvaluationRun caller yet (FTF-0617's own UNWIRED disclosure;
     first callers FTF-R004/FTF-0618). Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: guarded_judge_call
   proving_test: tests/tasks/test_ftf_0907.py
 FTF-0908:
