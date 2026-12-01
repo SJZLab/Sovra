@@ -125,6 +125,18 @@
         "budget_currency_mismatch",
         "budget_limit_exceeds_policy",
         "idempotency_key_reused",
+        "auto_model_facts_unavailable",
+        "auto_model_family_unsupported",
+        "auto_hardware_profile_unavailable",
+        "auto_hardware_profile_blocked",
+        "auto_token_statistics_unavailable",
+        "auto_token_statistics_stale",
+        "auto_dataset_too_small",
+        "auto_sequence_length_unsupported",
+        "auto_sequence_length_decision_required",
+        "auto_no_supported_method",
+        "auto_insufficient_gpu_memory",
+        "auto_oom_retry_exhausted",
         "invalid_facts"
       ],
       "x-http-status": {
@@ -178,6 +190,18 @@
         "budget_currency_mismatch": 409,
         "budget_limit_exceeds_policy": 409,
         "idempotency_key_reused": 409,
+        "auto_model_facts_unavailable": 409,
+        "auto_model_family_unsupported": 409,
+        "auto_hardware_profile_unavailable": 409,
+        "auto_hardware_profile_blocked": 409,
+        "auto_token_statistics_unavailable": 409,
+        "auto_token_statistics_stale": 409,
+        "auto_dataset_too_small": 409,
+        "auto_sequence_length_unsupported": 409,
+        "auto_sequence_length_decision_required": 409,
+        "auto_no_supported_method": 409,
+        "auto_insufficient_gpu_memory": 409,
+        "auto_oom_retry_exhausted": 409,
         "invalid_facts": 409
       }
     },
@@ -556,6 +580,213 @@
           }
         }
       ]
+    },
+    "AutoTrainingConfigV1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "training_config.v1"
+        },
+        "mode": {
+          "const": "auto"
+        },
+        "auto_rule_version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "base": {
+          "type": "object",
+          "properties": {
+            "trainable_artifact_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "model_catalog_entry_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "catalog_version": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "trainable_artifact_id",
+            "model_catalog_entry_id",
+            "catalog_version"
+          ],
+          "additionalProperties": false,
+          "if": {
+            "properties": {
+              "model_catalog_entry_id": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "catalog_version": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "catalog_version": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "tokenizer": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "base_artifact"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            }
+          },
+          "required": [
+            "source",
+            "revision"
+          ],
+          "additionalProperties": false
+        },
+        "template": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "base_artifact"
+            },
+            "loss_policy": {
+              "const": "assistant_only"
+            },
+            "packing": {
+              "const": false
+            }
+          },
+          "required": [
+            "source",
+            "loss_policy",
+            "packing"
+          ],
+          "additionalProperties": false
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "train": {
+              "type": "object",
+              "properties": {
+                "split_manifest_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "split_manifest_id",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            "validation": {
+              "type": "object",
+              "properties": {
+                "split_manifest_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "split_manifest_id",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            "frozen_manifest_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "train",
+            "validation",
+            "frozen_manifest_sha256"
+          ],
+          "additionalProperties": false
+        },
+        "budget": {
+          "type": "object",
+          "properties": {
+            "max_cost": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$",
+              "x-decimal-exclusive-minimum": "0",
+              "x-max-integer-digits": 14,
+              "x-max-fraction-digits": 4
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            },
+            "max_wall_clock_seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 2592000
+            }
+          },
+          "required": [
+            "max_cost",
+            "currency",
+            "max_wall_clock_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "sequence_length_policy": {
+          "type": "string",
+          "enum": [
+            "p95_bucket",
+            "fit_longest"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "mode",
+        "auto_rule_version",
+        "base",
+        "tokenizer",
+        "template",
+        "data",
+        "budget",
+        "sequence_length_policy"
+      ],
+      "additionalProperties": false,
+      "description": "FTF-0702 AUTO request: the user-owned sections only. method, precision, hyperparameters and adapter are chosen by the versioned rule engine (workers/training/auto_config_rule_engine.py) from real model, hardware and token facts; sequence_length_policy p95_bucket refuses when any record exceeds the chosen length (auto_sequence_length_decision_required), fit_longest only ever lengthens it. Nothing is truncated or dropped."
     },
     "ResolvedTrainingConfig": {
       "type": "object",
@@ -979,6 +1210,9 @@
             "security_profile"
           ],
           "additionalProperties": false
+        },
+        "auto_resolution": {
+          "$ref": "#/$defs/AutoResolution"
         }
       },
       "required": [
@@ -1076,6 +1310,18 @@
         "budget_currency_mismatch",
         "budget_limit_exceeds_policy",
         "idempotency_key_reused",
+        "auto_model_facts_unavailable",
+        "auto_model_family_unsupported",
+        "auto_hardware_profile_unavailable",
+        "auto_hardware_profile_blocked",
+        "auto_token_statistics_unavailable",
+        "auto_token_statistics_stale",
+        "auto_dataset_too_small",
+        "auto_sequence_length_unsupported",
+        "auto_sequence_length_decision_required",
+        "auto_no_supported_method",
+        "auto_insufficient_gpu_memory",
+        "auto_oom_retry_exhausted",
         "invalid_facts",
         "not_found",
         "actor_not_permitted",
@@ -1133,6 +1379,18 @@
         "budget_currency_mismatch": 409,
         "budget_limit_exceeds_policy": 409,
         "idempotency_key_reused": 409,
+        "auto_model_facts_unavailable": 409,
+        "auto_model_family_unsupported": 409,
+        "auto_hardware_profile_unavailable": 409,
+        "auto_hardware_profile_blocked": 409,
+        "auto_token_statistics_unavailable": 409,
+        "auto_token_statistics_stale": 409,
+        "auto_dataset_too_small": 409,
+        "auto_sequence_length_unsupported": 409,
+        "auto_sequence_length_decision_required": 409,
+        "auto_no_supported_method": 409,
+        "auto_insufficient_gpu_memory": 409,
+        "auto_oom_retry_exhausted": 409,
         "invalid_facts": 409,
         "not_found": 404,
         "actor_not_permitted": 403,
@@ -1167,7 +1425,14 @@
           "maxLength": 128
         },
         "config": {
-          "$ref": "#/$defs/TrainingConfigV1"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TrainingConfigV1"
+            },
+            {
+              "$ref": "#/$defs/AutoTrainingConfigV1"
+            }
+          ]
         }
       },
       "required": [
@@ -1320,6 +1585,125 @@
         "experiments"
       ],
       "additionalProperties": false
+    },
+    "AutoResolution": {
+      "type": "object",
+      "properties": {
+        "rule_set_version": {
+          "const": "auto_rules.v1"
+        },
+        "inputs": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "object"
+            },
+            "hardware": {
+              "type": "object"
+            },
+            "tokens": {
+              "type": "object"
+            },
+            "train_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "sequence_length_policy": {
+              "type": "string",
+              "enum": [
+                "p95_bucket",
+                "fit_longest"
+              ]
+            }
+          },
+          "required": [
+            "model",
+            "hardware",
+            "tokens",
+            "train_count",
+            "sequence_length_policy"
+          ],
+          "additionalProperties": false
+        },
+        "inputs_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "settings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "setting": {
+                "type": "string",
+                "minLength": 1
+              },
+              "value": {},
+              "rule": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "setting",
+              "value",
+              "rule",
+              "inputs"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "oom_retry_plan": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "step": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "rule": {
+                "type": "string",
+                "enum": [
+                  "oom_retry.halve_micro_batch",
+                  "oom_retry.enable_gradient_checkpointing"
+                ]
+              },
+              "micro_batch_size": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "gradient_accumulation_steps": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "gradient_checkpointing": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "step",
+              "rule",
+              "micro_batch_size",
+              "gradient_accumulation_steps",
+              "gradient_checkpointing"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "rule_set_version",
+        "inputs",
+        "inputs_sha256",
+        "settings",
+        "oom_retry_plan"
+      ],
+      "additionalProperties": false,
+      "description": "FTF-0702: what AUTO chose and why. One entry per resolved setting (value, rule id, the inputs it read), the rule-set version, the inputs and their sha256, and the complete out-of-memory retry ladder (only micro batch, gradient accumulation and gradient checkpointing ever change; never the sequence length or the data). Present exactly when mode is auto; hashed into config_sha256."
     }
   }
 }

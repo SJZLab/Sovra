@@ -33,6 +33,7 @@ from typing import Any, Final
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from workers.training.auto_config_rule_engine import NO_RECORDED_AUTO_INPUTS, AutoInputsProvider
 
 from app.auth.rbac_middleware import (
     ALL_ROLES,
@@ -194,7 +195,11 @@ def build_training_experiment_router(
     *,
     principal_resolver: PrincipalResolver = default_principal_resolver,
     role_lookup: RoleLookup = default_role_lookup,
+    auto_inputs: AutoInputsProvider = NO_RECORDED_AUTO_INPUTS,
 ) -> APIRouter:
+    """`auto_inputs` supplies the FTF-0702 AUTO inputs the API cannot read itself (the worker's
+    hardware profile, model architecture facts, token statistics). Today nothing records them where
+    the API can read them, so the default refuses AUTO with a typed `auto_*` code (Law 17)."""
     router = APIRouter()
     read_dependency = Depends(
         require_role(READ_ROLES, principal_resolver=principal_resolver, role_lookup=role_lookup)
@@ -228,6 +233,7 @@ def build_training_experiment_router(
                     config_body=payload["config"],
                     idempotency_key=payload["idempotency_key"],
                     actor=_actor(ctx),
+                    auto_inputs=auto_inputs,
                 )
                 body = _serialize(created.experiment)
                 replayed = created.replayed

@@ -9661,8 +9661,8 @@ FTF-0702:
   implementation_state: ABSENT
   notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705
   proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  proving_symbol: resolve_auto_training_config
+  proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
   certification_state: NONE
   criticality: MUST
