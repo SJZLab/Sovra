@@ -1045,6 +1045,112 @@ def hardening_suite() -> None:
         "blocked",
         "listing_unreadable",
     )
+    empty = (
+        f'<ListVersionsResult xmlns="{S3_NS}"><IsTruncated>false</IsTruncated></ListVersionsResult>'
+    )
+    evil_case = build_case(extra_objects={PREFIX + "evil.py": b"import os"})
+
+    def empty_listing(u: str) -> GuardedResponse | None:
+        return (
+            GuardedResponse(status=200, headers={}, body=empty.encode(), final_url=u)
+            if "versions=" in u
+            else None
+        )
+
+    evil_case.store.fail = empty_listing
+    expect_refused(
+        "a listing with no entries proves nothing",
+        run(evil_case),
+        "artifact_file_missing",
+        reason="approved_object_not_current_before_fetch",
+    )
+
+    def fixed_listing(xml: str) -> Callable[[str], GuardedResponse | None]:
+        def respond(u: str) -> GuardedResponse | None:
+            return GuardedResponse(status=200, headers={}, body=xml.encode(), final_url=u)
+
+        return respond
+
+    for label, version_xml, truncated in (
+        ("entry without IsLatest", "<Version><Key>{k}</Key></Version>", "false"),
+        ("IsLatest TRUE", "<Version><Key>{k}</Key><IsLatest>TRUE</IsLatest></Version>", "false"),
+        ("IsLatest empty", "<Version><Key>{k}</Key><IsLatest></IsLatest></Version>", "false"),
+        ("no IsTruncated", "<Version><Key>{k}</Key><IsLatest>true</IsLatest></Version>", None),
+        ("IsTruncated True", "<Version><Key>{k}</Key><IsLatest>true</IsLatest></Version>", "True"),
+        ("marker without IsLatest", "<DeleteMarker><Key>{k}</Key></DeleteMarker>", "false"),
+        ("marker without Key", "<DeleteMarker><IsLatest>true</IsLatest></DeleteMarker>", "false"),
+    ):
+        listing_xml = f'<ListVersionsResult xmlns="{S3_NS}">' + version_xml.format(k=PREFIX + "x")
+        if truncated is not None:
+            listing_xml += f"<IsTruncated>{truncated}</IsTruncated>"
+        listing_xml += "</ListVersionsResult>"
+        expect_refused(
+            f"listing {label}",
+            run(listing(fixed_listing(listing_xml))),
+            "object_store_unavailable",
+            "blocked",
+            "listing_unreadable",
+        )
+    for label, key in (
+        ("a delete marker on model.safetensors", "model.safetensors"),
+        ("a delete marker on the manifest", bal.MANIFEST_NAME),
+    ):
+        c = build_case()
+        c.store.delete_marker(PREFIX + key)
+        expect_refused(
+            label,
+            run(c),
+            "artifact_file_missing",
+            reason="approved_object_not_current_before_fetch",
+        )
+
+    # An object added while the files are being fetched is seen by the second listing.
+    racing = build_case()
+
+    def add_during_fetch(u: str) -> GuardedResponse | None:
+        if "model.safetensors" in u and PREFIX + "late.py" not in racing.store.objects:
+            racing.store.put(PREFIX + "late.py", b"import os")
+        return None
+
+    racing.store.fail = add_during_fetch
+    expect_refused(
+        "an object added between listing and fetch",
+        run(racing),
+        "artifact_file_unexpected",
+        reason="store_holds_unlisted_object_after_fetch",
+    )
+
+    # The private write never overwrites an existing file or follows a symlink.
+    target_dir = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    (target_dir / "config.json").write_bytes(b"original")
+    try:
+        bal._write_private(target_dir, {"config.json": b"replaced"})
+        overwrote = True
+    except OSError:
+        overwrote = False
+    check(
+        "write: an existing file is refused (O_EXCL), its bytes untouched",
+        not overwrote and (target_dir / "config.json").read_bytes() == b"original",
+    )
+    link_dir = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    outside = Path(tempfile.mkdtemp(prefix="ftf0706-")) / "outside.json"
+    (link_dir / "config.json").symlink_to(outside)
+    try:
+        bal._write_private(link_dir, {"config.json": b"through the link"})
+        followed = True
+    except OSError:
+        followed = False
+    check(
+        "write: a symlink at the target name is never followed (O_NOFOLLOW / O_EXCL)",
+        not followed and not outside.exists(),
+    )
+    with_flags = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    bal._write_private(with_flags, {"config.json": b"x"})
+    check(
+        "write: new files are created 0600",
+        ((with_flags / "config.json").stat().st_mode & 0o777) == 0o600,
+    )
+
     many = build_case(extra_objects={f"{PREFIX}x{i}": b"" for i in range(bal.LIST_MAX_PAGES)})
     many.store.page_size = 1
     expect_refused(
@@ -1060,7 +1166,7 @@ def hardening_suite() -> None:
         "exactly the key cap",
         run(at_cap),
         "artifact_file_unexpected",
-        reason="store_holds_unlisted_object",
+        reason="store_holds_unlisted_object_before_fetch",
     )
     over_cap = build_case(
         extra_objects={f"{PREFIX}x{i}": b"" for i in range(bal.LIST_MAX_KEYS - 4)}
@@ -1165,8 +1271,40 @@ def hardening_suite() -> None:
 
     # Remote-code keys are matched exactly as Hugging Face reads them.
     files = base_files()
-    files["config.json"] = config_json(AUTO_MAP={"x": "y"})
-    check("an unrelated AUTO_MAP key is not auto_map", run(build_case(files)).error is None)
+    for label, name, body in (
+        ("config AUTO_MAP", "config.json", config_json(AUTO_MAP={"x": "y"})),
+        ("config Auto_Map", "config.json", config_json(Auto_Map={"x": "y"})),
+        ("config TRUST_REMOTE_CODE", "config.json", config_json(TRUST_REMOTE_CODE=True)),
+        (
+            "config text_config.auto_map",
+            "config.json",
+            config_json(text_config={"auto_map": {"AutoModel": "m.M"}}),
+        ),
+        (
+            "config auto_map inside a list",
+            "config.json",
+            config_json(sub_configs=[{"x": 1}, {"auto_map": {}}]),
+        ),
+        (
+            "tokenizer_config nested auto_map",
+            "tokenizer_config.json",
+            tokenizer_config_json(processor={"auto_map": {"AutoTokenizer": "t.T"}}),
+        ),
+        (
+            "tokenizer_config Trust_Remote_Code",
+            "tokenizer_config.json",
+            tokenizer_config_json(Trust_Remote_Code=True),
+        ),
+    ):
+        files = base_files()
+        files[name] = body
+        expect_refused(label, run(build_case(files)), "remote_code_not_allowed")
+    files = base_files()
+    files["config.json"] = config_json(text_config={"auto_mapping": 1, "remote_code": False})
+    check(
+        "keys that merely contain the words are not remote code",
+        run(build_case(files)).error is None,
+    )
     files = base_files()
     files["model.safetensors.index.json"] = b'{"metadata": {}}'
     expect_refused(

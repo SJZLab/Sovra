@@ -349,6 +349,19 @@ def run_suite(live: Live) -> None:
         "digest_mismatch",
     )
 
+    for marker_key in ("model.safetensors", bal.MANIFEST_NAME):
+        b, p, art, _ = live.publish(files)
+        marker = live.client.delete_object(b, p + marker_key)
+        check(
+            f"setup: a real delete marker was written on {marker_key}",
+            marker["delete_marker"] == "true",
+        )
+        expect_refused(
+            f"delete marker on {marker_key} (latest version is not an object)",
+            live.prepare(b, art),
+            "artifact_file_missing",
+        )
+
     b, _, art, _ = live.publish(files)
     wrong = live.connection(
         b, S3Credentials(access_key=live.credentials.access_key, secret_key="wrong")
