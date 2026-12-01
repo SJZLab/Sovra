@@ -344,6 +344,12 @@ def facts_suite() -> None:
         "a family outside the rule table: recorded as is, nothing supported",
         unknown.model_family == "phi" and unknown.method_support == (),
     )
+    capital = facts_of(llama_files(model_type="Llama"))
+    check(
+        "M",
+        "the family is recorded exactly as config.json writes it (no case folding)",
+        capital.model_family == "Llama" and capital.method_support == (),
+    )
     mistral = facts_of(llama_files(model_type="mistral", architectures=["MistralForCausalLM"]))
     check(
         "M",
@@ -695,7 +701,11 @@ class DbWorld:
             rows = tuple(
                 SimpleNamespace(role="train", record_id=rid, normalized_sha256=_canonical_hash(c))
                 for rid, c in self.records.items()
-            ) + (SimpleNamespace(role="validation", record_id="v:0", normalized_sha256="0" * 64),)
+            ) + (
+                SimpleNamespace(role="validation", record_id="v:0", normalized_sha256="0" * 64),
+                # a role that is "train" only after case/space folding is not a train row
+                SimpleNamespace(role=" Train", record_id="v:1", normalized_sha256="0" * 64),
+            )
             return SimpleNamespace(
                 manifest_id=manifest_id, version=1, frozen_manifest_sha256=FROZEN, rows=rows
             )

@@ -324,15 +324,22 @@ def record_model_facts(
     ):
         raise _fail("artifact_not_approved")
     columns = _facts_columns(facts)
-    existing = _first(
-        session,
-        context,
-        select(AutoModelFactsRow).where(
-            AutoModelFactsRow.organization_id == context.organization_id,
-            AutoModelFactsRow.trainable_artifact_id == artifact_id,
-            AutoModelFactsRow.weights_digest == facts.weights_digest,
-            AutoModelFactsRow.derivation_version == facts.derivation_version,
+    # The artifact's rows, then the one at exactly this digest and derivation version.
+    existing = next(
+        (
+            r
+            for r in _all(
+                session,
+                context,
+                select(AutoModelFactsRow).where(
+                    AutoModelFactsRow.organization_id == context.organization_id,
+                    AutoModelFactsRow.trainable_artifact_id == artifact_id,
+                ),
+            )
+            if hmac.compare_digest(r.weights_digest, facts.weights_digest)
+            and hmac.compare_digest(r.derivation_version, facts.derivation_version)
         ),
+        None,
     )
     if existing is not None:
         if any(getattr(existing, k) != v for k, v in columns.items()):
