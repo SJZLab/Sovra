@@ -524,9 +524,9 @@ def resolve_auto(
         raise _fail("invalid_facts")
     model = _check_model(inputs.model, artifact_id, weights_digest)
     family = model.model_family
-    lr_table = RULE_TABLE["learning_rate"]["by_family"]
-    modules_table = RULE_TABLE["target_modules"]["by_family"]
-    if family not in lr_table or family not in modules_table:
+    learning_rate = RULE_TABLE["learning_rate"]["by_family"].get(family)
+    family_modules = RULE_TABLE["target_modules"]["by_family"].get(family)
+    if learning_rate is None or family_modules is None:
         raise _fail("auto_model_family_unsupported")
     hardware = hardware_facts_from_profile(inputs.hardware)
     tokens = _check_tokens(inputs.tokens, frozen_manifest_sha256, tokenizer_revision, train_count)
@@ -604,7 +604,6 @@ def resolve_auto(
     explanations.append(
         _explain("hyperparameters.epochs", epochs, "epochs.tiers", train_count=train_count)
     )
-    learning_rate = lr_table[family]
     explanations.append(
         _explain(
             "hyperparameters.learning_rate",
@@ -647,7 +646,7 @@ def resolve_auto(
     adapter_rule = RULE_TABLE["adapter"]
     for key in ("lora_rank", "lora_alpha", "lora_dropout"):
         explanations.append(_explain("adapter." + key, adapter_rule[key], "adapter." + key))
-    modules = list(modules_table[family])
+    modules = list(family_modules)
     explanations.append(
         _explain("adapter.target_modules", modules, "target_modules.by_family", model_family=family)
     )

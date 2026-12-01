@@ -857,12 +857,29 @@ def boundaries_suite() -> None:
         ("an upper-case policy", {"sequence_length_policy": "FIT_LONGEST"}, "invalid_body"),
         ("a padded policy", {"sequence_length_policy": " p95_bucket"}, "invalid_body"),
     ):
-        full = {**{k: None for k in engine.USER_KEYS}, **body, **over}
+        full = {**{k: copy.deepcopy(p2.BASE_BODY[k]) for k in engine.USER_KEYS}, **body, **over}
         check(
             "FTF-0702-E",
             f"AUTO envelope: {label} -> {want}",
             code(functools.partial(engine.parse_auto_training_config_request, full)) == want,
         )
+    valid = {**{k: copy.deepcopy(p2.BASE_BODY[k]) for k in engine.USER_KEYS}, **body}
+    check(
+        "FTF-0702-E",
+        "the valid envelope parses, keeping its policy",
+        engine.parse_auto_training_config_request(valid).doc["sequence_length_policy"]
+        == "p95_bucket",
+    )
+    check(
+        "FTF-0702-E",
+        "not a request object at all -> invalid_body",
+        code(
+            functools.partial(
+                engine.resolve_auto_training_config, object(), None, engine.NO_RECORDED_AUTO_INPUTS
+            )
+        )
+        == "invalid_body",
+    )
     check(
         "FTF-0702-E",
         "the policies are exactly the two",
