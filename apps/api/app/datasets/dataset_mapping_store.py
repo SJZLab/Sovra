@@ -3,7 +3,7 @@ Section 7, Section 7A.10, Section 8-8.2, Section 9, Section 67.1-67.4, Section 6
 
 FTF-H011-P1 previews a MappingSpec against a real dataset. This module persists the result as a
 versioned, approvable record and is the input of a later import run. The table, constraints, grants
-and triggers are in `0035_dataset_mappings.py` (0044 admits XLSX and binds grouped mappings to CSV,
+and triggers are in `0035_dataset_mappings.py` (0045 admits XLSX and binds grouped mappings to CSV,
 FTF-H011-P7); the mapping grammar is the certified FTF-0502-P1
 `mapping_from_object` (no new mapping language here) and the preview is FTF-H011-P1
 `preview_dataset_mapping` (the only reader of the dataset bytes).
@@ -154,7 +154,7 @@ _IMPORTER_VERSIONS: Final = {
     xlsx_importer.IMPORTER_NAME: xlsx_importer.IMPORTER_VERSION,
 }
 # The importers a `dataset_mappings` row may record: exactly the CHECK of the latest migration that
-# sets `ck_dataset_mappings_importer` (0044 admits xlsx, FTF-H011-P7); a test pins the two equal.
+# sets `ck_dataset_mappings_importer` (0045 admits xlsx, FTF-H011-P7); a test pins the two equal.
 STORABLE_IMPORTERS: Final = frozenset(
     {
         csv_importer.IMPORTER_NAME,
