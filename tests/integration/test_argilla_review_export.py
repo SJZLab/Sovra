@@ -1001,6 +1001,55 @@ def section_p2_advisories(world: World) -> None:
         and created < revoked_at,
     )
 
+    # (1b) the export itself share-locks the responding identities: a revoke waits for it
+    erin = world.reviewer("erin-x")
+    world.respond(queue, 1, data, erin, "accept")
+    in_read, go_on = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        in_read.set()
+        go_on.wait(30)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    exporting = pool.submit(
+        lambda: _try(
+            lambda: world.export(
+                queue, "k-lock", owner_api=DriftingApi(world.client.transport, hold)
+            )
+        )
+    )
+    check("X8: the export reached its Argilla read", in_read.wait(30))
+    revoking = pool.submit(
+        lambda: identity_store.revoke_reviewer_identity(
+            env.factory,
+            organization_id=world.org,
+            issuer=ISSUER,
+            subject="erin-x",
+            client=world.client,
+        )
+    )
+    time.sleep(2.0)
+    held = env.scalar(
+        "SELECT status FROM argilla_reviewer_identities WHERE id = :i", i=erin.identity.id
+    )
+    check(
+        f"X8: while an export reads, a revoke of a responding reviewer waits on the identity row ({held!r})",
+        held == "active" and not revoking.done(),
+    )
+    go_on.set()
+    exported = exporting.result(60)
+    revoking.result(60)
+    pool.shutdown()
+    check(
+        f"X8: the export completed with erin's approval, the revoke right after it ({exported if isinstance(exported, str) else exported.status})",
+        not isinstance(exported, str)
+        and exported.status == "completed"
+        and env.scalar(
+            "SELECT status FROM argilla_reviewer_identities WHERE id = :i", i=erin.identity.id
+        )
+        == "revoked",
+    )
+
     dave = world.reviewer("dave-x")
     # (2) record_replaced: the original record deleted and recreated with the same external id
     records = world.queue_records(queue)
