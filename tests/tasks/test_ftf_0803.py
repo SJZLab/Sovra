@@ -626,7 +626,9 @@ def part_c_contract(tmp: Path) -> None:
 # D: isolation of GPU control from web/API
 # --------------------------------------------------------------------------------------------
 
-PRODUCT_SERVICES = ("api", "web")
+# The third-party infrastructure images of FTF-0004; every other service is product code (the API,
+# a future web service, or anything renamed) and is held to the isolation rule.
+INFRA_SERVICES = ("postgres", "temporal", "s3")
 FORBIDDEN_KEYS = (
     "privileged",
     "cap_add",
@@ -634,8 +636,12 @@ FORBIDDEN_KEYS = (
     "device_cgroup_rules",
     "security_opt",
     "deploy",
+    "gpus",
+    "group_add",
+    "env_file",
 )
 HOST_NAMESPACE_KEYS = ("pid", "ipc", "network_mode", "userns_mode", "uts", "cgroup")
+HOST_SOURCES = ("/", "/dev", "/proc", "/sys", "/etc", "/var/run", "/run", "/var/lib/docker")
 GPU_MODULES = (
     "local_nvidia_provider",
     "nvidia_environment_validation",
@@ -644,22 +650,35 @@ GPU_MODULES = (
 )
 
 
+def _mount_source(volume: object) -> str:
+    if isinstance(volume, dict):
+        return str(volume.get("source", ""))
+    return str(volume).split(":")[0]
+
+
+def _is_root(user: str) -> bool:
+    uid = user.split(":")[0].strip()
+    return not uid or uid == "root" or (uid.isdigit() and int(uid) == 0)
+
+
 def compose_violations(compose: dict[str, Any]) -> list[str]:
-    """Every way a web/API service in `compose` could reach host Docker, GPU or root."""
+    """Every way a web/API (non-infrastructure) service could reach host Docker, GPU or root."""
     found: list[str] = []
     services = compose.get("services") or {}
     if "api" not in services:
         found.append("no api service to check")
-    for name in PRODUCT_SERVICES:
-        svc = services.get(name)
-        if svc is None:
+    for name, svc in services.items():
+        if name in INFRA_SERVICES:
             continue
         for volume in svc.get("volumes") or []:
             text = volume if isinstance(volume, str) else json.dumps(volume)
-            if (
-                "docker.sock" in text
-                or "/var/run" in text
-                or text.split(":")[0] in ("/", "/dev", "/proc", "/sys")
+            source = (
+                os.path.normpath(_mount_source(volume))
+                if _mount_source(volume).startswith("/")
+                else ""
+            )
+            if "docker.sock" in text or any(
+                source == h or source.startswith(h.rstrip("/") + "/") for h in HOST_SOURCES
             ):
                 found.append(f"{name}: host socket/system mount {text}")
         for key in FORBIDDEN_KEYS:
@@ -670,9 +689,8 @@ def compose_violations(compose: dict[str, Any]) -> list[str]:
                 found.append(f"{name}: {key} host")
         if "runtime" in svc:
             found.append(f"{name}: runtime {svc['runtime']}")
-        user = str(svc.get("user", "")).strip()
-        uid = user.split(":")[0]
-        if not user or uid in ("0", "root"):
+        user = str(svc.get("user", ""))
+        if _is_root(user):
             found.append(f"{name}: runs as root (user {user!r})")
         env = svc.get("environment") or {}
         if "DOCKER_HOST" in (env if isinstance(env, dict) else {e.split("=")[0] for e in env}):
@@ -690,7 +708,7 @@ def part_d_isolation() -> None:
     check(
         "D2",
         "the api service runs as a fixed non-root uid",
-        str(compose["services"]["api"]["user"]).split(":")[0] not in ("", "0", "root"),
+        not _is_root(str(compose["services"]["api"].get("user", ""))),
     )
 
     for tag, mutate, needle in (
@@ -721,6 +739,16 @@ def part_d_isolation() -> None:
             ),
             "deploy",
         ),
+        ("D19", lambda s: s.update(gpus="all"), "gpus"),
+        ("D20", lambda s: s.update(group_add=["docker"]), "group_add"),
+        (
+            "D21",
+            lambda s: s["volumes"].append({"type": "bind", "source": "/", "target": "/h"}),
+            "system mount",
+        ),
+        ("D22", lambda s: s.update(user="00"), "root"),
+        ("D23", lambda s: s["volumes"].append("/var/lib/docker:/d"), "system mount"),
+        ("D24", lambda s: s.update(env_file=[".env"]), "env_file"),
     ):
         faulty = copy.deepcopy(compose)
         mutate(faulty["services"]["api"])
@@ -738,6 +766,18 @@ def part_d_isolation() -> None:
         "D16",
         "a future web service is checked too",
         any(v.startswith("web:") for v in compose_violations(web)),
+    )
+    renamed = copy.deepcopy(compose)
+    renamed["services"]["factory-api"] = {"image": "x", "privileged": True, "user": "1000"}
+    check(
+        "D25",
+        "a renamed product service is checked too",
+        any(v.startswith("factory-api:") for v in compose_violations(renamed)),
+    )
+    check(
+        "D26",
+        "the services are exactly FTF-0004's infrastructure plus api",
+        set(compose["services"]) == {*INFRA_SERVICES, "api"},
     )
 
     deploy_files = [p for p in ROOT.joinpath("infra").rglob("*") if p.is_file()]
