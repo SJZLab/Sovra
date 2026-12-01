@@ -419,24 +419,36 @@ def _canonical(value: object) -> str:
 
 
 def _check_example(example: TrainingExample, max_seq_length: int) -> tuple[int, int]:
-    ids, labels = example.input_ids, example.labels
+    """Re-checks one trainer row against the renderer's own assistant mask: a token is supervised
+    (label = token id) exactly where the mask marks an assistant token, and ignored (-100)
+    everywhere else. A supervised non-assistant token (labels = input_ids, a supervised prompt)
+    or a row with no supervised token is `token_mask_missing`; any other mismatch is
+    `token_mask_invalid`."""
+    ids, labels, mask = example.input_ids, example.labels, example.assistant_mask
     if (
         not ids
         or len(labels) != len(ids)
+        or len(mask) != len(ids)
         or len(ids) > max_seq_length
         or any(type(t) is not int or t < 0 for t in ids)
     ):
         raise _fail("token_mask_invalid", "labels_do_not_align_with_input_ids")
     supervised = 0
-    for token, label in zip(ids, labels, strict=True):
-        if label == IGNORE_INDEX:
-            continue
-        if label != token:
-            raise _fail("token_mask_invalid", "supervised_label_differs_from_token")
-        supervised += 1
+    for token, label, marked in zip(ids, labels, mask, strict=True):
+        if marked not in _MASK_VALUES or type(marked) is not int:
+            raise _fail("token_mask_invalid", "assistant_mask_is_not_binary")
+        if marked:
+            if label != token:
+                raise _fail("token_mask_invalid", "assistant_token_not_supervised_as_itself")
+            supervised += 1
+        elif label != IGNORE_INDEX:
+            raise _fail("token_mask_missing", "non_assistant_token_is_supervised")
     if supervised == 0:
         raise _fail("token_mask_missing", "row_has_no_supervised_token")
     return len(ids), supervised
+
+
+_MASK_VALUES: Final = frozenset({0, 1})
 
 
 def _write_split(
@@ -479,6 +491,9 @@ def _write_split(
     )
 
 
+_SPLIT_ROLES: Final = frozenset({"train", "validation"})
+
+
 def _ordered_splits(
     splits: Sequence[DatasetSplit], server: Mapping[str, Any]
 ) -> tuple[DatasetSplit, DatasetSplit]:
@@ -489,10 +504,11 @@ def _ordered_splits(
             raise _fail("dataset_role_invalid", "split_role_is_not_a_string")
         if role in HELDOUT_ROLES:
             raise _fail("final_data_refused", "held_out_split_never_mounted_for_training")
-        if role not in ("train", "validation") or role in by_role:
-            raise _fail("dataset_role_invalid", "split_role_not_train_or_validation_once")
-        by_role[role] = split
-    if set(by_role) != {"train", "validation"}:
+        if role not in _SPLIT_ROLES:
+            raise _fail("dataset_role_invalid", "split_role_not_train_or_validation")
+        if by_role.setdefault(role, split) is not split:
+            raise _fail("dataset_role_invalid", "split_role_given_twice")
+    if _SPLIT_ROLES - by_role.keys():
         raise _fail("dataset_role_invalid", "train_and_validation_splits_required")
     for role in ("train", "validation"):
         if by_role[role].role_sha256 != server[f"{role}_role_sha256"]:
@@ -717,7 +733,7 @@ def compile_axolotl_inputs(
     `<job>/axolotl/`. Raises `AxolotlConfigError` (the directory removed) on any refusal."""
     if not verify_config_sha256(config):
         raise _fail("training_config_integrity_failed", "config_hash_does_not_match_document")
-    if job_directory.name != config.config_sha256 or not job_directory.is_dir():
+    if job_directory.name not in {config.config_sha256} or not job_directory.is_dir():
         raise _fail("job_config_mismatch", "job_directory_is_not_this_config")
     if config.method not in ("lora", "qlora"):
         raise _fail("method_not_supported", "only_lora_and_qlora_compile_to_axolotl")

@@ -93,7 +93,7 @@ class Job:
                 edit(doc)
 
         self.config = fx.rehash(case.config, adjust)
-        self.root = Path(tempfile.mkdtemp(prefix="ftfr003p1-"))
+        self.root = Path(tempfile.mkdtemp(prefix="FTF-R003-P1-"))
         self.prepared = prepare_training_job(
             self.config,
             case.artifact,
@@ -681,6 +681,27 @@ def data_suite() -> None:
                 ),
                 "dataset_role_invalid",
             )
+        extra_train = [t7.canonical(t7.plain(("user", "hello"), ("assistant", "world")))] * len(
+            job.train
+        )
+        for label, third in (
+            ("a third, unknown split", cc.DatasetSplit("eval", VALIDATION_SHA, job.validation)),
+            ("a second train split", cc.DatasetSplit("train", TRAIN_SHA, extra_train)),
+            ("a ' train' split beside train", cc.DatasetSplit(" train", TRAIN_SHA, job.train)),
+            ("a 'Validation' split", cc.DatasetSplit("Validation", VALIDATION_SHA, job.train)),
+        ):
+            refused(
+                label,
+                functools.partial(
+                    job.compile,
+                    splits=[
+                        cc.DatasetSplit("train", TRAIN_SHA, job.train),
+                        cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                        third,
+                    ],
+                ),
+                "dataset_role_invalid",
+            )
         refused(
             "identity differs only by case",
             functools.partial(
@@ -742,6 +763,38 @@ def data_suite() -> None:
         def short(ex: ctv.TrainingExample) -> ctv.TrainingExample:
             return ctv.TrainingExample(ex.input_ids, ex.labels[:-1], ex.assistant_mask, 0)
 
+        def unmasked(ex: ctv.TrainingExample) -> ctv.TrainingExample:
+            return ctv.TrainingExample(ex.input_ids, ex.input_ids, ex.assistant_mask, 0)
+
+        def prompt_supervised(ex: ctv.TrainingExample) -> ctv.TrainingExample:
+            labels = list(ex.labels)
+            labels[0] = ex.input_ids[0]
+            return ctv.TrainingExample(ex.input_ids, tuple(labels), ex.assistant_mask, 0)
+
+        def answer_masked(ex: ctv.TrainingExample) -> ctv.TrainingExample:
+            labels = list(ex.labels)
+            k = ex.assistant_mask.index(1)
+            labels[k] = -100
+            return ctv.TrainingExample(ex.input_ids, tuple(labels), ex.assistant_mask, 0)
+
+        def mask_short(ex: ctv.TrainingExample) -> ctv.TrainingExample:
+            return ctv.TrainingExample(ex.input_ids, ex.labels, ex.assistant_mask[:-1], 0)
+
+        for label, edit, code in (
+            ("labels equal input_ids (no loss mask)", unmasked, "token_mask_missing"),
+            ("first prompt token supervised", prompt_supervised, "token_mask_missing"),
+            ("an assistant token not supervised", answer_masked, "token_mask_invalid"),
+            ("assistant mask shorter than the row", mask_short, "token_mask_invalid"),
+        ):
+            refused(label, functools.partial(job.compile, renderer=MaskEdit(real, edit)), code)
+        for label, mask in (("mask value 2", (0, 2)), ("mask value True", (0, True))):
+            refused(
+                label,
+                functools.partial(
+                    cc._check_example, ctv.TrainingExample((5, 7), (-100, 7), mask, 0), 8
+                ),
+                "token_mask_invalid",
+            )
         refused(
             "row with no supervised token",
             lambda: job.compile(renderer=MaskEdit(real, no_mask)),
@@ -895,6 +948,23 @@ def installed_suite() -> None:
             (
                 "validator turns packing on",
                 lambda r: r.__setitem__("sample_packing", True),
+                "axolotl_config_drifted",
+            ),
+        ]
+        faults += [
+            (
+                "validator lowercases the base model path",
+                lambda r: r.__setitem__("base_model", r["base_model"].lower()),
+                "axolotl_config_drifted",
+            ),
+            (
+                "validator turns a dataset entry into a list",
+                lambda r: r["test_datasets"].__setitem__(0, ["x"]),
+                "axolotl_config_drifted",
+            ),
+            (
+                "validator drops a target module",
+                lambda r: r.__setitem__("lora_target_modules", ["q_proj"]),
                 "axolotl_config_drifted",
             ),
         ]
