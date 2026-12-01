@@ -567,6 +567,12 @@ def guard_suite() -> None:
         ):
             refused(label, with_(**over), "lm_eval_integration_refused")
         refused("a non-lm_eval plugin", with_(plugins=["x.Y"]), "plugin_refused")
+        # Keys are case-sensitive: "PLUGINS" is not Axolotl's `plugins`, whatever it names.
+        refused(
+            "key 'PLUGINS' naming lm_eval",
+            with_(PLUGINS=[lm_eval_plugin]),
+            "config_key_not_allowed",
+        )
         missing = copy.deepcopy(base)
         del missing["datasets"]
         refused(
