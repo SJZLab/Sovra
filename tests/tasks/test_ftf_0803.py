@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -724,6 +725,37 @@ def _allowed_top(rel: str, resolved: bool) -> dict[str, object]:
 ALLOWED_BUILDS: dict[str, dict[str, str]] = {}
 _PRODUCT_USER = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
 # Keys no service may use, product or not: every service shares the product's network.
+# (file, infrastructure service) -> its only allowed keys (default-deny, like PRODUCT_KEYS).
+# `networks` may only be the default network (checked like a product service's).
+INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): frozenset(
+        {"image", "environment", "healthcheck", "ports", "volumes", "networks"}
+    ),
+    ("infra/docker/docker-compose.yml", "temporal"): frozenset(
+        {"image", "environment", "ports", "depends_on", "networks"}
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): frozenset(
+        {"image", "command", "ports", "volumes", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "opensearch"): frozenset(
+        {"image", "environment", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "redis"): frozenset(
+        {"image", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-postgres"): frozenset(
+        {"image", "environment", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-server"): frozenset(
+        {"image", "container_name", "depends_on", "environment", "healthcheck", "ports", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-worker"): frozenset(
+        {"image", "command", "depends_on", "environment", "networks"}
+    ),
+}
+# The only interpolation an infrastructure service may use: a REQUIRED variable (`${NAME:?msg}`,
+# no default) inside an `environment` value, which is how the Argilla secrets are supplied.
+_REQUIRED_VAR = re.compile(r"\$\{[A-Z][A-Z0-9_]*:\?[^}$]*\}")
 INFRA_FORBIDDEN_KEYS = frozenset(
     {
         "privileged",
@@ -827,6 +859,16 @@ def service_violations(
             found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
     if not product:
         found.extend(f"{name}: forbidden key {k}" for k in sorted(INFRA_FORBIDDEN_KEYS & set(keys)))
+        allowed_keys = INFRA_KEYS.get((rel, name), frozenset())
+        found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - allowed_keys))
+        if not resolved:
+            outside_env = json.dumps({k: v for k, v in keys.items() if k != "environment"})
+            env_text = _REQUIRED_VAR.sub("", json.dumps(keys.get("environment")))
+            if "$" in outside_env or "$" in env_text:
+                found.append(f"{name}: variable interpolation other than a required env variable")
+        networks = keys.get("networks")
+        if networks is not None and networks not in ({"default": None}, ["default"]):
+            found.append(f"{name}: networks {networks!r} is not the default network")
         return found
     if not resolved and "$" in text:
         found.append(f"{name}: variable interpolation in the service definition")
@@ -984,6 +1026,12 @@ def repository_violations(repo: Path) -> list[str]:
             continue
         found.extend(compose_violations(yaml.safe_load(path.read_text()), rel, repo))
     return found
+
+
+def missing_compose_outcome(env: Mapping[str, str]) -> str:
+    """Without docker compose the resolved check cannot run: a FAILURE in CI (which must run
+    it), a loud warning elsewhere."""
+    return "fail" if env.get("CI") == "true" else "warn"
 
 
 def docker_compose_available() -> bool:
@@ -1148,6 +1196,16 @@ def part_d_isolation() -> None:
         ("D77", lambda c: c["services"]["temporal"].update(network_mode="host")),
         ("D78", lambda c: c["services"]["s3"].update(pid="host")),
         ("D79", lambda c: c["services"]["temporal"].update(extends={"service": "api"})),
+        ("D98", lambda c: c["services"]["postgres"].update(some_future_key=True)),
+        ("D99", lambda c: c["services"]["postgres"].update(device_cgroup_rules=["b *:* rmw"])),
+        ("D100", lambda c: c["services"]["temporal"].update(group_add=["docker"])),
+        ("D101", lambda c: c["services"]["s3"].update(env_file=[".env"])),
+        ("D102", lambda c: c["services"]["postgres"].update(develop={"watch": [{"path": "/etc"}]})),
+        ("D103", lambda c: c["services"]["temporal"].update(build={"context": "/"})),
+        ("D104", lambda c: c["services"]["postgres"]["environment"].update(X="${X:-/var/run}")),
+        ("D105", lambda c: c["services"]["s3"].update(command=["$CMD"])),
+        ("D106", lambda c: c["services"]["postgres"].update(networks={"host": None})),
+        ("D107", lambda c: c["services"]["temporal"].update(sysctls={"net.x": 1})),
         ("D91", lambda c: c.update(networks={"default": {"name": "host", "external": True}})),
         ("D92", lambda c: c["services"]["postgres"]["volumes"].append("/var/run:/hostrun")),
         ("D93", lambda c: c["services"]["postgres"]["volumes"].append("/:/host")),
@@ -1176,6 +1234,36 @@ def part_d_isolation() -> None:
         check(
             tag, "injected file-level fault turns the checker RED", compose_violations(faulty) != []
         )
+    argilla_doc = yaml.safe_load((ROOT / ARGILLA_COMPOSE).read_text())
+    check(
+        "D108",
+        "the Argilla stack's required-variable secrets pass the infra allow-list",
+        compose_violations(argilla_doc, ARGILLA_COMPOSE) == [],
+    )
+    for tag, mutate in (
+        (
+            "D109",
+            lambda c: c["services"]["argilla-server"].update(device_cgroup_rules=["b *:* rmw"]),
+        ),
+        ("D110", lambda c: c["services"]["redis"].update(sysctls={"x": 1})),
+        ("D111", lambda c: c["services"]["argilla-postgres"]["environment"].update(P="${P:-x}")),
+        ("D112", lambda c: c["services"]["argilla-worker"].update(command="${CMD:?x}")),
+    ):
+        faulty = copy.deepcopy(argilla_doc)
+        mutate(faulty)
+        check(
+            tag,
+            "injected Argilla fault turns the checker RED",
+            compose_violations(faulty, ARGILLA_COMPOSE) != [],
+        )
+    check(
+        "D113",
+        "missing docker compose FAILS in CI",
+        missing_compose_outcome({"CI": "true"}) == "fail",
+    )
+    check(
+        "D114", "missing docker compose only warns locally", missing_compose_outcome({}) == "warn"
+    )
     check(
         "D80",
         "an unlisted compose file is RED by itself",
@@ -1252,9 +1340,11 @@ def part_d_isolation() -> None:
         )
 
     if not docker_compose_available():
-        print(
-            "NOTE [FTF-0803/D82-D84] docker compose is not on PATH here: the resolved-config allow-list check did NOT run on this machine (CI runs it)"
-        )
+        message = "docker compose is not on PATH here: the resolved-config allow-list check (D82-D84) did NOT run"
+        if missing_compose_outcome(os.environ) == "fail":
+            check("D82", f"{message}, and CI must run it", False)
+        else:
+            print(f"::warning::FTF-0803 {message} on this machine (CI runs it)")
     else:
         got = resolved_violations(ROOT)
         check(
