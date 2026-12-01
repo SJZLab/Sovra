@@ -309,7 +309,7 @@ def _item(**overrides: object) -> ex.ReadItem:
 def _digest(items: list[ex.ReadItem], approved: list[str], **overrides: str) -> str:
     args = dict(queue_id="q", queue_snapshot_sha256="e" * 64, argilla_dataset_id="ds")
     args.update(overrides)
-    return ex.read_sha256(items=items, approved=approved, **args)  # type: ignore[arg-type]
+    return ex.read_sha256(items=items, approved=approved, **args)
 
 
 def test_c_read_digest() -> None:
@@ -588,7 +588,7 @@ class MemoryS3:
 class MemorySettings(UploadStorageSettings):
     memory: Any = None
 
-    def client(self) -> Any:  # type: ignore[override]
+    def client(self) -> Any:
         return self.memory
 
 
