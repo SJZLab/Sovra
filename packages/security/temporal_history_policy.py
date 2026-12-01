@@ -257,20 +257,29 @@ def _decodes(schema: PayloadSchema, raw: object) -> bool:
 
 
 def _single_payload(container: object) -> object | None:
-    if type(container) is not dict or set(container) != {"payloads"}:
-        return None
-    payloads = container["payloads"]
+    """The one payload of a `Payloads` value: `{"payloads": [x]}`, or the bare list
+    `[x]` the 1.24 HTTP API returns when it renders payloads in shorthand."""
+    payloads = container
+    if type(container) is dict:
+        if set(container) != {"payloads"}:
+            return None
+        payloads = container["payloads"]
     if type(payloads) is not list or len(payloads) != 1:
         return None
     return payloads[0]
+
+
+def _queue_forms(task_queue: str) -> tuple[dict[str, str], ...]:
+    """The declared queue as sent, or as the server echoes it (a normal queue only:
+    a sticky or other kind is not the declared queue)."""
+    return ({"name": task_queue}, {"name": task_queue, "kind": "TASK_QUEUE_KIND_NORMAL"})
 
 
 def _audit_started(contract: WorkflowContract, attrs: dict, out: list[str]) -> int:
     expected_type = {"name": contract.kind}
     if attrs.get("workflowType") != expected_type:
         out.append("workflow_type_undeclared")
-    expected_queue = {"name": contract.task_queue}
-    if attrs.get("taskQueue") != expected_queue:
+    if attrs.get("taskQueue") not in _queue_forms(contract.task_queue):
         out.append("task_queue_undeclared")
     if attrs.get("identity", _IDENTITY) not in _IDENTITIES:
         out.append("identity_unexpected")
@@ -343,7 +352,7 @@ def audit_history(contract: WorkflowContract, workflow_id: str, history: object)
     if type(events) is not list or not events or len(events) > _MAX_EVENTS:
         return HistoryAudit(owned, 0, 0, ("history_unreadable",))
     payloads = 0
-    expected_queue = {"name": checked.task_queue}
+    expected_queues = _queue_forms(checked.task_queue)
     for event in events:
         if type(event) is not dict:
             violations.append("event_malformed")
@@ -363,7 +372,7 @@ def audit_history(contract: WorkflowContract, workflow_id: str, history: object)
             payloads += _audit_signaled(checked, attrs, violations)
         elif kind == "EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED":
             payloads += _audit_terminated(attrs, violations)
-        elif attrs.get("taskQueue") != expected_queue:
+        elif attrs.get("taskQueue") not in expected_queues:
             violations.append("task_queue_undeclared")
     first = events[0]
     if type(first) is not dict or first.get("eventType") != "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED":

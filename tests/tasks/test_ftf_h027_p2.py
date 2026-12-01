@@ -86,12 +86,20 @@ class _Coded(Exception):
     code = "dataset_quality_not_clear"
 
 
-def _history(*, shorthand: bool = False) -> dict:
+def _history(*, shorthand: bool = False, server: bool = False) -> dict:
+    """`server=True`: exactly the shape the real 1.24 HTTP API returned in CI (a bare
+    payload list and a task queue echoed with its kind)."""
     start = build_start_request(CONTRACT, WID, REQ, GOOD, {"project_id": RUN})
     signal = build_signal_request(CONTRACT, WID, "progress", {"state": "running"})
     term = build_terminate_request(_Coded("boom"), correlation_id=CID)
 
-    def form(container: dict) -> dict:
+    queue: dict = (
+        {"kind": "TASK_QUEUE_KIND_NORMAL", "name": "data-prep"} if server else {"name": "data-prep"}
+    )
+
+    def form(container: dict) -> Any:
+        if server:
+            return [json.loads(base64.b64decode(p["data"])) for p in container["payloads"]]
         if not shorthand:
             return container
         return {
@@ -107,12 +115,12 @@ def _history(*, shorthand: bool = False) -> dict:
                     "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
                     "workflowExecutionStartedEventAttributes": {
                         "workflowType": {"name": "dataset_import"},
-                        "taskQueue": {"name": "data-prep"},
+                        "taskQueue": queue,
                         "input": form(start["input"]),  # type: ignore[arg-type]
                         "memo": {
                             "fields": {
                                 "meta": json.loads(base64.b64decode(memo["data"]))
-                                if shorthand
+                                if shorthand or server
                                 else memo
                             }
                         },
@@ -123,7 +131,7 @@ def _history(*, shorthand: bool = False) -> dict:
                 {
                     "eventId": "2",
                     "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
-                    "workflowTaskScheduledEventAttributes": {"taskQueue": {"name": "data-prep"}},
+                    "workflowTaskScheduledEventAttributes": {"taskQueue": queue},
                 },
                 {
                     "eventId": "3",
@@ -329,9 +337,12 @@ def test_builders() -> None:
 
 
 def test_audit() -> None:
-    for shorthand in (False, True):
-        form = "shorthand" if shorthand else "proto"
-        audit = audit_history(CONTRACT, WID, _history(shorthand=shorthand))
+    for shorthand, server, form in (
+        (False, False, "proto"),
+        (True, False, "shorthand"),
+        (False, True, "real 1.24 server shape"),
+    ):
+        audit = audit_history(CONTRACT, WID, _history(shorthand=shorthand, server=server))
         check(
             "FTF-H027-P2-A",
             f"a builder-made history is content-free ({form})",
@@ -423,6 +434,41 @@ def test_audit() -> None:
         "shorthand non-JSON object",
         "input_payload_not_declared",
         lambda h: _attrs(h, 0).__setitem__("input", {"payloads": [{1, 2}]}),
+    )
+    srv = _history(server=True)
+    bad(
+        "server shape: two payloads in the bare list",
+        "input_payload_not_declared",
+        lambda h: _attrs(h, 0)["input"].append(_attrs(h, 0)["input"][0]),
+        srv,
+    )
+    bad(
+        "server shape: raw content in the bare list",
+        "input_payload_not_declared",
+        lambda h: _attrs(h, 0).__setitem__("input", [{"example": marker.value}]),
+        srv,
+    )
+    bad(
+        "server shape: empty bare list",
+        "input_payload_not_declared",
+        lambda h: _attrs(h, 0).__setitem__("input", []),
+        srv,
+    )
+    bad(
+        "a sticky task queue is not the declared queue",
+        "task_queue_undeclared",
+        lambda h: _attrs(h, 1).__setitem__(
+            "taskQueue", {"kind": "TASK_QUEUE_KIND_STICKY", "name": "data-prep"}
+        ),
+        srv,
+    )
+    bad(
+        "a normal queue with another name",
+        "task_queue_undeclared",
+        lambda h: _attrs(h, 0).__setitem__(
+            "taskQueue", {"kind": "TASK_QUEUE_KIND_NORMAL", "name": "other"}
+        ),
+        srv,
     )
     bad(
         "undeclared workflow type",
