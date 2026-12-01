@@ -38,8 +38,10 @@ Exclusivity, tenant isolation and the one-way lifecycle belong to the database (
 `workers/training/device_lease_binding.py`); this module sees the store only through the
 `LeaseStore` port, so it carries no SQL and does not import the API package. With no store
 configured every lease operation is `lease_store_not_configured`, never a fabricated lease.
-`estimate` is FTF-0806 and `get_cost` is FTF-0807; neither is declared here because neither is
-built (no placeholder).
+FTF-0806 adds `estimate(request)`: the machine is probed again (`validate_now`), and the pure
+`compute_estimation.estimate_compute` estimates the job on the selected real device with the dated
+rate profile; a BLOCKED machine gives a typed `BlockedEstimate`, never a guessed one.
+`get_cost` is FTF-0807 and is not declared here because it is not built (no placeholder).
 """
 
 from __future__ import annotations
@@ -51,6 +53,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from workers.training.compute_estimation import (
+    BlockedEstimate,
+    ComputeEstimate,
+    EstimateRequest,
+    estimate_compute,
+)
 from workers.training.nvidia_environment_validation import (
     PROBE_ORDER,
     BlockedEnvironment,
@@ -579,6 +587,22 @@ class LocalNvidiaProvider:
         if isinstance(result, SupportedNvidiaProfile):
             return _inventory(result)
         return _blocked(result)
+
+    async def estimate(self, request: EstimateRequest) -> ComputeEstimate | BlockedEstimate:
+        """Section 18 `estimate`: the job on one selected device of the real inventory (FTF-0806).
+        The machine is probed again here, so the device and its memory are never stale."""
+        return await asyncio.to_thread(self.estimate_now, request)
+
+    def estimate_now(self, request: EstimateRequest) -> ComputeEstimate | BlockedEstimate:
+        inventory = self.validate_now()
+        if isinstance(inventory, ProviderBlocked):
+            return BlockedEstimate(
+                provider="local_nvidia",
+                code=inventory.code,
+                detail=inventory.detail,
+                blocked_external=inventory.blocked_external,
+            )
+        return estimate_compute(inventory.devices, request)
 
     async def provision(self, request: ComputeRequest) -> ProvisionResult:
         """Section 18 `provision`: lease one qualified device with enough real free VRAM, or a
