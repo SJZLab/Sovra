@@ -1849,6 +1849,44 @@ def test_q_groups() -> None:
 # ============================================================================== R: responses
 
 
+def test_q_project_scope_is_the_projects_own() -> None:
+    """r2 L2 pre-review (1) PROJECT-SCOPE-UNPINNED: another project's scope in the SAME
+    organization, stored first, must never be used: the queue goes to this project's workspace."""
+    with env_of() as env:
+        own = env.sql(
+            "SELECT id, organization_id, project_id, argilla_workspace_id FROM argilla_review_scopes"
+        )[0]
+        other_ws = env.owner_client.ensure_workspace("sovra-otherproject0003")
+        env.sql("DELETE FROM argilla_review_scopes")
+        other_scope = uuid.uuid4()
+        env.sql(
+            "INSERT INTO argilla_review_scopes (id, organization_id, project_id, argilla_workspace_id) "
+            "VALUES (:i, :o, :p, :w)",
+            i=other_scope,
+            o=env.org,
+            p=uuid.uuid4(),
+            w=other_ws.id,
+        )
+        env.sql(
+            "INSERT INTO argilla_review_scopes (id, organization_id, project_id, argilla_workspace_id) "
+            "VALUES (:i, :o, :p, :w)",
+            i=own[0],
+            o=own[1],
+            p=own[2],
+            w=own[3],
+        )
+        queue = env.create()
+        check(
+            "Q20", "the queue is bound to its own project's scope", queue.scope_id == env.scope_id
+        )
+        dataset = env.server.datasets[queue.argilla_dataset_id]
+        check(
+            "Q20",
+            "the Argilla dataset lives in this project's workspace, never another project's",
+            dataset["workspace_id"] == env.workspace.id and dataset["workspace_id"] != other_ws.id,
+        )
+
+
 def ready_queue(env: Env) -> store.ReviewQueueRecord:
     return env.create()
 

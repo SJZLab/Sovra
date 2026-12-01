@@ -459,7 +459,7 @@ def section_migration(env: Any, migration_url: str) -> None:
     }
     check(
         "review_queues: composite foreign keys to the dataset lineage and the scope",
-        {"fk_review_queues_dataset_lineage", "fk_review_queues_org_scope"} <= fks,
+        {"fk_review_queues_dataset_lineage", "fk_review_queues_org_project_scope"} <= fks,
     )
 
 
@@ -1021,6 +1021,34 @@ def section_database_protections(world: World, built: dict[str, Any]) -> None:
         "SELECT id FROM review_items WHERE queue_id = :q ORDER BY batch_position LIMIT 1",
         q=queue.id,
     )[0][0]
+    # r2 L2 pre-review (1): a queue may only name ITS OWN project's scope, even in its own org.
+    other_scope = identity_store.ensure_review_scope(
+        env.factory,
+        organization_id=world.org,
+        project_id=env.world("scope-other").project_id,
+        component_binding_id=world._binding,
+        client=world.client,
+    )
+    unqueued = world.dataset("scope-fk", "training", rows_n(2, "fk"))
+    refused(
+        "a queue row naming another project's scope in the same organization",
+        ctx1,
+        "INSERT INTO review_queues (organization_id, project_id, dataset_id, dataset_name, "
+        "dataset_purpose, dataset_version, dataset_sha256, scope_id, argilla_dataset_name, "
+        "quality_report_id, quality_report_sha256, excluded_positions_sha256, "
+        "queue_snapshot_sha256, record_count, schema_version, created_by) VALUES (:o, :p, :d, "
+        ":n, 'training', :v, :h, :s, :an, :q, :h, :h, :h, 2, 'r006.p2.1', 'raw')",
+        "fk_review_queues_org_project_scope",
+        o=world.org,
+        p=world.project,
+        d=unqueued.id,
+        n=unqueued.name,
+        v=unqueued.version,
+        h=unqueued.verified_sha256,
+        s=other_scope.id,
+        an="sovra-rq-" + "a" * 24,
+        q=uuid.uuid4(),
+    )
     refused(
         "DELETE on review_queues",
         ctx1,

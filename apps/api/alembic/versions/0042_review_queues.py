@@ -155,6 +155,11 @@ def _sha_check(table: str, column: str) -> sa.CheckConstraint:
 
 
 def upgrade() -> None:
+    op.create_unique_constraint(
+        "uq_argilla_review_scopes_org_project_id",
+        "argilla_review_scopes",
+        ["organization_id", "project_id", "id"],
+    )
     op.create_table(
         "review_queues",
         _pk(),
@@ -200,11 +205,17 @@ def upgrade() -> None:
             ondelete="RESTRICT",
             name="fk_review_queues_dataset_lineage",
         ),
+        # (organization, PROJECT, scope): a queue can only ever name its own project's Argilla
+        # scope, never another project's in the same organization (r2 L2 pre-review finding 1).
         sa.ForeignKeyConstraint(
-            ["organization_id", "scope_id"],
-            ["argilla_review_scopes.organization_id", "argilla_review_scopes.id"],
+            ["organization_id", "project_id", "scope_id"],
+            [
+                "argilla_review_scopes.organization_id",
+                "argilla_review_scopes.project_id",
+                "argilla_review_scopes.id",
+            ],
             ondelete="RESTRICT",
-            name="fk_review_queues_org_scope",
+            name="fk_review_queues_org_project_scope",
         ),
         sa.UniqueConstraint("organization_id", "id", name="uq_review_queues_org_id"),
         sa.UniqueConstraint(
@@ -374,3 +385,6 @@ def downgrade() -> None:
     op.drop_table("review_responses")
     op.drop_table("review_items")
     op.drop_table("review_queues")
+    op.drop_constraint(
+        "uq_argilla_review_scopes_org_project_id", "argilla_review_scopes", type_="unique"
+    )
