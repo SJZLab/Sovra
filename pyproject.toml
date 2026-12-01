@@ -64,6 +64,14 @@ exclude = ["\\.venv/", "^tools/r1_handoff\\.py$", "^\\.claude/skills/ui-ux-pro-m
 
 [tool.uv]
 package = false
+# FTF-R003: resolve workers/training's optional `axolotl` extra in its own fork (see the note in
+# workers/training/pyproject.toml), so its pins never move the default environment.
+conflicts = [
+  [
+    { package = "sovra-worker-training", extra = "axolotl" },
+    { package = "sovra-worker-training", extra = "no-axolotl" },
+  ],
+]
 
 [build-system]
 requires = ["hatchling"]
