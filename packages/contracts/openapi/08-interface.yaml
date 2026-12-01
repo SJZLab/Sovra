@@ -97,6 +97,7 @@ x-provisioning-security:
     - network_policy_egress_missing
     - network_policy_ingress_missing
     - network_policy_egress_open
+    - network_policy_ingress_open
     - service_account_missing
     - service_account_token_automount
     - rbac_binding_grants_job_identity

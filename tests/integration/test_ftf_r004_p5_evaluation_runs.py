@@ -4,7 +4,7 @@
 """FTF-R004-P5 real proof: evaluation runs, case results and the engine-evidence view on a live
 PostgreSQL 16.
 
-Migration 0041 runs (upgrade head, downgrade -1, upgrade head). Everything below runs as the
+Migration 0041 runs (upgrade head, downgrade to 0040 by name, upgrade head). Everything below runs as the
 restricted `sovra_app` role unless it says "as the owner":
 
 - catalog: both tables ENABLE + FORCE row-level security, one `tenant_isolation` policy each,
@@ -377,16 +377,23 @@ def check_catalog(env: Env) -> None:
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
+    # Downgrade by name, not "-1": later migrations sit on top of 0041, and the round trip must
+    # still drop and restore the two evaluation tables (FTF-0603-F1 precedent).
+    for args in (
+        ["upgrade", "head"],
+        ["downgrade", "0040_training_experiments"],
+        ["upgrade", "head"],
+    ):
         done = _alembic(args, migration_url)
         check(
             f"alembic {' '.join(args)} runs cleanly\n{done.stdout}\n{done.stderr}",
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
+    history = _alembic(["history"], migration_url)
     check(
-        f"exactly one head, 0041 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0041_evaluation_runs", "(head)"],
+        f"exactly one head, with 0041 on its chain ({heads.stdout.strip()})",
+        heads.stdout.count("(head)") == 1 and "0041_evaluation_runs" in history.stdout,
     )
     if FAILURES:
         _finish()
