@@ -155,10 +155,6 @@ class ReviewerIdentityRecord:
     # means the revocation is still pending on the Argilla side (migration 0041).
     argilla_user_deleted_at: datetime | None = None
 
-    @property
-    def revocation_pending(self) -> bool:
-        return self.status == "revoked" and self.argilla_user_deleted_at is None
-
 
 def workspace_name_for(organization_id: uuid.UUID, project_id: uuid.UUID) -> str:
     """Deterministic, collision-free, content-free Argilla workspace name:

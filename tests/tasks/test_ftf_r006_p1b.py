@@ -1631,6 +1631,19 @@ def test_p2_membership_status_vocabulary() -> None:
         "[P2-U] the membership statuses are exactly active / removal_pending / revoked",
         store.MEMBERSHIP_STATUSES == ("active", "removal_pending", "revoked"),
     )
+    for variant in ("Active", " revoked", "removal_pending ", "REVOKED"):
+        check(
+            f"[P2-U] a case/whitespace variant {variant!r} is refused, never normalized",
+            raises(
+                ValueError,
+                store._set_membership_status,
+                None,
+                uuid.uuid4(),
+                uuid.uuid4(),
+                uuid.uuid4(),
+                variant,
+            ),
+        )
     check(
         "[P2-U] an unknown status is refused before any write",
         raises(
@@ -1642,6 +1655,83 @@ def test_p2_membership_status_vocabulary() -> None:
             uuid.uuid4(),
             "gone",
         ),
+    )
+
+
+def test_p2_migration_0041_shapes() -> None:
+    """Migration 0041 (FTF-R006-P2): removal_pending status, argilla_user_deleted_at, and the
+    terminal-state trigger that admits exactly one stamp on a revoked row; downgrade reverts."""
+    import importlib.util
+
+    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0041_argilla_revoke_completion.py"
+    spec = importlib.util.spec_from_file_location("migration_0041", path)
+    assert spec is not None and spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    check(
+        "[P2-M] 0041 revises 0040_training_experiments",
+        mod.down_revision == "0040_training_experiments",
+    )
+    rec = _Recorder()
+    mod.op = rec
+    mod.upgrade()
+    calls = rec.calls
+    sqls = [a[0] for n, a, _ in calls if n == "execute"]
+    checks = [(n, a) for n, a, _ in calls if n == "create_check_constraint"]
+    check(
+        "[P2-M] upgrade widens the membership status CHECK to removal_pending",
+        (
+            "create_check_constraint",
+            (
+                "ck_argilla_workspace_members_status",
+                "argilla_workspace_members",
+                "status IN ('active', 'removal_pending', 'revoked')",
+            ),
+        )
+        in checks,
+    )
+    check(
+        "[P2-M] upgrade adds argilla_user_deleted_at, only on a revoked identity",
+        any(n == "add_column" and a[0] == "argilla_reviewer_identities" for n, a, _ in calls)
+        and any(a[2] == "argilla_user_deleted_at IS NULL OR status = 'revoked'" for _, a in checks),
+    )
+    check(
+        "[P2-M] sovra_app may UPDATE only that one new column",
+        'GRANT UPDATE (argilla_user_deleted_at) ON argilla_reviewer_identities TO "sovra_app"'
+        in sqls,
+    )
+    trig = next((q for q in sqls if "CREATE OR REPLACE FUNCTION" in q), "")
+    check(
+        "[P2-M] the replaced trigger still refuses a revoked row except the one NULL -> time stamp",
+        "OLD.status = 'revoked'" in trig
+        and "OLD.argilla_user_deleted_at IS NULL AND NEW.argilla_user_deleted_at IS NOT NULL"
+        in trig
+        and "- 'argilla_user_deleted_at' - 'updated_at'" in trig
+        and "RAISE EXCEPTION" in trig,
+    )
+    down = _Recorder()
+    mod.op = down
+    mod.downgrade()
+    down_sqls = [a[0] for n, a, _ in down.calls if n == "execute"]
+    dtrig = next((q for q in down_sqls if "CREATE OR REPLACE FUNCTION" in q), "")
+    check(
+        "[P2-M] downgrade restores the strict trigger, revokes the grant, drops the column and CHECK",
+        "RAISE EXCEPTION" in dtrig
+        and "argilla_user_deleted_at" not in dtrig
+        and any(q.startswith("REVOKE UPDATE (argilla_user_deleted_at)") for q in down_sqls)
+        and any(
+            n == "drop_column" and a == ("argilla_reviewer_identities", "argilla_user_deleted_at")
+            for n, a, _ in down.calls
+        )
+        and (
+            "create_check_constraint",
+            (
+                "ck_argilla_workspace_members_status",
+                "argilla_workspace_members",
+                "status IN ('active', 'revoked')",
+            ),
+        )
+        in [(n, a) for n, a, _ in down.calls if n == "create_check_constraint"],
     )
 
 
