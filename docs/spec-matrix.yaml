@@ -9924,7 +9924,7 @@ FTF-0804:
   proving_symbol: ''
   proving_test: ''
 FTF-0805:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Provisioning security policies
   evidence_hash: 36d8ad45a820e6402497b19aa670c818d934d968
@@ -9934,10 +9934,11 @@ FTF-0805:
     FTF-0803, FTF-0902. PR #1145 (merge e2f6238f) and round 2 PR #1156 (merge 36d8ad45):
     admit_provisioning validates namespace, admission, network policy, service account and RBAC and
     pod security live on a real cluster, called by the worker entry provisioning-security admit.
-    Independent L2 review 2026-12-01 round 1: RETURNED (a role binding to the job identity written
-    as a User subject, an allow-all ingress rule and an all-pods egress peer were admitted). Round
-    2 is merged and back with the same reviewer. No clause needs a GPU.
-  proof_state: L1-PROVEN
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2: the three round-1 gaps (a
+    binding to the job identity written as a User subject, an allow-all ingress rule, an all-pods
+    egress peer) are refused and pinned by unit and kind-cluster cases. No clause needs a GPU.
+    Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: admit_provisioning
   proving_test: tests/tasks/test_ftf_0805.py
 FTF-0806:
