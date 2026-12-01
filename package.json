@@ -26,6 +26,7 @@
   },
   "pnpm": {
     "overrides": {
+      "cross-spawn": "7.1.2",
       "postcss": "8.5.23"
     }
   }
