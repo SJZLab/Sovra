@@ -31,6 +31,16 @@ Per case: `score` is 1 for `pass`, 0 for a scored failure (`model_fail`, `tool_f
 Cost, latency, token counts, the uncertainty method and the candidate freeze are not carried by a
 P4 run and stay NULL: nothing is invented.
 
+Case artifacts (FTF-0614-P1, Section 6.19 `raw_output_uri encrypted` / `tool_trace_uri`): a case
+may carry an `ArtifactReference` for its raw model output and for its tool trace -- the `s3://`
+reference and the sha256 of an object the evaluation worker already wrote (encrypted) under the
+organization's FTF-H003 key prefix, never the content. The store refuses (`invalid_evaluation_run`)
+a reference that is not exactly `s3://<bucket>/organizations/<this organization>/
+evaluation-case-artifacts/<this case>/<file>`, a digest that is not hex sha256, and any reference
+on a `not_run` case; migration 0045 enforces the same in the database. A reference is part of the
+case's `result_document` entry only when present, so runs recorded before 0045 keep their
+`result_sha256`.
+
 `result_sha256` is the sha256 of the canonical JSON (sorted keys, compact separators, ASCII) of
 `result_document(run, cases)`. It is not a signature (no key): every read recomputes it from the
 stored columns and case rows and refuses `evaluation_run_integrity_failed` instead of serving a
@@ -38,8 +48,12 @@ row that no longer matches it.
 
 `get_evaluation_engine_evidence` is the restricted engine-evidence view (Section 77.6). For a
 `final_qualification` row it returns identity, status and digests only -- never counts, the
-compatibility tuple or a case row -- whatever the caller's role (Section 30 final-test
-protection, enforced independently of vendor access).
+compatibility tuple, a case row or a case artifact reference -- whatever the caller's role
+(Section 30 final-test protection, enforced independently of vendor access). Case artifact
+references (raw output, tool trace) are served only to `ARTIFACT_READ_ROLES` (the roles that run
+evaluations or build the model: evaluator, ml_engineer, workspace_admin, organization_admin);
+for an approver or a viewer, or when no role is given, the case rows carry no reference and the
+view says `case_artifacts_restricted: true`.
 
 Every refusal is an `EvaluationRunError` whose text is its stable code only. A database error that
 is not the idempotency race propagates as itself (Law 17).
@@ -58,6 +72,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Final
 
+from packages.storage.tenant_policy import validate_object_key_belongs_to_tenant
 from sqlalchemy import DateTime, Integer, Numeric, String, select
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.exc import IntegrityError
@@ -76,11 +91,16 @@ from app.model_versions.model_version_schema import ModelVersion
 from app.projects.project_schema import Project
 
 __all__ = [
+    "ARTIFACT_KINDS",
+    "ARTIFACT_READ_ROLES",
+    "ARTIFACT_RESOURCE_TYPE",
+    "ARTIFACT_URI_PATTERN",
     "CATEGORIES",
     "PURPOSES",
     "RESULT_SCHEMA",
     "STORE_ERROR_CODES",
     "WRITER_ROLES",
+    "ArtifactReference",
     "CaseResultInput",
     "EvaluationCaseResult",
     "EvaluationRun",
@@ -123,6 +143,10 @@ _SUITE_PURPOSE: Final[Mapping[str, str]] = {
     "runtime_probe": "development",
 }
 WRITER_ROLES: Final = frozenset({"evaluator", "workspace_admin", "organization_admin"})
+# roles that may see where a case's raw output and tool trace are stored (Section 45)
+ARTIFACT_READ_ROLES: Final = frozenset(
+    {"evaluator", "ml_engineer", "workspace_admin", "organization_admin"}
+)
 RESULT_SCHEMA: Final = "sovra.evaluation_run.result.v1"
 _HEX64: Final = re.compile(r"[0-9a-f]{64}")
 _BRIDGE_RUN_ID: Final = re.compile(r"[\x21-\x7e]{1,128}")
@@ -130,6 +154,16 @@ _COMPAT_KEY: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _MAX_COMPAT_ENTRIES: Final = 32
 _MAX_COMPAT_VALUE: Final = 512
 _RESOURCE: Final = "evaluation_run"
+ARTIFACT_KINDS: Final = ("raw_output", "tool_trace")
+# the FTF-H003 `resource_type` segment of every case-artifact key (migration 0045 checks it too)
+ARTIFACT_RESOURCE_TYPE: Final = "evaluation-case-artifacts"
+_UUID_TEXT: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ARTIFACT_URI_PATTERN: Final = re.compile(
+    r"s3://(?P<bucket>[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/"
+    rf"(?P<key>organizations/(?P<organization>{_UUID_TEXT})/{ARTIFACT_RESOURCE_TYPE}/"
+    rf"(?P<case>{_UUID_TEXT})/[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})"
+)
+_MAX_ARTIFACT_URI: Final = 512
 _AUDIT_ACTION: Final = "evaluation_run.record"
 
 STORE_ERROR_CODES: Final[Mapping[str, int]] = {
@@ -172,9 +206,19 @@ class EvaluationRunActor:
 
 
 @dataclass(frozen=True)
+class ArtifactReference:
+    """Where one encrypted case artifact was written, and the sha256 of its plaintext."""
+
+    uri: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class CaseResultInput:
     case_id: uuid.UUID
     category: str
+    raw_output: ArtifactReference | None = None
+    tool_trace: ArtifactReference | None = None
 
 
 @dataclass(frozen=True)
@@ -249,6 +293,10 @@ class EvaluationCaseResult(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     inference_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    raw_output_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    raw_output_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tool_trace_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    tool_trace_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -305,8 +353,16 @@ def result_document(run: EvaluationRun, cases: Sequence[EvaluationCaseResult]) -
     }
 
 
-def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
+def _artifact_columns(case: EvaluationCaseResult) -> dict[str, str | None]:
     return {
+        f"{kind}_{part}": getattr(case, f"{kind}_{part}")
+        for kind in ARTIFACT_KINDS
+        for part in ("uri", "sha256")
+    }
+
+
+def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
+    document = {
         "case_id": str(case.case_id),
         "status": case.status,
         "score": case.score,
@@ -316,6 +372,10 @@ def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
         "output_tokens": case.output_tokens,
         "inference_cost": _text(case.inference_cost),
     }
+    # present only when set: a run recorded before migration 0045 keeps its result_sha256, and a
+    # reference added, removed or changed later no longer matches it
+    document.update({k: v for k, v in _artifact_columns(case).items() if v is not None})
+    return document
 
 
 def _by_case_id(document: Mapping[str, Any]) -> str:
@@ -363,17 +423,59 @@ def _compatibility(pairs: object) -> dict[str, str | None]:
     return out
 
 
-def _case_categories(cases: object) -> dict[uuid.UUID, str]:
+def _artifact(reference: object, case_id: uuid.UUID) -> tuple[str, str] | None:
+    """A case artifact reference as (uri, sha256), or None. Its shape and its case segment are
+    checked here; its organization segment is checked against the caller's tenant by
+    `_require_artifact_tenant`."""
+    if reference is None:
+        return None
+    if type(reference) is not ArtifactReference or not _is_hex64(reference.sha256):
+        raise _fail("invalid_evaluation_run")
+    uri = reference.uri
+    if type(uri) is not str or len(uri) > _MAX_ARTIFACT_URI:
+        raise _fail("invalid_evaluation_run")
+    match = ARTIFACT_URI_PATTERN.fullmatch(uri)
+    if match is None or match.group("case") != str(case_id):
+        raise _fail("invalid_evaluation_run")
+    return uri, reference.sha256
+
+
+_Artifacts = dict[str, tuple[str, str] | None]
+
+
+def _case_categories(
+    cases: object,
+) -> tuple[dict[uuid.UUID, str], dict[uuid.UUID, _Artifacts]]:
     if type(cases) is not tuple or not cases:
         raise _fail("invalid_evaluation_run")
     out: dict[uuid.UUID, str] = {}
+    artifacts: dict[uuid.UUID, _Artifacts] = {}
     for case in cases:
         if type(case) is not CaseResultInput or type(case.case_id) is not uuid.UUID:
             raise _fail("invalid_evaluation_run")
         if case.category not in _SCORE or case.case_id in out:
             raise _fail("invalid_evaluation_run")
+        refs = {kind: _artifact(getattr(case, kind), case.case_id) for kind in ARTIFACT_KINDS}
+        if case.category == "not_run" and any(ref is not None for ref in refs.values()):
+            raise _fail("invalid_evaluation_run")  # a case that never ran has no output
         out[case.case_id] = case.category
-    return out
+        artifacts[case.case_id] = refs
+    return out, artifacts
+
+
+def _require_artifact_tenant(
+    context: TenantContext, artifacts: Mapping[uuid.UUID, _Artifacts]
+) -> None:
+    """Every reference is under the caller's own organization prefix (FTF-H003 key policy)."""
+    for refs in artifacts.values():
+        for ref in refs.values():
+            if ref is None:
+                continue
+            match = ARTIFACT_URI_PATTERN.fullmatch(ref[0])
+            if match is None or not validate_object_key_belongs_to_tenant(
+                match.group("key"), context.organization_id
+            ):
+                raise _fail("invalid_evaluation_run")
 
 
 @dataclass(frozen=True)
@@ -381,6 +483,7 @@ class _Checked:
     purpose: str
     compatibility: dict[str, str | None]
     categories: dict[uuid.UUID, str]
+    artifacts: dict[uuid.UUID, _Artifacts]
     blocking_codes: list[str]
 
 
@@ -405,12 +508,12 @@ def _checked(record: object) -> tuple[EvaluationRunInput, _Checked]:
     if not _is_hex64(record.log_sha256):
         raise _fail("invalid_evaluation_run")
     compatibility = _compatibility(record.compatibility_tuple)
-    categories = _case_categories(record.cases)
+    categories, artifacts = _case_categories(record.cases)
     incomplete = any(_SCORE[category] is None for category in categories.values())
     blocking = [_INCOMPLETE_RUN] if incomplete else []
     if type(record.blocking_codes) is not tuple or list(record.blocking_codes) != blocking:
         raise _fail("invalid_evaluation_run")
-    return record, _Checked(record.purpose, compatibility, categories, blocking)
+    return record, _Checked(record.purpose, compatibility, categories, artifacts, blocking)
 
 
 # ------------------------------------------------------------------ server-side facts
@@ -530,6 +633,15 @@ def _replay_or_conflict(
 # ------------------------------------------------------------------ record
 
 
+def _artifact_fields(refs: _Artifacts) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for kind in ARTIFACT_KINDS:
+        ref = refs[kind]
+        out[f"{kind}_uri"] = None if ref is None else ref[0]
+        out[f"{kind}_sha256"] = None if ref is None else ref[1]
+    return out
+
+
 def record_evaluation_run(
     session: Session,
     context: TenantContext,
@@ -541,6 +653,7 @@ def record_evaluation_run(
     if actor.role not in WRITER_ROLES:
         raise _fail("actor_not_permitted")
     record, checked = _checked(record)
+    _require_artifact_tenant(context, checked.artifacts)
     _require_project(session, context, record.project_id)
     suite_sha256 = _locked_suite_sha256(session, context, record, checked.purpose)
     _require_target(session, context, record)
@@ -600,6 +713,7 @@ def record_evaluation_run(
             input_tokens=None,
             output_tokens=None,
             inference_cost=None,
+            **_artifact_fields(checked.artifacts[case_id]),
             created_at=now,
         )
         for case_id, category in sorted(checked.categories.items(), key=lambda item: str(item[0]))
@@ -667,8 +781,8 @@ def _iso(value: datetime | None) -> str | None:
     return None if value is None else value.astimezone(UTC).isoformat()
 
 
-def _case_view(case: EvaluationCaseResult) -> dict[str, Any]:
-    return {
+def _case_view(case: EvaluationCaseResult, *, with_artifacts: bool) -> dict[str, Any]:
+    view = {
         "case_id": str(case.case_id),
         "status": case.status,
         "score": case.score,
@@ -678,12 +792,18 @@ def _case_view(case: EvaluationCaseResult) -> dict[str, Any]:
         "output_tokens": case.output_tokens,
         "inference_cost": _text(case.inference_cost),
     }
+    if with_artifacts:
+        view.update(_artifact_columns(case))
+    return view
 
 
-def _full_view(run: EvaluationRun, cases: Sequence[EvaluationCaseResult]) -> dict[str, Any]:
+def _full_view(
+    run: EvaluationRun, cases: Sequence[EvaluationCaseResult], *, with_artifacts: bool
+) -> dict[str, Any]:
     return {
         **_identity(run),
         "final_test_restricted": False,
+        "case_artifacts_restricted": not with_artifacts,
         "model_version_id": _text(run.model_version_id),
         "baseline_catalog_entry_id": _text(run.baseline_catalog_entry_id),
         "bridge_run_id": run.bridge_run_id,
@@ -705,7 +825,9 @@ def _full_view(run: EvaluationRun, cases: Sequence[EvaluationCaseResult]) -> dic
         "latency_p99_ms": run.latency_p99_ms,
         "created_by": run.created_by,
         "created_at": _iso(run.created_at),
-        "cases": sorted((_case_view(case) for case in cases), key=_by_case_id),
+        "cases": sorted(
+            (_case_view(case, with_artifacts=with_artifacts) for case in cases), key=_by_case_id
+        ),
     }
 
 
@@ -714,10 +836,13 @@ def get_evaluation_engine_evidence(
     context: TenantContext,
     project_id: uuid.UUID,
     run_id: uuid.UUID,
+    *,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """The verified engine-evidence view of one run of the caller's own organization and project.
     A missing id, an id of another project and an id of another organization are the same
-    `not_found`. A final-qualification run shows identity, status and digests only."""
+    `not_found`. A final-qualification run shows identity, status and digests only. Case artifact
+    references are included only for a `role` in `ARTIFACT_READ_ROLES` (default: none)."""
     statement = select(EvaluationRun).where(
         EvaluationRun.organization_id == context.organization_id,
         EvaluationRun.project_id == project_id,
@@ -730,4 +855,5 @@ def get_evaluation_engine_evidence(
     _verified(run, cases)
     if _SEALED.get(run.purpose, False):
         return {**_identity(run), "final_test_restricted": True}
-    return _full_view(run, cases)
+    with_artifacts = role is not None and str(getattr(role, "value", role)) in ARTIFACT_READ_ROLES
+    return _full_view(run, cases, with_artifacts=with_artifacts)
