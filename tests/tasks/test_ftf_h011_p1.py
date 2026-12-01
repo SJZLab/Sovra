@@ -10,8 +10,9 @@ Criteria (each test names the clause it pins):
 
   TAP   `ImportMapping.row_observer`: additive, order-matched to events, a copy never the
         original, never set by `mapping_from_object`, no effect on `mapping_sha256`/equality
-  DISP  dispatch by verified content type; XLSX and anything unrecognised ->
-        `MappingPreviewUnavailableError`
+  DISP  dispatch by verified content type; anything unrecognised (legacy .xls included) ->
+        `MappingPreviewUnavailableError` (XLSX itself is dispatched since FTF-H011-P6; its
+        own tests are tests/tasks/test_ftf_h011_p6.py)
   MASK  masking: every value masked when not revealed, headers/keys never masked, nested
         structures, `reveal=True` returns the real values
   PAIR  every accepted/rejected row pairs with its own raw row, in order; a row that never
@@ -335,9 +336,10 @@ def test_tool_argument_validator_threaded_through_to_the_importer() -> None:
 # --- DISP ----------------------------------------------------------------------------------
 
 
-def test_dispatch_unavailable_for_xlsx_and_unknown() -> None:
+def test_dispatch_unavailable_for_unknown_content_types() -> None:
     for content_type in (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+        "APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET",
         "application/octet-stream",
         "",
     ):
@@ -3106,6 +3108,22 @@ def test_cp1256_semicolon_csv_arabic_header_on_record_three() -> None:
         "the probe reports the decoded Arabic headers",
         probe.headers == ("سؤال", "جواب", "سري"),
     )
+
+
+def test_p7_requalification_non_grouped_rows_carry_no_raw_rows() -> None:
+    """FTF-H011-P7 (Law 15): `MappingPreviewRow.raw_rows` is additive and set only for a grouped
+    mapping; every P1 preview row keeps `raw_rows` None (JSONL, CSV and a messages_json mapping)."""
+    jsonl = b'{"prompt": "p1", "completion": "c1"}\n{"prompt": "p2"}\n'
+    tabular = b"q,a\nhi,there\nx\n"
+    for label, result in (
+        ("jsonl", _preview(jsonl)),
+        ("csv", _preview(tabular, CSV_PROMPT_COMPLETION, verified_content_type="text/csv")),
+    ):
+        check(
+            "P7-REQ",
+            f"{label}: every row's raw_rows is None ({[r.raw_rows for r in result.rows]})",
+            len(result.rows) >= 2 and all(r.raw_rows is None for r in result.rows),
+        )
 
 
 def main() -> None:

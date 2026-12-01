@@ -12,9 +12,12 @@ the IMPORTER ORDER catalog rule allows `workers/data/import_common.py`): the tap
 row an event came from, in the same order the events themselves arrive, so this module pairs them
 one by one without re-parsing or re-implementing a single importer's own byte-level rules.
 
-XLSX is not dispatched here: Section 67.3's own values-only reading is FTF-0505 (FTF-H011-P6, "only
-after FTF-0505 is CERTIFIED"); a verified content type this module does not recognise -- XLSX
-included -- is `MappingPreviewUnavailableError` ("importer_unavailable"), never a silent fallback.
+XLSX (FTF-H011-P6, after FTF-0505 CERTIFIED) is dispatched through FTF-0505's own `xlsx_events`,
+the same way as the sibling importers: Section 67.3's values-only reading is that importer's, so a
+formula cell is shown as a rejected `formula_cell` row, never evaluated. `run_worksheet_probe` is
+the sheet picker's read (exact names, hidden sheets flagged) through FTF-0505's `list_worksheets`. A
+verified content type this module does not recognise is `MappingPreviewUnavailableError`
+("importer_unavailable"), never a silent fallback.
 
 Masking (Section 67.2 "sensitive values are masked unless the user has preview permission"):
 permission is an authorization decision this pure module cannot make (it has no identity, no DB),
@@ -57,10 +60,13 @@ from workers.data.import_common import (
     Row,
     RowRejection,
     Slot,
+    grouped_row_key,
     resolve_pointer,
 )
 from workers.data.json_importer import json_events
 from workers.data.jsonl_importer import jsonl_events
+from workers.data.ooxml_safety import XLSX_CONTENT_TYPE
+from workers.data.xlsx_importer import XLSX_CONTENT_TYPES, list_worksheets, xlsx_events
 
 __all__ = [
     "JSONL_PREVIEW_CONTENT_TYPES",
@@ -71,14 +77,16 @@ __all__ = [
     "MappingPreviewRow",
     "MappingPreviewUnavailableError",
     "ProbeResult",
+    "WorksheetProbeResult",
     "compute_tool_definitions_sha256",
     "run_mapping_preview",
     "run_mapping_probe",
+    "run_worksheet_probe",
 ]
 
 JSONL_PREVIEW_CONTENT_TYPES: Final = frozenset({"application/jsonl", "application/x-ndjson"})
 PREVIEW_CONTENT_TYPES: Final = JSONL_PREVIEW_CONTENT_TYPES | frozenset(
-    {"application/json", "text/csv"}
+    {"application/json", "text/csv", XLSX_CONTENT_TYPE}
 )
 
 # Section 67.3's own preview bound (max 20) and a short deadline: a preview is one bounded,
@@ -121,6 +129,11 @@ class MappingPreviewRow:
     not_mapped: tuple[object, ...]
     candidate: Mapping[str, object] | None
     comparison: tuple[ComparisonCell, ...]
+    # FTF-H011-P7 (additive): for a `grouped_multi_row` mapping, a group-level outcome (an
+    # accepted conversation, or a whole group quarantined) covers several source rows: every
+    # one of them, in source order, masked like `raw_row` (which is then the group's first
+    # row). None for every other row, so a non-grouped preview is unchanged.
+    raw_rows: tuple[Mapping[str, object] | tuple[object, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         if self.outcome == "accepted":
@@ -148,6 +161,16 @@ class MappingPreviewResult:
     tool_definitions_sha256: str
     source_schema_sha256: str | None
     preview_sha256: str
+
+
+@dataclass(frozen=True)
+class WorksheetProbeResult:
+    # Same Law 17 verdict convention as `ProbeResult`. `sheets` entries are
+    # `{"name", "state", "hidden"}` in workbook order; `name` is masked (like every
+    # other name read from the source's own data) when the caller may not reveal.
+    state: str  # "completed" | "failed" | "blocked"
+    failure_code: str | None
+    sheets: tuple[Mapping[str, object], ...]
 
 
 @dataclass(frozen=True)
@@ -293,6 +316,7 @@ _EVENTS_BY_CONTENT_TYPE: Final[dict[str, Callable[..., Iterator[PreviewEvent]]]]
     "application/x-ndjson": jsonl_events,
     "application/json": json_events,
     "text/csv": csv_events,
+    XLSX_CONTENT_TYPE: xlsx_events,
 }
 
 
@@ -307,7 +331,12 @@ def _top_level_slots(mapping: ImportMapping) -> tuple[Slot, ...]:
         mapping.system,
         mapping.messages_slot,
         mapping.group_key,
+        # FTF-H011-P7: a `grouped_multi_row` mapping's own columns (None for every other shape).
+        mapping.role_slot,
+        mapping.content_slot,
     ]
+    if mapping.group_rows is not None:
+        slots.extend((mapping.group_rows.group_key, mapping.group_rows.order_key))
     slots.extend(slot for _name, slot in mapping.metadata_slots)
     return tuple(slot for slot in slots if slot is not None)
 
@@ -356,9 +385,9 @@ def _read_top_level(slot: Slot, row: Row, headers: Sequence[str] | None) -> obje
     """A best-effort, read-only echo of `import_common._read_slot` for display only: this
     module never uses the result to build a record, only to show the user what one mapped slot
     of the raw row looked like next to its canonical value, so an approximation that cannot
-    resolve a `letters`-kind slot (spreadsheet column letters; XLSX is not dispatched by this
-    module, Section 67.3) falls back to "not found" rather than re-deriving that one additional
-    rule for a display-only path."""
+    resolve a `letters`-kind slot (spreadsheet column letters; the XLSX importer resolves its
+    own columns, Section 67.3) falls back to "not found" rather than re-deriving that one
+    additional rule for a display-only path."""
     if isinstance(row, Mapping):
         if slot.kind not in ("key", "header"):
             return _MISSING
@@ -376,7 +405,11 @@ def _read_top_level(slot: Slot, row: Row, headers: Sequence[str] | None) -> obje
 
 
 def _comparison_cells(
-    mapping: ImportMapping, row: Row, headers: Sequence[str] | None, candidate: Mapping[str, object]
+    mapping: ImportMapping,
+    row: Row,
+    headers: Sequence[str] | None,
+    candidate: Mapping[str, object],
+    group_size: int = 1,
 ) -> tuple[ComparisonCell, ...]:
     content = candidate["content"]
     assert isinstance(content, dict)
@@ -420,6 +453,9 @@ def _comparison_cells(
         cell("system", mapping.system, message_content("system"))
         cell("prompt", mapping.prompt, message_content("user"))
         cell("completion", mapping.completion, message_content("assistant"))
+    elif mapping.group_rows is not None:
+        # FTF-H011-P7: one message per source row; the group's row count beside its messages.
+        cells.append(ComparisonCell("messages", "rows", "list", group_size == len(messages)))
     elif mapping.messages_slot is not None:
         raw = _read_top_level(mapping.messages_slot, row, headers)
         raw_type = _type_name(raw) if raw is not _MISSING else "missing"
@@ -470,6 +506,10 @@ def _raw_message_roles(
     resolution failure that raises instead (a non-pair tuple `dict()` cannot build, for one) is
     caught the same way. There is deliberately no second, separate early-exit for each of those
     cases -- one that can only ever reach the same `return ()` this one already would."""
+    if mapping.role_slot is not None:
+        # FTF-H011-P7: a `grouped_multi_row` row carries its one raw role in its own column.
+        value = _read_top_level(mapping.role_slot, row, headers)
+        return (value,) if type(value) is str else ()
     keys = mapping.message_keys
     if keys is None:
         return ()
@@ -490,6 +530,15 @@ def _raw_message_roles(
         for element in array
         if isinstance(element, dict) and isinstance(element.get(keys.role_key), str)
     )
+
+
+def _close_stream(stream: object) -> None:
+    """Closes an event stream that holds a resource (the XLSX stream's anonymous spool file)
+    the moment the preview stops reading, instead of leaving it to garbage collection. The
+    row-streaming importers hold nothing and have no `close`."""
+    close = getattr(stream, "close", None)
+    if callable(close):
+        close()
 
 
 def _drain_and_verify(reader: ChunkReader) -> ImportAborted | None:
@@ -565,6 +614,8 @@ def run_mapping_probe(
                 raw_rows.append(_present_row(row, row_headers, reveal))
     except ImportAborted as exc:
         aborted = exc
+    finally:
+        _close_stream(stream)
     if aborted is None:
         aborted = _drain_and_verify(reader)
     state = aborted.state if aborted is not None else "completed"
@@ -574,6 +625,46 @@ def run_mapping_probe(
         None if headers is None else (tuple(headers) if reveal else _mask_names(tuple(headers)))
     )
     return ProbeResult(state, failure_code, masked_headers, tuple(raw_rows), complete)
+
+
+def run_worksheet_probe(
+    reader: ChunkReader,
+    *,
+    verified_content_type: str,
+    dataset_sha256: str,
+    reveal: bool,
+    limits: ImportLimits = PREVIEW_LIMITS,
+) -> WorksheetProbeResult:
+    """The worksheets of an XLSX source, for the wizard's sheet picker: every sheet the
+    workbook names, in workbook order, exactly as stored, with hidden and veryHidden sheets
+    flagged (`hidden: True`) so a person never maps a sheet they did not know was there. Goes
+    through FTF-0505's `list_worksheets`, so a workbook the importer refuses (macros, external
+    links, an archive bomb, duplicate sheet names, a non-zip) is the same failure code here and
+    no sheet is listed; a changed object or storage outage is the verdict `state`/
+    `failure_code`, never an exception (Law 17). A content type other than XLSX has no
+    worksheets: `MappingPreviewUnavailableError`, as for any unrecognised type. Sheet names are
+    read from the source's own data, so they are masked like headers when `reveal` is False;
+    the `hidden` flag and `state` are schema and stay."""
+    # The importer's own gate (`XLSX_CONTENT_TYPES`): exact membership, a str only.
+    if type(verified_content_type) is not str or verified_content_type not in XLSX_CONTENT_TYPES:
+        raise MappingPreviewUnavailableError(verified_content_type)
+    listing = list_worksheets(
+        reader,
+        verified_content_type=verified_content_type,
+        dataset_sha256=dataset_sha256,
+        limits=limits,
+    )
+    sheets: tuple[Mapping[str, object], ...] = tuple(
+        {
+            "name": sheet.name if reveal else _mask_marker(sheet.name),
+            # FTF-H011-P7 (WS-STATE-LEAK): `state` is the workbook's own attribute text, so only
+            # the three OOXML values pass; any other text is source data and is never echoed.
+            "state": sheet.state if sheet.state in SHEET_STATES else "hidden",
+            "hidden": sheet.hidden,
+        }
+        for sheet in listing.sheets
+    )
+    return WorksheetProbeResult(listing.state, listing.failure_code, sheets)
 
 
 def _present_row(
@@ -592,6 +683,50 @@ def _present_row(
     masked = _mask_named_row(row, headers)
     assert masked is not None
     return masked
+
+
+# FTF-H011-P7: how the CSV importer's grouped path (FTF-H011-P5) emits events. A group-level
+# outcome -- an assembled conversation, or a whole group quarantined -- is one of these codes (or an
+# `AcceptedRecord`); a row that never reached `apply_mapping` (so the tap never saw it) is one of
+# the untapped codes; every other rejection is the row the tap saw last.
+GROUP_LEVEL_CODES: Final = frozenset(
+    {"incomplete_group", "group_metadata_conflict", "record_too_large", "canonical_schema_invalid"}
+)
+# The OOXML `ST_SheetState` values a worksheet listing may show (FTF-H011-P7).
+SHEET_STATES: Final = frozenset({"visible", "hidden", "veryHidden"})
+GROUPED_UNTAPPED_CODES: Final = frozenset({"column_count_mismatch", "nul_character"})
+
+
+def _grouped_pairing(
+    mapping: ImportMapping,
+    event: object,
+    captured: list[tuple[Row, Sequence[str] | None]],
+) -> tuple[Row | None, Sequence[str] | None, list[tuple[Row, Sequence[str] | None]] | None]:
+    """The raw row(s) one event of a `grouped_multi_row` preview covers. `captured` holds, in
+    source order, every row the tap saw that no event has claimed yet: the rows of the group still
+    open, and possibly the row being read. Rows of one group are contiguous and a group closes
+    before the next row's own rejection is emitted, so a group-level event claims the leading run
+    of rows sharing the first row's group key, and a row-level rejection claims the last row seen.
+    Returns `(first row, its headers, every row of the group)` for a group-level event, `(row,
+    headers, None)` for a row-level one, and nothing for a row the tap never saw."""
+    if isinstance(event, AcceptedRecord) or (
+        isinstance(event, RowRejection) and event.code in GROUP_LEVEL_CODES
+    ):
+        if not captured:
+            return None, None, []
+        key = grouped_row_key(mapping, *captured[0])
+        size = 1
+        while size < len(captured) and grouped_row_key(mapping, *captured[size]) == key:
+            size += 1
+        group = captured[:size]
+        del captured[:size]
+        return group[0][0], group[0][1], group
+    if isinstance(event, RowRejection) and event.code in GROUPED_UNTAPPED_CODES:
+        return None, None, None
+    if not captured:
+        return None, None, None
+    row, headers = captured.pop()
+    return row, headers, None
 
 
 def run_mapping_preview(
@@ -655,18 +790,34 @@ def run_mapping_preview(
                 truncated = True
                 break
             locator_index += 1
-            row, row_headers = captured.pop() if captured else (None, None)
-            captured.clear()
+            group: list[tuple[Row, Sequence[str] | None]] | None = None
+            if mapping.group_rows is None:
+                row, row_headers = captured.pop() if captured else (None, None)
+                captured.clear()
+            else:
+                row, row_headers, group = _grouped_pairing(mapping, event, captured)
             counts["seen"] += 1
             masked_row = _present_row(row, row_headers, reveal) if row is not None else None
+            raw_rows = (
+                None
+                if group is None
+                else tuple(_present_row(member, names, reveal) for member, names in group)
+            )
             not_mapped_real = _not_mapped(mapping, row, row_headers) if row is not None else ()
             not_mapped = not_mapped_real if reveal else _mask_names(not_mapped_real)
-            if row is not None:
-                role_values.update(_raw_message_roles(mapping, row, row_headers))
+            for member, names in group if group is not None else ((row, row_headers),):
+                if member is not None:
+                    role_values.update(_raw_message_roles(mapping, member, names))
             if isinstance(event, AcceptedRecord):
                 counts["accepted"] += 1
                 comparison = (
-                    _comparison_cells(mapping, row, row_headers, event.candidate)
+                    _comparison_cells(
+                        mapping,
+                        row,
+                        row_headers,
+                        event.candidate,
+                        len(group) if group is not None else 1,
+                    )
                     if row is not None
                     else ()
                 )
@@ -686,6 +837,7 @@ def run_mapping_preview(
                         # `normalized_sha256` values.
                         candidate=event.candidate,
                         comparison=comparison,
+                        raw_rows=raw_rows,
                     )
                 )
             else:
@@ -702,10 +854,13 @@ def run_mapping_preview(
                         not_mapped=not_mapped,
                         candidate=None,
                         comparison=(),
+                        raw_rows=raw_rows,
                     )
                 )
     except ImportAborted as exc:
         aborted = exc
+    finally:
+        _close_stream(stream)
     if aborted is None:
         aborted = _drain_and_verify(reader)
     state = aborted.state if aborted is not None else "completed"

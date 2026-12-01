@@ -66,6 +66,7 @@ from workers.data.dataset_mapping_review import (  # noqa: E402
     MappingPreviewResult,
     MappingPreviewRow,
     ProbeResult,
+    WorksheetProbeResult,
 )
 
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
@@ -79,6 +80,7 @@ from app.datasets.dataset_object_source import DatasetSourceInconsistentError  #
 from app.db.tenant_context import TenantContext  # noqa: E402
 
 FAILURES: list[str] = []
+XLSX_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 HERE = Path(__file__).resolve().parent
 ROUTES_PATH = ROOT / "apps" / "api" / "app" / "datasets" / "dataset_mapping_routes.py"
 REQUEST_STORE_PATH = ROOT / "apps" / "api" / "app" / "datasets" / "dataset_mapping_request_store.py"
@@ -186,6 +188,10 @@ class HttpWorld:
         self.probe_calls: list[dict[str, Any]] = []
         self.probe_error: BaseException | None = None
         self.probe_state: tuple[str, str | None] = ("completed", None)
+        # FTF-H011-P7: the worksheet listing fake
+        self.sheets_calls: list[dict[str, Any]] = []
+        self.sheets_error: BaseException | None = None
+        self.sheets_state: tuple[str, str | None] = ("completed", None)
         self.storage_configured = True
         self.preview_rows: tuple[MappingPreviewRow, ...] = ()
         self.saved: list[tuple[Any, str, Any]] = []
@@ -232,6 +238,24 @@ class HttpWorld:
             headers = (marker, marker)
             rows = ({"masked": True, "chars": 5},)
         return ProbeResult(state, failure, headers, rows, state == "completed")
+
+    def fake_sheets(self, session: Session, context: Any, **kwargs: Any) -> WorksheetProbeResult:
+        self.authorize_dataset(session, context, **kwargs)
+        self.sheets_calls.append(kwargs)
+        if self.sheets_error is not None:
+            raise self.sheets_error
+        state, failure = self.sheets_state
+        if state != "completed":
+            return WorksheetProbeResult(state, failure, ())
+        names = ("الورقة", "Hidden") if kwargs["reveal"] else ({"masked": True, "chars": 6},) * 2
+        return WorksheetProbeResult(
+            state,
+            failure,
+            (
+                {"name": names[0], "state": "visible", "hidden": False},
+                {"name": names[1], "state": "veryHidden", "hidden": True},
+            ),
+        )
 
     def fake_connection(
         self, session: Session, context: Any, project_id: uuid.UUID, connection_id: uuid.UUID
@@ -308,6 +332,7 @@ def http_world(routes_mod: ModuleType = real_routes) -> Iterator[tuple[HttpWorld
         (store, "authorize_dataset_source_purpose", world.authorize),
         (store, "preview_dataset_mapping", world.fake_preview),
         (store, "probe_dataset_source", world.fake_probe),
+        (store, "list_dataset_worksheets", world.fake_sheets),
         (store, "get_dataset_source_connection", world.fake_connection),
         (routes_mod, "tenant_scoped_session_for", world.session_cm),
     ]
@@ -329,6 +354,7 @@ def http_world(routes_mod: ModuleType = real_routes) -> Iterator[tuple[HttpWorld
             "reject_dataset_mapping",
             "review_preview",
             "review_probe",
+            "review_worksheets",
         )
     ]
     originals = [(mod, name, getattr(mod, name)) for mod, name, _ in patches]
@@ -593,6 +619,116 @@ def part_r_access() -> None:
             )
 
 
+def part_r_worksheets() -> None:
+    """FTF-H011-P7: `POST .../mapping-worksheets` (the XLSX sheet picker's listing)."""
+    with http_world() as (w, base):
+        conn = w.connection("all", ALL_PURPOSES, "internal")
+        secret = w.connection("secret", ALL_PURPOSES, "confidential")
+        book = w.dataset("book", "training", conn, content_type=XLSX_CT)
+        hidden_book = w.dataset("hbook", "training", secret, content_type=XLSX_CT)
+        lines = w.dataset("lines", "training", conn)
+        url = f"{BASE_DS}/{book.id}/mapping-worksheets"
+        before = w.snapshot()
+        got = call(base, "POST", url, "admin", {})
+        check(
+            "P7-SHEETS",
+            f"an admin lists the worksheets in workbook order, hidden flagged (got {got})",
+            got
+            == (
+                200,
+                {
+                    "state": "completed",
+                    "failure_code": None,
+                    "masked": False,
+                    "sheets": [
+                        {"name": "الورقة", "state": "visible", "hidden": False},
+                        {"name": "Hidden", "state": "veryHidden", "hidden": True},
+                    ],
+                },
+            ),
+        )
+        event = w.audit.events[-1] if w.audit.events else {}
+        check(
+            "P7-SHEETS",
+            f"one content-free audit event (got {event.get('action')}, {event.get('details')})",
+            event.get("action") == "dataset_mapping.worksheets_probed"
+            and event.get("details", {}).get("sheets") == 2
+            and event.get("details", {}).get("masked") is False
+            and "الورقة" not in json.dumps(event.get("details"), ensure_ascii=False)
+            and w.snapshot()[:2] == before[:2],
+        )
+        got = call(base, "POST", f"{BASE_DS}/{hidden_book.id}/mapping-worksheets", "ml", {})
+        check(
+            "P7-SHEETS",
+            f"an ml_engineer on a confidential connection sees masked names (got {got})",
+            got[0] == 200
+            and got[1]["masked"] is True
+            and all(sheet["name"] == {"masked": True, "chars": 6} for sheet in got[1]["sheets"])
+            and "الورقة" not in json.dumps(got[1], ensure_ascii=False),
+        )
+        calls = len(w.sheets_calls)
+        got = call(base, "POST", f"{BASE_DS}/{lines.id}/mapping-worksheets", "admin", {})
+        check(
+            "P7-SHEETS",
+            f"a JSONL dataset is 409 importer_unavailable before any byte is read (got {got})",
+            got == (409, {"detail": "importer_unavailable"}) and len(w.sheets_calls) == calls,
+        )
+        for body, label in (({"x": 1}, "an unknown field"), ([], "a list")):
+            got = call(base, "POST", url, "admin", body)
+            check(
+                "P7-SHEETS",
+                f"{label} is 400 invalid_body (got {got})",
+                got == (400, {"detail": "invalid_body"}),
+            )
+        for who in ("viewer", "evaluator", "approver", "stranger"):
+            check("P7-SHEETS", f"{who} is 403", call(base, "POST", url, who, {})[0] == 403)
+        check("P7-SHEETS", "no principal is 401", call(base, "POST", url, None, {})[0] == 401)
+        missing = f"{BASE_DS}/{uuid.uuid4()}/mapping-worksheets"
+        check(
+            "P7-SHEETS",
+            "a missing dataset is 404 not_found",
+            call(base, "POST", missing, "admin", {}) == (404, {"detail": "not_found"}),
+        )
+        w.sheets_state = ("failed", "xlsx_malformed")
+        got = call(base, "POST", url, "admin", {})
+        check(
+            "P7-SHEETS",
+            f"a workbook the importer refuses is a failed verdict with its code (got {got})",
+            got
+            == (
+                200,
+                {
+                    "state": "failed",
+                    "failure_code": "xlsx_malformed",
+                    "masked": False,
+                    "sheets": [],
+                },
+            ),
+        )
+        w.sheets_state = ("blocked", "source_unavailable")
+        got = call(base, "POST", url, "admin", {})
+        check(
+            "P7-SHEETS",
+            f"an outage is 503 storage_unavailable, never a result (got {got})",
+            got == (503, {"detail": "storage_unavailable"}),
+        )
+        w.sheets_state = ("failed", "source_changed")
+        got = call(base, "POST", url, "admin", {})
+        check(
+            "P7-SHEETS",
+            f"a changed object is 409 source_changed (got {got})",
+            got == (409, {"detail": "source_changed"}),
+        )
+        w.sheets_state = ("completed", None)
+        w.storage_configured = False
+        got = call(base, "POST", url, "admin", {})
+        check(
+            "P7-SHEETS",
+            f"no storage configured is 503 storage_not_configured (got {got})",
+            got == (503, {"detail": "storage_not_configured"}),
+        )
+
+
 def part_r_validation() -> None:
     with http_world() as (w, base):
         conn, ds = seeded(w)
@@ -640,7 +776,8 @@ def part_r_validation() -> None:
                 )
         for label, body in (
             ("array of options", []),
-            ("unknown option block", {"xlsx": {}}),
+            # FTF-H011-P6 made `xlsx` a probe block; the unknown-block row keeps its meaning.
+            ("unknown option block", {"parquet": {}}),
             ("unknown key", {"mapping": MSG}),
         ):
             got = call(base, "POST", f"{BASE_DS}/{ds.id}/mapping-probe", "admin", body)
@@ -1704,6 +1841,13 @@ def part_r_review() -> None:
                 "a bad container pointer",
                 {"json": {"container": "no-slash", "ignored_top_level_keys": []}},
             ),
+            # FTF-H011-P6: the xlsx block is parsed by the same certified grammar
+            ("an empty xlsx block", {"xlsx": {}}),
+            ("an xlsx block without a header row", {"xlsx": {"sheet_name": "Data"}}),
+            (
+                "an xlsx block with an extra key",
+                {"xlsx": {"sheet_name": "Data", "header_row": 0, "x": 1}},
+            ),
         ):
             got = call(base, "POST", f"{BASE_DS}/{ds.id}/mapping-probe", "admin", body)
             check(
@@ -1711,6 +1855,17 @@ def part_r_review() -> None:
                 f"probe with {label} is 400 mapping_invalid (got {got[0]} {code(got)})",
                 got == (400, {"detail": "mapping_invalid"}),
             )
+        before_calls = len(w.probe_calls)
+        xlsx_block = {"xlsx": {"sheet_name": "الورقة", "header_row": 2}}
+        got = call(base, "POST", f"{BASE_DS}/{ds.id}/mapping-probe", "admin", xlsx_block)
+        sent = w.probe_calls[before_calls:]
+        check(
+            "R-BODY-XLSX",
+            f"a valid xlsx block is accepted and reaches the probe with the block (got {got[0]})",
+            got[0] == 200
+            and len(sent) == 1
+            and sent[0]["probe_mapping"].document.get("xlsx") == xlsx_block["xlsx"],
+        )
         w.probe_state = ("failed", "limit_exceeded")
         status, failed = call(base, "POST", f"{BASE_DS}/{ds.id}/mapping-probe", "admin", {})
         check(
@@ -1903,7 +2058,8 @@ def part_r_review() -> None:
                 "tool_id_unmapped",
             ),
             ("an invalid grammar", {"shape": "nope"}, 400, "mapping_invalid"),
-            ("an unsupported shape", {"shape": "grouped_multi_row"}, 400, "mapping_unsupported"),
+            # FTF-H011-P7: `grouped_multi_row` is supported now; `grouped_rows` stays unsupported.
+            ("an unsupported shape", {"shape": "grouped_rows"}, 400, "mapping_unsupported"),
         ):
             before = w.snapshot()
             got = call(
@@ -2200,6 +2356,7 @@ def part_u() -> None:
                     "raw_row": ["a", "b"],
                     "not_mapped": ["c"],
                     "candidate": {"k": "v"},
+                    "raw_rows": None,
                     "comparison": [
                         {
                             "slot": "messages[0].role",
@@ -2689,7 +2846,7 @@ def part_s_store_reads() -> None:
             ("a list", []),
             ("None", None),
             ("a string", "csv"),
-            ("an unknown block", {"xlsx": {}}),
+            ("an unknown block", {"parquet": {}}),
             ("a mapping key", {"shape": "messages"}),
         ):
             got = p2.code_of(
@@ -3330,6 +3487,106 @@ def mapping_variants() -> Iterator[tuple[str, Any]]:
             f"json ignored={str(ignored)[:30]!r}",
             {**prompt, "json": {**json_ok, "ignored_top_level_keys": ignored}},
         )
+    # FTF-H011-P7: the `grouped_multi_row` shape and `label_enum_map` join the contract.
+    grouped: dict[str, Any] = {
+        "shape": "grouped_multi_row",
+        "group_rows": {
+            "group_key": {"header": "g"},
+            "order_key": {"index": 1},
+            "order_type": "int",
+        },
+        "role": {"header": "r"},
+        "content": {"letters": "D"},
+        "role_map": {"u": "user", "a": "assistant"},
+    }
+    yield "grouped: valid", copy.deepcopy(grouped)
+    for key in grouped:
+        yield f"grouped: without {key}", {k: v for k, v in grouped.items() if k != key}
+    for key, value in (
+        ("csv", csv_ok),
+        ("xlsx", xlsx_ok),
+        ("json", json_ok),
+        ("metadata", {"language": {"header": "l"}}),
+        ("group_key", {"key": "g"}),
+        ("system", {"key": "s"}),
+        ("prompt", {"key": "p"}),
+        ("messages_pointer", "/m"),
+        ("role_key", "role"),
+        ("on_unmapped_message_keys", "reject"),
+        ("extra", 1),
+    ):
+        yield f"grouped: with {key}", {**grouped, key: value}
+    for order_type in ("int", "rfc3339", "Int", "", "date", None, 1):
+        yield (
+            f"grouped order_type={order_type!r}",
+            {**grouped, "group_rows": {**grouped["group_rows"], "order_type": order_type}},
+        )
+    for part in ("group_key", "order_key", "order_type"):
+        yield (
+            f"grouped group_rows without {part}",
+            {
+                **grouped,
+                "group_rows": {k: v for k, v in grouped["group_rows"].items() if k != part},
+            },
+        )
+    yield (
+        "grouped group_rows: extra key",
+        {**grouped, "group_rows": {**grouped["group_rows"], "extra": 1}},
+    )
+    for value in slots:
+        for part in ("group_key", "order_key"):
+            yield (
+                f"grouped {part}={value!r}",
+                {**grouped, "group_rows": {**grouped["group_rows"], part: value}},
+            )
+        yield f"grouped role={value!r}", {**grouped, "role": value}
+    for role_map in roles:
+        yield f"grouped role_map={str(role_map)[:40]!r}", {**grouped, "role_map": role_map}
+    for junk_value in junk:
+        yield f"grouped group_rows={junk_value!r}", {**grouped, "group_rows": junk_value}
+    # label maps: each generated label map names only fields its document maps in `metadata`
+    # (the one cross-field rule the contract states in prose; a label map for an unmapped field
+    # is refused by the parser and not generated here).
+    both = {"language": {"header": "l"}, "task_category": {"header": "t"}}
+    label_bases = {
+        "prompt": {**prompt, "metadata": both},
+        "messages": {**messages, "metadata": both},
+        "grouped": {**grouped, "metadata": both},
+    }
+    tables: list[Any] = [
+        {"Arabic": "ar"},
+        {"x" * 256: "y" * 256},
+        {"x" * 257: "y"},
+        {"a": "x" * 257},
+        {"": "ar"},
+        {"a": ""},
+        {"a": 1},
+        {"a": None},
+        {f"k{i}": "v" for i in range(64)},
+        {f"k{i}": "v" for i in range(65)},
+        {},
+        [],
+        "ar",
+        None,
+    ]
+    for label, base_doc in label_bases.items():
+        for table in tables:
+            yield (
+                f"{label} label_enum_map.language={str(table)[:30]!r}",
+                {**base_doc, "label_enum_map": {"language": table}},
+            )
+        yield (
+            f"{label} label_enum_map: both fields",
+            {
+                **base_doc,
+                "label_enum_map": {"language": {"ar": "ar"}, "task_category": {"qa": "qa"}},
+            },
+        )
+        for bad in ({}, {"consent": {"y": "yes"}}, {"quality_label": {"g": "good"}}, [], "x"):
+            yield (
+                f"{label} label_enum_map={str(bad)[:30]!r}",
+                {**base_doc, "label_enum_map": bad},
+            )
 
 
 def part_c() -> None:
@@ -3346,6 +3603,14 @@ def part_c() -> None:
             "/mapping-probe",
             "post",
             "probeDatasetMapping",
+            False,
+            {"200", "400", "401", "403", "404", "409", "413", "503"},
+        ),
+        # FTF-H011-P7 (additive): the XLSX sheet picker's listing.
+        (
+            "/mapping-worksheets",
+            "post",
+            "listDatasetMappingWorksheets",
             False,
             {"200", "400", "401", "403", "404", "409", "413", "503"},
         ),
@@ -3384,7 +3649,7 @@ def part_c() -> None:
     wanted = {base + suffix for suffix, *_ in ops}
     check(
         "C-PATHS",
-        f"the contract declares exactly the seven mapping paths: {sorted(ours ^ wanted)}",
+        f"the contract declares exactly the eight mapping paths: {sorted(ours ^ wanted)}",
         ours == wanted,
     )
     for suffix, method, operation_id, needs_key, statuses in ops:
@@ -3476,13 +3741,11 @@ def part_c() -> None:
     }
     del by_op
     documented = {
-        ("POST", "/mapping-probe"): ops[0][4],
-        ("POST", "/mapping-preview"): ops[1][4],
-        ("GET", "/mappings"): ops[2][4],
-        ("POST", "/mappings"): ops[3][4],
-        ("GET", "/mappings/{}"): ops[4][4],
-        ("POST", "/mappings/{}/approve"): ops[5][4],
-        ("POST", "/mappings/{}/reject"): ops[6][4],
+        # by path and method (FTF-H011-P7 inserted `/mapping-worksheets` into `ops`)
+        **{
+            (method.upper(), suffix.replace("{mapping_id}", "{}")): statuses
+            for suffix, method, _op, _key, statuses in ops
+        },
     }
     seen: dict[tuple[str, str], set[str]] = {}
     for method, norm, status, _body, _sent in LIVE:
@@ -3670,6 +3933,7 @@ def part_r_tenant() -> None:
         w.tenant_error = True
         routes: list[tuple[str, str, Any, str | None]] = [
             ("POST", "/mapping-probe", {}, None),
+            ("POST", "/mapping-worksheets", {}, None),  # FTF-H011-P7
             ("POST", "/mapping-preview", {"mapping": MSG}, None),
             ("POST", "/mappings", {"mapping": MSG}, "tenant-key-0001"),
             ("GET", "/mappings", None, None),
@@ -4138,6 +4402,7 @@ def part_r_actor() -> None:
             label = who[:12]
             for path, body, key in (
                 ("/mapping-probe", {"csv": {"encoding": "utf-8"}}, None),
+                ("/mapping-worksheets", {}, None),  # FTF-H011-P7
                 ("/mapping-preview", {"mapping": MSG}, None),
                 ("/mappings", {"mapping": MSG}, "actor-key-00001"),
                 (f"/mappings/{mid}/approve", approve_body(mapping), "actor-key-00002"),
@@ -4504,8 +4769,27 @@ def part_u2() -> None:
                     role="workspace_admin",
                     storage=w.storage,
                 )
+                xlsx_ds = w.dataset("xlsx", "training", conn, content_type=XLSX_CT)
+                store.review_probe(
+                    w.session,
+                    w.ctx,
+                    project_id=PROJECT,
+                    dataset_id=xlsx_ds.id,
+                    format_options={"xlsx": {"sheet_name": "Data", "header_row": 0}},
+                    role="workspace_admin",
+                    storage=w.storage,
+                )
             finally:
                 store.probe_dataset_source = orig_probe
+            xlsx_seen, seen = seen[3:], seen[:3]
+            check(
+                "S-PROBE-XLSX",
+                "an XLSX dataset is probed by column index 0 with the caller's xlsx block",
+                len(xlsx_seen) == 1
+                and (xlsx_seen[0].prompt.kind, xlsx_seen[0].prompt.value) == ("index", 0)
+                and (xlsx_seen[0].completion.kind, xlsx_seen[0].completion.value) == ("index", 0)
+                and xlsx_seen[0].document.get("xlsx") == {"sheet_name": "Data", "header_row": 0},
+            )
             check(
                 "S-PROBE",
                 "a CSV is probed by column index, JSONL and JSON by key",
@@ -4580,6 +4864,7 @@ def part_c2() -> None:
 
 def main() -> None:
     part_r_access()
+    part_r_worksheets()
     part_r_validation()
     part_r_propose()
     part_r_reads()

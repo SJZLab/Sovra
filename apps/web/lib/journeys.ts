@@ -119,6 +119,15 @@ export const JOURNEYS: Journey[] = [
     ],
   },
   {
+    slug: "dataset-mapping",
+    title: "Dataset preview, field mapping and approval",
+    params: [
+      { name: "organizationId", label: "Organization ID" },
+      { name: "projectId", label: "Project ID" },
+      { name: "datasetId", label: "Dataset ID" },
+    ],
+  },
+  {
     slug: "dataset-source",
     title: "Dataset source and purpose authorization",
     params: [
@@ -133,6 +142,24 @@ export const JOURNEYS: Journey[] = [
       { name: "organizationId", label: "Organization ID" },
       { name: "projectId", label: "Project ID" },
       { name: "suiteId", label: "Suite ID" },
+    ],
+  },
+  {
+    slug: "suite-validation",
+    title: "Evaluation suite validation and locking",
+    params: [
+      { name: "organizationId", label: "Organization ID" },
+      { name: "projectId", label: "Project ID" },
+      { name: "suiteId", label: "Suite ID" },
+    ],
+  },
+  {
+    slug: "model-version",
+    title: "Model version: lineage, roles and actions",
+    params: [
+      { name: "organizationId", label: "Organization ID" },
+      { name: "projectId", label: "Project ID" },
+      { name: "modelVersionId", label: "Model version ID" },
     ],
   },
   {

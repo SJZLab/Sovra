@@ -137,17 +137,20 @@ def main() -> None:
     # ---- I0: the migration chain ---------------------------------------------------------
     for args, label in (
         (["upgrade", "head"], "alembic upgrade head"),
-        (["downgrade", "-1"], "alembic downgrade -1"),
-        (["upgrade", "head"], "alembic upgrade head after downgrade -1"),
+        (["downgrade", "0037_model_role_assignments"], "alembic downgrade to 0037"),
+        (["upgrade", "head"], "alembic upgrade head after downgrade to 0037"),
     ):
         result = p1._alembic(args, migration_url)
         check(f"I0 {label} ({result.stdout[-200:]}{result.stderr[-300:]})", result.returncode == 0)
         if result.returncode != 0:
             return _finish()
+    # Not pinned to 0038 being the head itself: that goes stale the moment a later
+    # migration lands (0039, FTF-0603-F1). 0038 must be on the single head's chain.
     heads = p1._alembic(["heads"], migration_url)
+    history = p1._alembic(["history"], migration_url)
     check(
-        f"I0 exactly one alembic head, 0038 ({heads.stdout!r})",
-        heads.stdout.count("(head)") == 1 and "0038_dataset_mapping_requests" in heads.stdout,
+        f"I0 exactly one alembic head, 0038 on its chain ({heads.stdout!r})",
+        heads.stdout.count("(head)") == 1 and "0038_dataset_mapping_requests" in history.stdout,
     )
 
     endpoint, credentials = s3lab._load_endpoint_and_credentials()
@@ -1538,6 +1541,109 @@ def main() -> None:
     check(
         "I10 after the outage the same call works again",
         status == 200 and recovered["state"] == "completed",
+    )
+
+    # ---- I12 (FTF-H011-P6): an XLSX source through the real routes -------------------------------
+    t505 = _load("test_ftf_0505.py", ROOT / "tests" / "tasks")
+    xlsx_ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    workbook = t505.book(
+        [
+            [t505.S("سؤال"), t505.S("جواب")],
+            [t505.S("مرحبا"), t505.S("أهلا")],
+            [t505.S("حساب"), t505.F("1+1", "2")],
+        ],
+        sheet="البيانات",
+    )
+    xlsx_id = make_dataset(
+        "org1", p1_id, conn_internal, workbook, "xlsx-arabic", content_type=xlsx_ct
+    )
+    xlsx_path = ds_path("org1", p1_id, xlsx_id)
+    xlsx_block = {"xlsx": {"sheet_name": "البيانات", "header_row": 0}}
+    status, xlsx_probe = route(
+        "POST", f"{xlsx_path}/mapping-probe", xlsx_block, who("org1", "admin")
+    )
+    check(
+        f"I12 the XLSX probe reads the Arabic sheet's header and rows (got {status} {str(xlsx_probe)[:200]})",
+        status == 200
+        and xlsx_probe["state"] == "completed"
+        and xlsx_probe["headers"] == ["سؤال", "جواب"],
+    )
+    status, xlsx_unknown = route(
+        "POST",
+        f"{xlsx_path}/mapping-probe",
+        {"xlsx": {"sheet_name": "Nope", "header_row": 0}},
+        who("org1", "admin"),
+    )
+    check(
+        f"I12 a sheet the workbook does not name is a visible failed probe, not a fallback (got {status} {xlsx_unknown})",
+        status == 200 and xlsx_unknown["state"] == "failed",
+    )
+    xlsx_document = {
+        "shape": "prompt_completion",
+        **xlsx_block,
+        "prompt": {"header": "سؤال"},
+        "completion": {"header": "جواب"},
+    }
+    status, xlsx_preview = route(
+        "POST", f"{xlsx_path}/mapping-preview", {"mapping": xlsx_document}, who("org1", "admin")
+    )
+    outcomes = (
+        [(r["outcome"], r["code"]) for r in xlsx_preview["rows"]] if status == 200 else status
+    )
+    check(
+        f"I12 the XLSX preview accepts the Arabic row and shows the formula cell rejected ({outcomes})",
+        outcomes == [("accepted", None), ("rejected", "formula_cell")],
+    )
+    # FTF-H011-P7 (was: "an XLSX proposal is 409 importer_unavailable", while migration 0035's
+    # CHECK admitted csv/json/jsonl only): migration 0041 admits xlsx, so a proposal that names its
+    # worksheet is stored with importer xlsx, and one that names none is mapping_invalid and stores
+    # nothing.
+    before = counts()
+    status, xlsx_unnamed = route(
+        "POST",
+        f"{xlsx_path}/mappings",
+        {"mapping": {k: v for k, v in xlsx_document.items() if k != "xlsx"}},
+        who("org1", "admin"),
+        "i12-propose-0000",
+    )
+    check(
+        f"I12 an XLSX proposal naming no worksheet is 400 mapping_invalid and stores nothing (got {status} {xlsx_unnamed})",
+        (status, xlsx_unnamed) == (400, {"detail": "mapping_invalid"}) and counts() == before,
+    )
+    status, xlsx_prop = route(
+        "POST",
+        f"{xlsx_path}/mappings",
+        {"mapping": xlsx_document},
+        who("org1", "admin"),
+        "i12-propose-0001",
+    )
+    check(
+        f"I12 an XLSX proposal naming its worksheet is stored with importer xlsx (got {status} {str(xlsx_prop)[:200]})",
+        status == 201
+        and xlsx_prop["importer"] == "xlsx"
+        and xlsx_prop["mapping_document"] == xlsx_document
+        and counts()[0] == before[0] + 1,
+    )
+    status, sheets = route("POST", f"{xlsx_path}/mapping-worksheets", {}, who("org1", "admin"))
+    check(
+        f"I12 the worksheet listing names the Arabic sheet (got {status} {sheets})",
+        (status, sheets)
+        == (
+            200,
+            {
+                "state": "completed",
+                "failure_code": None,
+                "masked": False,
+                "sheets": [{"name": "البيانات", "state": "visible", "hidden": False}],
+            },
+        ),
+    )
+    status, masked_sheet = route(
+        "POST", f"{xlsx_path}/mapping-probe", xlsx_block, who("org1", "ml")
+    )
+    check(
+        f"I12 the probe of an internal source is revealed to an ml_engineer (got {status})",
+        status == 200 and masked_sheet["masked"] is False,
     )
 
     # ---- I11: nothing internal in any response ---------------------------------------------------------------------------------------

@@ -2249,14 +2249,12 @@ FTF-0308:
     names the artifact (no preselection, no alias matching, only ready artifacts selectable);
     provenance and limits come from the server record ("not recorded" when absent); every write
     carries expected_catalog_version; changing or removing a mapping needs a confirmation naming
-    the invalidation; 409/503 are errors, never success (Law 17). Disclosed UNWIRED (Law 6/7): no
-    Next.js page tree exists (FTF-H029), so proof is a DOM-level Vitest spec with mocked fetch
-    (23 tests); proving_symbol stays blank. The packet's /capabilities path is not frozen in
+    the invalidation; 409/503 are errors, never success (Law 17). Wired (Law 6/7): pages/artifact-mapping.tsx mounts it from the "/" front door; proving_symbol is ModelToArtifactMappingUI, and the page mount and exact requests are proven by apps/web/tests/ftf_wire_pages.spec.ts. The component spec is a DOM-level Vitest spec with mocked fetch (23 tests). The packet's /capabilities path is not frozen in
     03-interface.yaml and is not consumed here. Fault -> RED table:
     docs/certifications/submissions/2026-10-08T0000Z-FTF-0308.md. Not self-certified (Law 4).
   proof_state: L2-CERTIFIED
   proving_symbol: ModelToArtifactMappingUI
-  proving_test: apps/web/tests/ftf_0308.spec.ts
+  proving_test: apps/web/tests/ftf_0308.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0309:
   certification_state: CERTIFIED
   criticality: MUST
@@ -3151,9 +3149,7 @@ FTF-0408:
     (apps/web''s ftf_0101/ftf_0401/ftf_1301/ftf_0408 + src/index.test.ts + packages/shared''s own
     index.test.ts); pnpm run typecheck/lint/format:check clean. uv sync --all-packages; ruff
     check/format --check/mypy clean repo-wide (256 files, no Python file touched). validate_spec.py
-    --strict clean. product_truth_check.py --fail-on-unwired: 20/20 (this task''s proving_symbol
-    is genuinely blank -- it introduces no new backend dispatcher, composing only already-wired
-    FTF-0407/FTF-0403 routes, a legitimate disclosed case, not a fake 0/0 pass). status.py: 72/300
+    --strict clean. product_truth_check.py --fail-on-unwired: 20/20 (at that submission this task''s proving_symbol was blank; it is now RequirementsPanel, mounted by pages/requirements.tsx and proven by apps/web/tests/ftf_wire_pages.spec.ts). status.py: 72/300
     certified pre-certification (Law 2). test_ftf_h034.py directly re-run: all checks passed (the
     exact test CI had reported failing pre-fix). Regression swept test_ftf_0401.py/
     test_ftf_0403.py/test_ftf_0407.py -- zero regressions. Own fault injection, a vector distinct
@@ -3184,7 +3180,7 @@ FTF-0408:
     #293 (merge commit 37fe4f5ca16b85af1e6be76db5f007362e21d3e7).'
   proof_state: L2-CERTIFIED
   proving_symbol: RequirementsPanel
-  proving_test: apps/web/tests/ftf_0408.spec.ts
+  proving_test: apps/web/tests/ftf_0408.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-04A01:
   certification_state: CERTIFIED
   criticality: MUST
@@ -5828,13 +5824,12 @@ FTF-04A21:
     FTF-04A12 explicitly defers role assignment); a Control-plane decision on a dedicated persisted
     role field would supersede it. No Next.js app/ page tree exists yet (FTF-H029), so this is a
     DOM-level Vitest + React Testing Library + jsdom test with a URL-routed fetch fake, not a
-    browser E2E -- Law 6 (reachability from /) stays disclosed BLOCKED on FTF-H029;
-    proving_symbol left blank for the same reason (no live caller from a page yet). The mutation
+    browser E2E -- Law 6 (reachability from /) is now proven by apps/web/tests/ftf_wire_pages.spec.ts (pages/manifest-review.tsx mounts it; proving_symbol ManifestReviewEditUI). The mutation
     gate only mutates Python files, so it has no target here; the fault -> RED table in the
     submission file is the substitute evidence. Not self-certified (Law 4).
   proof_state: L2-CERTIFIED
   proving_symbol: ManifestReviewEditUI
-  proving_test: apps/web/tests/ftf_04a21.spec.ts
+  proving_test: apps/web/tests/ftf_04a21.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-04A22:
   certification_state: CERTIFIED
   criticality: MUST
@@ -5878,12 +5873,10 @@ FTF-04A22:
     change needed -- the existing `pnpm exec vitest run` step already discovers this new spec
     file. Not self-certified (Law 4): certification_state: PROVISIONAL / proof_state:
     L1-PROVEN, awaiting independent Control-plane L2 review and a real CI run.
-    product_truth_check.py: proving_symbol stays blank -- disclosed, no Next.js app/ page tree
-    exists yet to mount this component (FTF-H029), same class as FTF-0408/FTF-04A21's own
-    disclosed scope boundary.
+    product_truth_check.py: proving_symbol is MandateEditorAndConflictResolutionUI, mounted by pages/mandate-editor.tsx and proven by apps/web/tests/ftf_wire_pages.spec.ts (it was blank before the page tree, FTF-H029, existed).
   proof_state: L2-CERTIFIED
   proving_symbol: MandateEditorAndConflictResolutionUI
-  proving_test: apps/web/tests/ftf_04a22.spec.ts
+  proving_test: apps/web/tests/ftf_04a22.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-04A23:
   certification_state: NONE
   criticality: MUST
@@ -6389,10 +6382,7 @@ FTF-0500A:
     uv run ruff check/format --check/mypy clean repo-wide (302 source files, no Python
     file touched). python3 scripts/validate_spec.py --strict clean (after git fetch
     --unshallow, this sandbox''s own pre-existing shallow-clone artifact every prior
-    shift discloses). product_truth_check.py --fail-on-unwired unchanged -- proving_symbol
-    left blank, this task composes only FTF-0500''s already-wired routes and introduces
-    no new backend dispatcher, the same disclosed no-live-caller-needed precedent
-    FTF-0408 already established. Not self-certified (Law 4) -- awaiting independent
+    shift discloses). product_truth_check.py --fail-on-unwired unchanged -- proving_symbol was left blank at submission (it composes only FTF-0500''s already-wired routes); it is now DatasetSourceSelectorPurposeAuthorizationUi, mounted by pages/dataset-source.tsx and proven by apps/web/tests/ftf_wire_pages.spec.ts. Not self-certified (Law 4) -- awaiting independent
     Control-plane L2 review.
 
 
@@ -6421,9 +6411,7 @@ FTF-0500A:
     exec vitest run suite (42/42 across 8 files, zero regressions). Ran ruff check/format
     --check/mypy (clean, no Python touched), pnpm run lint/format:check/typecheck (clean),
     python3 scripts/validate_spec.py --strict (clean, after git fetch --unshallow),
-    python3 scripts/product_truth_check.py --fail-on-unwired (unchanged 22/22 -- confirmed
-    this task''s blank proving_symbol is legitimate: it composes only FTF-0500''s already-wired
-    routes and introduces no new backend dispatcher, same disclosed precedent as FTF-0408).
+    python3 scripts/product_truth_check.py --fail-on-unwired (unchanged 22/22 -- at submission the proving_symbol was blank; the current symbol is named above).
     Own fault injection (Law 1), not merely re-trusting the submission''s disclosed ones:
     removed the resetForm() call inside handleConfirmCreate after a successful creation
     -- genuine failure reproduced (the "Confirm and create ... resets the form" assertion
@@ -6454,7 +6442,7 @@ FTF-0500A:
     unchanged 22/22. No open owner ask.'
   proof_state: L2-CERTIFIED
   proving_symbol: DatasetSourceSelectorPurposeAuthorizationUi
-  proving_test: apps/web/tests/ftf_0500a.spec.ts
+  proving_test: apps/web/tests/ftf_0500a.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0500B:
   certification_state: CERTIFIED
   criticality: MUST
@@ -8785,9 +8773,7 @@ FTF-0516:
     resolution_version_after and the top-level resolution_version equal expected + 1); parseIssue
     binds a nested resolution to its issue, report and state with a named actor and a non-blank
     reason; submit is disabled while a reload or load-more is in flight (no stuck Loading...).
-    Fault table: docs/certifications/submissions/2026-10-09T2015Z-FTF-0516-r3.md. Disclosed UNWIRED
-    (Law 6/7): no Next.js page tree (FTF-H029), so no Playwright journey from /; proving_symbol
-    stays blank. Fault -> RED table: docs/certifications/submissions/2026-10-09T1650Z-FTF-0516-UI.md.
+    Fault table: docs/certifications/submissions/2026-10-09T2015Z-FTF-0516-r3.md. Wired (Law 6/7): pages/dataset-issues.tsx mounts it from the "/" front door; proving_symbol is DatasetIssueResolutionUI, and the journey from / is proven by apps/web/tests/ftf_wire_pages.spec.ts. Fault -> RED table: docs/certifications/submissions/2026-10-09T1650Z-FTF-0516-UI.md.
     Round 4 (relay/FTF-0516-r4, 69 tests): generated strict-parse tables over every contract
     field of the report, issue, decision and resolve-response shapes (wrong JSON type, out-of-enum,
     missing, extra key; legal alternates as positive controls); an uppercase-typed successor is
@@ -8804,7 +8790,7 @@ FTF-0516:
     docs/certifications/submissions/2026-10-13T1420Z-FTF-0516-r5.md.
   proof_state: L2-CERTIFIED
   proving_symbol: DatasetIssueResolutionUI
-  proving_test: apps/web/tests/ftf_0516.spec.ts
+  proving_test: apps/web/tests/ftf_0516.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0517:
   certification_state: CERTIFIED
   criticality: MUST
@@ -9085,24 +9071,38 @@ FTF-0602:
     with nothing defaulted; the editor patches only changed fields and never case_key; a critical
     case on a model-self-report grader is blocked before any request and the route's
     critical_oracle_not_independent 400 is shown (row, field, code, never the value); a 403
-    final_suite_content_restricted clears all case content from the screen. Disclosed UNWIRED
-    (Law 6/7): no Next.js page tree exists (FTF-H029), so proof is a DOM-level Vitest spec with
-    mocked fetch (30 tests); proving_symbol stays blank. Fault -> RED table:
+    final_suite_content_restricted clears all case content from the screen. Wired (Law 6/7): pages/evaluation-cases.tsx mounts it from the "/" front door; proving_symbol is EvaluationCaseEditorImport, and the page mount and exact requests are proven by apps/web/tests/ftf_wire_pages.spec.ts. The component spec is a DOM-level Vitest spec with mocked fetch (30 tests). Fault -> RED table:
     docs/certifications/submissions/2026-10-08T0030Z-FTF-0602.md. Not self-certified (Law 4).
   proof_state: L2-CERTIFIED
   proving_symbol: EvaluationCaseEditorImport
-  proving_test: apps/web/tests/ftf_0602.spec.ts
+  proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
-    FTF-0602
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 8d1555229719969d3240fd25af421302c0d6a9ea
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
+    FTF-0602 (all CERTIFIED), FTF-0603-F1 (server enforcement, merged).
+    apps/web/components/evaluation-factory/suite_validation_locking.tsx consumes the frozen routes
+    (GET suite, GET cases pages, POST lock). The reviewer declares a sample plan in the server's
+    four-field wire shape (a final suite starts from every Section 26 category and the 1000/100
+    floors, which it can raise but not lower; counts are of distinct group_key values); the
+    component loads every case, validates with the server's own rules, computes suite_sha256 as the
+    server does (canonical JSON over organization, project, suite identity and every case; the
+    shared test vector packages/contracts/test-vectors/evaluation-suite-sha256.json is reproduced
+    byte for byte) and only then enables the lock. The handler reloads, re-validates and compares
+    the hash, then POSTs {sample_plan, suite_sha256}; the server re-runs every clause and refuses
+    with typed 409 findings, shown localized with the suite unchanged. A lock request whose result
+    cannot be read is reported as outcome unknown, never as nothing changed. The confirmation is
+    the UX01 Dialog (focus trap, Escape, focus returns). Page apps/web/pages/suite-validation.tsx
+    (journey suite-validation) mounts it. Real-Chromium UX evidence:
+    apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
+    docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: SuiteValidationLocking
+  proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
   certification_state: CERTIFIED
   criticality: MUST
@@ -9640,25 +9640,33 @@ FTF-0619:
   proving_symbol: ''
   proving_test: ''
 FTF-0701:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Training config schema
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0307, FTF-0403, FTF-0519
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5b1c50cb2abec37a3c6d0991d92bd2a458393020
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0307, FTF-0403, FTF-0519.
+    Built as three slices in one PR (#1056, merge 5b1c50cb): P1 schema (workers/training/training_config_schema.py),
+    P2 store + migration 0040 with ENABLE + FORCE RLS (apps/api/app/training/training_experiment_store.py),
+    P3 routes mounted in apps/api/app/main.py. CERTIFIED 2026-11-28 by an independent L2 reviewer (session_01TEaAUvb28PnfTWGp3hA6Yi) on the merge
+    commit. Disclosed narrowings, as ruled: AUTO config refused, full_sft and seq_cls_lora refused, buckets only, draft only.'
+  proof_state: L2-CERTIFIED
+  proving_symbol: build_training_experiment_router
+  proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: AUTO config rule engine
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
+    PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
+    hardware profile and token statistics are recorded where the API can read them. Independent L2 review
+    2026-12-01: no blocking finding, FTF-0701 requalified. Stays PROVISIONAL and uncounted until the live
+    path can resolve AUTO (slice FTF-0702-P2 records the three inputs; a real-GPU profile is BLOCKED_EXTERNAL).'
+  proof_state: L1-PROVEN
+  proving_symbol: resolve_auto_training_config
+  proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
   certification_state: NONE
   criticality: MUST
@@ -9680,36 +9688,53 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
+    PR #1119 (merge 3525b223): workers/training/nvidia_environment_validation.py, called by
+    workers/training/__main__.py. Proven here: the negative clause (no GPU, an incompatible driver report
+    or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
+    (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
+    the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
+    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
+    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
+    it is the first acceptance clause of the task (Law 2).'
+  proof_state: L1-PROVEN
+  proving_symbol: validate_nvidia_environment
+  proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Base artifact loading
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0306, FTF-0701
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 42fa013b4ec8d65af9ba1f4a52801634ba7505c7
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0306, FTF-0701.
+    PR #1112 (merge ec939d89): workers/training/base_artifact_loading.py, called by prepare_training_job
+    in workers/training/training_job_preparation.py before any dataset mount; real SeaweedFS proof
+    tests/integration/test_ftf_0706_base_artifact_loading_s3.py. Disclosed: prepare_training_job has no
+    caller yet (the signed job-spec receive and dispatcher are FTF-0801 / FTF-R003).
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2 (PR #1140, merge 42fa013b): the listing
+    must equal the manifest files plus the manifest, and the remote-code scan is recursive and case-folded.'
+  proof_state: L2-CERTIFIED
+  proving_symbol: load_base_artifact
+  proving_test: tests/tasks/test_ftf_0706.py
 FTF-0707:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Chat template validation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
-    FTF-0706
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 7661407c901673a5eb8309e1f0b8973e649bd881
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0506, FTF-0507, FTF-0701,
+    FTF-0706. PR #1134 (merge 3c9341c3): workers/training/chat_template_validation.py, called by
+    prepare_training_job after the verified base load and before mount_datasets.
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2 (PR #1146, merge 7661407c): an assistant
+    turn must end on a supervised end-of-turn control token, and every added token is checked for injection.'
+  proof_state: L2-CERTIFIED
+  proving_symbol: validate_chat_template
+  proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
   certification_state: NONE
   criticality: MUST
@@ -9874,16 +9899,19 @@ FTF-0802:
   proving_symbol: ''
   proving_test: ''
 FTF-0803:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LocalNvidiaProvider
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
-    FTF-0403
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 904b8fbec3596126be4e84a9c6305b56e5d42e17
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
+    FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) and P2 (the durable exclusive
+    device lease, PR #1127, merge 904b8fbe) both CERTIFIED 2026-12-01. Lease expiry and reaping
+    belong to FTF-0802. BLOCKED_EXTERNAL: real inventory and lease on a real NVIDIA GPU (QUEUE.md Owner
+    actions 2026-12-01); the task stays PROVISIONAL and uncounted until that run.'
+  proof_state: L1-PROVEN
+  proving_symbol: LocalNvidiaProvider
+  proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
   certification_state: NONE
   criticality: MUST
@@ -9907,16 +9935,18 @@ FTF-0805:
   proving_symbol: ''
   proving_test: ''
 FTF-0806:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Compute estimation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
-    FTF-0803
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
+    FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by LocalNvidiaProvider.estimate_now and the
+    worker entry compute-estimate. An estimate under a live GPU is BLOCKED_EXTERNAL. PROVISIONAL;
+    independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: estimate_compute
+  proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
   certification_state: NONE
   criticality: MUST
@@ -10682,15 +10712,36 @@ FTF-0906:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0906.py
 FTF-0907:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: External judge denial
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901, FTF-0902
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: d259111baaac41e09f7d7ed9904a192a427f5e3b
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0617, FTF-0901,
+    FTF-0902. Path: `packages/security/external_judge_denial.py`. `admit_judge_route` (admission)
+    and `check_judge_request`/`guarded_judge_call` (request time) compose FTF-0901
+    `effective_profile`/`enforce_effect` on the judge surface. On zero_egress/air_gapped every
+    non-internal upstream is denied (`external_judge_upstream_external`), an unknown upstream on
+    any profile (`external_judge_upstream_unknown`), and every fallback alias must name an
+    allowed upstream and the fallback list must be enumerated (`external_judge_fallback_denied`).
+    Request time refuses a missing, forged or replaced admission
+    (`external_judge_admission_missing`) and any route other than the admitted one
+    (`external_judge_route_changed`), re-evaluating the profile in force now; `send` is never
+    invoked on a denial. Audit reason is content-free. Clause tests: tests/tasks/test_ftf_0907.py
+    (ACC-1, NEG-1..4, NET-0, 10 fault-injected mutations). Round 4 (wired): FTF-0617
+    `decide_judge_plan` admits the approved private-judge route (built from the server-side parsed
+    approval, never a caller destination) with `admit_judge_route`; `run_private_judge` calls
+    FTF-0616 `grade_llm_judge` only as the `send` of `guarded_judge_call`, and a denial is a
+    blocked outcome, never a verdict (Law 17). test_r5_wired_judge_path drives it over the
+    certified FTF-0617 harness (real local TLS gateway): forged external/managed/unknown/malformed
+    routes and missing/hand-built/foreign admissions send nothing; faults WF1-WF5 RED. An FTF-0901
+    InvalidEffectRequestError inside enforce_effect is a denial (A3, fault RED). Disclosed:
+    `run_private_judge` itself has no EvaluationRun caller yet (FTF-0617's own UNWIRED disclosure;
+    first callers FTF-R004/FTF-0618). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: guarded_judge_call
+  proving_test: tests/tasks/test_ftf_0907.py
 FTF-0908:
   certification_state: CERTIFIED
   criticality: MUST
@@ -10744,16 +10795,18 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
-    FTF-0908
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  implementation_state: IMPLEMENTED
+  notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
+    FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
+    apps/api/app/services/zero_egress_qualification.py main. Independent L2 review 2026-12-01: RETURNED (round 1 -> 2): evidence
+    with required checks missing or no raw files is accepted as passed.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_qualification_report
+  proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
   certification_state: CERTIFIED
   criticality: MUST
@@ -13979,16 +14032,41 @@ FTF-H009:
   proving_symbol: ''
   proving_test: ''
 FTF-H010:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Endpoint, weights and adapter import with honest continuation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-14; scenarios=Q07; deps=FTF-1001, FTF-1002, FTF-0306, FTF-0307,
-    FTF-0308, FTF-H005
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: da4aaeefd24f1cbe3bfa27ec14e4e5f711456f55
+  implementation_state: IMPLEMENTED
+  notes: 'kind=audit_hardening; requirements=AF-14; scenarios=Q07; deps=FTF-1001, FTF-1002, FTF-0306, FTF-0307,
+    FTF-0308, FTF-H005. Parent closure by FTF-H010-P6 (children P1, P2, P3a, P3, P4, P5 CERTIFIED;
+    P6 CERTIFIED 2026-11-28 by an independent L2 reviewer; parent CERTIFIED on the built clauses, the
+    BLOCKED_EXTERNAL / BLOCKED_DEPENDENCY clauses below stay disclosed and are not claimed). Clause table (QUEUE.md "FTF-H010 parent remainder"):
+    (1) import a real existing endpoint-only fine-tune -- P1/P2 (stand-in gateway)/P5 UI; the real
+    endpoint is BLOCKED_EXTERNAL (litellm_gateway in spec/compatibility-lock.json; next action: the
+    owner supplies the org gateway virtual key plus one existing fine-tuned deployment id, Owner
+    actions 2026-10-08 FTF-0616 line). (2) ... and evaluate it -- BLOCKED_EXTERNAL (same key) and
+    BLOCKED_DEPENDENCY (next action: FTF-R004 target-runtime evaluation and the FTF-0601-series runs).
+    (3) import full weights and adapter+base (validation) -- met for local sources by P3a/P3/P5;
+    private_s3/huggingface end blocked_external metadata_files_unavailable (next action: P3''s remote
+    metadata reader). (4) load full weights and adapter+base -- BLOCKED_EXTERNAL (gpu_driver) and
+    BLOCKED_DEPENDENCY (next action: FTF-1003/1004 vLLM). (5) continue only permitted artifacts --
+    met as eligibility (P4 server denial, P6 display); the actual continued training is
+    BLOCKED_EXTERNAL (GPU) and BLOCKED_DEPENDENCY (next action: FTF-R003/0701/0801). (6) resumed step
+    differs from new continuation -- met as a plan property (P4 continuation_plan, P6 display); the
+    real resume is BLOCKED_EXTERNAL (GPU) and BLOCKED_DEPENDENCY (next action: FTF-0713/0714).
+    (7) negatives: no fictitious hash for endpoints (P1 CHECK, P2, P5 no hash field, P6 no
+    placeholder digest), no retrainability inferred from alias (P2, P4, P6), incompatible
+    adapter/base and license denial block use (P3, P4, P5/P6) -- met. (8) alias role assignment -- P4,
+    P6, met. (9) production dispatch of import jobs -- dispatch UNWIRED until FTF-0801/H016
+    (BLOCKED_DEPENDENCY; a real job stays queued and the UI says so). (10) no full release claim --
+    no Q07/release claim is made. UI wiring: the P6 model version panel is WIRED at /model-version
+    (journey in apps/web/lib/journeys.ts, reached from "/"; pinned by ftf_wire_pages.spec.ts); the
+    P5 import wizard UI stays UNWIRED until FTF-H029 (it needs a real session role). The live API
+    routes are build_model_role_router / build_model_import_router / build_model_version_router in
+    apps/api/app/main.py.'
+  proof_state: L2-CERTIFIED
+  proving_symbol: ModelVersionPanel
+  proving_test: tests/tasks/test_ftf_h010_p1.py, tests/tasks/test_ftf_h010_p2.py, tests/tasks/test_ftf_h010_p3a.py, tests/tasks/test_ftf_h010_p3.py, tests/tasks/test_ftf_h010_p4.py, tests/tasks/test_ftf_h010_p5.py, tests/tasks/test_ftf_h010_p6.py, tests/integration/test_ftf_h010_p1_model_import.py, tests/integration/test_ftf_h010_p2_import_validation.py, tests/integration/test_ftf_h010_p3_weights_import.py, tests/integration/test_ftf_h010_p4_model_roles.py, tests/integration/test_ftf_h010_p5_ui_real_api.py, tests/integration/test_ftf_h010_p6_ui_real_api.py, apps/web/tests/ftf_h010_p5.spec.ts, apps/web/tests/ftf_h010_p5_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p5_ui_real_api.realapi.ts, apps/web/tests/ftf_h010_p6.spec.ts, apps/web/tests/ftf_h010_p6_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p6_ui_real_api.realapi.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-H011:
   certification_state: NONE
   criticality: MUST
@@ -14387,16 +14465,21 @@ FTF-R003:
   proving_symbol: ''
   proving_test: ''
 FTF-R004:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Integrate Inspect with actual target application and sealed evaluation
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-11, CAP-19; scenarios=Q16, Q17, Q18, Q35; deps=FTF-R002,
-    FTF-0601, FTF-04A25, FTF-04A26, FTF-0210
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2f277396c75dc9a1bd831060c86623bcf710aa46
+  implementation_state: IMPLEMENTED
+  notes: 'kind=reuse_architecture; requirements=CAP-11, CAP-19; scenarios=Q16, Q17, Q18, Q35; deps=FTF-R002,
+    FTF-0601, FTF-04A25, FTF-04A26, FTF-0210. Child slices P1-P6 are each CERTIFIED (ledger 2026-11-28 and
+    2026-12-01; last merge 2f277396). The parent stays PROVISIONAL and uncounted: BLOCKED_EXTERNAL the real
+    model route and gateway-side enforcement (owner LiteLLM gateway key); BLOCKED_DEPENDENCY the sealed final
+    run (FTF-H020), statistics (FTF-H021, FTF-0618), the job runner, recorder wiring and raw-output references
+    (FTF-0614), the persistent ComponentVersionLock (FTF-R008, FTF-R009) and the Q35 journey (FTF-R010).
+    Dependents may start on this state.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_evaluation_run_router
+  proving_test: tests/tasks/test_ftf_r004_p5.py
 FTF-R005:
   certification_state: CERTIFIED
   criticality: MUST

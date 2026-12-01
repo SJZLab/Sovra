@@ -2,6 +2,7 @@
 7A.10, Section 8-8.2, Section 9, Section 67.1-67.4, Section 69.1, Section 77; AF-15):
 
     POST .../datasets/{dataset_id}/mapping-probe                   headers, raw rows
+    POST .../datasets/{dataset_id}/mapping-worksheets              XLSX sheet picker (FTF-H011-P7)
     POST .../datasets/{dataset_id}/mapping-preview                 raw beside canonical, read-only
     POST .../datasets/{dataset_id}/mappings                        propose the next version
     GET  .../datasets/{dataset_id}/mappings                        versions (limit, after)
@@ -45,7 +46,11 @@ from typing import Any, Final
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from workers.data.dataset_mapping_review import MappingPreviewResult, ProbeResult
+from workers.data.dataset_mapping_review import (
+    MappingPreviewResult,
+    ProbeResult,
+    WorksheetProbeResult,
+)
 from workers.data.import_common import StrictJsonError, strict_loads
 
 from app.auth.audit_event_writer import _SAFE_IDENTIFIER as _AUDIT_ACTOR_RULE
@@ -79,6 +84,7 @@ from app.datasets.dataset_mapping_store import (
     reject_dataset_mapping,
     review_preview,
     review_probe,
+    review_worksheets,
 )
 from app.datasets.dataset_object_source import DatasetObjectStorage
 from app.datasets.dataset_source_connection_routes import DATASET_SOURCE_ROLES
@@ -101,7 +107,7 @@ _MAX_KEY_LENGTH: Final = 200
 _KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9._:-]{8,200}")
 _HEX64: Final = re.compile(r"[0-9a-f]{64}")
 _WRITE_ROLES: Final[frozenset[Role]] = frozenset({Role.WORKSPACE_ADMIN, Role.ORGANIZATION_ADMIN})
-_PROBE_FIELDS: Final = frozenset({"csv", "json"})
+_PROBE_FIELDS: Final = frozenset({"csv", "json", "xlsx"})
 _MAPPING_FIELDS: Final = frozenset({"mapping"})
 _APPROVE_FIELDS: Final = frozenset(
     {"expected_preview_sha256", "purpose", "acknowledged_ignored_keys", "rationale"}
@@ -356,6 +362,8 @@ def _serialize_preview(result: MappingPreviewResult, reveal: bool) -> dict[str, 
                 "raw_row": _jsonable(row.raw_row),
                 "not_mapped": _jsonable(row.not_mapped),
                 "candidate": _jsonable(row.candidate),
+                # FTF-H011-P7: every source row of a grouped outcome; null otherwise.
+                "raw_rows": None if row.raw_rows is None else _jsonable(row.raw_rows),
                 "comparison": [
                     {
                         "slot": cell.slot,
@@ -379,6 +387,22 @@ def _serialize_probe(result: ProbeResult, reveal: bool) -> dict[str, Any]:
         "masked": not reveal,
         "headers": _jsonable(result.headers),
         "rows": [_jsonable(row) for row in result.raw_rows],
+    }
+
+
+def _serialize_worksheets(result: WorksheetProbeResult, reveal: bool) -> dict[str, Any]:
+    return {
+        "state": result.state,
+        "failure_code": result.failure_code,
+        "masked": not reveal,
+        "sheets": [
+            {
+                "name": _jsonable(sheet["name"]),
+                "state": sheet["state"],
+                "hidden": bool(sheet["hidden"]),
+            }
+            for sheet in result.sheets
+        ],
     }
 
 
@@ -582,6 +606,50 @@ def build_dataset_mapping_router(
                     },
                 )
                 body = _serialize_probe(result, reveal)
+        except TenantContextError as exc:
+            raise _not_found() from exc
+        except MappingStoreError as exc:
+            raise _refusal(exc.code) from exc
+        return JSONResponse(body)
+
+    @router.post(_BASE_PATH + "/mapping-worksheets")
+    async def worksheets(
+        request: Request,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        ctx: AuthorizedContext = read_dependency,
+    ) -> JSONResponse:
+        """FTF-H011-P7: the importable worksheets of an XLSX dataset, for the sheet picker."""
+        _require_auditable(ctx)
+        del organization_id
+        await _read_body(request, required=frozenset())
+        tenant = TenantContext.from_authorized_context(ctx)
+        storage = _storage(storage_factory)
+        try:
+            with tenant_scoped_session_for(session_factory, tenant) as session:
+                result, reveal = review_worksheets(
+                    session,
+                    tenant,
+                    project_id=project_id,
+                    dataset_id=dataset_id,
+                    role=ctx.role.value,
+                    storage=storage,
+                )
+                _audit(
+                    session,
+                    tenant,
+                    _actor(ctx),
+                    "dataset_mapping.worksheets_probed",
+                    project_id=project_id,
+                    dataset_id=dataset_id,
+                    details={
+                        "state": result.state,
+                        "sheets": len(result.sheets),
+                        "masked": not reveal,
+                    },
+                )
+                body = _serialize_worksheets(result, reveal)
         except TenantContextError as exc:
             raise _not_found() from exc
         except MappingStoreError as exc:

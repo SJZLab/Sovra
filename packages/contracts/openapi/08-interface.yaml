@@ -1,0 +1,152 @@
+openapi: 3.1.0
+info:
+  title: Sovra Phase 08 Interface (ComputeProvider)
+  version: 0.1.0
+  description: >-
+    Frozen shared phase interface for Phase 8 (Compute providers and durable
+    job admission, Sections 18-20, 41-43, 70, 77.6) at the declared owner paths
+    (`packages/contracts/openapi/08-interface.yaml` +
+    `packages/contracts/jsonschema/08-domain.schema.json`). FTF-0803
+    ("LocalNvidiaProvider") is this phase's contract owner
+    (`contract_owner: FTF-0803`, lock `contracts:08`).
+
+    This file declares ZERO HTTP paths. The task's API contract is
+    "ComputeProvider and durable job-admission/activity contracts; internal
+    signed worker API only": a compute provider runs inside the worker (the
+    isolated local runtime agent of Section 70.2), never behind a browser-facing
+    route, and nothing in `apps/api` or `apps/web` imports it. Declaring a route
+    would be a placeholder endpoint (Law 11).
+
+    `x-compute-provider` below is the internal ComputeProvider interface
+    (Section 18), listing only the operations that are really built, each with
+    the module that implements it. `validate` is FTF-0803-P1; `provision`,
+    `get_status` and `terminate` (the durable exclusive device lease, migration
+    0044) are FTF-0803-P2. `estimate` is FTF-0806 (a typed estimate, `kind:
+    estimate`, never a settlement); `get_cost` belongs to FTF-0807 and extends
+    this file when it is built. The result shapes are in
+    `08-domain.schema.json`; `tests/tasks/test_ftf_0803.py` byte-compares this
+    file and the schema with the module constants and validates real provider
+    output against the schema, so neither can drift.
+paths: {}
+x-compute-provider:
+  providers:
+    local_nvidia:
+      module: workers/training/local_nvidia_provider.py
+      class: LocalNvidiaProvider
+      worker_entry: python -m workers.training compute-inventory
+      lease_worker_entry: python -m workers.training device-lease
+      estimate_worker_entry: python -m workers.training compute-estimate
+      estimate_module: workers/training/compute_estimation.py
+      lease_store: apps/api/app/compute/device_lease_store.py
+      lease_table: compute_device_leases
+      approved_roots_env: SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS
+  operations:
+    validate:
+      signature: 'async def validate(self) -> ProviderValidation'
+      result: '#/components/schemas/ProviderValidation'
+      owner: FTF-0803
+    estimate:
+      signature: 'async def estimate(self, request: EstimateRequest) -> ComputeEstimate | BlockedEstimate'
+      result: '#/components/schemas/EstimateResult'
+      owner: FTF-0806
+    provision:
+      signature: 'async def provision(self, request: ComputeRequest) -> ProvisionResult'
+      request: '#/components/schemas/ComputeRequest'
+      result: '#/components/schemas/ProvisionResult'
+      owner: FTF-0803
+    get_status:
+      signature: 'async def get_status(self, lease_id: str) -> ComputeStatus | LeaseRefused'
+      result: '#/components/schemas/StatusResult'
+      owner: FTF-0803
+    terminate:
+      signature: 'async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused'
+      result: '#/components/schemas/TerminateResult'
+      owner: FTF-0803
+x-provisioning-security:
+  # FTF-0805 (Section 20 "Required controls"): the job-admission stage for a Kubernetes namespace.
+  # Validates the live namespace / Pod Security Admission / ResourceQuota / NetworkPolicy /
+  # ServiceAccount / RBAC objects and the server-dry-run job pod, then launches real denial probes
+  # with positive controls. Any finding blocks; only ADMITTED carries the job manifest.
+  # tests/tasks/test_ftf_0805.py compares this block with the module constants.
+  module: workers/training/provisioning_security_policies.py
+  function: admit_provisioning
+  worker_entry: python -m workers.training provisioning-security admit
+  statuses:
+    ADMITTED: 0
+    BLOCKED: 3
+    USAGE_ERROR: 2
+  finding_outcomes: [violated, indeterminate]
+  admission_probes: [privileged, host_path, host_network, run_as_root]
+  controls:
+    - cluster
+    - namespace
+    - pod_security_admission
+    - resource_quota
+    - network_policy
+    - service_account
+    - rbac
+    - job_pod
+    - admission_probe
+    - egress_probe
+    - probe_cleanup
+  finding_codes:
+    - kubernetes_api_unavailable
+    - namespace_missing
+    - psa_enforce_not_restricted
+    - resource_quota_missing
+    - network_policy_egress_missing
+    - network_policy_ingress_missing
+    - network_policy_egress_open
+    - service_account_missing
+    - service_account_token_automount
+    - rbac_binding_grants_job_identity
+    - job_pod_not_admitted
+    - job_pod_mutated_service_account
+    - privileged_container
+    - privilege_escalation_allowed
+    - capabilities_not_dropped
+    - root_filesystem_writable
+    - run_as_root_allowed
+    - seccomp_profile_missing
+    - host_namespace_shared
+    - host_path_volume
+    - service_account_token_mounted
+    - image_not_digest_pinned
+    - gpu_request_missing
+    - positive_admission_control_refused
+    - probe_admitted
+    - probe_result_unknown
+    - probe_pod_not_ready
+    - positive_egress_control_failed
+    - egress_probe_escaped
+    - probe_cleanup_failed
+components:
+  schemas:
+    ProviderValidation:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProviderValidation'
+    ComputeInventory:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeInventory'
+    ProviderBlocked:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProviderBlocked'
+    ComputeRequest:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeRequest'
+    ComputeLease:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeLease'
+    ComputeStatus:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeStatus'
+    TerminationResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/TerminationResult'
+    LeaseRefused:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/LeaseRefused'
+    ProvisionResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ProvisionResult'
+    StatusResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/StatusResult'
+    TerminateResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/TerminateResult'
+    ComputeEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeEstimate'
+    BlockedEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/BlockedEstimate'
+    EstimateResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'

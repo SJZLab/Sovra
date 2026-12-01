@@ -1,0 +1,987 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sovra.internal/contracts/phase-08/domain.schema.json",
+  "title": "Sovra Phase 08 Domain Schemas (FTF-0803 - LocalNvidiaProvider)",
+  "description": "Frozen shared domain schema for the Section 18 ComputeProvider results. Enums are byte-checked against workers/training/local_nvidia_provider.py by tests/tasks/test_ftf_0803.py, which also validates the provider's real output against these shapes. `ProviderBlocked.code` is one of ProviderBlockedCode (the provider's own path refusals, failed_probe `local_path`) or the FTF-0705 probe code passed through unchanged (workers/training/nvidia_environment_validation.py). FTF-0803-P2 adds the lease shapes (ComputeRequest, ComputeLease, ComputeStatus, TerminationResult, LeaseRefused and the three per-operation result unions) under the same contracts:08 lock; their enums are byte-checked the same way.",
+  "$defs": {
+    "ProviderKind": {
+      "type": "string",
+      "enum": [
+        "local_nvidia"
+      ]
+    },
+    "ProviderProbe": {
+      "type": "string",
+      "enum": [
+        "local_path",
+        "host_os",
+        "nvidia_smi",
+        "driver",
+        "container_gpu",
+        "cuda_runtime",
+        "bf16",
+        "gpu_memory",
+        "storage",
+        "object_store"
+      ]
+    },
+    "ProviderBlockedCode": {
+      "type": "string",
+      "enum": [
+        "no_approved_local_roots",
+        "local_path_invalid",
+        "local_path_not_approved"
+      ]
+    },
+    "StableCode": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "InventoryDevice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "name",
+        "uuid",
+        "driver_version",
+        "memory_total_bytes",
+        "memory_free_bytes",
+        "compute_capability",
+        "qualified"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "driver_version": {
+          "type": "string",
+          "pattern": "^\\d{1,4}\\.\\d{1,4}(\\.\\d{1,4})?$"
+        },
+        "memory_total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memory_free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "compute_capability": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "qualified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ComputeInventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "host_profile",
+        "in_container",
+        "driver_version",
+        "cuda_version",
+        "torch_version",
+        "bf16_supported",
+        "work_dir",
+        "work_dir_free_bytes",
+        "object_store_bucket",
+        "devices"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "AVAILABLE"
+        },
+        "host_profile": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "wsl2_development"
+          ]
+        },
+        "in_container": {
+          "type": "boolean"
+        },
+        "driver_version": {
+          "type": "string"
+        },
+        "cuda_version": {
+          "type": "string"
+        },
+        "torch_version": {
+          "type": "string"
+        },
+        "bf16_supported": {
+          "type": "boolean"
+        },
+        "work_dir": {
+          "type": "string"
+        },
+        "work_dir_free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "object_store_bucket": {
+          "type": "string"
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/InventoryDevice"
+          }
+        }
+      }
+    },
+    "ProviderBlocked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "failed_probe",
+        "code",
+        "detail",
+        "blocked_external",
+        "failed_probes"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        "failed_probe": {
+          "$ref": "#/$defs/ProviderProbe"
+        },
+        "code": {
+          "$ref": "#/$defs/StableCode"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "blocked_external": {
+          "type": "boolean"
+        },
+        "failed_probes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProviderProbe"
+          }
+        }
+      }
+    },
+    "ProviderValidation": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeInventory"
+        },
+        {
+          "$ref": "#/$defs/ProviderBlocked"
+        }
+      ]
+    },
+    "LeaseOperation": {
+      "type": "string",
+      "enum": [
+        "provision",
+        "get_status",
+        "terminate"
+      ]
+    },
+    "LeaseState": {
+      "type": "string",
+      "enum": [
+        "active",
+        "released"
+      ]
+    },
+    "LeaseRefusalCode": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "lease_store_not_configured",
+        "no_device_with_capacity",
+        "device_busy",
+        "holder_conflict",
+        "lease_not_found"
+      ]
+    },
+    "HolderRef": {
+      "type": "string",
+      "pattern": "^[\\x21-\\x7e]{1,128}$"
+    },
+    "ComputeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "holder_ref",
+        "min_vram_bytes"
+      ],
+      "properties": {
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "min_vram_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "ComputeLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "holder_ref",
+        "state",
+        "device_index",
+        "device_uuid",
+        "device_name",
+        "device_memory_total_bytes",
+        "min_vram_bytes",
+        "fencing_epoch",
+        "acquired_at",
+        "replayed"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "LEASED"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "state": {
+          "type": "string",
+          "const": "active"
+        },
+        "device_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "device_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "device_memory_total_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_vram_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fencing_epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "acquired_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "replayed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ComputeStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "holder_ref",
+        "state",
+        "device_index",
+        "device_uuid",
+        "fencing_epoch",
+        "acquired_at",
+        "released_at"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "STATUS"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "holder_ref": {
+          "$ref": "#/$defs/HolderRef"
+        },
+        "state": {
+          "$ref": "#/$defs/LeaseState"
+        },
+        "device_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_uuid": {
+          "type": "string",
+          "pattern": "^(GPU|MIG)-[0-9A-Za-z-]{1,80}$"
+        },
+        "fencing_epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "acquired_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "released_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "TerminationResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "lease_id",
+        "state",
+        "released_at",
+        "already_released"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "TERMINATED"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "state": {
+          "type": "string",
+          "const": "released"
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "already_released": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LeaseRefused": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "operation",
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "REFUSED"
+        },
+        "operation": {
+          "$ref": "#/$defs/LeaseOperation"
+        },
+        "code": {
+          "$ref": "#/$defs/LeaseRefusalCode"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "ProvisionResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeLease"
+        },
+        {
+          "$ref": "#/$defs/ProviderBlocked"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
+        }
+      ]
+    },
+    "StatusResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeStatus"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
+        }
+      ]
+    },
+    "TerminateResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TerminationResult"
+        },
+        {
+          "$ref": "#/$defs/LeaseRefused"
+        }
+      ]
+    },
+    "EstimateKind": {
+      "type": "string",
+      "const": "estimate",
+      "description": "An estimate is never a settlement (FTF-0807 owns actual cost)."
+    },
+    "EstimateBlockedCode": {
+      "type": "string",
+      "enum": [
+        "invalid_estimate_request",
+        "config_integrity_failed",
+        "device_not_in_inventory",
+        "device_not_qualified",
+        "model_facts_mismatch",
+        "rate_profile_unavailable",
+        "rate_profile_wrong_unit",
+        "rate_profile_invalid",
+        "rate_profile_zero",
+        "rate_profile_not_yet_effective",
+        "rate_profile_expired"
+      ]
+    },
+    "EstimateUnknownReason": {
+      "type": "string",
+      "enum": [
+        "model_facts_unavailable",
+        "method_not_in_memory_rules",
+        "throughput_unavailable",
+        "throughput_device_mismatch",
+        "train_record_count_unavailable",
+        "budget_policy_unavailable",
+        "currency_mismatch"
+      ]
+    },
+    "MemoryFitStatus": {
+      "type": "string",
+      "enum": [
+        "fits",
+        "does_not_fit",
+        "unknown"
+      ]
+    },
+    "EstimatedMoney": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount",
+        "currency"
+      ],
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$"
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    },
+    "EstimateRateProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "profile_type",
+        "rate_unit",
+        "rate_amount",
+        "currency",
+        "source",
+        "effective_at",
+        "verified",
+        "verified_at",
+        "expires_at"
+      ],
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "profile_type": {
+          "type": "string",
+          "const": "local_hardware"
+        },
+        "rate_unit": {
+          "type": "string",
+          "const": "per_gpu_hour"
+        },
+        "rate_amount": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$"
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "verified_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expires_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ComputeEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "provider",
+        "status",
+        "rule_version",
+        "as_of",
+        "device",
+        "memory_fit",
+        "duration",
+        "cost",
+        "rate_profile",
+        "budget",
+        "config_sha256",
+        "inputs_sha256"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/EstimateKind"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "ESTIMATED"
+        },
+        "rule_version": {
+          "type": "string",
+          "const": "compute_estimate.v1"
+        },
+        "as_of": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "device": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "uuid",
+            "name",
+            "count"
+          ],
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "uuid": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "count": {
+              "type": "integer",
+              "const": 1
+            }
+          }
+        },
+        "memory_fit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "rule",
+            "usable_bytes",
+            "device_memory_total_bytes",
+            "device_memory_free_bytes",
+            "required_bytes",
+            "unknown_reason"
+          ],
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/MemoryFitStatus"
+            },
+            "rule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "usable_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "device_memory_total_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "device_memory_free_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "required_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "duration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min_seconds",
+            "max_seconds",
+            "max_rule",
+            "unknown_reason",
+            "exceeds_wall_clock_cap"
+          ],
+          "properties": {
+            "min_seconds": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_rule": {
+              "type": "string",
+              "const": "budget.max_wall_clock_seconds"
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exceeds_wall_clock_cap": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "cost": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min",
+            "max",
+            "unknown_reason",
+            "rate_profile_id",
+            "rate_effective_at"
+          ],
+          "properties": {
+            "min": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimatedMoney"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "$ref": "#/$defs/EstimatedMoney"
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rate_profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "rate_effective_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "rate_profile": {
+          "$ref": "#/$defs/EstimateRateProfile"
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "policy_id",
+            "policy_headroom",
+            "job_max_cost"
+          ],
+          "properties": {
+            "policy_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "policy_headroom": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "limit",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "within",
+                    "exceeds",
+                    "unknown"
+                  ]
+                },
+                "limit": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimatedMoney"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_reason": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimateUnknownReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "job_max_cost": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "limit",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "within",
+                    "exceeds",
+                    "unknown"
+                  ]
+                },
+                "limit": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimatedMoney"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_reason": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimateUnknownReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "config_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "inputs_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "BlockedEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "provider",
+        "status",
+        "code",
+        "detail",
+        "blocked_external"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/EstimateKind"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        "code": {
+          "$ref": "#/$defs/StableCode"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "blocked_external": {
+          "type": "boolean"
+        }
+      }
+    },
+    "EstimateResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ComputeEstimate"
+        },
+        {
+          "$ref": "#/$defs/BlockedEstimate"
+        }
+      ]
+    }
+  }
+}

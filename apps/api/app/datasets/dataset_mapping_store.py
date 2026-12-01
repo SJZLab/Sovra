@@ -3,7 +3,8 @@ Section 7, Section 7A.10, Section 8-8.2, Section 9, Section 67.1-67.4, Section 6
 
 FTF-H011-P1 previews a MappingSpec against a real dataset. This module persists the result as a
 versioned, approvable record and is the input of a later import run. The table, constraints, grants
-and triggers are in `0035_dataset_mappings.py`; the mapping grammar is the certified FTF-0502-P1
+and triggers are in `0035_dataset_mappings.py` (0045 admits XLSX and binds grouped mappings to CSV,
+FTF-H011-P7); the mapping grammar is the certified FTF-0502-P1
 `mapping_from_object` (no new mapping language here) and the preview is FTF-H011-P1
 `preview_dataset_mapping` (the only reader of the dataset bytes).
 
@@ -59,12 +60,13 @@ from sqlalchemy import JSON, DateTime, Integer, String, UniqueConstraint, func, 
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
-from workers.data import csv_importer, json_importer, jsonl_importer
+from workers.data import csv_importer, json_importer, jsonl_importer, xlsx_importer
 from workers.data.dataset_mapping_review import (
     JSONL_PREVIEW_CONTENT_TYPES,
     MappingPreviewResult,
     MappingPreviewUnavailableError,
     ProbeResult,
+    WorksheetProbeResult,
 )
 from workers.data.import_common import (
     ImportMapping,
@@ -79,7 +81,11 @@ from app.auth.audit_event_writer import _SAFE_IDENTIFIER as _AUDIT_ACTOR_RULE
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
-from app.datasets.dataset_mapping_service import preview_dataset_mapping, probe_dataset_source
+from app.datasets.dataset_mapping_service import (
+    list_dataset_worksheets,
+    preview_dataset_mapping,
+    probe_dataset_source,
+)
 from app.datasets.dataset_object_source import DatasetObjectStorage, DatasetSourceInconsistentError
 from app.datasets.dataset_quality_store import ADMIN_ROLES
 from app.datasets.dataset_source_connection_crud import (
@@ -120,6 +126,7 @@ __all__ = [
     "resolve_approved_mapping",
     "review_preview",
     "review_probe",
+    "review_worksheets",
 ]
 
 TRANSFORM_VERSION: Final = "h011.1"
@@ -128,12 +135,15 @@ MAX_LIST_LIMIT: Final = 200
 # Section 67.2 "masked unless the user has preview permission": admins always; an ml_engineer only
 # on a connection classified public or internal.
 REVEAL_CLASSIFICATIONS: Final = frozenset({"public", "internal"})
-_PROBE_BLOCKS: Final = frozenset({"csv", "json"})
+_PROBE_BLOCKS: Final = frozenset({"csv", "json", "xlsx"})
 # The verdicts a read-only probe or preview may show (`blocked` is a refusal: `_verdict_refusal`).
 _SHOWN_STATES: Final = frozenset({"completed", "failed"})
 # The probe's server-built slot per importer: a tabular source is read by column index, an object
 # source by key. The caller never supplies a slot.
-_PROBE_SLOTS: Final = {csv_importer.IMPORTER_NAME: {"index": 0}}
+_PROBE_SLOTS: Final = {
+    csv_importer.IMPORTER_NAME: {"index": 0},
+    xlsx_importer.IMPORTER_NAME: {"index": 0},
+}
 _RESOURCE: Final = "dataset_mapping"
 _HEX64: Final = re.compile(r"[0-9a-f]{64}")
 _CRITICAL_ROW_CODES: Final = ("rejected:unmapped_role", "rejected:unmapped_message_key")
@@ -141,8 +151,33 @@ _IMPORTER_VERSIONS: Final = {
     csv_importer.IMPORTER_NAME: csv_importer.IMPORTER_VERSION,
     json_importer.IMPORTER_NAME: json_importer.IMPORTER_VERSION,
     jsonl_importer.IMPORTER_NAME: jsonl_importer.IMPORTER_VERSION,
+    xlsx_importer.IMPORTER_NAME: xlsx_importer.IMPORTER_VERSION,
 }
-_REUSABLE_PAIRS: Final = frozenset({(csv_importer.IMPORTER_NAME, csv_importer.IMPORTER_NAME)})
+# The importers a `dataset_mappings` row may record: exactly the CHECK of the latest migration that
+# sets `ck_dataset_mappings_importer` (0045 admits xlsx, FTF-H011-P7); a test pins the two equal.
+STORABLE_IMPORTERS: Final = frozenset(
+    {
+        csv_importer.IMPORTER_NAME,
+        json_importer.IMPORTER_NAME,
+        jsonl_importer.IMPORTER_NAME,
+        xlsx_importer.IMPORTER_NAME,
+    }
+)
+# A prior approval is reused only for a tabular source of the same importer (P2 rule: the
+# re-probed header hash must be unchanged; JSON / JSONL always need a fresh approval). XLSX is
+# tabular and its header hash also binds the sheet (FTF-H011-P7).
+_REUSABLE_PAIRS: Final = frozenset(
+    {
+        (csv_importer.IMPORTER_NAME, csv_importer.IMPORTER_NAME),
+        (xlsx_importer.IMPORTER_NAME, xlsx_importer.IMPORTER_NAME),
+    }
+)
+# FTF-H011-P7: a `grouped_multi_row` mapping is assembled by the CSV importer only (FTF-H011-P5's
+# `GroupAssembler`); every other importer would fail it at its first row, so it is refused up front
+# (the database CHECK `ck_dataset_mappings_grouped_csv` holds the same rule).
+GROUPED_IMPORTERS: Final = frozenset({csv_importer.IMPORTER_NAME})
+# The importer that reads a named worksheet (an exact-membership set, like the two above).
+SHEET_IMPORTERS: Final = frozenset({xlsx_importer.IMPORTER_NAME})
 
 CODES: Final = frozenset(
     {
@@ -290,13 +325,25 @@ def importer_for_content_type(verified_content_type: object) -> str:
         return json_importer.IMPORTER_NAME
     if verified_content_type == "text/csv":
         return csv_importer.IMPORTER_NAME
+    # The importer's own gate (`xlsx_importer.XLSX_CONTENT_TYPES`), exact membership.
+    if verified_content_type in xlsx_importer.XLSX_CONTENT_TYPES:
+        return xlsx_importer.IMPORTER_NAME
     raise MappingStoreError("importer_unavailable")
 
 
 def check_critical_mapping(mapping: ImportMapping) -> None:
     """The propose-time critical checks. A message shape needs `user` and `assistant` targets in its
     `role_map`; one that targets `tool`, or maps `tool_calls_key`, needs both `tool_calls_key` and
-    `tool_call_id_key`. A `prompt_completion` mapping carries neither concern."""
+    `tool_call_id_key`. A `prompt_completion` mapping carries neither concern. A `grouped_multi_row`
+    mapping (one message per row, FTF-H011-P7) needs `user` and `assistant` targets too, and has no
+    tool-call id column at all, so a `tool` target is `tool_id_unmapped`."""
+    if mapping.group_rows is not None:
+        grouped_targets = set(mapping.role_map.values())
+        if "user" not in grouped_targets or "assistant" not in grouped_targets:
+            raise MappingStoreError("critical_role_unmapped")
+        if "tool" in grouped_targets:
+            raise MappingStoreError("tool_id_unmapped")
+        return
     keys = mapping.message_keys
     if keys is None:
         return
@@ -615,12 +662,24 @@ def _counts(result: MappingPreviewResult) -> dict[str, int]:
 
 
 def _parse_document(document: object) -> ImportMapping:
+    """The certified grammar (`mapping_from_object`), including FTF-H011-P5's `grouped_multi_row`
+    shape and `label_enum_map` (stored, previewed and approved since FTF-H011-P7)."""
     try:
         return mapping_from_object(document)
     except MappingUnsupportedError:
         raise MappingStoreError("mapping_unsupported") from None
     except MappingInvalidError:
         raise MappingStoreError("mapping_invalid") from None
+
+
+def check_importer_fit(mapping: ImportMapping, importer: str) -> None:
+    """Refuses, before a byte is read, a mapping the dataset's importer cannot run: a grouped
+    mapping on anything but CSV (`mapping_unsupported`), and an XLSX mapping that names no
+    worksheet (`mapping_invalid`; the XLSX importer reads exactly the named sheet)."""
+    if mapping.group_rows is not None and not GROUPED_IMPORTERS.issuperset((importer,)):
+        raise MappingStoreError("mapping_unsupported")
+    if SHEET_IMPORTERS.issuperset((importer,)) and type(mapping.document.get("xlsx")) is not dict:
+        raise MappingStoreError("mapping_invalid")
 
 
 # ------------------------------------------------------------------ propose
@@ -652,6 +711,11 @@ def propose_dataset_mapping(
         dataset_id=dataset_id,
         include_held_out=include_held_out,
     )
+    if not STORABLE_IMPORTERS.issuperset((importer,)):
+        # The table's own CHECK (`ck_dataset_mappings_importer`) does not admit this importer:
+        # refuse with a stable code before any byte is read, never a constraint error at INSERT.
+        raise MappingStoreError("importer_unavailable")
+    check_importer_fit(mapping, importer)
     preview = _finished_preview(
         session,
         context,
@@ -1109,6 +1173,14 @@ def review_preview(
     )
     mapping = _parse_document(mapping_document)
     check_critical_mapping(mapping)
+    _dataset, _connection_id, _snapshot, importer = _authorized_dataset(
+        session,
+        context,
+        project_id=project_id,
+        dataset_id=dataset_id,
+        include_held_out=include_held_out,
+    )
+    check_importer_fit(mapping, importer)
     with _storage_refusals():
         result = preview_dataset_mapping(
             session,
@@ -1126,6 +1198,16 @@ def review_preview(
     return result, reveal
 
 
+def probe_mapping_for(importer: str, format_options: Mapping[str, object]) -> ImportMapping:
+    """The server-built probe mapping for an importer: its fixed slot (a tabular source by
+    column index, an object source by key) and the caller's format options block, parsed by the
+    certified grammar. The caller never supplies a slot."""
+    slot: dict[str, object] = dict(_PROBE_SLOTS.get(importer, {"key": "probe"}))
+    return _parse_document(
+        {"shape": "prompt_completion", "prompt": slot, "completion": slot, **format_options}
+    )
+
+
 def review_probe(
     session: Session,
     context: TenantContext,
@@ -1137,8 +1219,8 @@ def review_probe(
     storage: DatasetObjectStorage,
 ) -> tuple[ProbeResult, bool]:
     """Headers and raw rows of the dataset for `role`, read with the caller's `format_options`
-    (the `csv` / `json` blocks of the mapping grammar) and a server-built probe mapping: the
-    caller never supplies a slot. Returns the probe and whether values were revealed. Nothing is
+    (the `csv` / `json` / `xlsx` blocks of the mapping grammar) and a server-built probe mapping:
+    the caller never supplies a slot. Returns the probe and whether values were revealed. Nothing is
     written."""
     if type(format_options) is not dict or not _PROBE_BLOCKS.issuperset(format_options):
         raise MappingStoreError("mapping_invalid")
@@ -1152,10 +1234,7 @@ def review_probe(
         dataset_id=dataset_id,
         include_held_out=include_held_out,
     )
-    slot: dict[str, object] = dict(_PROBE_SLOTS.get(importer, {"key": "probe"}))
-    probe_mapping = _parse_document(
-        {"shape": "prompt_completion", "prompt": slot, "completion": slot, **format_options}
-    )
+    probe_mapping = probe_mapping_for(importer, format_options)
     with _storage_refusals():
         probe = probe_dataset_source(
             session,
@@ -1171,3 +1250,44 @@ def review_probe(
     if refusal is not None:
         raise MappingStoreError(refusal)
     return probe, reveal
+
+
+def review_worksheets(
+    session: Session,
+    context: TenantContext,
+    *,
+    project_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    role: str,
+    storage: DatasetObjectStorage,
+) -> tuple[WorksheetProbeResult, bool]:
+    """The importable worksheets of an XLSX dataset for `role`, and whether names were revealed
+    (FTF-H011-P7). A dataset that is not XLSX is `importer_unavailable`; a workbook the importer
+    refuses is a `failed` verdict with its own code; an outage or a changed object is a refusal
+    (Law 17). Nothing is written."""
+    include_held_out, reveal = dataset_visibility(
+        session, context, project_id=project_id, dataset_id=dataset_id, role=role
+    )
+    _dataset, _connection_id, _snapshot, importer = _authorized_dataset(
+        session,
+        context,
+        project_id=project_id,
+        dataset_id=dataset_id,
+        include_held_out=include_held_out,
+    )
+    if not SHEET_IMPORTERS.issuperset((importer,)):
+        raise MappingStoreError("importer_unavailable")
+    with _storage_refusals():
+        listing = list_dataset_worksheets(
+            session,
+            context,
+            project_id=project_id,
+            dataset_id=dataset_id,
+            include_held_out=include_held_out,
+            storage=storage,
+            reveal=reveal,
+        )
+    refusal = _verdict_refusal(listing.state, listing.failure_code)
+    if refusal is not None:
+        raise MappingStoreError(refusal)
+    return listing, reveal

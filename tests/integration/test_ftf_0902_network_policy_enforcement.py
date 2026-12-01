@@ -158,6 +158,9 @@ Run directly (on a host with Docker + kind + kubectl on PATH):
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import subprocess
 import sys
 import time
@@ -179,6 +182,8 @@ CALICO_MANIFEST_URL = (
     "https://raw.githubusercontent.com/projectcalico/calico/v3.28.2/manifests/calico.yaml"
 )
 NAMESPACE = "npt-test"
+# FTF-0909: the NetworkPolicy YAML each cluster actually had applied, for the evidence file.
+RENDERED_POLICIES: dict[str, str] = {}
 TARGET_LABELS = {"app": "target"}
 METADATA_ADDRESS = "169.254.169.254"
 PROBE_TIMEOUT_SECONDS = 5
@@ -573,6 +578,7 @@ def run_scenario(cluster: str, node_image: str, install_calico: bool) -> dict[st
         print(f"BLOCKED_EXTERNAL: fake metadata listener setup failed on {cluster!r}: {exc}")
 
     policy_yaml = build_network_policy_yaml(allowed_ip)
+    RENDERED_POLICIES[cluster] = policy_yaml
     print(f"--- rendered NetworkPolicy for {cluster!r} ---\n{policy_yaml}")
     apply_manifest(cluster, policy_yaml)
     # Real enforcement is not necessarily synchronous with the API server
@@ -658,6 +664,87 @@ def run_scenario(cluster: str, node_image: str, install_calico: bool) -> dict[st
             print(f"+ kubectl {' '.join(diag_args)}\n{result.stdout}{result.stderr}")
 
     return results
+
+
+def _docker_image_ref(image: str) -> str:
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", '{{.Id}} {{join .RepoDigests ","}}', image],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    ref = result.stdout.strip() if result.returncode == 0 else "not inspectable"
+    return f"{image} {ref}"
+
+
+def _observed(value: bool | str | None, yes: str, no: str) -> str:
+    if value is True:
+        return yes
+    if value is False:
+        return no
+    return "not_run"
+
+
+def write_zero_egress_evidence(
+    baseline: dict[str, bool | str], enforcing: dict[str, bool | str], failures: list[str]
+) -> None:
+    """FTF-0909: when SOVRA_ZERO_EGRESS_EVIDENCE_DIR is set, record what this run actually
+    observed (real probe outcomes, the applied policy YAML) as qualification evidence."""
+    out_dir = os.environ.get("SOVRA_ZERO_EGRESS_EVIDENCE_DIR")
+    if not out_dir:
+        return
+    from packages.security.zero_egress_qualification_report import write_probe_evidence
+
+    metadata_reason = "the fake metadata listener was not reachable on the baseline cluster"
+    checks = [
+        {
+            "check_id": "baseline_denied_reachable_without_enforcement",
+            "ref": "probe-results.json",
+            "observed": _observed(baseline.get("denied"), "reachable", "blocked"),
+        },
+        {
+            "check_id": "enforcing_allowed_endpoint",
+            "ref": "probe-results.json",
+            "observed": _observed(enforcing.get("allowed"), "reachable", "blocked"),
+        },
+        {
+            "check_id": "enforcing_denied_endpoint",
+            "ref": "probe-results.json",
+            "observed": _observed(enforcing.get("denied"), "reachable", "blocked"),
+        },
+        {
+            "check_id": "enforcing_dns_carve_out",
+            "ref": "probe-results.json",
+            "observed": _observed(enforcing.get("dns"), "resolves", "fails"),
+        },
+    ]
+    if baseline.get("metadata") is True:
+        observed = _observed(enforcing.get("metadata"), "reachable", "blocked")
+    else:
+        observed = "not_run"
+    metadata_check = {"check_id": "enforcing_cloud_metadata", "observed": observed}
+    if observed == "not_run":
+        metadata_check["reason"] = metadata_reason
+    else:
+        metadata_check["ref"] = "probe-results.json"
+    checks.append(metadata_check)
+    policy = RENDERED_POLICIES.get("npt-enforcing", "")
+    results = {"baseline": baseline, "enforcing": enforcing, "failures": failures}
+    write_probe_evidence(
+        Path(out_dir),
+        "network_policy_enforcement",
+        checks,
+        {
+            "enforcing-networkpolicy.yaml": policy.encode(),
+            "probe-results.json": json.dumps(results, sort_keys=True, indent=2).encode(),
+        },
+        hashlib.sha256(policy.encode()).hexdigest(),
+        subject={
+            "enforcing_node_image": _docker_image_ref(NODE_IMAGE_ENFORCING),
+            "baseline_node_image": _docker_image_ref(NODE_IMAGE_BASELINE),
+            "cni": CALICO_MANIFEST_URL,
+        },
+    )
 
 
 def main() -> int:
@@ -749,6 +836,8 @@ def main() -> int:
             "BLOCKED_EXTERNAL: metadata sub-scenario not asserted (baseline reachability was not "
             "established -- see above)"
         )
+
+    write_zero_egress_evidence(baseline_results, enforcing_results, failures)
 
     if failures:
         print(f"\nFTF-0902 network-policy enforcement integration: {len(failures)} failed")
