@@ -2,14 +2,14 @@
 # ruff: noqa: E501
 # mypy: disable-error-code="misc,arg-type,attr-defined,assignment,call-arg,index,union-attr,var-annotated"
 """FTF-H011-P7 -- real PostgreSQL 16 proof that grouped, label-mapped and XLSX mappings are stored,
-previewed and approved (migration 0042 and `dataset_mapping_store`).
+previewed and approved (migration 0044 and `dataset_mapping_store`).
 
 Reuses the FTF-H011-P2 harness (`tests/integration/test_ftf_h011_p2_dataset_mappings.py`): real
 `datasets` rows through the FTF-0501-P1 upload store, the real preview service over the real
 importers (CSV with FTF-H011-P5's `GroupAssembler`, XLSX through FTF-0505 / FTF-H011-P6), the
 restricted `sovra_app` role, and an in-memory `stream_object_windows` byte store.
 
-- migration 0042: upgrade / downgrade / upgrade with one head; the importer CHECK admits exactly
+- migration 0044: upgrade / downgrade / upgrade with one head; the importer CHECK admits exactly
   csv/json/jsonl/xlsx after upgrade and csv/json/jsonl after downgrade; `dataset_mappings` keeps
   ENABLE + FORCE row-level security, its one non-allow-all `tenant_isolation` policy and no DELETE
   grant; downgrade fails closed while an XLSX row exists;
@@ -74,8 +74,8 @@ def migrations(env: p2.Env, url: str) -> None:
         check(f"{label} runs cleanly\n{done.stderr[-600:]}", done.returncode == 0)
     current = p2._alembic(["current"], url).stdout
     check(
-        f"downgrade -1 lands on 0041_evaluation_runs ({current.strip()!r})",
-        "0041_evaluation_runs" in current,
+        f"downgrade -1 lands on 0043_review_queues ({current.strip()!r})",
+        "0043_review_queues" in current,
     )
     before = constraint(env, "ck_dataset_mappings_importer") or ""
     check(
@@ -91,8 +91,8 @@ def migrations(env: p2.Env, url: str) -> None:
     check(f"upgrade head again runs cleanly\n{done.stderr[-600:]}", done.returncode == 0)
     heads = p2._alembic(["heads"], url).stdout
     check(
-        f"exactly one head, 0042 ({heads!r})",
-        heads.count("(head)") == 1 and "0042_dataset_mappings_p7" in heads,
+        f"exactly one head, 0044 ({heads!r})",
+        heads.count("(head)") == 1 and "0044_dataset_mappings_p7" in heads,
     )
     after = constraint(env, "ck_dataset_mappings_importer") or ""
     check(
@@ -534,7 +534,7 @@ def downgrade_fails_closed(url: str) -> None:
         done.returncode != 0 and "ck_dataset_mappings_importer" in (done.stderr + done.stdout),
     )
     heads = p2._alembic(["current"], url).stdout
-    check(f"the database stays at 0042 ({heads.strip()!r})", "0042_dataset_mappings_p7" in heads)
+    check(f"the database stays at 0044 ({heads.strip()!r})", "0044_dataset_mappings_p7" in heads)
 
 
 def main() -> None:
