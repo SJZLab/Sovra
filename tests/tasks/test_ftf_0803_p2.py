@@ -398,6 +398,11 @@ def part_g_requests_and_happy_path() -> None:
             "the same holder with a different request is holder_conflict",
             code_of(lambda: w.acquire(w.ctx1, "job-1", 20 * GIB, TWO)) == "holder_conflict",
         )
+        check(
+            "G5",
+            "a SMALLER request from the same holder is a conflict too",
+            code_of(lambda: w.acquire(w.ctx1, "job-1", 5 * GIB, TWO)) == "holder_conflict",
+        )
         check("G5", "and nothing was written", len(w.rows()) == 1 and len(w.audit.events) == 1)
         other = w.acquire(w.ctx2, "job-1", 10 * GIB, TWO)
         check(
