@@ -176,6 +176,8 @@ _REUSABLE_PAIRS: Final = frozenset(
 # `GroupAssembler`); every other importer would fail it at its first row, so it is refused up front
 # (the database CHECK `ck_dataset_mappings_grouped_csv` holds the same rule).
 GROUPED_IMPORTERS: Final = frozenset({csv_importer.IMPORTER_NAME})
+# The importer that reads a named worksheet (an exact-membership set, like the two above).
+SHEET_IMPORTERS: Final = frozenset({xlsx_importer.IMPORTER_NAME})
 
 CODES: Final = frozenset(
     {
@@ -676,7 +678,7 @@ def check_importer_fit(mapping: ImportMapping, importer: str) -> None:
     worksheet (`mapping_invalid`; the XLSX importer reads exactly the named sheet)."""
     if mapping.group_rows is not None and not GROUPED_IMPORTERS.issuperset((importer,)):
         raise MappingStoreError("mapping_unsupported")
-    if importer == xlsx_importer.IMPORTER_NAME and type(mapping.document.get("xlsx")) is not dict:
+    if SHEET_IMPORTERS.issuperset((importer,)) and type(mapping.document.get("xlsx")) is not dict:
         raise MappingStoreError("mapping_invalid")
 
 
@@ -1273,7 +1275,7 @@ def review_worksheets(
         dataset_id=dataset_id,
         include_held_out=include_held_out,
     )
-    if importer != xlsx_importer.IMPORTER_NAME:
+    if not SHEET_IMPORTERS.issuperset((importer,)):
         raise MappingStoreError("importer_unavailable")
     with _storage_refusals():
         listing = list_dataset_worksheets(

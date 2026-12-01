@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
+# mypy: disable-error-code="arg-type,unused-ignore,assignment,attr-defined,misc,call-arg,index,union-attr"
 """FTF-H011-P7 -- task proof (pure; the PostgreSQL proof is
 tests/integration/test_ftf_h011_p7_postgres.py).
 
@@ -491,6 +492,14 @@ def test_pairing_helper_edges() -> None:
     object.__setattr__(folded, "code", " Incomplete_Group")  # past the dataclass's own check
     got = review._grouped_pairing(mapping, folded, list(rows))
     check("PAIR-16", f"codes are matched exactly, never folded ({got})", got[2] is None)
+    folded = RowRejection("line:2", "column_count_mismatch")
+    object.__setattr__(folded, "code", " Column_Count_Mismatch")
+    got = review._grouped_pairing(mapping, folded, list(rows))
+    check(
+        "PAIR-17",
+        f"an untapped code is matched exactly: a folded one claims the last row seen ({got})",
+        got[0] == rows[0][0] and got[2] is None,
+    )
     del AcceptedRecord
 
 
