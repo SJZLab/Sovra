@@ -20,6 +20,15 @@ and then each control is removed one at a time and the command must turn RED nam
   psa-privileged      namespace relabelled privileged  -> psa_enforce_not_restricted + all four
                                                           admission probes ADMITTED
   wide-clusterrole    cluster-admin bound to the SA    -> rbac_binding_grants_job_identity
+  user-clusterrole    cluster-admin bound to the SA's  -> rbac_binding_grants_job_identity
+                      RBAC username (User subject)
+  ingress-open        an extra allow-all ingress policy -> network_policy_ingress_open
+  egress-all-ns       an extra egress policy to every   -> network_policy_egress_open
+                      namespace (namespaceSelector {})
+  egress-split        an extra egress policy to          -> network_policy_egress_open
+                      0.0.0.0/1 + 128.0.0.0/1
+  egress-all-ns-exists an extra egress policy to every  -> network_policy_egress_open
+                      namespace via `Exists` on kubernetes.io/metadata.name
   quota-removed       ResourceQuota deleted            -> resource_quota_missing
   sa-automount        SA token automount turned on     -> service_account_token_automount
   broken-positive     allowed endpoint is a dead port  -> positive_egress_control_failed
@@ -424,6 +433,67 @@ def stage_enforcing() -> None:
             sorted(codes(result)),
         )
         k("delete", "clusterrolebinding", "sovra-job-wide")
+
+        # Round 2 (L2 return): the same identity under its RBAC username, and open peers that only
+        # the selector/CIDR shape reveals. Each extra policy selects the job pods, then is removed.
+        k(
+            "create",
+            "clusterrolebinding",
+            "sovra-job-as-user",
+            "--clusterrole=cluster-admin",
+            f"--user=system:serviceaccount:{NS}:{SA}",
+        )
+        rc, result = admit(cluster, "user-clusterrole", allowed, denied)
+        expect_blocked(
+            cluster, "user-clusterrole", rc, result, {"rbac_binding_grants_job_identity"}
+        )
+        check(
+            "user-clusterrole",
+            "only the RBAC control failed",
+            codes(result) == {"rbac_binding_grants_job_identity"},
+            sorted(codes(result)),
+        )
+        k("delete", "clusterrolebinding", "sovra-job-as-user")
+        for case, spec, code in (
+            (
+                "ingress-open",
+                "policyTypes: [Ingress]\n  ingress:\n    - {}",
+                "network_policy_ingress_open",
+            ),
+            (
+                "egress-all-ns",
+                "policyTypes: [Egress]\n  egress:\n    - to: [{namespaceSelector: {}}]",
+                "network_policy_egress_open",
+            ),
+            (
+                "egress-all-ns-exists",
+                "policyTypes: [Egress]\n  egress:\n    - to: [{namespaceSelector:"
+                " {matchExpressions: [{key: kubernetes.io/metadata.name, operator: Exists}]}}]",
+                "network_policy_egress_open",
+            ),
+            (
+                "egress-split",
+                "policyTypes: [Egress]\n  egress:\n    - to: [{ipBlock: {cidr: 0.0.0.0/1}},"
+                " {ipBlock: {cidr: 128.0.0.0/1}}]",
+                "network_policy_egress_open",
+            ),
+        ):
+            apply(
+                cluster,
+                "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"
+                f"metadata: {{name: {case}, namespace: {NS}}}\n"
+                f"spec:\n  podSelector: {{matchLabels: {{app: {JOB_LABELS['app']}}}}}\n  {spec}\n",
+            )
+            rc, result = admit(cluster, case, allowed, denied)
+            expect_blocked(cluster, case, rc, result, {code})
+            check(
+                case,
+                "the extra policy is named",
+                any(f["code"] == code and f["detail"] == case for f in result.get("findings", [])),
+                result.get("findings"),
+            )
+            k("-n", NS, "delete", "networkpolicy", case)
+            no_probe_pods_left(cluster, case)
 
         k("-n", NS, "delete", "resourcequota", "jobs-quota")
         rc, result = admit(cluster, "quota-removed", allowed, denied)
