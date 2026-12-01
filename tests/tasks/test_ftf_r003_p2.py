@@ -323,7 +323,9 @@ def compiled_job() -> tuple[fix.Case, cc.CompiledAxolotlInputs, Path]:
 def interpreter(body: str) -> str:
     """An executable stand-in for the interpreter, receiving the supervisor's exact argv."""
     path = Path(tempfile.mkdtemp(prefix="ftfr003-interp-")) / "python"
-    path.write_text("#!/bin/bash\n" + body)
+    # The real preflight child (FTF-R003-P3) runs before the trainer launch; pass it through.
+    passthrough = f'case "$2" in *preflight_step.py) exec {sys.executable} "$@";; esac\n'
+    path.write_text("#!/bin/bash\n" + passthrough + body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return str(path)
 
@@ -418,10 +420,10 @@ def supervisor_suite() -> None:
     started = time.monotonic()
     expect(
         "child exceeds the wall-clock budget",
-        lambda: supervise(compiled, job, hang, 2),
+        lambda: supervise(compiled, job, hang, 75),
         "time_limit_exceeded",
     )
-    check("budget enforced promptly", time.monotonic() - started < 30)
+    check("budget enforced promptly", time.monotonic() - started < 120)
     time.sleep(0.5)
     alive = []
     for pid in pids.read_text().split():

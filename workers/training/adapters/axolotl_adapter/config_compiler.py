@@ -54,6 +54,7 @@ so a QLoRA run is BLOCKED_EXTERNAL until a GPU worker exists (FTF-R003 clause ta
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -92,6 +93,7 @@ __all__ = [
     "DatasetSplit",
     "check_axolotl_config",
     "compile_axolotl_inputs",
+    "compile_resume_config",
     "installed_dependency_tuple",
     "validate_with_installed_axolotl",
 ]
@@ -479,6 +481,9 @@ def _write_split(
     )
 
 
+_SPLIT_ROLES: Final = frozenset({"train", "validation"})
+
+
 def _ordered_splits(
     splits: Sequence[DatasetSplit], server: Mapping[str, Any]
 ) -> tuple[DatasetSplit, DatasetSplit]:
@@ -489,10 +494,11 @@ def _ordered_splits(
             raise _fail("dataset_role_invalid", "split_role_is_not_a_string")
         if role in HELDOUT_ROLES:
             raise _fail("final_data_refused", "held_out_split_never_mounted_for_training")
-        if role not in ("train", "validation") or role in by_role:
-            raise _fail("dataset_role_invalid", "split_role_not_train_or_validation_once")
-        by_role[role] = split
-    if set(by_role) != {"train", "validation"}:
+        if role not in _SPLIT_ROLES:
+            raise _fail("dataset_role_invalid", "split_role_not_train_or_validation")
+        if by_role.setdefault(role, split) is not split:
+            raise _fail("dataset_role_invalid", "split_role_given_twice")
+    if _SPLIT_ROLES - by_role.keys():
         raise _fail("dataset_role_invalid", "train_and_validation_splits_required")
     for role in ("train", "validation"):
         if by_role[role].role_sha256 != server[f"{role}_role_sha256"]:
@@ -771,4 +777,40 @@ def compile_axolotl_inputs(
         datasets=files,
         effective_hyperparameters=MappingProxyType({k: document[k] for k in _EFFECTIVE_KEYS}),
         dependency_tuple=MappingProxyType(dependencies),
+    )
+
+
+def compile_resume_config(
+    compiled: CompiledAxolotlInputs, *, job_directory: Path, checkpoint: Path
+) -> CompiledAxolotlInputs:
+    """The same compiled job, resumed from one of its own checkpoints: the identical config plus
+    `resume_from_checkpoint`, written as `<job>/axolotl/resume-<step>.yml`, guard-checked and
+    validated by the installed release. The datasets and every other value are unchanged (Section
+    17: exact resume under the same locked configuration). Whether the checkpoint may be trusted
+    is the supervisor's check (`trusted_resume_checkpoint`), made again before the launch."""
+    document = dict(compiled.config)
+    if "resume_from_checkpoint" in document:
+        raise _fail("config_value_invalid", "already_a_resume_config")
+    document["resume_from_checkpoint"] = str(checkpoint)
+    check_axolotl_config(document, job_directory)
+    raw = (_canonical(document) + "\n").encode("ascii")
+    path = (
+        job_directory
+        / COMPILE_DIRECTORY
+        / f"resume-{checkpoint.name.removeprefix('checkpoint-')}.yml"
+    )
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        raise _fail("compile_directory_exists", "resume_config_already_written") from None
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        validate_with_installed_axolotl(path, digest)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return dataclasses.replace(
+        compiled, config_path=path, config=MappingProxyType(document), config_sha256=digest
     )

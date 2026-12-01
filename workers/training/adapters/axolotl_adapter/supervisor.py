@@ -92,8 +92,10 @@ __all__ = [
     "AxolotlRunError",
     "EngineRunReceipt",
     "PublishedFiles",
+    "check_preflight_report",
     "child_environment",
     "supervise_axolotl_run",
+    "trusted_resume_checkpoint",
     "verify_run_outputs",
 ]
 
@@ -101,6 +103,8 @@ STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
 ENTRY_MODULE: Final = "axolotl.cli.train"
 LOAD_CHECK: Final = Path(__file__).resolve().with_name("load_check.py")
+PREFLIGHT: Final = Path(__file__).resolve().with_name("preflight_step.py")
+IGNORE_INDEX: Final = -100
 LOAD_CHECK_SECONDS: Final = 600
 MAX_OPEN_FILES: Final = 4096
 
@@ -118,6 +122,8 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
+    "preflight_failed",
+    "resume_incompatible",
     "time_limit_exceeded",
 )
 
@@ -175,6 +181,10 @@ class EngineRunReceipt:
     max_logit_delta: float
     publication_path: Path
     publication_sha256: str
+    publication_generation: int
+    preflight_loss: float
+    adapter_gradient_norms: Mapping[str, float]
+    resumed_from_step: int | None
 
 
 # -- the child's environment ---------------------------------------------------------------------
@@ -369,6 +379,139 @@ def _load_back(
     return delta
 
 
+def _rows(path: Path) -> list[str]:
+    rows = []
+    for line in path.read_text("ascii").splitlines():
+        row = json.loads(line)
+        rows.append(json.dumps([row["input_ids"], row["labels"]], separators=(",", ":")))
+    return sorted(rows)
+
+
+def _preflight_refused(reason: str) -> AxolotlRunError:
+    return _fail("preflight_failed", reason)
+
+
+def check_preflight_report(
+    report: object, compiled_rows: list[str]
+) -> tuple[float, dict[str, float]]:
+    """Judges the preflight child's report (see `preflight_step.py`): the trainer's rows are the
+    compiled rows, every row is supervised, the first batch is made of those rows, the loss is
+    finite, LoRA weights get finite gradients (every `lora_B` one non-zero; `lora_A` is exactly
+    zero on the first step because `lora_B` starts at zero) and no other parameter trains."""
+    if type(report) is not dict:
+        raise _preflight_refused("preflight_report_missing")
+    rows = report.get("train_rows")
+    if type(rows) is not list or not rows:
+        raise _preflight_refused("trainer_has_no_rows")
+    trainer_rows = sorted(json.dumps(row, separators=(",", ":")) for row in rows)
+    if trainer_rows != compiled_rows:
+        raise _preflight_refused("trainer_rows_differ_from_compiled_rows")
+    for _ids, labels in rows:
+        if all(label == IGNORE_INDEX for label in labels):
+            raise _preflight_refused("trainer_row_has_no_supervised_token")
+    batch = report.get("batch")
+    if type(batch) is not dict:
+        raise _preflight_refused("trainer_batch_missing")
+    known = set(trainer_rows)
+    columns = [batch.get(key) for key in ("input_ids", "labels", "attention_mask")]
+    if any(type(c) is not list for c in columns) or len({len(c) for c in columns}) != 1:
+        raise _preflight_refused("trainer_batch_malformed")
+    for ids, labels, mask in zip(*columns, strict=True):
+        length = sum(mask)
+        row = json.dumps([ids[:length], labels[:length]], separators=(",", ":"))
+        if row not in known or any(label != IGNORE_INDEX for label in labels[length:]):
+            raise _preflight_refused("trainer_batch_is_not_the_compiled_rows")
+    if not batch.get("input_ids"):
+        raise _preflight_refused("trainer_batch_missing")
+    loss = report.get("loss")
+    if type(loss) is not float or not math.isfinite(loss):
+        raise _preflight_refused("preflight_loss_not_finite")
+    parameters = report.get("parameters")
+    if type(parameters) is not dict or not parameters:
+        raise _preflight_refused("preflight_parameters_missing")
+    gradients: dict[str, float] = {}
+    for name, facts in sorted(parameters.items()):
+        lora = ".lora_A." in name or ".lora_B." in name
+        norm = facts.get("grad_norm") if type(facts) is dict else None
+        trains = type(facts) is dict and facts.get("requires_grad") is True
+        if not lora:
+            if trains or norm is not None:
+                raise _preflight_refused("base_parameter_is_trained")
+            continue
+        if not trains or type(norm) is not float or not math.isfinite(norm):
+            raise _preflight_refused("adapter_parameter_without_finite_gradient")
+        if ".lora_B." in name and norm <= 0.0:
+            raise _preflight_refused("adapter_gradient_is_zero")
+        gradients[name] = norm
+    if not gradients:
+        raise _preflight_refused("no_adapter_parameter")
+    return loss, gradients
+
+
+def _preflight(
+    *,
+    interpreter: str,
+    compiled: CompiledAxolotlInputs,
+    environment: Mapping[str, str],
+    run_directory: Path,
+    job_directory: Path,
+    seconds: float,
+) -> tuple[float, dict[str, float]]:
+    scratch = job_directory / "preflight"
+    shutil.rmtree(scratch, ignore_errors=True)
+    report_path = run_directory / "preflight.log"
+    argv = [interpreter, "-I", str(PREFLIGHT), str(compiled.config_path), str(scratch)]
+    try:
+        code, _seconds = _run_child(
+            argv,
+            environment=environment,
+            cwd=run_directory / "cwd",
+            log_path=report_path,
+            seconds=seconds,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if code != 0:
+        raise _preflight_refused("preflight_child_failed")
+    report: object = None
+    for line in reversed(report_path.read_text("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                report = None
+            break
+    return check_preflight_report(report, _rows(compiled.datasets[0].path))
+
+
+def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sha256: str) -> Path:
+    """A checkpoint of this job that the approved worker published, unchanged since: its files
+    re-hash to the published manifest, and it was trained under the same resolved config.
+    Anything else is `resume_incompatible` (Section 17: never a silent restart)."""
+    try:
+        document = json.loads((job_directory / "publication.json").read_text("ascii"))
+    except (OSError, ValueError):
+        raise _fail("resume_incompatible", "no_published_checkpoint") from None
+    if type(document) is not dict or document.get("training_config_sha256") != (
+        training_config_sha256
+    ):
+        raise _fail("resume_incompatible", "checkpoint_from_another_training_config")
+    entries = [
+        c for c in document.get("checkpoints", []) if type(c) is dict and c.get("step") == step
+    ]
+    if len(entries) != 1:
+        raise _fail("resume_incompatible", "checkpoint_not_published")
+    directory = job_directory / "output" / f"checkpoint-{step}"
+    if not directory.is_dir():
+        raise _fail("resume_incompatible", "published_checkpoint_missing")
+    current = _publish(directory, step)
+    if [list(f) for f in current.files] != entries[0].get("files"):
+        raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    if current.manifest_sha256 != entries[0].get("manifest_sha256"):
+        raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    return directory
+
+
 def _quarantine(job_directory: Path, output_directory: Path) -> None:
     if output_directory.exists():
         target = job_directory / "quarantine"
@@ -427,6 +570,32 @@ def supervise_axolotl_run(
     environment = child_environment(
         run_directory, interpreter=interpreter, device=device, temporary=temporary
     )
+    resumed_from: int | None = None
+    if "resume_from_checkpoint" in config:
+        resume_path = Path(config["resume_from_checkpoint"])
+        match = _CHECKPOINT.fullmatch(resume_path.name)
+        if match is None or resume_path.parent != output_directory:
+            shutil.rmtree(temporary, ignore_errors=True)
+            raise _fail("resume_incompatible", "resume_path_is_not_a_job_checkpoint")
+        resumed_from = int(match.group(1))
+        try:
+            trusted_resume_checkpoint(job_directory, resumed_from, compiled.training_config_sha256)
+        except AxolotlRunError:
+            shutil.rmtree(temporary, ignore_errors=True)
+            raise
+    deadline = time.monotonic() + wall_clock_seconds
+    try:
+        preflight_loss, gradients = _preflight(
+            interpreter=interpreter,
+            compiled=compiled,
+            environment=environment,
+            run_directory=run_directory,
+            job_directory=job_directory,
+            seconds=wall_clock_seconds,
+        )
+    except AxolotlRunError:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
     argv = [interpreter, "-I", "-m", ENTRY_MODULE, str(compiled.config_path)]
     try:
         code, seconds = _run_child(
@@ -434,7 +603,7 @@ def supervise_axolotl_run(
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=run_directory / "axolotl.log",
-            seconds=wall_clock_seconds,
+            seconds=max(deadline - time.monotonic(), 0.0),
         )
         if code < 0:
             raise _fail("child_killed", "trainer_was_killed_by_a_signal")
@@ -461,8 +630,13 @@ def supervise_axolotl_run(
 
     artifact = _publish(output_directory, None)
     published = tuple(_publish(path, n) for n, path in checkpoints)
+    generation = 1
+    if resumed_from is not None:
+        previous = json.loads((job_directory / "publication.json").read_text("ascii"))
+        generation = int(previous["generation"]) + 1
     document = {
-        "generation": 1,
+        "generation": generation,
+        "resumed_from_step": resumed_from,
         "training_config_sha256": compiled.training_config_sha256,
         "config_sha256": compiled.config_sha256,
         "component_lock_sha256": lock_sha256,
@@ -497,4 +671,8 @@ def supervise_axolotl_run(
         max_logit_delta=delta,
         publication_path=publication,
         publication_sha256=hashlib.sha256(body).hexdigest(),
+        publication_generation=generation,
+        preflight_loss=preflight_loss,
+        adapter_gradient_norms=MappingProxyType(gradients),
+        resumed_from_step=resumed_from,
     )
