@@ -711,10 +711,15 @@ def _perform(
         raw = response.read(_MAX_RESPONSE_BYTES + 1)
         status = response.status
         response_headers = dict(response.getheaders())
+        owed = response.length or 0
     except (OSError, HTTPException, UnicodeError, ValueError):
         raise BoundaryTransportError("in-boundary connection failed") from None
     finally:
         conn.close()
+    # read(amt) stops quietly when the peer closes early; bytes still owed under
+    # the declared Content-Length mean a truncated body, never a complete one.
+    if owed > 0 and len(raw) <= _MAX_RESPONSE_BYTES:
+        raise BoundaryTransportError("in-boundary response ended early")
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise BoundaryTransportError("in-boundary response exceeded the size bound")
     return status, response_headers, raw

@@ -103,6 +103,37 @@ def _s3_server(host: str) -> tuple[ThreadingHTTPServer, _S3State]:
             if state.mode == "redirect":
                 self._send(302, b"", {"Location": "http://127.0.0.2:9/elsewhere"})
                 return
+            if state.mode == "badchunk":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"zz\r\nnot-a-chunk\r\n")
+                self.close_connection = True
+                return
+            if "/empty" in self.path and self.headers.get("Range"):
+                self._send(416, b"", {"Content-Range": "bytes */0"})
+                return
+            if "/badrange" in self.path and self.headers.get("Range"):
+                self._send(416, b"", {"Content-Range": "bytes */5"})
+                return
+            if "/plain200" in self.path:
+                self._send(200, OBJECT[:100], {"ETag": state.etag})
+                return
+            if "/noetag" in self.path:
+                self._send(206, OBJECT[:100], {"Content-Range": f"bytes 0-99/{len(OBJECT)}"})
+                return
+            if "/wrongstart" in self.path:
+                self._send(
+                    206,
+                    OBJECT[:100],
+                    {"Content-Range": f"bytes 5-104/{len(OBJECT)}", "ETag": state.etag},
+                )
+                return
+            if "/short206" in self.path:
+                self._send(
+                    206, OBJECT[:10], {"Content-Range": "bytes 0-999/5000", "ETag": state.etag}
+                )
+                return
             if state.mode == "truncate":
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(OBJECT)))
@@ -119,11 +150,12 @@ def _s3_server(host: str) -> tuple[ThreadingHTTPServer, _S3State]:
                     self._send(412, b"")
                     return
                 first, last = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+                size = len(OBJECT) + (1 if state.mode == "grow" and first > 0 else 0)
                 last = min(last, len(OBJECT) - 1)
                 self._send(
                     206,
                     OBJECT[first : last + 1],
-                    {"Content-Range": f"bytes {first}-{last}/{len(OBJECT)}", "ETag": state.etag},
+                    {"Content-Range": f"bytes {first}-{last}/{size}", "ETag": state.etag},
                 )
                 return
             self._send(200, OBJECT if self.command == "GET" else b"", {"ETag": state.etag})
@@ -138,6 +170,7 @@ def _s3_server(host: str) -> tuple[ThreadingHTTPServer, _S3State]:
             return
 
     server = ThreadingHTTPServer((host, 0), Handler)
+    server.handle_error = lambda *_a: None  # type: ignore[method-assign]  # client closed early
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, state
 
@@ -529,6 +562,161 @@ def test_client() -> None:
     )
 
 
+def _err(fn: Any) -> BaseException | None:
+    try:
+        result = fn()
+        if hasattr(result, "__next__"):
+            list(result)
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+    return None
+
+
+def test_client_edges() -> None:
+    """Every branch of the routed read paths, on the boundary path."""
+    client = S3Client(S3Endpoint("http", "127.0.0.1", PORT_A), CREDS, boundary=BOUNDARY)
+    for kwargs, why in (({"chunk_size": 0}, "chunk 0"), ({"chunk_size": -1}, "chunk -1")):
+        e = _err(lambda k=kwargs: client.stream_object("b", "obj", **k))
+        check("FTF-H027-P4-C", f"stream_object refuses {why}", type(e) is ValueError)
+    for kwargs, why in (
+        ({"chunk_size": 0}, "chunk 0"),
+        ({"window_bytes": 0}, "window 0"),
+        ({"chunk_size": -5}, "chunk -5"),
+        ({"window_bytes": -5}, "window -5"),
+    ):
+        e = _err(lambda k=kwargs: client.stream_object_windows("b", "obj", **k))
+        check("FTF-H027-P4-C", f"stream_object_windows refuses {why}", type(e) is ValueError)
+    check(
+        "FTF-H027-P4-C",
+        "chunk 1 is accepted",
+        next(client.stream_object("b", "obj", chunk_size=1)) == OBJECT[:1],
+    )
+    e = _err(lambda: client.stream_object("b", "missing"))
+    check(
+        "FTF-H027-P4-C",
+        "stream_object 404 is an S3Error carrying the real reason",
+        type(e) is S3Error and e.status_code == 404 and e.message == "Not Found",
+    )
+    e = _err(lambda: client.stream_object_windows("b", "missing"))
+    check(
+        "FTF-H027-P4-C",
+        "a windowed 404 is an S3Error carrying the real reason",
+        type(e) is S3Error and e.status_code == 404 and e.message == "Not Found",
+    )
+    check(
+        "FTF-H027-P4-C",
+        "an empty object (416 bytes */0) yields nothing",
+        list(client.stream_object_windows("b", "empty")) == [],
+    )
+    e = _err(lambda: client.stream_object_windows("b", "badrange"))
+    check(
+        "FTF-H027-P4-C",
+        "a 416 for a non-empty object is an S3Error, not empty",
+        type(e) is S3Error and e.status_code == 416,
+    )
+    for key, why in (
+        ("plain200", "a 200 instead of 206"),
+        ("noetag", "no ETag"),
+        ("wrongstart", "a window that starts elsewhere"),
+    ):
+        e = _err(lambda k=key: client.stream_object_windows("b", k))
+        check(
+            "FTF-H027-P4-C",
+            f"{why} is UnexpectedWindow",
+            type(e) is S3Error and e.code == "UnexpectedWindow",
+        )
+    e = _err(lambda: client.stream_object_windows("b", "short206"))
+    check(
+        "FTF-H027-P4-C",
+        "a window that ends short is ShortWindow",
+        type(e) is S3Error and e.code == "ShortWindow",
+    )
+    STATE_A.mode = "grow"
+    try:
+        e = _err(lambda: client.stream_object_windows("b", "obj", window_bytes=1_000_000))
+    finally:
+        STATE_A.mode = "ok"
+    check(
+        "FTF-H027-P4-C",
+        "a size change between windows is S3ObjectChanged",
+        type(e) is S3ObjectChanged,
+    )
+    gen = client.stream_object_windows("b", "obj", window_bytes=1_000_000)
+    next(gen)
+    STATE_A.etag = '"ETAG-1"'
+    try:
+        e = _err(lambda: list(gen))
+    finally:
+        STATE_A.etag = '"etag-1"'
+    check(
+        "FTF-H027-P4-C",
+        "an ETag differing only in case is a changed object",
+        type(e) is S3ObjectChanged,
+    )
+    url = f"http://127.0.0.1:{PORT_A}/b/o"
+    STATE_A.mode = "badchunk"
+    try:
+        fetch_err = _err(lambda: pb.boundary_fetch(BOUNDARY, "data", url, **PROFILES))
+        st = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
+        try:
+            stream_err = _err(lambda: st.read(10))
+        finally:
+            st.close()
+    finally:
+        STATE_A.mode = "ok"
+    check(
+        "FTF-H027-P4-S",
+        "a malformed chunked body is a coded failure (fetch)",
+        type(fetch_err) is BoundaryTransportError,
+    )
+    check(
+        "FTF-H027-P4-S",
+        "a malformed chunked body is a coded failure (stream)",
+        type(stream_err) is BoundaryTransportError,
+    )
+    STATE_A.mode = "truncate"
+    try:
+        trunc = _err(lambda: pb.boundary_fetch(BOUNDARY, "data", url, **PROFILES))
+    finally:
+        STATE_A.mode = "ok"
+    check(
+        "FTF-H027-P4-S",
+        "boundary_fetch: a truncated body is a coded failure",
+        type(trunc) is BoundaryTransportError,
+    )
+    st = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
+    with st as entered:
+        check("FTF-H027-P4-S", "a stream's context manager yields the stream", entered is st)
+        entered.read()
+    check(
+        "FTF-H027-P4-S", "leaving the stream's context closes its connection", st._conn.sock is None
+    )
+    st2 = open_boundary_stream(BOUNDARY, "data", url, **PROFILES)
+    st2.close()
+    check("FTF-H027-P4-S", "close() closes the connection", st2._conn.sock is None)
+    import urllib.request as ur
+
+    req = ur.Request(url, method="GET")
+    r = client._open(req)
+    with r as entered_r:
+        check(
+            "FTF-H027-P4-C", "the client response's context manager yields itself", entered_r is r
+        )
+        entered_r.read()
+    check(
+        "FTF-H027-P4-C",
+        "leaving the client response closes the connection",
+        r._stream._conn.sock is None,
+    )
+    r2 = client._open(req)
+    r2.close()
+    check(
+        "FTF-H027-P4-C",
+        "the client response's close() closes the connection",
+        r2._stream._conn.sock is None,
+    )
+
+
 def test_runtime() -> None:
     script = (
         "import sys; sys.path[:0]=[{root!r},{api!r}]\n"
@@ -705,6 +893,7 @@ def main() -> int:
     os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
     test_stream()
     test_client()
+    test_client_edges()
     test_runtime()
     if os.environ.get("FTFH027P4_SUITE_FAULT") != "1" and not FAILURES:
         run_faults()
