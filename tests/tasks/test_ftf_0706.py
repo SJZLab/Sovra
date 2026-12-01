@@ -727,6 +727,20 @@ def consistency_suite() -> None:
         "weights_index_inconsistent",
         reason="several_weight_files_without_index",
     )
+    cased = dict(shards)
+    cased["model-00002-of-00002.safetensors"] = safetensors_bytes("A.weight")
+    cased["model.safetensors.index.json"] = json.dumps(
+        {
+            "weight_map": {
+                "a.weight": "model-00001-of-00002.safetensors",
+                "A.weight": "model-00002-of-00002.safetensors",
+            }
+        }
+    ).encode()
+    check(
+        "tensor names are exact: a.weight and A.weight in two shards load",
+        run(build_case(cased)).error is None,
+    )
     dup = dict(shards)
     dup["model-00002-of-00002.safetensors"] = safetensors_bytes("a.weight")
     dup["model.safetensors.index.json"] = json.dumps(
