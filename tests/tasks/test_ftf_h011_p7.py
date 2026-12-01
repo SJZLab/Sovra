@@ -74,9 +74,12 @@ def grouped_doc(**overrides: Any) -> dict[str, Any]:
     return document
 
 
-def preview(data: bytes, document: dict[str, Any], *, reveal: bool = True) -> Any:
+def preview(
+    data: bytes, document: dict[str, Any], *, reveal: bool = True, limits: Any = None
+) -> Any:
     sha = hashlib.sha256(data).hexdigest()
-    reader = ChunkReader(iter([data]), expected_size=len(data), expected_sha256=sha)
+    extra = {} if limits is None else {"limits": limits}
+    reader = ChunkReader(iter([data]), expected_size=len(data), expected_sha256=sha, **extra)
     return review.run_mapping_preview(
         reader,
         mapping_from_object(document),
@@ -84,6 +87,7 @@ def preview(data: bytes, document: dict[str, Any], *, reveal: bool = True) -> An
         dataset_sha256=sha,
         tool_schemas=None,
         reveal=reveal,
+        **extra,
     )
 
 
@@ -358,6 +362,25 @@ def test_contract() -> None:
         "the mapping-worksheets operation exists",
         op.get("operationId") == "listDatasetMappingWorksheets",
     )
+    row = review.MappingPreviewRow(
+        "record:1",
+        "rejected",
+        "incomplete_group",
+        None,
+        {"g": "A"},
+        (),
+        None,
+        (),
+        ({"g": "A"}, ("x",)),
+    )
+    result = review.MappingPreviewResult(
+        "completed", None, (row,), (), {"seen": 1}, True, "t" * 64, None, "p" * 64
+    )
+    check(
+        "CON-7",
+        "the preview route serializes raw_rows (a list of rows) for a grouped outcome",
+        routes._serialize_preview(result, True)["rows"][0]["raw_rows"] == [{"g": "A"}, ["x"]],
+    )
     out = routes._serialize_worksheets(
         review.WorksheetProbeResult(
             "completed", None, ({"name": "ورقة", "state": "hidden", "hidden": True},)
@@ -405,6 +428,276 @@ def test_worksheets_refuse_non_xlsx_before_reading() -> None:
         check("SHEETS-2", f"no byte was read ({calls})", calls == [])
     finally:
         store.dataset_visibility, store._authorized_dataset, store.list_dataset_worksheets = saved
+
+
+def test_every_group_level_code_pairs_with_its_own_group() -> None:
+    """Review RETURN (2): each group-level code claims its own group's rows; the next group keeps
+    its own (a code missing from GROUP_LEVEL_CODES would hand B's rows to A, and A's to B)."""
+    from workers.data.import_common import ImportLimits
+
+    tail = "B,1,u,q,English\nB,2,a,r,English\n"
+    for code, body, limits in (
+        ("group_metadata_conflict", "A,1,u,q,Arabic\nA,2,a,r,English\n", None),
+        ("canonical_schema_invalid", "A,1,a,q,Arabic\nA,2,a,r,Arabic\n", None),
+        (
+            "record_too_large",
+            "A,1,u," + "x" * 150 + ",Arabic\nA,2,a," + "y" * 150 + ",Arabic\n",
+            ImportLimits(max_record_bytes=250),
+        ),
+    ):
+        result = preview((HEAD + body + tail).encode(), grouped_doc(), limits=limits)
+        shape = [(r.outcome, r.code, raw_turns(r)) for r in result.rows]
+        check(
+            "PAIR-12",
+            f"{code}: A's rows on A's rejection, B's on B ({shape})",
+            shape
+            == [
+                ("rejected", code, [("A", "1"), ("A", "2")]),
+                ("accepted", None, [("B", "1"), ("B", "2")]),
+            ],
+        )
+    check(
+        "PAIR-13",
+        "the group-level and untapped code sets are exactly the importer's",
+        review.GROUP_LEVEL_CODES
+        == {
+            "incomplete_group",
+            "group_metadata_conflict",
+            "record_too_large",
+            "canonical_schema_invalid",
+        }
+        and review.GROUPED_UNTAPPED_CODES == {"column_count_mismatch", "nul_character"},
+    )
+
+
+def test_pairing_helper_edges() -> None:
+    from workers.data.import_common import AcceptedRecord, RowRejection
+
+    mapping = mapping_from_object(grouped_doc())
+    check(
+        "PAIR-14",
+        "a group-level event with nothing buffered claims no row",
+        review._grouped_pairing(mapping, RowRejection("line:2", "incomplete_group"), [])
+        == (None, None, []),
+    )
+    check(
+        "PAIR-15",
+        "a row-level event with nothing buffered claims no row",
+        review._grouped_pairing(mapping, RowRejection("line:2", "unmapped_role"), [])
+        == (None, None, None),
+    )
+    rows: list[Any] = [(["A", "1", "u", "q", "x"], ["g", "o", "r", "c", "lang"])]
+    folded = RowRejection("line:2", "incomplete_group")
+    object.__setattr__(folded, "code", " Incomplete_Group")  # past the dataclass's own check
+    got = review._grouped_pairing(mapping, folded, list(rows))
+    check("PAIR-16", f"codes are matched exactly, never folded ({got})", got[2] is None)
+    del AcceptedRecord
+
+
+def test_worksheet_state_never_echoes_source_text() -> None:
+    """Review RETURN (5): a sheet `state` outside the OOXML values is source text; it is shown as
+    `hidden`, never echoed, revealed or not."""
+    import workers.data.dataset_mapping_review as module
+    from workers.data.xlsx_importer import WorksheetInfo, WorksheetListing
+
+    saved = module.list_worksheets
+    module.list_worksheets = lambda *a, **k: WorksheetListing(  # type: ignore[assignment]
+        "completed",
+        None,
+        (
+            WorksheetInfo("A", "visible", False),
+            WorksheetInfo("B", "veryHidden", True),
+            WorksheetInfo("C", "Patient-John-Doe-SSN-123-45-6789", True),
+        ),
+    )
+    try:
+        for reveal in (True, False):
+            got = review.run_worksheet_probe(
+                None,  # type: ignore[arg-type]
+                verified_content_type=review.XLSX_CONTENT_TYPE,
+                dataset_sha256="a" * 64,
+                reveal=reveal,
+            )
+            states = [sheet["state"] for sheet in got.sheets]
+            check(
+                "SHEETS-3",
+                f"reveal={reveal}: states are OOXML values only ({states})",
+                states == ["visible", "veryHidden", "hidden"]
+                and "Patient" not in json.dumps(got.sheets),
+            )
+    finally:
+        module.list_worksheets = saved
+
+
+def test_worksheet_service_reveal_and_result() -> None:
+    import app.datasets.dataset_mapping_service as service
+
+    seen: dict[str, Any] = {}
+    sentinel = object()
+    source = type(
+        "S",
+        (),
+        {
+            "chunks": iter(()),
+            "expected_size": 0,
+            "expected_sha256": "a" * 64,
+            "verified_content_type": "x",
+        },
+    )()
+    saved = (service._authorize_and_open, service.run_worksheet_probe)
+    service._authorize_and_open = lambda *a, **k: (None, source)  # type: ignore[assignment]
+
+    def fake(reader: Any, **kw: Any) -> object:
+        seen.update(kw)
+        return sentinel
+
+    service.run_worksheet_probe = fake  # type: ignore[assignment]
+    try:
+        for reveal in (True, False):
+            got = service.list_dataset_worksheets(
+                None,
+                None,
+                project_id=uuid.uuid4(),
+                dataset_id=uuid.uuid4(),  # type: ignore[arg-type]
+                include_held_out=False,
+                storage=None,
+                reveal=reveal,  # type: ignore[arg-type]
+            )
+            check(
+                "SHEETS-4",
+                f"reveal={reveal} is passed through and the listing returned",
+                got is sentinel and seen["reveal"] is reveal,
+            )
+    finally:
+        service._authorize_and_open, service.run_worksheet_probe = saved
+
+
+def test_store_refusals_before_reading() -> None:
+    calls: list[str] = []
+    saved = (
+        store._authorized_dataset,
+        store._finished_preview,
+        store._require_actor,
+        store._require_ids,
+        store.dataset_visibility,
+        store.preview_dataset_mapping,
+        store.list_dataset_worksheets,
+    )
+    store._require_actor = lambda *a, **k: None  # type: ignore[assignment]
+    store._require_ids = lambda *a, **k: None  # type: ignore[assignment]
+    store.dataset_visibility = lambda *a, **k: (False, True)  # type: ignore[assignment]
+    store._finished_preview = lambda *a, **k: calls.append("read")  # type: ignore[assignment]
+    store.preview_dataset_mapping = lambda *a, **k: calls.append("read")  # type: ignore[assignment]
+    store.list_dataset_worksheets = lambda *a, **k: calls.append("read")  # type: ignore[assignment]
+
+    def code(fn: Any) -> str | None:
+        try:
+            fn()
+        except store.MappingStoreError as exc:
+            return exc.code
+        return None
+
+    ids = {"project_id": uuid.uuid4(), "dataset_id": uuid.uuid4()}
+    prompt = {"shape": "prompt_completion", "prompt": {"index": 0}, "completion": {"index": 1}}
+    try:
+        store._authorized_dataset = lambda *a, **k: (None, None, None, "pdf")  # type: ignore[assignment]
+        got = code(
+            lambda: store.propose_dataset_mapping(
+                None,
+                None,
+                mapping_document=prompt,
+                storage=None,
+                actor=store.MappingActor("user", "u", "workspace_admin", "r"),
+                **ids,
+            )
+        )  # type: ignore[arg-type]
+        check(
+            "FIT-4",
+            f"an importer outside the table's CHECK is importer_unavailable ({got})",
+            got == "importer_unavailable",
+        )
+        store._authorized_dataset = lambda *a, **k: (None, None, None, "jsonl")  # type: ignore[assignment]
+        got = code(
+            lambda: store.review_preview(
+                None,
+                None,
+                mapping_document=grouped_doc(),
+                role="workspace_admin",
+                storage=None,
+                **ids,
+            )
+        )  # type: ignore[arg-type]
+        check(
+            "FIT-5",
+            f"a grouped preview of a JSONL dataset is mapping_unsupported ({got})",
+            got == "mapping_unsupported",
+        )
+        for importer, expected in (("XLSX", "mapping_invalid"), (" xlsx", "mapping_invalid")):
+            # names are exact: a folded importer name is not the XLSX importer
+            store._authorized_dataset = lambda *a, _i=importer, **k: (None, None, None, _i)  # type: ignore[assignment]
+            got = code(
+                lambda: store.review_worksheets(
+                    None, None, role="workspace_admin", storage=None, **ids
+                )
+            )  # type: ignore[arg-type]
+            check(
+                "SHEETS-5",
+                f"importer {importer!r}: importer_unavailable ({got})",
+                got == "importer_unavailable",
+            )
+            got = code(
+                lambda _i=importer: store.check_importer_fit(mapping_from_object(prompt), _i)
+            )
+            check("FIT-6", f"importer {importer!r} needs no sheet: None ({got})", got is None)
+            del expected
+        check("FIT-7", f"nothing was read ({calls})", calls == [])
+    finally:
+        (
+            store._authorized_dataset,
+            store._finished_preview,
+            store._require_actor,
+            store._require_ids,
+            store.dataset_visibility,
+            store.preview_dataset_mapping,
+            store.list_dataset_worksheets,
+        ) = saved
+
+
+def test_migration_offline_sql() -> None:
+    """The migration's own SQL, rendered by Alembic offline (no database)."""
+    import os
+    import subprocess
+
+    env = dict(os.environ, SOVRA_DATABASE_URL="postgresql+psycopg://u:p@localhost:1/x")
+
+    def sql(revisions: str, action: str = "upgrade") -> str:
+        ran = subprocess.run(
+            [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+            cwd=str(ROOT / "apps" / "api"),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        return ran.stdout if ran.returncode == 0 else f"FAILED {ran.stderr[-300:]}"
+
+    up = sql("0040_training_experiments:0041_dataset_mappings_p7")
+    down = sql("0041_dataset_mappings_p7:0040_training_experiments", "downgrade")
+    check(
+        "MIG-5",
+        f"upgrade drops and re-adds the importer CHECK with xlsx ({up[-400:]})",
+        "DROP CONSTRAINT ck_dataset_mappings_importer" in up
+        and "CHECK (importer IN ('csv', 'json', 'jsonl', 'xlsx'))" in up
+        and "ck_dataset_mappings_xlsx_sheet" in up
+        and "ck_dataset_mappings_grouped_csv" in up
+        and up.count("COALESCE(") == 2,
+    )
+    check(
+        "MIG-6",
+        f"downgrade restores csv/json/jsonl and drops both new CHECKs ({down[-400:]})",
+        "CHECK (importer IN ('csv', 'json', 'jsonl'))" in down
+        and "DROP CONSTRAINT ck_dataset_mappings_xlsx_sheet" in down
+        and "DROP CONSTRAINT ck_dataset_mappings_grouped_csv" in down,
+    )
 
 
 def main() -> int:

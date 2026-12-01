@@ -3933,6 +3933,7 @@ def part_r_tenant() -> None:
         w.tenant_error = True
         routes: list[tuple[str, str, Any, str | None]] = [
             ("POST", "/mapping-probe", {}, None),
+            ("POST", "/mapping-worksheets", {}, None),  # FTF-H011-P7
             ("POST", "/mapping-preview", {"mapping": MSG}, None),
             ("POST", "/mappings", {"mapping": MSG}, "tenant-key-0001"),
             ("GET", "/mappings", None, None),
@@ -4401,6 +4402,7 @@ def part_r_actor() -> None:
             label = who[:12]
             for path, body, key in (
                 ("/mapping-probe", {"csv": {"encoding": "utf-8"}}, None),
+                ("/mapping-worksheets", {}, None),  # FTF-H011-P7
                 ("/mapping-preview", {"mapping": MSG}, None),
                 ("/mappings", {"mapping": MSG}, "actor-key-00001"),
                 (f"/mappings/{mid}/approve", approve_body(mapping), "actor-key-00002"),

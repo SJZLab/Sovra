@@ -2323,8 +2323,11 @@ components:
                   - {type: string}
                   - {$ref: '#/components/schemas/DatasetMappingMaskedValue'}
               state:
-                description: The workbook's own `state` attribute as stored (`visible` when absent).
+                description: >-
+                  The sheet's OOXML state (`visible` when absent). Any other value in the workbook
+                  is source text and is reported as `hidden`, never echoed.
                 type: string
+                enum: [visible, hidden, veryHidden]
               hidden: {type: boolean}
             required: [name, state, hidden]
             additionalProperties: false

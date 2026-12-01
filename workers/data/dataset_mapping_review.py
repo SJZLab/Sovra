@@ -657,7 +657,9 @@ def run_worksheet_probe(
     sheets: tuple[Mapping[str, object], ...] = tuple(
         {
             "name": sheet.name if reveal else _mask_marker(sheet.name),
-            "state": sheet.state,
+            # FTF-H011-P7 (WS-STATE-LEAK): `state` is the workbook's own attribute text, so only
+            # the three OOXML values pass; any other text is source data and is never echoed.
+            "state": sheet.state if sheet.state in SHEET_STATES else "hidden",
             "hidden": sheet.hidden,
         }
         for sheet in listing.sheets
@@ -690,6 +692,8 @@ def _present_row(
 GROUP_LEVEL_CODES: Final = frozenset(
     {"incomplete_group", "group_metadata_conflict", "record_too_large", "canonical_schema_invalid"}
 )
+# The OOXML `ST_SheetState` values a worksheet listing may show (FTF-H011-P7).
+SHEET_STATES: Final = frozenset({"visible", "hidden", "veryHidden"})
 GROUPED_UNTAPPED_CODES: Final = frozenset({"column_count_mismatch", "nul_character"})
 
 
