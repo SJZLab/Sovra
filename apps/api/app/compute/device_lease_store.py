@@ -17,7 +17,7 @@ organization's lease are the same `lease_not_found`.
   granted to the same holder.
 - `get_device_lease`: the lease, or `lease_not_found`.
 - `release_device_lease`: the one-way `active` -> `released` transition, by ONE conditional UPDATE
-  that matches only an active lease of this organization (the trigger in migration 0043 refuses
+  that matches only an active lease of this organization (the trigger in migration 0044 refuses
   every other change). Whatever it does not match (already released, released concurrently) is a
   replay (`already_released`), never a second release time; an id that is not this organization's
   is `lease_not_found`.
@@ -113,7 +113,7 @@ class DeviceCandidate:
 
 
 class ComputeDeviceLease(Base):
-    """One device lease (`0043_compute_device_leases.py`)."""
+    """One device lease (`0044_compute_device_leases.py`)."""
 
     __tablename__ = "compute_device_leases"
     __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012

@@ -21,7 +21,7 @@ info:
     (Section 18), listing only the operations that are really built, each with
     the module that implements it. `validate` is FTF-0803-P1; `provision`,
     `get_status` and `terminate` (the durable exclusive device lease, migration
-    0043) are FTF-0803-P2. `estimate` belongs to FTF-0806 and `get_cost` to
+    0044) are FTF-0803-P2. `estimate` belongs to FTF-0806 and `get_cost` to
     FTF-0807, and each extends this file when it is built. The result shapes are in
     `08-domain.schema.json`; `tests/tasks/test_ftf_0803.py` byte-compares this
     file and the schema with the module constants and validates real provider

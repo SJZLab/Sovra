@@ -2026,11 +2026,11 @@ def part_f_lease(tmp: Path) -> None:
         (ROOT / local["lease_store"]).is_file() and local["lease_table"] == "compute_device_leases",
     )
     migration = (
-        ROOT / "apps" / "api" / "alembic" / "versions" / "0043_compute_device_leases.py"
+        ROOT / "apps" / "api" / "alembic" / "versions" / "0044_compute_device_leases.py"
     ).read_text()
     check(
         "F13",
-        "the declared table is the one migration 0043 creates",
+        "the declared table is the one migration 0044 creates",
         f'TABLE = "{local["lease_table"]}"' in migration,
     )
     check(

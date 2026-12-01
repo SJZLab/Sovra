@@ -4,7 +4,7 @@
 """FTF-0803-P2 real proof: the local_nvidia provider's durable, exclusive device lease on a live
 PostgreSQL 16.
 
-Migration 0043 runs (upgrade head, downgrade -1, upgrade head). Everything below runs as the
+Migration 0044 runs (upgrade head, downgrade -1, upgrade head). Everything below runs as the
 restricted `sovra_app` role unless it says "as the owner":
 
 - catalog: `compute_device_leases` has row-level security ENABLED and FORCED, one `tenant_isolation`
@@ -251,8 +251,8 @@ def main() -> None:
         )
     heads = _alembic(["heads"], migration_url)
     check(
-        f"exactly one head, 0043 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0043_compute_device_leases", "(head)"],
+        f"exactly one head, 0044 ({heads.stdout.strip()})",
+        heads.stdout.split() == ["0044_compute_device_leases", "(head)"],
     )
     if FAILURES:
         _finish()

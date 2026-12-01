@@ -21,8 +21,8 @@ training worker has handed to a holder (a job reference). It is the durable trut
 - ENABLE + FORCE row-level security with the `tenant_isolation` policy every prior migration
   uses (Section 65.1).
 
-Revision ID: 0043_compute_device_leases
-Revises: 0041_evaluation_runs
+Revision ID: 0044_compute_device_leases
+Revises: 0043_review_queues
 Create Date: 2026-12-01
 """
 
@@ -33,8 +33,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0043_compute_device_leases"
-down_revision = "0041_evaluation_runs"
+revision = "0044_compute_device_leases"
+down_revision = "0043_review_queues"
 branch_labels = None
 depends_on = None
 

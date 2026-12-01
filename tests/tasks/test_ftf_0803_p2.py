@@ -34,8 +34,8 @@ N  boundaries and variants: error codes are exact (no case / whitespace toleranc
    inclusive at their edge, holders are exact strings, a replay attempts no write, constraint names
    are matched exactly, release validates its id, the binding and the worker entry carry the
    request id and organization.
-M  migration 0043 as the SQL `alembic --sql` renders (offline): every statement equals the reviewed
-   text, the chain is 0041 -> 0043, and Law 18 is restated independently (RLS enabled + forced, a
+M  migration 0044 as the SQL `alembic --sql` renders (offline): every statement equals the reviewed
+   text, the chain is 0043_review_queues -> 0044, and Law 18 is restated independently (RLS enabled + forced, a
    tenant policy, no allow-all, no DELETE / TRUNCATE grant, UPDATE only on the lifecycle columns).
 
 Run: `uv run python3 tests/tasks/test_ftf_0803_p2.py`
@@ -998,7 +998,7 @@ def _raises(kind: type[BaseException], fn: Any) -> bool:
 
 
 # --------------------------------------------------------------------------------------------
-# M: migration 0043, as the SQL it renders (alembic --sql, offline: no server needed)
+# M: migration 0044, as the SQL it renders (alembic --sql, offline: no server needed)
 # --------------------------------------------------------------------------------------------
 
 EXPECTED_UP: tuple[str, ...] = (
@@ -1015,7 +1015,7 @@ EXPECTED_UP: tuple[str, ...] = (
     "ALTER TABLE compute_device_leases ENABLE ROW LEVEL SECURITY;",
     "ALTER TABLE compute_device_leases FORCE ROW LEVEL SECURITY;",
     "CREATE POLICY tenant_isolation ON compute_device_leases FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
-    "UPDATE alembic_version SET version_num='0043_compute_device_leases' WHERE alembic_version.version_num = '0041_evaluation_runs';",
+    "UPDATE alembic_version SET version_num='0044_compute_device_leases' WHERE alembic_version.version_num = '0043_review_queues';",
 )
 
 EXPECTED_DOWN: tuple[str, ...] = (
@@ -1029,7 +1029,7 @@ EXPECTED_DOWN: tuple[str, ...] = (
     "DROP INDEX ix_compute_device_leases_organization_id;",
     "DROP TABLE compute_device_leases;",
     "DROP SEQUENCE IF EXISTS compute_device_lease_epoch_seq;",
-    "UPDATE alembic_version SET version_num='0041_evaluation_runs' WHERE alembic_version.version_num = '0043_compute_device_leases';",
+    "UPDATE alembic_version SET version_num='0043_review_queues' WHERE alembic_version.version_num = '0044_compute_device_leases';",
 )
 
 
@@ -1048,7 +1048,7 @@ def rendered(action: str, revisions: str) -> list[str]:
 
 
 def part_m_migration() -> None:
-    up = rendered("upgrade", "0041_evaluation_runs:0043_compute_device_leases")
+    up = rendered("upgrade", "0043_review_queues:0044_compute_device_leases")
     check(
         "M1",
         f"upgrade renders exactly the reviewed statements (got {len(up)})",
@@ -1060,7 +1060,7 @@ def part_m_migration() -> None:
                 "M1", f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False
             )
             break
-    down = rendered("downgrade", "0043_compute_device_leases:0041_evaluation_runs")
+    down = rendered("downgrade", "0044_compute_device_leases:0043_review_queues")
     check(
         "M2",
         f"downgrade renders exactly the reviewed statements (got {len(down)})",
@@ -1068,8 +1068,8 @@ def part_m_migration() -> None:
     )
     check(
         "M3",
-        "the chain is 0041 -> 0043",
-        "'0043_compute_device_leases' WHERE alembic_version.version_num = '0041_evaluation_runs'"
+        "the chain is 0043_review_queues -> 0044",
+        "'0044_compute_device_leases' WHERE alembic_version.version_num = '0043_review_queues'"
         in up[-1],
     )
     flat = " ".join(up)
@@ -1100,7 +1100,7 @@ def part_m_migration() -> None:
         "no DATA-EXPOSURE-REVIEWED escape marker",
         "DATA-EXPOSURE-REVIEWED"
         not in (
-            ROOT / "apps" / "api" / "alembic" / "versions" / "0043_compute_device_leases.py"
+            ROOT / "apps" / "api" / "alembic" / "versions" / "0044_compute_device_leases.py"
         ).read_text(),
     )
 
