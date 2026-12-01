@@ -201,7 +201,7 @@ def _train_records(path: str) -> dict[str, dict[str, object]]:
     return records
 
 
-def _artifact_connection(environ: Mapping[str, str], bucket: str, prefix: str) -> object:
+def _artifact_connection(environ: Mapping[str, str], bucket: str, prefix: str) -> Any:
     from app.artifacts.private_s3_artifact_resolver import PrivateS3ConnectionConfig
     from app.services.storage_semantics_client import S3Credentials, S3Endpoint
     from workers.training.object_store_probe import ENV_VARS
@@ -255,7 +255,7 @@ def _record_auto_inputs(
             artifact_id=ids["artifact_id"],
             split_manifest_id=ids["split_manifest_id"],
             train_records=records,
-            connection=connection,  # type: ignore[arg-type]
+            connection=connection,
             work_dir=Path(work_dir),
             request_id=f"record-auto-inputs-{uuid.uuid4()}",
         )
