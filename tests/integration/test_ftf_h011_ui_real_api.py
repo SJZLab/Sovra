@@ -56,7 +56,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
+import test_ftf_0505 as t505  # noqa: E402  (FTF-H011-P7: the XLSX fixture builder)
+from workers.data.ooxml_safety import XLSX_CONTENT_TYPE  # noqa: E402
 from fastapi import FastAPI, Response  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
@@ -451,6 +454,42 @@ def main() -> None:
                 "r9-json-container",
                 content_type="application/json",
             ),
+            # FTF-H011-P7: an XLSX workbook with an Arabic worksheet ...
+            "r10": make_dataset(
+                "org1",
+                p1_id,
+                conn_internal,
+                t505.book(
+                    [[t505.S("q"), t505.S("a")], [t505.S("سؤال"), t505.S("جواب")]],
+                    sheet="البيانات",
+                ),
+                "r10-xlsx",
+                content_type=XLSX_CONTENT_TYPE,
+            ),
+            # ... a grouped CSV (one message per row) with a label to map ...
+            "r11": make_dataset(
+                "org1",
+                p1_id,
+                conn_internal,
+                (
+                    "conv,turn,speaker,text,lang\n"
+                    "c1,1,عميل,مرحبا,العربية\n"
+                    "c1,2,وكيل,أهلا بك,العربية\n"
+                    "c2,1,عميل,وحيد,العربية\n"
+                ).encode(),
+                "r11-grouped",
+                content_type="text/csv",
+            ),
+            # ... and a windows-1256 CSV declared as such but read as UTF-8: the probe fails.
+            "r12": make_dataset(
+                "org1",
+                p1_id,
+                conn_internal,
+                arabic_csv.encode("cp1256"),
+                "r12-failed-probe",
+                content_type="text/csv",
+                encoding="windows-1256",
+            ),
         }
         # R5a: the grant is evaluation-only before the user starts (the upload itself needed training).
         set_purposes(conn_r5a, ["held_out_evaluation"])
@@ -559,6 +598,41 @@ def main() -> None:
         [(r["status"], r["approved_purpose"]) for r in r5c]
         == [("approved", "held_out_evaluation")],
     )
+    r10_document = {
+        "shape": "prompt_completion",
+        "prompt": {"header": "q"},
+        "completion": {"header": "a"},
+        "xlsx": {"sheet_name": "البيانات", "header_row": 0},
+    }
+    r10 = mappings_of("r10")
+    check(
+        f"R10 the XLSX mapping is approved with the worksheet the user picked ({[(r['status'], r['importer']) for r in r10]})",
+        [(r["status"], r["importer"]) for r in r10] == [("approved", "xlsx")]
+        and r10[0]["mapping_document"] == r10_document
+        and r10[0]["mapping_sha256"] == canonical_sha(r10_document),
+    )
+    r11_document = {
+        "shape": "grouped_multi_row",
+        "group_rows": {
+            "group_key": {"header": "conv"},
+            "order_key": {"header": "turn"},
+            "order_type": "int",
+        },
+        "role": {"header": "speaker"},
+        "content": {"header": "text"},
+        "role_map": {"عميل": "user", "وكيل": "assistant"},
+        "metadata": {"language": {"header": "lang"}},
+        "label_enum_map": {"language": {"العربية": "ar"}},
+        "csv": {"encoding": "utf-8", "delimiter": ",", "has_header": True, "header_row": 0},
+    }
+    r11 = mappings_of("r11")
+    check(
+        f"R11 the grouped mapping with its label map is approved exactly as built ({[r['status'] for r in r11]})",
+        [r["status"] for r in r11] == ["approved"]
+        and r11[0]["mapping_document"] == r11_document
+        and r11[0]["mapping_sha256"] == canonical_sha(r11_document),
+    )
+    check("R12 nothing stored after the failed probe", mappings_of("r12") == [])
     for name in ("r6", "r7", "r8", "r9"):
         check(f"{name.upper()} nothing stored", mappings_of(name) == [])
     org2_rows = rows(
@@ -576,8 +650,8 @@ def main() -> None:
     )
     by_action = {r["action"]: r["n"] for r in requests}
     check(
-        f"requests: 4 proposals and 2 approvals were recorded ({by_action})",
-        by_action == {"propose": 4, "approve": 2},
+        f"requests: 6 proposals and 4 approvals were recorded ({by_action})",
+        by_action == {"propose": 6, "approve": 4},
     )
     stored = json.dumps(
         [

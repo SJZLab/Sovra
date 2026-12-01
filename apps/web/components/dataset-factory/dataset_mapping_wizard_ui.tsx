@@ -72,7 +72,17 @@ export const PURPOSES = [
   "candidate_development",
   "baseline_only",
 ] as const;
-export const SHAPES = ["messages", "messages_json", "prompt_completion"] as const;
+export const SHAPES = [
+  "messages",
+  "messages_json",
+  "prompt_completion",
+  "grouped_multi_row",
+] as const;
+/** FTF-H011-P7: the only labels an exact label map may rename (§67.2: consent and quality stay
+ * verbatim), and the two row orders a grouped source may declare. */
+export const LABEL_FIELDS = ["language", "task_category"] as const;
+export const ORDER_TYPES = ["int", "rfc3339"] as const;
+export const MAX_LABEL_ROWS = 64;
 export const METADATA_SLOTS = [
   "language",
   "task_category",
@@ -374,8 +384,70 @@ const M = {
     ar: "مفتاح واحد في كل سطر. مفاتيح بجانب السجلات ليست بيانات.",
   },
   xlsxNotice: {
-    en: "The server decides whether this workbook can be read; if not, the reason is shown.",
-    ar: "يقرر الخادم ما إذا كان يمكن قراءة هذا المصنف؛ وإلا يتم عرض السبب.",
+    en: "Choose the worksheet to import. Only worksheets the importer can read are listed.",
+    ar: "اختر ورقة العمل المراد استيرادها. تُعرض فقط أوراق العمل التي يمكن للمستورد قراءتها.",
+  },
+  sheetsLoading: { en: "Loading the worksheets…", ar: "جارٍ تحميل أوراق العمل…" },
+  sheetsFailed: {
+    en: "The workbook could not be read. Upload a corrected file, then try again.",
+    ar: "تعذرت قراءة المصنف. ارفع ملفًا مصححًا ثم حاول مرة أخرى.",
+  },
+  sheetsMasked: {
+    en: "Worksheet names are hidden for your role, so you cannot choose one. Ask an administrator to map this dataset.",
+    ar: "أسماء أوراق العمل مخفية لدورك، لذا لا يمكنك اختيار ورقة. اطلب من مسؤول تعيين مجموعة البيانات هذه.",
+  },
+  sheetsEmpty: {
+    en: "This workbook has no worksheet that can be imported. Upload a workbook with a data worksheet.",
+    ar: "لا يحتوي هذا المصنف على ورقة عمل يمكن استيرادها. ارفع مصنفًا يحتوي على ورقة بيانات.",
+  },
+  sheetLegend: { en: "Worksheet", ar: "ورقة العمل" },
+  sheetHelp: {
+    en: "The importer reads exactly this worksheet.",
+    ar: "يقرأ المستورد ورقة العمل هذه تحديدًا.",
+  },
+  sheetHidden: { en: "hidden in the workbook", ar: "مخفية في المصنف" },
+  needSheet: { en: "Choose the worksheet.", ar: "اختر ورقة العمل." },
+  tryAgain: { en: "Try again", ar: "حاول مرة أخرى" },
+  shapeGrouped: {
+    en: "One message per row, rows grouped into conversations",
+    ar: "رسالة واحدة في كل صف، والصفوف مجمّعة في محادثات",
+  },
+  groupedHelp: {
+    en: "Rows that share a conversation ID become one conversation, in the order of the turn column. A conversation with a gap, a repeated turn or no final assistant turn is rejected whole.",
+    ar: "الصفوف التي تشترك في معرّف المحادثة تصبح محادثة واحدة، بترتيب عمود الدور. تُرفض المحادثة كاملة إذا كان فيها انقطاع أو دور مكرر أو لم تنتهِ بدور المساعد.",
+  },
+  orderKeyLabel: { en: "Turn order column", ar: "عمود ترتيب الأدوار" },
+  orderTypeLegend: { en: "Turn order type", ar: "نوع ترتيب الأدوار" },
+  orderInt: {
+    en: "Whole numbers counting up by one (1, 2, 3)",
+    ar: "أعداد صحيحة تزيد بواحد (1، 2، 3)",
+  },
+  orderRfc3339: {
+    en: "Timestamps with a time zone, each later than the last",
+    ar: "طوابع زمنية بمنطقة زمنية، كل منها بعد السابق",
+  },
+  roleColumnLabel: { en: "Speaker column", ar: "عمود المتحدث" },
+  contentColumnLabel: { en: "Message text column", ar: "عمود نص الرسالة" },
+  labelMapLegend: { en: "Label values for {field}", ar: "قيم التسمية لـ {field}" },
+  labelMapHelp: {
+    en: "Optional. Each value in the file is replaced by the label you give, exactly; a value with no entry is rejected.",
+    ar: "اختياري. تُستبدل كل قيمة في الملف بالتسمية التي تحددها تمامًا؛ وتُرفض القيمة التي ليس لها إدخال.",
+  },
+  labelRawLabel: { en: "Value in the file {n}", ar: "القيمة في الملف {n}" },
+  labelValueLabel: { en: "Label {n}", ar: "التسمية {n}" },
+  addLabel: { en: "Add a label value", ar: "إضافة قيمة تسمية" },
+  removeLabel: { en: "Remove label value {n}", ar: "إزالة قيمة التسمية {n}" },
+  needLabelPair: {
+    en: "Label value {n}: enter both the value in the file and its label.",
+    ar: "قيمة التسمية {n}: أدخل القيمة في الملف وتسميتها معًا.",
+  },
+  duplicateLabelRaw: {
+    en: "Label value {n}: this value in the file is already listed.",
+    ar: "قيمة التسمية {n}: هذه القيمة في الملف مدرجة بالفعل.",
+  },
+  groupRowsCount: {
+    en: "{n} source rows of this conversation:",
+    ar: "صفوف المصدر لهذه المحادثة: {n}",
   },
   needFormat: { en: "Choose the file format.", ar: "اختر تنسيق الملف." },
   readFile: { en: "Read the file", ar: "قراءة الملف" },
@@ -715,6 +787,8 @@ export interface PreviewRow {
   notMapped: Json[];
   candidate: Record<string, Json> | null;
   comparison: Comparison[];
+  /** FTF-H011-P7: every source row of a grouped outcome, in order; null otherwise. */
+  rawRows: Json[] | null;
 }
 export interface Preview {
   state: (typeof VERDICT_STATES)[number];
@@ -749,6 +823,13 @@ function parsePreviewRow(v: unknown): PreviewRow | null {
   if (!Array.isArray(v.not_mapped)) return null;
   if (v.candidate !== null && !isObj(v.candidate)) return null;
   if (!Array.isArray(v.comparison)) return null;
+  // `raw_rows` is additive (FTF-H011-P7): absent or null, else a list of rows.
+  const rawRows = v.raw_rows === undefined ? null : v.raw_rows;
+  if (
+    rawRows !== null &&
+    (!Array.isArray(rawRows) || rawRows.some((r) => !isObj(r) && !Array.isArray(r)))
+  )
+    return null;
   const comparison = v.comparison.map(parseComparison);
   if (comparison.some((c) => c === null)) return null;
   // A rejected row has a code; an accepted row has a canonical record.
@@ -763,7 +844,35 @@ function parsePreviewRow(v: unknown): PreviewRow | null {
     notMapped: v.not_mapped as Json[],
     candidate: v.candidate as Record<string, Json> | null,
     comparison: comparison as Comparison[],
+    rawRows: rawRows as Json[] | null,
   };
+}
+
+/** FTF-H011-P7: the importable worksheets of an XLSX dataset (`mapping-worksheets`). */
+export interface Worksheet {
+  name: Json;
+  state: string;
+  hidden: boolean;
+}
+export interface Worksheets {
+  state: "completed" | "failed";
+  failureCode: string | null;
+  masked: boolean;
+  sheets: Worksheet[];
+}
+export function parseWorksheets(v: unknown): Worksheets | null {
+  if (!isObj(v)) return null;
+  if (v.state !== "completed" && v.state !== "failed") return null;
+  if (!isNullOr(v.failure_code, isStr) || typeof v.masked !== "boolean") return null;
+  if ((v.state === "failed") !== (v.failure_code !== null)) return null;
+  if (!Array.isArray(v.sheets)) return null;
+  const sheets: Worksheet[] = [];
+  for (const sheet of v.sheets) {
+    if (!isObj(sheet) || !isStr(sheet.state) || typeof sheet.hidden !== "boolean") return null;
+    if (!(isStr(sheet.name) && sheet.name.length > 0) && !isMaskedMarker(sheet.name)) return null;
+    sheets.push({ name: sheet.name as Json, state: sheet.state, hidden: sheet.hidden });
+  }
+  return { state: v.state, failureCode: v.failure_code, masked: v.masked, sheets };
 }
 
 export function parsePreview(v: unknown): Preview | null {
@@ -884,6 +993,11 @@ export interface RoleRow {
   raw: string;
   target: (typeof ROLE_TARGETS)[number] | "";
 }
+export type LabelField = (typeof LABEL_FIELDS)[number];
+export interface LabelRow {
+  raw: string;
+  label: string;
+}
 export interface Draft {
   format: SourceFormat | "";
   encoding: string;
@@ -907,6 +1021,13 @@ export interface Draft {
   system: string;
   groupKey: string;
   metadata: Record<MetadataSlot, string>;
+  // FTF-H011-P7: the XLSX worksheet, the grouped-rows columns and the exact label maps.
+  sheetName: string;
+  orderKey: string;
+  orderType: (typeof ORDER_TYPES)[number];
+  roleColumn: string;
+  contentColumn: string;
+  labelMaps: Record<LabelField, LabelRow[]>;
 }
 
 export function emptyDraft(): Draft {
@@ -940,6 +1061,12 @@ export function emptyDraft(): Draft {
       source_record_id: "",
       event_timestamp: "",
     },
+    sheetName: "",
+    orderKey: "",
+    orderType: "int",
+    roleColumn: "",
+    contentColumn: "",
+    labelMaps: { language: [], task_category: [] },
   };
 }
 
@@ -987,9 +1114,14 @@ export type FieldKey =
   | "contentKey"
   | "roles"
   | "prompt"
-  | "completion";
+  | "completion"
+  | "sheetName"
+  | "groupKey"
+  | "orderKey"
+  | "roleColumn"
+  | "contentColumn";
 export interface DraftProblem {
-  field: FieldKey | `role-${number}`;
+  field: FieldKey | `role-${number}` | `label-${LabelField}-${number}`;
   message: string;
 }
 
@@ -999,11 +1131,13 @@ export interface DraftProblem {
 export function draftProblems(d: Draft, locale: Locale): DraftProblem[] {
   const out: DraftProblem[] = [];
   if (d.format === "") out.push({ field: "format", message: tr("needFormat", locale) });
-  if (d.format === "csv") {
+  if (d.format === "xlsx" && d.sheetName === "")
+    out.push({ field: "sheetName", message: tr("needSheet", locale) });
+  if (d.format === "csv" || d.format === "xlsx") {
     const n = Number(d.headerRow);
     if (!/^[0-9]{1,7}$/.test(d.headerRow) || n > MAX_HEADER_ROW)
       out.push({ field: "headerRow", message: tr("headerRowInvalid", locale) });
-    else if (!d.hasHeader && n !== 0)
+    else if (d.format === "csv" && !d.hasHeader && n !== 0)
       out.push({ field: "headerRow", message: tr("headerRowNoHeader", locale) });
   }
   if (d.format === "json" && !validPointer(d.container))
@@ -1024,9 +1158,18 @@ export function mappingProblems(d: Draft, locale: Locale): DraftProblem[] {
     out.push({ field: "shape", message: tr("needShape", locale) });
     return out;
   }
+  labelProblems(d, locale, out);
   if (d.shape === "prompt_completion") {
     need("prompt", d.prompt, "promptLabel", isTabular(d.format));
     need("completion", d.completion, "completionLabel", isTabular(d.format));
+    return out;
+  }
+  if (d.shape === "grouped_multi_row") {
+    need("groupKey", d.groupKey, "groupKeyLabel", true);
+    need("orderKey", d.orderKey, "orderKeyLabel", true);
+    need("roleColumn", d.roleColumn, "roleColumnLabel", true);
+    need("contentColumn", d.contentColumn, "contentColumnLabel", true);
+    roleProblems(d, locale, out);
     return out;
   }
   if (d.shape === "messages") {
@@ -1035,6 +1178,11 @@ export function mappingProblems(d: Draft, locale: Locale): DraftProblem[] {
   } else need("messagesSlot", d.messagesSlot, "messagesColumnLabel", isTabular(d.format));
   need("roleKey", d.roleKey, "roleKeyLabel");
   need("contentKey", d.contentKey, "contentKeyLabel");
+  roleProblems(d, locale, out);
+  return out;
+}
+
+function roleProblems(d: Draft, locale: Locale, out: DraftProblem[]): void {
   if (d.roles.length === 0) out.push({ field: "roles", message: tr("needOneRole", locale) });
   const seen = new Set<string>();
   d.roles.forEach((r, i) => {
@@ -1049,7 +1197,30 @@ export function mappingProblems(d: Draft, locale: Locale): DraftProblem[] {
         message: tr("chooseField", locale, { field: tr("roleTargetLabel", locale, { n: i + 1 }) }),
       });
   });
-  return out;
+}
+
+/** The label rows of every mapped label field: each row needs a raw value and a label, and a raw
+ * value appears once (the server looks values up exactly). A field that is not mapped in the
+ * metadata has no label map: its rows are kept in the draft but never sent. */
+export function activeLabelRows(d: Draft): [LabelField, LabelRow[]][] {
+  return LABEL_FIELDS.filter((f) => d.metadata[f] !== "" && d.labelMaps[f].length > 0).map((f) => [
+    f,
+    d.labelMaps[f],
+  ]);
+}
+
+function labelProblems(d: Draft, locale: Locale, out: DraftProblem[]): void {
+  for (const [field, rows] of activeLabelRows(d)) {
+    const seen = new Set<string>();
+    rows.forEach((r, i) => {
+      const at = `label-${field}-${i}` as const;
+      if (r.raw === "" || r.label === "")
+        out.push({ field: at, message: tr("needLabelPair", locale, { n: i + 1 }) });
+      else if (seen.has(r.raw))
+        out.push({ field: at, message: tr("duplicateLabelRaw", locale, { n: i + 1 }) });
+      seen.add(r.raw);
+    });
+  }
 }
 
 /** The `DatasetMappingSpec` document, or null while the draft is incomplete. Optional fields are
@@ -1066,6 +1237,18 @@ export function buildDocument(d: Draft, headers: Json[] | null): Record<string, 
     doc.completion = completion;
     const system = slot(d.system);
     if (system) doc.system = system;
+  } else if (d.shape === "grouped_multi_row") {
+    const groupKey = slot(d.groupKey);
+    const orderKey = slot(d.orderKey);
+    const role = slot(d.roleColumn);
+    const content = slot(d.contentColumn);
+    if (!groupKey || !orderKey || !role || !content) return null;
+    doc.group_rows = { group_key: groupKey, order_key: orderKey, order_type: d.orderType };
+    doc.role = role;
+    doc.content = content;
+    const roleMap: Record<string, Json> = {};
+    for (const r of d.roles) roleMap[r.raw] = r.target;
+    doc.role_map = roleMap;
   } else {
     if (d.shape === "messages") doc.messages_pointer = d.messagesPointer;
     else {
@@ -1083,7 +1266,8 @@ export function buildDocument(d: Draft, headers: Json[] | null): Record<string, 
     if (d.toolCallIdKey) doc.tool_call_id_key = d.toolCallIdKey;
     if (d.nameKey) doc.name_key = d.nameKey;
   }
-  const group = slot(d.groupKey);
+  // A grouped mapping's conversation ID is its `group_rows.group_key` (above), never `group_key`.
+  const group = d.shape === "grouped_multi_row" ? null : slot(d.groupKey);
   if (group) doc.group_key = group;
   const metadata: Record<string, Json> = {};
   for (const name of METADATA_SLOTS) {
@@ -1091,6 +1275,13 @@ export function buildDocument(d: Draft, headers: Json[] | null): Record<string, 
     if (s) metadata[name] = s;
   }
   if (Object.keys(metadata).length > 0) doc.metadata = metadata;
+  const labels: Record<string, Json> = {};
+  for (const [field, rows] of activeLabelRows(d)) {
+    const table: Record<string, Json> = {};
+    for (const r of rows) table[r.raw] = r.label;
+    labels[field] = table;
+  }
+  if (Object.keys(labels).length > 0) doc.label_enum_map = labels;
   const block = formatBlock(d);
   if (block) Object.assign(doc, block);
   return doc;
@@ -1107,6 +1298,10 @@ export function formatBlock(d: Draft): Record<string, Json> | null {
         header_row: Number(d.headerRow),
       },
     };
+  if (d.format === "xlsx")
+    return d.sheetName === ""
+      ? null
+      : { xlsx: { sheet_name: d.sheetName, header_row: Number(d.headerRow) } };
   if (d.format === "json")
     return {
       json: {
@@ -1441,6 +1636,7 @@ function Inner({
     state: "loading",
   });
   const [probe, setProbe] = useState<Loaded<Probe>>({ state: "idle" });
+  const [sheets, setSheets] = useState<Loaded<Worksheets>>({ state: "idle" });
   const [preview, setPreview] = useState<Loaded<Preview>>({ state: "idle" });
   const [previewDoc, setPreviewDoc] = useState<string>("");
   const [mapping, setMapping] = useState<MappingRow | null>(null);
@@ -1472,6 +1668,7 @@ function Inner({
     return k;
   };
   const seq = useRef(0);
+  const sheetSeq = useRef(0);
 
   const loadVersions = useCallback(async () => {
     const mine = ++seq.current;
@@ -1570,6 +1767,35 @@ function Inner({
         setProbe({ state: "error", error: networkError(caught, locale), code: null });
     } finally {
       flight.end();
+    }
+  }
+
+  // FTF-H011-P7: the XLSX worksheet picker reads the server's listing of importable sheets.
+  async function loadSheets() {
+    const mine = ++sheetSeq.current;
+    setSheets({ state: "loading" });
+    try {
+      const r = await call(`${base}/mapping-worksheets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!alive.current || mine !== sheetSeq.current) return;
+      const parsed = r.ok && !r.unreadable ? parseWorksheets(r.body) : null;
+      if (parsed) {
+        setSheets({ state: "ok", data: parsed });
+        return;
+      }
+      if (r.ok) {
+        setSheets({ state: "error", error: uiError(tr("malformed", locale), "retry"), code: null });
+        return;
+      }
+      const { error, code } = replyError(r, locale, false);
+      setSheets({ state: "error", error, code });
+      blockFrom(code, error);
+    } catch (caught) {
+      if (alive.current && mine === sheetSeq.current)
+        setSheets({ state: "error", error: networkError(caught, locale), code: null });
     }
   }
 
@@ -2050,10 +2276,16 @@ function Inner({
                 value={f}
                 checked={draft.format === f}
                 onChange={() => {
-                  update({ format: f });
+                  update({
+                    format: f,
+                    sheetName: "",
+                    ...(f !== "csv" && draft.shape === "grouped_multi_row" ? { shape: "" } : {}),
+                  });
                   setProbe({ state: "idle" });
                   setPreview({ state: "idle" });
                   setBlocker(null);
+                  if (f === "xlsx") void loadSheets();
+                  else setSheets({ state: "idle" });
                 }}
                 style={{ inlineSize: "var(--target-min)", blockSize: "var(--target-min)" }}
               />
@@ -2187,9 +2419,7 @@ function Inner({
             </div>
           </div>
         ) : null}
-        {draft.format === "xlsx" ? (
-          <p data-testid="xlsx-notice">{tr("xlsxNotice", locale)}</p>
-        ) : null}
+        {draft.format === "xlsx" ? sheetPicker() : null}
         <div
           style={{
             display: "flex",
@@ -2224,6 +2454,106 @@ function Inner({
         ) : null}
         {probe.state === "ok" && probe.data.state !== "completed" ? probeView(probe.data) : null}
       </section>
+    );
+  }
+
+  function sheetPicker() {
+    const err = fieldError("sheetName");
+    return (
+      <div data-testid="sheet-picker" style={{ display: "grid", gap: "var(--space-3)" }}>
+        <p data-testid="xlsx-notice">{tr("xlsxNotice", locale)}</p>
+        {sheets.state === "loading" ? (
+          <p role="status" aria-busy="true" data-testid="sheets-loading">
+            {tr("sheetsLoading", locale)}
+          </p>
+        ) : null}
+        {sheets.state === "error" ? (
+          <div data-testid="sheets-error">
+            <AlertMessage error={sheets.error} locale={locale} testId="sheets-alert" />
+            <Button onClick={() => void loadSheets()} data-testid="sheets-retry">
+              {tr("tryAgain", locale)}
+            </Button>
+          </div>
+        ) : null}
+        {sheets.state === "ok" && sheets.data.state === "failed" ? (
+          <AlertMessage
+            error={uiError(
+              `${tr("sheetsFailed", locale)} ${errorText(sheets.data.failureCode ?? "", locale) ?? ""} (${tr("codeLabel", locale)}: ${sheets.data.failureCode ?? ""})`,
+              "input",
+            )}
+            locale={locale}
+            testId="sheets-failed"
+          />
+        ) : null}
+        {sheets.state === "ok" && sheets.data.state === "completed" && sheets.data.masked ? (
+          <p data-testid="sheets-masked">{tr("sheetsMasked", locale)}</p>
+        ) : null}
+        {sheets.state === "ok" &&
+        sheets.data.state === "completed" &&
+        !sheets.data.masked &&
+        sheets.data.sheets.length === 0 ? (
+          <p data-testid="sheets-empty">{tr("sheetsEmpty", locale)}</p>
+        ) : null}
+        {sheets.state === "ok" &&
+        sheets.data.state === "completed" &&
+        !sheets.data.masked &&
+        sheets.data.sheets.length > 0 ? (
+          <fieldset
+            id={`${uid}-sheetName`}
+            tabIndex={-1}
+            aria-describedby={`${uid}-sheet-help${err ? ` ${uid}-sheetName-error` : ""}`}
+            aria-invalid={err ? true : undefined}
+            data-testid="sheet-options"
+          >
+            <legend>
+              {tr("sheetLegend", locale)} <span>{phraseRequired(locale)}</span>
+            </legend>
+            <p id={`${uid}-sheet-help`}>{tr("sheetHelp", locale)}</p>
+            {sheets.data.sheets.map((sheet, i) =>
+              typeof sheet.name === "string" ? (
+                <label
+                  key={i}
+                  style={{
+                    display: "flex",
+                    gap: "var(--space-2)",
+                    alignItems: "center",
+                    minBlockSize: "var(--target-min)",
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name={`${uid}-sheet`}
+                    value={sheet.name}
+                    data-testid={`sheet-${i}`}
+                    checked={draft.sheetName === sheet.name}
+                    onChange={() => updateFormat({ sheetName: sheet.name as string })}
+                    style={{ inlineSize: "var(--target-min)", blockSize: "var(--target-min)" }}
+                  />
+                  <bdi dir="auto">{sheet.name}</bdi>
+                  {sheet.hidden ? <span>({tr("sheetHidden", locale)})</span> : null}
+                </label>
+              ) : null,
+            )}
+            {err ? (
+              <div id={`${uid}-sheetName-error`} role="alert">
+                {err}
+              </div>
+            ) : null}
+          </fieldset>
+        ) : null}
+        <Field
+          id={`${uid}-headerRow`}
+          label={tr("headerRowLabel", locale)}
+          helper={tr("headerRowHelp", locale)}
+          requirement="required"
+          locale={locale}
+          inputMode="numeric"
+          value={draft.headerRow}
+          error={fieldError("headerRow")}
+          onChange={(e) => updateFormat({ headerRow: e.target.value })}
+        />
+      </div>
     );
   }
 
@@ -2314,13 +2644,93 @@ function Inner({
     );
   }
 
+  /** FTF-H011-P7: an exact label map for one mapped label field (raw value -> label). */
+  function labelMapEditor(field: LabelField, fieldName: string) {
+    const rows = draft.labelMaps[field];
+    const setRows = (next: LabelRow[]) =>
+      update({ labelMaps: { ...draft.labelMaps, [field]: next } });
+    return (
+      <fieldset
+        data-testid={`label-map-${field}`}
+        aria-describedby={`${uid}-label-${field}-help`}
+        style={{ marginBlockStart: "var(--space-2)" }}
+      >
+        <legend>
+          {tr("labelMapLegend", locale, { field: fieldName })} <span>{phraseOptional(locale)}</span>
+        </legend>
+        <p id={`${uid}-label-${field}-help`}>{tr("labelMapHelp", locale)}</p>
+        {rows.map((r, i) => {
+          const rowErr = fieldError(`label-${field}-${i}`);
+          return (
+            <div
+              key={i}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "var(--space-2)",
+                alignItems: "end",
+                marginBlockEnd: "var(--space-2)",
+              }}
+            >
+              <Field
+                id={`${uid}-label-${field}-${i}`}
+                label={tr("labelRawLabel", locale, { n: i + 1 })}
+                requirement="required"
+                locale={locale}
+                dir="auto"
+                value={r.raw}
+                error={rowErr}
+                maxLength={256}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) =>
+                  setRows(rows.map((x, j) => (j === i ? { ...x, raw: e.target.value } : x)))
+                }
+              />
+              <Field
+                id={`${uid}-label-${field}-${i}-value`}
+                label={tr("labelValueLabel", locale, { n: i + 1 })}
+                requirement="required"
+                locale={locale}
+                dir="auto"
+                value={r.label}
+                maxLength={256}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) =>
+                  setRows(rows.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))
+                }
+              />
+              <Button onClick={() => setRows(rows.filter((_, j) => j !== i))}>
+                {tr("removeLabel", locale, { n: i + 1 })}
+              </Button>
+            </div>
+          );
+        })}
+        {rows.length < MAX_LABEL_ROWS ? (
+          <Button
+            onClick={() => setRows([...rows, { raw: "", label: "" }])}
+            data-testid={`add-label-${field}`}
+          >
+            {tr("addLabel", locale)}
+          </Button>
+        ) : null}
+      </fieldset>
+    );
+  }
+
   function mapSection() {
     const shapes: [Shape, MsgKey][] = [
       ["messages", "shapeMessages"],
       ["messages_json", "shapeMessagesJson"],
       ["prompt_completion", "shapePromptCompletion"],
+      ["grouped_multi_row", "shapeGrouped"],
     ];
-    const available = shapes.filter(([s]) => !(s === "messages" && tabular));
+    // A grouped source (one message per row) is assembled by the CSV importer only.
+    const available = shapes.filter(
+      ([s]) =>
+        !(s === "messages" && tabular) && !(s === "grouped_multi_row" && draft.format !== "csv"),
+    );
     const err = fieldError("shape");
     const keys = seenKeys();
     const hasAssistant = draft.roles.some((r) => r.target === "assistant");
@@ -2340,6 +2750,87 @@ function Inner({
     };
     const setRole = (i: number, patch: Partial<RoleRow>) =>
       update({ roles: draft.roles.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
+    const roleMapFieldset = () => (
+      <fieldset
+        id={`${uid}-roles`}
+        tabIndex={-1}
+        aria-describedby={`${uid}-roles-help${hasAssistant ? "" : ` ${uid}-roles-warning`}`}
+      >
+        <legend>
+          {tr("roleMapLegend", locale)} <span>{phraseRequired(locale)}</span>
+        </legend>
+        <p id={`${uid}-roles-help`}>{tr("roleMapHelp", locale)}</p>
+        {draft.roles.map((r, i) => {
+          const rowErr = fieldError(`role-${i}`);
+          return (
+            <div
+              key={i}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "var(--space-2)",
+                alignItems: "end",
+                marginBlockEnd: "var(--space-2)",
+              }}
+            >
+              <Field
+                id={`${uid}-role-${i}`}
+                label={tr("rawRoleLabel", locale, { n: i + 1 })}
+                requirement="required"
+                locale={locale}
+                dir="auto"
+                value={r.raw}
+                error={rowErr}
+                maxLength={256}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) => setRole(i, { raw: e.target.value })}
+              />
+              <div>
+                <label
+                  htmlFor={`${uid}-role-${i}-target`}
+                  style={{ display: "block", marginBlockEnd: "var(--space-1)" }}
+                >
+                  {tr("roleTargetLabel", locale, { n: i + 1 })}{" "}
+                  <span>{phraseRequired(locale)}</span>
+                </label>
+                <select
+                  id={`${uid}-role-${i}-target`}
+                  value={r.target}
+                  aria-required
+                  onChange={(e) => setRole(i, { target: e.target.value as RoleRow["target"] })}
+                  style={{ minBlockSize: "var(--target-min)" }}
+                >
+                  <option value="">{tr("notMappedOption", locale)}</option>
+                  {ROLE_TARGETS.map((t) => (
+                    <option key={t} value={t}>
+                      {tr(roleWords[t]!, locale)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {draft.roles.length > 1 ? (
+                <Button onClick={() => update({ roles: draft.roles.filter((_, j) => j !== i) })}>
+                  {tr("removeRole", locale, { n: i + 1 })}
+                </Button>
+              ) : null}
+            </div>
+          );
+        })}
+        <Button
+          onClick={() => update({ roles: [...draft.roles, { raw: "", target: "" }] })}
+          data-testid="add-role"
+        >
+          {tr("addRole", locale)}
+        </Button>
+        {!hasAssistant ? (
+          <p id={`${uid}-roles-warning`} data-testid="no-assistant-warning">
+            <span aria-hidden="true">! </span>
+            {tr("noAssistantWarning", locale)}
+          </p>
+        ) : null}
+      </fieldset>
+    );
     return (
       <section aria-labelledby={`${uid}-h-map`} data-testid="mapping-step-map">
         <h3 id={`${uid}-h-map`}>{tr("stepMap", locale)}</h3>
@@ -2471,89 +2962,7 @@ function Inner({
                 onChange={(e) => update({ [f]: e.target.value } as Partial<Draft>)}
               />
             ))}
-            <fieldset
-              id={`${uid}-roles`}
-              tabIndex={-1}
-              aria-describedby={`${uid}-roles-help${hasAssistant ? "" : ` ${uid}-roles-warning`}`}
-            >
-              <legend>
-                {tr("roleMapLegend", locale)} <span>{phraseRequired(locale)}</span>
-              </legend>
-              <p id={`${uid}-roles-help`}>{tr("roleMapHelp", locale)}</p>
-              {draft.roles.map((r, i) => {
-                const rowErr = fieldError(`role-${i}`);
-                return (
-                  <div
-                    key={i}
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: "var(--space-2)",
-                      alignItems: "end",
-                      marginBlockEnd: "var(--space-2)",
-                    }}
-                  >
-                    <Field
-                      id={`${uid}-role-${i}`}
-                      label={tr("rawRoleLabel", locale, { n: i + 1 })}
-                      requirement="required"
-                      locale={locale}
-                      dir="auto"
-                      value={r.raw}
-                      error={rowErr}
-                      maxLength={256}
-                      spellCheck={false}
-                      autoComplete="off"
-                      onChange={(e) => setRole(i, { raw: e.target.value })}
-                    />
-                    <div>
-                      <label
-                        htmlFor={`${uid}-role-${i}-target`}
-                        style={{ display: "block", marginBlockEnd: "var(--space-1)" }}
-                      >
-                        {tr("roleTargetLabel", locale, { n: i + 1 })}{" "}
-                        <span>{phraseRequired(locale)}</span>
-                      </label>
-                      <select
-                        id={`${uid}-role-${i}-target`}
-                        value={r.target}
-                        aria-required
-                        onChange={(e) =>
-                          setRole(i, { target: e.target.value as RoleRow["target"] })
-                        }
-                        style={{ minBlockSize: "var(--target-min)" }}
-                      >
-                        <option value="">{tr("notMappedOption", locale)}</option>
-                        {ROLE_TARGETS.map((t) => (
-                          <option key={t} value={t}>
-                            {tr(roleWords[t]!, locale)}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {draft.roles.length > 1 ? (
-                      <Button
-                        onClick={() => update({ roles: draft.roles.filter((_, j) => j !== i) })}
-                      >
-                        {tr("removeRole", locale, { n: i + 1 })}
-                      </Button>
-                    ) : null}
-                  </div>
-                );
-              })}
-              <Button
-                onClick={() => update({ roles: [...draft.roles, { raw: "", target: "" }] })}
-                data-testid="add-role"
-              >
-                {tr("addRole", locale)}
-              </Button>
-              {!hasAssistant ? (
-                <p id={`${uid}-roles-warning`} data-testid="no-assistant-warning">
-                  <span aria-hidden="true">! </span>
-                  {tr("noAssistantWarning", locale)}
-                </p>
-              ) : null}
-            </fieldset>
+            {roleMapFieldset()}
             <fieldset>
               <legend>
                 {tr("unmappedLegend", locale)} <span>{phraseRequired(locale)}</span>
@@ -2604,6 +3013,73 @@ function Inner({
             ))}
           </div>
         ) : null}
+        {draft.shape === "grouped_multi_row" ? (
+          <div
+            data-testid="grouped-fields"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(0, 1fr)",
+              gap: "var(--space-3)",
+            }}
+          >
+            <p>{tr("groupedHelp", locale)}</p>
+            {SlotInput({
+              field: "groupKey",
+              label: tr("groupKeyLabel", locale),
+              value: draft.groupKey,
+              onChange: (v) => update({ groupKey: v }),
+              required: true,
+            })}
+            {SlotInput({
+              field: "orderKey",
+              label: tr("orderKeyLabel", locale),
+              value: draft.orderKey,
+              onChange: (v) => update({ orderKey: v }),
+              required: true,
+            })}
+            <fieldset>
+              <legend>
+                {tr("orderTypeLegend", locale)} <span>{phraseRequired(locale)}</span>
+              </legend>
+              {ORDER_TYPES.map((t) => (
+                <label
+                  key={t}
+                  style={{
+                    display: "flex",
+                    gap: "var(--space-2)",
+                    alignItems: "center",
+                    minBlockSize: "var(--target-min)",
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name={`${uid}-orderType`}
+                    value={t}
+                    checked={draft.orderType === t}
+                    onChange={() => update({ orderType: t })}
+                    style={{ inlineSize: "var(--target-min)", blockSize: "var(--target-min)" }}
+                  />
+                  {tr(t === "int" ? "orderInt" : "orderRfc3339", locale)}
+                </label>
+              ))}
+            </fieldset>
+            {SlotInput({
+              field: "roleColumn",
+              label: tr("roleColumnLabel", locale),
+              value: draft.roleColumn,
+              onChange: (v) => update({ roleColumn: v }),
+              required: true,
+            })}
+            {SlotInput({
+              field: "contentColumn",
+              label: tr("contentColumnLabel", locale),
+              value: draft.contentColumn,
+              onChange: (v) => update({ contentColumn: v }),
+              required: true,
+            })}
+            {roleMapFieldset()}
+          </div>
+        ) : null}
         {draft.shape !== "" ? (
           <fieldset style={{ marginBlockStart: "var(--space-3)" }}>
             <legend>{tr("metadataLegend", locale)}</legend>
@@ -2614,13 +3090,15 @@ function Inner({
                 gap: "var(--space-3)",
               }}
             >
-              {SlotInput({
-                field: "groupKey",
-                label: tr("groupKeyLabel", locale),
-                value: draft.groupKey,
-                onChange: (v) => update({ groupKey: v }),
-                required: false,
-              })}
+              {draft.shape !== "grouped_multi_row"
+                ? SlotInput({
+                    field: "groupKey",
+                    label: tr("groupKeyLabel", locale),
+                    value: draft.groupKey,
+                    onChange: (v) => update({ groupKey: v }),
+                    required: false,
+                  })
+                : null}
               {METADATA_SLOTS.map((name) => (
                 <div key={name}>
                   {SlotInput({
@@ -2630,6 +3108,9 @@ function Inner({
                     onChange: (v) => update({ metadata: { ...draft.metadata, [name]: v } }),
                     required: false,
                   })}
+                  {(LABEL_FIELDS as readonly string[]).includes(name) && draft.metadata[name] !== ""
+                    ? labelMapEditor(name as LabelField, tr(metaWords[name], locale))
+                    : null}
                 </div>
               ))}
             </div>
@@ -2795,7 +3276,20 @@ function Inner({
                     style={{ minInlineSize: 0 }}
                   >
                     <h6 style={{ margin: 0 }}>{tr("rawHeading", locale)}</h6>
-                    <ValueView value={row.rawRow} locale={locale} />
+                    {row.rawRows !== null ? (
+                      <div data-testid={`preview-row-${i}-group`}>
+                        <p>{tr("groupRowsCount", locale, { n: row.rawRows.length })}</p>
+                        <ol style={{ paddingInlineStart: "var(--space-4)", minInlineSize: 0 }}>
+                          {row.rawRows.map((member, k) => (
+                            <li key={k} style={{ minInlineSize: 0 }}>
+                              <ValueView value={member} locale={locale} />
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    ) : (
+                      <ValueView value={row.rawRow} locale={locale} />
+                    )}
                   </section>
                   <section
                     aria-label={`${tr("canonicalHeading", locale)} ${row.locator}`}
