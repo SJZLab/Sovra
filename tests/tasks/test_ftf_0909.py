@@ -27,6 +27,7 @@ Run directly: python3 tests/tasks/test_ftf_0909.py
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -645,15 +646,18 @@ def test_edges() -> None:
     import platform
 
     E = "InvalidEvidenceError"
-    T = zeq.QualificationTarget
+    T: Any = zeq.QualificationTarget
     check(
         "EDGE",
         "image name of 200 chars accepted",
         err(lambda: T("a" * 40, "i" * 200, "a" * 64)) == "accepted",
     )
+    bad: Any
     for bad in ("", "i" * 201, "img ", " img", 5):
         check(
-            "EDGE", f"image name {bad!r} refused", err(lambda b=bad: T("a" * 40, b, "a" * 64)) == E
+            "EDGE",
+            f"image name {bad!r} refused",
+            err(functools.partial(T, "a" * 40, bad, "a" * 64)) == E,
         )
     check("EDGE", "commit must be a string", err(lambda: T(None, "img", "a" * 64)) == E)
     check("EDGE", "digest must be a string", err(lambda: T("a" * 40, "img", None)) == E)
@@ -701,7 +705,7 @@ def test_edges() -> None:
             check(
                 "EDGE",
                 f"policy digest refused for {pid}",
-                err(lambda p=pid: zeq.policy_digest(p)) == E,
+                err(functools.partial(zeq.policy_digest, pid)) == E,
             )
 
         # text limits and check shape
