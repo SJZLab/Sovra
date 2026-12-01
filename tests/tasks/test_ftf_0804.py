@@ -127,6 +127,7 @@ class FakeK8s:
                 "uid": "ns-uid",
                 "labels": {
                     bk.ORGANIZATION_LABEL: ORG,
+                    bk.PROJECT_LABEL: PROJ,
                     "pod-security.kubernetes.io/enforce": "restricted",
                 },
             }
@@ -708,13 +709,60 @@ def section_b() -> None:
             and not aa.calls
             and not creates(kk),
         )
-    kk = FakeK8s()
-    kk.namespace["metadata"]["labels"][bk.PROJECT_LABEL] = PROJ
     check(
         "B31",
-        "a namespace assigned to this exact project is accepted",
-        isinstance(provider(kk).provision_now(request()), bk.KubernetesJobLease),
+        "a namespace assigned to this exact organization and project is accepted",
+        isinstance(provider(FakeK8s()).provision_now(request()), bk.KubernetesJobLease),
     )
+    kk, aa = FakeK8s(), Admit()
+    kk.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "B31a",
+        "a namespace with the organization but NO project label -> namespace_project_unbound",
+        is_refused(r, "namespace_project_unbound", "provision")
+        and not aa.calls
+        and not creates(kk)
+        and bk.PROJECT_LABEL in r.detail,
+    )
+    kk.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "B31b",
+        "another organization and no project label -> namespace_not_assigned_to_tenant",
+        is_refused(r, "namespace_not_assigned_to_tenant", "provision"),
+    )
+    for tag, desc, mutate, code in (
+        (
+            "B31c",
+            "labels is a list",
+            lambda k: k.namespace["metadata"].update({"labels": ["x"]}),
+            "cluster_unreachable",
+        ),
+        (
+            "B31d",
+            "metadata is a string",
+            lambda k: k.namespace.update({"metadata": "x"}),
+            "cluster_unreachable",
+        ),
+        (
+            "B31e",
+            "labels is null",
+            lambda k: k.namespace["metadata"].update({"labels": None}),
+            "namespace_not_assigned_to_tenant",
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        mutate(kk)
+        r = provider(kk, aa).provision_now(request())
+        ok = (
+            is_blocked(r, code, "provision")
+            if code == "cluster_unreachable"
+            else is_refused(r, code, "provision")
+        )
+        check(
+            tag, f"{desc} -> {code}, no admission, no Job", ok and not aa.calls and not creates(kk)
+        )
 
     # A writable-root policy reaches admission unchanged.
     k4, a4 = FakeK8s(), Admit()
@@ -1004,7 +1052,17 @@ def section_d() -> None:
             {"deletionTimestamp": "t2"},
             "failed",
         ),
-        ("D9", {"conditions": ["junk", {"type": "Complete", "status": "True"}]}, {}, "succeeded"),
+        (
+            "D9",
+            {
+                "conditions": [
+                    {"type": "SuccessCriteriaMet", "status": "True"},
+                    {"type": "Complete", "status": "True"},
+                ]
+            },
+            {},
+            "succeeded",
+        ),
     ):
         job["status"] = status
         job["metadata"].pop("deletionTimestamp", None)
@@ -1990,6 +2048,238 @@ def section_k() -> None:
     )
 
 
+def section_l() -> None:
+    """Control-plane rulings on the review advisories: A2 status, A3 NotFound form, A4 malformed
+    answers and a raising admission, A5 a vanished pod, A6 the unpinned faults."""
+    k = FakeK8s()
+    lease = submitted(k)
+    p = provider(k)
+    job = k.jobs[lease.job_name]
+    for tag, desc, status in (
+        ("L1", "Complete Unknown", {"conditions": [{"type": "Complete", "status": "Unknown"}]}),
+        ("L2", "Failed Unknown", {"conditions": [{"type": "Failed", "status": "Unknown"}]}),
+        ("L3", "Suspended Unknown", {"conditions": [{"type": "Suspended", "status": "Unknown"}]}),
+        ("L4", "Suspended True", {"conditions": [{"type": "Suspended", "status": "True"}]}),
+        (
+            "L5",
+            "Complete and Failed both True",
+            {
+                "conditions": [
+                    {"type": "Complete", "status": "True"},
+                    {"type": "Failed", "status": "True"},
+                ]
+            },
+        ),
+        ("L6", "conditions not a list", {"conditions": {"type": "Complete"}}),
+        ("L7", "a non-object condition", {"conditions": ["junk"]}),
+        ("L8", "a condition without a type", {"conditions": [{"status": "True"}]}),
+        (
+            "L9",
+            "a condition status outside True/False/Unknown",
+            {"conditions": [{"type": "Complete", "status": "yes"}]},
+        ),
+        ("L10", "status is a list", []),
+        ("L11", "status is null", None),
+    ):
+        job["status"] = status
+        check(
+            tag,
+            f"{desc} -> job_state_unknown, never pending",
+            is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+        )
+    job["status"] = {"conditions": [{"type": "Suspended", "status": "False"}], "ready": 1}
+    check(
+        "L12",
+        "Suspended False does not block: running",
+        p.get_status_now(lease.lease_id).state == "running",
+    )
+    job["status"] = {"conditions": [{"type": "FailureTarget", "status": "Unknown"}]}
+    check(
+        "L13",
+        "Unknown on a non-decisive condition stays pending",
+        p.get_status_now(lease.lease_id).state == "pending",
+    )
+    job.pop("status")
+    check(
+        "L14",
+        "a Job with no status yet is pending",
+        p.get_status_now(lease.lease_id).state == "pending",
+    )
+
+    # A3: only kubectl's exact structured form counts as NotFound / AlreadyExists.
+    check(
+        "L15",
+        "structured NotFound on any line",
+        bk._api_error(
+            R(1, "", 'Warning: x\nError from server (NotFound): jobs.batch "a" not found'),
+            "NotFound",
+        ),
+    )
+    for tag, err in (
+        ("L16", "error: NotFound"),
+        ("L17", "Unable to connect to the server: proxy says NotFound"),
+        ("L18", " Error from server (NotFound): leading space"),
+        ("L19", "Error from server (NotFoundish): x"),
+    ):
+        check(tag, f"{err!r} is not a NotFound", not bk._api_error(R(1, "", err), "NotFound"))
+    kk, aa = FakeK8s(), Admit()
+    kk.fail["job"] = R(1, "", "error: the server reported NotFound for the proxy")
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "L20",
+        "an unstructured NotFound on the holder read -> cluster_unreachable, no create",
+        is_blocked(r, "cluster_unreachable", "provision") and not aa.calls and not creates(kk),
+    )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", "error: AlreadyExists in some webhook message")
+    r = provider(kk).provision_now(request())
+    check(
+        "L21",
+        "an unstructured AlreadyExists -> job_create_failed (no replay read)",
+        is_blocked(r, "job_create_failed", "provision"),
+    )
+    kk = FakeK8s()
+    l3 = submitted(kk)
+    kk.jobs.clear()
+    kk.fail["delete"] = R(1, "", "error: NotFound-ish failure")
+    orig = kk.__call__
+
+    def listed_once(args, *, stdin=None, timeout=60.0):
+        if "jobs" in args and not getattr(listed_once, "done", False):
+            listed_once.done = True
+            return R(
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": l3.job_name,
+                                    "uid": "u",
+                                    "labels": {
+                                        bk.ORGANIZATION_LABEL: ORG,
+                                        bk.PROJECT_LABEL: PROJ,
+                                        bk.LEASE_LABEL: l3.lease_id,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(listed_once).terminate_now(l3.lease_id)
+    check(
+        "L22",
+        "an unstructured NotFound on delete -> termination_unverified",
+        is_blocked(r, "termination_unverified", "terminate") and "NotFound-ish" in r.detail,
+    )
+
+    # A4: malformed node lists and a raising / empty admission are typed BLOCKED.
+    for tag, desc, nodes_out in (
+        ("L23", "items is an object", {"items": {"a": 1}}),
+        ("L24", "a node is a string", {"items": ["node"]}),
+        ("L25", "a node status is a list", {"items": [{"status": []}]}),
+        ("L26", "conditions hold a string", {"items": [{"status": {"conditions": ["x"]}}]}),
+        (
+            "L27",
+            "allocatable is a list",
+            {
+                "items": [
+                    {
+                        "status": {
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                            "allocatable": [],
+                        }
+                    }
+                ]
+            },
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        kk.fail["nodes"] = R(0, json.dumps(nodes_out), "")
+        r = provider(kk, aa).provision_now(request(gpu_count=1))
+        check(
+            tag,
+            f"{desc} -> cluster_unreachable (malformed node list), no admission",
+            is_blocked(r, "cluster_unreachable", "provision")
+            and "malformed node list" in r.detail
+            and not aa.calls,
+        )
+
+    class Boom(Admit):
+        def __call__(self, *a, **kw):
+            raise RuntimeError("probe pod crashed")
+
+    kk = FakeK8s()
+    r = provider(kk, Boom()).provision_now(request())
+    check(
+        "L28",
+        "an admission that raises -> admission_blocked naming the error type, no Job",
+        is_blocked(r, "admission_blocked", "provision")
+        and "RuntimeError" in r.detail
+        and not creates(kk),
+    )
+
+    class Nothing(Admit):
+        def __call__(self, *a, **kw):
+            return None
+
+    kk = FakeK8s()
+    r = provider(kk, Nothing()).provision_now(request())
+    check(
+        "L29",
+        "an admission that returns no result -> admission_blocked, no Job",
+        is_blocked(r, "admission_blocked", "provision")
+        and "no result" in r.detail
+        and not creates(kk),
+    )
+
+    # A5: a pod deleted between list and logs.
+    kk = FakeK8s()
+    l5 = submitted(kk)
+    add_pod(kk, l5, "gone", "t")
+    kk.fail["logs"] = R(1, "", 'Error from server (NotFound): pods "gone" not found')
+    r = provider(kk).get_logs_now(l5.lease_id)
+    check(
+        "L30",
+        "a pod gone before its log is read -> logs_not_available",
+        is_refused(r, "logs_not_available", "get_logs") and "gone" in r.detail,
+    )
+
+    # A6 (F59): admission-policy labels can never override the tenant labels on the pod.
+    kk, aa = FakeK8s(), Admit()
+    hostile = policy(
+        job_labels={
+            **JOB_LABELS,
+            bk.ORGANIZATION_LABEL: OTHER_ORG,
+            bk.PROJECT_LABEL: OTHER_PROJ,
+            bk.LEASE_LABEL: "11111111-0000-4000-8000-000000000000",
+        }
+    )
+    lease6 = provider(kk, aa, adm=hostile).provision_now(request())
+    labels = aa.calls[0][2]["metadata"]["labels"]
+    check(
+        "L31",
+        "the pod's tenant and lease labels are the provider's own",
+        labels[bk.ORGANIZATION_LABEL] == ORG
+        and labels[bk.PROJECT_LABEL] == PROJ
+        and labels[bk.LEASE_LABEL] == lease6.lease_id,
+    )
+    # A6 (F64): an existing job is never replayed into a namespace that is no longer assigned.
+    kk = FakeK8s()
+    submitted(kk)
+    kk.namespace["metadata"]["labels"][bk.PROJECT_LABEL] = OTHER_PROJ
+    r = provider(kk).provision_now(request())
+    check(
+        "L32",
+        "replay re-checks the namespace assignment first",
+        is_refused(r, "namespace_not_assigned_to_tenant", "provision"),
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -2004,6 +2294,7 @@ def main() -> None:
         section_i,
         section_j,
         section_k,
+        section_l,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

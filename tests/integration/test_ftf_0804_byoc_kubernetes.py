@@ -8,7 +8,8 @@ real `kubectl` against a disposable kind + Calico cluster built by FTF-0902's ow
 the namespace FTF-0805's integration test builds (`setup_namespace` in
 tests/integration/test_ftf_0805_provisioning_security.py, imported): Pod Security `restricted`,
 a ResourceQuota, a default-deny NetworkPolicy allowing one sink, a ServiceAccount with no token.
-The namespace is then assigned to one organization by its `sovra.io/organization-id` label.
+The namespace is then assigned to one organization and project by its `sovra.io/organization-id`
+and `sovra.io/project-id` labels.
 
   submit-cpu        a CPU job is ADMITTED by FTF-0805's live admission and runs as a real Job:
                     its pod template is the hardened spec, the job's OWN egress to the allowed
@@ -19,6 +20,9 @@ The namespace is then assigned to one organization by its `sovra.io/organization
                     request for the same holder is holder_conflict
   cross-tenant      another organization's status / logs / cancel are job_not_found and the Job
                     is untouched; another organization's submit to this namespace is refused
+  cross-project     another project of the same organization: status / logs / cancel are
+                    job_not_found, its submit is refused; a namespace with no project label is
+                    namespace_project_unbound
   cancel            a long job is deleted in the foreground; no Job and no pod remains
   gpu               a GPU request on a GPU-less cluster is BLOCKED_EXTERNAL, no Job
   psa-privileged    the namespace relabelled privileged -> admission_blocked, no Job
@@ -62,6 +66,8 @@ IMAGE = psi.IMAGE
 ORG = "0b0c0d0e-1111-4111-8111-0804aaaaaaaa"
 PROJ = "0b0c0d0e-2222-4222-8222-0804bbbbbbbb"
 OTHER_ORG = "0b0c0d0e-3333-4333-8333-0804cccccccc"
+OTHER_PROJ = "0b0c0d0e-4444-4444-8444-0804dddddddd"
+PROJ_LABEL = "sovra.io/project-id"
 ORG_LABEL = "sovra.io/organization-id"
 LEASE_LABEL = "sovra.io/lease-id"
 EVIDENCE_DIR = ROOT / "reports" / "ftf-0804"
@@ -81,7 +87,9 @@ def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
     return npt.kubectl(CLUSTER, *args, check=check_rc)
 
 
-def worker(case: str, op: str, *args: str, org: str = ORG, context: str = "") -> tuple[int, dict]:
+def worker(
+    case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
+) -> tuple[int, dict]:
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     argv = [
         sys.executable,
@@ -96,7 +104,7 @@ def worker(case: str, op: str, *args: str, org: str = ORG, context: str = "") ->
         "--organization-id",
         org,
         "--project-id",
-        PROJ,
+        project,
         *args,
     ]
     print("+", " ".join(argv), flush=True)
@@ -131,10 +139,11 @@ def submit(
     }
     flags.update(over)
     org = flags.pop("--org", ORG)
+    project = flags.pop("--project", PROJ)
     args = [a for key, value in flags.items() for a in (key, value)]
     for key, value in psi.JOB_LABELS.items():
         args += ["--job-label", f"{key}={value}"]
-    return worker(case, "submit", *args, org=org)
+    return worker(case, "submit", *args, org=org, project=project)
 
 
 def wait_state(case: str, lease: str, wanted: set[str], timeout: float = 300) -> tuple[str, set]:
@@ -165,7 +174,7 @@ def run() -> None:
     npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
-    k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", "--overwrite")
+    k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
 
     # The job's own command proves its own egress: the allowed sink connects, the denied one not.
     probe = (
@@ -303,6 +312,41 @@ def run() -> None:
         foreign,
     )
 
+    # Cross-project (same organization, other project): every lookup and the submit are refused.
+    for op in ("status", "logs", "cancel"):
+        rc, other = worker("cross-project", op, "--lease-id", lease_id, project=OTHER_PROJ)
+        check(
+            "cross-project",
+            f"another project's {op} -> job_not_found",
+            rc == 3 and other.get("code") == "job_not_found",
+            other,
+        )
+    check("cross-project", "the Job is untouched", jobs_named(str(lease.get("job_name"))))
+    rc, foreign = submit(
+        "cross-project",
+        allowed,
+        denied,
+        "proj-job",
+        ["sh", "-c", "echo x"],
+        **{"--project": OTHER_PROJ},
+    )
+    check(
+        "cross-project",
+        "another project's submit to this namespace is refused",
+        rc == 3 and foreign.get("code") == "namespace_not_assigned_to_tenant",
+        foreign,
+    )
+    # A namespace with no project label is bound to no project: default deny.
+    k("label", "namespace", NS, f"{PROJ_LABEL}-")
+    rc, unbound = submit("unbound", allowed, denied, "unbound-job", ["sh", "-c", "echo x"])
+    check(
+        "unbound",
+        "a namespace without the project label -> namespace_project_unbound, no Job",
+        rc == 3 and unbound.get("code") == "namespace_project_unbound",
+        unbound,
+    )
+    k("label", "namespace", NS, f"{PROJ_LABEL}={PROJ}", "--overwrite")
+
     rc, long_lease = submit(
         "cancel", allowed, denied, "long-job", ["sh", "-c", "echo started; sleep 600"]
     )
@@ -366,7 +410,7 @@ def run() -> None:
     names = k("-n", NS, "get", "jobs", "-o", "name").stdout.split()
     check(
         "no-job",
-        "the gpu, psa-privileged, conflict and foreign submissions created no Job",
+        "no refused submission (gpu, psa, conflict, foreign, cross-project, unbound) made a Job",
         names == [f"job.batch/{lease.get('job_name')}"],
         names,
     )

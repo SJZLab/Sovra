@@ -147,6 +147,7 @@ x-byoc-kubernetes:
   refusal_codes:
     - invalid_request
     - namespace_not_assigned_to_tenant
+    - namespace_project_unbound
     - holder_conflict
     - job_not_found
     - logs_not_available

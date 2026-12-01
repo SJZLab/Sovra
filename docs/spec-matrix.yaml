@@ -9921,8 +9921,8 @@ FTF-0804:
   notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
     FTF-0803, FTF-0805. P1 (PR #1161): BYOCKubernetesProvider submit/status/logs/cancel for a CPU job,
     every submission behind FTF-0805 admit_provisioning, tenant/project scoped by labels; worker entry
-    byoc-kubernetes; real kind+Calico proof tests/integration/test_ftf_0804_byoc_kubernetes.py is NOT yet
-    run: its ci.yml gate step and byoc-kubernetes-integration job await a [GOVERNANCE] PR. BLOCKED_EXTERNAL:
+    byoc-kubernetes; namespace must carry both organization and project labels (Control-plane ruling
+    2026-12-01); real kind+Calico proof is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL:
     the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path).
     P2 GPU qualification and P3 estimate/cost/reconciliation hooks remain. PROVISIONAL; independent
     L2 pending.'

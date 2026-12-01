@@ -12,8 +12,9 @@ Slice P1 builds the typed contract and four operations:
 
 - `provision(request)` submits one job. In order: the request is validated (a digest-pinned image,
   a bounded command, explicit CPU / memory / ephemeral-storage / GPU requests and a deadline); the
-  namespace must be assigned to this provider's organization (its `sovra.io/organization-id`
-  label, and `sovra.io/project-id` when present); a job already submitted for the same holder is
+  namespace must be assigned to this provider's organization AND project (its
+  `sovra.io/organization-id` and `sovra.io/project-id` labels; a namespace with no project label is
+  `namespace_project_unbound`); a job already submitted for the same holder is
   replayed when its request fingerprint matches and refused (`holder_conflict`) when it does not;
   a GPU request needs a schedulable node that advertises that many `nvidia.com/gpu` (otherwise
   `gpu_capacity_unavailable`, `blocked_external`: a GPU node pool with the NVIDIA device plugin is
@@ -55,6 +56,7 @@ from workers.training.provisioning_security_policies import (
     Kubectl,
     KubectlResult,
     ProvisioningAdmitted,
+    ProvisioningBlocked,
     ProvisioningTarget,
     admit_provisioning,
     build_job_pod_manifest,
@@ -87,6 +89,7 @@ JOB_STATES: tuple[str, ...] = ("pending", "running", "succeeded", "failed", "ter
 REFUSAL_CODES: tuple[str, ...] = (
     "invalid_request",
     "namespace_not_assigned_to_tenant",
+    "namespace_project_unbound",
     "holder_conflict",
     "job_not_found",
     "logs_not_available",
@@ -120,6 +123,9 @@ SCRATCH_VOLUME = "scratch"
 SCRATCH_MOUNT = "/tmp"
 _PRINTABLE = re.compile(r"[\x21-\x7e]+")
 _NOT_STARTED = ("waiting to start", "ContainerCreating", "PodInitializing")
+# Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
+_DECISIVE_CONDITIONS = ("Complete", "Failed", "Suspended")
+_CONDITION_STATUSES = ("True", "False", "Unknown")
 
 
 # --------------------------------------------------------------------------------------------
@@ -426,6 +432,13 @@ def _first_line(result: KubectlResult) -> str:
     return f"exit {result.returncode}: {text[0] if text else ''}"
 
 
+def _api_error(result: KubectlResult, reason: str) -> bool:
+    """True when kubectl reports the API server's structured `reason` (NotFound, AlreadyExists),
+    in the exact form kubectl prints it: `Error from server (<reason>): ...`."""
+    marker = f"Error from server ({reason}):"
+    return any(line.startswith(marker) for line in result.stderr.splitlines())
+
+
 def _digest(obj: object) -> str:
     canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -439,6 +452,57 @@ def _canonical_uuid(value: object) -> str | None:
     except ValueError:
         return None
     return value if str(parsed) == value else None
+
+
+def _largest_gpu_node(nodes: Mapping[str, object] | None) -> int:
+    """The most `nvidia.com/gpu` one Ready, schedulable node advertises. A malformed node list
+    raises (AttributeError / TypeError); the caller turns that into BLOCKED."""
+    best = 0
+    items = (nodes or {}).get("items", [])
+    if not isinstance(items, list):
+        raise TypeError("items is not a list")
+    for node in items:
+        status = _object(node, "status")
+        ready = any(
+            c.get("type") == "Ready" and c.get("status") == "True"
+            for c in status.get("conditions") or []
+        )
+        if not ready or _object(node, "spec").get("unschedulable"):
+            continue
+        raw = _object(status, "allocatable").get(GPU_RESOURCE, "0")
+        best = max(best, int(raw) if str(raw).isdigit() else 0)
+    return best
+
+
+def _object(parent: object, key: str) -> dict:
+    """`parent[key]` as a JSON object ({} when absent or null); anything else raises TypeError."""
+    if not isinstance(parent, dict):
+        raise TypeError(f"{key}: parent is not an object")
+    value = parent.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"{key} is not an object")
+    return value
+
+
+def _conditions(status: object) -> dict[str, str] | None:
+    """A Job's conditions as {type: status}, or None when the status object is malformed."""
+    if not isinstance(status, dict):
+        return None
+    raw = status.get("conditions") or []
+    if not isinstance(raw, list):
+        return None
+    out: dict[str, str] = {}
+    for c in raw:
+        if (
+            not isinstance(c, dict)
+            or not isinstance(c.get("type"), str)
+            or c.get("status") not in _CONDITION_STATUSES
+        ):
+            return None
+        out[c["type"]] = c["status"]
+    return out
 
 
 class _ClusterUnreadable(Exception):
@@ -492,7 +556,7 @@ class BYOCKubernetesProvider:
         """One `kubectl get ... -o json`: the object, None for NotFound, or _ClusterUnreadable."""
         result = self._kubectl([*args, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS)
         if result.returncode != 0:
-            if "NotFound" in result.stderr:
+            if _api_error(result, "NotFound"):
                 return None
             raise _ClusterUnreadable(_first_line(result))
         try:
@@ -606,17 +670,10 @@ class BYOCKubernetesProvider:
             nodes = self._get_json(("get", "nodes"))
         except _ClusterUnreadable as exc:
             return _blocked("provision", "cluster_unreachable", str(exc))
-        best = 0
-        for node in (nodes or {}).get("items") or []:
-            spec = node.get("spec") or {}
-            ready = any(
-                c.get("type") == "Ready" and c.get("status") == "True"
-                for c in (node.get("status") or {}).get("conditions") or []
-            )
-            if not ready or spec.get("unschedulable"):
-                continue
-            raw = ((node.get("status") or {}).get("allocatable") or {}).get(GPU_RESOURCE, "0")
-            best = max(best, int(raw) if str(raw).isdigit() else 0)
+        try:
+            best = _largest_gpu_node(nodes)
+        except (AttributeError, TypeError) as exc:
+            return _blocked("provision", "cluster_unreachable", f"malformed node list: {exc}")
         if best < gpu_count:
             return _blocked(
                 "provision",
@@ -677,14 +734,22 @@ class BYOCKubernetesProvider:
             namespace = self._get_json(("get", "namespace", self._namespace))
         except _ClusterUnreadable as exc:
             return _blocked("provision", "cluster_unreachable", str(exc))
-        labels = ((namespace or {}).get("metadata") or {}).get("labels") or {}
-        # The organization label is required; a project label, when present, must be this one.
+        metadata = (namespace or {}).get("metadata") or {}
+        labels = metadata.get("labels") or {} if isinstance(metadata, dict) else None
+        if not isinstance(labels, dict):
+            return _blocked("provision", "cluster_unreachable", "malformed namespace object")
+        # Default deny: the namespace must name both this organization and this project.
         assigned = self._tenant_labels()
-        seen = {
-            ORGANIZATION_LABEL: labels.get(ORGANIZATION_LABEL),
-            PROJECT_LABEL: labels.get(PROJECT_LABEL, self._project),
-        }
+        seen = {key: labels.get(key) for key in assigned}
         if seen != assigned:
+            if seen[ORGANIZATION_LABEL] == assigned[ORGANIZATION_LABEL] and (
+                PROJECT_LABEL not in labels
+            ):
+                return _refused(
+                    "provision",
+                    "namespace_project_unbound",
+                    f"namespace {self._namespace} carries no {PROJECT_LABEL} label",
+                )
             return _refused(
                 "provision",
                 "namespace_not_assigned_to_tenant",
@@ -711,16 +776,22 @@ class BYOCKubernetesProvider:
             target, pod = self._pod_manifest(self._admission, request, name, lease_id)
         except ValueError as exc:
             return _refused("provision", "invalid_request", str(exc))
-        admitted = self._admit(target, self._kubectl, job_manifest=pod, clock=self._clock)
-        if not isinstance(admitted, ProvisioningAdmitted):
-            data = admitted.to_dict()  # type: ignore[attr-defined]
+        try:
+            admitted = self._admit(target, self._kubectl, job_manifest=pod, clock=self._clock)
+        except Exception as exc:  # noqa: BLE001 -- any failure to admit is BLOCKED, never success
+            detail = f"admission did not complete: {type(exc).__name__}"
+            return _blocked("provision", "admission_blocked", detail)
+        if isinstance(admitted, ProvisioningBlocked):
+            data = admitted.to_dict()
             return _blocked(
                 "provision",
                 "admission_blocked",
                 f"namespace {self._namespace} was not admitted",
-                findings=tuple(data.get("findings") or ()),
-                evidence=data.get("evidence") or {},
+                findings=tuple(data["findings"]),  # type: ignore[arg-type]
+                evidence=data["evidence"],  # type: ignore[arg-type]
             )
+        if not isinstance(admitted, ProvisioningAdmitted):
+            return _blocked("provision", "admission_blocked", "admission returned no result")
         evidence = dict(admitted.evidence)
         admitted_digest = str(evidence.get("job_pod_admitted_digest", ""))
         job = {
@@ -754,7 +825,7 @@ class BYOCKubernetesProvider:
             timeout=KUBECTL_TIMEOUT_SECONDS,
         )
         if created.returncode != 0:
-            if "AlreadyExists" in created.stderr:
+            if _api_error(created, "AlreadyExists"):
                 # A concurrent submission for the same holder won the name: replay or refuse.
                 try:
                     raced = self._get_json(("-n", self._namespace, "get", "job", name))
@@ -780,18 +851,21 @@ class BYOCKubernetesProvider:
         if not isinstance(job, dict):
             return job
         metadata = job.get("metadata") or {}
-        status = job.get("status") or {}
-        conditions = {
-            c.get("type"): c.get("status")
-            for c in status.get("conditions") or []
-            if isinstance(c, dict)
-        }
+        status = job.get("status", {})
+        conditions = _conditions(status)
+        if conditions is None:
+            return _blocked("get_status", "job_state_unknown", "job conditions are unreadable")
         counts = {k: status.get(k, 0) for k in ("active", "ready", "succeeded", "failed")}
         if not all(type(v) is int and v >= 0 for v in counts.values()):
             return _blocked("get_status", "job_state_unknown", "job status counts are unreadable")
-        if conditions.get("Complete") == "True":
+        decisive = [conditions.get(t) for t in _DECISIVE_CONDITIONS]
+        complete, failed, suspended = (value == "True" for value in decisive)
+        if "Unknown" in decisive or suspended or (complete and failed):
+            detail = "the job reports an unknown, suspended or contradictory condition"
+            return _blocked("get_status", "job_state_unknown", detail)
+        if complete:
             state = "succeeded"
-        elif conditions.get("Failed") == "True":
+        elif failed:
             state = "failed"
         elif metadata.get("deletionTimestamp"):
             state = "terminating"
@@ -843,6 +917,8 @@ class BYOCKubernetesProvider:
         if result.returncode != 0:
             if any(marker in result.stderr for marker in _NOT_STARTED):
                 return _refused("get_logs", "logs_not_available", "the job's pod has not started")
+            if _api_error(result, "NotFound"):
+                return _refused("get_logs", "logs_not_available", "the job's pod is gone")
             return _blocked("get_logs", "cluster_unreachable", _first_line(result))
         size = len(result.stdout.encode("utf-8"))
         return KubernetesJobLogs(
@@ -879,7 +955,7 @@ class BYOCKubernetesProvider:
             ),
             timeout=DELETE_TIMEOUT_SECONDS + 30,
         )
-        if deleted.returncode != 0 and "NotFound" not in deleted.stderr:
+        if deleted.returncode != 0 and not _api_error(deleted, "NotFound"):
             return _blocked("terminate", "termination_unverified", _first_line(deleted))
         try:
             left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
