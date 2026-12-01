@@ -23,6 +23,14 @@ and the app-role `SOVRA_DATABASE_URL`, prints the typed `ComputeLease` / `Comput
 `TerminationResult` (or the `ProviderBlocked` / `LeaseRefused`) as one JSON object and exits 0 when
 the operation succeeded, 3 when it was blocked or refused, and 2 for a usage error. `status` and
 `terminate` never probe the GPU.
+
+`provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
+Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
+security controls and launches the denial probes (`provisioning_security_policies`). It prints the
+typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only grant) or
+`ProvisioningBlocked` (every missing, weak or unproven control, and no manifest) as one JSON object,
+optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
+usage error.
 """
 
 from __future__ import annotations
@@ -53,6 +61,14 @@ from workers.training.nvidia_environment_validation import (
     validate_nvidia_environment,
 )
 from workers.training.object_store_probe import probe_from_environment
+from workers.training.provisioning_security_policies import (
+    Endpoint,
+    Kubectl,
+    ProvisioningAdmitted,
+    ProvisioningTarget,
+    SubprocessKubectl,
+    admit_provisioning,
+)
 
 __all__ = ["EXIT_BLOCKED", "EXIT_SUPPORTED", "EXIT_USAGE", "main"]
 
@@ -102,7 +118,58 @@ def _parser() -> argparse.ArgumentParser:
         op.add_argument("--lease-id", required=True)
         op.set_defaults(lease_run=run)
     lease.set_defaults(handler=_device_lease)
+    security = commands.add_parser(
+        "provisioning-security", help="prove a Kubernetes namespace's live security controls"
+    )
+    security_ops = security.add_subparsers(dest="security_command", required=True)
+    admit = security_ops.add_parser("admit", help="validate, probe and admit (or block) a job")
+    admit.add_argument("--context", required=True)
+    admit.add_argument("--namespace", required=True)
+    admit.add_argument("--service-account", required=True)
+    admit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    admit.add_argument("--job-image", required=True)
+    admit.add_argument("--probe-image", required=True)
+    admit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    admit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    admit.add_argument("--gpu-count", type=int, default=1)
+    admit.add_argument("--writable-root-filesystem", action="store_true")
+    admit.add_argument("--evidence-out", default=None)
+    security.set_defaults(handler=_provisioning_security)
     return parser
+
+
+def _endpoint(text: str) -> Endpoint:
+    host, sep, port = text.rpartition(":")
+    if not sep or not port.isdigit():
+        raise ValueError("an egress endpoint must be HOST:PORT")
+    return Endpoint(host, int(port))
+
+
+def _provisioning_security(args: argparse.Namespace, kubectl: Kubectl | None) -> int:
+    try:
+        labels = dict(item.split("=", 1) for item in args.job_label if "=" in item)
+        if len(labels) != len(args.job_label):
+            raise ValueError("every --job-label must be KEY=VALUE, each key once")
+        target = ProvisioningTarget(
+            namespace=args.namespace,
+            service_account=args.service_account,
+            job_labels=labels,
+            job_image=args.job_image,
+            probe_image=args.probe_image,
+            allowed_egress=_endpoint(args.allowed_egress),
+            denied_egress=_endpoint(args.denied_egress),
+            gpu_count=args.gpu_count,
+            read_only_root_filesystem=not args.writable_root_filesystem,
+        )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = admit_provisioning(target, kubectl or SubprocessKubectl(context=args.context))
+    text = json.dumps(result.to_dict(), sort_keys=True)
+    print(text)
+    if args.evidence_out:
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
@@ -184,6 +251,7 @@ def main(
     env: Mapping[str, str] | None = None,
     host: HostAccess | None = None,
     lease_store: LeaseStore | None = None,
+    kubectl: Kubectl | None = None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -193,6 +261,8 @@ def main(
     handler = getattr(args, "handler", None)
     if handler is _device_lease:
         return _device_lease(args, environ, host, lease_store)
+    if handler is _provisioning_security:
+        return _provisioning_security(args, kubectl)
     if handler is not None:
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
