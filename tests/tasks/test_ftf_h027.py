@@ -539,6 +539,52 @@ def test_manifest() -> None:
         ),
     )
     bad(
+        "a telemetry collector also declared on the data surface",
+        lambda d: d["surfaces"]["data"].append(_ep("collector-2", SINK_T.port)),
+    )
+    bad(
+        "a telemetry collector also declared as tcp on history",
+        lambda d: d["surfaces"]["history"].append(_ep("collector-3", SINK_T.port, scheme="tcp")),
+    )
+    bad(
+        "the collector's IP declared on data under a DNS name",
+        lambda d: (
+            d["surfaces"]["telemetry"].__setitem__(
+                0, _ep("collector", 4318, host="10.0.0.5", network="10.0.0.5/32")
+            ),
+            d["surfaces"]["data"].append(
+                _ep("alias", 4318, host="collector.internal", network="10.0.0.5/32")
+            ),
+        ),
+    )
+    bad(
+        "an alias for the collector in a wider network",
+        lambda d: (
+            d["surfaces"]["telemetry"].__setitem__(
+                0, _ep("collector", 4318, host="10.0.0.5", network="10.0.0.5/32")
+            ),
+            d["surfaces"]["data"].append(
+                _ep("alias", 4318, host="alias.internal", network="10.0.0.0/24")
+            ),
+        ),
+    )
+    ok_v6 = _document()
+    ok_v6["surfaces"]["source"] = [_ep("v6", SINK_T.port, host="::1", network="::1/128")]
+    check(
+        "FTF-H027-B",
+        "the collector port on an IPv6 network is not the IPv4 collector",
+        not _raises(Exception, parse_private_boundary, ok_v6),
+    )
+    ok_doc = _document()
+    ok_doc["surfaces"]["data"].append(
+        _ep("other-port", SINK_T.port + 1 if SINK_T.port < 65535 else 1)
+    )
+    check(
+        "FTF-H027-B",
+        "the collector host on another port is not the collector",
+        not _raises(Exception, parse_private_boundary, ok_doc),
+    )
+    bad(
         "deployment is a list of its key names",
         lambda d: d.__setitem__("deployment", list(d["deployment"])),
     )
@@ -568,6 +614,45 @@ def test_manifest() -> None:
         check(
             "FTF-H027-B",
             "invalid YAML is refused",
+            _raises(InvalidBoundaryManifestError, load_private_boundary, tmp),
+        )
+        committed_text = (ROOT / "infra" / "policies" / "private_data_plane.yaml").read_text()
+        extra_judge = (
+            "  judge:\n    - {name: j, scheme: http, host: 10.9.9.9, port: 80,"
+            " network: 10.9.9.9/32}\n"
+        )
+        for why, text in (
+            ("a repeated top-level key (profile lowered)", committed_text + "profile: standard\n"),
+            ("a repeated surface key (endpoint added)", committed_text + extra_judge),
+            ("a key repeated through a merge", "a: &x {k: 1}\nb:\n  <<: *x\n  k: 2\n"),
+        ):
+            tmp.write_text(text, encoding="utf-8")
+            err = None
+            try:
+                load_private_boundary(tmp)
+            except InvalidBoundaryManifestError as exc:
+                err = str(exc)
+            check(
+                "FTF-H027-B", f"the loader refuses {why}", err == "boundary manifest repeats a key"
+            )
+        tmp.write_text("? [a]\n: 1\n", encoding="utf-8")
+        check(
+            "FTF-H027-B",
+            "an unhashable YAML key is refused",
+            _raises(InvalidBoundaryManifestError, load_private_boundary, tmp),
+        )
+        tmp.write_text(
+            committed_text.replace("profile: zero_egress", "profile: standard"), encoding="utf-8"
+        )
+        check(
+            "FTF-H027-B",
+            "the same file without repeats still loads (the check is narrow)",
+            load_private_boundary(tmp).profile == "standard",
+        )
+        tmp.write_text("[" * 5000, encoding="utf-8")
+        check(
+            "FTF-H027-B",
+            "a very deep document is a coded manifest error",
             _raises(InvalidBoundaryManifestError, load_private_boundary, tmp),
         )
         tmp.write_bytes(b"\xff\xfe")
@@ -981,10 +1066,11 @@ def test_fetch() -> None:
 
     class BigHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
+            size = 1_048_576 if self.path == "/exact" else 1_048_577
             self.send_response(200)
-            self.send_header("Content-Length", str(1_048_577))
+            self.send_header("Content-Length", str(size))
             self.end_headers()
-            self.wfile.write(b"x" * 1_048_577)
+            self.wfile.write(b"x" * size)
 
         def log_message(self, *args: object) -> None:
             return
@@ -998,6 +1084,56 @@ def test_fetch() -> None:
         "an oversized response is refused, not truncated into success",
         _code_of(boundary_fetch, big_boundary, "source", f"http://127.0.0.1:{big.port}/", **ZERO)
         == BoundaryTransportError.code,
+    )
+    exact = boundary_fetch(big_boundary, "source", f"http://127.0.0.1:{big.port}/exact", **ZERO)
+    check(
+        "FTF-H027-F",
+        "a response of exactly 1 MiB is accepted (bound inclusive)",
+        exact.status == 200 and len(exact.body) == 1_048_576,
+    )
+    # Every resolved address must be inside the endpoint network, not only the first.
+    import packages.security.privacy_boundary as pb
+
+    real_resolve = pb.resolve_and_validate
+    for answers, why in (
+        ([(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "10.9.9.9")], "second answer outside"),
+        ([(socket.AF_INET, "10.9.9.9"), (socket.AF_INET, "127.0.0.1")], "first answer outside"),
+    ):
+        pb.resolve_and_validate = lambda *_a, ans=answers: ans
+        try:
+            ep = pb.BoundaryEndpoint(
+                "multi", "http", "multi.boundary.test", 80, ipaddress.ip_network("127.0.0.1/32")
+            )
+            code = _code_of(
+                pb._pinned_address,
+                "http://multi.boundary.test:80/",
+                ep,
+                endpoint_connection_policy(ep),
+            )
+        finally:
+            pb.resolve_and_validate = real_resolve
+        check(
+            "FTF-H027-F",
+            f"multi-answer resolution refused: {why}",
+            code == ResolvedOutsideBoundaryError.code,
+        )
+    pb.resolve_and_validate = lambda *_a: [
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET, "127.0.0.1"),
+    ]
+    try:
+        ep = pb.BoundaryEndpoint(
+            "multi", "http", "multi.boundary.test", 80, ipaddress.ip_network("127.0.0.1/32")
+        )
+        pinned = pb._pinned_address(
+            "http://multi.boundary.test:80/", ep, endpoint_connection_policy(ep)
+        )
+    finally:
+        pb.resolve_and_validate = real_resolve
+    check(
+        "FTF-H027-F",
+        "all answers inside: the first validated address is pinned",
+        pinned == "127.0.0.1",
     )
     msg = ""
     try:
@@ -1364,6 +1500,16 @@ def test_payload() -> None:
     bad_decode("non-bytes", data.decode())
     bad_decode("empty", b"")
     bad_decode("oversized", b" " * 16_385)
+    for size, msg in (
+        (16_385, "payload must be bounded bytes"),
+        (16_384, "payload is not canonical JSON"),
+    ):
+        err = _catch(decode_workflow_payload, SCHEMA, b" " * size)
+        check(
+            "FTF-H027-P",
+            f"decode bound is exact: {size} bytes -> {msg}",
+            isinstance(err, PayloadRefusedError) and str(err) == msg,
+        )
     bad_decode("not JSON", b"{")
     bad_decode("non-ASCII", '{"a":"é"}'.encode())
     bad_decode("JSON list", b"[]")
@@ -1525,6 +1671,8 @@ def test_failure_and_identity() -> None:
             "malformed declared queue beside a good one",
         ),
         (f"train_job-{cid}", "training", frozenset({"training", 5}), "non-string declared queue"),
+        (f"train_job-{cid}", "TRAINING", queues, "queue in another case"),
+        (f"train_job-{cid}", " training", queues, "queue with a leading space"),
         (5, "training", queues, "non-string workflow id"),
     ):
         check(
@@ -1540,6 +1688,31 @@ BOUNDARY_MODULE = ROOT / "packages" / "security" / "privacy_boundary.py"
 PAYLOAD_MODULE = ROOT / "packages" / "security" / "workflow_payload_policy.py"
 
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        BOUNDARY_MODULE,
+        "telemetry exclusivity compared by host spelling",
+        r"e\.network\.overlaps\(collector\.network\)",
+        "e.host == collector.host",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "repeated YAML keys accepted (last one silently wins)",
+        r"        if len\(unique\) != len\(keys\):\n",
+        "        if False:\n",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "merge keys not expanded before the repeat check",
+        r"        self\.flatten_mapping\(node\)\n",
+        "",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "telemetry collector reusable on another surface",
+        r"            raise _manifest_error\("
+        r'"a telemetry collector is also declared on another surface"\)',
+        "            pass",
+    ),
     (
         BOUNDARY_MODULE,
         "unsafe request path passed to http.client",

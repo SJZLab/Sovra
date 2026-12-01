@@ -10,6 +10,10 @@ dependencies = [
     # Same package and pin workers/data already locks (FTF-0510); Axolotl
     # (docs/architecture/REFERENCE_REPOSITORIES.md) brings it too.
     "tokenizers>=0.20.3,<0.21",
+    # FTF-0707: renders the base artifact's own `tokenizer_config.json` chat template (sandboxed,
+    # the mechanism REFERENCE_REPOSITORIES.md "Model templates" names). Same package and pin
+    # workers/data already locks (FTF-0510), so no new package enters uv.lock.
+    "jinja2>=3.1.4,<3.2",
 ]
 
 [tool.uv]

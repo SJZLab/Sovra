@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index"
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,method-assign,misc"
 """FTF-0803-P1 negative-test proof: the local_nvidia ComputeProvider, its phase-08 contract and the
 isolation of GPU control from the web/API (no GPU, database or network required).
 
@@ -26,6 +26,16 @@ E  REAL machine: the provider and the worker entry (`python -m workers.training
    BLOCKED with `blocked_external` -- never AVAILABLE -- and the real-GPU qualification script
    reports BLOCKED_EXTERNAL with exit 2, never a pass.
 
+F  (FTF-0803-P2) the durable lease through the provider's `LeaseStore` port: no store -> every lease
+   operation is `lease_store_not_configured` (no fabricated lease); a malformed request or lease id
+   never reaches the store; a BLOCKED machine (no GPU, unapproved path) gets its `ProviderBlocked`
+   and never a lease; only QUALIFIED devices are offered to the store; the store's row, replay flag
+   and every refusal code come back unchanged; `get_status` / `terminate` never probe the GPU and
+   work with a dead driver; a store that claims success without a released lease is not believed;
+   every real lease result validates against 08-domain and a tampered one does not; the worker
+   entry `device-lease` maps results to exit codes 0 / 3 / 2. The database half (exclusivity, RLS,
+   one-way lifecycle) is `tests/integration/test_ftf_0803_p2_device_leases.py` on real Postgres.
+
 Run: `uv run python3 tests/tasks/test_ftf_0803.py`
 """
 
@@ -41,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -459,6 +470,7 @@ def _type_ok(kind: str | None, value: Any) -> bool:
         "boolean": type(value) is bool,
         "object": isinstance(value, dict),
         "array": isinstance(value, list),
+        "null": value is None,
         None: True,
     }[kind]
 
@@ -482,6 +494,16 @@ def validate(schema: dict[str, Any], defs: dict[str, Any], value: Any) -> bool:
         return False
     if type(value) is int and value < schema.get("minimum", value):
         return False
+    if isinstance(value, str) and len(value) < schema.get("minLength", 0):
+        return False
+    if isinstance(value, str) and schema.get("format") == "date-time":
+        from datetime import datetime
+
+        try:
+            if datetime.fromisoformat(value).tzinfo is None:
+                return False
+        except ValueError:
+            return False
     if isinstance(value, dict):
         props = schema.get("properties", {})
         if schema.get("additionalProperties") is False and set(value) - set(props):
@@ -626,22 +648,162 @@ def part_c_contract(tmp: Path) -> None:
 # D: isolation of GPU control from web/API
 # --------------------------------------------------------------------------------------------
 
-# The third-party infrastructure images of FTF-0004; every other service is product code (the API,
-# a future web service, or anything renamed) and is held to the isolation rule.
-INFRA_SERVICES = ("postgres", "temporal", "s3")
-FORBIDDEN_KEYS = (
-    "privileged",
-    "cap_add",
-    "devices",
-    "device_cgroup_rules",
-    "security_opt",
-    "deploy",
-    "gpus",
-    "group_add",
-    "env_file",
+# Default-deny compose isolation (Control-plane ruling, round 3): every compose file in the
+# repository, every service it may define, every key a product service may use and every mount
+# it may have are enumerated below. Anything not listed is a violation, so no path arithmetic,
+# variable or relative form can slip through a pattern.
+MAIN_COMPOSE = "infra/docker/docker-compose.yml"
+ARGILLA_COMPOSE = "infra/docker/argilla/docker-compose.yml"
+# rel path -> (Compose project name, exact service set, product services in it)
+ALLOWED_COMPOSE_FILES: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
+    MAIN_COMPOSE: (
+        "sovra-local-stack",
+        frozenset({"postgres", "temporal", "s3", "api"}),
+        frozenset({"api"}),
+    ),
+    ARGILLA_COMPOSE: (
+        "sovra-argilla",
+        frozenset({"opensearch", "redis", "argilla-postgres", "argilla-server", "argilla-worker"}),
+        frozenset(),
+    ),
+}
+PRODUCT_KEYS = frozenset(
+    {
+        "image",
+        "build",
+        "working_dir",
+        "user",
+        "volumes",
+        "command",
+        "environment",
+        "ports",
+        "depends_on",
+        "networks",
+        "healthcheck",
+        "restart",
+        "expose",
+    }
 )
-HOST_NAMESPACE_KEYS = ("pid", "ipc", "network_mode", "userns_mode", "uts", "cgroup")
-HOST_SOURCES = ("/", "/dev", "/proc", "/sys", "/etc", "/var/run", "/run", "/var/lib/docker")
+# (file, service) -> the only mounts it may have: (type, source, target, read_only). Every
+# service is covered, infrastructure included. The raw form is the literal written in the file;
+# in the resolved form (what `docker compose config` prints) a bind source is relative to the
+# repository root and made absolute before comparing.
+Mount = tuple[str, str, str, bool]
+ALLOWED_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): (
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): (
+        ("volume", "s3_data", "/data", False),
+        ("bind", "./seaweedfs-s3-identity.json", "/etc/seaweedfs/s3-identity.json", True),
+    ),
+    ("infra/docker/docker-compose.yml", "api"): (
+        ("bind", "../../apps/api", "/app/apps/api", True),
+    ),
+}
+ALLOWED_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): (
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): (
+        ("volume", "s3_data", "/data", False),
+        (
+            "bind",
+            "infra/docker/seaweedfs-s3-identity.json",
+            "/etc/seaweedfs/s3-identity.json",
+            True,
+        ),
+    ),
+    ("infra/docker/docker-compose.yml", "api"): (("bind", "apps/api", "/app/apps/api", True),),
+}
+_ANY = object()
+# file -> its only top-level keys and their exact values (_ANY: checked elsewhere or inert data).
+ALLOWED_TOP_RAW: dict[str, dict[str, object]] = {
+    "infra/docker/docker-compose.yml": {
+        "name": "sovra-local-stack",
+        "services": _ANY,
+        "volumes": {"postgres_data": None, "s3_data": None},
+    },
+    "infra/docker/argilla/docker-compose.yml": {
+        "name": "sovra-argilla",
+        "services": _ANY,
+        "x-argilla-env": _ANY,
+    },
+}
+
+
+def _allowed_top(rel: str, resolved: bool) -> dict[str, object]:
+    top = dict(ALLOWED_TOP_RAW[rel])
+    if resolved:
+        project = top["name"]
+        top["networks"] = {"default": {"name": f"{project}_default", "ipam": {}}}
+        if isinstance(top.get("volumes"), dict):
+            top["volumes"] = {k: {"name": f"{project}_{k}"} for k in top["volumes"]}
+    return top
+
+
+# service -> its only allowed build {context, dockerfile}; no product service builds today.
+ALLOWED_BUILDS: dict[str, dict[str, str]] = {}
+_PRODUCT_USER = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
+# Keys no service may use, product or not: every service shares the product's network.
+# (file, infrastructure service) -> its only allowed keys (default-deny, like PRODUCT_KEYS).
+# `networks` may only be the default network (checked like a product service's).
+INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
+    ("infra/docker/docker-compose.yml", "postgres"): frozenset(
+        {"image", "environment", "healthcheck", "ports", "volumes", "networks"}
+    ),
+    ("infra/docker/docker-compose.yml", "temporal"): frozenset(
+        {"image", "environment", "ports", "depends_on", "networks"}
+    ),
+    ("infra/docker/docker-compose.yml", "s3"): frozenset(
+        {"image", "command", "ports", "volumes", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "opensearch"): frozenset(
+        {"image", "environment", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "redis"): frozenset(
+        {"image", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-postgres"): frozenset(
+        {"image", "environment", "healthcheck", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-server"): frozenset(
+        {"image", "container_name", "depends_on", "environment", "healthcheck", "ports", "networks"}
+    ),
+    ("infra/docker/argilla/docker-compose.yml", "argilla-worker"): frozenset(
+        {"image", "command", "depends_on", "environment", "networks"}
+    ),
+}
+# The only interpolation an infrastructure service may use: a REQUIRED variable (`${NAME:?msg}`,
+# no default) inside an `environment` value, which is how the Argilla secrets are supplied.
+_REQUIRED_VAR = re.compile(r"\$\{[A-Z][A-Z0-9_]*:\?[^}$]*\}")
+INFRA_FORBIDDEN_KEYS = frozenset(
+    {
+        "privileged",
+        "cap_add",
+        "devices",
+        "security_opt",
+        "pid",
+        "ipc",
+        "network_mode",
+        "userns_mode",
+        "uts",
+        "cgroup",
+        "cgroup_parent",
+        "volumes_from",
+        "runtime",
+        "gpus",
+        "extends",
+    }
+)
+# Placeholder values ONLY so `docker compose config` can render the Argilla file, whose secrets
+# are required variables; nothing is started and the values never reach a service.
+RESOLVE_ENV = {
+    "ARGILLA_DB_PASSWORD": "resolved-config-check",
+    "ARGILLA_OWNER_API_KEY": "resolved-config-check",
+    "ARGILLA_AUTH_SECRET_KEY": "resolved-config-check",
+    "ARGILLA_OWNER_PASSWORD": "resolved-config-check",
+}
 GPU_MODULES = (
     "local_nvidia_provider",
     "nvidia_environment_validation",
@@ -650,51 +812,278 @@ GPU_MODULES = (
 )
 
 
-def _mount_source(volume: object) -> str:
+def _present(svc: dict[str, Any]) -> dict[str, Any]:
+    """Keys with a value (`docker compose config` prints some keys as null)."""
+    return {k: v for k, v in svc.items() if v is not None}
+
+
+def _mount(volume: object) -> Mount | None:
+    """(type, source, target, read_only) of a mount in short or long syntax; None for any other
+    shape, which therefore can never equal an allowed mount."""
+    if isinstance(volume, str):
+        parts = volume.split(":")
+        if len(parts) == 3 and parts[2] in ("ro", "rw"):
+            source, target, read_only = parts[0], parts[1], parts[2] == "ro"
+        elif len(parts) == 2:
+            source, target, read_only = parts[0], parts[1], False
+        else:
+            return None
+        kind = "bind" if source.startswith((".", "/", "~")) else "volume"
+        return (kind, source, target, read_only)
     if isinstance(volume, dict):
-        return str(volume.get("source", ""))
-    return str(volume).split(":")[0]
+        if not set(_present(volume)) <= {"type", "source", "target", "read_only", "bind", "volume"}:
+            return None
+        # older Compose prints a short-syntax bind's default `create_host_path: true`; any other
+        # bind or volume option (propagation, selinux, nocopy, subpath) is refused
+        if volume.get("bind") not in (None, {}, {"create_host_path": True}) or volume.get(
+            "volume"
+        ) not in (None, {}):
+            return None
+        d_kind, d_source, d_target = volume.get("type"), volume.get("source"), volume.get("target")
+        read_only = volume.get("read_only", False)
+        if (
+            d_kind in ("bind", "volume")
+            and isinstance(d_source, str)
+            and isinstance(d_target, str)
+            and type(read_only) is bool
+        ):
+            return (str(d_kind), d_source, d_target, read_only)
+    return None
 
 
-def _is_root(user: str) -> bool:
-    uid = user.split(":")[0].strip()
-    return not uid or uid == "root" or (uid.isdigit() and int(uid) == 0)
+def _allowed_mounts(rel: str, name: str, resolved: bool, repo: Path) -> tuple[Mount, ...]:
+    if not resolved:
+        return ALLOWED_MOUNTS_RAW.get((rel, name), ())
+    return tuple(
+        (kind, str(repo / src) if kind == "bind" else src, tgt, ro)
+        for kind, src, tgt, ro in ALLOWED_MOUNTS_RESOLVED.get((rel, name), ())
+    )
 
 
-def compose_violations(compose: dict[str, Any]) -> list[str]:
-    """Every way a web/API (non-infrastructure) service could reach host Docker, GPU or root."""
+def _socket_or_host_docker(text: str) -> bool:
+    return "docker.sock" in text or "DOCKER_HOST" in text
+
+
+def service_violations(
+    name: str, svc: object, *, product: bool, resolved: bool, repo: Path, rel: str = MAIN_COMPOSE
+) -> list[str]:
+    if not isinstance(svc, dict):
+        return [f"{name}: not a mapping"]
+    keys = _present(svc)
+    text = json.dumps(svc, sort_keys=True)
     found: list[str] = []
+    if _socket_or_host_docker(text):
+        found.append(f"{name}: names the Docker socket or DOCKER_HOST")
+    allowed = _allowed_mounts(rel, name, resolved, repo)
+    for volume in keys.get("volumes") or []:
+        if _mount(volume) not in allowed:
+            found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
+    if not product:
+        found.extend(f"{name}: forbidden key {k}" for k in sorted(INFRA_FORBIDDEN_KEYS & set(keys)))
+        allowed_keys = INFRA_KEYS.get((rel, name), frozenset())
+        found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - allowed_keys))
+        if not resolved:
+            outside_env = json.dumps({k: v for k, v in keys.items() if k != "environment"})
+            env_text = _REQUIRED_VAR.sub("", json.dumps(keys.get("environment")))
+            if "$" in outside_env or "$" in env_text:
+                found.append(f"{name}: variable interpolation other than a required env variable")
+        networks = keys.get("networks")
+        if networks is not None and networks not in ({"default": None}, ["default"]):
+            found.append(f"{name}: networks {networks!r} is not the default network")
+        return found
+    if not resolved and "$" in text:
+        found.append(f"{name}: variable interpolation in the service definition")
+    found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - PRODUCT_KEYS))
+    user = keys.get("user")
+    if not isinstance(user, str) or _PRODUCT_USER.match(user) is None:
+        found.append(f"{name}: user {user!r} is not a literal non-zero uid:gid")
+    if "build" in keys and keys["build"] != ALLOWED_BUILDS.get(name):
+        found.append(f"{name}: build {keys['build']!r} is not an allowed build")
+    networks = keys.get("networks")
+    if networks is not None and networks not in ({"default": None}, ["default"]):
+        found.append(f"{name}: networks {networks!r} is not the default network")
+    return found
+
+
+def compose_violations(
+    compose: object, rel: str = MAIN_COMPOSE, repo: Path = ROOT, *, resolved: bool = False
+) -> list[str]:
+    """Violations of one compose document against its allow-list entry."""
+    if rel not in ALLOWED_COMPOSE_FILES:
+        return [f"{rel}: compose file not in the allow-list"]
+    if not isinstance(compose, dict):
+        return [f"{rel}: not a mapping"]
+    _project, services_allowed, products = ALLOWED_COMPOSE_FILES[rel]
+    found: list[str] = []
+    top = _allowed_top(rel, resolved)
+    for key in sorted(set(compose) - set(top)):
+        found.append(f"{rel}: top-level key {key} is not allowed")
+    for key, expected in top.items():
+        if expected is not _ANY and compose.get(key) != expected:
+            found.append(f"{rel}: top-level {key} {compose.get(key)!r} is not {expected!r}")
+    if "docker.sock" in json.dumps(compose) or "DOCKER_HOST" in json.dumps(compose):
+        found.append(f"{rel}: names the Docker socket or DOCKER_HOST")
     services = compose.get("services") or {}
-    if "api" not in services:
-        found.append("no api service to check")
+    if set(services) != services_allowed:
+        found.append(
+            f"{rel}: services {sorted(services)} are not exactly {sorted(services_allowed)}"
+        )
     for name, svc in services.items():
-        if name in INFRA_SERVICES:
-            continue
-        for volume in svc.get("volumes") or []:
-            text = volume if isinstance(volume, str) else json.dumps(volume)
-            source = (
-                os.path.normpath(_mount_source(volume))
-                if _mount_source(volume).startswith("/")
-                else ""
+        found.extend(
+            f"{rel}: {v}"
+            for v in service_violations(
+                name, svc, product=name in products, resolved=resolved, repo=repo, rel=rel
             )
-            if "docker.sock" in text or any(
-                source == h or source.startswith(h.rstrip("/") + "/") for h in HOST_SOURCES
-            ):
-                found.append(f"{name}: host socket/system mount {text}")
-        for key in FORBIDDEN_KEYS:
-            if svc.get(key):
-                found.append(f"{name}: {key}")
-        for key in HOST_NAMESPACE_KEYS:
-            if str(svc.get(key, "")).startswith("host"):
-                found.append(f"{name}: {key} host")
-        if "runtime" in svc:
-            found.append(f"{name}: runtime {svc['runtime']}")
-        user = str(svc.get("user", ""))
-        if _is_root(user):
-            found.append(f"{name}: runs as root (user {user!r})")
-        env = svc.get("environment") or {}
-        if "DOCKER_HOST" in (env if isinstance(env, dict) else {e.split("=")[0] for e in env}):
-            found.append(f"{name}: DOCKER_HOST")
+        )
+    return found
+
+
+def _repository_files(repo: Path) -> list[Path]:
+    """Every file Git would see (tracked or untracked, not ignored); every file of a plain copy."""
+    if (repo / ".git").exists():
+        done = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return [repo / n for n in done.stdout.decode().split("\0") if n]
+    return [p for p in repo.rglob("*") if p.is_file()]
+
+
+def _documents(path: Path) -> list[object]:
+    try:
+        text = path.read_text(errors="replace")
+        if path.suffix == ".json":
+            return [json.loads(text)]
+        return list(yaml.safe_load_all(text))
+    except (ValueError, yaml.YAMLError):
+        return []  # Compose cannot load what does not parse
+
+
+def _compose_shaped(doc: object) -> bool:
+    """A top-level `services` key, or an `include` that names compose files (a tsconfig
+    `include` of source globs is not one)."""
+    if not isinstance(doc, dict):
+        return False
+    if "services" in doc:
+        return True
+    include = doc.get("include")
+    if include is None or "include" not in doc:
+        return False
+    items = include if isinstance(include, list) else [include]
+    return any(
+        not isinstance(i, str) or i.endswith((".yml", ".yaml", ".json")) or "compose" in i
+        for i in items
+    )
+
+
+def compose_shaped_files(repo: Path) -> list[str]:
+    """Every YAML/JSON file in the repository with a top-level `services` or `include` key in
+    any document, whatever its name or syntax (quoted keys and flow style included)."""
+    out: list[str] = []
+    for path in _repository_files(repo):
+        if path.suffix not in (".yml", ".yaml", ".json") or not path.is_file():
+            continue
+        if any(_compose_shaped(d) for d in _documents(path)):
+            out.append(path.relative_to(repo).as_posix())
+    return sorted(out)
+
+
+_COMPOSE_ENV = re.compile(r"(?m)^\s*(export\s+)?COMPOSE_[A-Z_]*\s*=")
+_COMPOSE_F = re.compile(r"compose\b[^\n]*?\s(?:-f|--file)[ =]+(\S+)")
+
+
+def compose_redirect_violations(repo: Path) -> list[str]:
+    """Ways to make Compose load something other than the allowed files: a COMPOSE_* variable in
+    any env file, any env file next to a compose file, or `docker compose -f` naming another file."""
+    found: list[str] = []
+    for path in _repository_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if not path.is_file():
+            continue
+        if ".env" in path.name:
+            text = path.read_text(errors="replace")
+            if _COMPOSE_ENV.search(text):
+                found.append(f"{rel}: sets a COMPOSE_* variable")
+            if rel.startswith("infra/"):
+                found.append(f"{rel}: env file beside the compose files")
+        if rel.startswith((".github/", "scripts/", "infra/", "tools/")) and path.suffix in (
+            ".yml",
+            ".yaml",
+            ".sh",
+            ".py",
+            ".md",
+            "",
+        ):
+            for target in _COMPOSE_F.findall(path.read_text(errors="replace")):
+                cleaned = target.strip("\"'")
+                if cleaned not in ALLOWED_COMPOSE_FILES:
+                    found.append(f"{rel}: docker compose -f {cleaned} is not an allowed file")
+    return found
+
+
+def repository_violations(repo: Path) -> list[str]:
+    found: list[str] = []
+    shaped = compose_shaped_files(repo)
+    found.extend(
+        f"{rel}: compose file not in the allow-list"
+        for rel in shaped
+        if rel not in ALLOWED_COMPOSE_FILES
+    )
+    found.extend(compose_redirect_violations(repo))
+    for rel in ALLOWED_COMPOSE_FILES:
+        path = repo / rel
+        if not path.is_file():
+            found.append(f"{rel}: allowed compose file is missing")
+            continue
+        found.extend(compose_violations(yaml.safe_load(path.read_text()), rel, repo))
+    return found
+
+
+def missing_compose_outcome(env: Mapping[str, str]) -> str:
+    """Without docker compose the resolved check cannot run: a FAILURE in CI (which must run
+    it), a loud warning elsewhere."""
+    return "fail" if env.get("CI") == "true" else "warn"
+
+
+def docker_compose_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    done = subprocess.run(
+        ["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False
+    )
+    return done.returncode == 0
+
+
+def resolved_violations(repo: Path) -> list[str]:
+    """The same allow-list applied to what Compose itself resolves for each allowed file."""
+    found: list[str] = []
+    env = {**os.environ, **RESOLVE_ENV}
+    for rel in ALLOWED_COMPOSE_FILES:
+        done = subprocess.run(
+            ["docker", "compose", "-f", str(repo / rel), "config", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=env,
+        )
+        if done.returncode != 0:
+            found.append(f"{rel}: docker compose config failed: {done.stderr.strip()[:300]}")
+            continue
+        found.extend(
+            f"resolved {v}"
+            for v in compose_violations(json.loads(done.stdout), rel, repo, resolved=True)
+        )
     return found
 
 
@@ -702,83 +1091,314 @@ def part_d_isolation() -> None:
     compose = yaml.safe_load(COMPOSE_PATH.read_text())
     check(
         "D1",
-        f"compose web/API services isolated: {compose_violations(compose)}",
+        f"compose services isolated: {compose_violations(compose)}",
         compose_violations(compose) == [],
     )
     check(
         "D2",
-        "the api service runs as a fixed non-root uid",
-        not _is_root(str(compose["services"]["api"].get("user", ""))),
+        "the api service runs as a literal non-zero uid:gid",
+        _PRODUCT_USER.match(str(compose["services"]["api"].get("user"))) is not None,
     )
 
-    for tag, mutate, needle in (
-        (
-            "D3",
-            lambda s: s["volumes"].append("/var/run/docker.sock:/var/run/docker.sock"),
-            "docker.sock",
-        ),
-        ("D4", lambda s: s.update(privileged=True), "privileged"),
-        ("D5", lambda s: s.update(user="0:0"), "root"),
-        ("D6", lambda s: s.pop("user"), "root"),
-        ("D7", lambda s: s.update(cap_add=["SYS_ADMIN"]), "cap_add"),
-        ("D8", lambda s: s.update(devices=["/dev/nvidia0:/dev/nvidia0"]), "devices"),
-        ("D9", lambda s: s.update(pid="host"), "pid host"),
-        ("D10", lambda s: s.update(network_mode="host"), "network_mode host"),
-        ("D11", lambda s: s.update(runtime="nvidia"), "runtime"),
-        (
-            "D12",
-            lambda s: s.update(environment={"DOCKER_HOST": "unix:///var/run/docker.sock"}),
-            "DOCKER_HOST",
-        ),
-        ("D13", lambda s: s.update(user="root"), "root"),
-        ("D14", lambda s: s["volumes"].append("/:/host"), "system mount"),
+    def api_red(tag: str, mutate: Any) -> None:
+        faulty = copy.deepcopy(compose)
+        mutate(faulty)
+        got = compose_violations(faulty)
+        check(tag, f"injected fault turns the checker RED (got {got})", got != [])
+
+    api_faults: list[tuple[str, Any]] = [
+        ("D3", lambda s: s["volumes"].append("/var/run/docker.sock:/var/run/docker.sock")),
+        ("D4", lambda s: s.update(privileged=True)),
+        ("D5", lambda s: s.update(user="0:0")),
+        ("D6", lambda s: s.pop("user")),
+        ("D7", lambda s: s.update(cap_add=["SYS_ADMIN"])),
+        ("D8", lambda s: s.update(devices=["/dev/nvidia0:/dev/nvidia0"])),
+        ("D9", lambda s: s.update(pid="host")),
+        ("D10", lambda s: s.update(network_mode="host")),
+        ("D11", lambda s: s.update(runtime="nvidia")),
+        ("D12", lambda s: s.update(environment={"DOCKER_HOST": "unix:///var/run/docker.sock"})),
+        ("D13", lambda s: s.update(user="root")),
+        ("D14", lambda s: s["volumes"].append("/:/host")),
         (
             "D15",
             lambda s: s.update(
                 deploy={"resources": {"reservations": {"devices": [{"capabilities": ["gpu"]}]}}}
             ),
-            "deploy",
         ),
-        ("D19", lambda s: s.update(gpus="all"), "gpus"),
-        ("D20", lambda s: s.update(group_add=["docker"]), "group_add"),
+        ("D19", lambda s: s.update(gpus="all")),
+        ("D20", lambda s: s.update(group_add=["docker"])),
+        ("D21", lambda s: s["volumes"].append({"type": "bind", "source": "/", "target": "/h"})),
+        ("D22", lambda s: s.update(user="00:00")),
+        ("D23", lambda s: s["volumes"].append("/var/lib/docker:/d")),
+        ("D24", lambda s: s.update(env_file=[".env"])),
+        ("D27", lambda s: s["volumes"].append("../../../../../../../../var/run:/hostrun")),
+        ("D28", lambda s: s["volumes"].append("${HOST_RUN:-/var/run}:/hostrun")),
+        ("D29", lambda s: s.update(user="${SOVRA_API_UID:-0}")),
+        ("D30", lambda s: s.update(user="1000:0")),
+        ("D31", lambda s: s.update(user="app")),
+        ("D32", lambda s: s.update(volumes_from=["postgres"])),
+        ("D33", lambda s: s.update(cgroup_parent="/")),
+        ("D34", lambda s: s.update(sysctls={"kernel.x": 1})),
+        ("D35", lambda s: s.update(extends={"file": "x.yml", "service": "y"})),
+        ("D36", lambda s: s["volumes"].append("~/.docker:/d")),
+        ("D37", lambda s: s["volumes"].append("../..:/repo")),
         (
-            "D21",
-            lambda s: s["volumes"].append({"type": "bind", "source": "/", "target": "/h"}),
-            "system mount",
+            "D38",
+            lambda s: s["volumes"].append(
+                {"type": "bind", "source": "../../../etc", "target": "/e"}
+            ),
         ),
-        ("D22", lambda s: s.update(user="00"), "root"),
-        ("D23", lambda s: s["volumes"].append("/var/lib/docker:/d"), "system mount"),
-        ("D24", lambda s: s.update(env_file=[".env"]), "env_file"),
+        ("D39", lambda s: s["volumes"].append({"type": "tmpfs", "target": "/t"})),
+        ("D40", lambda s: s.update(environment={"X": "unix:///var/run/docker.sock"})),
+        ("D41", lambda s: s.update(user=0)),
+        ("D59", lambda s: s.update(pid="${P:-host}")),
+        ("D60", lambda s: s.update(network_mode="${NM:-host}")),
+        ("D61", lambda s: s.update(ipc="$IPC")),
+        ("D62", lambda s: s.update(user="1000")),
+        (
+            "D65",
+            lambda s: s["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "apps/../../../../../../../var/run",
+                    "target": "/hostrun",
+                }
+            ),
+        ),
+        (
+            "D66",
+            lambda s: s["volumes"].append(
+                {"type": "bind", "source": "var/run", "target": "/hostrun"}
+            ),
+        ),
+        ("D67", lambda s: s.update(develop={"watch": []})),
+        ("D68", lambda s: s.update(some_future_key=True)),
+        ("D69", lambda s: s["volumes"].__setitem__(0, "../../apps/api:/app/apps/api")),
+        ("D70", lambda s: s["volumes"].__setitem__(0, "../../apps:/app/apps:ro")),
+        ("D71", lambda s: s["volumes"].append("scratch:/scratch")),
+        ("D72", lambda s: s.update(build={"context": "../..", "dockerfile": "x"})),
+        ("D73", lambda s: s.update(networks={"default": {"aliases": ["x"]}, "host": None})),
+        (
+            "D74",
+            lambda s: s["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "../../apps/api",
+                    "target": "/app/apps/api",
+                    "read_only": True,
+                    "bind": {"propagation": "rshared"},
+                }
+            ),
+        ),
+    ]
+    for tag, mutate in api_faults:
+        api_red(tag, lambda c, m=mutate: m(c["services"]["api"]))
+    long_form = copy.deepcopy(compose)
+    long_form["services"]["api"]["volumes"] = [
+        {"type": "bind", "source": "../../apps/api", "target": "/app/apps/api", "read_only": True}
+    ]
+    check(
+        "D47",
+        "the allowed mount in long syntax is the same allowed mount",
+        compose_violations(long_form) == [],
+    )
+
+    for tag, mutate in (
+        ("D16", lambda c: c["services"].__setitem__("web", {"image": "x", "user": "1000:1000"})),
+        (
+            "D25",
+            lambda c: c["services"].__setitem__("factory-api", {"image": "x", "user": "1000:1000"}),
+        ),
+        ("D26", lambda c: c["services"].pop("s3")),
+        ("D46", lambda c: c.update(include=["other.yml"])),
+        ("D55", lambda c: c.update(name="other-project")),
+        ("D75", lambda c: c["services"]["postgres"].update(privileged=True)),
+        ("D76", lambda c: c["services"]["postgres"]["volumes"].append("/var/run/docker.sock:/s")),
+        ("D77", lambda c: c["services"]["temporal"].update(network_mode="host")),
+        ("D78", lambda c: c["services"]["s3"].update(pid="host")),
+        ("D79", lambda c: c["services"]["temporal"].update(extends={"service": "api"})),
+        ("D98", lambda c: c["services"]["postgres"].update(some_future_key=True)),
+        ("D99", lambda c: c["services"]["postgres"].update(device_cgroup_rules=["b *:* rmw"])),
+        ("D100", lambda c: c["services"]["temporal"].update(group_add=["docker"])),
+        ("D101", lambda c: c["services"]["s3"].update(env_file=[".env"])),
+        ("D102", lambda c: c["services"]["postgres"].update(develop={"watch": [{"path": "/etc"}]})),
+        ("D103", lambda c: c["services"]["temporal"].update(build={"context": "/"})),
+        ("D104", lambda c: c["services"]["postgres"]["environment"].update(X="${X:-/var/run}")),
+        ("D105", lambda c: c["services"]["s3"].update(command=["$CMD"])),
+        ("D106", lambda c: c["services"]["postgres"].update(networks={"host": None})),
+        ("D107", lambda c: c["services"]["temporal"].update(sysctls={"net.x": 1})),
+        ("D91", lambda c: c.update(networks={"default": {"name": "host", "external": True}})),
+        ("D92", lambda c: c["services"]["postgres"]["volumes"].append("/var/run:/hostrun")),
+        ("D93", lambda c: c["services"]["postgres"]["volumes"].append("/:/host")),
+        (
+            "D94",
+            lambda c: c["volumes"].update(
+                postgres_data={"driver_opts": {"type": "none", "o": "bind", "device": "/var/run"}}
+            ),
+        ),
+        (
+            "D95",
+            lambda c: c["services"]["postgres"].update(
+                volumes=["${PGD:-postgres_data}:/var/lib/postgresql/data"]
+            ),
+        ),
+        (
+            "D96",
+            lambda c: c["services"]["s3"]["volumes"].__setitem__(
+                1, "./seaweedfs-s3-identity.json:/etc/seaweedfs/s3-identity.json"
+            ),
+        ),
+        ("D97", lambda c: c.update({"x-anything": {"a": 1}})),
     ):
         faulty = copy.deepcopy(compose)
-        mutate(faulty["services"]["api"])
-        got = compose_violations(faulty)
+        mutate(faulty)
         check(
-            tag, f"injected fault ({needle}) turns the checker RED", any(needle in v for v in got)
+            tag, "injected file-level fault turns the checker RED", compose_violations(faulty) != []
         )
-    web = copy.deepcopy(compose)
-    web["services"]["web"] = {
-        "image": "x",
-        "volumes": ["/var/run/docker.sock:/var/run/docker.sock"],
-        "user": "1000",
-    }
+    argilla_doc = yaml.safe_load((ROOT / ARGILLA_COMPOSE).read_text())
     check(
-        "D16",
-        "a future web service is checked too",
-        any(v.startswith("web:") for v in compose_violations(web)),
+        "D108",
+        "the Argilla stack's required-variable secrets pass the infra allow-list",
+        compose_violations(argilla_doc, ARGILLA_COMPOSE) == [],
     )
-    renamed = copy.deepcopy(compose)
-    renamed["services"]["factory-api"] = {"image": "x", "privileged": True, "user": "1000"}
+    for tag, mutate in (
+        (
+            "D109",
+            lambda c: c["services"]["argilla-server"].update(device_cgroup_rules=["b *:* rmw"]),
+        ),
+        ("D110", lambda c: c["services"]["redis"].update(sysctls={"x": 1})),
+        ("D111", lambda c: c["services"]["argilla-postgres"]["environment"].update(P="${P:-x}")),
+        ("D112", lambda c: c["services"]["argilla-worker"].update(command="${CMD:?x}")),
+    ):
+        faulty = copy.deepcopy(argilla_doc)
+        mutate(faulty)
+        check(
+            tag,
+            "injected Argilla fault turns the checker RED",
+            compose_violations(faulty, ARGILLA_COMPOSE) != [],
+        )
     check(
-        "D25",
-        "a renamed product service is checked too",
-        any(v.startswith("factory-api:") for v in compose_violations(renamed)),
+        "D113",
+        "missing docker compose FAILS in CI",
+        missing_compose_outcome({"CI": "true"}) == "fail",
     )
     check(
-        "D26",
-        "the services are exactly FTF-0004's infrastructure plus api",
-        set(compose["services"]) == {*INFRA_SERVICES, "api"},
+        "D114", "missing docker compose only warns locally", missing_compose_outcome({}) == "warn"
     )
+    check(
+        "D80",
+        "an unlisted compose file is RED by itself",
+        compose_violations(compose, "infra/x/compose.yml") != [],
+    )
+
+    check(
+        "D48",
+        f"the repository's compose files are exactly the allowed ones, all clean: {repository_violations(ROOT)}",
+        repository_violations(ROOT) == [],
+    )
+    with tempfile.TemporaryDirectory() as raw:
+        repo = Path(raw)
+        shutil.copytree(ROOT / "infra", repo / "infra")
+        check(
+            "D57",
+            f"an unmodified copy is clean: {repository_violations(repo)}",
+            repository_violations(repo) == [],
+        )
+        for tag, rel, content in (
+            (
+                "D49",
+                "infra/docker/docker-compose.override.yml",
+                {"services": {"api": {"privileged": True}}},
+            ),
+            ("D51", "infra/docker/compose.override.yaml", {"include": ["../other.yml"]}),
+            ("D52", "infra/extra/compose.yaml", {"services": {"web": {"image": "x"}}}),
+            ("D58", "deploy/stack.yml", {"services": {"api": {"image": "x"}}}),
+            ("D81", "apps/api/app/settings.yaml", {"include": ["x.yml"]}),
+            ("D85", "docs/x/a.yaml", '"services":\n  api: {privileged: true}\n'),
+            ("D86", ".github/b.yml", "{services: {api: {image: x, privileged: true}}}\n"),
+            (
+                "D87",
+                "infra/docker/stack.json",
+                '{"services": {"api": {"privileged": true, "user": "0:0"}}}',
+            ),
+            ("D88", "infra/docker/.env", "COMPOSE_FILE=stack.json\n"),
+            ("D89", "deploy.env", "export COMPOSE_PROJECT_NAME=sovra-local-stack\n"),
+            (
+                "D90",
+                ".github/workflows/x.yml",
+                "jobs: {a: {steps: [{run: docker compose -f infra/docker/other.yml up}]}}\n",
+            ),
+        ):
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content if isinstance(content, str) else yaml.safe_dump(content))
+            check(tag, f"{rel} turns RED", any(rel in v for v in repository_violations(repo)))
+            target.unlink()
+        main = repo / MAIN_COMPOSE
+        before = main.read_text()
+        main.write_text(before.replace('user: "65534:65534"', 'user: "0:0"'))
+        check("D53a", "the D53 fault was really applied", main.read_text() != before)
+        check(
+            "D53",
+            "the main file is read from disk and checked",
+            any("user" in v for v in repository_violations(repo)),
+        )
+        main.write_text(before)
+        argilla = repo / ARGILLA_COMPOSE
+        doc = yaml.safe_load(argilla.read_text())
+        doc["services"]["api"] = {"image": "x"}
+        argilla.write_text(yaml.safe_dump(doc))
+        check(
+            "D56",
+            "the Argilla file gaining a service turns RED",
+            any(ARGILLA_COMPOSE in v for v in repository_violations(repo)),
+        )
+        argilla.unlink()
+        check(
+            "D54",
+            "a missing allowed file turns RED",
+            any("missing" in v for v in repository_violations(repo)),
+        )
+
+    if not docker_compose_available():
+        message = "docker compose is not on PATH here: the resolved-config allow-list check (D82-D84) did NOT run"
+        if missing_compose_outcome(os.environ) == "fail":
+            check("D82", f"{message}, and CI must run it", False)
+        else:
+            print(f"::warning::FTF-0803 {message} on this machine (CI runs it)")
+    else:
+        got = resolved_violations(ROOT)
+        check(
+            "D82",
+            f"docker compose config of every allowed file passes the same allow-list: {got}",
+            got == [],
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            shutil.copytree(ROOT / "infra", repo / "infra")
+            main = repo / MAIN_COMPOSE
+            doc = yaml.safe_load(main.read_text())
+            doc["services"]["api"]["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": "apps/../../../../../../../var/run",
+                    "target": "/hostrun",
+                }
+            )
+            main.write_text(yaml.safe_dump(doc))
+            check(
+                "D83",
+                "the resolved long-syntax relative escape turns RED",
+                any(v.startswith("resolved") and "mount" in v for v in resolved_violations(repo)),
+            )
+            doc["services"]["api"]["volumes"].pop()
+            doc["services"]["postgres"]["privileged"] = True
+            main.write_text(yaml.safe_dump(doc))
+            check(
+                "D84",
+                "a resolved privileged infra service turns RED",
+                any("privileged" in v for v in resolved_violations(repo)),
+            )
 
     deploy_files = [p for p in ROOT.joinpath("infra").rglob("*") if p.is_file()]
     deploy_files += [p for p in ROOT.rglob("Dockerfile*") if "node_modules" not in p.parts]
@@ -965,6 +1585,620 @@ def part_e_real(tmp: Path) -> None:
     check("E17", "never reported as a pass", "PASS" not in done.stdout and "OK " not in done.stdout)
 
 
+# --------------------------------------------------------------------------------------------
+# F: the lease through the provider's LeaseStore port (FTF-0803-P2)
+# --------------------------------------------------------------------------------------------
+
+LEASE_A = "6f1d2c3b-1111-4222-8333-444455556666"
+LEASE_B = "7a2e3d4c-aaaa-4bbb-8ccc-ddddeeeeffff"
+REAL_UUID = "GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab"
+
+
+def lease_row(**kw: Any) -> lp.LeaseRow:
+    values: dict[str, Any] = {
+        "lease_id": LEASE_A,
+        "holder_ref": "job-1",
+        "state": "active",
+        "device_index": 0,
+        "device_uuid": REAL_UUID,
+        "device_name": "NVIDIA A100-SXM4-80GB",
+        "device_memory_total_bytes": 80 * GIB,
+        "min_vram_bytes": 10 * GIB,
+        "fencing_epoch": 7,
+        "acquired_at": "2026-12-01T10:00:00+00:00",
+        "released_at": None,
+    }
+    values.update(kw)
+    return lp.LeaseRow(**values)
+
+
+class FakeLeaseStore:
+    """Records every call; returns / raises what the test configures. Not a model of the
+    database: exclusivity, RLS and the lifecycle are proven on real Postgres."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.acquire_result: Any = (lease_row(), False)
+        self.get_result: Any = lease_row()
+        self.release_result: Any = (
+            lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+            False,
+        )
+
+    def _out(self, value: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def acquire(self, holder_ref: str, min_vram_bytes: int, devices: Any) -> Any:
+        self.calls.append(("acquire", (holder_ref, min_vram_bytes, tuple(devices))))
+        return self._out(self.acquire_result)
+
+    def get(self, lease_id: Any) -> Any:
+        self.calls.append(("get", (lease_id,)))
+        return self._out(self.get_result)
+
+    def release(self, lease_id: Any) -> Any:
+        self.calls.append(("release", (lease_id,)))
+        return self._out(self.release_result)
+
+
+def expect_lease_refused(tag: str, result: Any, operation: str, code: str) -> None:
+    check(
+        tag,
+        f"REFUSED {code} (got {type(result).__name__} {getattr(result, 'code', '')})",
+        isinstance(result, lp.LeaseRefused),
+    )
+    if isinstance(result, lp.LeaseRefused):
+        check(tag, f"code {code}", result.code == code)
+        check(tag, f"operation {operation}", result.operation == operation)
+        check(
+            tag, "status/provider", result.status == "REFUSED" and result.provider == "local_nvidia"
+        )
+        check(tag, "detail is non-empty", bool(result.detail))
+
+
+def two_device_host(work: str) -> t5.Host:
+    host = host_for(work)
+    host.commands["nvidia-smi"] = nv.CommandResult(0, SMI_TWO, "")
+    host.commands[sys.executable] = nv.CommandResult(
+        0,
+        t5.torch_report(
+            devices=[
+                {
+                    "index": 0,
+                    "name": "NVIDIA A100-SXM4-80GB",
+                    "capability": [8, 0],
+                    "total_bytes": 80 * GIB,
+                    "free_bytes": 79 * GIB,
+                },
+                {
+                    "index": 1,
+                    "name": "NVIDIA T400",
+                    "capability": [7, 5],
+                    "total_bytes": 512 * 1024 * 1024,
+                    "free_bytes": 500 * 1024 * 1024,
+                },
+            ]
+        ),
+        "",
+    )
+    return host
+
+
+def part_f_lease(tmp: Path) -> None:
+    root = tmp / "approved-f"
+    work = root / "work"
+    work.mkdir(parents=True)
+    real_work = os.path.realpath(work)
+    request = lp.ComputeRequest(holder_ref="job-1", min_vram_bytes=10 * GIB)
+
+    # F1 no store configured: nothing is fabricated, nothing is probed
+    host = host_for(real_work)
+    bare = provider(str(work), (str(root),), host)
+    expect_lease_refused(
+        "F1", asyncio.run(bare.provision(request)), "provision", "lease_store_not_configured"
+    )
+    expect_lease_refused(
+        "F1", asyncio.run(bare.get_status(LEASE_A)), "get_status", "lease_store_not_configured"
+    )
+    expect_lease_refused(
+        "F1", asyncio.run(bare.terminate(LEASE_A)), "terminate", "lease_store_not_configured"
+    )
+    check("F1", "no probe ran without a store", host.calls == [])
+
+    # F2 malformed requests never reach the store (or the machine)
+    store = FakeLeaseStore()
+    host = host_for(real_work)
+    p = provider(str(work), (str(root),), host, lease_store=store)
+    bad_requests: list[Any] = [
+        lp.ComputeRequest("", GIB),
+        lp.ComputeRequest("h" * 129, GIB),
+        lp.ComputeRequest("job-1", 0),
+        lp.ComputeRequest("job-1", -1),
+        lp.ComputeRequest("job-1", True),
+        lp.ComputeRequest("job-1", 1.5),
+        lp.ComputeRequest("job-1", "10"),
+        lp.ComputeRequest(None, GIB),
+        {"holder_ref": "job-1", "min_vram_bytes": GIB},
+        None,
+    ]
+    for i, bad in enumerate(bad_requests):
+        expect_lease_refused(f"F2.{i}", p.provision_now(bad), "provision", "invalid_request")
+    check(
+        "F2",
+        "no malformed request reached the store or the machine",
+        store.calls == [] and host.calls == [],
+    )
+
+    # F3 a BLOCKED machine never leases
+    h = host_for(real_work)
+    del h.commands["nvidia-smi"]
+    blocked = provider(str(work), (str(root),), h, lease_store=store).provision_now(request)
+    expect_blocked("F3", blocked, "nvidia_smi", "nvidia_smi_not_found", True)
+    unapproved = provider(
+        str(tmp), (str(root),), host_for(real_work), lease_store=store
+    ).provision_now(request)
+    expect_blocked("F3", unapproved, "local_path", "local_path_not_approved", False)
+    check("F3", "the store was never asked for a lease on a BLOCKED machine", store.calls == [])
+
+    # F4 only QUALIFIED devices are offered, with their real inventory numbers
+    two = provider(str(work), (str(root),), two_device_host(real_work), lease_store=store)
+    result = asyncio.run(two.provision(request))
+    check(
+        "F4",
+        f"provision on the two-device machine leases (got {type(result).__name__})",
+        isinstance(result, lp.ComputeLease),
+    )
+    check("F4", "the store was asked exactly once", [c[0] for c in store.calls] == ["acquire"])
+    if store.calls:
+        holder, vram, devices = store.calls[0][1]
+        check("F4", "holder and request passed through", holder == "job-1" and vram == 10 * GIB)
+        check("F4", "only the qualified device is offered", [d.index for d in devices] == [0])
+        check(
+            "F4",
+            "its numbers are the probed numbers",
+            devices[0] == two.validate_now().devices[0]
+            and devices[0].uuid == REAL_UUID
+            and devices[0].memory_free_bytes > 10 * GIB,
+        )
+    if isinstance(result, lp.ComputeLease):
+        check(
+            "F5",
+            "the lease mirrors the store row",
+            result.lease_id == LEASE_A
+            and result.fencing_epoch == 7
+            and result.device_uuid == REAL_UUID
+            and result.state == "active"
+            and result.status == "LEASED",
+        )
+        check("F5", "a fresh lease is not a replay", result.replayed is False)
+    store.acquire_result = (lease_row(), True)
+    replay = two.provision_now(request)
+    check(
+        "F5",
+        "a replay is flagged as one",
+        isinstance(replay, lp.ComputeLease) and replay.replayed is True,
+    )
+
+    # F6 every store refusal comes back as the typed refusal with its code
+    for code in (
+        "invalid_request",
+        "no_device_with_capacity",
+        "device_busy",
+        "holder_conflict",
+        "lease_not_found",
+        "lease_store_not_configured",
+    ):
+        store.acquire_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F6.{code}", two.provision_now(request), "provision", code)
+    try:
+        lp.LeaseStoreRefused("made_up")
+        check("F6", "an unknown refusal code is refused at construction", False)
+    except ValueError:
+        check("F6", "an unknown refusal code is refused at construction", True)
+    # a database fault is not a refusal: it propagates (Law 17)
+    store.acquire_result = RuntimeError("database down")
+    try:
+        two.provision_now(request)
+        check("F6", "a store fault propagates instead of becoming a lease or a refusal", False)
+    except RuntimeError:
+        check("F6", "a store fault propagates instead of becoming a lease or a refusal", True)
+    # the machine with no qualified device
+    low = host_for(real_work)
+    low.commands["nvidia-smi"] = nv.CommandResult(0, SMI_TWO.splitlines(keepends=True)[1], "")
+    low.commands[sys.executable] = nv.CommandResult(
+        0,
+        t5.torch_report(
+            devices=[
+                {
+                    "index": 1,
+                    "name": "NVIDIA T400",
+                    "capability": [7, 5],
+                    "total_bytes": 512 * 1024 * 1024,
+                    "free_bytes": 500 * 1024 * 1024,
+                }
+            ]
+        ),
+        "",
+    )
+    store.calls.clear()
+    none = provider(str(work), (str(root),), low, lease_store=store).provision_now(request)
+    check(
+        "F7",
+        "a machine whose only device is below the inventory minimum is not a lease",
+        not isinstance(none, lp.ComputeLease),
+    )
+    check("F7", "and the store is not asked for an empty device list", store.calls == [])
+
+    # F8 get_status / terminate: id validation, store only, no GPU probe even with a dead driver
+    dead = host_for(real_work)
+    del dead.commands["nvidia-smi"]
+    store2 = FakeLeaseStore()
+    q = provider(str(work), (str(root),), dead, lease_store=store2)
+    for i, bad in enumerate(
+        [
+            "",
+            "x",
+            LEASE_A.upper(),
+            LEASE_A.replace("-", ""),
+            LEASE_A + " ",
+            "{" + LEASE_A + "}",
+            None,
+            5,
+            b"x",
+        ]
+    ):
+        expect_lease_refused(f"F8.s{i}", q.get_status_now(bad), "get_status", "invalid_request")
+        expect_lease_refused(f"F8.t{i}", q.terminate_now(bad), "terminate", "invalid_request")
+    check("F8", "no bad id reached the store", store2.calls == [])
+    status = asyncio.run(q.get_status(LEASE_A))
+    check(
+        "F8",
+        f"get_status works with a dead driver (got {type(status).__name__})",
+        isinstance(status, lp.ComputeStatus),
+    )
+    if isinstance(status, lp.ComputeStatus):
+        check(
+            "F8",
+            "status mirrors the row",
+            status.lease_id == LEASE_A
+            and status.state == "active"
+            and status.released_at is None
+            and status.fencing_epoch == 7,
+        )
+    done = asyncio.run(q.terminate(LEASE_A))
+    check(
+        "F8",
+        f"terminate works with a dead driver (got {type(done).__name__})",
+        isinstance(done, lp.TerminationResult),
+    )
+    if isinstance(done, lp.TerminationResult):
+        check(
+            "F8",
+            "terminated, first time",
+            done.state == "released"
+            and done.already_released is False
+            and done.status == "TERMINATED",
+        )
+    check("F8", "no GPU or storage probe ran for status/terminate", dead.calls == [])
+    store2.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        True,
+    )
+    again = q.terminate_now(LEASE_A)
+    check(
+        "F8",
+        "a second terminate is a flagged replay",
+        isinstance(again, lp.TerminationResult) and again.already_released is True,
+    )
+    store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    rel = q.get_status_now(LEASE_A)
+    check(
+        "F8",
+        "a released lease reads as released with its time",
+        isinstance(rel, lp.ComputeStatus)
+        and rel.state == "released"
+        and rel.released_at == "2026-12-01T11:00:00+00:00",
+    )
+    for code in ("lease_not_found", "invalid_request"):
+        store2.get_result = lp.LeaseStoreRefused(code)
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F9.s.{code}", q.get_status_now(LEASE_B), "get_status", code)
+        expect_lease_refused(f"F9.t.{code}", q.terminate_now(LEASE_B), "terminate", code)
+    store2.release_result = (lease_row(state="active"), False)
+    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
+    store2.release_result = (lease_row(state="released", released_at=None), False)
+    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
+
+    # F10 contract: enums equal the module, real results validate, tampered ones do not
+    schema = json.loads(SCHEMA_PATH.read_text())
+    defs = schema["$defs"]
+    check(
+        "F10",
+        "LeaseRefusalCode equals the module",
+        defs["LeaseRefusalCode"]["enum"] == list(lp.LEASE_REFUSAL_CODES),
+    )
+    check(
+        "F10",
+        "LeaseOperation equals the module",
+        defs["LeaseOperation"]["enum"] == list(lp.LEASE_OPERATIONS),
+    )
+    check(
+        "F10", "LeaseState equals the module", defs["LeaseState"]["enum"] == list(lp.LEASE_STATES)
+    )
+    store.acquire_result = (lease_row(), False)
+    leased = two.provision_now(request)
+    store2.get_result = lease_row()
+    store2.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        False,
+    )
+    status_active = q.get_status_now(LEASE_A)
+    terminated = q.terminate_now(LEASE_A)
+    store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    status_released = q.get_status_now(LEASE_A)
+    refused = q.get_status_now("nope")
+    for tag, obj, shape, union in (
+        ("F11a", leased, "ComputeLease", "ProvisionResult"),
+        ("F11b", blocked, "ProviderBlocked", "ProvisionResult"),
+        ("F11c", refused, "LeaseRefused", "ProvisionResult"),
+        ("F11d", status_active, "ComputeStatus", "StatusResult"),
+        ("F11e", status_released, "ComputeStatus", "StatusResult"),
+        ("F11f", refused, "LeaseRefused", "StatusResult"),
+        ("F11g", terminated, "TerminationResult", "TerminateResult"),
+        ("F11h", refused, "LeaseRefused", "TerminateResult"),
+    ):
+        d = obj.to_dict()
+        check(
+            tag, f"real {type(obj).__name__} validates as {shape}", validate(defs[shape], defs, d)
+        )
+        check(tag, f"and as exactly one {union} branch", validate(defs[union], defs, d))
+        check(
+            tag,
+            "to_dict keys equal the schema properties",
+            set(d) == set(defs[shape]["properties"]) == set(defs[shape]["required"]),
+        )
+        check(tag, "round-trips through JSON", json.loads(json.dumps(d)) == d)
+    req_ok = {"holder_ref": request.holder_ref, "min_vram_bytes": request.min_vram_bytes}
+    check("F11", "a real ComputeRequest validates", validate(defs["ComputeRequest"], defs, req_ok))
+    for tag, mutate in (
+        ("F12a", lambda d: d.update(extra=1)),
+        ("F12b", lambda d: d.update(status="LEASED2")),
+        ("F12c", lambda d: d.update(state="released")),
+        ("F12d", lambda d: d.update(lease_id="not-a-uuid")),
+        ("F12e", lambda d: d.update(fencing_epoch=0)),
+        ("F12f", lambda d: d.update(device_uuid="not-gpu")),
+        ("F12g", lambda d: d.pop("replayed")),
+        ("F12h", lambda d: d.update(acquired_at="yesterday")),
+    ):
+        d = copy.deepcopy(leased.to_dict())
+        mutate(d)
+        check(
+            tag,
+            "a tampered ComputeLease is refused",
+            not validate(defs["ProvisionResult"], defs, d),
+        )
+    for tag, mutate in (
+        ("F12i", lambda d: d.update(code="bad_code")),
+        ("F12j", lambda d: d.update(operation="estimate")),
+        ("F12k", lambda d: d.update(status="BLOCKED")),
+    ):
+        d = copy.deepcopy(refused.to_dict())
+        mutate(d)
+        check(
+            tag, "a tampered LeaseRefused is refused", not validate(defs["StatusResult"], defs, d)
+        )
+    for tag, mutate in (
+        ("F12l", lambda d: d.update(released_at=None)),
+        ("F12m", lambda d: d.update(state="active")),
+        ("F12n", lambda d: d.pop("already_released")),
+    ):
+        d = copy.deepcopy(terminated.to_dict())
+        mutate(d)
+        check(
+            tag,
+            "a tampered TerminationResult is refused",
+            not validate(defs["TerminateResult"], defs, d),
+        )
+    d = copy.deepcopy(status_active.to_dict())
+    d["released_at"] = "not-a-time"
+    check("F12o", "a malformed released_at is refused", not validate(defs["StatusResult"], defs, d))
+
+    api = yaml.safe_load(OPENAPI_PATH.read_text())
+    ops = api["x-compute-provider"]["operations"]
+    check(
+        "F13",
+        "the lease operations are declared with their result unions",
+        all(
+            ops[o]["result"].endswith(r)
+            for o, r in (
+                ("provision", "ProvisionResult"),
+                ("get_status", "StatusResult"),
+                ("terminate", "TerminateResult"),
+            )
+        ),
+    )
+    local = api["x-compute-provider"]["providers"]["local_nvidia"]
+    check(
+        "F13",
+        "the declared store module and table exist",
+        (ROOT / local["lease_store"]).is_file() and local["lease_table"] == "compute_device_leases",
+    )
+    migration = (
+        ROOT / "apps" / "api" / "alembic" / "versions" / "0044_compute_device_leases.py"
+    ).read_text()
+    check(
+        "F13",
+        "the declared table is the one migration 0044 creates",
+        f'TABLE = "{local["lease_table"]}"' in migration,
+    )
+    check(
+        "F13",
+        "the lease worker entry names the real command",
+        local["lease_worker_entry"] == "python -m workers.training device-lease",
+    )
+
+    # F15 boundaries, an empty qualified list, and stored states are exact
+    store3 = FakeLeaseStore()
+    p3 = provider(str(work), (str(root),), host_for(real_work), lease_store=store3)
+    ok = p3.provision_now(lp.ComputeRequest("h" * 128, 1))
+    check(
+        "F15",
+        f"a 128-char holder and a 1-byte request are accepted (got {type(ok).__name__})",
+        isinstance(ok, lp.ComputeLease),
+    )
+    expect_lease_refused(
+        "F15", p3.provision_now(lp.ComputeRequest("h" * 129, 1)), "provision", "invalid_request"
+    )
+    inv = p3.validate_now()
+    none_qualified = lp.ComputeInventory(
+        **{
+            **{f: getattr(inv, f) for f in inv.__dataclass_fields__},
+            "devices": tuple(
+                lp.InventoryDevice(
+                    d.index,
+                    d.name,
+                    d.uuid,
+                    d.driver_version,
+                    d.memory_total_bytes,
+                    d.memory_free_bytes,
+                    d.compute_capability,
+                    False,
+                )
+                for d in inv.devices
+            ),
+        }
+    )
+    store3.calls.clear()
+    p3.validate_now = lambda: none_qualified
+    expect_lease_refused(
+        "F15",
+        p3.provision_now(lp.ComputeRequest("job-1", GIB)),
+        "provision",
+        "no_device_with_capacity",
+    )
+    check(
+        "F15", "an inventory with no qualified device never reaches the store", store3.calls == []
+    )
+    for bad_state in (
+        "Released",
+        " released",
+        "RELEASED",
+        "released ",
+        "active ",
+        "Active",
+        "",
+        "paused",
+    ):
+        store3.release_result = (
+            lease_row(state=bad_state, released_at="2026-12-01T11:00:00+00:00"),
+            False,
+        )
+        expect_lease_refused(
+            f"F15.t{bad_state!r}", p3.terminate_now(LEASE_A), "terminate", "lease_not_found"
+        )
+        store3.get_result = lease_row(state=bad_state)
+        try:
+            p3.get_status_now(LEASE_A)
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", False)
+        except KeyError:
+            check("F15", f"a stored state {bad_state!r} is a store fault, not a status", True)
+
+    # F14 the worker entry
+    from workers.training import __main__ as entry
+
+    org = "1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e"
+    env = {"SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(root), "SOVRA_TRAINING_WORK_DIR": str(work)}
+    estore = FakeLeaseStore()
+
+    def run(
+        *argv: str, e: dict[str, str] | None = None, h: Any = None, s: Any = None
+    ) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = entry.main(
+                list(argv),
+                e if e is not None else env,
+                h if h is not None else host_for(real_work),
+                s,
+            )
+        return code, out.getvalue()
+
+    entry.probe_from_environment = lambda _env: (
+        t5.Store()
+    )  # the S3 endpoint; the GPU/lease path is real
+    base = (
+        "device-lease",
+        "provision",
+        "--organization-id",
+        org,
+        "--holder-ref",
+        "job-1",
+        "--min-vram-gb",
+        "10",
+        "--min-free-storage-gb",
+        "10",
+    )
+    code, out = run(*base, s=estore)
+    check(
+        "F14",
+        f"provision exits 0 and prints the lease (exit {code})",
+        code == 0 and json.loads(out)["status"] == "LEASED",
+    )
+    check("F14", "the entry asked for 10 GiB", estore.calls and estore.calls[0][1][1] == 10 * GIB)
+    estore.acquire_result = lp.LeaseStoreRefused("device_busy")
+    code, out = run(*base, s=estore)
+    check(
+        "F14",
+        "a refusal exits 3 with its code",
+        code == 3 and json.loads(out)["code"] == "device_busy",
+    )
+    h2 = host_for(real_work)
+    del h2.commands["nvidia-smi"]
+    code, out = run(*base, h=h2, s=FakeLeaseStore())
+    check(
+        "F14",
+        "a BLOCKED machine exits 3 with BLOCKED",
+        code == 3 and json.loads(out)["status"] == "BLOCKED",
+    )
+    code, out = run(
+        "device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "status exits 0", code == 0 and json.loads(out)["status"] == "STATUS")
+    code, out = run(
+        "device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "terminate exits 0", code == 0 and json.loads(out)["status"] == "TERMINATED")
+    code, out = run(
+        "device-lease", "terminate", "--organization-id", org, "--lease-id", "nope", s=estore
+    )
+    check(
+        "F14",
+        "a bad lease id exits 3 invalid_request",
+        code == 3 and json.loads(out)["code"] == "invalid_request",
+    )
+    code, _ = run(
+        "device-lease", "status", "--organization-id", "not-a-uuid", "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "a bad organization id is a usage error (2)", code == 2)
+    code, _ = run(
+        "device-lease", "status", "--organization-id", org.upper(), "--lease-id", LEASE_A, s=estore
+    )
+    check("F14", "a non-canonical organization id is a usage error (2)", code == 2)
+    code, _ = run("device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, e={})
+    check(
+        "F14",
+        "no store and no SOVRA_DATABASE_URL is a usage error (2), never a fake lease",
+        code == 2,
+    )
+    code, _ = run("device-lease", "provision", "--organization-id", org)
+    check("F14", "missing arguments are a usage error (2)", code == 2)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(os.path.realpath(raw))
@@ -973,6 +2207,7 @@ def main() -> None:
         part_c_contract(tmp)
         part_d_isolation()
         part_e_real(tmp)
+        part_f_lease(tmp)
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
