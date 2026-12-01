@@ -63,6 +63,12 @@ from app.target_connectors.github_source_snapshot_resolver import (
     InvalidRepositoryIdentityError,
     UnsafeSourceTreeEntryError,
 )
+from app.target_connectors.target_application_connection_crud import (
+    TargetApplicationConnectionNotFoundError as ConnectionNotInProjectError,
+)
+from app.target_connectors.target_application_connection_crud import (
+    get_target_application_connection,
+)
 from app.target_connectors.target_source_snapshot_schema import (
     TargetSourceSnapshot,
     TargetSourceSnapshotValidationError,
@@ -180,6 +186,12 @@ def build_github_source_snapshot_router(
         actor = _actor_from(ctx, request)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
+                # FTF-1504-F1: the connection must belong to the project in the path, and
+                # this runs before any GitHub call, snapshot row or audit row, so a
+                # foreign-project or foreign-organization connection causes none of them.
+                get_target_application_connection(
+                    session, tenant_context, project_id, connection_id
+                )
                 snapshot = capture_and_create_github_source_snapshot(
                     session,
                     tenant_context,
@@ -196,6 +208,7 @@ def build_github_source_snapshot_router(
                 body = _serialize(snapshot)
         except (
             ProjectNotFoundError,
+            ConnectionNotInProjectError,
             TargetApplicationConnectionNotFoundError,
             TargetSourceSnapshotNotFoundError,
             TenantContextError,
