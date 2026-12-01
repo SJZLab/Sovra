@@ -21,8 +21,9 @@ info:
     (Section 18), listing only the operations that are really built, each with
     the module that implements it. `validate` is FTF-0803-P1; `provision`,
     `get_status` and `terminate` (the durable exclusive device lease, migration
-    0044) are FTF-0803-P2. `estimate` belongs to FTF-0806 and `get_cost` to
-    FTF-0807, and each extends this file when it is built. The result shapes are in
+    0044) are FTF-0803-P2. `estimate` is FTF-0806 (a typed estimate, `kind:
+    estimate`, never a settlement); `get_cost` belongs to FTF-0807 and extends
+    this file when it is built. The result shapes are in
     `08-domain.schema.json`; `tests/tasks/test_ftf_0803.py` byte-compares this
     file and the schema with the module constants and validates real provider
     output against the schema, so neither can drift.
@@ -34,6 +35,8 @@ x-compute-provider:
       class: LocalNvidiaProvider
       worker_entry: python -m workers.training compute-inventory
       lease_worker_entry: python -m workers.training device-lease
+      estimate_worker_entry: python -m workers.training compute-estimate
+      estimate_module: workers/training/compute_estimation.py
       lease_store: apps/api/app/compute/device_lease_store.py
       lease_table: compute_device_leases
       approved_roots_env: SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS
@@ -42,6 +45,10 @@ x-compute-provider:
       signature: 'async def validate(self) -> ProviderValidation'
       result: '#/components/schemas/ProviderValidation'
       owner: FTF-0803
+    estimate:
+      signature: 'async def estimate(self, request: EstimateRequest) -> ComputeEstimate | BlockedEstimate'
+      result: '#/components/schemas/EstimateResult'
+      owner: FTF-0806
     provision:
       signature: 'async def provision(self, request: ComputeRequest) -> ProvisionResult'
       request: '#/components/schemas/ComputeRequest'
@@ -79,3 +86,9 @@ components:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/StatusResult'
     TerminateResult:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/TerminateResult'
+    ComputeEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ComputeEstimate'
+    BlockedEstimate:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/BlockedEstimate'
+    EstimateResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'
