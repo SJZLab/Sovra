@@ -714,6 +714,24 @@ def test_migration_offline_sql() -> None:
     )
 
 
+def test_untapped_row_inside_an_open_group_shows_no_row() -> None:
+    """A short row and a NUL row of the group still open: each rejection shows no row (the mapping
+    never saw it), never the open group's buffered row; the group then carries only its own rows."""
+    for label, bad in (("short", "A,2,a\n"), ("nul", "A,2,a,r\x00,English\n")):
+        data = HEAD + "A,1,u,q,English\n" + bad + "B,1,u,q,English\nB,2,a,r,English\n"
+        result = preview(data.encode(), grouped_doc())
+        shape = [(r.outcome, r.code, r.raw_row is None, raw_turns(r)) for r in result.rows]
+        check(
+            "PAIR-18",
+            f"{label}: the untapped rejection shows nothing; A keeps its own row ({shape})",
+            len(shape) == 3
+            and shape[0][2] is True
+            and shape[0][3] == []
+            and shape[1] == ("rejected", "incomplete_group", False, [("A", "1")])
+            and shape[2] == ("accepted", None, False, [("B", "1"), ("B", "2")]),
+        )
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     for name, fn in tests:
