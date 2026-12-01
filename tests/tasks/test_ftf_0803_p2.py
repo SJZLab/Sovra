@@ -1178,11 +1178,13 @@ def part_n_boundaries_and_variants() -> None:
         )
         # the constraint name is matched exactly: variants are not the exclusivity indexes
         original = PgLikeSession.flush
-        for variant in (
-            "UQ_COMPUTE_DEVICE_LEASES_ACTIVE_DEVICE",
-            " uq_compute_device_leases_active_device",
-            "uq_compute_device_leases_active_holder ",
-            "UQ_compute_device_leases_active_holder",
+        for n, variant in enumerate(
+            (
+                "UQ_COMPUTE_DEVICE_LEASES_ACTIVE_DEVICE",
+                " uq_compute_device_leases_active_device",
+                "uq_compute_device_leases_active_holder ",
+                "UQ_compute_device_leases_active_holder",
+            )
         ):
 
             def fail(self, objects=None, variant=variant):
@@ -1190,9 +1192,13 @@ def part_n_boundaries_and_variants() -> None:
                     return original(self, objects)
                 raise IntegrityError("INSERT", {}, PgOrig(variant))
 
+            # the holder really holds a lease by now (a race), so a tolerant name match would
+            # turn the fault into a replay / conflict instead of letting it propagate
+            holder = f"n-var-{n}"
+            w.session.rivals = [lambda s, h=holder, d=f"GPU-n-rival-{n}": w.insert(ORG1, d, h)]
             PgLikeSession.flush = fail
             try:
-                got = code_of(lambda: w.acquire(w.ctx1, "n-var", GIB, ONE))
+                got = code_of(lambda holder=holder: w.acquire(w.ctx1, holder, GIB, ONE))
             finally:
                 PgLikeSession.flush = original
             check(

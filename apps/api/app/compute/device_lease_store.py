@@ -256,7 +256,11 @@ def acquire_device_lease(
                 session.flush()
         except IntegrityError as exc:
             name = _constraint(exc)
-            if name not in _DEVICE_INDEXES | _HOLDER_INDEXES:
+            if name in _DEVICE_INDEXES:
+                device_lost = True
+            elif name in _HOLDER_INDEXES:
+                device_lost = False
+            else:
                 raise
             # Two concurrent calls for one holder collide on the device index first (the loser
             # waits for the winner's commit, then fails). Whatever index fired, the holder may
@@ -264,7 +268,7 @@ def acquire_device_lease(
             raced = _find_active_for_holder(session, context, holder_ref)
             if raced is not None:
                 return _replay_or_conflict(raced, min_vram_bytes)
-            if name in _HOLDER_INDEXES:
+            if not device_lost:
                 raise
             continue
         write_audit_event(
