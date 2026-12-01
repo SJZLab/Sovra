@@ -9924,26 +9924,37 @@ FTF-0804:
   proving_symbol: ''
   proving_test: ''
 FTF-0805:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Provisioning security policies
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0005, FTF-0803,
-    FTF-0902
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 36d8ad45a820e6402497b19aa670c818d934d968
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0005,
+    FTF-0803, FTF-0902. PR #1145 (merge e2f6238f) and round 2 PR #1156 (merge 36d8ad45):
+    admit_provisioning validates namespace, admission, network policy, service account and RBAC and
+    pod security live on a real cluster, called by the worker entry provisioning-security admit.
+    Independent L2 review 2026-12-01 round 1: RETURNED (a role binding to the job identity written
+    as a User subject, an allow-all ingress rule and an all-pods egress peer were admitted). Round
+    2 is merged and back with the same reviewer. No clause needs a GPU.
+  proof_state: L1-PROVEN
+  proving_symbol: admit_provisioning
+  proving_test: tests/tasks/test_ftf_0805.py
 FTF-0806:
   certification_state: PROVISIONAL
   criticality: MUST
   description: Compute estimation
   evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
-    FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by LocalNvidiaProvider.estimate_now and the
-    worker entry compute-estimate. An estimate under a live GPU is BLOCKED_EXTERNAL. PROVISIONAL;
-    independent L2 pending.'
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403,
+    FTF-0705, FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by
+    LocalNvidiaProvider.estimate_now and the worker entry compute-estimate. Independent L2 review
+    2026-12-01: no blocking finding on the built clauses (dated rate profile from the FTF-1301
+    store, unknown never read as zero or free, estimate kept apart from settlement). NOT COUNTED:
+    the first acceptance clause (estimate on the selected real GPU, memory fit) is proven on
+    fixtures only; on the live path it returns BLOCKED nvidia_smi_not_found until a real NVIDIA
+    host exists (Owner actions). Stays PROVISIONAL so dependents can start.
   proof_state: L1-PROVEN
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
@@ -14069,16 +14080,23 @@ FTF-H010:
   proving_symbol: ModelVersionPanel
   proving_test: tests/tasks/test_ftf_h010_p1.py, tests/tasks/test_ftf_h010_p2.py, tests/tasks/test_ftf_h010_p3a.py, tests/tasks/test_ftf_h010_p3.py, tests/tasks/test_ftf_h010_p4.py, tests/tasks/test_ftf_h010_p5.py, tests/tasks/test_ftf_h010_p6.py, tests/integration/test_ftf_h010_p1_model_import.py, tests/integration/test_ftf_h010_p2_import_validation.py, tests/integration/test_ftf_h010_p3_weights_import.py, tests/integration/test_ftf_h010_p4_model_roles.py, tests/integration/test_ftf_h010_p5_ui_real_api.py, tests/integration/test_ftf_h010_p6_ui_real_api.py, apps/web/tests/ftf_h010_p5.spec.ts, apps/web/tests/ftf_h010_p5_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p5_ui_real_api.realapi.ts, apps/web/tests/ftf_h010_p6.spec.ts, apps/web/tests/ftf_h010_p6_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p6_ui_real_api.realapi.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-H011:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset preview, field mapping and purpose approval UI
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-15; scenarios=Q08; deps=FTF-0500, FTF-0500A, FTF-0506,
-    FTF-0507, FTF-0516, FTF-H003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 60a8bf2ae7940f3ee83f8ce1baf83b62dd69a875
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=audit_hardening; requirements=AF-15; scenarios=Q08; deps=FTF-0500, FTF-0500A, FTF-0506,
+    FTF-0507, FTF-0516, FTF-H003. Built in slices P1 to P7 (each certified; P7a PR #1124, P7b PR
+    #1132). CERTIFIED 2026-12-01 by an independent L2 reviewer: every acceptance and negative
+    clause is met by a slice and a proving test. The wizard is mounted by
+    apps/web/pages/dataset-mapping.tsx (journey dataset-mapping from /) and is also proven against
+    the real API in tests/integration/test_ftf_h011_ui_real_api.py and in
+    apps/web/tests/ftf_wire_pages.spec.ts. Scenario Q08 and the exact-revision release evidence
+    belong to the release gate, as for FTF-0603. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: DatasetMappingWizard
+  proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:
   certification_state: NONE
   criticality: MUST

@@ -2103,9 +2103,11 @@
       "blockers": []
     },
     "FTF-H011": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "60a8bf2ae7940f3ee83f8ce1baf83b62dd69a875"
+      ],
       "independent_review": null,
       "blockers": []
     },
