@@ -39,6 +39,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from workers.training.auto_config_rule_table import RULE_SET_VERSION, RULE_TABLE
@@ -79,6 +80,7 @@ __all__ = [
     "NO_RECORDED_AUTO_INPUTS",
     "RULE_SET_VERSION",
     "SEQUENCE_LENGTH_POLICIES",
+    "USER_KEYS",
     "AutoConfigBlocked",
     "AutoInputs",
     "AutoInputsProvider",
@@ -100,8 +102,11 @@ __all__ = [
 
 ENGINE_OWNED_KEYS: Final = ("method", "precision", "hyperparameters", "adapter")
 SEQUENCE_LENGTH_POLICIES: Final = ("p95_bucket", "fit_longest")
+USER_KEYS: Final = tuple(sorted(set(TOP_KEYS) - set(ENGINE_OWNED_KEYS), key=TOP_KEYS.index))
+# whether each policy may lengthen the sequence to cover the longest record
+_FIT_LONGEST: Final = MappingProxyType({"p95_bucket": False, "fit_longest": True})
 AUTO_TOP_KEYS: Final = (
-    *(k for k in TOP_KEYS if k not in ENGINE_OWNED_KEYS),
+    *USER_KEYS,
     "sequence_length_policy",
 )
 _MAX_INT: Final = 2**63 - 1
@@ -514,7 +519,8 @@ def resolve_auto(
 ) -> AutoResolution:
     """Apply `RULE_TABLE` to real inputs. Check order (fixed): model facts, model family,
     hardware, token statistics, dataset size, sequence length, method and memory."""
-    if type(inputs) is not AutoInputs or sequence_length_policy not in SEQUENCE_LENGTH_POLICIES:
+    fit_longest_policy = _FIT_LONGEST.get(sequence_length_policy)
+    if type(inputs) is not AutoInputs or fit_longest_policy is None:
         raise _fail("invalid_facts")
     model = _check_model(inputs.model, artifact_id, weights_digest)
     family = model.model_family
@@ -531,9 +537,7 @@ def resolve_auto(
         )
 
     explanations: list[dict[str, Any]] = []
-    seq, why = _sequence_length(
-        tokens, model, sequence_length_policy == SEQUENCE_LENGTH_POLICIES[1]
-    )
+    seq, why = _sequence_length(tokens, model, fit_longest_policy)
     explanations.append(why)
 
     checkpointing = bool(
@@ -748,7 +752,7 @@ def is_auto_request(body: object) -> bool:
         type(body) is dict
         and all(type(k) is str for k in body)
         and _same(body.get("mode"), "auto")
-        and not any(k in body for k in ENGINE_OWNED_KEYS)
+        and not body.keys() & set(ENGINE_OWNED_KEYS)
     )
 
 
@@ -786,7 +790,7 @@ def _schema_probe() -> dict[str, Any]:
 
 
 def _advanced_body(user: Mapping[str, Any], engine: Mapping[str, Any]) -> dict[str, Any]:
-    body = {k: _thaw(user[k]) for k in TOP_KEYS if k not in ENGINE_OWNED_KEYS}
+    body = {k: _thaw(user[k]) for k in USER_KEYS}
     body.update({"mode": "advanced", "auto_rule_version": None})
     body.update({k: _thaw(engine[k]) for k in ENGINE_OWNED_KEYS})
     return body
@@ -807,7 +811,7 @@ def parse_auto_training_config_request(body: object) -> AutoTrainingConfigReques
     if type(policy) is not str or policy not in SEQUENCE_LENGTH_POLICIES:
         raise _fail("invalid_body")
     parsed = parse_training_config_request(_advanced_body(top, _schema_probe())).doc
-    doc = {k: _thaw(parsed[k]) for k in TOP_KEYS if k not in ENGINE_OWNED_KEYS}
+    doc = {k: _thaw(parsed[k]) for k in USER_KEYS}
     doc.update({"mode": "auto", "auto_rule_version": rule, "sequence_length_policy": policy})
     return AutoTrainingConfigRequest(doc=_freeze(doc))
 
@@ -825,7 +829,7 @@ def resolve_auto_training_config(
         raise
     except Exception:  # noqa: BLE001  # not a request object, or a hostile/cyclic doc
         raise _fail("invalid_body") from None
-    if doc["auto_rule_version"] != RULE_SET_VERSION:
+    if not _same(doc["auto_rule_version"], RULE_SET_VERSION):
         raise _fail("auto_rule_version_unknown")
     # Roles and facts, judged by the FTF-0701 resolver before any rule runs.
     resolve_training_config(

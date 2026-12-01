@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# mypy: disable-error-code="arg-type,unused-ignore"
 # ruff: noqa: E501  -- fault patches quote production source lines verbatim
 """FTF-0702 -- AUTO config rule engine: negative-test proof.
 
@@ -62,7 +63,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -763,6 +764,192 @@ def edges_suite() -> None:
         "a policy outside the two -> invalid_facts",
         code(functools.partial(run, inputs(), policy="P95_BUCKET")) == "invalid_facts",
     )
+
+
+def _gpu_with_usable(usable: int) -> SupportedNvidiaProfile:
+    """A device whose usable budget (total * usable_percent // 100) is exactly `usable`."""
+    pct = table.RULE_TABLE["memory"]["usable_percent"]
+    total = next(
+        t
+        for t in range(usable * 100 // pct - 2, usable * 100 // pct + 200)
+        if t * pct // 100 == usable
+    )
+    dev = GpuDevice(0, "NVIDIA test device", "GPU-0", "550.54.15", total, total, (8, 0))
+    return SupportedNvidiaProfile(
+        **{**A100_80GB.__dict__, "gpus": (dev,), "qualified_device_indices": (0,)}
+    )
+
+
+def boundaries_suite() -> None:
+    """`<=` budgets: a peak exactly equal to the usable budget fits."""
+    ckpt = True
+    need_q = engine._peak_bytes("qlora", PARAMS_7B, 2048, ckpt)
+    got = run(inputs(_gpu_with_usable(need_q)))
+    check(
+        "FTF-0702-E",
+        "QLoRA whose peak equals the budget is chosen",
+        got.sections["method"] == "qlora" and hyper(got)["micro_batch_size"] == 1,
+    )
+    need_l = engine._peak_bytes("lora", PARAMS_7B, 2048, ckpt)
+    got = run(inputs(_gpu_with_usable(need_l), model(method_support=("lora",))))
+    check(
+        "FTF-0702-E",
+        "LoRA (no QLoRA support) whose peak equals the budget is chosen",
+        got.sections["method"] == "lora",
+    )
+    need_16 = engine._peak_bytes("lora", PARAMS_7B, 16 * 2048, ckpt)
+    got = run(inputs(_gpu_with_usable(need_16)))
+    check(
+        "FTF-0702-E",
+        "micro batch 16 whose peak equals the budget is chosen",
+        hyper(got)["micro_batch_size"] == 16,
+    )
+    # accumulation may reach exactly the schema's maximum on a retry
+    big = table._frozen(
+        {
+            **_thaw(table.RULE_TABLE),
+            "batch": {"micro_batch_candidates": [16, 8, 4, 2, 1], "target_effective_batch": 8192},
+        }
+    )
+    saved = engine.RULE_TABLE
+    engine.RULE_TABLE = big  # type: ignore[misc]
+    try:
+        plan = run(inputs()).record["oom_retry_plan"]
+    finally:
+        engine.RULE_TABLE = saved  # type: ignore[misc]
+    check(
+        "FTF-0702-E",
+        "a retry may double accumulation up to exactly 1024, never past it",
+        [(s["micro_batch_size"], s["gradient_accumulation_steps"]) for s in plan] == [(8, 1024)],
+    )
+    # family names are exact; a family must have both its learning rate and its modules
+    for fam in ("Llama", " llama", "llama "):
+        check(
+            "FTF-0702-E",
+            f"family {fam!r} is not normalized into a rule",
+            code(functools.partial(run, inputs(m=model(model_family=fam))))
+            == "auto_model_family_unsupported",
+        )
+    half = table._frozen(
+        {**_thaw(table.RULE_TABLE), "target_modules": {"by_family": {"llama": ["q_proj"]}}}
+    )
+    engine.RULE_TABLE = half  # type: ignore[misc]
+    try:
+        missing = code(functools.partial(run, inputs(m=model(model_family="gemma"))))
+    finally:
+        engine.RULE_TABLE = saved  # type: ignore[misc]
+    check(
+        "FTF-0702-E",
+        "a family with a learning rate but no modules -> unsupported",
+        missing == "auto_model_family_unsupported",
+    )
+    # the AUTO request envelope
+    body = {
+        "schema_version": "training_config.v1",
+        "mode": "auto",
+        "auto_rule_version": "auto_rules.v1",
+        "sequence_length_policy": "p95_bucket",
+    }
+    for label, over, want in (
+        ("mode advanced", {"mode": "advanced"}, "invalid_mode"),
+        ("no rule version", {"auto_rule_version": None}, "invalid_mode"),
+        ("a malformed rule version", {"auto_rule_version": "auto rules"}, "invalid_mode"),
+        ("an upper-case policy", {"sequence_length_policy": "FIT_LONGEST"}, "invalid_body"),
+        ("a padded policy", {"sequence_length_policy": " p95_bucket"}, "invalid_body"),
+    ):
+        full = {**{k: None for k in engine.USER_KEYS}, **body, **over}
+        check(
+            "FTF-0702-E",
+            f"AUTO envelope: {label} -> {want}",
+            code(functools.partial(engine.parse_auto_training_config_request, full)) == want,
+        )
+    check(
+        "FTF-0702-E",
+        "the policies are exactly the two",
+        engine.SEQUENCE_LENGTH_POLICIES == ("p95_bucket", "fit_longest"),
+    )
+    check(
+        "FTF-0702-E",
+        "a request object that is not one -> invalid_body",
+        code(
+            functools.partial(
+                engine.resolve_auto_training_config,
+                engine.AutoTrainingConfigRequest(doc=5),
+                None,
+                engine.NO_RECORDED_AUTO_INPUTS,
+            )
+        )
+        == "invalid_body",  # type: ignore[arg-type]
+    )
+    check(
+        "FTF-0702-E",
+        "a request doc with a bad policy -> invalid_body",
+        code(
+            functools.partial(
+                engine.resolve_auto_training_config,
+                engine.AutoTrainingConfigRequest(doc={**body, "sequence_length_policy": "x"}),
+                None,
+                engine.NO_RECORDED_AUTO_INPUTS,
+            )
+        )
+        == "invalid_body",  # type: ignore[arg-type]
+    )
+    # apply_oom_retry arguments
+    res = run(inputs())
+    doc = {
+        "mode": "auto",
+        "hyperparameters": schema._thaw(res.sections["hyperparameters"]),
+        "auto_resolution": schema._thaw(res.record),
+    }
+    for bad in (0, -1, True, 1.0):
+        check(
+            "FTF-0702-E",
+            f"apply_oom_retry({bad!r}) -> invalid_body",
+            code(functools.partial(engine.apply_oom_retry, doc, bad)) == "invalid_body",
+        )
+    check(
+        "FTF-0702-E",
+        "an ADVANCED document carrying a plan has no AUTO retry",
+        code(functools.partial(engine.apply_oom_retry, {**doc, "mode": "advanced"}, 1))
+        == "auto_rule_version_unknown",
+    )
+    check(
+        "FTF-0702-E",
+        "a document with no record has no AUTO retry",
+        code(functools.partial(engine.apply_oom_retry, {"mode": "auto"}, 1))
+        == "auto_rule_version_unknown",
+    )
+    # the rule table is deeply immutable
+    rt = table.RULE_TABLE
+    check(
+        "FTF-0702-E",
+        "the rule table is deeply immutable (mappings are read-only, lists are tuples)",
+        type(rt) is MappingProxyType
+        and type(rt["memory"]) is MappingProxyType
+        and type(rt["memory"]["weight_bytes_per_param_x2"]) is MappingProxyType
+        and type(rt["epochs"]["tiers"]) is tuple
+        and type(rt["epochs"]["tiers"][0]) is tuple
+        and type(rt["target_modules"]["by_family"]["llama"]) is tuple,
+    )
+
+
+def store_regression_suite() -> None:
+    """Law 15: this PR changes the FTF-0701 store, so its certified store proof runs here too."""
+    before = len(p2.FAILURES)
+    for part in (
+        p2.part_s_constants,
+        p2.part_s_create,
+        p2.part_s_authorization,
+        p2.part_s_request_values,
+        p2.part_s_idempotency,
+        p2.part_s_facts,
+        p2.part_s_conflicts,
+        p2.part_s_reads,
+        p2.part_s_leak,
+    ):
+        part()
+    new = p2.FAILURES[before:]
+    check("FTF-0702-S", f"the FTF-0701-P2 store proof still holds: {new[:5]}", new == [])
 
 
 def real_hardware_suite() -> None:
@@ -1916,6 +2103,8 @@ def main() -> int:
     determinism_suite()
     blocked_suite()
     edges_suite()
+    boundaries_suite()
+    store_regression_suite()
     real_hardware_suite()
     real_tokens_suite()
     no_defaults_suite()
