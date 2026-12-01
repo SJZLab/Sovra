@@ -2014,6 +2014,15 @@ def section_r() -> None:
             f"egress to {why} is not open",
             isinstance(admit(_with_policy({"egress": [{"to": peers}]})), psp.ProvisioningAdmitted),
         )
+    both = {
+        "matchLabels": {"team": "ml"},
+        "matchExpressions": [{"key": "tier", "operator": "Exists"}],
+    }
+    check(
+        "R55b",
+        "a namespaceSelector using both clauses is a real selector, not open",
+        not psp._egress_rule_open({"to": [{"namespaceSelector": both}]}),
+    )
     check(
         "R56",
         "a rule that is not an object, or whose peers are not a list, is open",
