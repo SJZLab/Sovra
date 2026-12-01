@@ -949,6 +949,30 @@ def db_suite() -> None:
             and moved_second.weights_digest == redigest.weights_digest
             and moved_first.weights_digest == moved.weights_digest,
         )
+        legacy = deriv.DerivedModelFacts(**{**facts.__dict__, "artifact_id": str(uuid.uuid4())})
+        w.artifact(legacy)
+        w.session.add(
+            inputs_store.AutoModelFactsRow(
+                organization_id=ORG,
+                trainable_artifact_id=uuid.UUID(legacy.artifact_id),
+                **{**inputs_store._facts_columns(legacy), "derivation_version": "model_facts.v0"},
+                recorded_by="owner",
+                recorded_at=datetime.now(UTC),
+            )
+        )
+        w.session.flush()
+        check(
+            "D",
+            "a stored row of another derivation version is not read as this version's facts",
+            provider.auto_inputs(**_ask(legacy)).model is None,
+        )
+        current = inputs_store.record_model_facts(w.session, w.ctx, legacy, actor=ACTOR)
+        check(
+            "D",
+            "recording this version beside another version's row: a new row, not a replay",
+            current.derivation_version == "model_facts.v1"
+            and provider.auto_inputs(**_ask(legacy)).model is not None,
+        )
         got = provider.auto_inputs(**_ask(facts))
         check(
             "D",
@@ -2257,7 +2281,7 @@ def wiring_suite() -> None:
     check(
         "W",
         "None means RecordedAutoInputs over the request's own session and context",
-        "provider = auto_inputs or RecordedAutoInputs(session, context)" in text,
+        _wires_recorded(text),
     )
     check(
         "W",
@@ -2390,8 +2414,16 @@ def fault_suite() -> None:
     check(
         "F",
         "fault RED: the store falls back to the empty provider (the W wiring predicate)",
-        mutated != store_text
-        and "provider = auto_inputs or RecordedAutoInputs(session, context)" not in mutated,
+        mutated != store_text and _wires_recorded(store_text) and not _wires_recorded(mutated),
+    )
+
+
+def _wires_recorded(store_text: str) -> bool:
+    """The W predicate, shared with its fault: None resolves to the recorded provider over the
+    request's own session and context, and the empty provider is not the fallback."""
+    return (
+        "provider = auto_inputs or RecordedAutoInputs(session, context)" in store_text
+        and "NO_RECORDED_AUTO_INPUTS" not in store_text
     )
 
 
