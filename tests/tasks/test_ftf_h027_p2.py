@@ -138,7 +138,7 @@ def _history_doc(
                     "workflowExecutionStartedEventAttributes": {
                         "workflowType": {"name": "dataset_import"},
                         "taskQueue": queue,
-                        "input": form(start["input"]),  # type: ignore[arg-type]
+                        "input": form(start["input"]),
                         "memo": {
                             "fields": {
                                 "meta": json.loads(base64.b64decode(memo["data"]))
@@ -160,7 +160,7 @@ def _history_doc(
                     "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
                     "workflowExecutionSignaledEventAttributes": {
                         "signalName": "progress",
-                        "input": form(signal["input"]),  # type: ignore[arg-type]
+                        "input": form(signal["input"]),
                         "identity": "sovra-boundary",
                     },
                 },
