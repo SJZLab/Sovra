@@ -528,6 +528,24 @@ def section_revocation(world: World, built: dict[str, Any]) -> None:
         subject=alice.subject,
         client=world.client,
     )
+    # An interrupted revoke (identity revoked, membership row still active): the identity status
+    # alone must exclude her approval.
+    env.execute(
+        "UPDATE argilla_workspace_members SET status = 'active' WHERE identity_id = :i",
+        i=alice.identity.id,
+    )
+    interrupted = world.export(
+        queue, "k-interrupted-revoke", purpose="validation", name="reviewed-int"
+    )
+    check(
+        f"X4: with the membership still active, a revoked identity's accept is still excluded ({sorted(provenance(env, interrupted.id))})",
+        f"{data.id}:0" not in provenance(env, interrupted.id)
+        and str(alice.identity.id) not in set().union(*provenance(env, interrupted.id).values()),
+    )
+    env.execute(
+        "UPDATE argilla_workspace_members SET status = 'revoked' WHERE identity_id = :i",
+        i=alice.identity.id,
+    )
     after_revoke = world.export(queue, "k-after-revoke")
     ids = {p: f"{data.id}:{p}" for p in range(6)}
     prov_after = provenance(env, after_revoke.id)
