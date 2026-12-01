@@ -66,15 +66,15 @@ EVIDENCE_SCHEMA = "sovra.zero_egress.probe_evidence/v1"
 REPORT_SCHEMA = "sovra.zero_egress.qualification_report/v1"
 ROOT = Path(__file__).resolve().parent.parent.parent
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_ID = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,119}$")
-_CHECK_KINDS = ("network", "denial", "canary_scan", "fault_detection")
-_MAX_CHECKS = 200
 # Absolute claims a qualification report may never make (Section 12: no single test proves
 # absence of leakage).
 _ABSOLUTE = re.compile(
     r"guarantee|no[ -]?leak(?:s|age)?[ -]?(?:is |are )?possible|cannot leak|can ?not leak|"
-    r"never leaks?|leak[- ]?proof|impossible to leak|100 ?%|zero[- ]risk|fully secure|"
-    r"completely secure|absolutely",
+    r"never leaks?|leak[- ]?(?:proof|free|tight)|impossible to leak|100 ?%|zero[- ]risk|"
+    r"(?:fully|completely|totally|perfectly) (?:secure|safe|sealed|isolated)|absolutely|"
+    r"(?:zero|no) (?:data )?leakage|air[- ]?tight|bullet[- ]?proof|"
+    r"no (?:data|traffic|byte|bytes|egress) (?:can|could|will|is able to) (?:leave|escape|exit)|"
+    r"(?:cannot|can ?not|never) (?:exfiltrate|escape|egress)|no egress (?:is )?possible",
     re.IGNORECASE,
 )
 
@@ -100,6 +100,12 @@ class ProbeSpec:
     policy_modules: tuple[str, ...]
     runnable: bool
     not_run_reason: str = ""
+    # (check_id, kind, expected): the checks a probe's evidence MUST contain, with their
+    # pinned kind and expected value. The writer copies kind/expected from here; the report
+    # ignores whatever a file claims for them.
+    required_checks: tuple[tuple[str, str, str], ...] = ()
+    # The raw file whose sha256 is the probe's config_digest (the configuration tested).
+    config_file: str = ""
 
 
 PROBES: dict[str, ProbeSpec] = {
@@ -110,6 +116,14 @@ PROBES: dict[str, ProbeSpec] = {
         ("pod_egress",),
         ("packages/security/network_policy_templates.py",),
         True,
+        required_checks=(
+            ("baseline_denied_reachable_without_enforcement", "network", "reachable"),
+            ("enforcing_allowed_endpoint", "network", "reachable"),
+            ("enforcing_denied_endpoint", "network", "blocked"),
+            ("enforcing_dns_carve_out", "network", "resolves"),
+            ("enforcing_cloud_metadata", "network", "blocked"),
+        ),
+        config_file="enforcing-networkpolicy.yaml",
     ),
     "process_egress_capture": ProbeSpec(
         "FTF-0906",
@@ -123,6 +137,19 @@ PROBES: dict[str, ProbeSpec] = {
             "packages/security/canary_secret_generator.py",
         ),
         True,
+        required_checks=(
+            ("flow_a", "network", "passed"),
+            ("flow_b", "network", "passed"),
+            ("flow_c", "network", "passed"),
+            ("flow_d", "network", "passed"),
+            ("canary_scan_trace", "canary_scan", "not_found"),
+            ("canary_scan_error_path", "canary_scan", "not_found"),
+            ("canary_scan_artifact", "canary_scan", "not_found"),
+            ("workflow_history_scan", "canary_scan", "not_found"),
+            ("error_path_leak_detected", "fault_detection", "detected"),
+            ("guard_bypass_detected", "fault_detection", "detected"),
+        ),
+        config_file="connection-policy.txt",
     ),
     "external_judge_denial": ProbeSpec(
         "FTF-0907",
@@ -134,6 +161,16 @@ PROBES: dict[str, ProbeSpec] = {
             "packages/security/security_profile_enforcement.py",
         ),
         True,
+        required_checks=(
+            ("admit_internal_upstream", "denial", "admitted"),
+            ("deny_external_upstream", "denial", "external_judge_upstream_external"),
+            ("deny_unknown_upstream", "denial", "external_judge_upstream_unknown"),
+            ("deny_external_fallback", "denial", "external_judge_fallback_denied"),
+            ("deny_unenumerated_fallbacks", "denial", "external_judge_fallback_denied"),
+            ("deny_request_without_admission", "denial", "external_judge_admission_missing"),
+            ("deny_weaker_project_setting", "denial", "external_judge_upstream_external"),
+        ),
+        config_file="cases.json",
     ),
     "external_provider_denial": ProbeSpec(
         "FTF-0908",
@@ -145,6 +182,18 @@ PROBES: dict[str, ProbeSpec] = {
             "packages/security/security_profile_enforcement.py",
         ),
         True,
+        required_checks=(
+            ("allow_standard_with_full_approval", "denial", "allowed"),
+            ("deny_zero_egress_even_with_approval", "denial", "external_provider_profile_blocked"),
+            ("deny_air_gapped_training", "denial", "external_provider_profile_blocked"),
+            ("deny_standard_without_approval", "denial", "external_provider_not_approved"),
+            (
+                "deny_inference_approval_for_training",
+                "denial",
+                "external_provider_purpose_not_approved",
+            ),
+        ),
+        config_file="cases.json",
     ),
     "cluster_ipv6_and_dns_egress": ProbeSpec(
         "FTF-H027-P3",
@@ -203,6 +252,14 @@ BASE_LIMITATIONS: tuple[str, ...] = (
     "that never carried a marker, or a store that was not scanned, is not covered.",
     "Process-scope probes exercise one process's outbound guard on loopback addresses; "
     "they say nothing about other processes, sidecars or the host network.",
+    "Evidence body digests are self-digests written by the probe run, not signatures: they "
+    "detect partial or accidental edits, not a forger with write access to the evidence "
+    "directory.",
+)
+IMAGE_DEFINITION = (
+    "sha256 over the runner image name (GitHub ImageOS/ImageVersion, or the local platform), "
+    "the Python version, the interpreter binary's sha256 and uv.lock's sha256; it is not a "
+    "container image digest"
 )
 
 
@@ -298,20 +355,17 @@ def _validate_check(check: object) -> dict[str, Any]:
         raise InvalidEvidenceError("every check must be a mapping")
     out: dict[str, Any] = {
         "check_id": _text(check.get("check_id"), "check_id", 120),
-        "kind": check.get("kind"),
-        "expected": _text(check.get("expected"), "expected", 120),
         "observed": _text(check.get("observed"), "observed", 120),
     }
-    if out["kind"] not in _CHECK_KINDS:
-        raise InvalidEvidenceError(f"check kind must be one of {_CHECK_KINDS}")
-    if _ID.fullmatch(out["check_id"]) is None:
-        raise InvalidEvidenceError("check_id must be a lowercase identifier")
     if out["observed"] == "not_run":
         out["reason"] = _text(check.get("reason"), "a not_run check's reason")
     elif check.get("reason") is not None:
         out["reason"] = _text(check.get("reason"), "reason")
-    if check.get("scan_ref") is not None:
-        out["scan_ref"] = _text(check.get("scan_ref"), "scan_ref", 200)
+    if check.get("ref") is not None:
+        out["ref"] = _text(check.get("ref"), "ref", 200)
+    for key in ("kind", "expected"):
+        if check.get(key) is not None:
+            out[key] = _text(check.get(key), key, 120)
     return out
 
 
@@ -324,17 +378,15 @@ def write_probe_evidence(
     subject: Mapping[str, str] | None = None,
     root: Path = ROOT,
 ) -> Path:
-    """Write one probe's evidence. `raw_files` are the real bytes the probe observed or
-    scanned (logs, rendered policy, scanned store contents); each is stored under
-    ``raw/<probe_id>/`` and referenced by path and sha256. A ``canary_scan`` check must name
-    the raw file it scanned in ``scan_ref``."""
+    """Write one probe's evidence. `checks` carry check_id, observed, ref (the raw file the
+    observation is in; every check that ran needs one) and, for not_run, a reason; kind and
+    expected are copied from the probe's pinned `required_checks`. `raw_files` are the real
+    bytes the probe observed or scanned; each is stored under ``raw/<probe_id>/`` and
+    referenced by path and sha256. `config_digest` must be the sha256 of the probe's
+    `config_file` raw file."""
     spec = PROBES.get(probe_id)
     if spec is None or not spec.runnable:
         raise InvalidEvidenceError(f"{probe_id!r} is not a runnable probe")
-    if not checks or len(checks) > _MAX_CHECKS:
-        raise InvalidEvidenceError(f"a probe records 1..{_MAX_CHECKS} checks")
-    if type(config_digest) is not str or _HEX64.fullmatch(config_digest) is None:
-        raise InvalidEvidenceError("config_digest must be a sha256 hex digest")
     out_dir = Path(out_dir)
     raw_dir = out_dir / "raw" / probe_id
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -348,12 +400,21 @@ def write_probe_evidence(
             {"path": path.relative_to(out_dir).as_posix(), "sha256": _sha256_file(path)}
         )
     ref_paths = {r["path"] for r in raw_refs}
+    pinned = {cid: (kind, expected) for cid, kind, expected in spec.required_checks}
     validated = [_validate_check(c) for c in checks]
+    if sorted(c["check_id"] for c in validated) != sorted(pinned):
+        raise InvalidEvidenceError("checks must be exactly the probe's required checks")
     for check in validated:
-        if "scan_ref" in check:
-            check["scan_ref"] = f"raw/{probe_id}/{check['scan_ref']}"
-            if check["scan_ref"] not in ref_paths:
-                raise InvalidEvidenceError("scan_ref must name one of this probe's raw files")
+        check["kind"], check["expected"] = pinned[check["check_id"]]
+        if "ref" in check:
+            check["ref"] = f"raw/{probe_id}/{check['ref']}"
+            if check["ref"] not in ref_paths:
+                raise InvalidEvidenceError("ref must name one of this probe's raw files")
+        elif check["observed"] != "not_run":
+            raise InvalidEvidenceError("every check that ran must reference its raw evidence")
+    config = raw_files.get(spec.config_file)
+    if config is None or hashlib.sha256(config).hexdigest() != config_digest:
+        raise InvalidEvidenceError("config_digest must be the sha256 of the config raw file")
     target = current_target(root)
     body = {
         "schema": EVIDENCE_SCHEMA,
@@ -363,7 +424,7 @@ def write_probe_evidence(
         "commit": target.commit,
         "image": {"name": target.image_name, "digest": target.image_digest},
         "policy_digest": policy_digest(probe_id, root),
-        "config_digest": config_digest,
+        "config_digest": hashlib.sha256(config).hexdigest(),
         "subject": {str(k): str(v)[:200] for k, v in (subject or {}).items()},
         "checks": validated,
         "raw_refs": raw_refs,
@@ -383,12 +444,16 @@ def _resolve(evidence_dir: Path, rel: object) -> Path | None:
     return path
 
 
-def _check_status(check: Mapping[str, Any], ok_refs: set[str]) -> str:
+def _check_status(check: Mapping[str, Any], ok_refs: set[str], kind: str, expected: str) -> str:
+    """Status of one check against its PINNED kind and expected value (the file's own
+    `expected` is never consulted)."""
+    if check.get("kind") != kind:
+        return "failed"
     if check["observed"] == "not_run":
         return "not_run"
-    if check["kind"] == "canary_scan" and check.get("scan_ref") not in ok_refs:
+    if check.get("ref") not in ok_refs:
         return "unverified"
-    return "passed" if check["observed"] == check["expected"] else "failed"
+    return "passed" if check["observed"] == expected else "failed"
 
 
 def _load_probe(
@@ -417,10 +482,19 @@ def _load_probe(
         if not isinstance(refs, list) or not isinstance(image, dict) or not checks:
             raise ValueError("malformed evidence body")
     except (OSError, ValueError, KeyError, TypeError, InvalidEvidenceError) as exc:
-        return None, {**entry, "status": "unreadable", "reasons": [f"unreadable: {exc}"[:300]]}
+        # A corrupt <probe_id>.evidence.json is that probe's evidence, unreadable -- never
+        # reported as if the probe had simply not been run.
+        named = path.name.removesuffix(".evidence.json")
+        return named if named in PROBES else None, {
+            **entry,
+            "status": "unreadable",
+            "reasons": [f"unreadable: {exc}"[:300]],
+        }
 
     reasons: list[str] = []
     ok_refs: set[str] = set()
+    if not refs:
+        reasons.append("no raw evidence referenced")
     for ref in refs:
         p = _resolve(evidence_dir, ref.get("path") if isinstance(ref, dict) else None)
         if p is None or _sha256_file(p) != ref.get("sha256"):
@@ -442,24 +516,49 @@ def _load_probe(
     if image.get("digest") != target.image_digest:
         reasons.append("evidence image digest differs from the image being reported")
     spec = PROBES.get(probe_id)
-    if spec is not None and spec.policy_modules and pol != policy_digest(probe_id, root):
+    if spec is None or not spec.runnable:
+        return probe_id, {**entry, "status": "unexpected", "reasons": ["not a runnable probe"]}
+    if spec.policy_modules and pol != policy_digest(probe_id, root):
         reasons.append("evidence policy digest differs from the current policy modules")
-    statuses = []
+    config = (
+        _resolve(evidence_dir, f"raw/{probe_id}/{spec.config_file}")
+        if f"raw/{probe_id}/{spec.config_file}" in ok_refs
+        else None
+    )
+    if config is None or _sha256_file(config) != body.get("config_digest"):
+        reasons.append("config digest does not match the tested configuration file")
+    by_id: dict[str, dict[str, Any]] = {}
     for check in checks:
-        check["status"] = _check_status(check, ok_refs)
+        if check["check_id"] in by_id:
+            return probe_id, {**entry, "status": "unreadable", "reasons": ["duplicate check id"]}
+        by_id[check["check_id"]] = check
+    extra = sorted(set(by_id) - {cid for cid, _, _ in spec.required_checks})
+    statuses = []
+    out_checks = []
+    for cid, kind, expected in spec.required_checks:
+        found = by_id.get(cid)
+        if found is None:
+            check = {"check_id": cid, "kind": kind, "expected": expected, "status": "missing"}
+        else:
+            check = found
+            check["status"] = _check_status(check, ok_refs, kind, expected)
         statuses.append(check["status"])
-    entry["checks"] = checks
+        out_checks.append(check)
+    entry["checks"] = out_checks
     if reasons:
         status = "stale"
+    elif extra:
+        status = "unexpected"
+        reasons.append(f"checks not in the probe's required set: {', '.join(extra)}"[:300])
     elif "failed" in statuses:
         status = "failed"
-    elif "not_run" in statuses or "unverified" in statuses:
+    elif "not_run" in statuses or "unverified" in statuses or "missing" in statuses:
         status = "incomplete"
     else:
         status = "passed"
     reasons += [
         f"{c['check_id']}: {c['status']}" + (f" ({c['reason']})" if "reason" in c else "")
-        for c in checks
+        for c in out_checks
         if c["status"] != "passed"
     ]
     return probe_id, {**entry, "status": status, "reasons": reasons}
@@ -533,7 +632,11 @@ def build_qualification_report(
         "verdict": verdict,
         "boundary": {
             "commit": target.commit,
-            "image": {"name": target.image_name, "digest": target.image_digest},
+            "image": {
+                "name": target.image_name,
+                "digest": target.image_digest,
+                "definition": IMAGE_DEFINITION,
+            },
             "policy_digests": {
                 pid: policy_digest(pid, root) for pid, s in PROBES.items() if s.policy_modules
             },
@@ -715,15 +818,20 @@ def run_denial_probes(out_dir: Path, root: Path = ROOT) -> list[Path]:
         ("external_provider_denial", provider_cases, "allowed"),
     ):
         checks, log = [], []
-        for check_id, expected, fn in cases:
+        for check_id, _pinned_expected, fn in cases:
             observed = _code(fn, ok)
-            checks.append(
-                {"check_id": check_id, "kind": "denial", "expected": expected, "observed": observed}
-            )
+            checks.append({"check_id": check_id, "observed": observed, "ref": "calls.jsonl"})
             log.append({"check_id": check_id, "observed": observed})
         raw = b"\n".join(_canonical(line) for line in log) + b"\n"
-        config = hashlib.sha256(_canonical([c[0] for c in cases])).hexdigest()
+        cases_json = _canonical([list(c) for c in PROBES[probe_id].required_checks])
         paths.append(
-            write_probe_evidence(out_dir, probe_id, checks, {"calls.jsonl": raw}, config, root=root)
+            write_probe_evidence(
+                out_dir,
+                probe_id,
+                checks,
+                {"calls.jsonl": raw, "cases.json": cases_json},
+                hashlib.sha256(cases_json).hexdigest(),
+                root=root,
+            )
         )
     return paths
