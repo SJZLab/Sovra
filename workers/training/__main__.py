@@ -41,7 +41,7 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from workers.training.local_nvidia_provider import (
@@ -145,7 +145,13 @@ def _endpoint(text: str) -> Endpoint:
     return Endpoint(host, int(port))
 
 
-def _provisioning_security(args: argparse.Namespace, kubectl: Kubectl | None) -> int:
+# The Kubernetes access the admission stage uses; the task test swaps it for a scripted double.
+KUBECTL_FACTORY: Callable[[str], Kubectl] = SubprocessKubectl
+
+
+def _provisioning_security(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
     try:
         labels = dict(item.split("=", 1) for item in args.job_label if "=" in item)
         if len(labels) != len(args.job_label):
@@ -164,7 +170,7 @@ def _provisioning_security(args: argparse.Namespace, kubectl: Kubectl | None) ->
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    result = admit_provisioning(target, kubectl or SubprocessKubectl(context=args.context))
+    result = admit_provisioning(target, KUBECTL_FACTORY(args.context))
     text = json.dumps(result.to_dict(), sort_keys=True)
     print(text)
     if args.evidence_out:
@@ -251,7 +257,6 @@ def main(
     env: Mapping[str, str] | None = None,
     host: HostAccess | None = None,
     lease_store: LeaseStore | None = None,
-    kubectl: Kubectl | None = None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -261,8 +266,6 @@ def main(
     handler = getattr(args, "handler", None)
     if handler is _device_lease:
         return _device_lease(args, environ, host, lease_store)
-    if handler is _provisioning_security:
-        return _provisioning_security(args, kubectl)
     if handler is not None:
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")

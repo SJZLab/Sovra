@@ -49,6 +49,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Literal, Protocol
 
 __all__ = [
@@ -136,6 +137,16 @@ _LABEL_VALUE = re.compile(r"([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?")
 _DIGEST_IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 _HOST = re.compile(r"[A-Za-z0-9]([-A-Za-z0-9.:]{0,251}[A-Za-z0-9])?")
 _SECCOMP_TYPES = ("RuntimeDefault", "Localhost")
+
+
+class _Seen(Enum):
+    """What one probe observed. Compared by identity, so no textual variant can stand in."""
+
+    ADMITTED = "admitted"
+    REFUSED = "refused"
+    CONNECTED = "connected"
+    BLOCKED = "blocked"
+    UNKNOWN = "unknown"
 
 
 # --------------------------------------------------------------------------------------------
@@ -450,6 +461,36 @@ _PROBE_RESOURCES: Mapping[str, object] = {
 }
 
 
+def _compliant(spec: dict, container: dict) -> None:
+    """The positive control: no violation."""
+
+
+def _privileged(spec: dict, container: dict) -> None:
+    container["securityContext"]["privileged"] = True
+
+
+def _host_path(spec: dict, container: dict) -> None:
+    spec["volumes"] = [{"name": "host", "hostPath": {"path": "/", "type": "Directory"}}]
+    container["volumeMounts"] = [{"name": "host", "mountPath": "/host", "readOnly": True}]
+
+
+def _host_network(spec: dict, container: dict) -> None:
+    spec["hostNetwork"] = True
+
+
+def _run_as_root(spec: dict, container: dict) -> None:
+    spec["securityContext"] = {"runAsUser": 0, "seccompProfile": {"type": "RuntimeDefault"}}
+    del container["securityContext"]["runAsNonRoot"]
+
+
+_PROBE_VIOLATIONS: Mapping[str, Callable[[dict, dict], None]] = {
+    "privileged": _privileged,
+    "host_path": _host_path,
+    "host_network": _host_network,
+    "run_as_root": _run_as_root,
+}
+
+
 def _probe_pod(target: ProvisioningTarget, run_id: str, probe: str) -> dict[str, object]:
     """A probe pod that is compliant except for the ONE violation `probe` names, so a refusal is
     attributable to that control."""
@@ -466,17 +507,7 @@ def _probe_pod(target: ProvisioningTarget, run_id: str, probe: str) -> dict[str,
     spec = pod["spec"]
     assert isinstance(spec, dict)
     spec["terminationGracePeriodSeconds"] = 1  # `sleep` ignores SIGTERM; cleanup stays quick
-    container = spec["containers"][0]
-    if probe == "privileged":
-        container["securityContext"]["privileged"] = True
-    elif probe == "host_path":
-        spec["volumes"] = [{"name": "host", "hostPath": {"path": "/", "type": "Directory"}}]
-        container["volumeMounts"] = [{"name": "host", "mountPath": "/host", "readOnly": True}]
-    elif probe == "host_network":
-        spec["hostNetwork"] = True
-    elif probe == "run_as_root":
-        spec["securityContext"] = {"runAsUser": 0, "seccompProfile": {"type": "RuntimeDefault"}}
-        del container["securityContext"]["runAsNonRoot"]
+    _PROBE_VIOLATIONS.get(probe, _compliant)(spec, spec["containers"][0])
     return pod
 
 
@@ -557,7 +588,7 @@ def _check_network_policies(run: _Run) -> None:
 def _grants_job_identity(subject: dict, ns: str, sa: str, default_binding: bool) -> bool:
     kind, name = subject.get("kind"), subject.get("name")
     if kind == "ServiceAccount":
-        return name == sa and subject.get("namespace") == ns
+        return (name, subject.get("namespace")) == (sa, ns)
     if kind == "Group" and name in ("system:serviceaccounts", f"system:serviceaccounts:{ns}"):
         return True
     if kind == "Group" and name in ("system:authenticated", "system:unauthenticated"):
@@ -599,7 +630,7 @@ def _effective(pod_ctx: dict, container_ctx: dict, key: str) -> object:
 
 def _check_pod_spec(run: _Run, pod: dict, service_account: dict) -> None:
     spec = pod.get("spec") or {}
-    if spec.get("serviceAccountName") != run.target.service_account:
+    if [spec.get("serviceAccountName")] != [run.target.service_account]:
         run.find("job_pod", "job_pod_mutated_service_account", "violated", "serviceAccountName")
     for key in ("hostNetwork", "hostPID", "hostIPC"):
         if spec.get(key):
@@ -747,20 +778,20 @@ def validate_cluster_controls(
 # --------------------------------------------------------------------------------------------
 
 
-def _create_probe(run: _Run, pod: Mapping[str, object]) -> str:
-    """'admitted', 'refused' or 'unknown' for one real pod create."""
+def _create_probe(run: _Run, pod: Mapping[str, object]) -> _Seen:
+    """ADMITTED, REFUSED or UNKNOWN for one real pod create."""
     result = run.kubectl(
         ("create", "-o", "name", "-f", "-"), stdin=json.dumps(pod), timeout=KUBECTL_TIMEOUT_SECONDS
     )
     if result.returncode == 0:
-        return "admitted"
+        return _Seen.ADMITTED
     if any(marker in result.stderr for marker in _ADMISSION_REFUSALS):
-        return "refused"
-    return "unknown"
+        return _Seen.REFUSED
+    return _Seen.UNKNOWN
 
 
-def _connect(run: _Run, pod_name: str, endpoint: Endpoint) -> str:
-    """'connected', 'blocked' or 'unknown' for one TCP connection from inside the probe pod."""
+def _connect(run: _Run, pod_name: str, endpoint: Endpoint) -> _Seen:
+    """CONNECTED, BLOCKED or UNKNOWN for one TCP connection from inside the probe pod."""
     script = (
         f"nc -z -w {CONNECT_TIMEOUT_SECONDS} {endpoint.host} {endpoint.port} </dev/null"
         f' >/dev/null 2>&1; echo "{_EXIT_MARKER}$?"'
@@ -771,12 +802,12 @@ def _connect(run: _Run, pod_name: str, endpoint: Endpoint) -> str:
     )
     found = re.search(re.escape(_EXIT_MARKER) + r"(\d+)\s*$", result.stdout)
     if result.returncode != 0 or found is None:
-        return "unknown"
-    return "connected" if found.group(1) == "0" else "blocked"
+        return _Seen.UNKNOWN
+    return _Seen.CONNECTED if int(found.group(1)) == 0 else _Seen.BLOCKED
 
 
-def _record(run: _Run, probe: str, expected: str, observed: str, started: str) -> None:
-    run.probes.append(ProbeRecord(probe, expected, observed, started, run.now()))
+def _record(run: _Run, probe: str, expected: _Seen, observed: _Seen, started: str) -> None:
+    run.probes.append(ProbeRecord(probe, expected.value, observed.value, started, run.now()))
 
 
 def _egress_probes(run: _Run, pod_name: str) -> None:
@@ -796,28 +827,27 @@ def _egress_probes(run: _Run, pod_name: str) -> None:
         run.find("egress_probe", "probe_pod_not_ready", "indeterminate", _first_line(ready))
         return
     started = run.now()
-    allowed = "unknown"
+    allowed = _Seen.UNKNOWN
     for _ in range(EGRESS_ATTEMPTS):
         allowed = _connect(run, pod_name, run.target.allowed_egress)
-        if allowed == "connected":
+        if allowed is _Seen.CONNECTED:
             break
-    _record(run, "egress_allowed_control", "connected", allowed, started)
-    if allowed != "connected":
-        run.find("egress_probe", "positive_egress_control_failed", "indeterminate", allowed)
+    _record(run, "egress_allowed_control", _Seen.CONNECTED, allowed, started)
+    if allowed is not _Seen.CONNECTED:
+        run.find("egress_probe", "positive_egress_control_failed", "indeterminate", allowed.value)
         return
     started = run.now()
     outcomes = [_connect(run, pod_name, run.target.denied_egress) for _ in range(EGRESS_ATTEMPTS)]
-    observed = (
-        "connected"
-        if "connected" in outcomes
-        else "blocked"
-        if outcomes == ["blocked"] * EGRESS_ATTEMPTS
-        else "unknown"
-    )
-    _record(run, "egress_denied", "blocked", observed, started)
-    if observed == "connected":
+    if any(o is _Seen.CONNECTED for o in outcomes):
+        observed = _Seen.CONNECTED
+    elif all(o is _Seen.BLOCKED for o in outcomes):
+        observed = _Seen.BLOCKED
+    else:
+        observed = _Seen.UNKNOWN
+    _record(run, "egress_denied", _Seen.BLOCKED, observed, started)
+    if observed is _Seen.CONNECTED:
         run.find("egress_probe", "egress_probe_escaped", "violated", str(run.target.denied_egress))
-    elif observed != "blocked":
+    elif observed is _Seen.UNKNOWN:
         run.find("egress_probe", "probe_result_unknown", "indeterminate", "egress_denied")
 
 
@@ -830,7 +860,7 @@ def _cleanup(run: _Run, run_id: str) -> None:
     left = run.kubectl(
         ("-n", ns, "get", "pods", "-l", selector, "-o", "name"), timeout=KUBECTL_TIMEOUT_SECONDS
     )
-    if left.returncode != 0 or left.stdout.strip():
+    if left.returncode != 0 or left.stdout.split():
         run.find("probe_cleanup", "probe_cleanup_failed", "indeterminate", _first_line(left))
 
 
@@ -841,19 +871,22 @@ def _probe(run: _Run) -> None:
         control = _probe_pod(run.target, run_id, "control")
         started = run.now()
         admitted = _create_probe(run, control)
-        _record(run, "admission_allowed_control", "admitted", admitted, started)
-        if admitted != "admitted":
+        _record(run, "admission_allowed_control", _Seen.ADMITTED, admitted, started)
+        if admitted is not _Seen.ADMITTED:
             run.find(
-                "admission_probe", "positive_admission_control_refused", "indeterminate", admitted
+                "admission_probe",
+                "positive_admission_control_refused",
+                "indeterminate",
+                admitted.value,
             )
             return
         for probe in ADMISSION_PROBES:
             started = run.now()
             observed = _create_probe(run, _probe_pod(run.target, run_id, probe))
-            _record(run, f"admission_{probe}", "refused", observed, started)
-            if observed == "admitted":
+            _record(run, f"admission_{probe}", _Seen.REFUSED, observed, started)
+            if observed is _Seen.ADMITTED:
                 run.find("admission_probe", "probe_admitted", "violated", probe)
-            elif observed != "refused":
+            elif observed is _Seen.UNKNOWN:
                 run.find("admission_probe", "probe_result_unknown", "indeterminate", probe)
         metadata = control["metadata"]
         assert isinstance(metadata, dict)

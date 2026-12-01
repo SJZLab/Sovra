@@ -1348,9 +1348,18 @@ def section_f() -> None:
 
 
 def run_cli(argv, kubectl):
+    from workers.training import __main__ as wm
+
+    seen: list[str] = []
+    saved = wm.KUBECTL_FACTORY
+    wm.KUBECTL_FACTORY = lambda context: (seen.append(context), kubectl)[1]
     out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        rc = worker_main(argv, env={}, kubectl=kubectl)
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = worker_main(argv, env={})
+    finally:
+        wm.KUBECTL_FACTORY = saved
+    run_cli.contexts = seen
     return rc, out.getvalue(), err.getvalue()
 
 
@@ -1460,11 +1469,132 @@ def section_g() -> None:
         and json.loads(dry[1])["metadata"]["labels"]
         == {"app": "sovra-training-job", "tier": "gpu"},
     )
+    check("G15", "the CLI binds kubectl to --context", run_cli.contexts == ["kind-x"])
+    real = wm.KUBECTL_FACTORY("kind-y")
     check(
-        "G15",
-        "the CLI binds SubprocessKubectl to --context when none is injected",
-        wm.SubprocessKubectl(context="kind-x").context == "kind-x",
+        "G16",
+        "the product factory is the real SubprocessKubectl",
+        isinstance(real, psp.SubprocessKubectl)
+        and real.context == "kind-y"
+        and real.binary == "kubectl",
     )
+    for bad in ("8080", "h:+80", "h:", "h:8o"):
+        try:
+            wm._endpoint(bad)
+        except ValueError as exc:
+            check(
+                "G17",
+                f"endpoint {bad!r} refused with the HOST:PORT message",
+                str(exc) == "an egress endpoint must be HOST:PORT",
+            )
+        else:
+            check("G17", f"endpoint {bad!r} refused", False)
+
+
+# ------------------------------------------------------------------------------------------------
+# K string exactness and output shapes (no case/whitespace tolerance anywhere)
+# ------------------------------------------------------------------------------------------------
+
+
+def section_k() -> None:
+    target(job_labels={"sovra.io/Provisioning-Probe": "x"})
+    check("K1", "only the exact probe label key is reserved", True)
+    try:
+        psp.ControlFinding("namespace", "Namespace_missing", "violated", "")
+    except ValueError:
+        check("K2", "finding codes are exact", True)
+    else:
+        check("K2", "finding codes are exact", False)
+    f = psp.ControlFinding("rbac", "rbac_binding_grants_job_identity", "violated", "d")
+    check(
+        "K3",
+        "finding to_dict is exact",
+        f.to_dict()
+        == {
+            "control": "rbac",
+            "code": "rbac_binding_grants_job_identity",
+            "outcome": "violated",
+            "detail": "d",
+        },
+    )
+    c = FakeCluster()
+    c.quotas = []
+    r = admit(c)
+    d = r.to_dict()
+    check(
+        "K4",
+        "blocked to_dict is exact",
+        set(d) == {"status", "namespace", "findings", "evidence"}
+        and d["namespace"] == NS
+        and d["evidence"] == dict(r.evidence)
+        and d["findings"] == [x.to_dict() for x in r.findings],
+    )
+    check(
+        "K5",
+        "first-line helper skips leading blank lines",
+        psp._first_line(R(1, "", "\nreal error\n")) == "exit 1: real error",
+    )
+    job = psp.build_job_pod_manifest(target(), "j")
+    check(
+        "K6",
+        "pods are core/v1 Pods",
+        job["apiVersion"] == "v1"
+        and job["kind"] == "Pod"
+        and psp._probe_pod(target(), "r", "privileged")["apiVersion"] == "v1",
+    )
+    check(
+        "K7",
+        "an unknown probe name builds the compliant pod",
+        _violations(psp._probe_pod(target(), "r", "PRIVILEGED")) == []
+        and _violations(psp._probe_pod(target(), "r", " privileged")) == [],
+    )
+    L = {"app": "j"}
+    check(
+        "K8",
+        "matchLabels values are exact",
+        not psp._selects({"matchLabels": {"app": "J"}}, L)
+        and not psp._selects({"matchLabels": {"app": " j"}}, L),
+    )
+    check(
+        "K9",
+        "matchExpressions keys are exact",
+        not psp._selects({"matchExpressions": [{"key": "APP", "operator": "Exists"}]}, L)
+        and psp._selects({"matchExpressions": [{"key": " app", "operator": "DoesNotExist"}]}, L),
+    )
+    for subject in (
+        {"kind": "ServiceAccount", "name": SA.upper(), "namespace": NS},
+        {"kind": "ServiceAccount", "name": " " + SA, "namespace": NS},
+        {"kind": "ServiceAccount", "name": SA, "namespace": NS.upper()},
+        {"kind": "Group", "name": "System:ServiceAccounts"},
+        {"kind": "Group", "name": " system:serviceaccounts:" + NS},
+        {"kind": "Group", "name": "System:Authenticated"},
+        {"kind": "serviceaccount", "name": SA, "namespace": NS},
+    ):
+        check(
+            "K10",
+            f"subject {subject} is matched exactly (not the job identity)",
+            not psp._grants_job_identity(subject, NS, SA, False),
+        )
+    c = FakeCluster()
+    c.mutate = lambda p: p["spec"].update(serviceAccountName=SA.upper())
+    check(
+        "K11",
+        "a case-changed serviceAccountName is a mutation",
+        "job_pod_mutated_service_account" in codes(admit(c)),
+    )
+    c = FakeCluster()
+    c.left_after_delete = "  pod/x  "
+    check("K12", "any leftover name fails cleanup", "probe_cleanup_failed" in codes(admit(c)))
+    c = FakeCluster()
+    c.left_after_delete = " \n"
+    check(
+        "K13",
+        "whitespace-only output is no leftover",
+        isinstance(admit(c), psp.ProvisioningAdmitted),
+    )
+    c = FakeCluster()
+    c.connect[("10.0.0.6", 8080)] = ["00"]
+    check("K14", "exit code 00 parses as a connection", "egress_probe_escaped" in codes(admit(c)))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1526,6 +1656,7 @@ def main() -> None:
         section_f,
         section_g,
         section_h,
+        section_k,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
