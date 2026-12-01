@@ -648,7 +648,7 @@ jobs:
         run: uv run python3 tests/tasks/test_ftf_0701_p2.py
       - name: FTF-0701 negative-test proof (training experiment routes -- 07 contract paths equal the router, 6-role truth table, strict 64 KiB body, every refusal code with its status on every operation, identical 404s, main.py wiring on the real app, fault-injected route and contract copies; no DB or network required)
         run: uv run python3 tests/tasks/test_ftf_0701.py
-      - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner: BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
+      - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
         run: uv run python3 tests/tasks/test_ftf_0705.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
         run: uv run python3 tests/tasks/test_mutation_gate.py

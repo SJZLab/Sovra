@@ -54,8 +54,23 @@ from app.services.storage_semantics_client import (  # noqa: E402
 CID = "FTF-0705"
 COMPOSE_FILE = "infra/docker/docker-compose.yml"
 HOST, PORT = "localhost", 8333
-ACCESS_KEY = "sovra-local-test-access-key"
-SECRET_KEY = "sovra_local_dev_only_secret_key_1234"
+IDENTITY_FILE = ROOT / "infra" / "docker" / "seaweedfs-s3-identity.json"
+
+
+def _fixture_credentials() -> tuple[str, str]:
+    """The S3 identity the fixture container itself loads (or the SOVRA_STORAGE_S3_* overrides),
+    read at run time so no credential literal lives in this file."""
+    identity = json.loads(IDENTITY_FILE.read_text(encoding="utf-8"))["identities"][0]
+    cred = identity["credentials"][0]
+    return (
+        os.environ.get("SOVRA_STORAGE_S3_ACCESS_KEY", cred["accessKey"]),
+        os.environ.get("SOVRA_STORAGE_S3_SECRET_KEY", cred["secretKey"]),
+    )
+
+
+ACCESS_KEY, SECRET_KEY = _fixture_credentials()
+WRONG_SECRET = uuid.uuid4().hex
+UNKNOWN_ACCESS = f"nobody-{uuid.uuid4().hex[:12]}"
 FAILURES: list[str] = []
 CHECKS = [0]
 
@@ -169,7 +184,7 @@ def main() -> None:
         "I2",
         "wrong secret -> denied",
         code_of(
-            osp.probe_from_environment(env_for(bucket, secret="wrong-secret-ftf0705")),
+            osp.probe_from_environment(env_for(bucket, secret=WRONG_SECRET)),
             f"k-{uuid.uuid4().hex}",
         )
         == "object_store_denied",
@@ -178,7 +193,7 @@ def main() -> None:
         "I3",
         "unknown access key -> denied",
         code_of(
-            osp.probe_from_environment(env_for(bucket, access="nobody-ftf0705")),
+            osp.probe_from_environment(env_for(bucket, access=UNKNOWN_ACCESS)),
             f"k-{uuid.uuid4().hex}",
         )
         == "object_store_denied",
@@ -211,7 +226,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         for tag, env, want in (
             ("I6 good", env_for(bucket), "ok"),
-            ("I6 denied", env_for(bucket, secret="wrong-secret-ftf0705"), "object_store_denied"),
+            ("I6 denied", env_for(bucket, secret=WRONG_SECRET), "object_store_denied"),
             ("I6 missing", env_for(missing), "object_store_bucket_missing"),
         ):
             result = nv.validate_nvidia_environment(
@@ -255,7 +270,7 @@ def main() -> None:
         ]
         for tag, secret, want in (
             ("I7 good", SECRET_KEY, "ok"),
-            ("I7 denied", "wrong-secret-ftf0705-canary", "object_store_denied"),
+            ("I7 denied", WRONG_SECRET, "object_store_denied"),
         ):
             env = {**os.environ, **env_for(bucket, secret=secret), "SOVRA_TRAINING_WORK_DIR": tmp}
             done = subprocess.run(
