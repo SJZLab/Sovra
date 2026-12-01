@@ -131,7 +131,8 @@ def _locked_package(lock_path: Path) -> dict[str, Any]:
     packages = document.get("package")
     if type(packages) is not list:
         raise ComponentLockError("uv.lock has no package table")
-    matches = [p for p in packages if type(p) is dict and p.get("name") == DISTRIBUTION_NAME]
+    # the exact uv.lock (normalized) project name, compared as written
+    matches = [p for p in packages if type(p) is dict and p.get("name") == "inspect-ai"]
     if len(matches) != 1:
         raise ComponentLockError("uv.lock inspect-ai entry count")
     return matches[0]
@@ -173,8 +174,9 @@ def _installed_content_sha256(dist: metadata.Distribution) -> str:
         except OSError as exc:
             raise ComponentLockError("installed file missing") from exc
         algorithm, _, expected = recorded.partition("=")
-        actual = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-        if algorithm != "sha256" or actual != expected:
+        # RECORD stores the urlsafe base64 sha256 without its one `=` of padding
+        actual = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode()
+        if algorithm != "sha256" or actual != expected + "=":
             raise ComponentLockError("installed file differs from RECORD")
     recorded_paths = {path for path, _ in package_rows}
     for file in (site / PACKAGE_PREFIX).rglob("*"):

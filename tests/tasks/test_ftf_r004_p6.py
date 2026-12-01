@@ -157,17 +157,29 @@ class _CallSpy:
 
 @contextmanager
 def _patched(
-    lock_path: Path | None = None, dist: Callable[[], metadata.Distribution] | None = None
+    lock_path: Path | None = None,
+    dist: Callable[[], metadata.Distribution] | None = None,
+    qualified: dict[str, tuple[str, str]] | None = None,
 ) -> Iterator[None]:
-    saved = (lock_mod.UV_LOCK_PATH, lock_mod._installed_distribution)
+    saved = (
+        lock_mod.UV_LOCK_PATH,
+        lock_mod._installed_distribution,
+        lock_mod.QUALIFIED_INSPECT_WHEELS,
+    )
     if lock_path is not None:
         lock_mod.UV_LOCK_PATH = lock_path
     if dist is not None:
         lock_mod._installed_distribution = dist
+    if qualified is not None:
+        lock_mod.QUALIFIED_INSPECT_WHEELS = qualified
     try:
         yield
     finally:
-        lock_mod.UV_LOCK_PATH, lock_mod._installed_distribution = saved
+        (
+            lock_mod.UV_LOCK_PATH,
+            lock_mod._installed_distribution,
+            lock_mod.QUALIFIED_INSPECT_WHEELS,
+        ) = saved
 
 
 def _lock_copy(tmp: Path, edit: Callable[[str], str] | None = None, raw: str | None = None) -> Path:
@@ -346,7 +358,40 @@ def test_bridge_refuses_before_any_adapter_call() -> None:
             Path(str(metadata.distribution("inspect-ai").locate_file(""))) / one_file
         ).read_bytes()
 
+        wheel = wheel_hash.removeprefix("sha256:")
+        version, content = lock_mod.QUALIFIED_INSPECT_WHEELS[wheel]
         cases: list[tuple[str, str, dict[str, Any]]] = [
+            (
+                "a qualified version that differs only by whitespace is not the locked version",
+                "locked version",
+                {"qualified": {wheel: (version + " ", content)}},
+            ),
+            (
+                "an installed version that differs from the qualified one only by whitespace",
+                "installed version",
+                {
+                    "qualified": {wheel: (version + " ", content)},
+                    "lock_path": _lock_copy(
+                        locks,
+                        _inspect_block_edit('version = "0.3.269"', 'version = "0.3.269 "'),
+                    ),
+                },
+            ),
+            (
+                "a qualified content digest that differs only by case is a different digest",
+                "installed content",
+                {"qualified": {wheel: (version, content.upper())}},
+            ),
+            (
+                "a RECORD row whose algorithm is spelled SHA256",
+                "installed file differs from RECORD",
+                {
+                    "dist": _fake_site(
+                        sites,
+                        lambda s: _set_record_hash(s, one_file, "SHA256=" + _b64(init_bytes)),
+                    )
+                },
+            ),
             (
                 "installed version differs from the locked version",
                 "installed version",
@@ -638,6 +683,38 @@ def test_git_environment_is_what_the_child_inherits() -> None:
         "ADV-1",
         f"the same lookup in the pinned environment is allowed, got {got}",
         got == "NO_RAISE",
+    )
+
+
+def test_pinned_git_path_is_matched_exactly() -> None:
+    """The pinned git executable is compared as resolved, not case- or space-folded: a pinned git
+    at a mixed-case path is allowed exactly there."""
+    real = shutil.which("git") or "/usr/bin/git"
+    copy = Path(tempfile.mkdtemp(prefix="P6-Pinned-Git-")) / "git"
+    shutil.copy2(real, copy)
+    path = os.environ.get("PATH", "")
+
+    def lookup(_r: Any) -> None:
+        subprocess.run([str(copy), "rev-parse", "--short", "HEAD"], capture_output=True)
+
+    saved = bridge._PINNED_GIT
+    bridge._PINNED_GIT = os.path.realpath(copy)
+    os.environ["PATH"] = f"{copy.parent}{os.pathsep}{path}"  # Inspect's own lookups use it too
+    try:
+        got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=lookup))[0]
+    finally:
+        bridge._PINNED_GIT = saved
+        os.environ["PATH"] = path
+    check(
+        "ADV-2",
+        f"the pinned git at a mixed-case path runs Inspect's lookup, got {got}",
+        got == "NO_RAISE",
+    )
+    got = _bridge_code(P3._Spy(build_isolated_tool_backend_adapter(), on_invoke=lookup))[0]
+    check(
+        "ADV-2",
+        f"the same copy is refused while it is not the pinned git, got {got}",
+        got == "outbound_call_blocked",
     )
 
 
