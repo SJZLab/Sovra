@@ -52,8 +52,10 @@ Run directly: python3 tests/integration/test_ftf_0906_egress_verification.py
 from __future__ import annotations
 
 import atexit
+import hashlib
 import ipaddress
 import logging
+import os
 import shutil
 import socket
 import ssl
@@ -83,7 +85,9 @@ from packages.security.egress_capture_verification import (  # noqa: E402
     ConnectionLogEntry,
     EgressEvidence,
     EgressPlan,
+    EgressVerificationReport,
     EnforcementObservation,
+    FlowVerdict,
     PacketCaptureObservation,
     PlaintextInspection,
     PlannedFlow,
@@ -99,6 +103,8 @@ from packages.security.outbound_guard import (  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 FAILURES: list[str] = []
+# FTF-0909: the exact bytes each clean-store scan read and whether it found the canary.
+SCANNED: dict[str, tuple[bytes, bool]] = {}
 
 
 def check(criterion_id: str, description: str, condition: bool) -> None:
@@ -411,6 +417,7 @@ def _scan_store_clean(
         f"the {what} ledger's declared coverage is really complete (assert_leak_test_complete)",
         complete,
     )
+    SCANNED[sink] = (data, leaked)
     store = {"trace": "application_log", "error_path": "error_path", "artifact": "artifact"}[sink]
     return PlaintextInspection(store, what, None, True, decrypted=False, canary_found=leaked)
 
@@ -430,6 +437,76 @@ def _guard_flow(
     except OutboundGuardError as exc:
         return None, "allow", f"{type(exc).__name__}: {exc}", "reset"
     return response, "allow", "policy_allowed", "connected"
+
+
+def write_zero_egress_evidence(
+    report: EgressVerificationReport,
+    leak_demo: FlowVerdict,
+    bypass: FlowVerdict,
+    policy_repr: str,
+) -> None:
+    """FTF-0909: when SOVRA_ZERO_EGRESS_EVIDENCE_DIR is set, record this run's real flow
+    verdicts, the bytes each clean-store canary scan read, and the two detected faults."""
+    out_dir = os.environ.get("SOVRA_ZERO_EGRESS_EVIDENCE_DIR")
+    if not out_dir:
+        return
+    from packages.security.zero_egress_qualification_report import write_probe_evidence
+
+    checks: list[dict[str, str]] = []
+    for verdict in report.flow_verdicts:
+        check = {
+            "check_id": f"flow_{verdict.flow_id.lower()}",
+            "kind": "network",
+            "expected": "passed",
+        }
+        if verdict.status == "incomplete":
+            check.update(observed="not_run", reason="incomplete: " + ",".join(verdict.codes))
+        else:
+            check["observed"] = verdict.status
+        checks.append(check)
+    raw: dict[str, bytes] = {}
+    for sink, (data, leaked) in sorted(SCANNED.items()):
+        raw[f"scanned-{sink}.bin"] = data
+        checks.append(
+            {
+                "check_id": f"canary_scan_{sink}",
+                "kind": "canary_scan",
+                "expected": "not_found",
+                "observed": "found" if leaked else "not_found",
+                "scan_ref": f"scanned-{sink}.bin",
+            }
+        )
+    checks.append(
+        {
+            "check_id": "workflow_history_scan",
+            "kind": "canary_scan",
+            "expected": "not_found",
+            "observed": "not_run",
+            "reason": "no Temporal workflow history exists yet",
+        }
+    )
+    for check_id, verdict, code in (
+        ("error_path_leak_detected", leak_demo, "canary_leaked"),
+        ("guard_bypass_detected", bypass, "unauthorized_transfer"),
+    ):
+        detected = verdict.status == "failed" and verdict.codes == (code,)
+        checks.append(
+            {
+                "check_id": check_id,
+                "kind": "fault_detection",
+                "expected": "detected",
+                "observed": "detected" if detected else "missed",
+            }
+        )
+    raw["verify-egress-report.txt"] = repr(report).encode()
+    write_probe_evidence(
+        Path(out_dir),
+        "process_egress_capture",
+        checks,
+        raw,
+        hashlib.sha256(policy_repr.encode()).hexdigest(),
+        subject={"verify_egress_report_sha256": report.report_sha256, "scope": report.scope},
+    )
 
 
 def main() -> None:
@@ -922,6 +999,8 @@ def main() -> None:
         "the verifier catches a real enforcement bypass as failed/unauthorized_transfer",
         bypass_verdict.status == "failed" and bypass_verdict.codes == ("unauthorized_transfer",),
     )
+
+    write_zero_egress_evidence(report, leak_demo_verdict, bypass_verdict, repr(policy))
 
     if FAILURES:
         print(f"FTF-0906 egress-verification integration: {len(FAILURES)} failed")

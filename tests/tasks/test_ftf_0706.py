@@ -44,6 +44,7 @@ from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
 from tokenizers import Tokenizer, models, pre_tokenizers  # noqa: E402
 from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_config_schema as tcs  # noqa: E402
+from workers.training.chat_template_validation import TrainingConversation  # noqa: E402
 from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
 
 from app.artifacts.artifact_schema import TrainableArtifact  # noqa: E402
@@ -83,12 +84,32 @@ def config_json(**over: Any) -> bytes:
     return json.dumps(doc).encode("utf-8")
 
 
+CHAT_TEMPLATE = (
+    "{% for m in messages %}{{ m['role'] }} : {{ m['content'] }}\n{% endfor %}"
+    "{% if add_generation_prompt %}assistant : {% endif %}"
+)
+
+# One canonical (FTF-0506 form) training conversation the mounted split yields.
+TRAINING_CONVERSATION = TrainingConversation(
+    messages=(
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "world"}]},
+    ),
+    tool_schemas={},
+)
+
+
+def training_conversations(_mounted: object) -> list[TrainingConversation]:
+    return [TRAINING_CONVERSATION]
+
+
 def tokenizer_config_json(**over: Any) -> bytes:
     doc: dict[str, Any] = {
         "bos_token": "<s>",
         "eos_token": "</s>",
         "unk_token": "[UNK]",
-        "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
+        # Role-marked: FTF-0707's chat-template preflight runs on every prepared job.
+        "chat_template": CHAT_TEMPLATE,
     }
     doc.update(over)
     return json.dumps(doc).encode("utf-8")
@@ -372,6 +393,7 @@ def run(case: Case, *, root: Path | None = None, config: Any = None) -> Outcome:
             connection=CONNECTION,
             workspace_root=workspace,
             mount_datasets=mount_datasets,
+            training_conversations=training_conversations,
             fetch=case.store.fetch,
         )
     except bal.BaseArtifactLoadError as exc:
@@ -840,6 +862,7 @@ def workspace_suite() -> None:
             connection=CONNECTION,
             workspace_root=root,
             mount_datasets=failing_mount,
+            training_conversations=training_conversations,
             fetch=case.store.fetch,
         )
     except RuntimeError:
@@ -951,6 +974,7 @@ def hardening_suite() -> None:
             connection=CONNECTION,
             workspace_root=root / "w",
             mount_datasets=lambda d: None,
+            training_conversations=training_conversations,
             fetch=case.store.fetch,
         )
         err: Any = None
