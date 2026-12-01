@@ -1135,6 +1135,7 @@ def run_live_matrix(
                     method: str = method,
                     url_for: Any = url_for,
                     subject: str = subject,
+                    template: str = template,
                 ) -> Observed:
                     return send(
                         base_url,
