@@ -597,8 +597,8 @@ def check_preflight_report(
         gradients[name] = norm
     if not gradients:
         raise _preflight_refused("no_adapter_parameter")
-    factors = [".lora_B." in name for name in gradients]
-    if factors.count(True) != factors.count(False):
+    a_factors = sum(".lora_A." in name for name in gradients)
+    if a_factors != sum(".lora_B." in name for name in gradients):
         # every module adapts with one A and one B factor (a missing lora_B is never trained)
         raise _preflight_refused("adapter_factors_unpaired")
     if frozen == 0:
