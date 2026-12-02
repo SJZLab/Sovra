@@ -52,6 +52,27 @@ LEDGER = ROOT / "docs/certifications/ledger.md"
 CI_TEXT = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 IMPORT_ROOTS = (ROOT, ROOT / "apps/api")
 ENTRY_SCAN_DIRS = ("apps", "workers")
+# The import graph is an input of this proof. The gate step that runs this file is chosen from the
+# repository paths this file names (scripts/ci_gate_step.py), so every source directory the graph
+# is built from is named here; check_graph_inputs_named() fails when one is missing. Without this
+# a change that makes an entry point reach a "library-only" control merges with this step skipped
+# and turns main red afterwards (FTF-0804-P3b, 2026-12-02).
+GRAPH_INPUT_DIRS = (
+    "apps/api",
+    "packages/component_contracts",
+    "packages/contracts",
+    "packages/integrations",
+    "packages/litellm_client",
+    "packages/model_catalog",
+    "packages/security",
+    "packages/shared",
+    "packages/storage",
+    "workers/data",
+    "workers/deploy",
+    "workers/evaluation",
+    "workers/training",
+)
+GRAPH_INPUT_FILES = ("packages/__init__.py", "workers/__init__.py")
 MAX_IMPORT_DEPTH = 16
 
 STATUSES = {"certified", "provisional", "merged-unreviewed", "not-built"}
@@ -286,6 +307,31 @@ def all_entry_points() -> list[Path]:
             if is_entry_point(p):
                 out.append(p)
     return out
+
+
+def unnamed_graph_inputs(named: tuple[str, ...]) -> list[str]:
+    """Source files of the import graph that no directory in `named` covers."""
+    return sorted(
+        rel
+        for rel in (p.relative_to(ROOT).as_posix() for p, _ in source_files())
+        if rel not in GRAPH_INPUT_FILES and not any(rel.startswith(d + "/") for d in named)
+    )
+
+
+def check_graph_inputs_named() -> list[str]:
+    """The gate step for this file must run for a change to any file of the import graph."""
+    problems = [f"graph-input-unnamed: {rel}" for rel in unnamed_graph_inputs(GRAPH_INPUT_DIRS)[:5]]
+    sys.path.insert(0, str(ROOT))
+    from scripts import ci_gate_step
+
+    me = Path(__file__).resolve().relative_to(ROOT).as_posix()
+    text = Path(__file__).read_text(encoding="utf-8")
+    changes = [f"{d}/some_module.py" for d in GRAPH_INPUT_DIRS] + list(GRAPH_INPUT_FILES)
+    for changed in changes:
+        run, why = ci_gate_step.decide(me, [changed], text, "")
+        if not run:
+            problems.append(f"graph-input-not-selected: {changed} skips this proof ({why})")
+    return problems
 
 
 # -- the document checks ----------------------------------------------------------------------
@@ -677,6 +723,7 @@ def main() -> int:
     findings = check_document(text, tracker_states())
     for w in _warnings:
         print(f"WARN {w} (page is behind the tracker; update it at the next edit)")
+    findings += check_graph_inputs_named()
     for f in findings:
         print(f"FAIL {f}")
     if findings:
@@ -691,6 +738,12 @@ def main() -> int:
         print(f"FAIL clean page fails against its own synthetic tracker: {baseline[:3]}")
         return 1
     missed = 0
+    # Shown able to fail: with one directory left out, its files are reported as unnamed.
+    dropped = unnamed_graph_inputs(tuple(d for d in GRAPH_INPUT_DIRS if d != "workers/training"))
+    hit = any(rel.startswith("workers/training/") for rel in dropped)
+    verdict = "RED" if hit else "not detected"
+    print(f"{'ok  ' if hit else 'FAIL'} fault 'graph directory not named' -> {verdict}")
+    missed += 0 if hit else 1
     for fault in FAULTS:
         name, mutate, expected = fault[0], fault[1], fault[-1]
         tracker_fault = fault[2] if len(fault) == 4 else None

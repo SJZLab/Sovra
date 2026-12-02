@@ -263,10 +263,15 @@ def build_agent_manifest_router(
                     actor=_actor_from(ctx, request),
                 )
                 body = _serialize(manifest)
-        except (ProjectNotFoundError, SnapshotNotFoundError, TenantContextError) as exc:
+        except (
+            ProjectNotFoundError,
+            SnapshotNotFoundError,
+            # A snapshot of another project's connection answers exactly like a missing one
+            # (FTF-1504-F2): no existence oracle across projects, whoever the principal is.
+            SnapshotProjectMismatchError,
+            TenantContextError,
+        ) as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
-        except SnapshotProjectMismatchError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AgentManifestValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)

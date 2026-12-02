@@ -55,6 +55,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 UV_LOCK_PATH = ROOT / "uv.lock"
+# FTF-1003: the pinned vLLM serving engine has its own uv project and lock, outside the workspace.
+UV_LOCK_PATHS = (UV_LOCK_PATH, ROOT / "workers" / "deploy" / "vllm_engine" / "uv.lock")
 PNPM_LOCK_PATH = ROOT / "pnpm-lock.yaml"
 POLICY_PATH = Path(__file__).resolve().parent / "dependency_scan_policy.yaml"
 
@@ -161,6 +163,12 @@ def parse_uv_lock(path: Path = UV_LOCK_PATH) -> list[PinnedDependency]:
             continue
         deps.append(PinnedDependency(ecosystem="PyPI", name=name, version=version))
     return deps
+
+
+def pinned_python_dependencies(paths: tuple[Path, ...] = UV_LOCK_PATHS) -> list[PinnedDependency]:
+    """Every PyPI dependency pinned in any of the repository's uv locks (the workspace lock and the
+    FTF-1003 vLLM engine lock), each (name, version) once."""
+    return list(dict.fromkeys(dep for path in paths for dep in parse_uv_lock(path)))
 
 
 def parse_pnpm_lock(path: Path = PNPM_LOCK_PATH) -> list[PinnedDependency]:
@@ -416,7 +424,7 @@ def evaluate(
 
 
 def main() -> None:
-    dependencies = [*parse_uv_lock(), *parse_pnpm_lock()]
+    dependencies = [*pinned_python_dependencies(), *parse_pnpm_lock()]
     exceptions = load_policy_exceptions()
     vulns_by_dependency: dict[PinnedDependency, list[dict[str, Any]]] = {}
     for dep in dependencies:
