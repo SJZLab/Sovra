@@ -1022,7 +1022,7 @@ def run_0808(owner: Any) -> None:
         len(alerts) == 1
         and alerts[0].get("provider") == "byoc_kubernetes"
         and alerts[0].get("lease_id") == lease
-        and alerts[0].get("pending_charges_open") is True
+        and alerts[0].get("code") == "attempts_exhausted"
         and NS not in json.dumps(alerts)
         and name not in json.dumps(alerts),
         alerts,

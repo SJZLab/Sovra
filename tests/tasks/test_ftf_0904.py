@@ -2089,10 +2089,6 @@ def _valid_event_fields(kind: str) -> dict[str, object]:
             out[name] = spec.enum[0]
         elif spec.kind == "timestamp":
             out[name] = datetime.now(UTC)
-        elif spec.kind == "count":
-            out[name] = 1
-        elif spec.kind == "bool":
-            out[name] = True
         else:
             raise AssertionError(f"unhandled required kind {spec.kind}")
     return out

@@ -764,7 +764,6 @@ class _AlertEvents:
                     "provider": alert.provider,
                     "code": alert.code,
                     "attempts": alert.attempts,
-                    "pending_charges_open": True,
                 },
             )
         )

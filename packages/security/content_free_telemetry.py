@@ -77,8 +77,9 @@ __all__ = [
 
 EVENT_KINDS: tuple[str, ...] = ("workflow", "log", "span", "reconciliation_alert")
 
-# FTF-0808-P2: the alert a verified termination raises when a resource could not be shown gone.
-# Closed sets only: the provider and FTF-0808's reconciliation codes (no provider text).
+# FTF-0808-P2: the alert a verified termination raises when a resource could not be shown gone
+# (the resource's pending charge is open by definition). Closed sets only: the provider and
+# FTF-0808's reconciliation codes (no provider text).
 COMPUTE_PROVIDERS: tuple[str, ...] = ("local_nvidia", "byoc_kubernetes")
 RECONCILIATION_ALERT_CODES: tuple[str, ...] = (
     "attempts_exhausted",
@@ -291,8 +292,7 @@ _RECONCILIATION_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
         "request_id": _FieldSpec("id", required=True),
         "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
         "code": _FieldSpec("enum", required=True, enum=RECONCILIATION_ALERT_CODES),
-        "attempts": _FieldSpec("count", required=True),
-        "pending_charges_open": _FieldSpec("bool", required=True),
+        "attempts": _FieldSpec("count"),
     }
 )
 

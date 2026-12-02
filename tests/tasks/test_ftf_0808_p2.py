@@ -782,7 +782,6 @@ def alert_fields(**over: Any) -> dict[str, Any]:
         "provider": "local_nvidia",
         "code": "attempts_exhausted",
         "attempts": 3,
-        "pending_charges_open": True,
     }
     base.update(over)
     return base
@@ -800,10 +799,11 @@ def section_d() -> None:
     schema = cft.EVENT_SCHEMAS["reconciliation_alert"]
     check(
         "D1",
-        "a closed kind with exactly these fields, all required",
+        "a closed kind with exactly these fields, all required but the attempt count",
         "reconciliation_alert" in cft.EVENT_KINDS
         and set(schema) == set(alert_fields())
-        and all(spec.required for spec in schema.values()),
+        and {n for n, spec in schema.items() if not spec.required} == {"attempts"}
+        and schema["attempts"].kind == "count",
     )
     check("D2", "a well-formed alert is accepted", accepted(alert_fields()))
     for code in vt.RECONCILIATION_CODES:
@@ -824,7 +824,8 @@ def section_d() -> None:
         "another provider": alert_fields(provider="aws"),
         "negative attempts": alert_fields(attempts=-1),
         "text attempts": alert_fields(attempts="3"),
-        "charge as int": alert_fields(pending_charges_open=1),
+        "an open-charge field": {**alert_fields(), "pending_charges_open": True},
+        "float attempts": alert_fields(attempts=1.0),
         "namespace field": {**alert_fields(), "namespace": "sovra-jobs"},
         "job name field": {**alert_fields(), "job_name": "sovra-job-x"},
         "holder field": {**alert_fields(), "holder_ref": "holder-1"},
@@ -835,7 +836,11 @@ def section_d() -> None:
     for field in alert_fields():
         partial = alert_fields()
         del partial[field]
-        check("D6", f"refused without {field}", not accepted(partial))
+        check(
+            "D6",
+            f"without {field}: {'accepted' if field == 'attempts' else 'refused'}",
+            accepted(partial) is (field == "attempts"),
+        )
 
 
 # --- E: the local CLI ---------------------------------------------------------------------------
@@ -1054,7 +1059,6 @@ def section_e() -> None:
                     "provider": "local_nvidia",
                     "code": "attempts_exhausted",
                     "attempts": vt.DEFAULT_MAX_ATTEMPTS,
-                    "pending_charges_open": True,
                 }
                 and str(got[0].get("request_id", "")).startswith("terminate-"),
             )
