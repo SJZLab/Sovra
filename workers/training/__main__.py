@@ -1235,6 +1235,8 @@ def _reap(
     port: vt.ProviderPort,
     scope: str,
     project_id: str | None,
+    *,
+    local: bool,
 ) -> wh.ReapReport | HeartbeatRefusal:
     attempts, deadline = _limits(args)
     org = _canonical_uuid(args.organization_id)
@@ -1242,7 +1244,6 @@ def _reap(
     if store is None:
         return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
     records = RECONCILIATION_STORE(environ, org, scope)
-    local = provider_name == "local_nvidia"
 
     def terminate(stopped: Any) -> vt.TerminationResult:
         request = vt.TerminationRequest(
@@ -1266,7 +1267,7 @@ def _lease_reap(
     provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
 ) -> wh.ReapReport | HeartbeatRefusal:
     port = vt.adapt_local_nvidia_provider(provider)
-    return _reap(args, environ, "local_nvidia", port, _local_scope(), None)
+    return _reap(args, environ, "local_nvidia", port, _local_scope(), None, local=True)
 
 
 def _byoc_reap(
@@ -1274,7 +1275,8 @@ def _byoc_reap(
 ) -> wh.ReapReport | HeartbeatRefusal:
     _canonical_uuid(args.project_id)
     port = vt.adapt_byoc_provider(provider)
-    return _reap(args, environ, "byoc_kubernetes", port, _byoc_scope_digest(args), args.project_id)
+    scope = _byoc_scope_digest(args)
+    return _reap(args, environ, "byoc_kubernetes", port, scope, args.project_id, local=False)
 
 
 def _heartbeat_command(
@@ -1286,8 +1288,8 @@ def _heartbeat_command(
     try:
         org = _canonical_uuid(args.organization_id)
         provider: LocalNvidiaProvider | BYOCKubernetesProvider
-        if args.command == "device-lease":
-            run: Callable[..., Any] = args.lease_run
+        run: Callable[..., Any] | None = getattr(args, "lease_run", None)
+        if run is not None:
             provider = LocalNvidiaProvider(
                 approved_paths=ApprovedLocalPaths.from_environment(environ),
                 work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
@@ -1299,6 +1301,7 @@ def _heartbeat_command(
             )
         else:
             run = args.byoc_run
+            assert run is not None
             provider = BYOCKubernetesProvider(
                 kubectl=KUBECTL_FACTORY(args.context),
                 organization_id=args.organization_id,

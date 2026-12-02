@@ -77,6 +77,7 @@ DEFAULT_EXPIRY_SECONDS: Final = 90
 INTERVAL_BOUNDS: Final = (5, 300)
 EXPIRY_BOUNDS: Final = (10, 1800)
 _RESOURCE: Final = "compute_lease_heartbeat"
+_LIVE: Final = (ACTIVE,)
 _REQUEST_ID: Final = re.compile(r"[\x21-\x7e]{1,128}")
 _TRIGGER_CODE: Final = re.compile(r"lease_heartbeat_([a-z_]+)")
 _TRIGGER_CODES: Final = frozenset(
@@ -321,7 +322,7 @@ def _locked_row(
 
 
 def _check_lease(lease: ComputeDeviceLease, beat: LeaseHeartbeat) -> None:
-    if lease.state != ACTIVE:
+    if lease.state not in _LIVE:
         raise _fail("lease_not_active")
     if (lease.provider, lease.holder_ref, lease.fencing_epoch) != (
         beat.provider,
@@ -463,7 +464,7 @@ def expired_leases(
         .where(
             LeaseHeartbeatRow.organization_id == context.organization_id,
             ComputeDeviceLease.organization_id == context.organization_id,
-            ComputeDeviceLease.state == ACTIVE,
+            ComputeDeviceLease.state.in_(_LIVE),
             LeaseHeartbeatRow.provider == provider,
             or_(
                 LeaseHeartbeatRow.reaped_at.is_not(None),
@@ -487,7 +488,7 @@ def unbeaten_leases(
         .where(
             ComputeDeviceLease.organization_id == context.organization_id,
             ComputeDeviceLease.provider == provider,
-            ComputeDeviceLease.state == ACTIVE,
+            ComputeDeviceLease.state.in_(_LIVE),
             LeaseHeartbeatRow.lease_id.is_(None),
             ComputeDeviceLease.acquired_at
             + func.make_interval(0, 0, 0, 0, 0, 0, settings.expiry_seconds)
