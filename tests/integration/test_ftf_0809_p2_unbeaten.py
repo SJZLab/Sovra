@@ -543,6 +543,43 @@ def main() -> None:
         and records[0]["project_id"] == "unbound"
         and records[0]["pending_charges_open"] is False,
     )
+    # Two organizations in one run (review round 1): each is swept with ITS OWN claim, lease
+    # and record stores. Listed B first, so a store bound to the first organization would miss
+    # A's lease (or write A's record under B, which row-level security refuses).
+    second_a = acquire(leases_a, "holder-a2", 6)
+    age(second_a.lease_id, 3600)
+    rc, lines, events = cli(
+        "--organization-id", str(org_b), "--organization-id", str(org_a), "--max-attempts", "1"
+    )
+    swept = {
+        o.get("organization_id"): {
+            f["lease_id"]: f["classification"] for f in o.get("findings", [])
+        }
+        for o in (lines[0].get("organizations") or [] if lines else [])
+    }
+    owners = {
+        r["lease_id"]: (str(r["organization_id"]), r["state"])
+        for r in env.rows(
+            "SELECT lease_id, organization_id, state FROM compute_reconciliation_records "
+            "WHERE lease_id IN (:a, :b)",
+            a=second_a.lease_id,
+            b=other.lease_id,
+        )
+    }
+    check(
+        f"two organizations in one CLI run: each never-beaten lease cleared under its own "
+        f"organization, each record written in its own tenant ({rc} {swept} {owners})",
+        rc == 0
+        and swept.get(str(org_a)) == {second_a.lease_id: "unbeaten_cleared"}
+        and swept.get(str(org_b)) == {other.lease_id: "unbeaten_cleared"}
+        and lease_state(second_a.lease_id) == "released"
+        and lease_state(other.lease_id) == "released"
+        and owners
+        == {
+            second_a.lease_id: (str(org_a), "CLEARED"),
+            other.lease_id: (str(org_b), "CLEARED"),
+        },
+    )
     rc, lines, events = cli(environ={**cli_env, "SOVRA_SWEEP_ORGANIZATIONS": ""})
     check(
         "no organization configured: exit 3, BLOCKED, one organizations_not_configured alert",
