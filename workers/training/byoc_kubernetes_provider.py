@@ -1067,6 +1067,14 @@ _CREDENTIAL_MARKERS: tuple[str, ...] = (
     "Error from server (Forbidden):",
     "error: You must be logged in to the server",
 )
+# Anywhere in a line: a kubeconfig credential plugin (exec) or token refresh that failed, or the
+# API server asking for credentials. The cause is authentication, never reachability.
+_CREDENTIAL_FRAGMENTS: tuple[str, ...] = (
+    "getting credentials: exec",
+    "the server has asked for the client to provide credentials",
+    "failed to refresh token",
+    "cannot fetch token",
+)
 
 
 @dataclass(frozen=True)
@@ -1089,7 +1097,9 @@ def _sweep_read(kubectl: Kubectl, args: Sequence[str]) -> dict:
     result = kubectl([*args, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS)
     if result.returncode != 0:
         lines = (result.stderr or "").splitlines()
-        if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines):
+        if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines) or any(
+            fragment in line for line in lines for fragment in _CREDENTIAL_FRAGMENTS
+        ):
             raise _ClusterForbidden(_first_line(result))
         raise _ClusterUnreadable(_first_line(result))
     try:

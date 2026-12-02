@@ -10097,7 +10097,13 @@ FTF-0809:
     Lost credentials, unreadable clusters or stores, unbound or conflicting namespaces and leases of
     an unknown scope alert (closed sweeper_alert event). Coverage limit: a lease whose namespace no
     longer exists in any configured cluster is only reported (lease_scope_unknown), never cleared.
-    Live caller: `python -m workers.training byoc-kubernetes sweep --context ...` (--every 60).
+    Live caller: `python -m workers.training byoc-kubernetes sweep --context ... --bind
+    CONTEXT=ORG[,ORG]` (--passes N --every 60; stale-lease clearing needs a long-lived run,
+    --passes 1 is report-only). P2a (certifier advisory): the deployment binds each kube context
+    to its organizations; an unbound context is BLOCKED (context_not_bound), a namespace naming an
+    organization not bound to its context never reaches that organization's stores
+    (scope_org_not_bound); an unsigned Job claiming an active lease alerts; failed exec-plugin or
+    token-refresh credentials alert credentials_lost.
     local_nvidia waits for FTF-0802's heartbeat (P2). Proven by tests/tasks/test_ftf_0809.py and on
     kind + Postgres (test_ftf_0809_sweeper.py, byoc-kubernetes-integration). Not self-certified
     (Law 4).

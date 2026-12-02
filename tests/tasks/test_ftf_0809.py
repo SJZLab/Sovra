@@ -816,8 +816,20 @@ def cluster_world() -> World:
     return World(k, with_list_active(t4.leases_of(k)), MemStore(), Alerts(), Alerts(), [])
 
 
-def run_sweep_cli(k, *extra, store=None, leases="same", env=None, contexts=("kind-x",)):
-    worker.KUBECTL_FACTORY = lambda context: k
+BOTH_ORGS = f"{t4.ORG},{t4.OTHER_ORG}"
+
+
+def run_sweep_cli(
+    k,
+    *extra,
+    store=None,
+    leases="same",
+    env=None,
+    contexts=("kind-x",),
+    bind=BOTH_ORGS,
+    by_context=None,
+):
+    worker.KUBECTL_FACTORY = (lambda context: k) if by_context is None else by_context.__getitem__
     worker.BYOC_CONTROLS = t4.Controls()
     worker.BYOC_JOB_LEASES = (
         (lambda environ, org: with_list_active(t4.leases_of(k))) if leases == "same" else leases
@@ -840,6 +852,8 @@ def run_sweep_cli(k, *extra, store=None, leases="same", env=None, contexts=("kin
     worker.VERIFIED_SLEEP = _no_sleep
     out, err = io.StringIO(), io.StringIO()
     flags = [a for c in contexts for a in ("--context", c)]
+    if bind is not None:
+        flags += [a for c in contexts for a in ("--bind", f"{c}={bind}")]
     argv = ["byoc-kubernetes", "sweep", *flags, *extra]
     with redirect_stdout(out), redirect_stderr(err):
         rc = worker.main(argv, env=env or {})
@@ -1013,7 +1027,12 @@ def section_e() -> None:
         w = cluster_world()
         job(w)
         rc, lines, *_ = run_sweep_cli(
-            w.k, contexts=(), env={worker.SWEEP_CONTEXTS_ENV: " kind-x , "}
+            w.k,
+            contexts=(),
+            env={
+                worker.SWEEP_CONTEXTS_ENV: " kind-x , ",
+                worker.SWEEP_BINDINGS_ENV: f" kind-x={t4.ORG} ; ",
+            },
         )
         check(
             "E10b",
@@ -1059,8 +1078,9 @@ def section_e() -> None:
 
 
 class Target:
-    def __init__(self, k, key=t4.IDENTITY_KEY) -> None:
+    def __init__(self, k, key=t4.IDENTITY_KEY, orgs=(t4.ORG, t4.OTHER_ORG)) -> None:
         self.k, self.key = k, key
+        self.organizations = frozenset(orgs)
 
     def discover(self):
         return bk.discover_sweep_scopes(self.k)
@@ -2122,6 +2142,7 @@ def section_j(sweeper=None) -> list[bool]:
             "alerts",
             "alerts_undelivered",
             "unknown_scope_leases",
+            "unbound_org_scopes",
         }
         and set(result.to_dict()["scopes"][0])
         >= {"cluster", "organization_id", "project_id", "scope_digest", "counts"}
@@ -2241,6 +2262,8 @@ def section_k() -> None:
     )
 
     class Fixed:
+        organizations = frozenset((t4.ORG,))
+
         def __init__(self, found) -> None:
             self.found = found
 
@@ -2375,6 +2398,328 @@ def section_l() -> None:
             setattr(worker, name, value)
 
 
+# --- O: the deployment binds each kube context to its organizations (Control-plane ruling) ------
+
+
+def _sweep_help() -> str:
+    import argparse
+
+    def sub(parser: argparse.ArgumentParser, name: str):
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction) and name in action.choices:
+                return action, action.choices[name]
+        raise AssertionError(name)
+
+    _, byoc = sub(worker._parser(), "byoc-kubernetes")
+    action, _ = sub(byoc, "sweep")
+    return next(c.help for c in action._choices_actions if c.dest == "sweep") or ""
+
+
+def attacker() -> ClusterK8s:
+    """Another tenant's cluster (or a proxy) that answers exactly like the victim's: the same
+    kube-system UID and a namespace of the same name labelled with the victim's organization and
+    project, but no Job. Labels and the UID are data the customer controls."""
+    return ClusterK8s()
+
+
+def two_passes(w: World, *targets):
+    first = clusters(w, *targets)
+    return first, clusters(w, *targets, absent=first.absent)
+
+
+def section_o() -> None:
+    # O1: the certifier's attack. The victim (t4.ORG) runs its Job in its own cluster; a context
+    # bound only to OTHER_ORG reports the victim's UID and a namespace labelled as the victim.
+    w = cluster_world()
+    mine = job(w)
+    first, second = two_passes(
+        w, Target(w.k, orgs=(t4.ORG,)), Target(attacker(), orgs=(t4.OTHER_ORG,))
+    )
+    check(
+        "O1",
+        "a context not bound to the victim's organization never reaches its stores: after two "
+        "passes the victim's running lease is active, no record is written, the scope is counted "
+        "and alerted scope_org_not_bound, and only the victim's own scope was visited",
+        w.leases.rows[mine.lease_record_id].state == "active"
+        and not w.store.rows
+        and mine.job_name in w.k.jobs
+        and (first.unbound_org_scopes, second.unbound_org_scopes) == (1, 1)
+        and first.alerts.count("scope_org_not_bound") == 1
+        and [(s.cluster, classes(s.result)) for s in second.scopes] == [(0, ["in_use"])]
+        and second.needs_attention
+        and second.to_dict()["unbound_org_scopes"] == 1
+        and all(
+            (a.organization_id, a.project_id, a.lease_id) == (None, None, None)
+            for a in w.alerts.raised
+            if a.code == "scope_org_not_bound"
+        ),
+    )
+    # O2: the same attack with the victim's organization bound to the hostile context (the check
+    # removed): the victim's running lease IS released. The proof above can fail.
+    w = cluster_world()
+    mine = job(w)
+    first, second = two_passes(
+        w, Target(w.k, orgs=(t4.ORG,)), Target(attacker(), orgs=(t4.OTHER_ORG, t4.ORG))
+    )
+    check(
+        "O2",
+        "positive control: bound to the victim, the hostile context releases its running lease "
+        "(the attack is real; O1 is the binding check)",
+        w.leases.rows[mine.lease_record_id].state == "released"
+        and "stale_lease_cleared" in [c for s in second.scopes for c in classes(s.result)],
+    )
+    # O3: a context bound to no organization is BLOCKED before anything is read from it.
+    for orgs, why in (
+        (frozenset(), "an empty binding"),
+        ({t4.ORG}, "a binding that is not a frozenset"),
+        (None, "no binding attribute"),
+    ):
+        w = cluster_world()
+        job(w)
+        target = Target(w.k)
+        if orgs is None:
+            del target.organizations
+        else:
+            target.organizations = orgs
+        w.k.calls.clear()
+        result = clusters(w, target)
+        check(
+            "O3",
+            f"{why}: the cluster is BLOCKED with context_not_bound, nothing is read from it",
+            (result.blocked_clusters, result.alerts, result.scopes)
+            == (1, ("context_not_bound",), ())
+            and not w.k.calls
+            and result.needs_attention,
+        )
+    # O4: one bound and one unbound context: the bound one is still swept.
+    w = cluster_world()
+    job(w)
+    unbound = Target(attacker(), orgs=())
+    result = clusters(w, unbound, Target(w.k, orgs=(t4.ORG,)))
+    check(
+        "O4",
+        "an unbound context does not stop a bound one: one cluster BLOCKED, the other swept",
+        result.blocked_clusters == 1
+        and [(s.cluster, classes(s.result)) for s in result.scopes] == [(1, ["in_use"])]
+        and not unbound.k.calls,
+    )
+
+    saved = {n: getattr(worker, n) for n in CLI_SAVED}
+    try:
+        # O5: the attack end to end through the CLI's deployment configuration.
+        w = cluster_world()
+        mine = job(w)
+        hostile = attacker()
+        rc, lines, events, *_ = run_sweep_cli(
+            w.k,
+            "--passes",
+            "2",
+            "--every",
+            "10",
+            "--bind",
+            f"victim={t4.ORG}",
+            "--bind",
+            f"hostile={t4.OTHER_ORG}",
+            contexts=("victim", "hostile"),
+            bind=None,
+            by_context={"victim": w.k, "hostile": hostile},
+        )
+        check(
+            "O5",
+            f"the CLI: --bind keeps the hostile context away from the victim; exit 3, the lease "
+            f"active, scope_org_not_bound alerted on both passes ({rc})",
+            rc == 3
+            and w.leases.rows[mine.lease_record_id].state == "active"
+            and [line["unbound_org_scopes"] for line in lines[:2]] == [1, 1]
+            and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
+            == ["scope_org_not_bound", "scope_org_not_bound"],
+        )
+        w = cluster_world()
+        mine = job(w)
+        rc, lines, *_ = run_sweep_cli(
+            w.k,
+            "--passes",
+            "2",
+            "--every",
+            "10",
+            "--bind",
+            f"victim={t4.ORG}",
+            "--bind",
+            f"hostile={t4.OTHER_ORG},{t4.ORG}",
+            contexts=("victim", "hostile"),
+            bind=None,
+            by_context={"victim": w.k, "hostile": attacker()},
+        )
+        check(
+            "O5b",
+            "positive control through the CLI: a hostile context bound to the victim releases it",
+            w.leases.rows[mine.lease_record_id].state == "released",
+        )
+        # O6: a configured context with no binding.
+        w = cluster_world()
+        job(w)
+        w.k.calls.clear()
+        rc, lines, events, *_ = run_sweep_cli(w.k, bind=None)
+        check(
+            "O6",
+            "a configured context with no binding: exit 3, BLOCKED, context_not_bound, nothing read",
+            rc == 3
+            and lines[0]["status"] == "BLOCKED"
+            and lines[0]["blocked_clusters"] == 1
+            and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
+            == ["context_not_bound"]
+            and not w.k.calls,
+        )
+        # O7: the binding configuration is checked exactly.
+        for flags, why in (
+            (("--bind", f"other={t4.ORG}"), "a binding of an unconfigured context"),
+            (("--bind", t4.ORG), "a binding with no '='"),
+            (
+                ("--bind", f"kind-x={t4.ORG}", "--bind", f"kind-x={t4.OTHER_ORG}"),
+                "a context bound twice",
+            ),
+            (("--bind", "kind-x=not-a-uuid"), "a malformed organization id"),
+            (("--bind", f"kind-x={t4.ORG.replace('-', '')}"), "a non-canonical organization id"),
+            (("--bind", f"kind-x={t4.ORG},{t4.ORG}"), "an organization bound twice"),
+            (("--bind", "kind-x="), "an empty organization list"),
+        ):
+            rc, lines, *_ = run_sweep_cli(ClusterK8s(), *flags, bind=None)
+            check("O7", f"{why} is a usage error", rc == 2 and not lines)
+        w = cluster_world()
+        job(w)
+        rc, lines, *_ = run_sweep_cli(
+            w.k, bind=None, env={worker.SWEEP_BINDINGS_ENV: f"kind-x={t4.OTHER_ORG};"}
+        )
+        check(
+            "O8",
+            "SOVRA_SWEEP_BINDINGS binds when no --bind is given (here: not the scope's org)",
+            rc == 3 and lines[0]["unbound_org_scopes"] == 1 and not lines[0]["scopes"],
+        )
+        w = cluster_world()
+        job(w)
+        rc, lines, *_ = run_sweep_cli(
+            w.k,
+            "--bind",
+            f"kind-x={t4.OTHER_ORG},{t4.ORG}",
+            bind=None,
+            env={worker.SWEEP_BINDINGS_ENV: f"kind-x={t4.OTHER_ORG}"},
+        )
+        check(
+            "O8b",
+            "--bind wins over SOVRA_SWEEP_BINDINGS, and a context may serve several organizations",
+            rc == 0 and scope_counts(lines[0])["in_use"] == 1,
+        )
+        # O9: stale-lease clearing needs a long-lived run.
+        w = cluster_world()
+        mine = job(w)
+        gone(w, mine)
+        rc, lines, *_ = run_sweep_cli(w.k)
+        rc2, lines2, *_ = run_sweep_cli(w.k, "--passes", "2", "--every", "10")
+        check(
+            "O9",
+            "--passes 1 says stale leases are report-only; a run of two or more passes clears them",
+            lines[-1]["stale_leases"] == "report_only"
+            and lines2[-1]["stale_leases"] == "cleared_when_absent_twice"
+            and w.leases.rows[mine.lease_record_id].state == "released",
+        )
+        check(
+            "O9b",
+            "the sweep help says stale-lease clearing needs a long-lived run and that --passes 1 "
+            "is report-only",
+            all(
+                phrase in " ".join(_sweep_help().split())
+                for phrase in (
+                    "absent on two consecutive passes of one run",
+                    "run long-lived (--passes N --every SECONDS)",
+                    "with --passes 1 stale leases are report-only",
+                    "whose organization is bound to its context",
+                )
+            ),
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+    # O10: an unsigned Job carrying an active lease's label keeps it from release, never silently.
+    w = cluster_world()
+    mine = job(w)
+    fake = json.loads(json.dumps(job_named(w, mine)))
+    gone(w, mine)
+    fake["metadata"]["name"] = "sovra-job-lookalike00000"
+    fake["metadata"]["annotations"].pop(bk.IDENTITY_ANNOTATION)
+    w.k.jobs[fake["metadata"]["name"]] = fake
+    first, second = two_passes(w, Target(w.k))
+    raised = [(a.code, a.lease_id) for a in w.alerts.raised]
+    check(
+        "O10",
+        "an unsigned Job with an active lease's label: the lease is skipped on both passes (not "
+        "released), and each pass alerts unsigned_job_claims_lease with that lease",
+        w.leases.rows[mine.lease_record_id].state == "active"
+        and classes(second.scopes[0].result) == ["unowned"]
+        and raised.count(("unsigned_job_claims_lease", mine.lease_id)) == 2
+        and not deletes(w),
+    )
+    w = cluster_world()
+    mine = job(w)
+    clusters(w)
+    check(
+        "O10b",
+        "a signed Job of the lease alone raises no unsigned_job_claims_lease",
+        "unsigned_job_claims_lease" not in [a.code for a in w.alerts.raised],
+    )
+
+    # O11: a credential plugin or token refresh that failed is lost credentials, not reachability.
+    for stderr, alerted in (
+        (
+            "E1202 memcache.go:265] couldn't get current server API group list\n"
+            "Unable to connect to the server: getting credentials: exec: executable aws failed "
+            "with exit code 255",
+            "credentials_lost",
+        ),
+        ("error: the server has asked for the client to provide credentials", "credentials_lost"),
+        (
+            "Unable to connect to the server: failed to refresh token: invalid_grant",
+            "credentials_lost",
+        ),
+        (
+            "Unable to connect to the server: oauth2: cannot fetch token: 400 Bad Request",
+            "credentials_lost",
+        ),
+        (
+            "Unable to connect to the server: dial tcp 10.0.0.1:443: connect: connection refused",
+            "cluster_unreachable",
+        ),
+    ):
+        w = cluster_world()
+        job(w)
+        w.k.fail["namespaces"] = t4.R(1, "", stderr)
+        result = clusters(w)
+        check(
+            "O11",
+            f"discovery failing with {stderr.splitlines()[-1][:48]!r} alerts {alerted}",
+            (result.blocked_clusters, result.alerts) == (1, (alerted,)),
+        )
+    w = cluster_world()
+    job(w)
+    w.k.fail["jobs"] = t4.R(
+        1, "", "Unable to connect to the server: getting credentials: exec: plugin"
+    )
+    found = bk.discover_sweep_scopes(w.k)
+    check(
+        "O11b",
+        "the scope's own inventory read maps a failed credential plugin to cluster_permission_denied",
+        getattr(t4.provider(w.k).sweep_inventory_now(), "code", None) == "cluster_permission_denied"
+        and isinstance(found, bk.SweepDiscovery),
+    )
+    check(
+        "O12",
+        "the three new alert codes are closed codes of the sweeper and the telemetry kind",
+        {"context_not_bound", "scope_org_not_bound", "unsigned_job_claims_lease"}
+        <= set(sw.ALERT_CODES)
+        and cft.SWEEPER_ALERT_CODES == sw.ALERT_CODES,
+    )
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -2389,6 +2734,7 @@ def main() -> None:
         section_j,
         section_k,
         section_l,
+        section_o,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
