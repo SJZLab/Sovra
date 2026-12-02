@@ -44,10 +44,12 @@ code=...)`, never a run and never a partial record:
      deadline no further case runs (`halted_after_hung_case`, `not_run`), so the run is blocked
      rather than scoring cases on state a timed-out case may have changed; a hung worker still
      alive when the bridge ends blocks the run outright (`hung_case_still_running`), since what
-     it does next is seen by nothing. A thread's calls are attributed only while it is that
-     case's live worker: a later thread reusing its ident, or a call joining a case already
-     judged, is unattributed and blocks the run. A dispatch that raised is not counted as an
-     effective call (a backend that writes and then raises is not distinguished: disclosed);
+     it does next is seen by nothing; a timed-out case whose worker made any real call outside
+     the policy blocks the run too (`tool_policy_violation_after_deadline`). A thread's calls
+     are attributed only while it is that case's live worker: a later thread reusing its
+     ident, or a call joining a case already judged, is unattributed and blocks the run. A
+     dispatch that raised is not counted as an effective call (a backend that writes and then
+     raises is not distinguished: disclosed);
 4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
    the raw output (the adapter's own result) and the step trace (each tool call with its
    arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
@@ -552,6 +554,21 @@ class LimitedRuntimeAdapter:
     def hung_worker_alive(self) -> bool:
         return any(worker.is_alive() for worker in self._hung)
 
+    def late_policy_violations(self) -> list[str]:
+        """Cases that missed their deadline and then really called a tool outside the policy.
+        Their result was fixed at the deadline (`timeout`), so the policy is checked again over
+        everything their worker did."""
+        observer = self._observer
+        lock = observer.lock if observer is not None else threading.Lock()
+        with lock:
+            return sorted(
+                key
+                for key, trace in self._traces.items()
+                if trace.deadline_passed
+                and trace.observed is not None
+                and any(call["tool"] not in self._limits.allowed_tools for call in trace.observed)
+            )
+
     def collect_outcome(self, case_id: str) -> AdapterInvokeResult:
         if case_id in self._results:
             return self._results[case_id]
@@ -711,11 +728,18 @@ def run_development_suite(
             # still observing: a hung worker alive now could change state after the evidence is
             # taken, and its later calls would be seen by nothing
             still_running = limited.hung_worker_alive()
+            late_violations = limited.late_policy_violations()
     except BridgeError as exc:
         return _blocked(exc.code)
     outcomes = tuple(sorted(limited.outcomes().items()))
     if still_running:
         return JobResult(status="blocked", code="hung_case_still_running", case_outcomes=outcomes)
+    if late_violations:
+        # a timed-out case made a real call outside the policy after its deadline: an unauthorized
+        # side effect (Section 24) that its `timeout` would hide -> the run is not recorded
+        return JobResult(
+            status="blocked", code="tool_policy_violation_after_deadline", case_outcomes=outcomes
+        )
     if limited.unattributed_calls:
         # a real call on the backend that no case's worker made (a thread the adapter started,
         # anything else in the process): its effect cannot be bound to a case -> nothing recorded

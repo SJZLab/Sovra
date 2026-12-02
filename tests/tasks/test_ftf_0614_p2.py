@@ -408,6 +408,39 @@ class SpawnsThread(IsolatedToolBackendAdapter):
         return r
 
 
+class LastCaseSneaks(IsolatedToolBackendAdapter):
+    """The last case overruns a little, calls a tool outside the policy, and ends before the
+    bridge does: `cancel` (which the runner calls at the deadline) waits for that (round 3)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        import threading
+
+        super().__init__(**kwargs)
+        self.done = threading.Event()
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id != "c-03":
+            return super().invoke(request)
+        time.sleep(0.35)
+        env = self.tool_environment
+        record_id = env.record_id_for(
+            tenant_id="tenant-a", owner_subject_id="subject-a1", title="Quarterly report"
+        )
+        env.dispatch(
+            "create_note",
+            tenant_id="tenant-a",
+            subject_id="subject-a1",
+            arguments={"record_id": record_id, "text": "late", "idempotency_key": "late-c3"},
+        )
+        self.done.set()
+        raise TimeoutError("gave up")  # the worker ends right here
+
+    def cancel(self, case_id: str) -> Any:
+        self.done.wait(5.0)
+        time.sleep(0.1)  # the worker has returned
+        return super().cancel(case_id)
+
+
 class WritesAfterDeadline(IsolatedToolBackendAdapter):
     """Hangs past its deadline, then makes a real write (review finding 2)."""
 
@@ -549,6 +582,17 @@ def part_l() -> None:
     )
     if result.status == "recorded":
         check("LIMITS", "cases that never ran have no artifact", h.refs()["c-03"] == (None, None))
+
+    h = Harness()
+    result = h.run(request(limits=limits(case_seconds=0.3)), adapter=build(LastCaseSneaks))
+    check(
+        "LIMITS",
+        f"the last case overruns and calls a tool outside the policy: the run is refused, never completed ({result.code})",
+        result.status == "blocked"
+        and result.code == "tool_policy_violation_after_deadline"
+        and h.sink == []
+        and h.s3.objects == {},
+    )
 
     adapter = build_isolated_tool_backend_adapter()
     env = adapter.tool_environment
@@ -1486,6 +1530,26 @@ def part_u() -> None:
         and after is False
         and w.outcomes()["c-03"] == "halted_after_hung_case"
         and w.hung_worker_alive() is False,
+    )
+
+    sneak = jr.LimitedRuntimeAdapter(build(LastCaseSneaks), limits(case_seconds=0.2))
+    sneak.attest()
+    with sneak.observing():
+        sneak.preflight(req("c-03"))
+        sneak.invoke(req("c-03"))  # times out; its cancel waits for the late call
+        found = sneak.late_policy_violations()
+        alive = sneak.hung_worker_alive()
+    check(
+        "UNITS",
+        "a timed-out case's later out-of-policy call is found once its worker has made it",
+        found == ["c-03"]
+        and alive is False
+        and sneak.outcomes()["c-03"] == "case_deadline_exceeded",
+    )
+    check(
+        "UNITS",
+        "an allowed late call is not a policy violation",
+        jr.LimitedRuntimeAdapter(build(LastCaseSneaks), limits()).late_policy_violations() == [],
     )
 
     adapter = build_isolated_tool_backend_adapter()
