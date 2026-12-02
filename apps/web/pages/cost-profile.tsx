@@ -10,8 +10,9 @@ export default function CostProfilePage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <CostProfileSearchPanel
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           projectId={v("projectId")}

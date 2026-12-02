@@ -62,6 +62,7 @@ from app.target_connectors.github_branch_ref_resolver import (
     GitHubBranchPage,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     GitHubResolvedRef,
@@ -232,9 +233,12 @@ def build_github_branch_ref_router(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except GitHubRepositoryAccessDeniedError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubDestinationRefusedError as exc:
+            # FTF-H027-P4c-C: a refusal by the project's security profile, never an outage.
+            raise HTTPException(status_code=403, detail=exc.code) from exc
         except GitHubConnectionError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     @router.post(_RESOLVE_REF_PATH)
     async def resolve_ref_endpoint(
@@ -282,8 +286,11 @@ def build_github_branch_ref_router(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except GitHubRepositoryAccessDeniedError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubDestinationRefusedError as exc:
+            # FTF-H027-P4c-C: a refusal by the project's security profile, never an outage.
+            raise HTTPException(status_code=403, detail=exc.code) from exc
         except GitHubConnectionError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     return router

@@ -22,11 +22,10 @@ restricted `sovra_app` role (`SOVRA_DATABASE_URL`), never the migration owner.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import uuid
 from collections.abc import Callable, Mapping
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -36,11 +35,16 @@ from app.compute.reconciliation_store import (
     ReconciliationRecordError,
     RecordValues,
     insert_record,
+    list_open_records,
     read_record,
     update_record,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
-from workers.training.verified_termination import ReconciliationRecord
+from workers.training.verified_termination import (
+    ReconciliationRecord,
+    ScopeMismatchError,
+    scope_digest,
+)
 
 __all__ = [
     "DATABASE_URL_ENV",
@@ -57,22 +61,6 @@ WORKER_ACTOR_ID = "training-worker"
 
 class StaleRecordError(RuntimeError):
     """This store's view of the record is not the stored one; the text is a stable code."""
-
-
-class ScopeMismatchError(RuntimeError):
-    """The stored record belongs to another scope (provider, cluster context or namespace) than
-    this run's; the text is the stable code `reconciliation_scope_mismatch`."""
-
-    def __init__(self) -> None:
-        super().__init__("reconciliation_scope_mismatch")
-
-
-def scope_digest(provider: str, *parts: str) -> str:
-    """Where a resource lives, as a content-free digest: the provider, then (BYOC) the cluster
-    context and namespace. Newline-joined; no part may contain a newline."""
-    if any("\n" in part for part in (provider, *parts)):
-        raise ValueError("a scope part cannot contain a newline")
-    return hashlib.sha256("\n".join((provider, *parts)).encode("utf-8")).hexdigest()
 
 
 def _record(row: ComputeReconciliationRecord) -> ReconciliationRecord:
@@ -122,9 +110,18 @@ class SqlReconciliationStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, scope=scope, request_id=request_id)
+
+    async def list_open(self, provider: str) -> list[ReconciliationRecord]:
+        """FTF-0809: this organization's unfinished records of `provider` in THIS store's scope."""
+        return await asyncio.to_thread(self._list_open, provider)
+
+    def _list_open(self, provider: str) -> list[ReconciliationRecord]:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            rows = list_open_records(session, self._context, provider, self._scope)
+            return [_record(row) for row in rows]
 
     async def read(self, key: str) -> ReconciliationRecord | None:
         return await asyncio.to_thread(self._read, key)

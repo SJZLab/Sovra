@@ -10,8 +10,9 @@ export default function RequirementsPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <RequirementsPanel
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           projectId={v("projectId")}

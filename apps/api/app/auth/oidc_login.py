@@ -242,8 +242,13 @@ def identity_provider_opener(request: urllib.request.Request) -> Any:
     declared boundary on the `identity` surface when `SOVRA_PRIVATE_BOUNDARY` is set.
     The identity provider must then be named exactly in the manifest; any other host
     is refused before a connection opens and the login fails closed with
-    `identity_provider_outside_boundary`."""
-    if "SOVRA_PRIVATE_BOUNDARY" not in os.environ:
+    `identity_provider_outside_boundary`.
+
+    Whether the boundary applies is decided by `runtime_private_boundary()` alone (its
+    cached, process-wide answer), so every transport agrees even if the variable changes
+    after start (FTF-H027-P4c). The boundary module is imported only when it may apply:
+    already loaded, or the variable is present."""
+    if _BOUNDARY_MODULE not in sys.modules and "SOVRA_PRIVATE_BOUNDARY" not in os.environ:
         return urllib.request.urlopen(request)  # noqa: S310 -- exactly the previous default
     from packages.security.privacy_boundary import runtime_private_boundary, urlopen_in_boundary
 
@@ -253,6 +258,38 @@ def identity_provider_opener(request: urllib.request.Request) -> Any:
         surface="identity",
         timeout=_IDP_TIMEOUT_SECONDS,
     )
+
+
+class IdentityProviderNotPermittedError(RuntimeError):
+    """FTF-H027-P4c (Control-plane ruling, 2026-12-02): with a private boundary enforced,
+    the identity provider's server-side endpoints (token and JWKS) must be declared on
+    the boundary's `identity` surface. A public provider (Okta, Entra ID) is an external
+    destination a zero-egress boundary cannot declare, so the API refuses to start rather
+    than fail every login later. There is no bypass. Content-free: no URL is echoed."""
+
+    code = "identity_provider_not_permitted"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "identity provider host is not permitted by the private boundary: a zero-egress "
+            "deployment needs an identity provider inside the boundary, declared on its "
+            "identity surface"
+        )
+
+
+def require_identity_provider_in_boundary(settings: Any, boundary: Any) -> None:
+    """Raise `IdentityProviderNotPermittedError` unless every server-side identity
+    endpoint of `settings` is a declared `identity` endpoint of `boundary`. `boundary`
+    None (no boundary configured) checks nothing: the not-enforced state is reported
+    elsewhere and never as qualified. The browser-side authorization endpoint is a
+    redirect the user's browser follows, not a call this process makes."""
+    if boundary is None:
+        return
+    from packages.security.privacy_boundary import classify_destination
+
+    for url in (settings.token_endpoint, settings.jwks_uri):
+        if classify_destination(boundary, "identity", url).endpoint is None:
+            raise IdentityProviderNotPermittedError() from None
 
 
 def _outside_boundary() -> TokenValidationError:

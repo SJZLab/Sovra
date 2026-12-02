@@ -114,6 +114,20 @@ export async function keyboardProblems(
       const native = el.matches("button, a[href], input, textarea, select");
       return native || el.tabIndex >= 0;
     });
+    // A radio group is ONE Tab stop in a browser (the checked radio, else the first); the other
+    // members are reached with the arrow keys. Same rule as ftf_h010_p6_browser.spec.ts.
+    const seen = new Set<string>();
+    const stops = list.filter((el) => {
+      if (!(el instanceof HTMLInputElement) || el.type !== "radio" || !el.name) return true;
+      const group = list.filter(
+        (o) => o instanceof HTMLInputElement && o.type === "radio" && o.name === el.name,
+      );
+      const rep = group.find((o) => (o as HTMLInputElement).checked) ?? group[0];
+      if (el !== rep || seen.has(el.name)) return false;
+      seen.add(el.name);
+      return true;
+    });
+    list.splice(0, list.length, ...stops);
     (window as unknown as { __tabList: HTMLElement[] }).__tabList = list;
     return list.length;
   });
@@ -249,4 +263,54 @@ export async function regionScrollProblems(page: Page): Promise<string[]> {
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   return problems;
+}
+
+/**
+ * FTF-0520-P4: walk the keyboard order of one screen forward and back without depending on what the
+ * browser does at the document's edges. Two sentinel buttons are placed around the screen's root;
+ * the walk starts on the first, Tabs until the second, then Shift+Tabs the same number of steps.
+ * A radio group is one stop (its members are named by the group), since Tab enters an unchecked
+ * group on its first radio and Shift+Tab on its last.
+ */
+export async function mirrorWalk(
+  page: Page,
+  rootSelector: string,
+  maxStops = 400,
+): Promise<{ forward: string[]; backward: string[] }> {
+  await page.evaluate((sel) => {
+    const root = document.querySelector(sel);
+    if (!root) throw new Error(`no ${sel}`);
+    for (const [id, where] of [
+      ["walk-start", "before"],
+      ["walk-end", "after"],
+    ] as const) {
+      document.getElementById(id)?.remove();
+      const b = document.createElement("button");
+      b.id = id;
+      b.type = "button";
+      b.textContent = id;
+      if (where === "before") root.before(b);
+      else root.after(b);
+    }
+    (document.getElementById("walk-start") as HTMLElement).focus();
+  }, rootSelector);
+  const at = () =>
+    page.evaluate(() => {
+      const el = document.activeElement as HTMLElement;
+      if (el instanceof HTMLInputElement && el.type === "radio") return `RADIO|${el.name}`;
+      return `${el.tagName}|${el.id || el.getAttribute("data-testid") || ""}|${(el.textContent ?? "").slice(0, 20)}`;
+    });
+  const forward: string[] = [];
+  for (let i = 0; i < maxStops; i++) {
+    await page.keyboard.press("Tab");
+    const s = await at();
+    forward.push(s);
+    if (s.startsWith("BUTTON|walk-end|")) break;
+  }
+  const backward: string[] = [];
+  for (let i = 0; i < forward.length; i++) {
+    await page.keyboard.press("Shift+Tab");
+    backward.push(await at());
+  }
+  return { forward, backward };
 }

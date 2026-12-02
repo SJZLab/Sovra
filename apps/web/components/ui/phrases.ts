@@ -77,10 +77,9 @@ export const PHRASES = {
   statusRejected: { en: "Rejected", ar: "مرفوض" },
 
   // FTF-UX02 round 2: FTF-0500A rebuilt on the UX01 components (NOT-ON-UX01 /
-  // NOT-BILINGUAL findings). Raw backend enum values (source type, purpose,
-  // security classification) are left as their literal API vocabulary, same
-  // precedent as every other FTF-05xx closed-vocabulary dropdown in this
-  // repository -- only the UI chrome around them is translated here.
+  // NOT-BILINGUAL findings). The closed vocabularies (source type, purpose,
+  // security classification) get their Arabic labels in the component itself
+  // (FTF-H029-P0-F1, `vocabLabel`); English shows the API codes as before.
   datasetSourceHeading: { en: "Dataset source connections", ar: "اتصالات مصادر البيانات" },
   datasetSourceLoading: {
     en: "Loading dataset source connections…",
@@ -517,6 +516,19 @@ export const PHRASES = {
     ar: "طلبات كثيرة جدًا. انتظر قليلًا ثم حاول مرة أخرى.",
   },
   costProfileCreated: { en: "Rate recorded.", ar: "تم تسجيل السعر." },
+  // FTF-H029-P0: the shared journey shell (apps/web/lib/JourneyPage.tsx) and the front door.
+  shellLoading: { en: "Loading…", ar: "جارٍ التحميل…" },
+  shellApiUnset: {
+    en: "{name} is not set, so the API cannot be reached.",
+    ar: "لم يُضبط {name}، لذا لا يمكن الوصول إلى الواجهة البرمجية.",
+  },
+  shellMissing: { en: "Missing {fields}.", ar: "قيم ناقصة: {fields}." },
+  shellStartAgain: { en: "Start again", ar: "ابدأ من جديد" },
+  shellLanguage: { en: "Language", ar: "اللغة" },
+  shellEnglishOnly: {
+    en: "This page is available in English only.",
+    ar: "هذه الصفحة متاحة باللغة الإنجليزية فقط.",
+  },
 } as const satisfies Record<string, Record<Locale, string>>;
 
 /** `{name}` placeholders in a catalogue string are replaced from `vars`; nothing else is touched
