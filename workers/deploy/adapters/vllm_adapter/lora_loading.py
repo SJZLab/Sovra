@@ -74,10 +74,28 @@ PARITY_PROMPT: Final = "Reply with the single word that names your route."
 _PARITY_MAX_TOKENS: Final = 16
 _DIGEST_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-# Files that add vocabulary or special tokens; a LoRA adapter cannot carry them in vLLM.
-_TOKENIZER_ADDITION_FILES: Final = frozenset(
-    {"added_tokens.json", "tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt"}
+# The only files an adapter directory may carry. Anything else (vocabulary, sentencepiece or tekken
+# files, special-token maps, code) could change what the engine tokenizes or renders.
+_ADAPTER_FILES: Final = frozenset(
+    {
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "README.md",
+        "LICENSE",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "chat_template.json",
+    }
 )
+_TOKENIZER_CONFIG_ADDITIONS: Final = (
+    "added_tokens_decoder",
+    "additional_special_tokens",
+    "extra_special_tokens",
+)
+# LoRA settings that change the effective rank or touch more than the declared low-rank update.
+_REFUSED_CONFIG_FLAGS: Final = ("rank_pattern", "alpha_pattern", "trainable_token_indices")
+_REFUSED_TARGETS: Final = frozenset({"embed_tokens", "lm_head"})
+_HEADER_MAX_BYTES: Final = 8 * 1024 * 1024
 
 
 def _fail(code: str, reason: str) -> VllmServingConfigError:
@@ -108,18 +126,61 @@ class LoraLoadingPlan:
 # -- before launch -------------------------------------------------------------------------------
 
 
+def _text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _template_sha256(directory: Path) -> str | None:
-    """sha256 of the chat template in `tokenizer_config.json` (the registry's own hash), or None
-    when the directory carries none."""
-    path = directory / "tokenizer_config.json"
-    if not path.is_file():
-        return None
-    template = _read_json(path).get("chat_template")
-    if template is None:
-        return None
-    if type(template) is not str:
-        raise _fail("adapter_config_invalid", "chat_template_is_not_text")
-    return hashlib.sha256(template.encode("utf-8")).hexdigest()
+    """sha256 of the chat template a directory carries (`chat_template.jinja`, `chat_template.json`
+    or `tokenizer_config.json`, the registry's own hash), or None when it carries none. Two sources
+    with different templates are a mismatch in themselves."""
+    found: set[str] = set()
+    jinja = directory / "chat_template.jinja"
+    if jinja.is_file():
+        try:
+            found.add(_text_sha256(jinja.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            raise _fail("adapter_config_invalid", "chat_template_unreadable") from None
+    for name in ("chat_template.json", "tokenizer_config.json"):
+        path = directory / name
+        if not path.is_file():
+            continue
+        template = _read_json(path).get("chat_template")
+        if template is None:
+            continue
+        if type(template) is not str:
+            raise _fail("adapter_config_invalid", "chat_template_is_not_text")
+        found.add(_text_sha256(template))
+    if len(found) > 1:
+        raise _fail("adapter_template_mismatch", "template_sources_disagree")
+    return next(iter(found), None)
+
+
+def _lora_tensor_ranks(weights: Path) -> set[int]:
+    """The rank of every lora_A / lora_B tensor in a safetensors file, from its header only."""
+    try:
+        with weights.open("rb") as handle:
+            raw_length = handle.read(8)
+            length = int.from_bytes(raw_length, "little")
+            if len(raw_length) != 8 or length > _HEADER_MAX_BYTES:
+                raise ValueError
+            header = json.loads(handle.read(length))
+    except (OSError, ValueError):
+        raise _fail("adapter_config_invalid", "adapter_weights_unreadable") from None
+    ranks: set[int] = set()
+    if type(header) is not dict:
+        raise _fail("adapter_config_invalid", "adapter_weights_unreadable")
+    for key, entry in header.items():
+        if key == "__metadata__":
+            continue
+        shape = entry.get("shape") if type(entry) is dict else None
+        if type(shape) is not list or len(shape) != 2 or not all(type(d) is int for d in shape):
+            raise _fail("adapter_config_invalid", "adapter_weights_unreadable")
+        if "lora_A" in key:
+            ranks.add(shape[0])
+        elif "lora_B" in key:
+            ranks.add(shape[1])
+    return ranks
 
 
 def verify_lora_loading(
@@ -133,8 +194,17 @@ def verify_lora_loading(
     """Refuses a deployment whose requested adapters do not match their recorded bindings. Runs
     after (and in addition to) the compiler's own scope, digest and rank-ceiling checks."""
     names = request.get("adapters", [])
-    if type(names) is not list:
+    if type(names) is not list or not all(type(n) is str for n in names):
         raise _fail("adapter_config_invalid", "adapters_must_be_a_list")
+    ceiling = request.get("max_lora_rank", 0)
+    if (
+        type(ceiling) is not int
+        or type(request.get("organization_id")) is not str
+        or type(request.get("project_id")) is not str
+    ):
+        raise _fail("adapter_config_invalid", "request_scope_or_ceiling_invalid")
+    if not _in_scope(artifact, request):
+        raise _fail("adapter_not_approved", "base_artifact_outside_request_scope")
     by_binding = {binding.name: binding for binding in bindings}
     if len(by_binding) != len(bindings) or any(
         _NAME.fullmatch(name) is None for name in by_binding
@@ -143,7 +213,10 @@ def verify_lora_loading(
     if set(by_binding) != set(names):
         # a binding for an adapter that is not requested, or an adapter with no binding
         raise _fail("adapter_not_approved", "adapter_set_differs_from_bindings")
-    approved = {ref.name: ref for ref in adapters if _in_scope(ref, request)}
+    in_scope = [ref for ref in adapters if _in_scope(ref, request)]
+    approved = {ref.name: ref for ref in in_scope}
+    if len(approved) != len(in_scope):
+        raise _fail("adapter_not_approved", "adapter_name_is_ambiguous")
     base_directory = _verified_directory(artifact, declaration)
     base_template = _template_sha256(base_directory)
     for name in names:
@@ -166,12 +239,25 @@ def verify_lora_loading(
         rank = config.get("r")
         if type(rank) is not int or type(binding.declared_rank) is not int or rank < 1:
             raise _fail("adapter_config_invalid", "adapter_rank_unreadable")
-        if rank != binding.declared_rank or rank > request.get("max_lora_rank", 0):
+        if rank != binding.declared_rank or rank > ceiling:
             raise _fail("adapter_rank_mismatch", "adapter_rank_differs_from_declared")
         if config.get("modules_to_save"):
             raise _fail("adapter_tokenizer_additions_refused", "adapter_saves_extra_modules")
-        if any((directory / file).exists() for file in _TOKENIZER_ADDITION_FILES):
-            raise _fail("adapter_tokenizer_additions_refused", "adapter_carries_tokenizer_files")
+        if config.get("use_dora") or any(config.get(flag) for flag in _REFUSED_CONFIG_FLAGS):
+            raise _fail("adapter_config_invalid", "adapter_changes_the_effective_rank")
+        targets = config.get("target_modules")
+        listed = targets if type(targets) is list else [targets]
+        if any(type(t) is str and t.rsplit(".", 1)[-1] in _REFUSED_TARGETS for t in listed):
+            raise _fail("adapter_config_invalid", "adapter_targets_embeddings")
+        if {entry.name for entry in directory.iterdir()} - _ADAPTER_FILES:
+            raise _fail("adapter_tokenizer_additions_refused", "adapter_carries_unlisted_files")
+        tokenizer_config = directory / "tokenizer_config.json"
+        if tokenizer_config.is_file() and any(
+            key in _read_json(tokenizer_config) for key in _TOKENIZER_CONFIG_ADDITIONS
+        ):
+            raise _fail("adapter_tokenizer_additions_refused", "adapter_adds_tokens")
+        if _lora_tensor_ranks(directory / "adapter_model.safetensors") != {rank}:
+            raise _fail("adapter_rank_mismatch", "adapter_tensor_ranks_differ_from_declared")
         template = _template_sha256(directory)
         if template is not None and not hmac.compare_digest(template, base_template):
             raise _fail("adapter_template_mismatch", "adapter_template_differs_from_base")
@@ -238,7 +324,9 @@ class LoraEngineProbe:
         data = listing.get("data") if isinstance(listing, dict) else None
         if not isinstance(data, list) or not all(isinstance(m, dict) for m in data):
             return ProbeResult(False, "served_model_missing")
-        parents = {m.get("id"): m.get("parent") for m in data}
+        if not all(type(m.get("id")) is str for m in data):
+            return ProbeResult(False, "adapter_set_unexpected")
+        parents = {m["id"]: m.get("parent") for m in data}
         expected = {plan.served_model_name, *(a.name for a in plan.adapters)}
         if len(data) != len(parents) or set(parents) != expected:
             return ProbeResult(False, "adapter_set_unexpected")

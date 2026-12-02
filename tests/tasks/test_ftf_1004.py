@@ -72,6 +72,23 @@ def safetensors(values: tuple[float, ...]) -> bytes:
     return struct.pack("<Q", len(header)) + header + struct.pack(f"<{len(values)}f", *values)
 
 
+def lora_weights(rank: int) -> bytes:
+    """A real safetensors file with a lora_A [rank, 4] and a lora_B [4, rank] tensor."""
+    size = 4 * rank * 4
+    header = json.dumps(
+        {
+            "base.lora_A.weight": {"dtype": "F32", "shape": [rank, 4], "data_offsets": [0, size]},
+            "base.lora_B.weight": {
+                "dtype": "F32",
+                "shape": [4, rank],
+                "data_offsets": [size, 2 * size],
+            },
+        }
+    ).encode()
+    header += b" " * (-len(header) % 8)
+    return struct.pack("<Q", len(header)) + header + bytes(2 * size)
+
+
 class Fixture:
     def __init__(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="ftf-1004-"))
@@ -93,7 +110,9 @@ class Fixture:
     def adapter_files(rank: int, **config: Any) -> dict[str, str | bytes]:
         return {
             "adapter_config.json": json.dumps({"r": rank, "peft_type": "LORA", **config}),
-            "adapter_model.safetensors": safetensors((float(rank),)),
+            "adapter_model.safetensors": lora_weights(rank)
+            if type(rank) is int and rank > 0
+            else safetensors((1.0,)),
         }
 
     def write(self, uri: str, files: dict[str, str | bytes]) -> None:
@@ -303,7 +322,7 @@ def main() -> int:
         refused("extra saved modules", fx.verify, "adapter_tokenizer_additions_refused")
         shutil.rmtree(fx.root / "adapters/tone")
         fx.write("adapters/tone", {"adapter_config.json": json.dumps({"r": 8, "peft_type": "IA3"}),
-                                   "adapter_model.safetensors": safetensors((8.0,))})  # fmt: skip
+                                   "adapter_model.safetensors": lora_weights(8)})  # fmt: skip
         fx.refresh()
         refused("not a LoRA adapter", fx.verify, "adapter_config_invalid")
         shutil.rmtree(fx.root / "adapters/tone")
@@ -364,6 +383,106 @@ def main() -> int:
         fx.write("adapters/tone", fx.adapter_files(8))
         fx.refresh()
 
+        # review round 1: effective-rank, template-file and tokenizer-file bypasses
+        for label, extra in (
+            ("rank_pattern", {"rank_pattern": {"q_proj": 64}}),
+            ("alpha_pattern", {"alpha_pattern": {"q_proj": 64}}),
+            ("DoRA", {"use_dora": True}),
+            ("trainable tokens", {"trainable_token_indices": [1]}),
+            ("embedding target", {"target_modules": ["embed_tokens"]}),
+            ("lm_head target", {"target_modules": ["model.lm_head"]}),
+        ):
+            shutil.rmtree(fx.root / "adapters/tone")
+            fx.write("adapters/tone", fx.adapter_files(8, **extra))
+            fx.refresh()
+            refused(label, fx.verify, "adapter_config_invalid")
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write(
+            "adapters/tone", {**fx.adapter_files(8), "adapter_model.safetensors": lora_weights(64)}
+        )
+        fx.refresh()
+        refused("tensors of another rank than r", fx.verify, "adapter_rank_mismatch",
+                "adapter_tensor_ranks_differ_from_declared")  # fmt: skip
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write(
+            "adapters/tone",
+            {**fx.adapter_files(8), "adapter_model.safetensors": safetensors((1.0,))},
+        )
+        fx.refresh()
+        refused(
+            "non-matrix tensor", fx.verify, "adapter_config_invalid", "adapter_weights_unreadable"
+        )
+        plain = json.dumps(
+            {"w": {"dtype": "F32", "shape": [8, 8], "data_offsets": [0, 256]}}
+        ).encode()
+        plain += b" " * (-len(plain) % 8)
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", {**fx.adapter_files(8), "adapter_model.safetensors":
+                 struct.pack("<Q", len(plain)) + plain + bytes(256)})  # fmt: skip
+        fx.refresh()
+        refused("a matrix that is no lora tensor", fx.verify, "adapter_rank_mismatch")
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", {**fx.adapter_files(8), "adapter_model.safetensors": b"junk"})
+        fx.refresh()
+        refused(
+            "unreadable weights", fx.verify, "adapter_config_invalid", "adapter_weights_unreadable"
+        )
+        for label, files in (
+            ("template in chat_template.jinja", {"chat_template.jinja": "{{ other }}"}),
+            (
+                "template in chat_template.json",
+                {"chat_template.json": json.dumps({"chat_template": "y"})},
+            ),
+            (
+                "template sources disagree",
+                {
+                    "chat_template.jinja": TEMPLATE,
+                    "tokenizer_config.json": json.dumps({"chat_template": "z"}),
+                },
+            ),
+        ):
+            shutil.rmtree(fx.root / "adapters/tone")
+            fx.write("adapters/tone", {**fx.adapter_files(8), **files})
+            fx.refresh()
+            refused(label, fx.verify, "adapter_template_mismatch")
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", {**fx.adapter_files(8), "chat_template.jinja": TEMPLATE})
+        fx.refresh()
+        fx.verify()  # the base's own template in another file is accepted
+        for name in ("vocab.txt", "spiece.model", "tekken.json", "special_tokens_map.json"):
+            shutil.rmtree(fx.root / "adapters/tone")
+            fx.write("adapters/tone", {**fx.adapter_files(8), name: "x"})
+            fx.refresh()
+            refused(f"unlisted file {name}", fx.verify, "adapter_tokenizer_additions_refused")
+        for key in ("added_tokens_decoder", "additional_special_tokens"):
+            shutil.rmtree(fx.root / "adapters/tone")
+            fx.write(
+                "adapters/tone",
+                {**fx.adapter_files(8), "tokenizer_config.json": json.dumps({key: {}})},
+            )
+            fx.refresh()
+            refused(f"tokenizer config adds tokens ({key})", fx.verify,
+                    "adapter_tokenizer_additions_refused", "adapter_adds_tokens")  # fmt: skip
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+        fx.verify()
+        refused("base artifact of another organization", lambda: fx.verify(
+            artifact=dataclasses.replace(fx.artifact, organization_id=OTHER_ORG)),
+            "adapter_not_approved", "base_artifact_outside_request_scope")  # fmt: skip
+        twice = (*fx.adapters, fx.adapters[0])
+        refused("ambiguous approved name", lambda: fx.verify(adapters=twice),
+                "adapter_not_approved", "adapter_name_is_ambiguous")  # fmt: skip
+        for label, request in (
+            (
+                "missing organization",
+                {k: v for k, v in fx.request().items() if k != "organization_id"},
+            ),
+            ("string ceiling", fx.request(max_lora_rank="16")),
+            ("unhashable adapter name", fx.request(adapters=[["tone"], "billing"])),
+        ):
+            refused(label, lambda request=request: fx.verify(request), "adapter_config_invalid")
+
         # readiness: every refusal leaves the endpoint NOT ready
         plan = fx.plan()
         cases: list[tuple[str, dict[str, Any], str]] = [
@@ -390,6 +509,8 @@ def main() -> int:
              "served_model_missing"),
             ("answer content is not text", {"content": 5}, "inference_probe_failed"),
             ("answer names no model", {"no_model": True}, "inference_probe_failed"),
+            ("listing id is not text", {"data": {"data": [{"id": ["x"]}]}},
+             "adapter_set_unexpected"),
             ("no authentication", {"no_auth": True}, "authentication_not_enforced"),
         ]  # fmt: skip
         for label, mode, code in cases:
