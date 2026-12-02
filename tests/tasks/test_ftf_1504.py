@@ -783,6 +783,7 @@ _INGEST = (
     "/api/v1/organizations/{organization_id}/projects/{project_id}"
     "/dataset-sources/{connection_id}/ingestions/{ingestion_id}"
 )
+_REVIEWS = "/api/v1/organizations/{organization_id}/projects/{project_id}/reviews"
 _RESOLVE = (
     "/api/v1/organizations/{organization_id}/projects/{project_id}"
     "/target-connections/github-resolve-ref"
@@ -858,9 +859,26 @@ def test_server_error_rule() -> None:
     check(
         "FTF-1504-5XX-TABLE",
         "the exception table is closed: exactly the two GitHub entries (resolve-ref 3, "
-        "source-snapshot 4)",
+        "source-snapshot 4) and the four FTF-R006-P5a review routes that stop at the Argilla "
+        "binding (items 9, reconcile 6, responses 12, reviewers/sync 4)",
         {k: (e.status, e.cells) for k, e in suite.UNROUTABLE_UPSTREAM.items()}
-        == {("POST", _RESOLVE): (502, 3), ("POST", _SNAPSHOT): (502, 4)},
+        == {
+            ("POST", _RESOLVE): (502, 3),
+            ("POST", _SNAPSHOT): (502, 4),
+            ("GET", _REVIEWS + "/{queue_id}/items"): (503, 9),
+            ("POST", _REVIEWS + "/{queue_id}/reconcile"): (503, 6),
+            ("POST", _REVIEWS + "/{queue_id}/responses"): (503, 12),
+            ("POST", _REVIEWS + "/reviewers/sync"): (503, 4),
+        },
+    )
+    check(
+        "FTF-1504-5XX-TABLE",
+        "the review entries accept exactly the typed argilla_not_configured",
+        all(
+            e.code == "argilla_not_configured"
+            for k, e in suite.UNROUTABLE_UPSTREAM.items()
+            if k[1].startswith(_REVIEWS)
+        ),
     )
     check(
         "FTF-1504-5XX-TABLE",
