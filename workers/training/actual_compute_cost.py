@@ -1,8 +1,8 @@
 """Actual compute cost (FTF-0807; FINE_TUNING_FACTORY_RELEASE_1.md Sections 18, 19, 20, 70.2, 70.3).
 
-`reconcile_actual_cost` is the pure, deterministic body behind a Section 18 `get_cost` (the provider methods and the 08
-contract entry are the next slice): it
-reconciles the THREE things a job's real cost is made of, and never one of them alone:
+`reconcile_actual_cost` is the pure, deterministic body behind a Section 18 `get_cost` (the
+provider methods and the 08 contract entry are the next slice). It reconciles the THREE things a
+job's real cost is made of, and never one of them alone:
 
 - the instance lifetime (the lease's own acquisition and release, FTF-0803 / FTF-0804) priced with
   the dated per-GPU-hour rate profile that applied when the instance started (FTF-1301);
