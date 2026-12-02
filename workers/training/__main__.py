@@ -83,6 +83,7 @@ from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
     BYOCKubernetesProvider,
+    JobLeaseStore,
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
@@ -394,6 +395,27 @@ def _byoc_cancel(
     return asyncio.run(provider.terminate(args.lease_id))
 
 
+def _sql_job_lease_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID
+) -> JobLeaseStore | None:
+    """The durable job lease store when the worker has a database; without one, submit is BLOCKED
+    `lease_store_not_configured` (never a Job without a lease record)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.device_lease_binding import SqlJobLeaseStore
+
+    return SqlJobLeaseStore.from_environment(
+        environ, organization_id, request_id=f"byoc-job-lease-{uuid.uuid4()}"
+    )
+
+
+# The byoc-kubernetes job lease store; the task test swaps it for a double.
+BYOC_JOB_LEASES: Callable[[Mapping[str, str], uuid.UUID], JobLeaseStore | None] = (
+    _sql_job_lease_store
+)
+
+
 def _event_to_stderr(event: TelemetryEvent) -> None:
     """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
     print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
@@ -421,6 +443,11 @@ def _byoc_kubernetes(
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
             controls=BYOC_CONTROLS,
             events=_event_to_stderr,
+            job_leases=(
+                BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
+                if args.byoc_run in (_byoc_submit, _byoc_cancel)
+                else None
+            ),
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:

@@ -182,6 +182,8 @@ x-byoc-kubernetes:
     - log_redaction_failed
     - gpu_isolation_violated
     - cluster_permission_denied
+    - lease_store_not_configured
+    - lease_store_unavailable
 components:
   schemas:
     ProviderValidation:

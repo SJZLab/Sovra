@@ -70,7 +70,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Literal, TypeVar, cast
+from typing import Literal, Protocol, TypeVar, cast
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from packages.security.log_redaction import LogRedactionError, redact_text
@@ -82,6 +82,7 @@ from workers.training.compute_estimation import (
     EstimateRequest,
     estimate_on_device,
 )
+from workers.training.local_nvidia_provider import LeaseStoreRefused
 from workers.training.provisioning_security_policies import (
     GPU_RESOURCE,
     Endpoint,
@@ -161,12 +162,17 @@ BLOCKED_CODES: tuple[str, ...] = (
     "log_redaction_failed",
     "gpu_isolation_violated",
     "cluster_permission_denied",
+    "lease_store_not_configured",
+    "lease_store_unavailable",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
 PROJECT_LABEL = "sovra.io/project-id"
 LEASE_LABEL = "sovra.io/lease-id"
 HOLDER_LABEL = "sovra.io/holder-digest"
 FINGERPRINT_ANNOTATION = "sovra.io/request-fingerprint"
+# P3c: the durable lease record (FTF-0803-P2 table, byoc_kubernetes row) and its fencing epoch.
+LEASE_RECORD_ANNOTATION = "sovra.io/lease-record-id"
+EPOCH_ANNOTATION = "sovra.io/fencing-epoch"
 # sha256 of the Pod spec the API server returned for the server-side dry run (defaults applied).
 ADMISSION_ANNOTATION = "sovra.io/server-defaulted-pod-spec-digest"
 JOB_NAME_PREFIX = "sovra-job-"
@@ -361,6 +367,8 @@ class KubernetesJobLease:
     submitted_at: str
     replayed: bool
     admission_evidence: Mapping[str, object] = field(default_factory=dict)
+    lease_record_id: str = ""
+    fencing_epoch: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -380,6 +388,8 @@ class KubernetesJobLease:
             "submitted_at": self.submitted_at,
             "replayed": self.replayed,
             "admission_evidence": dict(self.admission_evidence),
+            "lease_record_id": self.lease_record_id,
+            "fencing_epoch": self.fencing_epoch,
         }
 
 
@@ -452,6 +462,10 @@ class KubernetesJobCancelled:
     job_uid: str
     verified: Literal[True]
     terminated_at: str
+    # P3c: the Job's durable lease, released after the deletion was verified ("" when the Job
+    # carries no lease record: it was submitted before leases were recorded).
+    lease_record_id: str = ""
+    lease_released: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -462,6 +476,8 @@ class KubernetesJobCancelled:
             "job_uid": self.job_uid,
             "verified": self.verified,
             "terminated_at": self.terminated_at,
+            "lease_record_id": self.lease_record_id,
+            "lease_released": self.lease_released,
         }
 
 
@@ -989,6 +1005,29 @@ class _ClusterForbidden(_ClusterUnreadable):
 # --------------------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class JobLeaseRow:
+    """One stored `byoc_kubernetes` lease (FTF-0803-P2 table, migration 00xx) as plain values."""
+
+    lease_record_id: str
+    holder_ref: str
+    resource_id: str
+    state: str
+    fencing_epoch: int
+
+
+class JobLeaseStore(Protocol):
+    """The durable lease store for Kubernetes Jobs, bound to one organization (row-level security
+    decides what an id can see). A refusal raises `LeaseStoreRefused` with its code; any other
+    exception is a store fault. The fencing epoch is the store's, never the caller's."""
+
+    def acquire(self, holder_ref: str, resource_id: str) -> tuple[JobLeaseRow, bool]: ...
+
+    def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow: ...
+
+    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]: ...
+
+
 class BYOCKubernetesProvider:
     """`byoc_kubernetes` ComputeProvider bound to one organization, one project and one namespace
     of one cluster (`kubectl` carries the kubeconfig context). With no `admission` policy every
@@ -1010,6 +1049,7 @@ class BYOCKubernetesProvider:
         controls: Callable[..., object] = validate_cluster_controls,
         events: Callable[[TelemetryEvent], None] = lambda event: None,
         timer: Callable[[], float] = time.monotonic,
+        job_leases: JobLeaseStore | None = None,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -1034,6 +1074,7 @@ class BYOCKubernetesProvider:
         self._controls = controls
         self._events = events
         self._timer = timer
+        self._job_leases = job_leases
         self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
@@ -1136,6 +1177,7 @@ class BYOCKubernetesProvider:
         fingerprint: str,
         replayed: bool,
         admission_evidence: Mapping[str, object],
+        held: JobLeaseRow,
     ) -> KubernetesJobLease:
         metadata = job["metadata"]
         assert isinstance(metadata, dict)
@@ -1158,6 +1200,8 @@ class BYOCKubernetesProvider:
             submitted_at=str(metadata.get("creationTimestamp")),
             replayed=replayed,
             admission_evidence=admission_evidence,
+            lease_record_id=held.lease_record_id,
+            fencing_epoch=held.fencing_epoch,
         )
 
     def _existing(
@@ -1179,7 +1223,10 @@ class BYOCKubernetesProvider:
             return _refused(
                 "provision", "holder_conflict", "the holder already has a different job"
             )
-        return self._lease_from_job(job, request, fingerprint, True, {})
+        held = self._acquire(request.holder_ref, str(lease))
+        if not isinstance(held, JobLeaseRow):
+            return held
+        return self._lease_from_job(job, request, fingerprint, True, {}, held)
 
     def _discover_gpu_pool(self, operation: str) -> GpuPool | Unsuccessful:
         """The live GPU node pool and NVIDIA device plugins (cluster-scoped reads)."""
@@ -1530,6 +1577,10 @@ class BYOCKubernetesProvider:
         checked = self._assigned_namespace("provision")
         if not isinstance(checked, str):
             return checked
+        if self._job_leases is None:
+            return _blocked(
+                "provision", "lease_store_not_configured", "no job lease store is configured"
+            )
         fingerprint = request.fingerprint(self._org, self._project)
         name = self._job_name(request.holder_ref)
         try:
@@ -1615,6 +1666,39 @@ class BYOCKubernetesProvider:
                 "namespace_changed_during_admission",
                 f"namespace {self._namespace} changed between the tenant check and the create",
             )
+        held = self._acquire(request.holder_ref, lease_id)
+        if isinstance(held, KubernetesJobRefused) and held.code == "holder_conflict":
+            # Another submission of this holder holds the lease: if its Job exists, replay it.
+            try:
+                raced = self._get_json(("-n", self._namespace, "get", "job", name))
+            except _ClusterUnreadable as exc:
+                return _blocked("provision", "cluster_unreachable", str(exc))
+            return held if raced is None else self._existing(raced, request, fingerprint)
+        if not isinstance(held, JobLeaseRow):
+            return held
+        annotations = cast(dict, cast(dict, job["metadata"])["annotations"])
+        annotations[LEASE_RECORD_ANNOTATION] = held.lease_record_id
+        annotations[EPOCH_ANNOTATION] = str(held.fencing_epoch)
+        created = self._create_leased(
+            job, request, fingerprint, name, lease_id, pod, admitted, held
+        )
+        if isinstance(created, KubernetesJobLease) and created.lease_id == lease_id:
+            return created
+        # No Job of this lease runs (refused, blocked, or another submission's Job): release.
+        return self._release_after(created, held)
+
+    def _create_leased(
+        self,
+        job: dict,
+        request: KubernetesJobRequest,
+        fingerprint: str,
+        name: str,
+        lease_id: str,
+        pod: dict,
+        admitted: ProvisioningAdmitted,
+        held: JobLeaseRow,
+    ) -> ProvisionResult:
+        evidence = dict(admitted.evidence)
         created = self._kubectl(
             ("create", "-o", "json", "-f", "-"),
             stdin=json.dumps(job),
@@ -1628,6 +1712,13 @@ class BYOCKubernetesProvider:
                 except _ClusterUnreadable as exc:
                     return _blocked("provision", "cluster_unreachable", str(exc))
                 if raced is not None:
+                    # A Job created outside any lease of ours won the name: ours is released
+                    # first, so the replay below can take the holder's lease on that Job.
+                    released = self._release_after(
+                        _refused("provision", "holder_conflict", ""), held
+                    )
+                    if not isinstance(released, KubernetesJobRefused):
+                        return released
                     return self._existing(raced, request, fingerprint)
             return _blocked("provision", "job_create_failed", _first_line(created))
         try:
@@ -1657,7 +1748,34 @@ class BYOCKubernetesProvider:
                 return _blocked("provision", "termination_unverified", detail)
             detail = f"the live job template differs from the admitted pod: {', '.join(drift)}"
             return _blocked("provision", "job_template_mutated", detail)
-        return self._lease_from_job(obj, request, fingerprint, False, evidence)
+        return self._lease_from_job(obj, request, fingerprint, False, evidence, held)
+
+    def _acquire(self, holder_ref: str, lease_id: str) -> JobLeaseRow | Unsuccessful:
+        """The holder's durable lease on this Job (a replay returns the same row and epoch)."""
+        store = cast(JobLeaseStore, self._job_leases)
+        try:
+            row, _ = store.acquire(holder_ref, lease_id)
+        except LeaseStoreRefused as exc:
+            if exc.code == "holder_conflict":
+                detail = "the holder already holds an active lease on another job"
+                return _refused("provision", "holder_conflict", detail)
+            return _blocked("provision", "lease_store_unavailable", f"lease refused: {exc.code}")
+        except Exception as exc:  # noqa: BLE001 -- a store fault is BLOCKED, never a lease
+            detail = f"the lease store failed: {type(exc).__name__}"
+            return _blocked("provision", "lease_store_unavailable", detail)
+        if (row.holder_ref, row.resource_id, row.state) != (holder_ref, lease_id, "active"):
+            return _blocked("provision", "lease_store_unavailable", "the lease row does not match")
+        return row
+
+    def _release_after(self, result: ProvisionResult, held: JobLeaseRow) -> ProvisionResult:
+        """Release a lease whose Job does not run; a release that fails is reported with it."""
+        try:
+            cast(JobLeaseStore, self._job_leases).release(uuid.UUID(held.lease_record_id))
+        except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
+            code = getattr(result, "code", getattr(result, "status", ""))
+            detail = f"{code}; the job lease could not be released: {type(exc).__name__}"
+            return _blocked("provision", "lease_store_unavailable", detail)
+        return result
 
     async def get_status(self, lease_id: str) -> StatusResult:
         """Section 18 `get_status`: the Job's real state, read from the API server."""
@@ -1785,9 +1903,17 @@ class BYOCKubernetesProvider:
             return job
         metadata = job.get("metadata") or {}
         name, uid = str(metadata.get("name")), str(metadata.get("uid"))
+        record = _dict(metadata.get("annotations")).get(LEASE_RECORD_ANNOTATION)
+        # Stopping the compute comes first, whatever the lease store's state.
         unverified = self._delete_and_verify(name, lease_id)
         if unverified is not None:
             return _blocked("terminate", "termination_unverified", unverified)
+        released = False
+        if record is not None:
+            failure = self._release_job_lease(record, lease_id)
+            if failure is not None:
+                return failure
+            released = True
         return KubernetesJobCancelled(
             provider="byoc_kubernetes",
             status="TERMINATED",
@@ -1796,4 +1922,26 @@ class BYOCKubernetesProvider:
             job_uid=uid,
             verified=True,
             terminated_at=self._now(),
+            lease_record_id="" if record is None else str(record),
+            lease_released=released,
         )
+
+    def _release_job_lease(self, record: object, lease_id: str) -> KubernetesJobBlocked | None:
+        """Release the lease the deleted Job carried, after checking it is this Job's lease."""
+        gone = "the job was deleted and verified gone, but its lease"
+        if self._job_leases is None:
+            return _blocked(
+                "terminate", "lease_store_not_configured", f"{gone} was not released (no store)"
+            )
+        try:
+            record_id = uuid.UUID(str(record))
+            row = self._job_leases.get(record_id)
+            if row.resource_id != lease_id:
+                return _blocked(
+                    "terminate", "lease_store_unavailable", f"{gone} record is another job's"
+                )
+            self._job_leases.release(record_id)
+        except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
+            detail = f"{gone} could not be released: {type(exc).__name__}"
+            return _blocked("terminate", "lease_store_unavailable", detail)
+        return None

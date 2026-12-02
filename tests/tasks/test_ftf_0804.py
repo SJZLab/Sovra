@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
+import uuid
 import importlib.util
 import io
 import json
@@ -47,6 +49,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 import workers.training.__main__ as worker  # noqa: E402
+import workers.training.local_nvidia_provider as lp  # noqa: E402
 import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
 import workers.training.provisioning_security_policies as psp  # noqa: E402
 import yaml  # noqa: E402
@@ -367,6 +370,51 @@ class Admit:
         return psp.ProvisioningBlocked("BLOCKED", target.namespace, (finding,), evidence)
 
 
+class JobLeases:
+    """The FTF-0803-P2 store's byoc_kubernetes half as a double: one active lease per holder
+    (replay for the same Job, holder_conflict for another), epochs from one counter."""
+
+    def __init__(self, fail=None, release_fails=None) -> None:
+        self.rows: dict[str, bk.JobLeaseRow] = {}
+        self.epoch = 100
+        self.fail = fail
+        self.release_fails = release_fails
+        self.calls: list[tuple] = []
+
+    def acquire(self, holder_ref, resource_id):
+        self.calls.append(("acquire", holder_ref, resource_id))
+        if self.fail is not None:
+            raise self.fail
+        for row in self.rows.values():
+            if row.holder_ref == holder_ref and row.state == "active":
+                if row.resource_id != resource_id:
+                    raise lp.LeaseStoreRefused("holder_conflict")
+                return row, True
+        self.epoch += 1
+        row = bk.JobLeaseRow(str(uuid.uuid4()), holder_ref, resource_id, "active", self.epoch)
+        self.rows[row.lease_record_id] = row
+        return row, False
+
+    def get(self, lease_record_id):
+        self.calls.append(("get", lease_record_id))
+        row = self.rows.get(str(lease_record_id))
+        if row is None:
+            raise lp.LeaseStoreRefused("lease_not_found")
+        return row
+
+    def release(self, lease_record_id):
+        self.calls.append(("release", lease_record_id))
+        if self.release_fails is not None:
+            raise self.release_fails
+        row = self.get(lease_record_id)
+        released = row.state == "released"
+        self.rows[row.lease_record_id] = dataclasses.replace(row, state="released")
+        return self.rows[row.lease_record_id], released
+
+    def active(self):
+        return [r for r in self.rows.values() if r.state == "active"]
+
+
 class Controls:
     """FTF-0805's read-only validate_cluster_controls double: records what validate handed it and
     answers with findings (empty = every control held) and evidence."""
@@ -384,8 +432,21 @@ class Controls:
         return tuple(self.findings), dict(self.evidence)
 
 
+def leases_of(k) -> JobLeases:
+    """One lease store per scripted cluster (a provider rebuilt on the same cluster shares it)."""
+    if not hasattr(k, "job_leases"):
+        k.job_leases = JobLeases()
+    return k.job_leases
+
+
 def provider(
-    k: FakeK8s, admit: Admit | None = None, org=ORG, proj=PROJ, adm="default", controls=None
+    k: FakeK8s,
+    admit: Admit | None = None,
+    org=ORG,
+    proj=PROJ,
+    adm="default",
+    controls=None,
+    leases=None,
 ):
     return bk.BYOCKubernetesProvider(
         kubectl=k,
@@ -396,6 +457,7 @@ def provider(
         clock=Clock(),
         admit=admit or Admit(),
         controls=controls or Controls(),
+        job_leases=leases_of(k) if leases is None else leases,
     )
 
 
@@ -547,7 +609,7 @@ def section_a() -> None:
         ),
     ):
         try:
-            bk.BYOCKubernetesProvider(kubectl=k, **kw)
+            bk.BYOCKubernetesProvider(job_leases=JobLeases(), kubectl=k, **kw)
         except ValueError:
             check(tag, "a malformed scope is refused at construction", True)
         else:
@@ -742,7 +804,11 @@ def section_b() -> None:
         == {
             bk.FINGERPRINT_ANNOTATION: request().fingerprint(ORG, PROJ),
             bk.ADMISSION_ANNOTATION: "d" * 64,
-        },
+            bk.LEASE_RECORD_ANNOTATION: meta["annotations"][bk.LEASE_RECORD_ANNOTATION],
+            bk.EPOCH_ANNOTATION: meta["annotations"][bk.EPOCH_ANNOTATION],
+        }
+        and len(meta["annotations"][bk.LEASE_RECORD_ANNOTATION]) == 36
+        and meta["annotations"][bk.EPOCH_ANNOTATION].isdigit(),
     )
     check(
         "B15",
@@ -1620,6 +1686,8 @@ def section_f() -> None:
             "job_uid": lease.job_uid,
             "verified": True,
             "terminated_at": d["terminated_at"],
+            "lease_record_id": lease.lease_record_id,
+            "lease_released": True,
         }
         and d["terminated_at"].startswith("2026-12-01"),
     )
@@ -1769,6 +1837,7 @@ def section_f() -> None:
 def run_cli(argv: list[str], k: FakeK8s, controls=None) -> tuple[int, dict, str]:
     worker.KUBECTL_FACTORY = lambda context: k
     worker.BYOC_CONTROLS = controls or Controls()
+    worker.BYOC_JOB_LEASES = lambda environ, org: leases_of(k)
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         rc = worker.main(argv, env={})
@@ -2121,6 +2190,7 @@ def section_i() -> None:
         k.nodes = [node("2")]
         k.daemonsets = [plugin()]
         p = bk.BYOCKubernetesProvider(
+            job_leases=JobLeases(),
             kubectl=k,
             organization_id=ORG,
             project_id=PROJ,
@@ -2139,6 +2209,7 @@ def section_i() -> None:
     fc.namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = "privileged"
     k = FakeK8s()
     p = bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -2536,6 +2607,7 @@ def section_q() -> None:
     fc = t0805.FakeCluster()
     k = FakeK8s()
     p = bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -2578,6 +2650,7 @@ def section_q() -> None:
         )
         k = FakeK8s()
         p = bk.BYOCKubernetesProvider(
+            job_leases=JobLeases(),
             kubectl=k,
             organization_id=ORG,
             project_id=PROJ,
@@ -3339,6 +3412,7 @@ def section_p() -> None:
     ):
         kk = gpu_cluster("2", taints=taints)
         p = bk.BYOCKubernetesProvider(
+            job_leases=JobLeases(),
             kubectl=kk,
             organization_id=ORG,
             project_id=PROJ,
@@ -3760,6 +3834,7 @@ def section_p() -> None:
     ):
         try:
             bk.BYOCKubernetesProvider(
+                job_leases=JobLeases(),
                 kubectl=FakeK8s(),
                 organization_id=ORG,
                 project_id=PROJ,
@@ -3770,6 +3845,7 @@ def section_p() -> None:
         except ValueError:
             check(tag, f"gpu_toleration_keys {keys!r} refused", True)
     bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=FakeK8s(),
         organization_id=ORG,
         project_id=PROJ,
@@ -4596,6 +4672,7 @@ def section_s() -> None:
     # The REAL validate_cluster_controls on FTF-0805's scripted cluster.
     fc = t0805.FakeCluster()
     real = bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=FakeK8s(),
         organization_id=ORG,
         project_id=PROJ,
@@ -4627,6 +4704,7 @@ def section_s() -> None:
         fc = t0805.FakeCluster()
         mutate(fc)
         r = bk.BYOCKubernetesProvider(
+            job_leases=JobLeases(),
             kubectl=FakeK8s(),
             organization_id=ORG,
             project_id=PROJ,
@@ -5057,6 +5135,7 @@ class Timer:
 def observed(k: FakeK8s, timer=None, **kw):
     seen: list = []
     p = bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -5240,6 +5319,7 @@ def section_t() -> None:
 
     k2 = FakeK8s()
     p2 = bk.BYOCKubernetesProvider(
+        job_leases=JobLeases(),
         kubectl=k2,
         organization_id=ORG,
         project_id=PROJ,
