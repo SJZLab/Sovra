@@ -390,8 +390,12 @@ def main() -> int:
     )
 
     # the per-endpoint memory is exact: endpoints differing only by case are different endpoints
+    absent_probes: list[str] = []
+
     def scripted(method: str, url: str, **kw: Any) -> tuple[int, bytes]:
         path = url.split("/", 3)[3]
+        if path.startswith("health-"):
+            absent_probes.append(url)
         catch_all = "host-a" in url  # only the lower-case spelling is a catch-all front
         if path == "health":
             return 200, b""
@@ -406,6 +410,11 @@ def main() -> int:
     check(
         "exact-case endpoint passes the absent-route check",
         memory.check("Host-A:1", SERVED, KEY).ready,
+    )
+    again = memory.check("Host-A:1", SERVED, KEY)
+    check(
+        "the same exact endpoint is remembered: no second absent-route probe",
+        again.ready and len(absent_probes) == 1,
     )
     lowered = memory.check("host-a:1", SERVED, KEY)
     check(
