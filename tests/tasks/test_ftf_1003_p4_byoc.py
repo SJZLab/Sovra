@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call"
+# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call,name-defined,valid-type,func-returns-value"
 # ruff: noqa: E501
 """FTF-1003-P4 -- the BYOC serving controller against FTF-0804's scripted kubectl.
 
