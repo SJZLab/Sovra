@@ -143,7 +143,7 @@ class ComputeDeviceLease(Base):
     device_memory_total_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    # 0055: where a BYOC Job lives (sha256: provider, kube-system UID, namespace); never rewritten.
+    # 0054: where a BYOC Job lives (sha256: provider, kube-system UID, namespace); never rewritten.
     scope_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     min_vram_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     fencing_epoch: Mapped[int] = mapped_column(
@@ -430,7 +430,7 @@ def acquire_job_lease(
     is `holder_conflict`, and so is a Job already leased to another holder. The fencing
     epoch comes from the sequence default only: nothing here can set it.
 
-    `scope_digest` (0055) is where the Job lives, written in the same INSERT. The worker binding
+    `scope_digest` (0054) is where the Job lives, written in the same INSERT. The worker binding
     always passes it; a row without one is unverified and verified termination fails closed on
     it. A replay in another scope is `holder_conflict`."""
     _check_job(holder_ref, resource_id, scope_digest)

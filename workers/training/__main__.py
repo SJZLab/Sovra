@@ -962,7 +962,7 @@ SCOPE_UNVERIFIED = "reconciliation_scope_unverified"
 CLUSTER_IDENTITY_UNAVAILABLE = "cluster_identity_unavailable"
 LEASE_STORE_UNAVAILABLE = "lease_store_unavailable"
 # FTF-0808-P2-F1: how the stored lease scope gates a BYOC terminate-verified run. `match`,
-# `absent` (no lease to charge) and `released_unscoped` (a pre-0055 lease already released: the
+# `absent` (no lease to charge) and `released_unscoped` (a pre-0054 lease already released: the
 # store is authoritative that nothing is charged) go on; everything else is refused here, before
 # any reconciliation record is written and before any delete is sent.
 _LEASE_SCOPE_REFUSALS: Final = {

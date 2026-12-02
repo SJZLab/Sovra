@@ -5455,7 +5455,7 @@ def section_u() -> None:
                 winner_lease.lease_id,
                 "active",
                 7,
-                # FTF-0808-P2-F1: the winner's lease was written in this same cluster (0055).
+                # FTF-0808-P2-F1: the winner's lease was written in this same cluster (0054).
                 bk.scope_digest("byoc_kubernetes", "ks-uid", NS),
             )
 
@@ -5645,7 +5645,7 @@ def section_u() -> None:
     check(
         "U17",
         "the provider never supplies a fencing epoch: acquire takes only holder, Job and (FTF-0808-"
-        "P2-F1, 0055) the scope digest",
+        "P2-F1, 0054) the scope digest",
         list(inspect.signature(bk.JobLeaseStore.acquire).parameters)
         == ["self", "holder_ref", "resource_id", "scope_digest"],
     )
@@ -5660,7 +5660,7 @@ def section_u() -> None:
         "no epoch can be supplied anywhere down the BYOC acquire path: store and binding take "
         "only holder and Job",
         list(inspect.signature(lease_store_mod.acquire_job_lease).parameters)
-        # FTF-0808-P2-F1 (0055) adds only the scope digest; still no epoch parameter.
+        # FTF-0808-P2-F1 (0054) adds only the scope digest; still no epoch parameter.
         == ["session", "context", "actor", "holder_ref", "resource_id", "scope_digest"]
         and list(inspect.signature(binding_mod.SqlJobLeaseStore.acquire).parameters)
         == ["self", "holder_ref", "resource_id", "scope_digest"],

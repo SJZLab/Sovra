@@ -16,7 +16,7 @@ believe a "not found" read in another cluster or namespace (certifier return B1 
 Downgrade is refused while any lease carries a digest (it would drop where that Job lives).
 FORCE is lifted only inside the (transactional) downgrade to see every tenant's rows.
 
-Revision ID: 0055_byoc_lease_scope
+Revision ID: 0054_byoc_lease_scope
 Revises: 0053_preflight_calibrations
 Create Date: 2026-12-02
 """
@@ -27,9 +27,9 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0055_byoc_lease_scope"
-# Temporary parent: main's head 0053. 0054_serving_deployments (FTF-1003-P2) is ahead of this in
-# the chain and is not on main yet; the control plane restacks or reorders before merge.
+revision = "0054_byoc_lease_scope"
+# Control-plane ordering (2026-12-02): this goes first on main's head 0053; FTF-1003-P2's
+# serving migration stacks on it as 0055.
 down_revision = "0053_preflight_calibrations"
 branch_labels = None
 depends_on = None

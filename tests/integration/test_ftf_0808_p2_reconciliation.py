@@ -590,22 +590,22 @@ def main() -> None:
         f"...and the database is still where it was ({before.strip()}), on {REVISION}'s chain",
         current == before and bool(before.strip()),
     )
-    lease_scope_0055(env, owner, factory, migration_url, org_a, org_b)
+    lease_scope_0054(env, owner, factory, migration_url, org_a, org_b)
     _finish()
 
 
-def lease_scope_0055(
+def lease_scope_0054(
     env: Any, owner: Any, factory: Any, migration_url: str, org_a: uuid.UUID, org_b: uuid.UUID
 ) -> None:
-    """FTF-0808-P2-F1, migration 0055: the BYOC lease's scope digest on real PostgreSQL."""
+    """FTF-0808-P2-F1, migration 0054: the BYOC lease's scope digest on real PostgreSQL."""
     from sqlalchemy import text
     from workers.training.device_lease_binding import SqlJobLeaseStore
 
     leases = "compute_device_leases"
     chain = p2._alembic(["history", "-r", "0052_compute_reconciliations:heads"], migration_url)
     check(
-        f"0055_byoc_lease_scope is on the head's chain above 0052\n{chain.stdout}",
-        "-> 0055_byoc_lease_scope" in chain.stdout,
+        f"0054_byoc_lease_scope is on the head's chain above 0052\n{chain.stdout}",
+        "-> 0054_byoc_lease_scope" in chain.stdout,
     )
     column = env.rows(
         "SELECT is_nullable, character_maximum_length AS n FROM information_schema.columns "
@@ -620,9 +620,9 @@ def lease_scope_0055(
     check("compute_device_leases keeps FORCE row-level security", flags["relforcerowsecurity"])
     right = scope_digest("byoc_kubernetes", "kube-system-uid-a", "sovra-jobs")
     other = scope_digest("byoc_kubernetes", "kube-system-uid-b", "sovra-jobs")
-    jobs = SqlJobLeaseStore(factory, org_a, request_id="req-0055")
+    jobs = SqlJobLeaseStore(factory, org_a, request_id="req-0054")
     res = str(uuid.uuid4())
-    row, replayed = jobs.acquire("holder-0055", res, right)
+    row, replayed = jobs.acquire("holder-0054", res, right)
     stored = env.rows(
         f"SELECT scope_digest FROM {leases} WHERE id = CAST(:i AS uuid)", i=row.lease_record_id
     )
@@ -630,8 +630,8 @@ def lease_scope_0055(
         "as sovra_app: the digest is written in the lease INSERT and read back on the row",
         (row.scope_digest, replayed, stored) == (right, False, [{"scope_digest": right}]),
     )
-    again = jobs.acquire("holder-0055", res, right)
-    moved = raised(lambda: jobs.acquire("holder-0055", res, other))
+    again = jobs.acquire("holder-0054", res, right)
+    moved = raised(lambda: jobs.acquire("holder-0054", res, other))
     check(
         "the same scope replays; another scope for the same holder is holder_conflict",
         again == (row, True)
@@ -640,7 +640,7 @@ def lease_scope_0055(
     )
     check(
         "row-level security: another organization cannot see the lease",
-        SqlJobLeaseStore(factory, org_b, request_id="req-0055").find(res) is None,
+        SqlJobLeaseStore(factory, org_b, request_id="req-0054").find(res) is None,
     )
     denied = env.app_fails(
         org_a,
@@ -711,7 +711,7 @@ def lease_scope_0055(
         org_a,
         f"INSERT INTO {leases} (id, organization_id, provider, device_uuid, device_index, "
         "device_name, device_memory_total_bytes, holder_ref, min_vram_bytes, scope_digest, state, "
-        "created_by) VALUES (gen_random_uuid(), :o, 'local_nvidia', 'GPU-0055', 0, 'sim', 1, :h, "
+        "created_by) VALUES (gen_random_uuid(), :o, 'local_nvidia', 'GPU-0054', 0, 'sim', 1, :h, "
         "1, :d, 'active', 'test')",
         o=str(org_a),
         h=f"h-{uuid.uuid4().hex[:8]}",
@@ -726,7 +726,7 @@ def lease_scope_0055(
         "the lease releases as before and keeps its digest",
         released[0].state == "released" and released[0].scope_digest == right,
     )
-    newer, _ = jobs.acquire("holder-0055-b", res, right)
+    newer, _ = jobs.acquire("holder-0054-b", res, right)
     newest = jobs.find(res)
     check(
         "a second lease of the same Job: find answers the newest (by the epoch sequence)",
@@ -736,7 +736,7 @@ def lease_scope_0055(
     )
     down = p2._alembic(["downgrade", "0053_preflight_calibrations"], migration_url)
     check(
-        f"a downgrade below 0055 is refused while a lease carries a digest\n{down.stderr[-300:]}",
+        f"a downgrade below 0054 is refused while a lease carries a digest\n{down.stderr[-300:]}",
         down.returncode != 0 and "compute_device_leases_scope_digest_present" in down.stderr,
     )
     flags = env.rows("SELECT relforcerowsecurity FROM pg_class WHERE relname = :t", t=leases)[0]

@@ -1029,8 +1029,8 @@ class JobLeaseRow:
     resource_id: str
     state: str
     fencing_epoch: int
-    # 0055: where the Job lives (sha256 of provider, kube-system UID, namespace); None only on a
-    # row from before 0055, which verified termination treats as unverified.
+    # 0054: where the Job lives (sha256 of provider, kube-system UID, namespace); None only on a
+    # row from before 0054, which verified termination treats as unverified.
     scope_digest: str | None = None
 
 
@@ -1340,7 +1340,7 @@ class BYOCKubernetesProvider:
     def lease_scope_now(self, lease_id: str, live_scope: str) -> str:
         """FTF-0808-P2-F1: how the shared lease of `lease_id` relates to `live_scope` -- `match`,
         `mismatch` (the lease was written for another cluster or namespace), `unverified` (an
-        active lease with no stored scope: a row from before 0055), `released_unscoped` (a
+        active lease with no stored scope: a row from before 0054), `released_unscoped` (a
         released lease with no stored scope), `absent` (no lease) or `unknown` (no store, a
         store fault). Read before any reconciliation record is written or any delete is sent."""
         try:
@@ -1891,7 +1891,7 @@ class BYOCKubernetesProvider:
 
     def _acquire(self, holder_ref: str, lease_id: str) -> JobLeaseRow | Unsuccessful:
         """The holder's durable lease on this Job (a replay returns the same row and epoch),
-        written with the live scope of the cluster the Job is created in (0055)."""
+        written with the live scope of the cluster the Job is created in (0054)."""
         scope = self._cluster_scope("provision")
         if not isinstance(scope, str):
             return scope
@@ -2049,7 +2049,7 @@ class BYOCKubernetesProvider:
           one), with no Job and no pod of the lease left here: the Job was removed out of band,
           so this provider releases the lease itself and answers `released`;
         - an active lease of another scope: `active` (the Job may run there);
-        - an active lease with no stored scope (before 0055): `unverified`;
+        - an active lease with no stored scope (before 0054): `unverified`;
         - no lease: `absent`; no store, a store fault, an unreadable cluster: `unknown`."""
         return await asyncio.to_thread(self.job_lease_state_now, lease_id)
 

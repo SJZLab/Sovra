@@ -192,7 +192,7 @@ class SqlJobLeaseStore:
     def acquire(
         self, holder_ref: str, resource_id: str, scope_digest: str | None = None
     ) -> tuple[JobLeaseRow, bool]:
-        # The provider always passes the live scope (0055); without one the row is unverified
+        # The provider always passes the live scope (0054); without one the row is unverified
         # and verified termination refuses it (`reconciliation_scope_unverified`).
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:

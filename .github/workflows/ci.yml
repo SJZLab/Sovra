@@ -1962,7 +1962,7 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0804_p3c_job_leases.py
       - name: Start a separate Postgres for the FTF-0808-P2 proof (FTF-0808-P2-F1; same pinned digest)
         # Roles are cluster-wide, so a second database in the same container cannot migrate. The
-        # P3c proof above leaves BYOC leases that carry a 0055 scope digest, and 0055 refuses a
+        # P3c proof above leaves BYOC leases that carry a 0054 scope digest, and 0054 refuses a
         # downgrade while one exists, so the 0808-P2 down/up cycle (and everything after it in
         # this job) runs on an empty cluster.
         run: |
