@@ -147,6 +147,14 @@ const CASES: Case[] = [
     ],
   },
   {
+    // FTF-0520-P2: the review screen looks for the dataset's queue on mount.
+    slug: "dataset-review",
+    title: "Dataset review (Argilla)",
+    params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
+    mount: () => screen.getByTestId("dataset-review"),
+    urls: (v) => [`${proj(v)}/reviews?limit=200`],
+  },
+  {
     // FTF-H011-P4: the mapping wizard lists the dataset's saved versions on mount.
     slug: "dataset-mapping",
     title: "Dataset preview, field mapping and approval",
