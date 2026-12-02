@@ -211,7 +211,13 @@ def section_queue_and_responses(live: Any) -> None:
         qid = queue["id"]
 
         # -- Z2 items ------------------------------------------------------------------------------
+        second_data = world.dataset("p5-src-b", "training", P2.rows_n(3, "p5b"))
+        world.create(second_data)  # a second queue of the same project
         items = c.call("GET", qpath(org, project, qid, "items"), "admin").json
+        check(
+            "Z2: the items of a queue are its own only (a second queue of the project exists)",
+            [i["record_id"] for i in items["items"]] == [f"{data.id}:{p}" for p in range(4)],
+        )
         texts = [i["text"] for i in items["items"]]
         check(
             f"Z2: the admin reads every item's real review text ({len(texts)})",
@@ -248,6 +254,12 @@ def section_queue_and_responses(live: Any) -> None:
         try:
             hidden = c.call("GET", qpath(org, project, qid, "items"), "ml").json["items"]
             shown = c.call("GET", qpath(org, project, qid, "items"), "admin").json["items"]
+            blind = c.call(
+                "POST",
+                qpath(org, project, qid, "responses"),
+                "ml",
+                {"record_id": f"{data.id}:3", "decision": "accept", "expected_version": 0},
+            )
         finally:
             env.execute(
                 "UPDATE dataset_source_connections SET security_classification = :w WHERE id = :c",
@@ -259,6 +271,14 @@ def section_queue_and_responses(live: Any) -> None:
             [i["text"] for i in hidden] == [{"masked": True, "chars": len(t)} for t in texts],
         )
         check("Z2: ... while the admin still reads the values", [i["text"] for i in shown] == texts)
+        check(
+            f"Z2: the masked ml_engineer may not decide blind ({blind.status} {blind.detail})",
+            (blind.status, blind.detail) == (403, "reviewer_not_authorized")
+            and not env.rows(
+                "SELECT 1 FROM review_responses r JOIN review_items i ON i.id = r.item_id WHERE i.record_id = :r",
+                r=f"{data.id}:3",
+            ),
+        )
         page = c.call("GET", qpath(org, project, qid, "items") + "?limit=2", "ml").json
         nxt = c.call(
             "GET",
@@ -398,6 +418,66 @@ def section_queue_and_responses(live: Any) -> None:
             {"record_id": f"{data.id}:1", "decision": "accept", "expected_version": 0},
         )
         check(f"Z4: the restored reviewer can respond again ({r.status})", r.status == 201)
+        # A reviewer of ANOTHER project's scope in the same organization is never synced here.
+        other_scope = identity_store.ensure_review_scope(
+            env.factory,
+            organization_id=org,
+            project_id=other_world.project_id,
+            component_binding_id=world._binding,
+            client=world.client,
+        )
+        outsider = identity_store.ensure_reviewer_identity(
+            env.factory,
+            organization_id=org,
+            issuer=P2.ISSUER,
+            subject="p5-outsider",
+            client=world.client,
+            openbao_config=live.openbao,
+        )
+        identity_store.sync_workspace_membership(
+            env.factory,
+            organization_id=org,
+            issuer=P2.ISSUER,
+            subject="p5-outsider",
+            role=P4I.Role.ML_ENGINEER,
+            scope=other_scope,
+            identity=outsider,
+            client=world.client,
+        )
+        outsider_name = world.server.users[str(outsider.argilla_user_id)]["username"]
+        r = c.call("POST", qpath(org, project, "reviewers", "sync"), "admin", {})
+        check(
+            f"Z4: a reviewer of another project's scope is never synced into this workspace ({r.json})",
+            r.status == 200 and outsider_name not in workspace_users(live),
+        )
+        check(
+            "Z4: ... and keeps their own scope's membership",
+            env.scalar(
+                "SELECT status FROM argilla_workspace_members WHERE identity_id = :i AND scope_id = :s",
+                i=outsider.id,
+                s=other_scope.id,
+            )
+            == "active",
+        )
+        # The sync finishes an interrupted revoke of a reviewer of this scope.
+        carol = world.reviewer("p5-carol")
+        carol_user = str(carol.identity.argilla_user_id)
+        env.execute(
+            "UPDATE argilla_reviewer_identities SET status = 'revoked', revoked_at = now() WHERE id = :i",
+            i=carol.identity.id,
+        )
+        r = c.call("POST", qpath(org, project, "reviewers", "sync"), "admin", {})
+        check(
+            f"Z4: the sync finishes a pending revocation on the real server ({r.json})",
+            r.status == 200
+            and r.json.get("revocations_completed", 0) >= 1
+            and carol_user not in world.server.users
+            and env.scalar(
+                "SELECT argilla_user_deleted_at FROM argilla_reviewer_identities WHERE id = :i",
+                i=carol.identity.id,
+            )
+            is not None,
+        )
         # An interrupted revoke: identity revoked, real Argilla user not yet deleted.
         env.execute(
             "UPDATE argilla_reviewer_identities SET status = 'revoked', revoked_at = now() WHERE id = :i",

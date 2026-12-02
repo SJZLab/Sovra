@@ -821,7 +821,19 @@ def _queue(env: Any, h: Harness) -> str:
 def test_h_items() -> None:
     with harness(records=3) as (env, h):
         qid = _queue(env, h)
+        other_q = uuid.uuid4()
+        env.sql(
+            "INSERT INTO review_items (organization_id, queue_id, record_id, batch_position, group_id, record_sha256, fields_sha256, argilla_record_id) VALUES (:o, :q, 'other-queue:0', 0, 'g', :h, :h, NULL)",
+            o=env.org,
+            q=other_q,
+            h="0" * 64,
+        )
         admin = h.get("admin", h.url(qid, "items")).json()
+        check(
+            "H",
+            "items are this queue's only (another queue's item never listed)",
+            [i["record_id"] for i in admin["items"]] == [f"{env.dataset_id}:{p}" for p in range(3)],
+        )
         texts = [i["text"] for i in admin["items"]]
         check(
             "H",
@@ -930,6 +942,38 @@ def test_h_responses() -> None:
     with harness(records=3) as (env, h):
         qid = _queue(env, h)
         rid = f"{env.dataset_id}:0"
+        h.reveal = False
+        r = h.post(
+            "ml",
+            h.url(qid, "responses"),
+            {"record_id": rid, "decision": "accept", "expected_version": 0},
+        )
+        h.reveal = True
+        check(
+            "H",
+            "a role that would see only masked text may not decide (403), nothing provisioned",
+            (r.status_code, r.json()) == (403, {"detail": "reviewer_not_authorized"})
+            and h.named("ensure_identity") == [],
+        )
+        check(
+            "H",
+            "... visibility asked for the queue's dataset and the caller's role",
+            h.named("visibility")[-1]["dataset_id"] == env.dataset_id
+            and h.named("visibility")[-1]["role"] == "ml_engineer"
+            and h.named("visibility")[-1]["project_id"] == env.project,
+        )
+        h.visible = False
+        r = h.post(
+            "ml",
+            h.url(qid, "responses"),
+            {"record_id": rid, "decision": "accept", "expected_version": 0},
+        )
+        h.visible = True
+        check(
+            "H",
+            "a dataset the role may not see -> 404 on responses",
+            (r.status_code, r.json()) == (404, {"detail": "not_found"}),
+        )
         r = h.post(
             "ml",
             h.url(qid, "responses"),
@@ -1186,6 +1230,13 @@ def test_h_reconcile_and_sync() -> None:
         h.pending.add("gone")
         env.reviewer("old")
         env.sql("UPDATE argilla_reviewer_identities SET status = 'revoked' WHERE subject = 'old'")
+        # a reviewer of ANOTHER scope of the organization is never part of this project's sync
+        env.reviewer("elsewhere", scoped=False)
+        ROLES["elsewhere"] = Role.ML_ENGINEER
+        env.sql(
+            "INSERT INTO argilla_workspace_members (organization_id, scope_id, identity_id, status) SELECT organization_id, :s, id, 'active' FROM argilla_reviewer_identities WHERE subject = 'elsewhere'",
+            s=uuid.uuid4(),
+        )
         calls_before = len(h.calls)
         r = h.post("admin", h.url("reviewers", "sync"), {})
         check(
@@ -1224,6 +1275,11 @@ def test_h_reconcile_and_sync() -> None:
             "H",
             "revoked identities are never converged",
             not any(s["subject"] in ("gone", "old") for s in syncs),
+        )
+        check(
+            "H",
+            "a reviewer of another scope is never converged into this one",
+            not any(kw.get("subject") == "elsewhere" for n, kw in made),
         )
         check(
             "H",

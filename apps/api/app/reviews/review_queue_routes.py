@@ -36,6 +36,9 @@ Live callers this module adds:
 - `reconcile` is the authenticated reconciled polling of Section 78.4 (no webhooks): it marks
   every drifted item, which blocks export.
 
+A response needs the dataset's values: a role that would see the item text masked is refused
+(403 `reviewer_not_authorized`), so no decision is ever made blind.
+
 Item text. An item's review text is read from Argilla at request time (never stored by the
 Factory) and shown only to a role that may see the dataset's values under the FTF-H011 rule
 (`dataset_visibility`): otherwise it is `{"masked": true, "chars": n}`. Argilla down is 503
@@ -611,6 +614,20 @@ def build_review_queue_router(
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
                 queue = _queue_row(session, context, project_id, queue_id)
+                try:
+                    _include, reveal = dataset_visibility(
+                        session,
+                        context,
+                        project_id=project_id,
+                        dataset_id=queue.dataset_id,
+                        role=ctx.role.value,
+                    )
+                except MappingStoreError:
+                    return _error("not_found")
+                if not reveal:
+                    # A decision feeds the approved export: a reviewer who may only see masked
+                    # text never decides blind.
+                    return _error("reviewer_not_authorized")
                 try:
                     endpoint = scope_endpoint(session, context, queue.scope_id)
                 except OwnerApiError as exc:
