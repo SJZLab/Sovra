@@ -271,7 +271,13 @@ def build_model_catalog_mapping_router(
                     raise HTTPException(status_code=409, detail="connection_revoked")
                 base_url = connection.base_url
                 secret_ref = connection.secret_ref
-        except (ConnectionNotFoundError, TenantContextError) as exc:
+                # FTF-1504-F2: the artifact named in the body is resolved BEFORE the gateway
+                # discovery, so another organization's artifact (or a never-issued id) is
+                # refused exactly like a missing one with no outbound call. Readiness is still
+                # checked inside the write below.
+                if artifact_id is not None:
+                    get_artifact(session, tenant_context, artifact_id)
+        except (ConnectionNotFoundError, ArtifactNotFoundError, TenantContextError) as exc:
             raise _not_found() from exc
 
         # A fresh discovery on every call, before any write (Law 17).

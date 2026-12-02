@@ -22,6 +22,13 @@ organization's lease are the same `lease_not_found`.
   replay (`already_released`), never a second release time; an id that is not this organization's
   is `lease_not_found`.
 
+FTF-0804-P3c (migration 0051_byoc_job_leases) adds the `byoc_kubernetes` provider's JOB leases to
+the same table (one set of fencing rules): `acquire_job_lease`, `get_job_lease` and
+`release_job_lease` record one active lease per Kubernetes Job (its resource id), replay-safe per
+holder, with the epoch from the same sequence (never from the caller). The local functions above
+read and release `local_nvidia` rows only and the BYOC ones `byoc_kubernetes` rows only: the other
+provider's lease is `lease_not_found`, like another organization's.
+
 Every refusal is a `DeviceLeaseError` whose text is its stable code only. A database error that is
 not an exclusivity or idempotency race propagates as itself (Law 17). Audit rows are content-free
 (ids, device index, epoch) and share the mutation's transaction.
@@ -48,6 +55,7 @@ from app.db.tenant_context import TenantContext
 
 __all__ = [
     "ACTIVE",
+    "BYOC_PROVIDER",
     "ERROR_CODES",
     "PROVIDER",
     "RELEASED",
@@ -58,11 +66,17 @@ __all__ = [
     "DeviceLeaseError",
     "ReleasedLease",
     "acquire_device_lease",
+    "acquire_job_lease",
     "get_device_lease",
+    "get_job_lease",
     "release_device_lease",
+    "release_job_lease",
 ]
 
 PROVIDER: Final = "local_nvidia"
+BYOC_PROVIDER: Final = "byoc_kubernetes"
+_RESOURCE_ID: Final = re.compile(r"[\x21-\x7e]{1,128}")
+_RESOURCE_INDEXES: Final = frozenset({"uq_compute_device_leases_active_resource"})
 ACTIVE: Final = "active"
 RELEASED: Final = "released"
 _HOLDER_REF: Final = re.compile(r"[\x21-\x7e]{1,128}")
@@ -121,12 +135,13 @@ class ComputeDeviceLease(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
-    device_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
-    device_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    device_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    device_memory_total_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    device_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    device_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    device_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    device_memory_total_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
-    min_vram_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    min_vram_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     fencing_epoch: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=func.nextval("compute_device_lease_epoch_seq")
     )
@@ -293,11 +308,16 @@ def acquire_device_lease(
 def get_device_lease(
     session: Session, context: TenantContext, lease_id: uuid.UUID
 ) -> ComputeDeviceLease:
+    return _get_lease(session, context, lease_id, PROVIDER)
+
+
+def _get_lease(
+    session: Session, context: TenantContext, lease_id: uuid.UUID, provider: str
+) -> ComputeDeviceLease:
     if not isinstance(lease_id, uuid.UUID):
         raise DeviceLeaseError("invalid_request")
-    statement = select(ComputeDeviceLease).where(
-        ComputeDeviceLease.organization_id == context.organization_id,
-        ComputeDeviceLease.id == lease_id,
+    statement = select(ComputeDeviceLease).filter_by(
+        organization_id=context.organization_id, provider=provider, id=lease_id
     )
     found: ComputeDeviceLease | None = (
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
@@ -310,18 +330,30 @@ def get_device_lease(
 def release_device_lease(
     session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
 ) -> ReleasedLease:
+    return _release_lease(session, context, actor, lease_id, PROVIDER)
+
+
+def _release_lease(
+    session: Session,
+    context: TenantContext,
+    actor: DeviceLeaseActor,
+    lease_id: uuid.UUID,
+    provider: str,
+) -> ReleasedLease:
     if not isinstance(lease_id, uuid.UUID):
         raise DeviceLeaseError("invalid_request")
     # One conditional UPDATE decides who released it: only an active lease of this organization
     # matches, so a second (or concurrent) release matches nothing and is a replay.
     statement = (
         update(ComputeDeviceLease)
-        .filter_by(organization_id=context.organization_id, id=lease_id, state=ACTIVE)
+        .filter_by(
+            organization_id=context.organization_id, provider=provider, id=lease_id, state=ACTIVE
+        )
         .values(state=RELEASED, released_at=func.now())
         .execution_options(synchronize_session=False)
     )
     result = execute_tenant_scoped(session, context.organization_id, statement)
-    lease = get_device_lease(session, context, lease_id)
+    lease = _get_lease(session, context, lease_id, provider)
     session.refresh(lease)
     if result.rowcount != 1:
         return ReleasedLease(lease=lease, already_released=True)
@@ -330,14 +362,103 @@ def release_device_lease(
         organization_id=context.organization_id,
         actor_type=actor.actor_type,
         actor_id=actor.actor_id,
-        action="compute_device_lease.release",
+        action=_ACTIONS[provider] + ".release",
         resource_type=_RESOURCE,
         resource_id=str(lease.id),
         request_id=actor.request_id,
-        details={
+        details=_audit_details(lease),
+    )
+    return ReleasedLease(lease=lease, already_released=False)
+
+
+_ACTIONS: Final[Mapping[str, str]] = {
+    PROVIDER: "compute_device_lease",
+    BYOC_PROVIDER: "compute_job_lease",
+}
+
+
+def _audit_details(lease: ComputeDeviceLease) -> dict[str, object]:
+    """Content-free: the provider, the device index (local leases only) and the epoch."""
+    if (lease.provider,) == (PROVIDER,):
+        return {
             "provider": PROVIDER,
             "device_index": lease.device_index,
             "fencing_epoch": lease.fencing_epoch,
-        },
+        }
+    return {"provider": lease.provider, "fencing_epoch": lease.fencing_epoch}
+
+
+def _check_job(holder_ref: object, resource_id: object) -> None:
+    if not isinstance(holder_ref, str) or _HOLDER_REF.fullmatch(holder_ref) is None:
+        raise DeviceLeaseError("invalid_request")
+    if not isinstance(resource_id, str) or _RESOURCE_ID.fullmatch(resource_id) is None:
+        raise DeviceLeaseError("invalid_request")
+
+
+def _job_replay(existing: ComputeDeviceLease, resource_id: str) -> AcquiredLease:
+    if (existing.provider, existing.resource_id) != (BYOC_PROVIDER, resource_id):
+        raise DeviceLeaseError("holder_conflict")
+    return AcquiredLease(lease=existing, replayed=True)
+
+
+def acquire_job_lease(
+    session: Session,
+    context: TenantContext,
+    actor: DeviceLeaseActor,
+    *,
+    holder_ref: str,
+    resource_id: str,
+) -> AcquiredLease:
+    """One active `byoc_kubernetes` lease for one Kubernetes Job (its resource id). The same holder
+    asking again for the same Job replays it; for another Job, or holding a local device lease, it
+    is `holder_conflict`, and so is a Job already leased to another holder. The fencing
+    epoch comes from the sequence default only: nothing here can set it."""
+    _check_job(holder_ref, resource_id)
+    existing = _find_active_for_holder(session, context, holder_ref)
+    if existing is not None:
+        return _job_replay(existing, resource_id)
+    lease = ComputeDeviceLease(
+        id=uuid.uuid4(),
+        organization_id=context.organization_id,
+        provider=BYOC_PROVIDER,
+        holder_ref=holder_ref,
+        resource_id=resource_id,
+        state=ACTIVE,
+        created_by=actor.actor_id,
     )
-    return ReleasedLease(lease=lease, already_released=False)
+    try:
+        with session.begin_nested():
+            session.add(lease)
+            session.flush()
+    except IntegrityError as exc:
+        name = _constraint(exc)
+        if not {name} & (_HOLDER_INDEXES | _RESOURCE_INDEXES):
+            raise
+        raced = _find_active_for_holder(session, context, holder_ref)
+        if raced is not None:
+            return _job_replay(raced, resource_id)
+        raise DeviceLeaseError("holder_conflict") from None
+    write_audit_event(
+        session,
+        organization_id=context.organization_id,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        action=_ACTIONS[BYOC_PROVIDER] + ".acquire",
+        resource_type=_RESOURCE,
+        resource_id=str(lease.id),
+        request_id=actor.request_id,
+        details=_audit_details(lease),
+    )
+    return AcquiredLease(lease=lease, replayed=False)
+
+
+def get_job_lease(
+    session: Session, context: TenantContext, lease_id: uuid.UUID
+) -> ComputeDeviceLease:
+    return _get_lease(session, context, lease_id, BYOC_PROVIDER)
+
+
+def release_job_lease(
+    session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
+) -> ReleasedLease:
+    return _release_lease(session, context, actor, lease_id, BYOC_PROVIDER)
