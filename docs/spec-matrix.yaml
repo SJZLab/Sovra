@@ -10070,8 +10070,12 @@ FTF-0808:
     bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
     control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
     path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
-    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
-    (Law 4).
+    Not self-certified (Law 4). FTF-0808-F1 (PROVISIONAL, certifier advisory): provision's Job create
+    is fenced on the lease still being the held one (record, Job, scope, fencing epoch) and active, so a
+    verified termination in the acquire-to-create window makes provision refuse lease_not_active with
+    nothing created; a lease released during the create is caught at the read-back and its Job
+    deleted; and the termination lists again after its own release, so a create that landed between
+    its list and its release is never believed cleared (UNKNOWN, the charge stays open).
   proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
