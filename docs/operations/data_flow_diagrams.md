@@ -1,6 +1,6 @@
 # Data-flow diagrams (FTF-1804)
 
-Version 1. Written against `main` at 0b8520a4 (2026-12-02), which includes FTF-H027-P4c-A and its
+Version 1. Written against `main` at ce241a18 (2026-12-02), which includes FTF-H027-P4c-A and its
 `gateway` boundary surface.
 
 This page maps where Factory data goes. It covers seven categories: source, browser, control, data,
@@ -269,7 +269,7 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
 
 ```yaml data-flow-map
 version: 1
-written_against: 0b8520a4
+written_against: ce241a18
 profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
@@ -305,7 +305,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: null, trust_boundary: TB4, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, reconciliation records, estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, reconciliation records, estimates and AUTO inputs"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
@@ -318,6 +318,7 @@ flows:
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
+  - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
   - {builder: build_litellm_connection_router, module: app.litellm.connection_routes, category: model, flows: [F01, F03, F08, F10]}
   - {builder: build_model_catalog_router, module: app.litellm.model_catalog_routes, category: model, flows: [F01, F03, F08, F10]}
   - {builder: build_model_catalog_mapping_router, module: app.litellm.model_catalog_mapping_routes, category: model, flows: [F01, F03, F08, F10]}
@@ -364,7 +365,7 @@ entry_points:
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, preflight-calibration, provision, provisioning-security, reconcile, record-auto-inputs, submit, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
 call_sites:
@@ -430,6 +431,7 @@ call_sites:
   - {module: workers.training.compute_estimate_binding, symbol: session_factory_from_environment, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.heartbeat_binding, symbol: SqlHeartbeatStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
   - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
 cluster_clients:
