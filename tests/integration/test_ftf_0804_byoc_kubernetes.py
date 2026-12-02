@@ -1640,14 +1640,17 @@ def run_0808_f1(owner: Any) -> None:
             row = self._store.acquire(holder_ref, resource_id, scope_digest)
             ran["lease"], ran["record"] = resource_id, row[0].lease_record_id
             ran["job"] = str(uuidlib.uuid4())
-            ran["rc"], ran["out"] = worker(
-                "0808-f1-window",
-                "terminate-verified",
-                "--job-id",
-                ran["job"],
-                "--lease-id",
-                resource_id,
-            )
+            # The helper echoes its command line; keep it out of provision's captured stdout,
+            # which must hold only provision's own JSON result.
+            with contextlib.redirect_stdout(sys.__stdout__):
+                ran["rc"], ran["out"] = worker(
+                    "0808-f1-window",
+                    "terminate-verified",
+                    "--job-id",
+                    ran["job"],
+                    "--lease-id",
+                    resource_id,
+                )
             return row
 
     entry.BYOC_JOB_LEASES = lambda environ, org: Hooked(real_factory(environ, org))
@@ -1689,7 +1692,7 @@ def run_0808_f1(owner: Any) -> None:
     try:
         result = json.loads(out.getvalue())
     except ValueError:
-        result = {}
+        result = {"unparsed_stdout": out.getvalue()[-400:]}
     check(
         "0808-f1",
         "the real terminate-verified in the acquire-to-create window: CLEARED, exit 0",
