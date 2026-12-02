@@ -131,7 +131,12 @@ from sqlalchemy.orm import sessionmaker
 
 from app.artifacts.artifact_routes import build_trainable_artifact_router
 from app.auth.membership_store import build_membership_status_lookup, build_role_lookup
-from app.auth.oidc_login import SessionRevocationStore, build_oidc_login_router
+from app.auth.my_role_routes import build_my_role_router
+from app.auth.oidc_login import (
+    SessionRevocationStore,
+    build_oidc_login_router,
+    require_identity_provider_in_boundary,
+)
 from app.auth.oidc_settings import OidcSettings
 from app.auth.session_principal import SessionPrincipalResolver
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -210,6 +215,9 @@ def create_app() -> FastAPI:
         )
     production = os.environ.get("SOVRA_ENVIRONMENT") == "production"
     settings = OidcSettings.from_env(production=production)
+    # FTF-H027-P4c: under an enforced boundary, an identity provider outside it stops the
+    # API at start with a typed reason, instead of every login failing closed later.
+    require_identity_provider_in_boundary(settings, boundary)
     app_settings = Settings.from_env()
 
     # See module docstring: resolving `*_secret_ref` to a real value is a
@@ -237,6 +245,12 @@ def create_app() -> FastAPI:
             signing_key=signing_key,
             membership_lookup=build_membership_status_lookup(session_factory),
             revocations=revocations,
+        )
+    )
+    # FTF-0520-P2a: the caller's own role for a project, next to the auth session routes.
+    app.include_router(
+        build_my_role_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )
     app.include_router(

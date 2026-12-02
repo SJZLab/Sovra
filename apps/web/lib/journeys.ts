@@ -119,6 +119,24 @@ export const JOURNEYS: Journey[] = [
     ],
   },
   {
+    slug: "dataset-report",
+    title: "Dataset report",
+    params: [
+      { name: "organizationId", label: "Organization ID" },
+      { name: "projectId", label: "Project ID" },
+      { name: "datasetId", label: "Dataset ID" },
+    ],
+  },
+  {
+    slug: "dataset-review",
+    title: "Dataset review (Argilla)",
+    params: [
+      { name: "organizationId", label: "Organization ID" },
+      { name: "projectId", label: "Project ID" },
+      { name: "datasetId", label: "Dataset ID" },
+    ],
+  },
+  {
     slug: "dataset-mapping",
     title: "Dataset preview, field mapping and approval",
     params: [
