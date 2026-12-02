@@ -71,9 +71,11 @@ minutes). `--all-tests-per-mutant` restores the old behaviour.
 `--also-test` names an unchanged proof (CI passes every tests/tasks and tests/reference file the
 pull request did not change but which references a changed module). It judges only the mutants
 of the modules its file references, with no fallback and only after the --test commands left
-the mutant green, and it is dropped with a notice when it is
-not green on the unmutated tree: it is not this change's proof, and a red test would "kill"
-every mutant. Before this, only the tests a pull request changed counted, so a line already
+the mutant green. One that references no mutated module is dropped. One that references a mutated
+module and is not green on the unmutated tree FAILS the gate (exit 1): the change broke an
+existing proof. With `--drop-red-also-tests` (only for a machine that cannot run that proof; CI
+never passes it) such a proof is dropped and listed instead, because a red test would "kill"
+every mutant. Before `--also-test`, only the tests a pull request changed counted, so a line already
 proven by a merged task test had to be proven a second time (2026-12-02: four pull requests each
 lost a CI round to that).
 
@@ -1002,8 +1004,16 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="CMD",
         help="an unchanged proof (shell command naming its test file); repeatable. It judges "
-        "only the mutants of modules its file references, and is dropped with a notice when it "
-        "references no mutated module or is not green on the unmutated tree",
+        "only the mutants of modules its file references and is dropped when it references no "
+        "mutated module. One that references a mutated module and is not green on the unmutated "
+        "tree fails the gate: the change broke an existing proof",
+    )
+    ap.add_argument(
+        "--drop-red-also-tests",
+        action="store_true",
+        help="do not fail on an --also-test that is red on the unmutated tree; drop it, list it "
+        "at the end, and judge mutants without it. Only for a local environment that cannot run "
+        "that proof (say so in the pull request); CI never passes this",
     )
     ap.add_argument(
         "--files",
@@ -1112,6 +1122,7 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 _write_json(args, root, targets, baseline, mutants, generated, t_start)
                 return 1
         also_texts: dict[str, str | None] = {}
+        red_also: list[tuple[str, str]] = []
         seconds_also: dict[str, float] = {}
         for cmd in dict.fromkeys(c for c in args.also_test if c not in args.test):
             test_file = test_file_of(cmd)
@@ -1132,9 +1143,29 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
             if verdict != "PASS":
                 # Not this change's proof: its own CI step judges it. It cannot judge mutants.
                 print(f"also-test  DROPPED (baseline {verdict}) {secs:6.1f}s  {cmd}")
+                red_also.append((cmd, verdict))
                 continue
             print(f"also-test  {verdict:<7} {secs:6.1f}s  {cmd}")
             also_texts[cmd] = text
+        if red_also:
+            # An unchanged proof that names a changed module and fails before any mutation is an
+            # existing proof this change broke (or one this machine cannot run). Dropping it with
+            # one line let exactly that through a local run (2026-12-02: a changed CLI signature
+            # broke another task's proof, the gate reported 18 of 18 killed, CI's gate was red).
+            print(
+                f"mutation_gate: {len(red_also)} ALSO-TEST(S) RED ON THE UNMUTATED TREE -- each "
+                "references a module this change touches and fails before any mutation:"
+            )
+            for cmd, verdict in red_also:
+                print(f"  {verdict:<7} {cmd}")
+            if not args.drop_red_also_tests:
+                print(
+                    "mutation_gate: run them and fix the break. Only if this machine cannot run "
+                    "one of them, pass --drop-red-also-tests and say so in the pull request."
+                )
+                _write_json(args, root, targets, baseline, mutants, generated, t_start)
+                return 1
+            print("mutation_gate: --drop-red-also-tests given: they judge no mutant in this run.")
         texts: dict[str, str | None] = {}
         for cmd in args.test:
             test_file = None if args.all_tests_per_mutant else test_file_of(cmd)
