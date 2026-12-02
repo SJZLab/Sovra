@@ -81,8 +81,8 @@ def _raises(exc_type: type[BaseException], fn, *args: object, **kwargs: object) 
 def test_event_kinds_and_enums_are_pinned() -> None:
     check(
         "FTF-0903-A1",
-        "event kinds are exactly workflow/log/span",
-        EVENT_KINDS == ("workflow", "log", "span"),
+        "event kinds are exactly workflow/log/span/reconciliation_alert (FTF-0808-P2)",
+        EVENT_KINDS == ("workflow", "log", "span", "reconciliation_alert"),
     )
     check(
         "FTF-0903-A1",
