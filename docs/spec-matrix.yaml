@@ -9998,15 +9998,19 @@ FTF-0807:
   proving_symbol: ''
   proving_test: ''
 FTF-0808:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Verified termination compensation and reconciliation
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
+    PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
+    reconciliation-store and alert ports). The durable record store adapter and the Temporal
+    activity registration are not built here (no schema change; no worker host yet).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_0808.py
 FTF-0809:
   certification_state: NONE
   criticality: MUST
