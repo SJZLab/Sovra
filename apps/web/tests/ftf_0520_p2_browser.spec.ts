@@ -15,6 +15,7 @@ import type { Route } from "./browser/ftf_0520_p2_entry";
 import {
   axeProblems,
   keyboardProblems,
+  mirrorWalk,
   overflowProblems,
   rtlProblems,
   type Locale,
@@ -263,7 +264,7 @@ const STATES: UiState[] = [
       get(MY_ROLE, { role: "organization_admin" }),
       post(SYNC, { members: 3, removed: 1, revoked: 1, revocations_completed: 1 }),
     ],
-    steps: ["admin-sync"],
+    steps: ["admin-sync", "sync-confirm"],
     ready: '[data-testid="admin-synced"]',
   },
   {
@@ -325,6 +326,13 @@ const STATES: UiState[] = [
       ),
     ],
     ready: '[data-testid="exports-partial"]',
+  },
+  {
+    id: "admin: sync confirm",
+    routes: [...ready(), get(MY_ROLE, { role: "organization_admin" })],
+    steps: ["admin-sync"],
+    ready: '[data-testid="sync-confirm"]',
+    modal: true,
   },
   {
     id: "records error",
@@ -492,22 +500,12 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
       );
       expect(dirs.length).toBeGreaterThan(2);
       expect(new Set(dirs)).toEqual(new Set(["rtl"]));
-      const stop = () =>
-        page.evaluate(() => {
-          const el = document.activeElement as HTMLElement;
-          return `${el.tagName}|${el.getAttribute("data-testid") ?? ""}|${(el as HTMLInputElement).value ?? ""}`;
-        });
-      const forward: string[] = [];
-      for (let i = 0; i < 6; i++) {
-        await page.keyboard.press("Tab");
-        forward.push(await stop());
-      }
-      const backward: string[] = [];
-      for (let i = 0; i < 5; i++) {
-        await page.keyboard.press("Shift+Tab");
-        backward.push(await stop());
-      }
-      expect(backward).toEqual(forward.slice(0, -1).reverse());
+      // The whole screen, walked between two sentinels (independent of the browser's
+      // end-of-document behaviour); a radio group is one stop.
+      const { forward, backward } = await mirrorWalk(page, '[data-testid="dataset-review"]');
+      expect(forward.at(-1)).toMatch(/^BUTTON\|walk-end\|/);
+      expect(forward.filter((s) => s.startsWith("RADIO|")).length).toBeGreaterThan(0);
+      expect(backward).toEqual([...forward.slice(0, -1).reverse(), "BUTTON|walk-start|walk-start"]);
     } finally {
       await page.close();
     }
@@ -733,6 +731,172 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 60_000);
 
+  test("P4-F2 while a decision is in flight focus stays on its button and the record announces it", async () => {
+    for (const locale of ["en", "ar"] as Locale[]) {
+      const page = await openState(
+        custom(
+          `in flight ${locale}`,
+          [...ready(PLAIN), { method: "POST", path: RESPONSES(QUEUE), pending: true }],
+          `[data-testid="item-form-${ITEM_C}"]`,
+          [`item-reject-${ITEM_C}`],
+        ),
+        locale,
+        "light",
+      );
+      try {
+        await page.evaluate(() => {
+          const w = window as unknown as { __posts: number; fetch: typeof fetch };
+          const real = w.fetch;
+          w.__posts = 0;
+          w.fetch = ((u: RequestInfo, i?: RequestInit) => {
+            if (i?.method === "POST") w.__posts++;
+            return real(u, i);
+          }) as typeof fetch;
+        });
+        await page.getByTestId(`item-submit-${ITEM_C}`).focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId(`item-busy-${ITEM_C}`).waitFor({ state: "visible" });
+        const at = await page.evaluate(() => {
+          const el = document.activeElement as HTMLElement;
+          return {
+            testid: el.getAttribute("data-testid"),
+            ariaDisabled: el.getAttribute("aria-disabled"),
+            // Not natively disabled: some browsers move focus to <body> from a focused button
+            // that becomes disabled, so this cannot depend on the Chromium build.
+            nativeDisabled: (el as HTMLButtonElement).disabled,
+          };
+        });
+        expect(at, locale).toEqual({
+          testid: `item-submit-${ITEM_C}`,
+          ariaDisabled: "true",
+          nativeDisabled: false,
+        });
+        const busy = page.getByTestId(`item-busy-${ITEM_C}`);
+        expect(await busy.getAttribute("role")).toBe("status");
+        // pressing again (Enter and Space) while in flight sends nothing more
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Space");
+        await page.waitForTimeout(50);
+        expect(
+          await page.evaluate(() => (window as unknown as { __posts: number }).__posts),
+          locale,
+        ).toBe(1);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("P4-F6 Sync reviewers: keyboard-reachable confirm; Escape returns focus to Sync; confirm moves it to the outcome", async () => {
+    for (const locale of ["en", "ar"] as Locale[]) {
+      const page = await openState(
+        custom(
+          `sync ${locale}`,
+          [
+            ...ready(PLAIN),
+            get(MY_ROLE, { role: "organization_admin" }),
+            post(SYNC, { members: 3, removed: 1, revoked: 1, revocations_completed: 1 }),
+          ],
+          '[data-testid="admin-sync"]',
+        ),
+        locale,
+        "light",
+      );
+      try {
+        // A double Enter on Sync never revokes: the dialog opens on Cancel (least destructive).
+        await page.getByTestId("admin-sync").focus();
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "visible" });
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "sync-cancel",
+        );
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "detached" });
+        await page.waitForTimeout(100);
+        expect(await page.getByTestId("admin-synced").count(), locale).toBe(0);
+        await page.getByTestId("admin-sync").focus();
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "visible" });
+        const inDialog = () =>
+          page.evaluate(() => Boolean(document.activeElement?.closest('[role="alertdialog"]')));
+        expect(await inDialog(), locale).toBe(true);
+        await page.keyboard.press("Escape");
+        await page.getByRole("alertdialog").waitFor({ state: "detached" });
+        await page
+          .waitForFunction(
+            () => document.activeElement?.getAttribute("data-testid") === "admin-sync",
+            null,
+            { timeout: 5_000 },
+          )
+          .catch(async () => {
+            const at = await page.evaluate(
+              () =>
+                `${document.activeElement?.tagName}|${document.activeElement?.getAttribute("data-testid")}|${document.activeElement?.id}`,
+            );
+            throw new Error(`${locale}: focus after Escape is ${at}, not admin-sync`);
+          });
+        await page.keyboard.press("Enter");
+        await page.getByTestId("sync-confirm").waitFor({ state: "visible" });
+        await page.getByTestId("sync-confirm").focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId("admin-synced").waitFor({ state: "visible" });
+        await page.waitForFunction(() => document.activeElement?.id.endsWith("-admin-outcome"));
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("P4 the export confirm dialog opens on Cancel: a double Enter never starts the export", async () => {
+    const page = await openState(find("export: confirm dialog"), "en", "light");
+    try {
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-cancel",
+      );
+      await page.keyboard.press("Enter");
+      await page.getByTestId("export-confirm").waitFor({ state: "detached" });
+      await page.waitForTimeout(100);
+      expect(await page.getByTestId("export-pending").count()).toBe(0);
+      expect(await page.getByTestId("export-done").count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("P4-E14 focus is on the export outcome after Confirm and after Resume, never <body>", async () => {
+    const outcomeFocused = (page: Page) =>
+      page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-outcome",
+        null,
+        { timeout: 5_000 },
+      );
+    const failed = await openState(find("export: failed"), "en", "light");
+    try {
+      await outcomeFocused(failed);
+    } finally {
+      await failed.close();
+    }
+    const pending = await openState(find("export: pending, resumable"), "en", "light");
+    try {
+      // The Resume request stays in flight: focus must already be on the outcome region,
+      // not on <body> where the unmounted Resume button would leave it.
+      await pending.evaluate(() => {
+        const w = window as unknown as { fetch: typeof fetch };
+        const real = w.fetch;
+        w.fetch = ((u: RequestInfo, i?: RequestInit) =>
+          i?.method === "POST"
+            ? new Promise<Response>(() => undefined)
+            : real(u, i)) as typeof fetch;
+      });
+      await pending.getByTestId("export-resume").focus();
+      await pending.keyboard.press("Enter");
+      await pending.getByTestId("export-pending").waitFor({ state: "visible" });
+      await outcomeFocused(pending);
+    } finally {
+      await pending.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
@@ -746,6 +910,7 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
       "export: refused",
       "export: unbound reply",
       "export: list partial",
+      "admin: sync confirm",
     ]) {
       const page = await openState(find(id), "ar", "light");
       try {
@@ -754,7 +919,17 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
             .querySelector(`[data-testid="${root}"]`)!
             .cloneNode(true) as HTMLElement;
           clone.querySelectorAll("bdi, style").forEach((b) => b.remove());
-          return clone.innerText;
+          // A dialog renders in a portal outside the root: read it too.
+          const dialogs = Array.from(
+            document.querySelectorAll('[role="alertdialog"], [role="dialog"]'),
+          )
+            .map((d) => {
+              const c = d.cloneNode(true) as HTMLElement;
+              c.querySelectorAll("bdi, style").forEach((b) => b.remove());
+              return c.textContent ?? "";
+            })
+            .join(" ");
+          return `${clone.innerText} ${dialogs}`;
         }, ROOT);
         const words = (text.match(/[A-Za-z]{3,}/g) ?? []).filter((w) => w !== "Argilla");
         expect(words, id).toEqual([]);

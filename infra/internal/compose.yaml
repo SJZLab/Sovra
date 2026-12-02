@@ -1,0 +1,291 @@
+# FTF-R008 -- INTERNAL_COMPACT placement (FINE_TUNING_FACTORY_RELEASE_1.md Section 79.1-79.2):
+# several isolated CPU services on one host, each component with its own identity, database role,
+# object-store identity and private network. Seven components do not mean seven servers or seven
+# containers; every supporting dependency is here and in infra/internal/dependency-inventory.yaml,
+# and tests/integration/test_internal_placement.py fails when the two differ.
+#
+# Rules this file keeps (each checked by the placement test):
+#   * every image is pinned by digest, or built here from Dockerfiles whose bases are digests;
+#   * no credential is in this file: every secret is a Docker secret whose value comes from the
+#     operator's environment (exported from the organization's secret store, never committed);
+#   * every datastore requires authentication, and each client has its own least-privilege role;
+#   * no port is published except the declared front door (FTF-R008-P1b: the Factory API);
+#   * networks are `internal` (no route out of the host), one per trust zone;
+#   * LiteLLM and the identity provider are NOT deployed: they are the organization's existing
+#     services, declared in the inventory (Section 77.3; Control-plane ruling GAP D).
+#
+# Run (every SOVRA_* secret variable below must be set, or compose refuses to start):
+#   docker compose -f infra/internal/compose.yaml up -d --wait
+name: sovra-internal
+
+x-postgres-image: &postgres-image postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # 16-alpine
+
+services:
+  postgres:
+    image: *postgres-image
+    command: ["postgres", "-c", "hba_file=/etc/sovra/pg_hba.conf", "-c", "password_encryption=scram-sha-256"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/sovra_db_superuser
+    secrets:
+      - sovra_db_superuser
+      - sovra_db_factory_migrate
+      - sovra_db_factory_app
+      - sovra_db_temporal
+      - sovra_db_mlflow
+      - sovra_db_argilla
+    volumes:
+      - ./postgres/pg_hba.conf:/etc/sovra/pg_hba.conf:ro
+      - ./postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-databases.sh:ro
+      - postgres_data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  seaweedfs-tls:
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # 3.11-slim
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/sovra/tls.sh"]
+    volumes:
+      - ./seaweedfs/tls.sh:/etc/sovra/tls.sh:ro
+      - seaweedfs_tls:/tls
+    tmpfs: [/tmp]
+    network_mode: none
+    restart: "no"
+
+  seaweedfs-mlflow:
+    image: &seaweedfs-image chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc # 3.99
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    command: ["mlflow"]
+    secrets: [sovra_s3_mlflow_access_key, sovra_s3_mlflow_secret_key]
+    volumes:
+      - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
+      - seaweedfs_mlflow_data:/data
+      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+    depends_on:
+      seaweedfs-tls: {condition: service_completed_successfully}
+    networks: [data]
+    healthcheck: &seaweedfs-health
+      # The master listens on the container's loopback only; this probe runs inside it.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  seaweedfs-factory:
+    image: *seaweedfs-image
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    command: ["factory"]
+    secrets: [sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
+    volumes:
+      - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
+      - seaweedfs_factory_data:/data
+      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+    depends_on:
+      seaweedfs-tls: {condition: service_completed_successfully}
+    networks: [data]
+    healthcheck: *seaweedfs-health
+
+  openbao:
+    build: ./openbao
+    volumes:
+      - openbao_data:/openbao/data
+    networks: [secrets]
+    healthcheck:
+      # Sealed or uninitialized still answers; the probe only waits for the listener.
+      test: ["CMD", "python3", "-c", "import urllib.request,urllib.error\ntry:\n urllib.request.urlopen('http://127.0.0.1:8200/v1/sys/health',timeout=3)\nexcept urllib.error.HTTPError:\n pass"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  mlflow-bucket:
+    build: ./mlflow
+    entrypoint: ["/bin/sh", "/opt/mlflow/entrypoint.sh", "bucket"]
+    secrets:
+      - sovra_s3_mlflow_access_key
+      - sovra_s3_mlflow_secret_key
+    depends_on:
+      seaweedfs-mlflow: {condition: service_healthy}
+    networks: [data]
+    restart: "no"
+
+  mlflow:
+    build: ./mlflow
+    secrets:
+      - sovra_db_mlflow
+      - sovra_s3_mlflow_access_key
+      - sovra_s3_mlflow_secret_key
+      - sovra_mlflow_admin_password
+      - sovra_mlflow_flask_secret_key
+    depends_on:
+      postgres: {condition: service_healthy}
+      mlflow-bucket: {condition: service_completed_successfully}
+    networks: [data, control]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  redis:
+    image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38 # 7.2.13-alpine
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    secrets: [sovra_redis_argilla]
+    volumes:
+      - ./redis/start.sh:/etc/sovra/start.sh:ro
+    networks: [review]
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  opensearch-tls-volume:
+    # One-shot: a new named volume is root-owned; hand it to the search node's own user (1000) and
+    # exit. It writes nothing else and is not a long-running service.
+    image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4 # 2.19.1
+    user: "0:0"
+    entrypoint: ["/bin/chown", "1000:1000", "/usr/share/opensearch/config/sovra-tls", "/usr/share/opensearch/config/sovra-ca"]
+    volumes:
+      - opensearch_tls:/usr/share/opensearch/config/sovra-tls
+      - opensearch_ca:/usr/share/opensearch/config/sovra-ca
+    network_mode: none
+    restart: "no"
+
+  opensearch:
+    image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4 # 2.19.1
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    depends_on:
+      opensearch-tls-volume: {condition: service_completed_successfully}
+    environment:
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    secrets: [sovra_opensearch_admin, sovra_opensearch_argilla]
+    volumes:
+      - ./opensearch/start.sh:/etc/sovra/start.sh:ro
+      - opensearch_tls:/usr/share/opensearch/config/sovra-tls
+      - opensearch_ca:/usr/share/opensearch/config/sovra-ca
+      - opensearch_data:/usr/share/opensearch/data
+    networks: [review]
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  argilla-server:
+    image: &argilla-image argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0 # v2.8.0
+    entrypoint: ["/bin/bash", "/etc/sovra/start.sh"]
+    command: ["server"]
+    secrets: &argilla-secrets
+      - sovra_db_argilla
+      - sovra_redis_argilla
+      - sovra_opensearch_argilla
+      - sovra_argilla_auth_secret_key
+      - sovra_argilla_owner_password
+      - sovra_argilla_owner_api_key
+    volumes: &argilla-volumes
+      - ./argilla/start.sh:/etc/sovra/start.sh:ro
+      - opensearch_ca:/etc/sovra/opensearch-ca:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      opensearch: {condition: service_healthy}
+    networks: [data, review, control]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:6900/api/v1/version', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  argilla-worker:
+    image: *argilla-image
+    entrypoint: ["/bin/bash", "/etc/sovra/start.sh"]
+    command: ["worker"]
+    secrets: *argilla-secrets
+    volumes: *argilla-volumes
+    depends_on:
+      argilla-server: {condition: service_healthy}
+    networks: [data, review]
+
+  temporal-tls:
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # 3.11-slim
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/sovra/tls.sh"]
+    volumes:
+      - ./temporal/tls.sh:/etc/sovra/tls.sh:ro
+      - temporal_tls_server:/tls/server
+      - temporal_tls_factory:/tls/factory
+    tmpfs: [/tmp]
+    network_mode: none
+    restart: "no"
+
+  temporal-schema:
+    image: &temporal-admin-image temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820 # 1.24.2-tctl-1.18.1-cli-0.13.2
+    entrypoint: ["/bin/sh", "/etc/sovra/schema.sh"]
+    secrets: [sovra_db_temporal]
+    volumes:
+      - ./temporal/schema.sh:/etc/sovra/schema.sh:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [data]
+    restart: "no"
+
+  temporal:
+    image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9 # 1.24.2
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    secrets: [sovra_db_temporal]
+    volumes:
+      - ./temporal/start.sh:/etc/sovra/start.sh:ro
+      - temporal_tls_server:/etc/sovra/temporal-tls:ro
+    depends_on:
+      temporal-tls: {condition: service_completed_successfully}
+      temporal-schema: {condition: service_completed_successfully}
+    networks: [data, control]
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator cluster health --address temporal:7233 --tls-ca-path /etc/sovra/temporal-tls/ca.pem --tls-cert-path /etc/sovra/temporal-tls/server.pem --tls-key-path /etc/sovra/temporal-tls/server.key --tls-server-name temporal | grep -q SERVING"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+networks:
+  # Every network is internal: no route off the host. Only the front door network (P1b) is not.
+  data: {internal: true}
+  control: {internal: true}
+  review: {internal: true}
+  secrets: {internal: true}
+
+volumes:
+  postgres_data:
+  seaweedfs_mlflow_data:
+  seaweedfs_factory_data:
+  seaweedfs_tls:
+  openbao_data:
+  opensearch_tls:
+  opensearch_ca:
+  opensearch_data:
+  temporal_tls_server:
+  temporal_tls_factory:
+
+secrets:
+  sovra_db_superuser: {environment: SOVRA_DB_SUPERUSER_PASSWORD}
+  sovra_db_factory_migrate: {environment: SOVRA_DB_FACTORY_MIGRATE_PASSWORD}
+  sovra_db_factory_app: {environment: SOVRA_DB_FACTORY_APP_PASSWORD}
+  sovra_db_temporal: {environment: SOVRA_DB_TEMPORAL_PASSWORD}
+  sovra_db_mlflow: {environment: SOVRA_DB_MLFLOW_PASSWORD}
+  sovra_db_argilla: {environment: SOVRA_DB_ARGILLA_PASSWORD}
+  sovra_s3_mlflow_access_key: {environment: SOVRA_S3_MLFLOW_ACCESS_KEY}
+  sovra_s3_mlflow_secret_key: {environment: SOVRA_S3_MLFLOW_SECRET_KEY}
+  sovra_s3_factory_access_key: {environment: SOVRA_S3_FACTORY_ACCESS_KEY}
+  sovra_s3_factory_secret_key: {environment: SOVRA_S3_FACTORY_SECRET_KEY}
+  sovra_mlflow_admin_password: {environment: SOVRA_MLFLOW_ADMIN_PASSWORD}
+  sovra_mlflow_flask_secret_key: {environment: SOVRA_MLFLOW_FLASK_SECRET_KEY}
+  sovra_redis_argilla: {environment: SOVRA_REDIS_ARGILLA_PASSWORD}
+  sovra_opensearch_admin: {environment: SOVRA_OPENSEARCH_ADMIN_PASSWORD}
+  sovra_opensearch_argilla: {environment: SOVRA_OPENSEARCH_ARGILLA_PASSWORD}
+  sovra_argilla_auth_secret_key: {environment: SOVRA_ARGILLA_AUTH_SECRET_KEY}
+  sovra_argilla_owner_password: {environment: SOVRA_ARGILLA_OWNER_PASSWORD}
+  sovra_argilla_owner_api_key: {environment: SOVRA_ARGILLA_OWNER_API_KEY}
