@@ -128,6 +128,13 @@ def render_boundary_policies(
     workload that serves it. Raises `BoundaryPolicyError`; never renders a partial set."""
     if not workloads:
         raise BoundaryPolicyError("boundary_no_workloads", "no surface workload is named")
+    selectors = [tuple(sorted(dict(labels).items())) for labels in workloads.values()]
+    if len(set(selectors)) != len(selectors):
+        # NetworkPolicies are additive: one pod set selected for two surfaces would get the
+        # union of both allowlists, so a workload serves exactly one surface.
+        raise BoundaryPolicyError(
+            "boundary_workload_shared", "two surfaces name the same workload selector"
+        )
     objects: list[dict[str, Any]] = []
     for surface in sorted(workloads):
         if surface not in BOUNDARY_SURFACES:

@@ -245,6 +245,34 @@ def test_refusals() -> None:
     )
     check(
         "FTF-H027-P3A-R",
+        "one workload selector named for two surfaces is refused (allowlists would add up)",
+        _code(lambda: _render(_doc(), {"training": {"app": "w"}, "data": {"app": "w"}}))
+        == "boundary_workload_shared",
+    )
+    import dataclasses
+    import ipaddress
+
+    loaded = parse_private_boundary(_doc(training=[STORE]))
+    for label, network, expected in (
+        ("cloud-metadata", "169.254.169.254/32", "MetadataEndpointExposedError"),
+        ("public", "100.64.0.10/32", "PublicCidrEndpointError"),
+    ):
+        endpoint = dataclasses.replace(
+            loaded.surfaces["training"][0], network=ipaddress.ip_network(network)
+        )
+        forged = dataclasses.replace(loaded, surfaces={**loaded.surfaces, "training": (endpoint,)})
+        check(
+            "FTF-H027-P3A-E",
+            f"a {label} endpoint that got past the loader is still refused by the renderer",
+            _code(
+                lambda forged=forged: bnp.render_boundary_policies(
+                    forged, organization_id="o", namespace="n", workloads={"training": {"a": "b"}}
+                )
+            )
+            == f"boundary_endpoint_refused:{expected}",
+        )
+    check(
+        "FTF-H027-P3A-R",
         "no workload at all is refused",
         _code(lambda: _render(_doc(), {})) == "boundary_no_workloads",
     )
@@ -309,6 +337,11 @@ FAULTS: list[tuple[str, str, str]] = [
     ),
     ("name not validated", r"    if _NAME_RE\.fullmatch\(name\) is None:\n", "    if False:\n"),
     ("empty workloads accepted", r"    if not workloads:\n", "    if False:\n"),
+    (
+        "a shared workload selector accepted",
+        r"    if len\(set\(selectors\)\) != len\(selectors\):\n",
+        "    if False:\n",
+    ),
 ]
 
 

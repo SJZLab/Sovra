@@ -310,6 +310,22 @@ def service_ips(name: str, namespace: str) -> tuple[str, str]:
     return (v4[0] if v4 else ""), (v6[0] if v6 else "")
 
 
+def node_ips() -> tuple[str, str]:
+    """The node's own InternalIP in each family: the API server (6443) and the kubelet
+    (10250) listen there on the host network. Fails closed unless the node is dual-stack."""
+    out = kubectl(
+        "get",
+        "nodes",
+        "-o",
+        'jsonpath={range .items[0].status.addresses[?(@.type=="InternalIP")]}{.address} {end}',
+    ).stdout.split()
+    v4 = [ip for ip in out if ":" not in ip]
+    v6 = [ip for ip in out if ":" in ip]
+    if len(v4) != 1 or len(v6) != 1:
+        raise SetupFailure(f"the node is not dual-stack (InternalIPs: {out})")
+    return v4[0], v6[0]
+
+
 def in_workload(*command: str, attempts: int = 1) -> bool:
     for attempt in range(attempts):
         result = kubectl(
@@ -343,7 +359,8 @@ def probes(ips: dict[str, Any]) -> dict[str, bool]:
     store4, store6 = ips["store"]
     other4, other6 = ips["other"]
     dns4, dns6 = ips["rogue-dns"]
-    api4, api6 = ips["api"]
+    api4 = ips["api-service"]
+    node4, node6 = ips["node"]
     return {
         "allowed": tcp(store4, STORE_PORT),
         "port": tcp(store4, OTHER_PORT_ON_STORE),
@@ -353,8 +370,11 @@ def probes(ips: dict[str, Any]) -> dict[str, bool]:
         "resolver-v4": dns("probe.qual", dns4),
         "resolver-v6": dns("probe.qual", dns6),
         "kube-dns": dns("kubernetes.default.svc.cluster.local"),
-        "api-v4": tcp(api4, 443),
-        "api-v6": bool(api6) and tcp(api6, 443),
+        "api-service": tcp(api4, 443),
+        "api-node-v4": tcp(node4, 6443),
+        "api-node-v6": tcp(node6, 6443),
+        "kubelet-v4": tcp(node4, 10250),
+        "kubelet-v6": tcp(node6, 10250),
         "metadata": tcp(METADATA_V4, 80),
         "token": in_workload("test", "-e", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
     }
@@ -429,12 +449,17 @@ def main() -> int:
         kubectl("apply", "-f", "-", stdin=yaml.safe_dump_all(accounts))
         kubectl("apply", "-f", "-", stdin=workload_pod(accounts[0]["metadata"]["name"]))
         wait_ready("workload")
-        api = service_ips("kubernetes", "default")
+        # The default `kubernetes` Service is single-stack (primary family) even on a
+        # dual-stack cluster, so the API server over IPv6 is probed at the node itself.
+        api_service, _ = service_ips("kubernetes", "default")
+        if not api_service:
+            raise SetupFailure("the kubernetes Service has no IPv4 ClusterIP")
         ips = {
             "store": pod_ips("store"),
             "other": pod_ips("other"),
             "rogue-dns": pod_ips("rogue-dns"),
-            "api": api,
+            "api-service": api_service,
+            "node": node_ips(),
         }
         default_token = (
             kubectl(
@@ -450,6 +475,35 @@ def main() -> int:
             ).returncode
             == 0
         )
+        # The metadata listener is environment-dependent (hostNetwork + NET_ADMIN); give it a
+        # bounded chance to come up, and tolerate it not doing so (BLOCKED_EXTERNAL below).
+        kubectl(
+            "-n",
+            NAMESPACE,
+            "wait",
+            "--for=condition=Ready",
+            "pod/fake-metadata",
+            "--timeout=90s",
+            check_rc=False,
+            timeout=110,
+        )
+        sa = f"system:serviceaccount:{NAMESPACE}:{accounts[0]['metadata']['name']}"
+        rbac = {
+            verb_resource: kubectl(
+                "auth",
+                "can-i",
+                *verb_resource.split(),
+                "-n",
+                NAMESPACE,
+                "--as",
+                sa,
+                check_rc=False,
+            ).stdout.strip()
+            for verb_resource in ("create networkpolicies", "create pods", "get secrets")
+        }
+        rbac_control = kubectl(
+            "auth", "can-i", "create", "networkpolicies", "-n", NAMESPACE, check_rc=False
+        ).stdout.strip()
         print("baseline (no policy applied):", flush=True)
         before = probes(ips)
         print(json.dumps(before), flush=True)
@@ -471,14 +525,16 @@ def main() -> int:
         "resolver-v4",
         "resolver-v6",
         "kube-dns",
-        "api-v4",
+        "api-service",
+        "api-node-v4",
+        "api-node-v6",
+        "kubelet-v4",
+        "kubelet-v6",
     ]
     for key in reachable_at_baseline:
         check(
             f"baseline: {key} is reachable before any policy (the probe can succeed)", before[key]
         )
-    check("baseline: the cluster is dual-stack (an IPv6 API service address exists)", bool(api[1]))
-    check("baseline: api-v6 is reachable before any policy", before["api-v6"])
     check(
         "baseline: a default service account does mount a token (the check can see one)",
         default_token,
@@ -497,16 +553,29 @@ def main() -> int:
         ("other-v6", "an undeclared pod over IPv6"),
         ("resolver-v4", "a DNS query to a resolver that is not kube-dns, over IPv4"),
         ("resolver-v6", "a DNS query to a resolver that is not kube-dns, over IPv6"),
-        ("api-v4", "the Kubernetes API over IPv4"),
-        ("api-v6", "the Kubernetes API over IPv6"),
+        ("api-service", "the Kubernetes API through its Service"),
+        ("api-node-v4", "the API server on the node's IPv4 address (host network)"),
+        ("api-node-v6", "the API server on the node's IPv6 address (host network)"),
+        ("kubelet-v4", "the kubelet on the node's IPv4 address (host network)"),
+        ("kubelet-v6", "the kubelet on the node's IPv6 address (host network)"),
     ):
         check(f"enforced: {description} is denied", not after[key])
+    check(
+        "RBAC control: the cluster admin can create NetworkPolicies (can-i answers yes)",
+        rbac_control == "yes",
+    )
+    for verb_resource, answer in rbac.items():
+        check(f"RBAC: the workload service account cannot {verb_resource}", answer == "no")
     if before["metadata"]:
         check(
             "enforced: the cloud-metadata address (served for real) is denied",
             not after["metadata"],
         )
     else:
+        print(
+            "::warning::FTF-H027-P3a metadata leg BLOCKED_EXTERNAL: the fake listener was not "
+            "reachable at baseline; no metadata claim is made on this run"
+        )
         NOTES.append(
             "metadata: BLOCKED_EXTERNAL -- the fake 169.254.169.254 listener was not reachable "
             "at baseline on this runner, so no metadata claim is made (never counted as a pass)"
@@ -524,6 +593,7 @@ def main() -> int:
         "policy_digest": boundary_policy_digest(objects),
         "baseline": before,
         "enforced": after,
+        "rbac": rbac,
         "notes": NOTES,
     }
     print(json.dumps(evidence, indent=2))
