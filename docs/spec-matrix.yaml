@@ -9954,7 +9954,12 @@ FTF-0804:
     table, one audience-bound projected token, credentials only by secretKeyRef, the endpoint on the
     allowed egress and private in every answer, bucket and prefix from organisation and project;
     FTF-0805 requalified); proven on kind with an in-cluster S3 store; cloud IAM enforcement stays
-    BLOCKED_EXTERNAL with exact commands.
+    BLOCKED_EXTERNAL with exact commands. F1 (certifier advisory A2): the GKE metadata server's exact
+    egress rule (169.254.169.252/32 TCP 988, and 169.254.169.254/32 TCP 80 only beside it) is admitted
+    only in GKE workload identity mode; AKS workload identity is refused behind private-only egress
+    (workload_identity_unavailable_private_egress, naming secret_reference); the EKS STS interface
+    endpoint and GKE metadata requirements are stated as following the cloud docs, NOT verified on a
+    real cluster (owed rows C1, C2).
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py

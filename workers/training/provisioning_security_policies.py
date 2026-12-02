@@ -147,6 +147,8 @@ FINDING_CODES: tuple[str, ...] = (
     "storage_endpoint_not_allowed_egress",
     "storage_endpoint_not_private",
     "storage_endpoint_unresolved",
+    # FTF-0804-F1: a workload identity that cannot work behind private-only egress.
+    "workload_identity_unavailable_private_egress",
 )
 ADMISSION_PROBES: tuple[str, ...] = ("privileged", "host_path", "host_network", "run_as_root")
 PROBE_LABEL = "sovra.io/provisioning-probe"
@@ -318,26 +320,56 @@ CLOUD_IDENTITIES: Mapping[str, CloudIdentity] = {
         webhook_env=frozenset(),
         pod_labels={},
     ),
+    # FTF-0804-F1: AKS workload identity exchanges its projected token with Microsoft Entra ID,
+    # a public endpoint, which private-only egress cannot reach. It is refused at validate and
+    # at admission (`workload_identity_unavailable_private_egress`; `secret_reference` is the
+    # supported mode), so nothing of its token or webhook is ever rendered: the entry keeps only
+    # the binding shape, and the annotation, which still marks a foreign binding in other modes.
     "aks": CloudIdentity(
         annotation="azure.workload.identity/client-id",
         binding=re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
-        audience="api://AzureADTokenExchange",
-        token_volume="azure-identity-token",
-        token_dir="/var/run/secrets/azure/tokens",
-        token_file="azure-identity-token",
-        binding_env="AZURE_CLIENT_ID",
-        token_env="AZURE_FEDERATED_TOKEN_FILE",
-        webhook_env=frozenset(
-            {
-                "AZURE_CLIENT_ID",
-                "AZURE_TENANT_ID",
-                "AZURE_FEDERATED_TOKEN_FILE",
-                "AZURE_AUTHORITY_HOST",
-            }
-        ),
-        pod_labels={"azure.workload.identity/use": "true"},
+        audience=None,
+        token_volume=None,
+        token_dir=None,
+        token_file=None,
+        binding_env=None,
+        token_env=None,
+        webhook_env=frozenset(),
+        pod_labels={},
     ),
 }
+# Clouds whose workload identity needs a public token exchange (refused behind private egress).
+PUBLIC_TOKEN_EXCHANGE: frozenset[str] = frozenset({"aks"})
+# What each admissible cloud's workload identity needs from the network, stated in the admission
+# evidence. Both follow the cloud's own documentation and are NOT verified on a real cluster of
+# that cloud (owed rows C1 and C2); kind has neither an STS endpoint nor a GKE metadata server.
+WORKLOAD_IDENTITY_NETWORK: Mapping[str, Mapping[str, object]] = {
+    "eks": {
+        "requirement": (
+            "the job exchanges its token with the regional AWS STS endpoint, which must be a VPC "
+            "interface endpoint with a private address the namespace's NetworkPolicy allows"
+        ),
+        "source": "https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html",
+        "verified_on_real_cluster": False,
+        "owed": "C1",
+    },
+    "gke": {
+        "requirement": (
+            "the job reaches the node's GKE metadata server: egress to 169.254.169.252/32 TCP "
+            "988, and with GKE Dataplane V2 also 169.254.169.254/32 TCP 80"
+        ),
+        "source": "https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity#restrictions",
+        "verified_on_real_cluster": False,
+        "owed": "C2",
+    },
+}
+# The only link-local egress any NetworkPolicy may carry, and only in GKE workload identity mode:
+# exactly one ipBlock of exactly this /32 and exactly this one TCP port per rule (Google's
+# "Workload Identity Federation for GKE" restrictions, linked above; not verified on a real GKE
+# cluster -- owed row C2). The Dataplane V2 address (169.254.169.254:80) is accepted only in a
+# policy that also carries the metadata server's own rule (169.254.169.252:988), never alone.
+GKE_METADATA_SERVER: tuple[str, str, int] = ("169.254.169.252/32", "TCP", 988)
+GKE_METADATA_DATAPLANE_V2: tuple[str, str, int] = ("169.254.169.254/32", "TCP", 80)
 _IDENTITY_ANNOTATIONS = frozenset(c.annotation for c in CLOUD_IDENTITIES.values())
 TOKEN_MAX_SECONDS = 3600
 STORAGE_MODES = ("workload_identity", "secret_reference")
@@ -908,14 +940,56 @@ def _check_network_policies(run: _Run) -> None:
     # Every policy in the namespace, not only those selecting `job_labels`: controllers add
     # labels to the job's pods (job-name, controller-uid, batch.kubernetes.io/*) that cannot be
     # enumerated in advance, so a policy that selects only them would never be seen otherwise.
+    allowed: list[list[object]] = []
     for policy in listing.get("items") or []:
         spec = policy.get("spec") or {}
-        for key, is_open, code in (
-            ("egress", _egress_rule_open, "network_policy_egress_open"),
-            ("ingress", _ingress_rule_open, "network_policy_ingress_open"),
+        name = policy["metadata"]["name"]
+        if any(_ingress_rule_open(r) for r in spec.get("ingress") or []):
+            run.find("network_policy", "network_policy_ingress_open", "violated", name)
+        egress = [r for r in spec.get("egress") or [] if _egress_rule_open(r)]
+        metadata = [_gke_metadata_rule(run, r) for r in egress]
+        kept = {m for m in metadata if m is not None}
+        # Anything open that is not an exact GKE metadata rule, or the Dataplane V2 rule without
+        # the metadata server's own rule in the same policy, is open.
+        if None in metadata or (
+            GKE_METADATA_DATAPLANE_V2 in kept and GKE_METADATA_SERVER not in kept
         ):
-            if any(is_open(r) for r in spec.get(key) or []):
-                run.find("network_policy", code, "violated", policy["metadata"]["name"])
+            run.find("network_policy", "network_policy_egress_open", "violated", name)
+        allowed += [[name, *m] for m in sorted(kept)]
+    if allowed:
+        run.evidence["cloud_metadata_egress"] = {
+            "cloud": "gke",
+            "rules": allowed,
+            **WORKLOAD_IDENTITY_NETWORK["gke"],
+        }
+
+
+def _gke_metadata_rule(run: _Run, rule: object) -> tuple[str, str, int] | None:
+    """The GKE metadata allowance an open egress rule is, or None. Only in GKE workload identity
+    mode, and only the exact shape: `to` is one ipBlock with exactly the /32 (no `except`), and
+    `ports` is exactly one {protocol: TCP, port} (no endPort, no other port)."""
+    storage = run.target.storage
+    if storage is None or (storage.mode, storage.cloud) != ("workload_identity", "gke"):
+        return None
+    if not isinstance(rule, dict) or set(rule) != {"to", "ports"}:
+        return None
+    peers, ports = rule["to"], rule["ports"]
+    if not isinstance(peers, list) or not isinstance(ports, list) or len(peers) != 1:
+        return None
+    if len(ports) != 1 or not isinstance(peers[0], dict) or not isinstance(ports[0], dict):
+        return None
+    block = peers[0].get("ipBlock") if set(peers[0]) == {"ipBlock"} else None
+    if (
+        not isinstance(block, dict)
+        or set(block) != {"cidr"}
+        or set(ports[0]) != {"protocol", "port"}
+    ):
+        return None
+    shape = (block["cidr"], ports[0]["protocol"], ports[0]["port"])
+    for allowance in (GKE_METADATA_SERVER, GKE_METADATA_DATAPLANE_V2):
+        if (type(shape[2]) is int) and shape == allowance:
+            return allowance
+    return None
 
 
 def _grants_job_identity(subject: dict, ns: str, sa: str, default_binding: bool) -> bool:
@@ -1068,6 +1142,25 @@ def _classify_addresses(run: _Run, addresses: Sequence[str]) -> None:
     for address in addresses:
         if not _private_storage_address(storage.endpoint.host, address):
             run.find("object_storage", "storage_endpoint_not_private", "violated", address)
+
+
+def _check_workload_identity_network(run: _Run) -> None:
+    """A workload identity that needs a public token exchange (AKS: Microsoft Entra ID) cannot
+    work behind the private-only egress this policy enforces: refused, naming the supported mode.
+    For the other clouds, what the identity needs from the network goes into the evidence."""
+    storage = run.target.storage
+    if storage is None or (storage.mode,) != ("workload_identity",):
+        return
+    cloud = str(storage.cloud)
+    if cloud in PUBLIC_TOKEN_EXCHANGE:
+        run.find(
+            "object_storage",
+            "workload_identity_unavailable_private_egress",
+            "violated",
+            f"{cloud}: the token exchange is public; use secret_reference",
+        )
+        return
+    run.evidence["workload_identity_network"] = {"cloud": cloud, **WORKLOAD_IDENTITY_NETWORK[cloud]}
 
 
 def _check_storage_account(run: _Run, account: Mapping[str, object]) -> None:
@@ -1350,6 +1443,7 @@ def _validate(
         )
         if account.get("automountServiceAccountToken") is not False:
             run.find("service_account", "service_account_token_automount", "violated", sa)
+    _check_workload_identity_network(run)
     if account is not None:
         _check_storage_account(run, account)
     _check_storage_secret(run)

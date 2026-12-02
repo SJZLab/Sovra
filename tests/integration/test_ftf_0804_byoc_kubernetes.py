@@ -1429,6 +1429,80 @@ def run_0808(owner: Any) -> None:
     )
 
 
+def run_f1() -> None:
+    """FTF-0804-F1 on the real cluster (Control-plane ruling 2026-12-02): the GKE metadata server's
+    exact egress rule is admitted only in GKE workload identity mode (GREEN), the same policy is
+    open in EKS mode (RED), and an AKS workload identity is refused at validate, naming
+    secret_reference. kind has no GKE metadata server, so no token is fetched: the real GKE run is
+    owed row C2."""
+    endpoint = f"{STORE_HOST}:{STORE_PORT}"
+    gsa = "sovra-tenant@sovra-project.iam.gserviceaccount.com"
+    arn = "arn:aws:iam::123456789012:role/sovra-ftf-0804-f1"
+    client = "0b0c0d0e-1111-4111-8111-0804aaaaaaaa"
+    labels = "\n".join(f"      {key}: {value}" for key, value in psi.JOB_LABELS.items())
+    psi.apply(
+        CLUSTER,
+        f"""apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gke-metadata-egress
+  namespace: {NS}
+spec:
+  podSelector:
+    matchLabels:
+{labels}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 988
+""",
+    )
+    try:
+        cases = (
+            ("gke", "iam.gke.io/gcp-service-account", gsa, 0, None),
+            ("eks", "eks.amazonaws.com/role-arn", arn, 3, "network_policy_egress_open"),
+            (
+                "aks",
+                "azure.workload.identity/client-id",
+                client,
+                3,
+                "workload_identity_unavailable_private_egress",
+            ),
+        )
+        for cloud, annotation, binding, want_rc, want_code in cases:
+            k("-n", NS, "annotate", "serviceaccount", SA, f"{annotation}={binding}", "--overwrite")
+            flags = (
+                "--storage-identity",
+                "workload_identity",
+                "--storage-cloud",
+                cloud,
+                "--storage-binding",
+                binding,
+            )
+            rc, v = worker(f"f1-{cloud}", "validate", *storage_flags(endpoint, endpoint, *flags))
+            k("-n", NS, "annotate", "serviceaccount", SA, f"{annotation}-")
+            if want_code is None:
+                check(
+                    "f1-gke",
+                    "gke workload identity with the exact metadata-server rule: AVAILABLE",
+                    rc == 0 and v.get("status") == "AVAILABLE",
+                    v,
+                )
+            else:
+                check(
+                    f"f1-{cloud}",
+                    f"{cloud} workload identity beside the same policy: {want_code}",
+                    rc == want_rc and want_code in codes_of(v),
+                    v,
+                )
+    finally:
+        k("-n", NS, "delete", "networkpolicy", "gke-metadata-egress", check_rc=False)
+
+
 def main() -> int:
     import tempfile
 
@@ -1437,6 +1511,7 @@ def main() -> int:
         run(owner)
         run_0808(owner)
         run_p4(ALLOWED_IP[0])
+        run_f1()
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()

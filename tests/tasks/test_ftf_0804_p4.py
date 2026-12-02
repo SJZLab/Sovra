@@ -242,11 +242,9 @@ def section_a() -> None:
         == [
             ("eks.amazonaws.com/role-arn", "sts.amazonaws.com", "aws-iam-token"),
             ("iam.gke.io/gcp-service-account", None, None),
-            (
-                "azure.workload.identity/client-id",
-                "api://AzureADTokenExchange",
-                "azure-identity-token",
-            ),
+            # FTF-0804-F1: AKS workload identity is refused behind private egress, so nothing of
+            # its token is rendered; only the annotation (foreign-binding detection) remains.
+            ("azure.workload.identity/client-id", None, None),
         ],
     )
     check(
@@ -262,12 +260,7 @@ def section_a() -> None:
                 "AWS_WEB_IDENTITY_TOKEN_FILE",
             ],
             "gke": [],
-            "aks": [
-                "AZURE_AUTHORITY_HOST",
-                "AZURE_CLIENT_ID",
-                "AZURE_FEDERATED_TOKEN_FILE",
-                "AZURE_TENANT_ID",
-            ],
+            "aks": [],
         },
     )
     bucket, prefix = bk.storage_location(ORG, PROJ)
@@ -394,32 +387,17 @@ def section_b() -> None:
     env, vols, mounts, labels = psp.storage_pod_parts(wi("aks", AZ))
     check(
         "B5",
-        "aks: client id, token file, the AzureAD exchange audience, and the use label",
-        env[-2:]
-        == [
-            {"name": "AZURE_CLIENT_ID", "value": AZ},
-            {
-                "name": "AZURE_FEDERATED_TOKEN_FILE",
-                "value": "/var/run/secrets/azure/tokens/azure-identity-token",
-            },
-        ]
-        and vols[0]["projected"]["sources"][0]["serviceAccountToken"]
-        == {
-            "audience": "api://AzureADTokenExchange",
-            "expirationSeconds": 3600,
-            "path": "azure-identity-token",
-        }
-        and labels == {"azure.workload.identity/use": "true"},
+        "aks (FTF-0804-F1, refused behind private egress): no token, no Azure env, no use label",
+        len(env) == 4 and (vols, mounts, labels) == ([], [], {}),
     )
-    pod = psp.build_job_pod_manifest(target(wi("aks", AZ)), "job-1")
+    pod = psp.build_job_pod_manifest(target(wi("eks", ARN)), "job-1")
     main = pod["spec"]["containers"][0]
     check(
         "B6",
-        "the job pod carries them: env, the token volume and mount, the label; automount stays off",
-        main["env"] == psp.storage_pod_parts(wi("aks", AZ))[0]
-        and pod["spec"]["volumes"] == psp.storage_pod_parts(wi("aks", AZ))[1]
-        and main["volumeMounts"] == psp.storage_pod_parts(wi("aks", AZ))[2]
-        and pod["metadata"]["labels"]["azure.workload.identity/use"] == "true"
+        "the job pod carries them: env, the token volume and mount; automount stays off",
+        main["env"] == psp.storage_pod_parts(wi("eks", ARN))[0]
+        and pod["spec"]["volumes"] == psp.storage_pod_parts(wi("eks", ARN))[1]
+        and main["volumeMounts"] == psp.storage_pod_parts(wi("eks", ARN))[2]
         and pod["spec"]["automountServiceAccountToken"] is False,
     )
     bare = psp.build_job_pod_manifest(target(None), "job-1")
@@ -491,10 +469,13 @@ def section_c() -> None:
         identity = psp.CLOUD_IDENTITIES[cloud]
         c = StorageCluster()
         annotate(c, **{identity.annotation: binding})
+        expected = (
+            {"workload_identity_unavailable_private_egress"} if cloud == "aks" else set()
+        )  # FTF-0804-F1: AKS needs a public token exchange
         check(
             "C6",
-            f"{cloud}: the declared binding on the ServiceAccount, no finding",
-            controls(c, target(wi(cloud, binding))) == set(),
+            f"{cloud}: the declared binding on the ServiceAccount: {expected or 'no finding'}",
+            controls(c, target(wi(cloud, binding))) == expected,
         )
         c = StorageCluster()
         check(
@@ -901,11 +882,21 @@ def section_d() -> None:
         "no storage declared: any env is outside the table",
         "storage_injection_unexpected" in controls(c, target(None)),
     )
+    eks = target(wi("eks", ARN))
+    c = StorageCluster()
+    annotate(c, **{"eks.amazonaws.com/role-arn": ARN})
+    c.mutate = _main_env(lambda env: env.append({"name": "AWS_REGION", "value": "eu-west-1"}))
+    check("D13", "eks: the webhook's AWS_REGION is accepted", controls(c, eks) == set())
     aks = target(wi("aks", AZ))
     c = StorageCluster()
     annotate(c, **{"azure.workload.identity/client-id": AZ})
     c.mutate = _main_env(lambda env: env.append({"name": "AZURE_TENANT_ID", "value": "t"}))
-    check("D13", "aks: the webhook's AZURE_TENANT_ID is accepted", controls(c, aks) == set())
+    check(
+        "D13b",
+        "aks (FTF-0804-F1): refused, and an Azure webhook env is now outside the table",
+        {"workload_identity_unavailable_private_egress", "storage_injection_unexpected"}
+        <= controls(c, aks),
+    )
     check(
         "D14",
         "the existing controls still hold beside storage (automount refused)",
@@ -1164,9 +1155,9 @@ def section_f() -> None:
     )
     check(
         "F7",
-        "an aks Job's pods carry the use label beside the policy and tenant labels",
-        labels.get("azure.workload.identity/use") == "true"
-        and labels.get(bk.ORGANIZATION_LABEL) == t4.ORG,
+        "an aks declaration (refused at real admission, FTF-0804-F1) renders no Azure use label; "
+        "the policy and tenant labels stay",
+        "azure.workload.identity/use" not in labels and labels.get(bk.ORGANIZATION_LABEL) == t4.ORG,
     )
     parser = worker._parser()
     base = [

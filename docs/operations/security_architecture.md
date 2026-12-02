@@ -551,12 +551,13 @@ controls:
       - workers/training/byoc_kubernetes_provider.py::storage_location
     tests:
       - tests/tasks/test_ftf_0804_p4.py
+      - tests/tasks/test_ftf_0804_f1.py
       - tests/tasks/test_ftf_0805.py
       - tests/integration/test_ftf_0804_byoc_kubernetes.py
     wiring: operator-cli
     entry: [workers/training/__main__.py]
-    proof: A job declares workload_identity (the ServiceAccount carries exactly the declared cloud binding; one audience-bound projected token, at most an hour; automount stays off) or secret_reference (credentials only by secretKeyRef); a closed per-cloud table is all a webhook may inject; the endpoint must be the allowed egress and resolve only to private addresses (no loopback, link-local, metadata or mixed answer) in the probe pod; bucket and prefix come from organisation and project. On kind with an in-cluster S3 store, a job reads and writes its own bucket, is denied on another tenant's and another project's, and a public or undeclared endpoint is refused before any Job exists.
-    limits: Cloud IAM enforcement (EKS, GKE, AKS workload identity) is not proven on kind; the binding and token checks are. Local kind cluster only; see R03.
+    proof: A job declares workload_identity (the ServiceAccount carries exactly the declared cloud binding; one audience-bound projected token, at most an hour; automount stays off) or secret_reference (credentials only by secretKeyRef); a closed per-cloud table is all a webhook may inject; the endpoint must be the allowed egress and resolve only to private addresses (no loopback, link-local, metadata or mixed answer) in the probe pod; bucket and prefix come from organisation and project. On kind with an in-cluster S3 store, a job reads and writes its own bucket, is denied on another tenant's and another project's, and a public or undeclared endpoint is refused before any Job exists. FTF-0804-F1 (private-only egress and each cloud's identity) -- GKE workload identity may carry exactly the GKE metadata server's egress (one ipBlock 169.254.169.252/32 with exactly TCP 988, and with Dataplane V2 also 169.254.169.254/32 TCP 80 only beside it in the same policy), and only in that mode; every other link-local rule, port, shape or mode stays network_policy_egress_open, and a store endpoint at either metadata address is still refused. AKS workload identity needs a public Microsoft Entra ID token exchange, so it is refused at validate and admission (workload_identity_unavailable_private_egress, naming secret_reference). EKS needs a regional STS VPC interface endpoint with a private address the policy allows; the admission evidence states each cloud's requirement.
+    limits: Cloud IAM enforcement (EKS, GKE workload identity) is not proven on kind; the binding, token and policy checks are. The GKE metadata allowance and the EKS STS requirement follow each cloud's documentation and are NOT verified on a real GKE or EKS cluster (owed rows C2 and C1). Local kind cluster only; see R03.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
