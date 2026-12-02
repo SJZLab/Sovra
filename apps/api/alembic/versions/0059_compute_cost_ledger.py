@@ -101,21 +101,6 @@ LEDGER_GUARD_SQL = (
 )
 
 
-def _common_tail(table: str, guard: str) -> None:
-    op.execute(
-        f"CREATE TRIGGER {guard} BEFORE INSERT OR UPDATE OR DELETE ON {table} "
-        f"FOR EACH ROW EXECUTE FUNCTION {guard}()"
-    )
-    op.execute(f'GRANT SELECT, INSERT ON {table} TO "{APP_ROLE_NAME}"')
-    op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
-    op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
-    op.execute(
-        f"CREATE POLICY tenant_isolation ON {table} FOR ALL "
-        f"USING (organization_id = {_TENANT}) "
-        f"WITH CHECK (organization_id = {_TENANT})"
-    )
-
-
 def upgrade() -> None:
     op.create_table(
         BINDINGS,
@@ -146,7 +131,18 @@ def upgrade() -> None:
     )
     op.create_index(f"ix_{BINDINGS}_organization_id", BINDINGS, ["organization_id"])
     op.execute(BINDINGS_GUARD_SQL)
-    _common_tail(BINDINGS, BINDINGS_GUARD)
+    op.execute(
+        f"CREATE TRIGGER {BINDINGS_GUARD} BEFORE INSERT OR UPDATE OR DELETE ON {BINDINGS} "
+        f"FOR EACH ROW EXECUTE FUNCTION {BINDINGS_GUARD}()"
+    )
+    op.execute(f'GRANT SELECT, INSERT ON {BINDINGS} TO "{APP_ROLE_NAME}"')
+    op.execute(f"ALTER TABLE {BINDINGS} ENABLE ROW LEVEL SECURITY")
+    op.execute(f"ALTER TABLE {BINDINGS} FORCE ROW LEVEL SECURITY")
+    op.execute(
+        f"CREATE POLICY tenant_isolation ON {BINDINGS} FOR ALL "
+        f"USING (organization_id = {_TENANT}) "
+        f"WITH CHECK (organization_id = {_TENANT})"
+    )
 
     op.create_table(
         LEDGER,
@@ -213,7 +209,18 @@ def upgrade() -> None:
     op.create_index(f"ix_{LEDGER}_organization_id", LEDGER, ["organization_id"])
     op.create_index(f"ix_{LEDGER}_lease", LEDGER, ["organization_id", "lease_id", "seq"])
     op.execute(LEDGER_GUARD_SQL)
-    _common_tail(LEDGER, LEDGER_GUARD)
+    op.execute(
+        f"CREATE TRIGGER {LEDGER_GUARD} BEFORE INSERT OR UPDATE OR DELETE ON {LEDGER} "
+        f"FOR EACH ROW EXECUTE FUNCTION {LEDGER_GUARD}()"
+    )
+    op.execute(f'GRANT SELECT, INSERT ON {LEDGER} TO "{APP_ROLE_NAME}"')
+    op.execute(f"ALTER TABLE {LEDGER} ENABLE ROW LEVEL SECURITY")
+    op.execute(f"ALTER TABLE {LEDGER} FORCE ROW LEVEL SECURITY")
+    op.execute(
+        f"CREATE POLICY tenant_isolation ON {LEDGER} FOR ALL "
+        f"USING (organization_id = {_TENANT}) "
+        f"WITH CHECK (organization_id = {_TENANT})"
+    )
 
 
 def downgrade() -> None:
