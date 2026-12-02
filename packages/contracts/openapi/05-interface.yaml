@@ -57,6 +57,16 @@ info:
     reviewer who is later revoked (or leaves the queue's scope) stays in every export completed
     before that and is not counted by any later export. A completed export is immutable; a read
     reports, computed then and never stored, `source_changed_since_export`.
+
+    FTF-R006-P5a adds the review queue surface under `.../projects/{project_id}/reviews`: create
+    (from a dataset version with an approved mapping), list, get, `items` (the review text read
+    from Argilla at request time, masked by the FTF-H011 rule), `responses` (the reviewer is the
+    session principal; first use provisions its Argilla annotator; its workspace membership is
+    converged to its current role before every write; optimistic concurrency by
+    `expected_version`), `reconcile` (admin; authenticated polling, never webhooks) and
+    `reviewers/sync` (admin; re-converges every reviewer of the project's scope to its current
+    role and finishes pending revocations). Every error code and status is
+    `x-review-queue-error-status`.
 paths:
   /api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources:
     parameters:
@@ -1553,6 +1563,130 @@ paths:
           $ref: '#/components/responses/RoleNotAuthorized'
         '404':
           description: '`not_found`, identical for a missing export, an export of another queue and a foreign queue.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: >-
+        Queue a dataset version for review (FTF-R006-P5a). DATASET_SOURCE_ROLES. The dataset's
+        approved mapping, the organisation's Argilla binding and storage are resolved
+        server-side. The same dataset again returns its queue (200, `replayed: true`).
+      operationId: createReviewQueue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewQueueCreateRequest'}
+      responses:
+        '201': {description: The queue, built and pushed., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewQueue'}}}}
+        '200': {description: The existing queue of this dataset (`replayed` true)., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewQueue'}}}}
+        '400': {description: '`invalid_body`.'}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {$ref: '#/components/responses/RoleNotAuthorized'}
+        '404': {description: '`not_found`: a missing dataset, one of another project, or one the role may not see.'}
+        '409': {description: 'A refusal of the queue store or the mapping (see `x-review-queue-error-status`).'}
+        '413': {description: '`request_too_large`.'}
+        '503': {description: 'A missing dependency or an Argilla outage; the queue stays `building`, never `ready`.'}
+    get:
+      summary: The project's review queues, ordered by id.
+      operationId: listReviewQueues
+      parameters:
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: after, in: query, required: false, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: A page of queues., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewQueuePage'}}}}
+        '400': {description: '`invalid_limit` or `invalid_after`.'}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {$ref: '#/components/responses/RoleNotAuthorized'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: queue_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: One review queue.
+      operationId: getReviewQueue
+      responses:
+        '200': {description: The queue., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewQueue'}}}}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {$ref: '#/components/responses/RoleNotAuthorized'}
+        '404': {description: '`not_found`, identical for a missing, foreign-organisation or other-project queue.'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/items:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: queue_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: >-
+        The queue's items in position order, each with its review text read from Argilla now
+        (`{"masked": true, "chars": n}` when the role may not see the dataset's values) and the
+        session principal's own response.
+      operationId: listReviewItems
+      parameters:
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 50, default: 50}}
+        - {name: after_position, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        '200': {description: A page of items., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewItemPage'}}}}
+        '400': {description: '`invalid_limit` or `invalid_after`.'}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {$ref: '#/components/responses/RoleNotAuthorized'}
+        '404': {description: '`not_found`.'}
+        '503': {description: '`argilla_unavailable` (never an empty text) or a missing binding.'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/responses:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: queue_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: >-
+        Record the session principal's decision on one item. The reviewer is never named in the
+        body. First response 201 (`row_version` 1), a change 200; `expected_version` must be the
+        stored `row_version` (0 for a first response), else 409 `review_version_conflict`.
+      operationId: submitReviewResponse
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewResponseRequest'}
+      responses:
+        '201': {description: First response., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewResponse'}}}}
+        '200': {description: A changed response., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewResponse'}}}}
+        '400': {description: '`invalid_body` or `invalid_request`.'}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {description: '`role_not_authorized`, `reviewer_not_authorized` or `reviewer_revoked`.'}
+        '404': {description: '`not_found` or `review_item_not_found`.'}
+        '409': {description: '`review_version_conflict`, `review_item_drift`, `queue_not_ready`, `argilla_rejected`, `response_author_mismatch`.'}
+        '503': {description: '`argilla_unavailable` (the Factory row is unchanged) or a missing binding / credential.'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/reconcile:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: queue_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Poll Argilla for this queue and mark every drifted item (admin). Drift blocks export.
+      operationId: reconcileReviewQueue
+      responses:
+        '200': {description: Every item now in drift plus foreign records., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewReconcileResult'}}}}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {description: '`role_not_authorized` (including ml_engineer).'}
+        '404': {description: '`not_found`.'}
+        '503': {description: '`argilla_unavailable` with nothing changed, or a missing binding.'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/reviewers/sync:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: >-
+        Re-converge every reviewer of the project's scope to the role the membership table holds
+        now, and finish every pending revocation (admin).
+      operationId: syncReviewers
+      responses:
+        '200': {description: Counts., content: {application/json: {schema: {$ref: '#/components/schemas/ReviewerSyncResult'}}}}
+        '401': {$ref: '#/components/responses/NotAuthenticated'}
+        '403': {description: '`role_not_authorized` (including ml_engineer).'}
+        '404': {description: '`not_found`: the project has no review scope.'}
+        '503': {description: 'An outage mid-sync; `progress` reports what already converged.'}
 components:
   responses:
     NotAuthenticated:
@@ -1568,6 +1702,106 @@ components:
     ValidationFailed:
       description: The request body failed schema/policy validation.
   schemas:
+    ReviewQueueCreateRequest:
+      type: object
+      properties:
+        dataset_id: {type: string, format: uuid}
+      required: [dataset_id]
+      additionalProperties: false
+    ReviewQueue:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        dataset_id: {type: string, format: uuid}
+        dataset_name: {type: string}
+        dataset_purpose: {type: string, enum: [training, validation, candidate_development]}
+        dataset_version: {type: integer}
+        scope_id: {type: string, format: uuid}
+        record_count: {type: integer}
+        schema_version: {type: string}
+        status: {type: string, enum: [building, ready]}
+        queue_snapshot_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        quality_report_id: {type: string, format: uuid}
+        quality_report_sha256: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: ['string', 'null'], format: date-time}
+        replayed: {type: boolean}
+      required: [id, project_id, dataset_id, status, record_count]
+    ReviewQueuePage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/ReviewQueue'}}
+        next_after: {oneOf: [{type: string, format: uuid}, {type: 'null'}]}
+      required: [items, next_after]
+      additionalProperties: false
+    ReviewItemPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, format: uuid}
+              record_id: {type: string}
+              batch_position: {type: integer}
+              status: {type: string, enum: [pending, drift]}
+              drift_reason: {type: ['string', 'null']}
+              record_sha256: {type: string}
+              text:
+                oneOf:
+                  - {type: string}
+                  - {type: object, properties: {masked: {const: true}, chars: {type: integer}}, required: [masked, chars]}
+                  - {type: 'null'}
+              my_response:
+                oneOf:
+                  - {type: object, properties: {decision: {type: string}, rationale: {type: string}, row_version: {type: integer}}}
+                  - {type: 'null'}
+        next_after_position: {type: ['integer', 'null']}
+      required: [items, next_after_position]
+    ReviewResponseRequest:
+      type: object
+      description: The reviewer is the session principal; no field names a person.
+      properties:
+        record_id: {type: string, minLength: 1, maxLength: 300}
+        decision: {type: string, enum: [accept, reject]}
+        rationale: {type: string, maxLength: 2000}
+        expected_version: {type: integer, minimum: 0}
+      required: [record_id, decision, expected_version]
+      additionalProperties: false
+    ReviewResponse:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        queue_id: {type: string, format: uuid}
+        item_id: {type: string, format: uuid}
+        record_id: {type: string}
+        decision: {type: string}
+        rationale: {type: string}
+        response_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        row_version: {type: integer, minimum: 1}
+    ReviewReconcileResult:
+      type: object
+      properties:
+        queue_id: {type: string, format: uuid}
+        drift:
+          type: array
+          items:
+            type: object
+            properties:
+              item_id: {type: ['string', 'null'], format: uuid}
+              record_id: {type: ['string', 'null']}
+              reason: {type: string}
+    ReviewerSyncResult:
+      type: object
+      properties:
+        scope_id: {type: string, format: uuid}
+        members: {type: integer}
+        removed: {type: integer}
+        revocations_completed: {type: integer}
+        revoked: {type: integer}
     ReviewExportCreateRequest:
       type: object
       description: >-
@@ -2816,3 +3050,42 @@ x-review-export-error-status:
   storage_rejected: 409
   storage_unavailable: 503
   target_purpose_refused: 400
+x-review-queue-error-status:
+  # FTF-R006-P5a: every code the review queue routes answer with, and its HTTP status
+  # (app.reviews.review_queue_routes.ERROR_STATUS; tests/tasks/test_ftf_r006_p5a.py keeps both equal).
+  argilla_credential_unavailable: 503
+  argilla_not_configured: 503
+  argilla_rejected: 409
+  argilla_unavailable: 503
+  dataset_already_split: 409
+  dataset_not_found: 404
+  grant_changed: 409
+  invalid_after: 400
+  invalid_body: 400
+  invalid_limit: 400
+  invalid_request: 400
+  mapping_not_found: 409
+  mapping_reapproval_required: 409
+  mapping_tampered: 409
+  no_records: 409
+  not_found: 404
+  quality_not_clear: 409
+  queue_not_found: 404
+  queue_not_ready: 409
+  queue_source_changed: 409
+  queue_too_large: 409
+  record_not_renderable: 409
+  record_too_large_for_review: 409
+  request_too_large: 413
+  response_author_mismatch: 409
+  review_item_drift: 409
+  review_item_not_found: 404
+  review_version_conflict: 409
+  reviewer_not_authorized: 403
+  reviewer_revoked: 403
+  scope_not_found: 409
+  sealed_purpose_refused: 409
+  source_changed: 409
+  source_unreadable: 503
+  storage_not_configured: 503
+  storage_unavailable: 503
