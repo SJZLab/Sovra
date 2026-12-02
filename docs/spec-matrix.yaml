@@ -11216,7 +11216,7 @@ FTF-1004:
     the base, each route answering the approved output and not the base's). UNWIRED, disclosed:
     ServingController does not yet serve adapters or take this probe (FTF-1003-P3 owns that wiring), so
     there is no proving_symbol. Real vLLM output parity on a GPU is proven against a simulated engine
-    and owed on real hardware (docs/certifications/gpu-owed.md).
+    and owed on real hardware (the Control plane records the gpu-owed row at certification; text in PR #1226).
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1004.py
