@@ -27,7 +27,7 @@ repro end to end -- on PostgreSQL 16 as the restricted `sovra_app` role (migrati
   `device-lease terminate` refuses a stale epoch and a wrong holder.
 
 Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as CI does:
-`uv run python3 tests/integration/test_ftf_0802_f1.py`.
+`uv run python3 tests/integration/test_ftf_0802_f1_real.py`.
 """
 
 from __future__ import annotations
@@ -109,12 +109,12 @@ EPOCH_TRIGGER = "compute_device_leases_epoch"
 FORGED_EPOCH = 9223372036854775000
 # G: the settings the grace is proven at.
 FAST = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
-# R: the supervised worker's settings. expiry = 3 x interval: at expiry = 2 x interval (the
-# HeartbeatSettings minimum) the supervisor's deadline (last send + expiry - interval) equals its
-# beat period, so `_wait` wakes AT the deadline and every supervised run ends `lease_lost` after
-# the first interval (reported to the control plane as a production finding; not worked around
-# in production code).
-R_SETTINGS = HeartbeatSettings(interval_seconds=5, expiry_seconds=15)
+# R: the supervised worker's settings, the smallest the server allows (expiry = 2 x interval),
+# exercised on purpose: it was the self-kill case. The supervisor's deadline (last confirmed send +
+# expiry - interval) is then exactly one beat period after a beat, and before the fix in 8fe341dcd
+# `_wait` woke AT that deadline, so every supervised run ended `lease_lost` after its first
+# interval. R1-1b proves the supervisor now keeps beating at this setting.
+R_SETTINGS = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
 GUARD_GRACE = float(supervisor.GUARD_GRACE_SECONDS)
 ACTOR = DeviceLeaseActor("worker", "training-worker", "req-f1")
 DEAD_STATES = frozenset({"Z", "X", "x"})
@@ -1081,6 +1081,25 @@ def main() -> None:
             "R1-1",
             f"the worker acquired, recorded its trainer group and the supervisor sent two more accepted beats (seqs {r1.get('seqs')}, recorded {len(r1.get('recorded', []))})",
             ok1 and trainer_alive(r1) and grand_alive(r1),
+        )
+        r1_row = (
+            env.rows(
+                f"SELECT seq, last_state, interval_seconds, expiry_seconds FROM {BEATS} WHERE lease_id = CAST(:l AS uuid)",
+                l=r1["lease_id"],
+            )
+            if ok1
+            else []
+        )
+        check(
+            "R1-1b",
+            f"at interval 5 / expiry 10 the supervised worker made at least two accepted supervisor beats and still holds its lease ({r1_row})",
+            ok1
+            and r1["proc"].poll() is None
+            and len(r1_row) == 1
+            and (r1_row[0]["interval_seconds"], r1_row[0]["expiry_seconds"]) == (5, 10)
+            and r1_row[0]["last_state"] == "running"
+            and len([q for q in r1["seqs"] if q > r1["seqs"][0]]) >= 2
+            and r1_row[0]["seq"] >= r1["seqs"][2],
         )
         check(
             "R1-2",

@@ -519,7 +519,7 @@ controls:
     tests:
       - tests/tasks/test_ftf_0803_p2.py
       - tests/integration/test_ftf_0803_p2_device_leases.py
-      - tests/integration/test_ftf_0802_f1.py
+      - tests/integration/test_ftf_0802_f1_real.py
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: Partial unique indexes make one active lease per device and per holder; the fencing epoch comes only from one sequence (0058 a BEFORE INSERT trigger sets it and the application role has no INSERT on the column, proven with raw SQL as that role); a release matches only the lease's own holder and fencing epoch (`lease_holder_mismatch` / `stale_epoch` otherwise, the row unchanged); real Postgres in CI with row-level security.
@@ -562,7 +562,7 @@ controls:
       - tests/tasks/test_ftf_0802.py
       - tests/tasks/test_ftf_0802_f1.py
       - tests/integration/test_ftf_0802_heartbeat.py
-      - tests/integration/test_ftf_0802_f1.py
+      - tests/integration/test_ftf_0802_f1_real.py
       - tests/integration/test_ftf_0802_byoc_heartbeat.py
     wiring: operator-cli
     entry: [workers/training/__main__.py]

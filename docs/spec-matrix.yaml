@@ -9944,6 +9944,16 @@ FTF-0802:
     trainer's process group and fails the run lease_lost; the dispatcher that holds a lease while
     it runs a job is FTF-0801. The 60 s sweep schedule and leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
     (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).
+    FTF-0802-F1 (certifier return, round 1): a local lease is released only after its trainer is
+    killed and verified gone on this host (LocalNvidiaProvider.terminate_now: every trainer group
+    recorded in compute_lease_trainers killed by pid + start ticks and verified, this host's
+    nvidia-smi listing the device with no compute process; otherwise BLOCKED and
+    RECONCILIATION_REQUIRED with the charge open) -- for reap-expired, terminate-verified, reconcile
+    and terminate alike; every trainer runs under a parent-death guard and starts only after its
+    identity is recorded; the worker's deadline is one interval before the expiry and the reaper's
+    claim one interval after it (migration 0058); a hung beat cannot hold the trainer past the
+    deadline; the fencing epoch comes only from the sequence and a release is bound to holder and
+    epoch. Proven by tests/tasks/test_ftf_0802_f1.py and tests/integration/test_ftf_0802_f1_real.py.
   proof_state: L1-PROVEN
   proving_symbol: record_heartbeat
   proving_test: tests/tasks/test_ftf_0802.py

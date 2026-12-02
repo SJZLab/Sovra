@@ -29,9 +29,17 @@ FTF-0803-P2 (this module's second slice) adds the durable, exclusive device leas
   `ComputeLease` the store granted. A BLOCKED machine returns its `ProviderBlocked` (no lease is
   ever granted on a machine that cannot prove its GPU); every other refusal is a typed
   `LeaseRefused`.
-- `get_status(lease_id)` and `terminate(lease_id)`: store-only. They never probe the GPU, so a
-  lease can always be read and released even when the driver is gone. Another organization's
-  lease and an unknown id are the same `lease_not_found`.
+- `get_status(lease_id)`: store-only; it never probes the GPU. Another organization's lease and
+  an unknown id are the same `lease_not_found`.
+- `terminate(lease_id, holder_ref=, fencing_epoch=)` (FTF-0802-F1): kill and verify, then release.
+  The lease must be the caller's (holder and fencing epoch); every trainer group recorded for it
+  (`TerminationFacts`, migration 0058) is killed and verified gone on THIS host by its pid + start
+  ticks identity (`process_identity`); a lease with no recorded trainer must be past its expiry
+  plus the reap grace; this host's nvidia-smi must list the lease's device and show no compute
+  process on it. Only then is the lease released, bound to the same holder and epoch. Anything
+  that cannot be verified (no facts, a probe that cannot be read, another host's device or
+  trainer, a trainer that will not die) is a typed `TerminationBlocked` and the lease is kept: a
+  machine whose driver is gone can no longer have its leases released on a guess.
 
 Exclusivity, tenant isolation and the one-way lifecycle belong to the database (migration
 0043, `app.compute.device_lease_store`, bound for the worker by
@@ -786,7 +794,12 @@ class LocalNvidiaProvider:
             return None
         return any(row[0].strip() == device_uuid for row in rows)
 
-    def _verify_free(self, row: LeaseRow, parsed: uuid.UUID) -> TerminationBlocked | None:
+    def _verify_free(
+        self,
+        row: LeaseRow,
+        parsed: uuid.UUID,
+        started: Sequence[TrainerIdentity] | None = None,
+    ) -> TerminationBlocked | None:
         """None when the lease's device is verified free on this host, else why not."""
         facts = self._facts
         if facts is None:
@@ -800,16 +813,18 @@ class LocalNvidiaProvider:
             return _termination_blocked("lease_on_another_host")
         try:
             trainers = list(facts.trainers(parsed))
-            due = None if trainers else facts.reap_due(parsed)
+            due = None if trainers or started is not None else facts.reap_due(parsed)
         except Exception:  # noqa: BLE001 -- unreadable facts never release a lease
             return _termination_blocked("trainer_store_unavailable")
-        for trainer in trainers:
+        for trainer in [*trainers, *(started or ())]:
             verdict = self._kill_and_verify(trainer)
             if verdict != GONE:
                 return _termination_blocked(
                     "lease_on_another_host" if verdict == ANOTHER_HOST else "trainer_unverified"
                 )
-        if not trainers and due is not True:
+        # A lease with no recorded trainer must be past its expiry + grace, unless the in-process
+        # caller attests exactly what it started under the lease (`started`, verified gone above).
+        if not trainers and started is None and due is not True:
             return _termination_blocked("lease_not_expired")
         busy = self._device_busy(row.device_uuid)
         if busy is None:
@@ -819,7 +834,12 @@ class LocalNvidiaProvider:
         return None
 
     def terminate_now(
-        self, lease_id: str, *, holder_ref: str, fencing_epoch: int
+        self,
+        lease_id: str,
+        *,
+        holder_ref: str,
+        fencing_epoch: int,
+        started: Sequence[TrainerIdentity] | None = None,
     ) -> TerminationResult | LeaseRefused | TerminationBlocked:
         """Kill and verify, then release (FTF-0802-F1):
 
@@ -831,6 +851,10 @@ class LocalNvidiaProvider:
            trainer must be past its expiry plus the reap grace (database clock);
         4. no compute process may remain on the device (nvidia-smi --query-compute-apps);
         5. only then is the lease released, bound to the same holder and epoch.
+
+        `started` is for an in-process caller that itself started (and stopped) the lease's
+        workload, e.g. the serving controller's engine: those groups are verified gone too and
+        stand in for step 3's expiry rule; it is never taken from a CLI or a stored record.
 
         Anything that cannot be verified is a typed `TerminationBlocked`: the lease stays held and
         verified termination keeps its charge open (RECONCILIATION_REQUIRED)."""
@@ -855,7 +879,7 @@ class LocalNvidiaProvider:
             return _refused("terminate", "stale_epoch")
         # Anything but a stored "released" is verified first (an unknown state fails closed).
         if current.state != "released":
-            blocked = self._verify_free(current, parsed)
+            blocked = self._verify_free(current, parsed, started)
             if blocked is not None:
                 return blocked
         try:
