@@ -840,6 +840,22 @@ jobs:
               with out.open("a") as fh:
                   fh.write(f"skip=false\nlist={lst}\n")
           PY
+      - name: Install the optional axolotl extra when a selected test declares it (FTF-R003)
+        # A task test that needs the pinned Axolotl release (workers/training's optional `axolotl`
+        # extra) carries the line `# ci-extra: axolotl`; without the extra it is red on the
+        # unmutated tree, which this gate would report as a failure, not a pass.
+        if: steps.select.outputs.skip == 'false'
+        env:
+          TEST_LIST: ${{ steps.select.outputs.list }}
+        run: |
+          set -euo pipefail
+          needs_extra=false
+          while IFS= read -r t; do
+            if grep -qx '# ci-extra: axolotl' "$t"; then needs_extra=true; fi
+          done < "$TEST_LIST"
+          if [ "$needs_extra" = true ]; then
+            uv sync --all-packages --frozen --extra axolotl
+          fi
       - name: Mutation gate (every surviving mutant fails the job)
         if: steps.select.outputs.skip == 'false'
         env:
@@ -3144,6 +3160,29 @@ jobs:
       - name: Prove the real ManifestEvidence evidence against the live database
         run: uv run python3 tests/integration/test_ftf_04a20_manifest_evidence.py
 
+  axolotl-training-adapter-integration:
+    # FTF-R003: the training worker's Axolotl adapter against the INSTALLED pinned release
+    # (axolotl==0.21.1, the optional `axolotl` extra of workers/training; the default
+    # `uv sync --all-packages` every other job runs never installs it or torch). P1: the config
+    # compiler on a real FTF-0706/0707 prepared job -- pre-tokenized rows from the one FTF-0707
+    # renderer, the config validated by Axolotl's own schema, the default-deny guard refusals.
+    # `uv run --no-sync` keeps the extra's resolution fork exactly as installed.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' axolotl-training-adapter-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Prove the Axolotl config compiler against the installed release
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p1.py
+
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
     # SeaweedFS S3-API container -- a real versioned bucket, a small real
@@ -5340,6 +5379,7 @@ jobs:
       - discovered-agent-candidate-integration
       - agent-manifest-integration
       - manifest-evidence-integration
+      - axolotl-training-adapter-integration
       - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration

@@ -78,7 +78,7 @@ CID = "FTF-R006-P4"
 FAILURES: list[str] = []
 CHECKS = 0
 CONTRACT = ROOT / "packages" / "contracts" / "openapi" / "05-interface.yaml"
-MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0047_review_export_binding.py"
+MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0048_review_export_binding.py"
 MAIN = ROOT / "apps" / "api" / "app" / "main.py"
 MATRIX = ROOT / "docs" / "spec-matrix.yaml"
 BASE = "/api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/exports"
@@ -580,14 +580,14 @@ def test_f_migration() -> None:
     script = ScriptDirectory.from_config(config)
     heads = script.get_heads()
     check("F", f"one Alembic head ({heads})", len(heads) == 1)
-    revision = script.get_revision("0047_review_export_binding")
+    revision = script.get_revision("0048_review_export_binding")
     check(
         "F",
-        "0047 chains on 0046_review_exports",
-        revision is not None and revision.down_revision == "0046_review_exports",
+        "0048 chains on 0047_auto_config_inputs",
+        revision is not None and revision.down_revision == "0047_auto_config_inputs",
     )
     chain = {rev.revision for rev in script.walk_revisions()} if heads else set()
-    check("F", "0047 is on the head's chain", "0047_review_export_binding" in chain)
+    check("F", "0047 is on the head's chain", "0048_review_export_binding" in chain)
     ancestors = (
         {r.revision for r in script.iterate_revisions(heads[0], "base")}
         if len(heads) == 1
@@ -596,12 +596,12 @@ def test_f_migration() -> None:
     check(
         "F",
         "... as an ancestor of (or equal to) the single head",
-        "0047_review_export_binding" in ancestors,
+        "0048_review_export_binding" in ancestors,
     )
     check(
         "F",
         "revision id fits alembic_version (<= 32 chars)",
-        len("0047_review_export_binding") <= 32,
+        len("0048_review_export_binding") <= 32,
     )
 
     spec = importlib.util.spec_from_file_location("m0047", MIGRATION)
