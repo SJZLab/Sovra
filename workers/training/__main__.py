@@ -1048,6 +1048,9 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
 
 
+_COST_INVOICED = {"local_nvidia": False, "byoc_kubernetes": True}
+
+
 def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
     """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
@@ -1065,6 +1068,10 @@ def _compute_cost(
 ) -> int:
     del host
     try:
+        # Only a provider that bills through an invoice settles on a final one.
+        invoice_required = _COST_INVOICED.get(args.provider)
+        if invoice_required is None:
+            raise ValueError("provider is not a shipped compute provider")
         organization_id = _canonical_uuid(args.organization_id)
         ids = {
             "provider": args.provider,
@@ -1089,9 +1096,7 @@ def _compute_cost(
             job_id=args.job_id,
             lease_id=str(ids["lease_id"]),
             provider=args.provider,
-            settlement_basis=(
-                "rate_profile" if args.provider == "local_nvidia" else "provider_invoice"
-            ),
+            invoice_required=invoice_required,
             lifetime=stored.lifetime,
             as_of=datetime.now(UTC),
             gpu_count=args.gpu_count,

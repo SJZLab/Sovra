@@ -36,7 +36,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
-from typing import Final, Literal
+from typing import Final
 
 from workers.training.compute_estimation import EstimatedMoney, RateProfile
 
@@ -82,10 +82,23 @@ PENDING_REASONS: Final = (
     "invoice_missing",
     "invoice_not_final",
 )
+# (final invoice, partial invoice, started, minimum above the base) -> the amount's basis.
+_BASIS: Final = {
+    (True, False, True, False): "final_invoice",
+    (True, False, True, True): "final_invoice+committed_minimum",
+    (False, True, True, False): "partial_invoice_and_accrual",
+    (False, True, True, True): "partial_invoice_and_accrual+committed_minimum",
+    (False, False, True, False): "lifetime_and_meter",
+    (False, False, True, True): "lifetime_and_meter+committed_minimum",
+    (False, False, False, False): "never_started",
+    (False, False, False, True): "committed_minimum",
+    (True, False, False, False): "final_invoice",
+    (True, False, False, True): "final_invoice+committed_minimum",
+    (False, True, False, False): "partial_invoice_and_accrual",
+    (False, True, False, True): "partial_invoice_and_accrual+committed_minimum",
+}
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _PROVIDERS: Final = ("local_nvidia", "byoc_kubernetes")
-_BASES: Final = ("rate_profile", "provider_invoice")
-Basis = Literal["rate_profile", "provider_invoice"]
 
 
 @dataclass(frozen=True)
@@ -128,7 +141,7 @@ class CostRequest:
     job_id: str
     lease_id: str
     provider: str
-    settlement_basis: Basis
+    invoice_required: bool
     lifetime: InstanceLifetime
     as_of: datetime
     gpu_count: int = 1
@@ -215,8 +228,8 @@ def _well_formed(request: object) -> str | None:
             return f"{name} is not a well-formed id"
     if request.provider not in _PROVIDERS:
         return "provider is not a shipped compute provider"
-    if request.settlement_basis not in _BASES:
-        return "settlement_basis is unknown"
+    if type(request.invoice_required) is not bool:
+        return "invoice_required must be a boolean"
     life = request.lifetime
     if not isinstance(life, InstanceLifetime) or not _aware(request.as_of):
         return "lifetime and as_of are required (timezone-aware)"
@@ -342,19 +355,18 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
     meter_amount = Decimal(0) if meter is None else meter.amount
     floor_amount = Decimal(0) if floor is None else floor.amount
     accrued = max(lifetime_cost, meter_amount)
-    if invoice is not None and invoice.final:
-        base, basis = invoice.amount, "final_invoice"
-    elif invoice is not None:
-        base, basis = max(accrued, invoice.amount), "partial_invoice_and_accrual"
+    final = invoice is not None and invoice.final
+    partial = invoice is not None and not invoice.final
+    if final:
+        base = invoice.amount
+    elif partial:
+        base = max(accrued, invoice.amount)
     elif started:
-        base, basis = accrued, "lifetime_and_meter"
+        base = accrued
     else:
-        base, basis = Decimal(0), "never_started"
+        base = Decimal(0)
     amount = _money(max(base, floor_amount))
-    if floor_amount > base and basis != "never_started":
-        basis += "+committed_minimum"
-    elif floor_amount > base:
-        basis = "committed_minimum"
+    basis = _BASIS[(final, partial, started, floor_amount > base)]
     reasons: list[str] = []
     if not life.termination_verified:
         reasons.append("termination_unverified")
@@ -362,7 +374,7 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
         reasons.append("lifetime_open")
     if request.pending_charges_open:
         reasons.append("pending_charges_open")
-    if request.settlement_basis == "provider_invoice" and not life.never_started:
+    if request.invoice_required and not life.never_started:
         if invoice is None:
             reasons.append("invoice_missing")
         elif not invoice.final:

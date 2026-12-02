@@ -78,7 +78,7 @@ def req(**kw: Any) -> ac.CostRequest:
         "job_id": "job-1",
         "lease_id": "lease-1",
         "provider": "local_nvidia",
-        "settlement_basis": "rate_profile",
+        "invoice_required": False,
         "lifetime": life(),
         "as_of": T0 + timedelta(hours=5),
         "rate_profile": rate(),
@@ -98,7 +98,7 @@ def part_a_validation() -> None:
         ("job_id", "a b"),
         ("lease_id", None),
         ("provider", "aws"),
-        ("settlement_basis", "free"),
+        ("invoice_required", "yes"),
         ("gpu_count", 0),
         ("gpu_count", True),
         ("gpu_count", 5000),
@@ -308,7 +308,7 @@ def part_d_cancellation() -> None:
 
 
 def part_e_late_bills() -> None:
-    base = {"settlement_basis": "provider_invoice", "provider": "byoc_kubernetes"}
+    base = {"invoice_required": True, "provider": "byoc_kubernetes"}
     none = ac.reconcile_actual_cost(req(**base))
     check(
         "E",
@@ -378,7 +378,7 @@ def part_f_minimum() -> None:
     check("F", "a minimum below the cost changes nothing", below.accrued_cost == D("2.0000"))
     inv = ac.reconcile_actual_cost(
         req(
-            settlement_basis="provider_invoice",
+            invoice_required=True,
             invoice=ac.ProviderInvoice("inv-1", D("3"), "USD", True),
             committed_minimum=ac.CommittedMinimum(D("5"), "USD"),
         )
@@ -469,9 +469,7 @@ def part_h_never_started() -> None:
         "never-started with an unverified termination is PENDING",
         unverified.status == "PENDING",
     )
-    inv = ac.reconcile_actual_cost(
-        req(settlement_basis="provider_invoice", lifetime=life(never=True))
-    )
+    inv = ac.reconcile_actual_cost(req(invoice_required=True, lifetime=life(never=True)))
     check("H", "a never-started instance needs no invoice", inv.status == "SETTLED")
 
 
@@ -891,6 +889,201 @@ def part_l_entry() -> None:
         entry._cost_inputs_loader = saved
 
 
+def part_m_survivors() -> None:
+    import argparse
+    import contextlib
+    import io
+    import json
+    import uuid
+
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    from workers.training import __main__ as entry
+    from workers.training import actual_cost_binding as binding
+
+    # exact serialisation
+    done = ac.reconcile_actual_cost(req(meter=ac.ProviderMeter(D("1"), "USD", T0)))
+    check(
+        "M",
+        "ActualCost.to_dict is exactly its documented shape",
+        done.to_dict()
+        == {
+            "kind": "actual",
+            "status": "SETTLED",
+            "currency": "USD",
+            "accrued_cost": "2.0000",
+            "settled_cost": "2.0000",
+            "outstanding": "0",
+            "pending_reasons": [],
+            "components": {
+                "lifetime": "2.0000",
+                "meter": "1",
+                "invoice": None,
+                "invoice_final": None,
+                "committed_minimum": None,
+            },
+            "basis": "lifetime_and_meter",
+            "instance_seconds": 3600,
+            "gpu_count": 1,
+            "cancelled": False,
+            "rate_profile_id": "rate-1",
+            "variance_to_estimate": None,
+        },
+    )
+    pend = ac.reconcile_actual_cost(req(lifetime=life(1, verified=False)))
+    check("M", "a pending outstanding is serialised", pend.to_dict()["outstanding"] == "2.0000")
+    bad = ac.reconcile_actual_cost(req(rate_profile=None))
+    check(
+        "M",
+        "BlockedCost.to_dict is exact",
+        bad.to_dict()
+        == {
+            "kind": "actual",
+            "status": "BLOCKED",
+            "code": "rate_profile_unavailable",
+            "detail": "no dated rate profile was found",
+        },
+    )
+    check(
+        "M",
+        "another block carries its own detail",
+        ac.reconcile_actual_cost(req(rate_profile=rate(rate_amount=D("0")))).detail
+        == "rate rate-1 is zero; compute is not free",
+    )
+    # exact ids and text are not normalised
+    for field, value in (("provider", " local_nvidia"), ("provider", "Local_Nvidia")):
+        check(
+            "M",
+            f"{field}={value!r} is not normalised",
+            blocked(ac.reconcile_actual_cost(req(**{field: value})), "invalid_request"),
+        )
+    check(
+        "M",
+        "rate unit is not normalised",
+        blocked(
+            ac.reconcile_actual_cost(req(rate_profile=rate(rate_unit="PER_GPU_HOUR"))),
+            "rate_profile_wrong_unit",
+        ),
+    )
+    # boundaries
+    top = ac.reconcile_actual_cost(req(gpu_count=ac.MAX_GPU_COUNT))
+    check(
+        "M",
+        "the largest GPU count is accepted",
+        isinstance(top, ac.ActualCost) and top.gpu_count == ac.MAX_GPU_COUNT,
+    )
+    check(
+        "M",
+        "a rate effective exactly at the start applies",
+        isinstance(
+            ac.reconcile_actual_cost(req(rate_profile=rate(effective_at=T0))), ac.ActualCost
+        ),
+    )
+    now = ac.reconcile_actual_cost(req(lifetime=ac.InstanceLifetime(T0, None, True), as_of=T0))
+    check(
+        "M",
+        "an instance that starts exactly now has run for zero seconds",
+        isinstance(now, ac.ActualCost) and now.instance_seconds == 0,
+    )
+    equal = ac.reconcile_actual_cost(req(committed_minimum=ac.CommittedMinimum(D("2"), "USD")))
+    check("M", "a minimum equal to the cost is not a lift", equal.basis == "lifetime_and_meter")
+    check("M", "every basis is distinct", len(set(ac._BASIS.values())) >= 8)
+    # the entry
+    check(
+        "M",
+        "a zero decimal fact parses",
+        binding.parse_declared_facts(
+            '{"committed_minimum":{"amount":"0","currency":"USD"}}'
+        ).committed_minimum.amount
+        == D("0"),
+    )
+    saved = binding.load_cost_inputs
+    calls: list[Any] = []
+    binding.load_cost_inputs = (
+        lambda factory, org, **ids: calls.append((factory, org, ids)) or "stored"
+    )
+    try:
+        loader = entry._cost_inputs_loader({"SOVRA_DATABASE_URL": "sqlite://"})
+        got = loader(uuid.UUID(int=1), provider="local_nvidia")
+        check(
+            "M",
+            "the real loader forwards to load_cost_inputs",
+            got == "stored"
+            and calls
+            and calls[0][1] == uuid.UUID(int=1)
+            and calls[0][2] == {"provider": "local_nvidia"},
+        )
+    finally:
+        binding.load_cost_inputs = saved
+
+    def direct(provider: str) -> int:
+        org, lease, prof = (str(uuid.uuid4()) for _ in range(3))
+        args = argparse.Namespace(
+            provider=provider,
+            organization_id=org,
+            project_id=org,
+            job_id="job-1",
+            lease_id=lease,
+            cost_profile_id=prof,
+            gpu_count=1,
+            cancelled=False,
+            facts=None,
+        )
+        saved_loader = entry._cost_inputs_loader
+        entry._cost_inputs_loader = lambda environ: (
+            lambda organization_id, **ids: binding.StoredCostInputs(life(1), rate(), False)
+        )
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                return entry._compute_cost(args, {}, None)
+        finally:
+            entry._cost_inputs_loader = saved_loader
+
+    check("M", "a shipped provider is accepted", direct("local_nvidia") == 0)
+    check(
+        "M",
+        "a provider with other case or spaces is a usage error",
+        direct(" local_nvidia") == 2
+        and direct("Local_Nvidia") == 2
+        and direct("BYOC_KUBERNETES") == 2,
+    )
+    parser = entry._parser()
+    ns = parser.parse_args(
+        [
+            "byoc-kubernetes",
+            "logs",
+            "--context",
+            "c",
+            "--namespace",
+            "n",
+            "--organization-id",
+            "o",
+            "--project-id",
+            "p",
+            "--lease-id",
+            "l",
+        ]
+    )
+    check("M", "byoc logs still has its byte limit", ns.limit_bytes == 65536)
+    status = parser.parse_args(
+        [
+            "byoc-kubernetes",
+            "status",
+            "--context",
+            "c",
+            "--namespace",
+            "n",
+            "--organization-id",
+            "o",
+            "--project-id",
+            "p",
+            "--lease-id",
+            "l",
+        ]
+    )
+    check("M", "byoc status has none", not hasattr(status, "limit_bytes"))
+
+
 def main() -> None:
     part_a_validation()
     part_b_rate()
@@ -904,6 +1097,7 @@ def main() -> None:
     part_j_variance()
     part_k_binding_and_facts()
     part_l_entry()
+    part_m_survivors()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
