@@ -4638,6 +4638,18 @@ def section_s() -> None:
             is_blocked(r, "admission_blocked", "validate")
             and code in {f["code"] for f in r.findings},
         )
+    api = yaml.safe_load(
+        (ROOT / "packages" / "contracts" / "openapi" / "08-interface.yaml").read_text()
+    )
+    block = api["x-byoc-kubernetes"]
+    check(
+        "S12b",
+        "08-interface declares the validate control check and the event kinds",
+        block["validate_controls"].endswith("#validate_cluster_controls")
+        and block["events"]["kinds"] == ["span", "log"]
+        and block["events"]["span_name_prefix"] == bk.PROVIDER_KIND + "_"
+        and block["events"]["module"].endswith("#emit_event"),
+    )
     check(
         "S12",
         "the provider's default control check is FTF-0805's validate_cluster_controls",

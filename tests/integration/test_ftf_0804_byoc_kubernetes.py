@@ -37,6 +37,9 @@ and `sovra.io/project-id` labels.
                     gpu_capacity_unavailable and makes no Job (capacity alone is not a GPU)
   gpu-taint         a foreign NoSchedule taint on that node makes it ineligible; approving the
                     taint key with --gpu-toleration-key makes it eligible again; taint removed
+  validate-controls (P3b) validate runs FTF-0805's read-only controls: AVAILABLE on the admitted
+                    namespace, admission_blocked naming the open policy while tenant-open exists
+  events (P3b)      every worker command writes one span and one log content-free event to stderr
 
 Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
 same pinned versions as `provisioning-security-integration`).
@@ -97,9 +100,24 @@ def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
     return npt.kubectl(CLUSTER, *args, check=check_rc)
 
 
+# The admission policy flags `validate` and `submit` take (set once the endpoints are known).
+POLICY: list[str] = []
+EVENTS: dict[str, list[dict]] = {}
+
+
+def policy_flags(allowed: str, denied: str) -> list[str]:
+    flags = ["--service-account", SA, "--probe-image", IMAGE]
+    flags += ["--allowed-egress", allowed, "--denied-egress", denied]
+    for key, value in psi.JOB_LABELS.items():
+        flags += ["--job-label", f"{key}={value}"]
+    return flags
+
+
 def worker(
     case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
 ) -> tuple[int, dict]:
+    if op == "validate":
+        args = (*POLICY, *args)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     argv = [
         sys.executable,
@@ -126,6 +144,15 @@ def worker(
         result = json.loads(done.stdout)
     except ValueError:
         result = {}
+    events = []
+    for line in done.stderr.splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "event" in parsed:
+            events.append(parsed)
+    EVENTS[f"{case}-{op}"] = events
     (EVIDENCE_DIR / f"{case}-{op}.json").write_text(json.dumps(result, indent=2) + "\n")
     return done.returncode, result
 
@@ -134,10 +161,6 @@ def submit(
     case: str, allowed: str, denied: str, holder: str, command: list[str], **over: str
 ) -> tuple[int, dict]:
     flags = {
-        "--service-account": SA,
-        "--probe-image": IMAGE,
-        "--allowed-egress": allowed,
-        "--denied-egress": denied,
         "--holder-ref": holder,
         "--image": IMAGE,
         "--command-json": json.dumps(command),
@@ -151,8 +174,7 @@ def submit(
     org = flags.pop("--org", ORG)
     project = flags.pop("--project", PROJ)
     args = [a for key, value in flags.items() for a in (key, value)]
-    for key, value in psi.JOB_LABELS.items():
-        args += ["--job-label", f"{key}={value}"]
+    args += policy_flags(allowed, denied)
     return worker(case, "submit", *args, org=org, project=project)
 
 
@@ -184,6 +206,29 @@ def run() -> None:
     npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
+    POLICY[:] = policy_flags(allowed, denied)
+    rc, held = worker("validate-controls", "validate")
+    check(
+        "validate-controls",
+        "validate on the admitted namespace -> AVAILABLE, its read-only controls held",
+        rc == 0
+        and held.get("status") == "AVAILABLE"
+        and held.get("admission_controls", {}).get("findings") == []
+        and len(str(held.get("admission_controls", {}).get("evidence_sha256"))) == 64,
+        held,
+    )
+    evs = EVENTS.get("validate-controls-validate") or []
+    span, log = (evs + [{}, {}])[:2]
+    check(
+        "events",
+        "the worker wrote one span and one log content-free event for validate",
+        [e.get("event") for e in EVENTS.get("validate-controls-validate", [])] == ["span", "log"]
+        and span.get("name") == "byoc_kubernetes_validate"
+        and span.get("status") == "ok"
+        and log.get("message_code") == "available"
+        and NS not in json.dumps(EVENTS["validate-controls-validate"]),
+        EVENTS.get("validate-controls-validate"),
+    )
     k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
 
     # The job's own command proves its own egress: the allowed sink connects, the denied one not.
@@ -406,6 +451,18 @@ def run() -> None:
         "  policyTypes: [Egress]\n  egress:\n    - {}\n",
     )
     rc, opened = submit("tenant-open", allowed, denied, "tenant-open-job", ["sh", "-c", "echo x"])
+    rc_v, refused = worker("validate-open", "validate")
+    check(
+        "validate-controls",
+        "validate while the open policy exists -> admission_blocked naming it (never AVAILABLE)",
+        rc_v == 3
+        and refused.get("code") == "admission_blocked"
+        and any(
+            f.get("code") == "network_policy_egress_open" and f.get("detail") == "tenant-open"
+            for f in refused.get("findings", [])
+        ),
+        refused,
+    )
     check(
         "tenant-open",
         "an open-egress policy selecting only the tenant label -> admission_blocked, no Job",
