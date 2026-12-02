@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, select
+from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, UniqueConstraint, select
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -121,6 +121,20 @@ class DatasetSourceIngestion(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "dataset_source_connection_id",
+            "idempotency_key",
+            name="uq_dataset_source_ingestions_connection_key",
+        ),
+        UniqueConstraint(
+            "extract_session_id", name="uq_dataset_source_ingestions_extract_session_id"
+        ),
+        UniqueConstraint("dataset_id", name="uq_dataset_source_ingestions_dataset_id"),
+    )
 
 
 def extract_object_key(row: DatasetSourceIngestion) -> str:

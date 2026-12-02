@@ -80,6 +80,7 @@ from app.datasets.direct_object_storage_upload import (
     UploadTarget,
     abort_upload,
     encodings_for,
+    find_upload_id,
     verify_and_complete,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
@@ -159,7 +160,7 @@ def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
         "snapshot_sha256": row.snapshot_sha256,
         "snapshot_object_count": row.snapshot_object_count,
         "snapshot_source_bytes": row.snapshot_source_bytes,
-        "captured_at": row.captured_at.isoformat(),
+        "captured_at": store._aware(row.captured_at).isoformat(),
         "extract_content_type": row.extract_content_type,
         "extract_encoding": row.extract_encoding,
         "part_size_bytes": row.part_size_bytes,
@@ -168,9 +169,9 @@ def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
         "content_sha256": row.content_sha256,
         "dataset_id": str(row.dataset_id) if row.dataset_id else None,
         "dataset_version": row.dataset_version,
-        "created_at": row.created_at.isoformat(),
-        "expires_at": row.expires_at.isoformat(),
-        "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        "created_at": store._aware(row.created_at).isoformat(),
+        "expires_at": store._aware(row.expires_at).isoformat(),
+        "completed_at": store._aware(row.completed_at).isoformat() if row.completed_at else None,
     }
 
 
@@ -364,6 +365,12 @@ def _ensure_upload(
             if all((n, size, etag) in held for n, size, etag in progress.parts):
                 return current, progress
             _storage(lambda: client.abort_multipart_upload(bucket, plan.key, current), "abort")
+    else:
+        # A step that died before its first commit may have left an upload at this key: storage
+        # is the record (FTF-0501), so it is reused from part 1 rather than orphaned.
+        found = find_upload_id(client, runtime.storage, _target(plan, 1, "0" * 64))
+        if found is not None:
+            return found, ExtractProgress(position=list(_INITIAL_POSITION))
     upload_id = str(
         _storage(
             lambda: client.create_multipart_upload(
@@ -469,9 +476,7 @@ def _claim(
                 content_type=row.extract_content_type,
                 encoding=row.extract_encoding,
                 part_size=row.part_size_bytes,
-                expires_at=row.expires_at
-                if row.expires_at.tzinfo
-                else row.expires_at.replace(tzinfo=UTC),
+                expires_at=store._aware(row.expires_at),
             ),
             view,
         )
