@@ -4355,6 +4355,10 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
       - name: Prove the styles, focus ring, dark mode and language on the real build
         run: pnpm exec vitest run -c vitest.live-build.config.ts
+      - name: The same proof against the production web front door (FTF-R008-P2a, apps/web/server/https.mjs, TLS at the pod)
+        env:
+          LIVE_BUILD_SERVER: https
+        run: pnpm exec vitest run -c vitest.live-build.config.ts
 
   my-role-integration:
     # FTF-0520-P2a: GET .../projects/{project_id}/my-role (apps/api/app/auth/my_role_routes.py) on

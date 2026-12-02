@@ -10,10 +10,12 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -35,6 +37,62 @@ import {
 
 const WEB = resolve(__dirname, "../..");
 const NEXT_BIN = resolve(WEB, "node_modules/next/dist/bin/next");
+// FTF-R008-P2a (ruling D1): LIVE_BUILD_SERVER=https runs the same suite against the production
+// placement's web front door, apps/web/server/https.mjs (TLS at the pod), with the stub API on
+// HTTPS too so the page has no mixed content. Unset: `next start`, as the compact placement.
+const HTTPS = process.env.LIVE_BUILD_SERVER === "https";
+const HTTPS_SERVER = resolve(WEB, "server/https.mjs");
+let tls: { cert: string; key: string; certFile: string; keyFile: string } | undefined;
+
+/** A self-signed certificate for 127.0.0.1, made with the runner's openssl. */
+function makeCertificate(): NonNullable<typeof tls> {
+  const dir = mkdtempSync(join(tmpdir(), "livebuild-tls-"));
+  const certFile = join(dir, "cert.pem");
+  const keyFile = join(dir, "key.pem");
+  const made = spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-keyout",
+      keyFile,
+      "-out",
+      certFile,
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { encoding: "utf8" },
+  );
+  if (made.status !== 0) throw new Error(`openssl failed: ${made.stderr}`);
+  return {
+    cert: readFileSync(certFile, "utf8"),
+    key: readFileSync(keyFile, "utf8"),
+    certFile,
+    keyFile,
+  };
+}
+
+/** GET `url` and read the body; over HTTPS it trusts only this run's certificate. */
+function getText(url: string): Promise<{ ok: boolean; text: string }> {
+  if (!url.startsWith("https:")) {
+    return fetch(url).then(async (r) => ({ ok: r.ok, text: await r.text() }));
+  }
+  return new Promise((ok, fail) => {
+    httpsGet(url, { ca: tls?.cert }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (text += c));
+      res.on("end", () => ok({ ok: (res.statusCode ?? 0) < 400, text }));
+    }).on("error", fail);
+  });
+}
 
 const TOKENS = {
   light: {
@@ -79,7 +137,8 @@ beforeAll(async () => {
     [ITEMS(QUEUE)]: [200, { items: [item(ITEM_A, 1)], next_after_position: null }],
     [MY_ROLE]: [200, { role: "organization_admin" }],
   };
-  api = createServer((req, res) => {
+  if (HTTPS) tls = makeCertificate();
+  const handler = (req: IncomingMessage, res: ServerResponse) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -93,11 +152,12 @@ beforeAll(async () => {
     const hit = req.method === "GET" ? routes[req.url ?? ""] : undefined;
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-  });
+  };
+  api = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createServer(handler);
   const apiPort = await listen(api);
   const env = {
     ...process.env,
-    NEXT_PUBLIC_API_BASE_URL: `http://127.0.0.1:${apiPort}`,
+    NEXT_PUBLIC_API_BASE_URL: `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`,
     NEXT_TELEMETRY_DISABLED: "1",
   };
   const started = Date.now();
@@ -109,19 +169,31 @@ beforeAll(async () => {
   buildSeconds = (Date.now() - started) / 1000;
   if (build.status !== 0) throw new Error(`next build failed:\n${build.stdout}\n${build.stderr}`);
   const port = await freePort();
-  base = `http://127.0.0.1:${port}`;
-  web = spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
-    cwd: WEB,
-    env,
-    stdio: "ignore",
-  });
+  base = `${tls ? "https" : "http"}://127.0.0.1:${port}`;
+  web = tls
+    ? spawn(process.execPath, [HTTPS_SERVER], {
+        cwd: WEB,
+        env: {
+          ...env,
+          SOVRA_WEB_TLS_CERT_FILE: tls.certFile,
+          SOVRA_WEB_TLS_KEY_FILE: tls.keyFile,
+          PORT: String(port),
+          HOSTNAME: "127.0.0.1",
+        },
+        stdio: "ignore",
+      })
+    : spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
+        cwd: WEB,
+        env,
+        stdio: "ignore",
+      });
   for (let i = 0; ; i++) {
     try {
-      if ((await fetch(`${base}/`)).ok) break;
+      if ((await getText(`${base}/`)).ok) break;
     } catch {
       /* not up yet */
     }
-    if (i > 120) throw new Error("next start did not answer");
+    if (i > 120) throw new Error(`${tls ? "the HTTPS front door" : "next start"} did not answer`);
     await new Promise((r) => setTimeout(r, 250));
   }
   browser = await chromium.launch(browserLaunchOptions());
@@ -141,6 +213,7 @@ async function open(scheme: Scheme, path: string, ready: string): Promise<Page> 
   const context = await browser.newContext({
     colorScheme: scheme,
     viewport: { width: 1280, height: 900 },
+    ignoreHTTPSErrors: HTTPS,
   });
   const page = await context.newPage();
   await page.goto(`${base}${path}`);
@@ -245,7 +318,7 @@ describe.each(["light", "dark"] as const)("real build, %s", (scheme) => {
 });
 
 test("the pre-rendered HTML declares its language before any script runs", async () => {
-  const html = await (await fetch(`${base}/`)).text();
+  const { text: html } = await getText(`${base}/`);
   expect(html).toMatch(/<html lang="en" dir="ltr"/);
 });
 
@@ -326,6 +399,7 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
         const context = await browser.newContext({
           colorScheme: scheme,
           viewport: { width: 1280, height: 900 },
+          ignoreHTTPSErrors: HTTPS,
         });
         const page = await context.newPage();
         await page.goto(`${base}/${j.slug}?${query.toString()}`, { waitUntil: "networkidle" });
