@@ -139,6 +139,8 @@ class FakeK8s:
         self.pods: list[dict] = []
         self.nodes: list[dict] = [node(gpus=None)]
         self.daemonsets: list[dict] = []
+        # None: every DaemonSet has a Ready pod on every GPU node (a healthy plugin rollout).
+        self.plugin_pods: list[dict] | None = None
         self.fail: dict[str, R] = {}
         self.ignore_selector = False
         self.logs: dict[str, str] = {}
@@ -148,6 +150,23 @@ class FakeK8s:
         self.create_mutate = None  # a Job-level mutating webhook: changes the stored Job
         self.calls: list[tuple] = []
         self.uid = 0
+
+    def _plugin_pods(self) -> list[dict]:
+        if self.plugin_pods is not None:
+            return self.plugin_pods
+        gpu_nodes = [
+            n["metadata"]["name"]
+            for n in self.nodes
+            if isinstance(n, dict)
+            and isinstance(n.get("status"), dict)
+            and n["status"].get("allocatable", {}).get(psp.GPU_RESOURCE) not in (None, "0")
+        ]
+        return [
+            plugin_pod(name, ds, ready="True" if ds["status"].get("numberReady") else "False")
+            for ds in self.daemonsets
+            if isinstance(ds, dict) and "selector" in ds.get("spec", {})
+            for name in gpu_nodes
+        ]
 
     def _items(self, items: list[dict], selector: str | None) -> R:
         if selector and not self.ignore_selector:
@@ -184,6 +203,8 @@ class FakeK8s:
                 return R(0, json.dumps(self.jobs[name]), "")
             if what == "jobs":
                 return self._items(list(self.jobs.values()), selector)
+            if what == "pods" and "-n" in args and args[args.index("-n") + 1] == "kube-system":
+                return self._items(self._plugin_pods(), selector)
             if what == "pods":
                 return self._items(self.pods, selector)
             if what == "nodes":
@@ -264,9 +285,48 @@ PLUGIN_IMAGE = "nvcr.io/nvidia/k8s-device-plugin:v0.17.0"
 
 def plugin(ready: int = 1, image: str = PLUGIN_IMAGE, name: str = "nvidia-device-plugin") -> dict:
     return {
-        "metadata": {"namespace": "kube-system", "name": name},
-        "spec": {"template": {"spec": {"containers": [{"name": "p", "image": image}]}}},
+        "metadata": {"namespace": "kube-system", "name": name, "uid": f"ds-uid-{name}"},
+        "spec": {
+            "selector": {"matchLabels": {"name": name}},
+            "template": {"spec": {"containers": [{"name": "p", "image": image}]}},
+        },
         "status": {"desiredNumberScheduled": 1, "numberReady": ready},
+    }
+
+
+def plugin_pod(
+    node_name: str,
+    ds: dict | None = None,
+    ready: str = "True",
+    image: str | None = None,
+    owner_uid: str | None = None,
+    kind: str = "DaemonSet",
+    controller: bool = True,
+) -> dict:
+    """A pod of a device-plugin DaemonSet as the API server lists it."""
+    ds = ds or plugin()
+    return {
+        "metadata": {
+            "name": f"{ds['metadata']['name']}-{node_name}",
+            "labels": dict(ds["spec"]["selector"]["matchLabels"]),
+            "ownerReferences": [
+                {
+                    "kind": kind,
+                    "uid": ds["metadata"]["uid"] if owner_uid is None else owner_uid,
+                    "controller": controller,
+                }
+            ],
+        },
+        "spec": {
+            "nodeName": node_name,
+            "containers": [
+                {
+                    "name": "p",
+                    "image": image or ds["spec"]["template"]["spec"]["containers"][0]["image"],
+                }
+            ],
+        },
+        "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": ready}]},
     }
 
 
@@ -3085,6 +3145,7 @@ def section_p() -> None:
                 "blocking_taints": [["nvidia.com/gpu", "present", "NoSchedule"]],
                 "untolerated_taints": [],
                 "eligible": True,
+                "device_plugin_ready": True,
             }
         ],
     )
@@ -3092,7 +3153,15 @@ def section_p() -> None:
         "P5",
         "the device plugin is reported, the pool is ready",
         pool["device_plugins"]
-        == [{"namespace": "kube-system", "name": "nvidia-device-plugin", "desired": 1, "ready": 1}]
+        == [
+            {
+                "namespace": "kube-system",
+                "name": "nvidia-device-plugin",
+                "desired": 1,
+                "ready": 1,
+                "ready_nodes": ["gpu-1"],
+            }
+        ]
         and pool["ready"] is True
         and pool["blocker"] is None
         and pool["max_eligible_gpus"] == 4,
@@ -4595,6 +4664,174 @@ def section_s() -> None:
         "S16",
         "a forbidden namespace read stays cluster_unreachable (only the cluster-wide lists are typed)",
         is_blocked(provider(kk).validate_now(), "cluster_unreachable", "validate"),
+    )
+
+    # P2 L2 advisory 3: device-plugin readiness is per eligible node, from the plugin's own pods.
+    def pool_case(nodes, dss, pods, gpus=1, ignore_selector=False):
+        kk, aa = FakeK8s(), Admit()
+        kk.nodes, kk.daemonsets, kk.plugin_pods = nodes, dss, pods
+        kk.ignore_selector = ignore_selector
+        return kk, aa, provider(kk, aa).provision_now(request(gpu_count=gpus))
+
+    ds = plugin()
+    for tag, desc, pods in (
+        (
+            "S17",
+            "the DaemonSet counts a ready pod but the node's pod is not Ready",
+            [plugin_pod("gpu-1", ds, ready="False")],
+        ),
+        (
+            "S18",
+            "the only Ready plugin pod is on another (cordoned) node",
+            [plugin_pod("gpu-2", ds)],
+        ),
+        (
+            "S19",
+            "a Ready pod owned by another DaemonSet uid",
+            [plugin_pod("gpu-1", ds, owner_uid="other")],
+        ),
+        ("S20", "a Ready pod owned by a ReplicaSet", [plugin_pod("gpu-1", ds, kind="ReplicaSet")]),
+        (
+            "S21",
+            "a Ready pod whose owner is not its controller",
+            [plugin_pod("gpu-1", ds, controller=False)],
+        ),
+        (
+            "S22",
+            "a Ready owned pod running a look-alike image",
+            [plugin_pod("gpu-1", ds, image="evil/k8s-device-plugin:1")],
+        ),
+        ("S23", "no plugin pod at all", []),
+    ):
+        kk, aa, r = pool_case(
+            [node("2", name="gpu-1"), node("2", name="gpu-2", unschedulable=True)], [ds], pods
+        )
+        check(
+            tag,
+            f"{desc} -> gpu_capacity_unavailable, no admission",
+            is_blocked(r, "gpu_capacity_unavailable", "provision", external=True)
+            and "no ready NVIDIA device plugin pod on an eligible GPU node" in r.detail
+            and aa.calls == [],
+        )
+    pod = plugin_pod("gpu-1", ds)
+    del pod["spec"]["nodeName"]
+    kk, aa, r = pool_case([node("2", name="gpu-1")], [ds], [pod])
+    check("S24", "a Ready pod with no node -> not counted", r.code == "gpu_capacity_unavailable")
+    kk, aa, r = pool_case([node("2", name="gpu-1")], [ds], [plugin_pod("gpu-1", ds)])
+    check(
+        "S25",
+        "the node's own Ready, owned plugin pod -> counted, submitted",
+        isinstance(r, bk.KubernetesJobLease),
+    )
+    reads = [c[0] for c in kk.calls if "pods" in c[0] and "kube-system" in c[0]]
+    check(
+        "S26",
+        "plugin pods are read in the DaemonSet's namespace with exactly its selector",
+        reads
+        == [("-n", "kube-system", "get", "pods", "-l", "name=nvidia-device-plugin", "-o", "json")],
+    )
+    small, big = node("1", name="gpu-small", taints=[GPU_TAINT]), node("4", name="gpu-big")
+    kk, aa, r = pool_case([small, big], [ds], [plugin_pod("gpu-small", ds)], gpus=2)
+    check(
+        "S27",
+        "2 GPUs: only the 1-GPU node runs the plugin -> blocked, naming the missing plugin pod",
+        r.code == "gpu_capacity_unavailable"
+        and "no eligible node with 2 nvidia.com/gpu runs a ready device plugin pod" in r.detail
+        and "no eligible node advertises" not in r.detail
+        and aa.calls == [],
+    )
+    kk, aa, r = pool_case([small, big], [ds], [plugin_pod("gpu-small", ds)], gpus=1)
+    check(
+        "S28",
+        "1 GPU: the plugin-ready node takes it; its taint is tolerated, the other node's is not used",
+        isinstance(r, bk.KubernetesJobLease)
+        and aa.calls[0][2]["spec"]["tolerations"]
+        == [
+            {
+                "key": "nvidia.com/gpu",
+                "operator": "Equal",
+                "value": "present",
+                "effect": "NoSchedule",
+            }
+        ],
+    )
+    kk, aa, r = pool_case([small, big], [ds], [plugin_pod("gpu-big", ds)], gpus=1)
+    check(
+        "S29",
+        "1 GPU: only the untainted big node runs the plugin -> no toleration for the small node's taint",
+        isinstance(r, bk.KubernetesJobLease) and "tolerations" not in aa.calls[0][2]["spec"],
+    )
+    noselector = plugin()
+    del noselector["spec"]["selector"]
+    kk, aa, r = pool_case([node("2", name="gpu-1")], [noselector], [plugin_pod("gpu-1", ds)])
+    check(
+        "S30",
+        "a plugin DaemonSet without a selector -> no pod is read, nothing counted",
+        r.code == "gpu_capacity_unavailable"
+        and not any("pods" in c[0] and "kube-system" in c[0] for c in kk.calls),
+    )
+    nouid = plugin()
+    del nouid["metadata"]["uid"]
+    kk, aa, r = pool_case(
+        [node("2", name="gpu-1")], [nouid], [plugin_pod("gpu-1", ds, owner_uid="")]
+    )
+    check("S31", "a DaemonSet without a uid owns nothing", r.code == "gpu_capacity_unavailable")
+    for tag, res, code in (
+        (
+            "S32",
+            R(1, "", "Error from server (Forbidden): pods is forbidden"),
+            "cluster_permission_denied",
+        ),
+        ("S33", R(1, "", "Unable to connect to the server"), "cluster_unreachable"),
+        ("S34", R(0, "{}", ""), "cluster_unreachable"),
+        ("S35", R(0, "not json", ""), "cluster_unreachable"),
+    ):
+        kk = gpu_cluster("2")
+
+        def failing(args, *, stdin=None, timeout=60.0, kk=kk, res=res):
+            if "pods" in args and "kube-system" in args:
+                kk.calls.append((tuple(args), stdin, timeout))
+                return res
+            return FakeK8s.__call__(kk, args, stdin=stdin, timeout=timeout)
+
+        p = provider(kk)
+        p._kubectl = failing
+        check(
+            tag,
+            f"a plugin pod list answer -> {code}, never a guess",
+            is_blocked(p.validate_now(), code, "validate"),
+        )
+    bad = plugin()
+    bad["spec"]["selector"]["matchLabels"] = {"name": 5}
+    kk = FakeK8s()
+    kk.daemonsets = [bad]
+    check(
+        "S36",
+        "a non-string selector value is malformed -> cluster_unreachable",
+        is_blocked(provider(kk).validate_now(), "cluster_unreachable", "validate"),
+    )
+    for i, mutate in enumerate(
+        (
+            lambda p: p.update(metadata="x"),
+            lambda p: p["metadata"].update(ownerReferences="x"),
+            lambda p: p["spec"].update(containers=["x"]),
+            lambda p: p["status"].update(conditions=[1]),
+        )
+    ):
+        pod = plugin_pod("gpu-1", ds)
+        mutate(pod)
+        kk, aa, r = pool_case([node("2", name="gpu-1")], [ds], [pod], ignore_selector=True)
+        check(
+            "S37",
+            f"a malformed plugin pod -> cluster_unreachable, never ready ({i})",
+            is_blocked(r, "cluster_unreachable", "provision"),
+        )
+    v = provider(gfd_cluster()).validate_now().to_dict()["gpu_pool"]
+    check(
+        "S38",
+        "validate reports each node's own plugin readiness and each plugin's ready nodes",
+        v["nodes"][0]["device_plugin_ready"] is True
+        and v["device_plugins"][0]["ready_nodes"] == ["gpu-1"],
     )
     rc, out, err = run_cli(["byoc-kubernetes", "validate", *scope()], FakeK8s())
     check("S13", "CLI validate without the admission policy is a usage error (exit 2)", rc == 2)

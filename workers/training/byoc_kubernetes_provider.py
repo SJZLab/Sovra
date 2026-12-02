@@ -66,7 +66,7 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal, cast
 
@@ -628,6 +628,8 @@ class GpuNode:
     schedulable: bool
     blocking_taints: tuple[tuple[str, str, str], ...]
     untolerated_taints: tuple[str, ...]
+    # A Ready pod of an NVIDIA device-plugin DaemonSet runs on this node (P2 L2 advisory 3).
+    device_plugin_ready: bool = False
 
     @property
     def eligible(self) -> bool:
@@ -644,17 +646,22 @@ class GpuNode:
             "blocking_taints": [list(t) for t in self.blocking_taints],
             "untolerated_taints": list(self.untolerated_taints),
             "eligible": self.eligible,
+            "device_plugin_ready": self.device_plugin_ready,
         }
 
 
 @dataclass(frozen=True)
 class DevicePlugin:
-    """One DaemonSet running NVIDIA's device plugin image."""
+    """One DaemonSet running NVIDIA's device plugin image, and the nodes where one of its own pods
+    (owned by this DaemonSet's uid, running that image) is Ready."""
 
     namespace: str
     name: str
     desired: int
     ready: int
+    uid: str = ""
+    selector: tuple[tuple[str, str], ...] = ()
+    ready_nodes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -662,6 +669,7 @@ class DevicePlugin:
             "name": self.name,
             "desired": self.desired,
             "ready": self.ready,
+            "ready_nodes": list(self.ready_nodes),
         }
 
 
@@ -677,22 +685,31 @@ class GpuPool:
         return max([n.allocatable_gpus for n in self.nodes if n.eligible], default=0)
 
     def fitting(self, gpu_count: int) -> tuple[GpuNode, ...]:
-        """The eligible nodes large enough to take a job of `gpu_count` GPUs."""
-        return tuple(n for n in self.nodes if n.eligible and n.allocatable_gpus >= gpu_count)
+        """The eligible nodes large enough to take a job of `gpu_count` GPUs whose own device
+        plugin pod is Ready (a DaemonSet that is ready elsewhere does not count)."""
+        return tuple(
+            n
+            for n in self.nodes
+            if n.eligible and n.device_plugin_ready and n.allocatable_gpus >= gpu_count
+        )
 
     @property
     def plugin_ready(self) -> bool:
-        return any(d.ready > 0 for d in self.device_plugins)
+        return any(n.eligible and n.device_plugin_ready for n in self.nodes)
 
     def blocker(self, gpu_count: int) -> str | None:
         """Why `gpu_count` GPUs cannot be scheduled here, or None when they can."""
         missing = []
         if not self.plugin_ready:
-            missing.append("no ready NVIDIA device plugin DaemonSet")
+            missing.append("no ready NVIDIA device plugin pod on an eligible GPU node")
         if self.max_eligible_gpus < gpu_count:
             missing.append(
                 f"no eligible node advertises {gpu_count} {GPU_RESOURCE}"
                 f" (largest eligible: {self.max_eligible_gpus})"
+            )
+        elif self.plugin_ready and not self.fitting(gpu_count):
+            missing.append(
+                f"no eligible node with {gpu_count} {GPU_RESOURCE} runs a ready device plugin pod"
             )
         if not missing:
             return None
@@ -800,23 +817,59 @@ def _device_plugin(daemonset: object) -> DevicePlugin | None:
     if not any(_DEVICE_PLUGIN_IMAGE.search(str(i).split("@")[0]) for i in images):
         return None
     status = _object(daemonset, "status")
+    selector = _object(_object(_object(daemonset, "spec"), "selector"), "matchLabels")
+    if not all(isinstance(v, str) for v in selector.values()):
+        raise _Malformed("a selector label is not a string")
+    uid = metadata.get("uid")
     return DevicePlugin(
         namespace=str(metadata.get("namespace", "")),
         name=str(metadata.get("name", "")),
         desired=_count(status.get("desiredNumberScheduled"), "desiredNumberScheduled"),
         ready=_count(status.get("numberReady"), "numberReady"),
+        uid=uid if isinstance(uid, str) else "",
+        selector=tuple(sorted(selector.items())),
     )
 
 
-def _gpu_pool(nodes: object, daemonsets: object, tolerated: tuple[str, ...]) -> GpuPool:
+def _plugin_ready_nodes(plugin: DevicePlugin, pods: object) -> tuple[str, ...]:
+    """The nodes where a pod OWNED by this DaemonSet (its uid, as controller) runs the device
+    plugin image and is Ready. A look-alike pod, or one that is not Ready, does not count."""
+    nodes = set()
+    for pod in _items(pods):
+        metadata, spec, status = (_object(pod, k) for k in ("metadata", "spec", "status"))
+        owners = _list_of_objects(metadata, "ownerReferences")
+        owned = plugin.uid != "" and any(
+            (o.get("kind"), o.get("uid"), o.get("controller")) == ("DaemonSet", plugin.uid, True)
+            for o in owners
+        )
+        images = [c.get("image") for c in _list_of_objects(spec, "containers")]
+        runs_plugin = any(
+            isinstance(i, str) and _DEVICE_PLUGIN_IMAGE.search(i.split("@")[0]) for i in images
+        )
+        ready = any(
+            (c.get("type"), c.get("status")) == ("Ready", "True")
+            for c in _list_of_objects(status, "conditions")
+        )
+        node = spec.get("nodeName")
+        if owned and runs_plugin and ready and isinstance(node, str) and node:
+            nodes.add(node)
+    return tuple(sorted(nodes))
+
+
+def _gpu_pool(
+    nodes: object, plugins: Sequence[DevicePlugin], tolerated: tuple[str, ...]
+) -> GpuPool:
     """Raises _Malformed for any answer whose shape the Kubernetes API would not serve."""
     found = [_gpu_node(n, tolerated) for n in _items(nodes)]
-    plugins = [_device_plugin(d) for d in _items(daemonsets)]
+    covered = {n for p in plugins for n in p.ready_nodes}
     return GpuPool(
-        nodes=tuple(sorted((n for n in found if n), key=lambda n: n.name)),
-        device_plugins=tuple(
-            sorted((d for d in plugins if d), key=lambda d: (d.namespace, d.name))
+        nodes=tuple(
+            sorted(
+                (replace(n, device_plugin_ready=n.name in covered) for n in found if n),
+                key=lambda n: n.name,
+            )
         ),
+        device_plugins=tuple(sorted(plugins, key=lambda d: (d.namespace, d.name))),
     )
 
 
@@ -1072,7 +1125,25 @@ class BYOCKubernetesProvider:
         except _ClusterUnreadable as exc:
             return _blocked(operation, "cluster_unreachable", str(exc))
         try:
-            return _gpu_pool(nodes, daemonsets, self._tolerated)
+            listed = [_device_plugin(d) for d in _items(daemonsets)]
+            plugins = []
+            for plugin in (p for p in listed if p):
+                pods: dict | None = None
+                if plugin.selector:
+                    selector = ",".join(f"{k}={v}" for k, v in plugin.selector)
+                    pods = self._get_json(("-n", plugin.namespace, "get", "pods", "-l", selector))
+                if pods is None:
+                    pods = {"items": []}
+                plugins.append(replace(plugin, ready_nodes=_plugin_ready_nodes(plugin, pods)))
+            return _gpu_pool(nodes, plugins, self._tolerated)
+        except _ClusterForbidden as exc:
+            return _blocked(
+                operation,
+                "cluster_permission_denied",
+                f"list the device plugin's pods is forbidden: {exc}",
+            )
+        except _ClusterUnreadable as exc:
+            return _blocked(operation, "cluster_unreachable", str(exc))
         except _Malformed as exc:
             return _blocked(operation, "cluster_unreachable", f"malformed node list: {exc}")
 
