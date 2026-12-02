@@ -32,6 +32,7 @@ EXIT_USAGE = 2
 EXIT_BLOCKED = 3
 DATABASE_URL_ENV = "SOVRA_DATABASE_URL"
 WORKER_ID_ENV = "SOVRA_EVALUATION_WORKER_ID"
+_EXIT_CODES = {"recorded": EXIT_RECORDED, "blocked": EXIT_BLOCKED}
 
 
 def _api_on_path() -> None:
@@ -119,7 +120,7 @@ def run_development_suite_command(
         )
     finally:
         engine.dispose()
-    code = EXIT_RECORDED if result.status == "recorded" else EXIT_BLOCKED
+    code = _EXIT_CODES[result.status]
     return code, result.document()
 
 

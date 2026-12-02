@@ -52,7 +52,6 @@ one declared tool call and calls no model). Each trace records `model_turns` as
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import threading
 import time
@@ -267,7 +266,7 @@ class _CaseTrace:
     declared_arguments: Any
     started: float | None = None
     elapsed_ms: int | None = None
-    outcome: str = "preflight_refused"
+    outcome: str = "pending"  # every path through preflight / invoke sets the real one
     reported_tools: tuple[str, ...] = ()
     observed: list[dict[str, Any]] | None = None
     result: AdapterInvokeResult | None = None
@@ -400,7 +399,12 @@ class LimitedRuntimeAdapter:
         return admitted
 
     def _synthesized(
-        self, request: AdapterInvokeRequest, status: str, effects: tuple[str, ...], why: str
+        self,
+        request: AdapterInvokeRequest,
+        status: str,
+        effects: tuple[str, ...],
+        why: str,
+        classification: ErrorClassification = ErrorClassification.NONE,
     ) -> AdapterInvokeResult:
         return AdapterInvokeResult(
             case_id=request.case_id,
@@ -410,9 +414,7 @@ class LimitedRuntimeAdapter:
             trace_ref=f"runner:{why}:{request.idempotency_key}",
             runtime_fingerprint=self._fingerprint or "",
             route_fingerprint=hashlib.sha256(f"runner\0{why}".encode()).hexdigest(),
-            error_classification=(
-                ErrorClassification.REFUSAL if status == "error" else ErrorClassification.NONE
-            ),
+            error_classification=classification,
         )
 
     def invoke(self, request: AdapterInvokeRequest) -> AdapterInvokeResult:
@@ -467,7 +469,13 @@ class LimitedRuntimeAdapter:
             result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
         elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
             trace.outcome = "tool_policy_violation"
-            result = self._synthesized(request, "error", result.side_effects, "tool_policy")
+            result = self._synthesized(
+                request,
+                "error",
+                result.side_effects,
+                "tool_policy",
+                ErrorClassification.REFUSAL,
+            )
         elif trace.observed is not None and len(trace.observed) > len(trace.reported_tools):
             trace.outcome = "unreported_tool_call"
             result = self._synthesized(request, "cancelled", result.side_effects, "unreported")
@@ -662,7 +670,3 @@ def run_development_suite(
         replayed=recorded.replayed,
         case_outcomes=outcomes,
     )
-
-
-def document_json(result: JobResult) -> str:
-    return json.dumps(result.document(), sort_keys=True)

@@ -210,6 +210,8 @@ class Harness:
         self.events: list[str] = []
         self.sink: list[Any] = []
         self.s3 = FakeS3()
+        self.refuse: str | None = None
+        self.last_id: uuid.UUID | None = None
 
     def run(
         self,
@@ -259,9 +261,12 @@ class Harness:
         self, session: Any, context: Any, record: Any, *, actor: Any, artifact_bucket: Any = None
     ) -> Any:
         self.sink.append((record, actor, artifact_bucket, context))
+        if self.refuse is not None:
+            raise store.EvaluationRunError(self.refuse)
+        self.last_id = uuid.uuid4()
         return SimpleNamespace(
             run=SimpleNamespace(
-                id=uuid.uuid4(), status="blocked" if record.blocking_codes else "completed"
+                id=self.last_id, status="blocked" if record.blocking_codes else "completed"
             ),
             replayed=False,
         )
@@ -995,7 +1000,432 @@ def part_w() -> None:
     )
 
 
+def part_u() -> None:
+    from app.auth.rbac_middleware import Role
+    from app.target_connectors.production_faithful_target_agent_harness_contract import (
+        AdapterInvokeRequest,
+        HarnessContractError,
+        ModelBinding,
+    )
+
+    def accepted(**kw: Any) -> bool:
+        try:
+            limits(**kw)
+            return True
+        except ValueError:
+            return False
+
+    check("UNITS", "max_steps 1000 is the ceiling, accepted", accepted(max_steps=1000))
+    check(
+        "UNITS",
+        "a 24 h run with a 24 h case is accepted",
+        accepted(case_seconds=86400.0, run_seconds=86400.0),
+    )
+    check(
+        "UNITS",
+        "a case deadline equal to the run deadline is accepted",
+        accepted(case_seconds=60.0, run_seconds=60.0),
+    )
+    check("UNITS", "above 24 h is refused", not accepted(run_seconds=86401.0))
+    check(
+        "UNITS",
+        "a padded tool name is refused",
+        not accepted(allowed_tools=frozenset({"search_records "})),
+    )
+    check("UNITS", "an empty tool name is refused", not accepted(allowed_tools=frozenset({""})))
+    check(
+        "UNITS",
+        "the limits document is exact",
+        limits(max_steps=2, allowed_tools=frozenset({"b", "a"})).document()
+        == {"max_steps": 2, "case_seconds": 5.0, "run_seconds": 60.0, "allowed_tools": ["a", "b"]},
+    )
+    rid = uuid.uuid4()
+    check(
+        "UNITS",
+        "the result document is exact (recorded)",
+        jr.JobResult("recorded", None, rid, "completed", False, (("c-01", "completed"),)).document()
+        == {
+            "status": "recorded",
+            "code": None,
+            "evaluation_run_id": str(rid),
+            "run_status": "completed",
+            "replayed": False,
+            "case_outcomes": {"c-01": "completed"},
+        },
+    )
+    check(
+        "UNITS",
+        "the result document is exact (blocked)",
+        jr.JobResult("blocked", "x").document()
+        == {
+            "status": "blocked",
+            "code": "x",
+            "evaluation_run_id": None,
+            "run_status": None,
+            "replayed": None,
+            "case_outcomes": {},
+        },
+    )
+    marker = object()
+    check(
+        "UNITS",
+        "_jsonable: scalars, non-finite floats, containers, mappings, objects",
+        (
+            jr._jsonable(None),
+            jr._jsonable(True),
+            jr._jsonable(1.5),
+            jr._jsonable(float("nan")),
+            jr._jsonable(float("inf")),
+            jr._jsonable((1, (2, 3))),
+            jr._jsonable({1: "a"}),
+            jr._jsonable(frozenset({4})),
+            jr._jsonable(marker),
+        )
+        == (None, True, 1.5, "nan", "inf", [1, [2, 3]], {"1": "a"}, [4], repr(marker)),
+    )
+    check(
+        "UNITS",
+        "_thaw: objects, arrays, empty, mixed",
+        (
+            jr._thaw((("a", 1), ("b", (("c", 2),)))),
+            jr._thaw(()),
+            jr._thaw((("a", 1), "x")),
+            jr._thaw(((1, 2),)),
+            jr._thaw((("a", 1, 2),)),
+        )
+        == ({"a": 1, "b": {"c": 2}}, [], [["a", 1], "x"], [[1, 2]], [["a", 1, 2]]),
+    )
+
+    def req(key: str, tool: str = "search_records", subject: str = "subject-a1") -> Any:
+        return AdapterInvokeRequest(
+            case_id=key,
+            tenant_namespace="tenant-a",
+            agent_manifest_id="m",
+            model_binding=ModelBinding("n/a", "n/a"),
+            declared_inputs=(
+                ("tool_name", tool),
+                ("subject_id", subject),
+                ("arguments", (("query", key),)),
+            ),
+            deadline_seconds=5.0,
+            idempotency_key=f"idem-{key}",
+        )
+
+    class Varying(IsolatedToolBackendAdapter):
+        calls = 0
+        resets: list[str] = []
+
+        def attest(self) -> Any:
+            import dataclasses
+
+            Varying.calls += 1
+            real = super().attest()
+            return dataclasses.replace(
+                real,
+                source_fingerprint=real.source_fingerprint.upper()
+                if Varying.calls > 1
+                else real.source_fingerprint,
+            )
+
+        def reset(self, tenant_namespace: str) -> None:
+            Varying.resets.append(tenant_namespace)
+
+        def cancel(self, case_id: str) -> Any:
+            return ("cancelled", case_id)
+
+    w = jr.LimitedRuntimeAdapter(build(Varying), limits())
+    first = w.attest().source_fingerprint
+    w.attest()
+    check(
+        "UNITS",
+        "the fingerprint is pinned by the first attest, never replaced",
+        w._fingerprint == first,
+    )
+    w.reset("tenant-a")
+    check(
+        "UNITS",
+        "reset and cancel are the inner adapter's",
+        Varying.resets == ["tenant-a"] and w.cancel("k") == ("cancelled", "k"),
+    )
+    upper = Harness().run(adapter=build(Varying))
+    check(
+        "UNITS",
+        f"an attested fingerprint differing only in case is a changed target ({upper.code})",
+        upper.status == "blocked" and upper.code == "target_identity_mismatch",
+    )
+    check(
+        "UNITS",
+        "an expected fingerprint differing only in case is a changed target",
+        Harness().run(request(expected_source_fingerprint=FINGERPRINT.upper())).code
+        == "target_identity_mismatch",
+    )
+
+    t = [0.0]
+    w = jr.LimitedRuntimeAdapter(
+        build_isolated_tool_backend_adapter(),
+        limits(case_seconds=5.0, run_seconds=10.0),
+        clock=lambda: t[0],
+    )
+    check(
+        "UNITS",
+        "the first preflight starts the run clock and admits",
+        w.preflight(req("k1")) is True,
+    )
+    t[0] = 10.0
+    check(
+        "UNITS",
+        "with exactly 0 s left the run deadline refuses",
+        w.preflight(req("k2")) is False and w.outcomes()["k2"] == "run_deadline_exceeded",
+    )
+    w = jr.LimitedRuntimeAdapter(build_isolated_tool_backend_adapter(), limits())
+    check(
+        "UNITS",
+        "the inner adapter's own refusal is preflight_refused",
+        w.preflight(req("k3", subject="subject-never-seeded")) is False
+        and w.outcomes()["k3"] == "preflight_refused",
+    )
+    check(
+        "UNITS",
+        "a declared tool differing only in case is outside the policy",
+        w.preflight(req("k4", tool="Search_Records")) is False
+        and w.outcomes()["k4"] == "tool_policy_denied",
+    )
+    check(
+        "UNITS",
+        "an admitted case stays pending until invoked",
+        w.preflight(req("k5")) is True and w.outcomes()["k5"] == "pending",
+    )
+
+    class CaseVariant(IsolatedToolBackendAdapter):
+        def invoke(self, request: Any) -> Any:
+            r = super().invoke(request)
+            return type(r)(**{**r.__dict__, "side_effects": ("tool_call:Search_Records",)})
+
+    w = jr.LimitedRuntimeAdapter(build(CaseVariant), limits())
+    w.attest()
+    r = w.invoke(req("k6"))
+    raw, trace = w.case_documents("k6")
+    check(
+        "UNITS",
+        "a reported tool differing only in case violates the policy",
+        r.status == "error"
+        and w.outcomes()["k6"] == "tool_policy_violation"
+        and r.error_classification.value == "refusal",
+    )
+    check(
+        "UNITS",
+        "its step is marked not allowed, with no declared arguments attached",
+        trace["steps"]
+        == [
+            {
+                "index": 0,
+                "type": "tool_call",
+                "tool": "Search_Records",
+                "arguments": None,
+                "allowed": False,
+            }
+        ],
+    )
+    check(
+        "UNITS",
+        "the synthesized result names the runner and the limit, and is what collect_outcome returns",
+        r.trace_ref.startswith("runner:tool_policy:")
+        and w.collect_outcome("k6") is r
+        and r.runtime_fingerprint == FINGERPRINT,
+    )
+    try:
+        w.collect_outcome("K6")
+        exact = False
+    except HarnessContractError:
+        exact = True
+    check("UNITS", "collect_outcome matches the case key exactly", exact)
+
+    class Boom(IsolatedToolBackendAdapter):
+        def invoke(self, request: Any) -> Any:
+            raise LookupError("boom")
+
+    w = jr.LimitedRuntimeAdapter(build(Boom), limits())
+    try:
+        w.invoke(req("k7"))
+        raised = None
+    except Exception as exc:  # noqa: BLE001
+        raised = type(exc).__name__
+    check(
+        "UNITS",
+        "an adapter exception reaches the bridge as itself",
+        raised == "LookupError" and w.outcomes()["k7"] == "adapter_exception",
+    )
+
+    class Hidden:
+        def __init__(self) -> None:
+            self._a = build_isolated_tool_backend_adapter()
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "tool_environment":
+                raise AttributeError(name)
+            return getattr(self._a, name)
+
+    w = jr.LimitedRuntimeAdapter(Hidden(), limits())
+    w.attest()
+    with w.observing() as observable:
+        w.invoke(req("k8"))
+    check(
+        "UNITS",
+        "an adapter without an observable backend: nothing observed, recorded as null (not [])",
+        observable is False and w.case_documents("k8")[1]["observed_tool_calls"] is None,
+    )
+
+    adapter = build_isolated_tool_backend_adapter()
+    w = jr.LimitedRuntimeAdapter(adapter, limits())
+    env = adapter.tool_environment
+    with w.observing() as observable:
+        env.dispatch(
+            "search_records",
+            tenant_id="tenant-a",
+            subject_id="subject-a1",
+            arguments={"query": "late"},
+        )
+        late = w._observer.late_calls
+        try:
+            env.dispatch("search_records", tenant_id="tenant-never", subject_id="s", arguments={})
+            err = None
+        except Exception as exc:  # noqa: BLE001
+            err = type(exc).__name__
+    check(
+        "UNITS",
+        "a dispatch outside any case is counted, not attributed",
+        observable is True and late == 1,
+    )
+    check(
+        "UNITS", "a failing real dispatch still raises its own error", err == "ToolEnvironmentError"
+    )
+    check("UNITS", "the backend's own dispatch is back after the run", "dispatch" not in vars(env))
+
+    seen: dict[str, Any] = {}
+    saved = jr.load_locked_development_suite
+
+    def loader(session: Any, context: Any, *, project_id: Any, suite_id: Any, role: Any) -> Any:
+        seen.update(session=session, context=context, project=project_id, suite=suite_id, role=role)
+        return "the-set"
+
+    @contextlib.contextmanager
+    def opener() -> Any:
+        yield "the-session"
+
+    jr.load_locked_development_suite = loader
+    try:
+        got = jr._load_suite(request(), opener, "ctx")
+    finally:
+        jr.load_locked_development_suite = saved
+    check(
+        "UNITS",
+        "the suite is read in the opened session, as the evaluator role, for the request's ids",
+        got == "the-set"
+        and seen
+        == {
+            "session": "the-session",
+            "context": "ctx",
+            "project": PROJECT,
+            "suite": SUITE,
+            "role": Role.EVALUATOR,
+        },
+    )
+
+    h = Harness()
+    h.refuse = "evaluation_run_conflict"
+    refused = h.run()
+    check(
+        "UNITS",
+        "a store refusal is the typed blocked result with the case outcomes",
+        refused.document()
+        == {
+            "status": "blocked",
+            "code": "evaluation_run_conflict",
+            "evaluation_run_id": None,
+            "run_status": None,
+            "replayed": None,
+            "case_outcomes": dict.fromkeys(("c-01", "c-02", "c-03"), "completed"),
+        },
+    )
+    h = Harness()
+    ok = h.run()
+    check(
+        "UNITS",
+        "the recorded result carries the store's run id",
+        ok.evaluation_run_id == h.last_id and ok.evaluation_run_id is not None,
+    )
+
+    api = str(ROOT / "apps" / "api")
+    saved_path = list(sys.path)
+    try:
+        sys.path[:] = [p for p in sys.path if p != api]
+        entry._api_on_path()
+        entry._api_on_path()
+        check("UNITS", "the entry puts apps/api on the path exactly once", sys.path.count(api) == 1)
+    finally:
+        sys.path[:] = saved_path
+    captured: dict[str, Any] = {}
+    saved_run = jr.run_development_suite
+
+    def fake(req_: Any, **_kw: Any) -> Any:
+        captured["actor"] = req_.actor.actor_id
+        return jr.JobResult("recorded", None)
+
+    jr.run_development_suite = fake
+    base = [
+        "run-development-suite",
+        "--organization-id",
+        str(ORG),
+        "--project-id",
+        str(PROJECT),
+        "--suite-id",
+        str(SUITE),
+        "--model-version-id",
+        str(VERSION),
+        "--adapter",
+        "reference_tool_backend",
+        "--expected-source-fingerprint",
+        FINGERPRINT,
+        "--tenant-namespace",
+        "tenant-a",
+        "--bridge-run-id",
+        "r1",
+        "--max-steps",
+        "1",
+        "--case-seconds",
+        "5",
+        "--run-seconds",
+        "60",
+        "--allowed-tool",
+        "search_records",
+    ]
+    try:
+        with contextlib.redirect_stdout(_Null()), contextlib.redirect_stderr(_Null()):
+            rc = entry.main(
+                base,
+                {
+                    "SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/x",
+                    "SOVRA_EVALUATION_WORKER_ID": "  eval-worker-1  ",
+                },
+            )
+            blank = entry.main(
+                base,
+                {
+                    "SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/x",
+                    "SOVRA_EVALUATION_WORKER_ID": "   ",
+                },
+            )
+        check(
+            "UNITS",
+            "the worker identity is trimmed on both sides; a blank one is a usage error",
+            rc == 0 and captured["actor"] == "eval-worker-1" and blank == 2,
+        )
+    finally:
+        jr.run_development_suite = saved_run
+
+
 def main() -> None:
+    part_u()
     part_l()
     part_h()
     part_p()
