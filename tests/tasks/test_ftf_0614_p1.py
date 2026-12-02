@@ -124,6 +124,13 @@ def code_of(fn: Any) -> str | None:
     return None
 
 
+def rec(w: Any, data: Any, ctx: Any = None, bucket: Any = BUCKET) -> Any:
+    """Records through the store with the configured artifact bucket (FTF-0614-P2 bucket pin)."""
+    return store.record_evaluation_run(
+        w.session, ctx or w.ctx, data, actor=P5.WRITER, artifact_bucket=bucket
+    )
+
+
 def refuses(w: Any, label: str, code: str, fn: Any) -> None:
     before = w.counts()
     got = code_of(fn)
@@ -334,7 +341,7 @@ def part_s_record() -> None:
                 3: {"tool_trace": ref(c[3], "tool_trace")},
             },
         )
-        got = P5.record(w, data)
+        got = rec(w, data)
         rows = {r["case_id"]: r for r in w.raw_cases(got.run.id)}
         r0, r3, r1 = rows[c[0].hex], rows[c[3].hex], rows[c[1].hex]
         check(
@@ -383,12 +390,12 @@ def part_s_record() -> None:
             "result_sha256 covers the references",
             raw["result_sha256"] == store.canonical_sha256(doc),
         )
-        check("STORE", "replaying the same run is idempotent", P5.record(w, data).replayed is True)
+        check("STORE", "replaying the same run is idempotent", rec(w, data).replayed is True)
         other = with_refs(w, {0: {"raw_output": ref(c[0], sha256=digest("other"))}})
         check(
             "STORE",
             "the same bridge run with a different reference is a conflict",
-            code_of(lambda: P5.record(w, other)) == "evaluation_run_conflict",
+            code_of(lambda: rec(w, other)) == "evaluation_run_conflict",
         )
         check(
             "STORE",
@@ -397,7 +404,7 @@ def part_s_record() -> None:
         )
 
     with P5.sqlite_world() as w:
-        plain = P5.record(w, P5.run_input(w))
+        plain = rec(w, P5.run_input(w))
         doc = store.result_document(plain.run, P5.got_cases(w, plain.run.id))
         check(
             "STORE",
@@ -439,9 +446,7 @@ def part_s_refusals() -> None:
         for label, value in bad.items():
             for kind in KINDS:
                 data = with_refs(w, {0: {kind: value}})
-                refuses(
-                    w, f"{label} ({kind})", "invalid_evaluation_run", lambda d=data: P5.record(w, d)
-                )
+                refuses(w, f"{label} ({kind})", "invalid_evaluation_run", lambda d=data: rec(w, d))
         for label, category in (("an upper-case category", "PASS"), ("a padded category", " pass")):
             data = P5.run_input(
                 w,
@@ -458,7 +463,7 @@ def part_s_refusals() -> None:
                 w,
                 f"{label} with a reference",
                 "invalid_evaluation_run",
-                lambda d=data: P5.record(w, d),
+                lambda d=data: rec(w, d),
             )
         longest = (
             "s3://"
@@ -477,13 +482,13 @@ def part_s_refusals() -> None:
                 w,
                 f"a not_run case with a {kind}",
                 "invalid_evaluation_run",
-                lambda d=data: P5.record(w, d),
+                lambda d=data: rec(w, d),
             )
         ok_blocked = with_refs(w, {4: {"raw_output": ref(c[4])}}, blocked)
         check(
             "STORE",
             "a cancelled case may carry its partial output",
-            code_of(lambda: P5.record(w, ok_blocked)) is None,
+            code_of(lambda: rec(w, ok_blocked)) is None,
         )
     with P5.sqlite_world() as w:
         c = w.cases
@@ -493,7 +498,7 @@ def part_s_refusals() -> None:
             w,
             "org1 references recorded under org2's tenant context",
             "invalid_evaluation_run",
-            lambda: P5.record(w, data, ctx=w.ctx2),
+            lambda: rec(w, data, ctx=w.ctx2),
         )
 
 
@@ -501,7 +506,7 @@ def part_s_reads() -> None:
     with P5.sqlite_world() as w:
         c = w.cases
         data = with_refs(w, {0: {"raw_output": ref(c[0]), "tool_trace": ref(c[0], "tool_trace")}})
-        run_id = P5.record(w, data).run.id
+        run_id = rec(w, data).run.id
 
         def view(role: Any) -> dict[str, Any]:
             return store.get_evaluation_engine_evidence(
@@ -1110,6 +1115,27 @@ def part_w_write() -> None:
         writer.CaseArtifactStorage.client = original
 
 
+def part_p5_regression() -> None:
+    """Law 15: this slice changes `record_evaluation_run` (references, bucket pin), so the
+    certified FTF-R004-P5 store proofs are re-run here, as part of this file, against the changed
+    store: CI's mutation gate re-runs only the task tests a PR changes, and these are the proofs
+    that pin the store's authorization, accounting, scoring and race handling."""
+    before = len(P5.FAILURES)
+    for part in (
+        P5.part_s_constants,
+        P5.part_s_record,
+        P5.part_s_refusals,
+        P5.part_s_race,
+        P5.part_s_reads,
+        P5.part_s_hash_properties,
+    ):
+        part()
+    new = P5.FAILURES[before:]
+    check(
+        "P5", f"the certified R004-P5 store proofs pass on the changed store: {new[:5]}", new == []
+    )
+
+
 def main() -> None:
     part_m()
     part_m_sql()
@@ -1119,6 +1145,7 @@ def main() -> None:
     part_r()
     part_w_config()
     part_w_write()
+    part_p5_regression()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
