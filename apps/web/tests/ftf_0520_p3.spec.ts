@@ -155,7 +155,7 @@ test("AC3 an admin exports: confirm names the dataset and purpose; one key; exac
   fireEvent.click(screen.getByTestId("export-open"));
   await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
   expect(text("dialog-name")).toBe("support-reviewed");
-  expect(text("dialog-purpose")).toBe("validation");
+  expect(text("dialog-purpose")).toBe("Validation");
   fireEvent.click(screen.getByTestId("export-confirm"));
   await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
   expect(posts().map((c) => c.body)).toEqual([
@@ -355,7 +355,7 @@ test("ar: the export section is Arabic and right-to-left", async () => {
 });
 
 test("L17 a 'completed' export without its dataset or content hash is malformed, never listed as done", async () => {
-  for (const over of [{ dataset_id: null }, { content_sha256: null }]) {
+  for (const over of [{ dataset_id: null }, { content_sha256: null }, { record_count: null }]) {
     install(base("ml_engineer", [exportRow(EXPORT_DONE, "completed", over)]));
     mount();
     await settled();
@@ -385,4 +385,139 @@ test("IDEM after a pending export, confirming a DIFFERENT export starts a new ke
   await waitFor(() => expect(posts().length).toBe(2));
   expect(posts()[1]!.key).not.toBe(posts()[0]!.key);
   expect(posts()[1]!.body).toEqual({ target_purpose: "training", dataset_name: "other-name" });
+});
+
+// ---- pre-review round 1 (P3) ------------------------------------------------------------------
+const latinOutsideBdi = (el: HTMLElement) => {
+  const clone = el.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll("bdi, style").forEach((b) => b.remove());
+  return (clone.textContent?.match(/[A-Za-z]{3,}/g) ?? []).filter((w) => w !== "Argilla");
+};
+
+test("R1 ar: purposes read as Arabic labels in the select, the dialog and the list; no Latin word outside user data", async () => {
+  install(
+    base("workspace_admin", [
+      exportRow(EXPORT_DONE, "completed"),
+      exportRow(EXPORT_FAILED, "failed", { target_purpose: "candidate_development" }),
+    ]),
+  );
+  mount("ar");
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+  const options = Array.from(
+    (screen.getByTestId("export-purpose") as HTMLSelectElement).options,
+  ).map((o) => [o.value, o.textContent]);
+  expect(options).toEqual([
+    ["training", "التدريب"],
+    ["validation", "التحقق"],
+    ["candidate_development", "تطوير المرشحين"],
+  ]);
+  expect(latinOutsideBdi(screen.getByTestId("section-export"))).toEqual([]);
+  expect(text(`export-target-${EXPORT_DONE}`)).toBe("التدريب");
+  expect(text(`export-target-${EXPORT_FAILED}`)).toBe("تطوير المرشحين");
+  expect(text(`export-status-${EXPORT_FAILED}`)).not.toBe("");
+  fireEvent.change(screen.getByTestId("export-name"), { target: { value: "x" } });
+  fireEvent.click(screen.getByTestId("export-open"));
+  await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
+  expect(text("dialog-purpose")).toBe("التدريب");
+});
+
+test("R1 a failed export in the list shows the localized reason beside its code", async () => {
+  install(base("ml_engineer", [exportRow(EXPORT_FAILED, "failed")]));
+  mount();
+  await settled();
+  const cell = screen.getByTestId(`export-status-${EXPORT_FAILED}`);
+  expect(cell.querySelector('[data-status="failed"]')).not.toBeNull();
+  expect(cell.textContent).toContain("No record has been accepted yet.");
+  expect(cell.textContent).toContain("(no_approved_records)");
+});
+
+test("R2 a pending export in the list reads Queued, never Completed (incomplete stays pending)", async () => {
+  install(base("ml_engineer", [exportRow(EXPORT_DONE, "pending")]));
+  mount();
+  await settled();
+  const cell = screen.getByTestId(`export-status-${EXPORT_DONE}`);
+  expect(cell.querySelector('[data-status="queued"]')).not.toBeNull();
+  expect(cell.querySelector('[data-status="completed"]')).toBeNull();
+  expect(cell.textContent).not.toContain("Completed");
+  expect(screen.queryByTestId(`export-result-${EXPORT_DONE}`)).toBeNull();
+});
+
+test("R3 a 503 or 409 carrying ANOTHER queue's export row is no verdict: unbound, and Resume keeps the key", async () => {
+  for (const [status, detail] of [
+    [503, "argilla_unavailable"],
+    [409, "no_approved_records"],
+  ] as const) {
+    install(base(), [
+      [
+        status,
+        {
+          detail,
+          export: exportRow(EXPORT_DONE, status === 503 ? "pending" : "failed", {
+            queue_id: OTHER_QUEUE,
+          }),
+        },
+      ],
+      [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: true }],
+    ]);
+    mount();
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-unbound")).toBeTruthy());
+    expect(screen.queryByTestId("export-resumable")).toBeNull();
+    expect(screen.queryByTestId("export-failed")).toBeNull();
+    fireEvent.click(screen.getByTestId("export-resume"));
+    await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
+    expect(posts()[1]!.key).toBe(posts()[0]!.key);
+    cleanup();
+  }
+});
+
+test("R4 a completed reply without its record count is not success", async () => {
+  install(base(), [
+    [201, { ...exportRow(EXPORT_DONE, "completed", { record_count: null }), replayed: false }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-unbound")).toBeTruthy());
+  expect(screen.queryByTestId("export-done")).toBeNull();
+});
+
+test("R5 after Show more exports or a list Reload, focus is on the export heading (never <body>)", async () => {
+  const mid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const t: RouteTable = base("ml_engineer");
+  for (let i = 0; i <= EXPORT_SCAN_PAGES + 1; i++)
+    t[EXPORTS(i === 0 ? null : mid(i - 1))] = [
+      200,
+      { items: [exportRow(mid(i), "pending")], next_after: i <= EXPORT_SCAN_PAGES ? mid(i) : null },
+    ];
+  install(t);
+  mount();
+  await settled();
+  const heading = within(screen.getByTestId("section-export")).getAllByRole("heading", {
+    level: 2,
+  })[0]!;
+  screen.getByTestId("exports-more").focus();
+  fireEvent.click(screen.getByTestId("exports-more"));
+  await waitFor(() => expect(screen.queryByTestId("exports-partial")).toBeNull());
+  expect(document.activeElement).toBe(heading);
+  cleanup();
+  install({ ...base("ml_engineer"), [EXPORTS()]: [500, { detail: "internal_error" }] });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("exports-error")).toBeTruthy());
+  // a Reload that fails again keeps focus on the heading too
+  screen.getByTestId("exports-reload").focus();
+  fireEvent.click(screen.getByTestId("exports-reload"));
+  await waitFor(() => expect(gets(EXPORTS())).toBe(2));
+  await waitFor(() => expect(screen.getByTestId("exports-error")).toBeTruthy());
+  expect(document.activeElement).toBe(
+    within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0],
+  );
+  routes[EXPORTS()] = [200, { items: [], next_after: null }];
+  fireEvent.click(screen.getByTestId("exports-reload"));
+  await waitFor(() => expect(screen.getByTestId("exports-none")).toBeTruthy());
+  const h2 = within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0]!;
+  expect(document.activeElement).toBe(h2);
 });

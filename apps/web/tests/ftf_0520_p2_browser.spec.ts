@@ -52,6 +52,8 @@ const PROPS = { apiBaseUrl: API, organizationId: ORG, projectId: PROJECT, datase
 const ROOT = "dataset-review";
 const SECRET = "CARD 4111 1111 1111 1111";
 const ITEM_D_Q = "f7f7f7f7-0000-4000-8000-00000000000f";
+const EXPORT_PENDING = "e8e8e8e8-0000-4000-8000-00000000e008";
+const exportPage = (n: number) => `0000e00${n}-0000-4000-8000-000000000000`;
 
 const LONG_TEXT = `user: ${"x".repeat(600)}\nassistant: ${"y".repeat(300)}`;
 const LONG_RECORD = `record_${"r".repeat(150)}`;
@@ -161,7 +163,8 @@ const STATES: UiState[] = [
           exportRow(EXPORT_DONE, "completed", {
             target_dataset_name: `reviewed_${"n".repeat(180)}`,
           }),
-          exportRow(EXPORT_FAILED, "failed"),
+          exportRow(EXPORT_FAILED, "failed", { target_purpose: "candidate_development" }),
+          exportRow(EXPORT_PENDING, "pending", { target_purpose: "validation" }),
         ],
         next_after: null,
       }),
@@ -262,6 +265,66 @@ const STATES: UiState[] = [
     ],
     steps: ["admin-sync"],
     ready: '[data-testid="admin-synced"]',
+  },
+  {
+    id: "export: done",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        {
+          ...exportRow(EXPORT_DONE, "completed", {
+            target_dataset_name: `reviewed_${"d".repeat(180)}`,
+          }),
+          replayed: false,
+        },
+        201,
+      ),
+    ],
+    steps: [`export-name:reviewed_${"d".repeat(180)}`, "export-open", "export-confirm"],
+    ready: '[data-testid="export-done"]',
+  },
+  {
+    id: "export: refused",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, { detail: "idempotency_key_reused" }, 409),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-refused"]',
+  },
+  {
+    id: "export: unbound reply",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, {}, 201),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-unbound"]',
+  },
+  {
+    id: "export: list partial",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "ml_engineer" }),
+      get(URLS.exports(QUEUE), {
+        items: [exportRow(exportPage(0), "pending")],
+        next_after: exportPage(0),
+      }),
+      ...[0, 1, 2, 3].map((n) =>
+        get(`${URLS.exports(QUEUE)}&after=${exportPage(n)}`, {
+          items: [exportRow(exportPage(n + 1), "pending")],
+          next_after: exportPage(n + 1),
+        }),
+      ),
+    ],
+    ready: '[data-testid="exports-partial"]',
   },
   {
     id: "records error",
@@ -654,11 +717,35 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 60_000);
 
+  test("R2 a pending export in the list reads Queued, never Completed (real browser)", async () => {
+    const page = await openState(
+      find("export: form and a listed export with a long name"),
+      "en",
+      "light",
+    );
+    try {
+      const cell = page.getByTestId(`export-status-${EXPORT_PENDING}`);
+      expect(await cell.locator('[data-status="queued"]').count()).toBe(1);
+      expect(await cell.locator('[data-status="completed"]').count()).toBe(0);
+      expect(await cell.innerText()).not.toContain("Completed");
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
       "blocked: argilla not configured",
       "decision conflict",
+      "export: form and a listed export with a long name",
+      "export: confirm dialog",
+      "export: pending, resumable",
+      "export: failed",
+      "export: done",
+      "export: refused",
+      "export: unbound reply",
+      "export: list partial",
     ]) {
       const page = await openState(find(id), "ar", "light");
       try {

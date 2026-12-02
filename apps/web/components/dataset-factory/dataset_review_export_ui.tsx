@@ -46,6 +46,12 @@ export const exportsUrl = (reviews: string, q: string, after: string | null = nu
   `${reviews}/${seg(q)}/exports?limit=${EXPORT_PAGE}${after ? `&after=${seg(after)}` : ""}`;
 export const createExportUrl = (reviews: string, q: string) => `${reviews}/${seg(q)}/exports`;
 
+const PURPOSE_LABEL: Record<(typeof TARGET_PURPOSES)[number], MRKey> = {
+  training: "purposeTraining",
+  validation: "purposeValidation",
+  candidate_development: "purposeCandidateDevelopment",
+};
+
 type Rec = Record<string, unknown>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
@@ -93,7 +99,8 @@ export function parseExport(v: unknown, queueId: string): ExportRow | null {
     (v.source_changed_since_export === null ||
       typeof v.source_changed_since_export === "boolean") &&
     // A completed export names its dataset and content; a pending or failed one does not.
-    (v.status !== "completed" || (isUuid(v.dataset_id) && isStr(v.content_sha256)));
+    (v.status !== "completed" ||
+      (isUuid(v.dataset_id) && isStr(v.content_sha256) && isCount(v.record_count)));
   if (!ok) return null;
   return {
     id: v.id as string,
@@ -196,29 +203,35 @@ export function ExportSection({
   // after a confirm (never <body>; NN/g H3, WCAG 2.4.3).
   const [restoreTo, setRestoreTo] = useState<HTMLElement | null>(null);
 
-  const load = useCallback(async (from: { items: ExportRow[]; next: string | null } | null) => {
-    const n = ++seq.current;
-    const latest = () => alive.current && n === seq.current;
-    setList({ state: "loading" });
-    try {
-      let items = [...(from?.items ?? [])];
-      let next = from?.next ?? null;
-      for (let page = 0; page < EXPORT_SCAN_PAGES; page++) {
-        const parsed = parseExportPage(await must(exportsUrl(reviews, queueId, next)), queueId);
-        if (parsed === null) throw new Malformed();
-        items = [...items, ...parsed.items];
-        next = parsed.next;
-        if (next === null) break;
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const load = useCallback(
+    async (from: { items: ExportRow[]; next: string | null } | null, focus = false) => {
+      const n = ++seq.current;
+      const latest = () => alive.current && n === seq.current;
+      setList({ state: "loading" });
+      try {
+        let items = [...(from?.items ?? [])];
+        let next = from?.next ?? null;
+        for (let page = 0; page < EXPORT_SCAN_PAGES; page++) {
+          const parsed = parseExportPage(await must(exportsUrl(reviews, queueId, next)), queueId);
+          if (parsed === null) throw new Malformed();
+          items = [...items, ...parsed.items];
+          next = parsed.next;
+          if (next === null) break;
+        }
+        if (latest()) setList({ state: "ok", items, next });
+        if (latest() && focus) headingRef.current?.focus();
+      } catch (caught) {
+        if (!latest()) return;
+        if (focus) headingRef.current?.focus();
+        if (caught instanceof Refused) setList({ state: "refused", refusal: caught.refusal });
+        else if (caught instanceof Malformed)
+          setList({ state: "error", error: uiError(tr("malformed")) });
+        else setList({ state: "error", error: networkError(caught, locale) });
       }
-      if (latest()) setList({ state: "ok", items, next });
-    } catch (caught) {
-      if (!latest()) return;
-      if (caught instanceof Refused) setList({ state: "refused", refusal: caught.refusal });
-      else if (caught instanceof Malformed)
-        setList({ state: "error", error: uiError(tr("malformed")) });
-      else setList({ state: "error", error: networkError(caught, locale) });
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     void load(null);
@@ -268,6 +281,13 @@ export function ExportSection({
         } else {
           setOutcome({ kind: "unbound" });
         }
+      } else if (
+        (reply.status === 503 || reply.status === 409) &&
+        isRec(body.export) &&
+        parseExport(body.export, queueId) === null
+      ) {
+        // An export row that is not this queue's (or malformed): never a verdict; keep the key.
+        setOutcome({ kind: "unbound" });
       } else if (reply.status === 503 && isRec(body.export)) {
         // Claimed, then an outage: the export stays pending and resumes with the same key.
         const text = code ? reviewError(code, locale) : null;
@@ -312,6 +332,9 @@ export function ExportSection({
     ) : e.status === "failed" ? (
       <span>
         <StatusBadge state="failed" locale={locale} />
+        {e.failure_code && reviewError(e.failure_code, locale) ? (
+          <> {reviewError(e.failure_code, locale)!.reason}</>
+        ) : null}
         {e.failure_code ? (
           <>
             {" "}
@@ -320,8 +343,13 @@ export function ExportSection({
         ) : null}
       </span>
     ) : (
+      // A pending export is incomplete: it reads Queued, never Completed (packet negative).
       <StatusBadge state="queued" locale={locale} />
     );
+
+  // A purpose is shown by its localized label; an unknown code stays visible as data.
+  const purposeLabel = (p: string) =>
+    p in PURPOSE_LABEL ? tr(PURPOSE_LABEL[p as keyof typeof PURPOSE_LABEL]) : <bdi>{p}</bdi>;
 
   const reasonOf = (
     code: string | null,
@@ -343,7 +371,7 @@ export function ExportSection({
         <div data-testid="export-done">
           <p role="status">
             {outcome.replayed ? tr("exportReplayed") : tr("exportDone")}{" "}
-            {num(outcome.row.record_count ?? 0)} {tr("exportRecords")}{" "}
+            {num(outcome.row.record_count!)} {tr("exportRecords")}{" "}
             <bdi>{outcome.row.target_dataset_name}</bdi>
           </p>
           {outcome.row.dataset_id ? (
@@ -450,7 +478,7 @@ export function ExportSection({
       return (
         <div data-testid="exports-error">
           <AlertMessage error={error} locale={locale} />
-          <Button data-testid="exports-reload" onClick={() => void load(null)}>
+          <Button data-testid="exports-reload" onClick={() => void load(null, true)}>
             {tr("reload")}
           </Button>
         </div>
@@ -480,7 +508,9 @@ export function ExportSection({
             {
               key: "target",
               header: tr("colTarget"),
-              render: (e) => <bdi>{e.target_purpose}</bdi>,
+              render: (e) => (
+                <span data-testid={`export-target-${e.id}`}>{purposeLabel(e.target_purpose)}</span>
+              ),
             },
             {
               key: "name",
@@ -533,7 +563,7 @@ export function ExportSection({
               <StatusBadge state="validation_required" locale={locale} /> — {tr("partialBefore")}{" "}
               {num(list.items.length)} {tr("exportsPartialAfter")}
             </p>
-            <Button data-testid="exports-more" onClick={() => void load(list)}>
+            <Button data-testid="exports-more" onClick={() => void load(list, true)}>
               {tr("moreExports")}
             </Button>
           </div>
@@ -544,7 +574,9 @@ export function ExportSection({
 
   return (
     <section aria-labelledby={`${uid}-h`} data-testid="section-export">
-      <h2 id={`${uid}-h`}>{tr("exportHeading")}</h2>
+      <h2 id={`${uid}-h`} ref={headingRef} tabIndex={-1}>
+        {tr("exportHeading")}
+      </h2>
       <p>{tr("exportWhy")}</p>
       {canExport ? (
         <form
@@ -566,7 +598,7 @@ export function ExportSection({
           >
             {TARGET_PURPOSES.map((p) => (
               <option key={p} value={p}>
-                {p}
+                {tr(PURPOSE_LABEL[p])}
               </option>
             ))}
           </select>
@@ -629,7 +661,7 @@ export function ExportSection({
             </strong>{" "}
             {tr("confirmBodyMiddle")}{" "}
             <strong>
-              <bdi data-testid="dialog-purpose">{purpose}</bdi>
+              <span data-testid="dialog-purpose">{purposeLabel(purpose)}</span>
             </strong>
             . {tr("confirmBodyAfter")}
           </>
