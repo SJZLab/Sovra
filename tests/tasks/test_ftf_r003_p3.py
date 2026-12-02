@@ -837,6 +837,257 @@ def content_suite() -> None:
     )
 
 
+# -- the two children themselves, run in-process ------------------------------------------------
+
+
+def _real_checkpoint(step: int = 4) -> Path:
+    """A checkpoint directory with REAL files in the formats the trainer writes (safetensors,
+    `torch.save` dicts, the RNG state as `transformers` saves it), shaped like the stub's facts."""
+    import random
+
+    import numpy as np
+    import torch
+    from safetensors.torch import save_file
+
+    directory = scratch("ckpt") / f"checkpoint-{step}"
+    directory.mkdir()
+    (directory / "trainer_state.json").write_text(json.dumps({"global_step": step}))
+    (directory / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4}))
+    tensors = {}
+    for module in ("q_proj", "v_proj"):
+        tensors[f"{cstub.LAYER}.{module}.lora_A.weight"] = torch.ones(4, 16)
+        tensors[f"{cstub.LAYER}.{module}.lora_B.weight"] = torch.ones(16, 4)
+    save_file(tensors, str(directory / "adapter_model.safetensors"))
+    state = {
+        i: {
+            "step": torch.tensor(float(step)),
+            "exp_avg": torch.zeros(2),
+            "exp_avg_sq": torch.ones(2),
+        }
+        for i in range(4)
+    }
+    groups = [{"params": [0, 1, 2, 3], "lr": 0.001}, {"params": [], "lr": 0.001}]
+    torch.save({"state": state, "param_groups": groups}, directory / "optimizer.pt")
+    torch.save({"last_epoch": step, "base_lrs": [0.001]}, directory / "scheduler.pt")
+    rng = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "cpu": torch.get_rng_state(),
+    }
+    torch.save(rng, directory / "rng_state.pth")
+    return directory
+
+
+class _Gadget:
+    """Not a tensor, dict or numpy type: `weights_only` loading must refuse to rebuild it."""
+
+
+def checkpoint_child_suite() -> None:
+    import contextlib
+    import io
+
+    import torch
+    from workers.training.adapters.axolotl_adapter import checkpoint_check as cchk
+
+    directory = _real_checkpoint()
+    facts = cchk._facts(str(directory))
+    check("real checkpoint files give exactly the expected facts", facts == cstub.facts(4))
+    sv.check_checkpoint_facts(facts, 4, code="partial_checkpoint")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cchk.main([str(directory), str(_real_checkpoint(8))])
+    printed = json.loads(out.getvalue())
+    check(
+        "the child prints one verdict naming every checkpoint",
+        code == 0
+        and list(printed) == ["checkpoints"]
+        and printed["checkpoints"][str(directory)] == cstub.facts(4)
+        and len(printed["checkpoints"]) == 2,
+    )
+
+    def variant(edit: Callable[[Path], object]) -> dict[str, Any]:
+        d = _real_checkpoint()
+        edit(d)
+        return cchk._facts(str(d))
+
+    def poison_adapter(d: Path) -> None:
+        from safetensors.torch import load_file, save_file
+
+        t = load_file(str(d / "adapter_model.safetensors"))
+        next(iter(t.values()))[0, 0] = float("inf")
+        save_file(t, str(d / "adapter_model.safetensors"))
+
+    def poison_optimizer(d: Path) -> None:
+        o = torch.load(d / "optimizer.pt", weights_only=True)
+        o["state"][2]["exp_avg_sq"][0] = float("nan")
+        torch.save(o, d / "optimizer.pt")
+
+    def extra_entry(d: Path) -> None:
+        o = torch.load(d / "optimizer.pt", weights_only=True)
+        o["state"][0]["note"] = 3
+        torch.save(o, d / "optimizer.pt")
+
+    def gadget_rng(d: Path) -> None:
+        torch.save({"python": _Gadget(), "numpy": 0, "cpu": 0}, d / "rng_state.pth")
+
+    def truncate(name: str) -> Callable[[Path], object]:
+        return lambda d: (d / name).write_bytes((d / name).read_bytes()[:5])
+
+    def nan_step(d: Path) -> None:
+        (d / "trainer_state.json").write_text('{"global_step": NaN}')
+
+    bad_adapter = variant(poison_adapter)
+    check(
+        "a non-finite adapter value is reported",
+        [v["finite"] for v in bad_adapter["adapter"].values()].count(False) == 1,
+    )
+    check(
+        "a NaN optimizer moment is reported",
+        variant(poison_optimizer)["optimizer"]["finite"] is False,
+    )
+    check(
+        "a non-tensor optimizer entry is not a tensor fact",
+        variant(extra_entry)["optimizer"] == cstub.facts(4)["optimizer"],
+    )
+    check(
+        "a pickled object in the RNG file is never rebuilt",
+        variant(gadget_rng).get("error") == "rng_state_unreadable",
+    )
+    for name, stage in (
+        ("trainer_state.json", "trainer_state"),
+        ("adapter_config.json", "adapter"),
+        ("adapter_model.safetensors", "adapter"),
+        ("optimizer.pt", "optimizer"),
+        ("scheduler.pt", "scheduler"),
+        ("rng_state.pth", "rng_state"),
+    ):
+        got = variant(truncate(name))
+        check(
+            f"a truncated {name} is {stage}_unreadable", got.get("error") == f"{stage}_unreadable"
+        )
+    check("a NaN trainer step is reported as none", variant(nan_step)["trainer_step"] is None)
+
+
+def preflight_child_suite() -> None:
+    import contextlib
+    import io
+    import types
+
+    import torch
+    from workers.training.adapters.axolotl_adapter import preflight_step
+
+    seen: dict[str, Any] = {}
+
+    class Model(torch.nn.Module):
+        def __init__(self, *, lora_scale: float = 1.0, loss: float | None = None) -> None:
+            super().__init__()
+            self.base = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+            self.q = torch.nn.Module()
+            for factor, start in (("lora_A", torch.ones(2)), ("lora_B", torch.zeros(2))):
+                holder = torch.nn.Module()
+                holder.weight = torch.nn.Parameter(start)
+                setattr(self.q, factor, torch.nn.ModuleDict({"default": holder}))
+            self.lora_scale = lora_scale
+            self.fixed = loss
+
+        def forward(self, **inputs: Any) -> Any:
+            seen["training"] = self.training
+            seen["inputs"] = sorted(inputs)
+            a, b = (p for n, p in self.named_parameters() if ".lora_" in n)
+            loss = (a * self.lora_scale).sum() * 0 + (b * a).sum() + 1.5
+            if self.fixed is not None:
+                loss = loss * 0 + self.fixed
+            return types.SimpleNamespace(loss=loss)
+
+    rows = [
+        {"input_ids": [5, 6, 7], "labels": [-100, 6, 7]},
+        {"input_ids": [8, 9], "labels": [-100, 9]},
+    ]
+    batch = {
+        "input_ids": torch.tensor([[5, 6, 7]]),
+        "labels": torch.tensor([[-100, 6, 7]]),
+        "attention_mask": torch.tensor([[1, 1, 1]]),
+        "position_ids": torch.tensor([[0, 1, 2]]),
+    }
+
+    def modules(model: Model) -> dict[str, types.ModuleType]:
+        def load_cfg(path: str, **overrides: Any) -> Any:
+            seen["cfg"] = (path, overrides)
+            return {"cfg": path}
+
+        def load_datasets(*, cfg: Any) -> Any:
+            seen["datasets_cfg"] = cfg
+            return types.SimpleNamespace(train_dataset=rows)
+
+        def setup_model_and_trainer(cfg: Any, meta: Any) -> Any:
+            seen["setup"] = (cfg, meta.train_dataset is rows)
+            trainer = types.SimpleNamespace(get_train_dataloader=lambda: iter([batch]))
+            model.eval()
+            return trainer, model, None, None, None
+
+        found = {}
+        for name, attrs in (
+            ("axolotl.cli.config", {"load_cfg": load_cfg}),
+            ("axolotl.common.datasets", {"load_datasets": load_datasets}),
+            ("axolotl.train", {"setup_model_and_trainer": setup_model_and_trainer}),
+        ):
+            module = types.ModuleType(name)
+            for key, value in attrs.items():
+                setattr(module, key, value)
+            found[name] = module
+        return found
+
+    def run(model: Model) -> tuple[int, dict[str, Any]]:
+        out = io.StringIO()
+        with unittest.mock.patch.dict(sys.modules, modules(model)), contextlib.redirect_stdout(out):
+            code = preflight_step.main(["/job/axolotl/config.yml", "/job/preflight"])
+        return code, json.loads(out.getvalue())
+
+    code, report = run(Model())
+    check("the preflight child exits 0", code == 0)
+    check(
+        "it builds the trainer from the config, with output and cache in its scratch directory",
+        seen["cfg"]
+        == (
+            "/job/axolotl/config.yml",
+            {
+                "output_dir": "/job/preflight/output",
+                "dataset_prepared_path": "/job/preflight/prepared",
+            },
+        )
+        and seen["datasets_cfg"] == {"cfg": "/job/axolotl/config.yml"}
+        and seen["setup"] == ({"cfg": "/job/axolotl/config.yml"}, True),
+    )
+    check(
+        "it reports every trainer row as [input_ids, labels]",
+        report["train_rows"] == [[r["input_ids"], r["labels"]] for r in rows],
+    )
+    check(
+        "it reports the first batch's three columns only",
+        report["batch"]
+        == {"input_ids": [[5, 6, 7]], "attention_mask": [[1, 1, 1]], "labels": [[-100, 6, 7]]},
+    )
+    check(
+        "the forward pass runs in training mode on exactly those columns",
+        seen["training"] is True and seen["inputs"] == ["attention_mask", "input_ids", "labels"],
+    )
+    check("it reports the finite loss", report["loss"] == 1.5)
+    check(
+        "it reports each parameter's requires_grad and gradient norm",
+        report["parameters"]
+        == {
+            "base": {"requires_grad": False, "grad_norm": None},
+            "q.lora_A.default.weight": {"requires_grad": True, "grad_norm": 0.0},
+            "q.lora_B.default.weight": {
+                "requires_grad": True,
+                "grad_norm": float(torch.ones(2).norm()),
+            },
+        },
+    )
+    _code, nan_report = run(Model(loss=float("nan")))
+    check("a non-finite loss is reported as none", nan_report["loss"] is None)
+
+
 # -- GPU clauses on a simulated GPU --------------------------------------------------------------
 
 
@@ -1013,6 +1264,8 @@ def main() -> None:
     preflight_path_suite()
     resume_suite()
     content_suite()
+    checkpoint_child_suite()
+    preflight_child_suite()
     gpu_suite()
     for line in BLOCKED:
         print(line)
