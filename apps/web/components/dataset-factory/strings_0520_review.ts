@@ -58,6 +58,10 @@ export const MR = {
   // items
   itemsHeading: { en: "Records to review", ar: "السجلات المطلوب مراجعتها" },
   loadingItems: { en: "Reading the records from Argilla…", ar: "جارٍ قراءة السجلات من Argilla…" },
+  refreshingItems: {
+    en: "Updating the records from Argilla…",
+    ar: "جارٍ تحديث السجلات من Argilla…",
+  },
   failedItems: { en: "Could not load the records.", ar: "تعذر تحميل السجلات." },
   noItemsTitle: { en: "No records in this queue", ar: "لا توجد سجلات في هذه القائمة" },
   noItemsWhy: {

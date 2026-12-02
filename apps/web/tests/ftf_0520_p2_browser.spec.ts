@@ -35,6 +35,7 @@ import {
   RECONCILE,
   RESPONSES,
   REVIEWS,
+  SYNC,
   URLS,
   EXPORT_DONE,
   EXPORT_FAILED,
@@ -50,6 +51,7 @@ const ENTRY = resolve(__dirname, "browser/ftf_0520_p2_entry.tsx");
 const PROPS = { apiBaseUrl: API, organizationId: ORG, projectId: PROJECT, datasetId: DATASET };
 const ROOT = "dataset-review";
 const SECRET = "CARD 4111 1111 1111 1111";
+const ITEM_D_Q = "f7f7f7f7-0000-4000-8000-00000000000f";
 
 const LONG_TEXT = `user: ${"x".repeat(600)}\nassistant: ${"y".repeat(300)}`;
 const LONG_RECORD = `record_${"r".repeat(150)}`;
@@ -206,6 +208,60 @@ const STATES: UiState[] = [
     ],
     steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
     ready: '[data-testid="export-failed-next"]',
+  },
+  {
+    id: "no records",
+    routes: ready([]),
+    ready: '[data-testid="items-none"]',
+  },
+  {
+    id: "queue scan partial",
+    routes: [
+      get(URLS.queues, {
+        items: [queue(ITEM_D_Q, ITEM_D_Q)],
+        next_after: "0000000a-0000-4000-8000-000000000000",
+      }),
+      ...[..."abcd"].map((c, i) =>
+        get(`${URLS.queues}&after=0000000${c}-0000-4000-8000-000000000000`, {
+          items: [queue(ITEM_D_Q, ITEM_D_Q)],
+          next_after: `0000000${"bcde"[i]}-0000-4000-8000-000000000000`,
+        }),
+      ),
+    ],
+    ready: '[data-testid="queues-partial"]',
+  },
+  {
+    id: "records partial",
+    routes: [
+      get(URLS.queues, { items: [queue(QUEUE, DATASET)], next_after: null }),
+      ...[null, 0, 1, 2].map((after, i) =>
+        get(ITEMS(QUEUE, after), {
+          items: [item(ITEM_A.replace("a1a1", `a${i}a${i}`), i)],
+          next_after_position: i,
+        }),
+      ),
+    ],
+    ready: '[data-testid="items-partial"]',
+  },
+  {
+    id: "admin: refused",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "workspace_admin" }),
+      post(RECONCILE(QUEUE), { detail: "forbidden" }, 403),
+    ],
+    steps: ["admin-reconcile"],
+    ready: '[data-testid="admin-refused"]',
+  },
+  {
+    id: "admin: synced",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      post(SYNC, { members: 3, removed: 1, revoked: 1, revocations_completed: 1 }),
+    ],
+    steps: ["admin-sync"],
+    ready: '[data-testid="admin-synced"]',
   },
   {
     id: "records error",
@@ -394,6 +450,177 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 60_000);
 
+  // ---- focus after an action (UX_STANDARD H3/H7, WCAG 2.4.3): never on <body>, never back to
+  // record 1. The list stays mounted while it is re-read.
+  const ITEM_D = "d5d5d5d5-0000-4000-8000-00000000000d";
+  const ITEM_E = "e6e6e6e6-0000-4000-8000-00000000000e";
+  const PLAIN = [item(ITEM_A, 0), item(ITEM_B, 1), item(ITEM_C, 2)];
+  const focusInfo = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement as HTMLElement;
+      return {
+        tag: el.tagName,
+        id: el.id,
+        article: el.closest("article")?.getAttribute("data-testid") ?? null,
+      };
+    });
+  const custom = (id: string, routes: Route[], ready: string, steps: string[] = []): UiState => ({
+    id,
+    routes,
+    ready,
+    steps,
+  });
+  const settle = (page: Page) =>
+    page.waitForFunction(() => !document.querySelector('[data-testid="items-refreshing"]'));
+
+  for (const [label, status, body, done] of [
+    ["recorded", 201, responseRow("rec-2", "reject", "", 1, ITEM_C), "item-recorded"],
+    ["409 conflict", 409, { detail: "review_version_conflict" }, "item-alert"],
+    ["refused", 403, { detail: "forbidden" }, "item-alert"],
+  ] as const)
+    test(`FX1 after a submit (${label}) focus is on record 3's outcome and Tab stays in record 3`, async () => {
+      const page = await openState(
+        custom(
+          `focus ${label}`,
+          [...ready(PLAIN), post(RESPONSES(QUEUE), body, status)],
+          `[data-testid="item-form-${ITEM_C}"]`,
+          [`item-reject-${ITEM_C}`],
+        ),
+        "en",
+        "light",
+      );
+      try {
+        await page.evaluate((c) => {
+          (window as unknown as { __c: Element | null }).__c = document.querySelector(
+            `[data-testid="item-${c}"]`,
+          );
+        }, ITEM_C);
+        await page.getByTestId(`item-submit-${ITEM_C}`).focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId(`${done}-${ITEM_C}`).waitFor({ state: "visible" });
+        await settle(page);
+        const at = await focusInfo(page);
+        expect(at.tag).not.toBe("BODY");
+        expect(at.article).toBe(`item-${ITEM_C}`);
+        expect(at.id.endsWith(`${ITEM_C}-outcome`)).toBe(true);
+        expect(
+          await page.evaluate(
+            (c) =>
+              (window as unknown as { __c: Element | null }).__c ===
+              document.querySelector(`[data-testid="item-${c}"]`),
+            ITEM_C,
+          ),
+          "the record stays mounted while the list is re-read",
+        ).toBe(true);
+        await page.keyboard.press("Tab");
+        expect((await focusInfo(page)).article).toBe(`item-${ITEM_C}`);
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+
+  test("FX2 Show more focuses the first new record, and a later submit keeps every shown record", async () => {
+    const one = (id: string, pos: number, next: number | null, after: number | null) =>
+      get(ITEMS(QUEUE, after), { items: [item(id, pos)], next_after_position: next });
+    const page = await openState(
+      custom(
+        "focus show more",
+        [
+          get(URLS.queues, { items: [queue(QUEUE, DATASET)], next_after: null }),
+          one(ITEM_A, 0, 0, null),
+          one(ITEM_B, 1, 1, 0),
+          one(ITEM_C, 2, 2, 1),
+          one(ITEM_D, 3, 3, 2),
+          one(ITEM_E, 4, null, 3),
+          post(RESPONSES(QUEUE), responseRow("rec-4", "accept", "", 1, ITEM_E), 201),
+        ],
+        '[data-testid="items-more"]',
+      ),
+      "en",
+      "light",
+    );
+    try {
+      await page.getByTestId("items-more").focus();
+      await page.keyboard.press("Enter");
+      await page.getByTestId(`item-${ITEM_E}`).waitFor({ state: "visible" });
+      await settle(page);
+      const at = await focusInfo(page);
+      expect(at.article).toBe(`item-${ITEM_E}`);
+      expect(at.tag).toBe("H3");
+      await page.getByTestId(`item-accept-${ITEM_E}`).click();
+      await page.getByTestId(`item-submit-${ITEM_E}`).focus();
+      await page.keyboard.press("Enter");
+      await page.getByTestId(`item-recorded-${ITEM_E}`).waitFor({ state: "visible" });
+      await settle(page);
+      expect(await page.locator('[data-testid^="item-form-"]').count()).toBe(5);
+      expect((await focusInfo(page)).article).toBe(`item-${ITEM_E}`);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("FX3 reconcile, a dismissed admin refusal and Check more review queues keep focus off <body>", async () => {
+    const page = await openState(find("admin: reconciled"), "en", "light");
+    try {
+      await settle(page);
+      expect((await focusInfo(page)).id.endsWith("-admin-outcome")).toBe(true);
+    } finally {
+      await page.close();
+    }
+    const refused = await openState(
+      custom(
+        "admin refused",
+        [
+          ...ready(PLAIN),
+          get(MY_ROLE, { role: "workspace_admin" }),
+          post(RECONCILE(QUEUE), { detail: "forbidden" }, 403),
+        ],
+        '[data-testid="admin-refused"]',
+        ["admin-reconcile"],
+      ),
+      "en",
+      "light",
+    );
+    try {
+      await refused.getByTestId("admin-refused-reload").focus();
+      await refused.keyboard.press("Enter");
+      await refused.getByTestId("admin-refused").waitFor({ state: "detached" });
+      expect((await focusInfo(refused)).tag).toBe("H2");
+    } finally {
+      await refused.close();
+    }
+    const OTHER = "f7f7f7f7-0000-4000-8000-00000000000f";
+    const cursor = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
+    const scan: Route[] = [
+      get(URLS.queues, { items: [queue(OTHER, OTHER)], next_after: cursor(1) }),
+      ...[1, 2, 3, 4].map((n) =>
+        get(`${URLS.queues}&after=${cursor(n)}`, {
+          items: [queue(OTHER, OTHER)],
+          next_after: cursor(n + 1),
+        }),
+      ),
+      get(`${URLS.queues}&after=${cursor(5)}`, {
+        items: [queue(QUEUE, DATASET)],
+        next_after: null,
+      }),
+      get(ITEMS(QUEUE), { items: PLAIN, next_after_position: null }),
+    ];
+    const more = await openState(
+      custom("queues more", scan, '[data-testid="queues-more"]'),
+      "en",
+      "light",
+    );
+    try {
+      await more.getByTestId("queues-more").focus();
+      await more.keyboard.press("Enter");
+      await more.getByTestId("queue-facts").waitFor({ state: "visible" });
+      await more.waitForFunction(() => document.activeElement?.tagName === "H2");
+      expect((await focusInfo(more)).tag).toBe("H2");
+    } finally {
+      await more.close();
+    }
+  }, 90_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
@@ -423,9 +650,9 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
       const dialog = page.getByRole("alertdialog", { name: "Export the approved records?" });
       expect(await dialog.count()).toBe(1);
       expect(await dialog.innerText()).toContain("support-reviewed");
-      expect(await page.evaluate(() => !!document.activeElement?.closest('[role="alertdialog"]'))).toBe(
-        true,
-      );
+      expect(
+        await page.evaluate(() => !!document.activeElement?.closest('[role="alertdialog"]')),
+      ).toBe(true);
       await page.keyboard.press("Escape");
       await page.waitForFunction(
         () => document.activeElement?.getAttribute("data-testid") === "export-open",

@@ -18,6 +18,11 @@ seam, and pins what must hold whatever the database:
             FTF-1504's introspection require
   A-CONTRACT the 04 contract declares the GET with MyRole {role: enum of the six roles}, required,
             no other property; the live app mounts the router
+  A-LIVE    the REAL `app.main.create_app()` (fresh process, non-production settings, no boundary)
+            mounts GET my-role; with the committed private-boundary manifest (no identity surface)
+            the API refuses to start with IdentityProviderNotPermittedError -- the create_app
+            paths this slice's mount line sits in, judged by this file (CI's mutation gate runs a
+            PR's own task tests)
   A-SELF    each check turns RED on an in-memory fault of the module (403 for no membership, role
             from a query value, project check removed, an extra response field, role set narrowed)
 
@@ -203,6 +208,77 @@ def contract_problems(openapi: dict, main_src: str) -> list[str]:
     return problems
 
 
+_LIVE_ENV = {
+    "SOVRA_ENVIRONMENT": "staging",
+    "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app:unused@db.internal:5432/sovra",
+    "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example",
+    "SOVRA_PRIVACY_POLICY": "standard",
+    "SOVRA_TLS_VERIFY": "true",
+    "SOVRA_MAX_TRAINING_BUDGET_USD": "500.00",
+    "SOVRA_LITELLM_API_KEY_SECRET_REF": "vault://sovra/litellm-api-key",
+    "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/db-password",
+    # Plain http: accepted only outside production (OidcSettings' scheme rule), so a create_app
+    # that wrongly decided "production" refuses to start.
+    "SOVRA_OIDC_ISSUER": "http://idp.internal.example",
+    "SOVRA_OIDC_CLIENT_ID": "sovra-factory",
+    "SOVRA_OIDC_CLIENT_SECRET_REF": "vault://sovra/oidc-client-secret",
+    "SOVRA_OIDC_REDIRECT_URI": "http://factory.internal.example/auth/callback",
+    "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.internal.example/authorize",
+    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.internal.example/token",
+    "SOVRA_OIDC_JWKS_URI": "http://idp.internal.example/jwks",
+    "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "vault://sovra/session-signing-key",
+    "SOVRA_OIDC_ALLOWED_ORIGIN": "http://factory.internal.example",
+    "SOVRA_OIDC_CLIENT_SECRET_VALUE": "not-a-real-secret",
+    "SOVRA_SESSION_SIGNING_KEY_VALUE": "not-a-real-signing-key",
+}
+_LIVE_SCRIPT = f"""
+import json, sys
+sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / "apps" / "api")!r}]
+try:
+    from app.main import create_app
+    app = create_app()
+    sys.path.insert(0, {str(ROOT / "tests" / "tasks")!r})
+    from test_ftf_0103a import _flatten_routes
+    paths = sorted({{p for p, _ in _flatten_routes(list(app.routes))}})
+    print(json.dumps({{"outcome": "started", "mounted": {my_role_routes.MY_ROLE_PATH!r} in paths}}))
+except Exception as exc:  # noqa: BLE001
+    print(json.dumps({{"outcome": type(exc).__name__}}))
+"""
+
+
+def live_problems() -> list[str]:
+    import json  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    base = {k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"}
+    problems: list[str] = []
+    for label, extra, want in (
+        ("no boundary", {}, {"outcome": "started", "mounted": True}),
+        (
+            "the committed boundary (no identity surface)",
+            {
+                "SOVRA_PRIVATE_BOUNDARY": str(
+                    ROOT / "infra" / "policies" / "private_data_plane.yaml"
+                )
+            },
+            {"outcome": "IdentityProviderNotPermittedError"},
+        ),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", _LIVE_SCRIPT],
+            env={**base, **_LIVE_ENV, **extra},
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {"outcome": proc.stderr[-300:]}
+        if got != want:
+            problems.append(f"A-LIVE: create_app with {label} -> {got}, want {want}")
+    return problems
+
+
 def main() -> None:
     openapi = yaml.safe_load((ROOT / "packages/contracts/openapi/04-interface.yaml").read_text())
     main_src = (ROOT / "apps/api/app/main.py").read_text()
@@ -213,6 +289,8 @@ def main() -> None:
         check("A-GUARD", p, False)
     for p in contract_problems(openapi, main_src):
         check("A-CONTRACT", p, False)
+    for p in live_problems():
+        check("A-LIVE", p, False)
 
     def faulted(old: str, new: str) -> types.ModuleType | None:
         if old not in SOURCE:
