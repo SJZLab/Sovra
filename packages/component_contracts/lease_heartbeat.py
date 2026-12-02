@@ -8,7 +8,8 @@ stdlib-only, like `job_identity.py` next to it.
 Signing. A beat is never signed with the server's identity key, only with a per-lease key derived
 from it (`derive_lease_key`: HMAC-SHA256 of the server key over a fixed label plus the
 organization, lease and fencing epoch), so a key leaked from one job signs nothing for another
-lease, another epoch or another tenant. The message is HMAC-SHA256 over its canonical bytes under that key.
+lease, another epoch or another tenant. The message is HMAC-SHA256 over its canonical bytes under
+that key.
 `verify_heartbeat` re-derives the key from the server key and the message's own organization,
 lease and epoch, compares in constant time, and only then trusts any field. Any change to any
 field, a key of another lease or epoch, or a splice of two tokens fails as `bad_signature`.
@@ -138,7 +139,7 @@ def _aware(value: object) -> datetime:
         try:
             value = datetime.fromisoformat(value)
         except ValueError:
-            raise _fail() from None
+            value = None  # refused just below, like any other non-datetime
     if not isinstance(value, datetime) or value.tzinfo is None:
         raise _fail()
     return value.astimezone(UTC)

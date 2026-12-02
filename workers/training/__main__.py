@@ -1237,6 +1237,7 @@ def _reap(
     project_id: str | None,
     *,
     local: bool,
+    job_leases: JobLeaseStore | None = None,
 ) -> wh.ReapReport | HeartbeatRefusal:
     attempts, deadline = _limits(args)
     org = _canonical_uuid(args.organization_id)
@@ -1245,7 +1246,7 @@ def _reap(
         return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
     records = RECONCILIATION_STORE(environ, org, scope)
 
-    def terminate(stopped: Any) -> vt.TerminationResult:
+    def terminate(stopped: Any) -> vt.TerminationResult | HeartbeatRefusal:
         request = vt.TerminationRequest(
             organization_id=str(org),
             project_id=stopped.project_id,
@@ -1258,9 +1259,29 @@ def _reap(
             max_attempts=attempts,
             deadline_seconds=deadline,
         )
-        return _verified_run(port, records, request)
+        result = _verified_run(port, records, request)
+        if local or result.status != vt.CLEARED:
+            return result
+        return _release_cleared(job_leases, stopped) or result
 
     return wh.reap_expired(store, provider_name, terminate, project_id=project_id)
+
+
+def _release_cleared(leases: JobLeaseStore | None, stopped: Any) -> HeartbeatRefusal | None:
+    """After a VERIFIED (CLEARED) BYOC termination, release the stopped Job's lease record. The
+    provider releases it itself only when it still finds the Job (the record is read from the
+    Job); a Job removed outside the provider leaves the record active, which only this reap, bound
+    to the record and its Job's lease id, can resolve. An unverified result never gets here."""
+    if leases is None:
+        return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_store_not_configured")
+    try:
+        record = uuid.UUID(stopped.lease_id)
+        if leases.get(record).resource_id != stopped.resource_id:
+            return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_record_mismatch")
+        leases.release(record)  # a replay when the provider already released it
+    except Exception:  # noqa: BLE001 -- the lease stays claimed; the next reap re-drives it
+        return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_store_unavailable")
+    return None
 
 
 def _lease_reap(
@@ -1276,7 +1297,17 @@ def _byoc_reap(
     _canonical_uuid(args.project_id)
     port = vt.adapt_byoc_provider(provider)
     scope = _byoc_scope_digest(args)
-    return _reap(args, environ, "byoc_kubernetes", port, scope, args.project_id, local=False)
+    leases = BYOC_JOB_LEASES(environ, _canonical_uuid(args.organization_id))
+    return _reap(
+        args,
+        environ,
+        "byoc_kubernetes",
+        port,
+        scope,
+        args.project_id,
+        local=False,
+        job_leases=leases,
+    )
 
 
 def _heartbeat_command(

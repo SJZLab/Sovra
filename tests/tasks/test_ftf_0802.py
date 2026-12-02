@@ -35,7 +35,7 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -1106,6 +1106,11 @@ def part_s(m: Any = store) -> None:
             h.db.calls[0][1].endswith(WHERE_LEASE)
             and h.db.calls[0][2] == {"organization_id_1": ORG, "id_1": LEASE},
         )
+        check(
+            "S6",
+            "a text id is lease_not_found even when a lease would match",
+            code_of(lambda: m.lease_facts(h.session(), CTX, str(LEASE))) == "lease_not_found",
+        )
         h.db.lease = None
         check(
             "S6",
@@ -2050,10 +2055,37 @@ class CliStore:
         return next(s for s in self.stopped if s.lease_id == str(lease_id))
 
 
+class JobLeases:
+    """The BYOC job lease store double: `get` answers the stored row, `release` records."""
+
+    def __init__(self, resource_id: str = KUBE, fail: BaseException | None = None) -> None:
+        self.resource_id, self.fail = resource_id, fail
+        self.gets: list[Any] = []
+        self.released: list[Any] = []
+
+    def get(self, record: Any) -> Any:
+        self.gets.append(record)
+        if self.fail is not None:
+            raise self.fail
+        return SimpleNamespace(resource_id=self.resource_id, state="active")
+
+    def release(self, record: Any) -> Any:
+        self.released.append(record)
+        return SimpleNamespace(), False
+
+
 def run_cli(
-    argv: list[str], *, hb_store: Any = None, key: Any = KEY, byoc: Any = None, verified: Any = None
+    argv: list[str],
+    *,
+    hb_store: Any = None,
+    key: Any = KEY,
+    byoc: Any = None,
+    verified: Any = None,
+    job_leases: Any = None,
 ) -> tuple[int, Any, str, dict[str, Any]]:
-    seen: dict[str, Any] = {"stores": [], "records": [], "runs": [], "providers": []}
+    seen: dict[str, Any] = {"stores": [], "records": [], "runs": [], "providers": [], "leases": []}
+    leases = JobLeases() if job_leases is None else job_leases
+    seen["job_leases"] = leases
 
     def hb_factory(environ: Any, org: Any, server_key: Any) -> Any:
         seen["stores"].append((org, server_key))
@@ -2086,7 +2118,10 @@ def run_cli(
         "LEASE_STORE": lambda environ, org: "LEASE_STORE",
         "BYOCKubernetesProvider": FakeByoc,
         "KUBECTL_FACTORY": lambda context: ("KUBECTL", context),
-        "BYOC_JOB_LEASES": lambda environ, org: ("JOB_LEASES", org),
+        "BYOC_JOB_LEASES": lambda environ, org: (
+            seen["leases"].append(org),
+            None if leases == "none" else leases,
+        )[1],
     }
     saved = {name: getattr(cli, name) for name in patches}
     out, err = io.StringIO(), io.StringIO()
@@ -2585,8 +2620,70 @@ def part_c() -> None:
                 ),
             )
         ]
-        and seen["providers"][0]["job_leases"] == ("JOB_LEASES", ORG)
-        and seen["providers"][0]["identity_key"] == KEY,
+        and seen["providers"][0]["job_leases"] is seen["job_leases"]
+        and seen["providers"][0]["identity_key"] == KEY
+        and set(seen["leases"]) == {ORG},
+    )
+    check(
+        "C6",
+        "after the verified CLEARED, the stopped Job's own lease record is released (bound to its Job)",
+        seen["job_leases"].gets == [LEASE] and seen["job_leases"].released == [LEASE],
+    )
+    jl: Any
+    for label, jl, want in (
+        (
+            "a record that names another Job",
+            JobLeases(resource_id="other"),
+            "lease_record_mismatch",
+        ),
+        (
+            "a differently cased Job id",
+            JobLeases(resource_id=KUBE.upper()),
+            "lease_record_mismatch",
+        ),
+        (
+            "an unreadable lease store",
+            JobLeases(fail=RuntimeError("down")),
+            "lease_store_unavailable",
+        ),
+        ("no lease store", "none", "lease_store_not_configured"),
+    ):
+        rc, out, _, seen = run_cli(
+            ["byoc-kubernetes", "reap-expired", *SCOPE],
+            hb_store=CliStore(expired=[mine]),
+            job_leases=jl,
+        )
+        entry = (out or {}).get("entries", [{}])[0]
+        check(
+            "C6",
+            f"{label}: the entry is LEASE_NOT_RELEASED {want}, the reap unresolved (exit 3)",
+            rc == cli.EXIT_BLOCKED
+            and out is not None
+            and out["status"] == "RECONCILIATION_REQUIRED"
+            and (entry.get("status"), entry.get("code")) == ("LEASE_NOT_RELEASED", want)
+            and (jl == "none" or jl.released == []),
+        )
+    jl = JobLeases()
+    rc, out, _, _ = run_cli(
+        ["byoc-kubernetes", "reap-expired", *SCOPE],
+        hb_store=CliStore(expired=[mine]),
+        job_leases=jl,
+        verified=vt.TerminationResult(
+            status="RECONCILIATION_REQUIRED", code="attempts_exhausted", attempts=3
+        ),
+    )
+    check(
+        "C6",
+        "an unverified termination releases nothing (the charge stays open)",
+        rc == cli.EXIT_BLOCKED and jl.gets == [] and jl.released == [],
+    )
+    check(
+        "C6",
+        "HeartbeatRefusal answers the termination protocol (status, code, to_dict)",
+        cli._release_cleared(None, mine) is not None
+        and cli._release_cleared(None, mine).to_dict()  # type: ignore[union-attr]
+        == {"status": "LEASE_NOT_RELEASED", "code": "lease_store_not_configured"}
+        and cli._release_cleared(cast(Any, JobLeases()), mine) is None,
     )
     argv = ["byoc-kubernetes", "reap-expired", *SCOPE]
     argv[argv.index("--project-id") + 1] = str(PROJECT).upper()
