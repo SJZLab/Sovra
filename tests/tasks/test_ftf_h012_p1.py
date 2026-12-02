@@ -3212,6 +3212,13 @@ def part_v() -> None:
         check(
             "V-TYPE", "minio is an S3 connector", w.start(w.connect("minio"), "k-minio")[1] is True
         )
+        for variant in ("S3", " s3", "Upload", "upload "):
+            check(
+                "V-TYPE",
+                f"source type {variant!r} is matched exactly (connector_not_available)",
+                code_of(lambda variant=variant: w.start(w.connect(variant), "k-variant"))
+                == "connector_not_available",
+            )
         for label, mutate, code in (
             (
                 "no config ref",
