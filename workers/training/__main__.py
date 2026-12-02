@@ -726,7 +726,8 @@ def _sql_reconciliation_store(
     environ: Mapping[str, str], organization_id: uuid.UUID, scope: str
 ) -> vt.ReconciliationStore | None:
     """The durable record when the worker has a database; without one the command is REFUSED
-    `reconciliation_store_not_configured` and nothing is terminated (never an unrecorded cleanup)."""
+    `reconciliation_store_not_configured` and nothing is terminated (never an unrecorded
+    cleanup)."""
     if not environ.get("SOVRA_DATABASE_URL"):
         return None
     _api_on_path()

@@ -1350,7 +1350,12 @@ def section_e() -> None:
             }.items():
                 rc, out, _ = cli(*argv)
                 check("E29", f"{name}: usage error", rc == 2 and out == {})
-            for name, org in (("undashed", ORG.hex), ("braced", "{" + str(ORG) + "}")):
+            for name, org in (
+                ("undashed", ORG.hex),
+                ("braced", "{" + str(ORG) + "}"),
+                ("space-padded", " " + str(ORG)),
+                ("upper-case", "AAAAAAAA-1111-4111-8111-111111111111"),
+            ):
                 before = list(cli.leases.calls)
                 rc, out, _ = cli(
                     "device-lease", "status", "--organization-id", org, "--lease-id", LEASE
