@@ -201,8 +201,16 @@ class SubprocessKubectl:
     ) -> KubectlResult:
         argv = [self.binary, "--context", self.context, *args]
         try:
+            # Output that is not valid UTF-8 (a job's binary log line) is decoded with
+            # U+FFFD replacements: a typed result that keeps the rest, never an exception.
             done = subprocess.run(
-                argv, input=stdin, capture_output=True, text=True, timeout=timeout, check=False
+                argv,
+                input=stdin,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
             )
         except FileNotFoundError:
             return KubectlResult(127, "", "kubectl not found")

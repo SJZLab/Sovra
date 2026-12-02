@@ -486,6 +486,14 @@
       "const": "estimate",
       "description": "An estimate is never a settlement (FTF-0807 owns actual cost)."
     },
+    "EstimateProvider": {
+      "type": "string",
+      "enum": [
+        "local_nvidia",
+        "byoc_kubernetes"
+      ],
+      "description": "The providers whose device facts an estimate can be made on (FTF-0806 local, FTF-0804 BYOC)."
+    },
     "EstimateBlockedCode": {
       "type": "string",
       "enum": [
@@ -499,7 +507,9 @@
         "rate_profile_invalid",
         "rate_profile_zero",
         "rate_profile_not_yet_effective",
-        "rate_profile_expired"
+        "rate_profile_expired",
+        "cpu_estimate_unsupported",
+        "gpu_pool_heterogeneous"
       ]
     },
     "EstimateUnknownReason": {
@@ -511,7 +521,10 @@
         "throughput_device_mismatch",
         "train_record_count_unavailable",
         "budget_policy_unavailable",
-        "currency_mismatch"
+        "currency_mismatch",
+        "device_memory_unavailable",
+        "multi_device_memory_unmodelled",
+        "throughput_device_count_unmodelled"
       ]
     },
     "MemoryFitStatus": {
@@ -940,6 +953,391 @@
         }
       }
     },
+    "ByocComputeEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "provider",
+        "status",
+        "rule_version",
+        "as_of",
+        "device",
+        "memory_fit",
+        "duration",
+        "cost",
+        "rate_profile",
+        "budget",
+        "config_sha256",
+        "inputs_sha256"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/EstimateKind"
+        },
+        "provider": {
+          "type": "string",
+          "const": "byoc_kubernetes"
+        },
+        "status": {
+          "type": "string",
+          "const": "ESTIMATED"
+        },
+        "rule_version": {
+          "type": "string",
+          "const": "compute_estimate.v1"
+        },
+        "as_of": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "device": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "nodes",
+            "product",
+            "memory_per_device_bytes",
+            "memory_provenance",
+            "product_provenance",
+            "count",
+            "source"
+          ],
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "product": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "memory_per_device_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "memory_provenance": {
+              "type": "string",
+              "enum": [
+                "node_label",
+                "absent",
+                "unreadable",
+                "implausible"
+              ]
+            },
+            "product_provenance": {
+              "type": "string",
+              "enum": [
+                "node_label",
+                "absent"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "memory_fit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "rule",
+            "usable_bytes",
+            "device_memory_total_bytes",
+            "device_memory_free_bytes",
+            "required_bytes",
+            "unknown_reason"
+          ],
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/MemoryFitStatus"
+            },
+            "rule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "usable_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "device_memory_total_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "device_memory_free_bytes": {
+              "type": "null"
+            },
+            "required_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "duration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min_seconds",
+            "max_seconds",
+            "max_rule",
+            "unknown_reason",
+            "exceeds_wall_clock_cap"
+          ],
+          "properties": {
+            "min_seconds": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_rule": {
+              "type": "string",
+              "const": "budget.max_wall_clock_seconds"
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exceeds_wall_clock_cap": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "cost": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min",
+            "max",
+            "unknown_reason",
+            "rate_profile_id",
+            "rate_effective_at"
+          ],
+          "properties": {
+            "min": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimatedMoney"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "$ref": "#/$defs/EstimatedMoney"
+            },
+            "unknown_reason": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/EstimateUnknownReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rate_profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "rate_effective_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "rate_profile": {
+          "$ref": "#/$defs/EstimateRateProfile"
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "policy_id",
+            "policy_headroom",
+            "job_max_cost"
+          ],
+          "properties": {
+            "policy_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "policy_headroom": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "limit",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "within",
+                    "exceeds",
+                    "unknown"
+                  ]
+                },
+                "limit": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimatedMoney"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_reason": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimateUnknownReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "job_max_cost": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "limit",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "within",
+                    "exceeds",
+                    "unknown"
+                  ]
+                },
+                "limit": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimatedMoney"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_reason": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EstimateUnknownReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "config_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "inputs_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "An FTF-0806 estimate made on an FTF-0804 BYOC Kubernetes GPU node pool."
+    },
     "BlockedEstimate": {
       "type": "object",
       "additionalProperties": false,
@@ -956,7 +1354,7 @@
           "$ref": "#/$defs/EstimateKind"
         },
         "provider": {
-          "$ref": "#/$defs/ProviderKind"
+          "$ref": "#/$defs/EstimateProvider"
         },
         "status": {
           "type": "string",
@@ -977,6 +1375,9 @@
       "oneOf": [
         {
           "$ref": "#/$defs/ComputeEstimate"
+        },
+        {
+          "$ref": "#/$defs/ByocComputeEstimate"
         },
         {
           "$ref": "#/$defs/BlockedEstimate"
