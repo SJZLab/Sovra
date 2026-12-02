@@ -261,7 +261,8 @@ services:
   # that publish a port, each only its own, on the operator-chosen host address (default loopback).
   factory-migrate:
     build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile}
-    entrypoint: ["python", "/srv/sovra/infra/internal/factory/migrate.py"]
+    environment:
+      SOVRA_FACTORY_ROLE: migrate
     secrets: [sovra_db_factory_migrate, sovra_db_sovra_app]
     depends_on:
       postgres: {condition: service_healthy}
@@ -270,15 +271,8 @@ services:
 
   factory-buckets:
     build: *factory-build
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - >-
-        AWS_ACCESS_KEY_ID=$$(cat /run/secrets/sovra_s3_factory_access_key)
-        AWS_SECRET_ACCESS_KEY=$$(cat /run/secrets/sovra_s3_factory_secret_key)
-        python -c "import boto3;
-        s3 = boto3.client('s3', endpoint_url='http://seaweedfs-factory:8333', region_name='us-east-1');
-        names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])];
-        [s3.create_bucket(Bucket=b) for b in ('sovra-training', 'sovra-evaluation') if b not in names]"
+    environment:
+      SOVRA_FACTORY_ROLE: buckets
     secrets: [sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
     depends_on:
       seaweedfs-factory: {condition: service_healthy}
@@ -287,8 +281,9 @@ services:
 
   factory-api:
     build: *factory-build
-    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/api.sh"]
+    user: "10001:10001"
     environment:
+      SOVRA_FACTORY_ROLE: api
       SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
       SOVRA_DATABASE_PASSWORD_SECRET_REF: ${SOVRA_DATABASE_PASSWORD_SECRET_REF:?}
@@ -320,6 +315,7 @@ services:
       retries: 30
 
   factory-web:
+    user: "1000:1000"
     build:
       context: ../..
       dockerfile: infra/internal/web/Dockerfile
@@ -338,26 +334,27 @@ services:
   training-worker:
     build: *factory-build
     profiles: [jobs]
-    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/worker.sh", "training"]
+    user: "10001:10001"
     environment:
+      SOVRA_FACTORY_ROLE: training
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
       SOVRA_TRAINING_WORKER_ID: ${SOVRA_TRAINING_WORKER_ID:-training-worker}
-      SOVRA_TRAINING_WORK_DIR: /work
+      SOVRA_TRAINING_WORK_DIR: /tmp/work
       SOVRA_TRAINING_OBJECT_STORE_BUCKET: sovra-training
       SOVRA_STORAGE_S3_SCHEME: http
       SOVRA_STORAGE_S3_HOST: seaweedfs-factory
       SOVRA_STORAGE_S3_PORT: "8333"
       SOVRA_STORAGE_S3_REGION: us-east-1
     secrets: [sovra_db_sovra_app, sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
-    tmpfs: ["/work:uid=10001,gid=10001,mode=0700"]
     networks: [data, control]
     restart: "no"
 
   evaluation-worker:
     build: *factory-build
     profiles: [jobs]
-    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/worker.sh", "evaluation"]
+    user: "10001:10001"
     environment:
+      SOVRA_FACTORY_ROLE: evaluation
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
       SOVRA_EVALUATION_WORKER_ID: ${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}
       SOVRA_EVALUATION_S3_ENDPOINT: http://seaweedfs-factory:8333

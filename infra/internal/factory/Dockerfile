@@ -21,7 +21,8 @@ COPY workers workers
 COPY packages packages
 # The evaluation worker's reference agent and tool environment (imported by production code).
 COPY evals evals
-COPY infra/internal/factory/migrate.py infra/internal/factory/api.sh infra/internal/factory/worker.sh infra/internal/factory/
+COPY infra/internal/factory/run.sh infra/internal/factory/migrate.py infra/internal/factory/buckets.py \
+     infra/internal/factory/api.sh infra/internal/factory/worker.sh infra/internal/factory/
 RUN --mount=type=secret,id=build_ca,required=false \
     if [ -s /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi \
     && uv sync --frozen --no-dev --all-packages --no-cache \
@@ -29,3 +30,5 @@ RUN --mount=type=secret,id=build_ca,required=false \
 # Unprivileged: no root, no writable image layer needed (state lives in Postgres and object storage).
 USER 10001:10001
 ENV HOME=/tmp PATH=/opt/venv/bin:$PATH PYTHONPATH=/srv/sovra:/srv/sovra/apps/api
+# One entry point; the deployment picks the process with SOVRA_FACTORY_ROLE (run.sh).
+ENTRYPOINT ["/bin/sh", "/srv/sovra/infra/internal/factory/run.sh"]

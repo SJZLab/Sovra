@@ -1188,8 +1188,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the API connects as the migration owner",
         _sub(
             "compose",
-            '    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/api.sh"]\n    environment:\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@',
-            '    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/api.sh"]\n    environment:\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@',
+            "      SOVRA_FACTORY_ROLE: api\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+            "      SOVRA_FACTORY_ROLE: api\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@",
         ),
         "S09",
     ),
@@ -1222,10 +1222,10 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "the evaluation worker connects as the migration owner",
-        _re(
+        _sub(
             "compose",
-            r"(evaluation\.sh|\"evaluation\"\]\n    environment:\n      SOVRA_DATABASE_URL: postgresql\+psycopg://)sovra_app@",
-            r"\1factory_migrate@",
+            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@",
         ),
         "S09",
     ),

@@ -7,7 +7,9 @@
 !packages
 !evals
 !infra/internal/factory/uv-requirements.txt
+!infra/internal/factory/run.sh
 !infra/internal/factory/migrate.py
+!infra/internal/factory/buckets.py
 !infra/internal/factory/api.sh
 !infra/internal/factory/worker.sh
 **/__pycache__
