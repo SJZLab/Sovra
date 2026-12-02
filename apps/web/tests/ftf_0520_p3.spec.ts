@@ -730,3 +730,19 @@ test("P4-X1 an unbound reply gates new attempts too; Discard is offered; Discard
     cleanup();
   }
 });
+
+test("P4-G17 Resume after a code-less 5xx re-sends the SAME Idempotency-Key and body", async () => {
+  install(base(), [
+    [504, "gateway timeout"],
+    [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: true }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resume")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("export-resume"));
+  await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
+  expect(posts().length).toBe(2);
+  expect(posts()[1]!.key).toBe(posts()[0]!.key);
+  expect(posts()[1]!.body).toEqual(posts()[0]!.body);
+});
