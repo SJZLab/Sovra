@@ -39,6 +39,7 @@ import dataclasses
 import importlib.util
 import io
 import sys
+import uuid
 import warnings
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -48,6 +49,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+import workers.training.__main__ as worker_main  # noqa: E402
 import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
 import workers.training.orphan_resource_sweeper as sw  # noqa: E402
 import workers.training.verified_termination as vt  # noqa: E402
@@ -466,11 +468,11 @@ def section_p(module: Any = bk) -> list[bool]:
     )
 
     # No store, a failing store, a running event loop: record_unwritten plus an alert.
-    for why, store_arg, setup in (
-        ("no store configured", "none", None),
-        ("the factory gives no store", None, None),
-        ("the store cannot be read", FencedStore(), "fail_read"),
-        ("the store cannot be written", FencedStore(), "fail_write"),
+    for why, store_arg, setup, reason in (
+        ("no store configured", "none", None, "no reconciliation store is configured"),
+        ("the factory gives no store", None, None, "no reconciliation store is configured"),
+        ("the store cannot be read", FencedStore(), "fail_read", "RuntimeError"),
+        ("the store cannot be written", FencedStore(), "fail_write", "RuntimeError"),
     ):
         if setup is not None:
             setattr(store_arg, setup, True)
@@ -481,10 +483,35 @@ def section_p(module: Any = bk) -> list[bool]:
             f"{why}: BLOCKED termination_unverified, record_unwritten, alerted ({result})",
             t4.is_blocked(result, "termination_unverified", "provision")
             and result.detail.startswith("record_unwritten; ")
-            and ev(result).get("state") == "unwritten"
-            and ev(result).get("path") == "template_drift"
+            and ev(result) == {"state": "unwritten", "reason": reason, "path": "template_drift"}
             and [a["code"] for a in alerts_of(events)] == ["reconciliation_record_unwritten"],
         )
+
+    # A held lease with no stored scope (a row from before 0054; provision's acquire refuses one,
+    # so this guard is driven directly): no store is built, nothing is written, alerted.
+    store, events = FencedStore(), no_events()
+    p = prov(t4.FakeK8s(), store, events=events)
+    unscoped = bk.JobLeaseRow(
+        lease_record_id=str(uuid.uuid4()),
+        holder_ref="holder-x",
+        resource_id="lease-x",
+        state="active",
+        fencing_epoch=1,
+        scope_digest=None,
+    )
+    result = p._record_unverified(
+        "sovra-job-x", "lease-x", unscoped, "cleanup unverified", "read_back"
+    )
+    pin(
+        "P11b",
+        f"a lease with no stored scope: record_unwritten, no store built, alerted ({result})",
+        t4.is_blocked(result, "termination_unverified", "provision")
+        and ev(result)
+        == {"state": "unwritten", "reason": "the lease has no stored scope", "path": "read_back"}
+        and not p.scopes
+        and not store.writes
+        and [a["code"] for a in alerts_of(events)] == ["reconciliation_record_unwritten"],
+    )
 
     k, store, events = drifting(), FencedStore(), no_events()
     p = prov(k, store, events=events)
@@ -827,7 +854,8 @@ def section_u_cli() -> None:
 
 
 def section_c() -> None:
-    worker = t4.worker
+    worker = worker_main
+    assert t4.worker is worker_main
     saved_store = worker.RECONCILIATION_STORE
     saved_factory = worker.KUBECTL_FACTORY
     defaults = bk.BYOCKubernetesProvider.__init__.__kwdefaults__
