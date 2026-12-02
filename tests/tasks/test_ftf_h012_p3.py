@@ -98,14 +98,18 @@ def record(i: int) -> dict[str, Any]:
 def expected_lines(
     records: list[dict[str, Any]], fields: tuple[str, ...] | None = ("id", "messages", "label")
 ) -> bytes:
-    out = b""
-    for r in records:
-        doc = r if fields is None else {f: r.get(f) for f in fields}
-        out += (
-            json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-            + b"\n"
-        )
-    return out
+    # One join, not `+=` per record: the expected bytes run to megabytes, and repeated bytes
+    # concatenation made this helper quadratic (most of the proof's run time).
+    return b"".join(
+        json.dumps(
+            r if fields is None else {f: r.get(f) for f in fields},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+        + b"\n"
+        for r in records
+    )
 
 
 class FakeAPI:
