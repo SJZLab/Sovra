@@ -132,11 +132,11 @@ def _template_sha256(directory: Path) -> str | None:
     """sha256 of the chat template a directory carries (`chat_template.jinja`, `chat_template.json`
     or `tokenizer_config.json`, the registry's own hash), or None when it carries none. Two sources
     with different templates are a mismatch in themselves."""
-    found: set[str] = set()
+    found: dict[str, None] = {}  # ordered, so the first source is deterministic
     jinja = directory / "chat_template.jinja"
     if jinja.is_file():
         try:
-            found.add(_text_sha256(jinja.read_text(encoding="utf-8")))
+            found[_text_sha256(jinja.read_text(encoding="utf-8"))] = None
         except (OSError, ValueError):
             raise _fail("adapter_config_invalid", "chat_template_unreadable") from None
     for name in ("chat_template.json", "tokenizer_config.json"):
@@ -148,7 +148,7 @@ def _template_sha256(directory: Path) -> str | None:
             continue
         if type(template) is not str:
             raise _fail("adapter_config_invalid", "chat_template_is_not_text")
-        found.add(_text_sha256(template))
+        found[_text_sha256(template)] = None
     if len(found) > 1:
         raise _fail("adapter_template_mismatch", "template_sources_disagree")
     return next(iter(found), None)
