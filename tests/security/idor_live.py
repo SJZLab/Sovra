@@ -613,7 +613,7 @@ def seed_project_kind(
     project_id: Any,
     tag: str,
     deps: dict[str, Any] | None = None,
-) -> uuid.UUID:
+) -> uuid.UUID | str:
     """`deps` holds the ids already seeded for THIS project (kinds are seeded
     in `PROJECT_KINDS` order), so a child row always hangs off its own
     project's parent, never the other project's."""
@@ -789,7 +789,7 @@ def seed_project_kind(
                 "evidence_sha256": evidence,
             },
         )
-        return issue_hex  # type: ignore[return-value]  # the route slot is the hex issue id
+        return issue_hex  # the route slot is the hex issue id
     if kind == "tool_definition":
         return _insert(
             conn,
