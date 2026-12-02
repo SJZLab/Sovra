@@ -75,6 +75,10 @@ __all__ = [
 
 TRACE_SOURCE_TYPES = frozenset({"agent_traces", "production_conversations"})
 REST_SOURCE_TYPES = frozenset({"api"}) | TRACE_SOURCE_TYPES
+# Whether a connection type must name its approved fields: a trace export always does.
+_FIELDS_REQUIRED = {
+    source_type: source_type in TRACE_SOURCE_TYPES for source_type in REST_SOURCE_TYPES
+}
 CONTENT_TYPE = "application/jsonl"
 MAX_PAGES = 100_000
 MAX_PAGE_BYTES = 16 * 1024**2
@@ -245,9 +249,12 @@ def parse_rest_source_grant(
         raise SourceIngestionError("source_config_invalid")
     if page_size_param == cursor_param:
         raise SourceIngestionError("source_config_invalid")
+    fields_required = _FIELDS_REQUIRED.get(source_type)
+    if fields_required is None:
+        raise SourceIngestionError("source_config_invalid")
     fields = config["fields"]
     if fields is None:
-        if source_type in TRACE_SOURCE_TYPES:
+        if fields_required:
             # A trace export names exactly what leaves the source (Section 67.1).
             raise SourceIngestionError("source_config_invalid")
         chosen = None
@@ -259,7 +266,7 @@ def parse_rest_source_grant(
             raise SourceIngestionError("source_config_invalid")
     version_header = _header(config["version_header"])
     auth_header = _header(config["auth_header"])
-    if version_header == auth_header:
+    if len({version_header, auth_header}) != 2:
         raise SourceIngestionError("source_config_invalid")
     return RestSourceGrant(
         scheme=parts.scheme,
@@ -280,11 +287,11 @@ def parse_rest_source_grant(
 
 
 def rest_policy(grant: RestSourceGrant, private_networks: tuple[Network, ...]) -> ConnectionPolicy:
-    """FTF-H006 policy for one grant without a declared boundary: only the grant's own scheme and
-    port, no redirects, a private address only inside a deployment-allowlisted network."""
+    """FTF-H006 policy for one grant without a declared boundary: https only (the FTF-H006
+    default, pinned by G-POLICY), the grant's own port, no redirects, a private address only
+    inside a deployment-allowlisted network."""
     return ConnectionPolicy(
         name="dataset_source_ingestion",
-        allowed_schemes=frozenset({grant.scheme}),
         allowed_ports=frozenset({grant.port}),
         explicit_private_allowlist=private_networks,
     )

@@ -337,6 +337,28 @@ def part_g() -> None:
             )
             is None,
         )
+    for source_type in ("s3", "Agent_Traces", "API", " api"):
+        check(
+            "G-TYPES",
+            f"a grant for connection type {source_type!r} is refused",
+            code_of(
+                lambda source_type=source_type: rest.parse_rest_source_grant(
+                    CONFIG, CREDENTIAL, source_type=source_type
+                )
+            )
+            == "source_config_invalid",
+        )
+    check(
+        "G-HEADERS",
+        "the version and credential headers differ case-insensitively",
+        code_of(lambda: grant(version_header="AUTHORIZATION")) == "source_config_invalid",
+    )
+    check(
+        "G-POLICY",
+        "the outbound policy allows https only, on the grant's port",
+        rest.rest_policy(grant(), NETS).allowed_schemes == frozenset({"https"})
+        and rest.rest_policy(grant(), NETS).allowed_ports == frozenset({8443}),
+    )
     check(
         "G-TYPES",
         "the REST connector serves exactly api and the two trace types",
