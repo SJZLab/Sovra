@@ -521,7 +521,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: A TERMINATING record is written before any provider call; CLEARED needs a verified terminate and an absent read-back; writes are fenced by generation; row-level security, column grants without DELETE and a trigger that keeps CLEARED final run on real Postgres in CI; a Job a finalizer keeps alive ends RECONCILIATION_REQUIRED with one content-free alert on a real kind cluster.
-    limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; a cleared BYOC record whose Job was removed outside the provider leaves its job lease active until C-GPU-03's reap releases it; see R05.
+    limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; the job lease of a BYOC Job removed outside the provider is released by the scope-checked read-back only when a termination runs for it (C-GPU-03's reap-expired, or terminate-verified) in the lease's own cluster and namespace; see R05.
   - id: C-GPU-03
     title: Signed worker heartbeat and reaping of stopped leases
     areas: [device_leases, tenant_isolation_rls]

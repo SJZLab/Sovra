@@ -9919,8 +9919,8 @@ FTF-0802:
     server setting, 30 s / 90 s by default, recorded per row), called by the worker
     (workers/training/worker_heartbeat.py, heartbeat_binding.py) and the device-lease /
     byoc-kubernetes heartbeat and reap-expired verbs of python -m workers.training. A lease that
-    stops beating is claimed and terminated only through FTF-0808 verified termination; a BYOC Job
-    deleted out of band has its own lease record released after a verified clear. The beat inside
+    stops beating is claimed and terminated only through FTF-0808 verified termination (for BYOC
+    under FTF-0808-P2-F1's live-scope and stored-scope checks). The beat inside
     the Axolotl supervisor's wait loop lands after FTF-R003-P2-F1; the 60 s sweep schedule and
     leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
     (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).

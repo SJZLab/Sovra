@@ -1331,7 +1331,7 @@ def _reap(
     project_id: str | None,
     *,
     local: bool,
-    job_leases: JobLeaseStore | None = None,
+    precheck: Callable[[Any], vt.TerminationResult | None] | None = None,
 ) -> wh.ReapReport | HeartbeatRefusal:
     attempts, deadline = _limits(args)
     org = _canonical_uuid(args.organization_id)
@@ -1340,7 +1340,10 @@ def _reap(
         return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
     records = RECONCILIATION_STORE(environ, org, scope)
 
-    def terminate(stopped: Any) -> vt.TerminationResult | HeartbeatRefusal:
+    def terminate(stopped: Any) -> vt.TerminationResult:
+        refused = None if precheck is None else precheck(stopped)
+        if refused is not None:
+            return refused
         request = vt.TerminationRequest(
             organization_id=str(org),
             project_id=stopped.project_id,
@@ -1353,29 +1356,11 @@ def _reap(
             max_attempts=attempts,
             deadline_seconds=deadline,
         )
-        result = _verified_run(port, records, request)
-        if local or result.status != vt.CLEARED:
-            return result
-        return _release_cleared(job_leases, stopped) or result
+        # A BYOC Job removed outside the provider clears only when FTF-0808-P2-F1's read-back
+        # finds its lease released (scope-checked); that read-back releases it, not this reap.
+        return _verified_run(port, records, request)
 
     return wh.reap_expired(store, provider_name, terminate, project_id=project_id)
-
-
-def _release_cleared(leases: JobLeaseStore | None, stopped: Any) -> HeartbeatRefusal | None:
-    """After a VERIFIED (CLEARED) BYOC termination, release the stopped Job's lease record. The
-    provider releases it itself only when it still finds the Job (the record is read from the
-    Job); a Job removed outside the provider leaves the record active, which only this reap, bound
-    to the record and its Job's lease id, can resolve. An unverified result never gets here."""
-    if leases is None:
-        return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_store_not_configured")
-    try:
-        record = uuid.UUID(stopped.lease_id)
-        if leases.get(record).resource_id != stopped.resource_id:
-            return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_record_mismatch")
-        leases.release(record)  # a replay when the provider already released it
-    except Exception:  # noqa: BLE001 -- the lease stays claimed; the next reap re-drives it
-        return HeartbeatRefusal("LEASE_NOT_RELEASED", "lease_store_unavailable")
-    return None
 
 
 def _lease_reap(
@@ -1388,19 +1373,29 @@ def _lease_reap(
 def _byoc_reap(
     provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
 ) -> wh.ReapReport | HeartbeatRefusal:
+    """The BYOC reap under FTF-0808-P2-F1's scope rules: the live cluster scope (never the context
+    name), each stopped lease's stored scope checked before its termination (another cluster's or
+    namespace's lease, an unscoped one or an unreadable store is refused, never cleared), and the
+    records under that live scope."""
     _canonical_uuid(args.project_id)
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return HeartbeatRefusal("REFUSED", live.code)
+
+    def scope_check(stopped: Any) -> vt.TerminationResult | None:
+        refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(stopped.resource_id, live))
+        return None if refusal is None else _refused_result(refusal)
+
     port = vt.adapt_byoc_provider(provider)
-    scope = _byoc_scope_digest(args)
-    leases = BYOC_JOB_LEASES(environ, _canonical_uuid(args.organization_id))
     return _reap(
         args,
         environ,
         "byoc_kubernetes",
         port,
-        scope,
+        live,
         args.project_id,
         local=False,
-        job_leases=leases,
+        precheck=scope_check,
     )
 
 
