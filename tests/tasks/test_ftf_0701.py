@@ -75,6 +75,13 @@ BASE = f"/api/v1/organizations/{ORG1}/projects/{PROJECT}/training/experiments"
 COLLECTION = "/api/v1/organizations/{organization_id}/projects/{project_id}/training/experiments"
 ITEM = COLLECTION + "/{experiment_id}"
 OPERATIONS = {(COLLECTION, "post"), (COLLECTION, "get"), (ITEM, "get")}
+# Phase-07 paths another owner task declares in the same file under the `contracts:07` lock, with
+# the component schemas it adds; that task's own suite proves them (FTF-0703: test_ftf_0703.py).
+OTHER_OWNED_PATHS = {
+    "/api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate": "FTF-0703"
+}
+OTHER_OWNED_SCHEMAS = {"TrainingEstimateRequest": "FTF-0703", "TrainingEstimate": "FTF-0703"}
+OTHER_OWNED_OPERATIONS = {(path, "post") for path in OTHER_OWNED_PATHS}
 WRITERS = {Role.ML_ENGINEER, Role.ORGANIZATION_ADMIN}
 CANARY = "CANARY0701P3"
 
@@ -384,7 +391,7 @@ def contract_findings(openapi_text: str, schema_text: str, mod: ModuleType) -> l
     out: list[str] = []
     root = yaml.safe_load(openapi_text)
     defs = json.loads(schema_text)["$defs"]
-    paths = root.get("paths") or {}
+    paths = {p: v for p, v in (root.get("paths") or {}).items() if p not in OTHER_OWNED_PATHS}
     declared = {
         (path, method)
         for path, item in paths.items()
@@ -484,7 +491,11 @@ def contract_findings(openapi_text: str, schema_text: str, mod: ModuleType) -> l
         "after_version": ("query", False, {"type": "integer", "minimum": 1, "maximum": 2147483647}),
     }:
         out.append("list query parameters")
-    schemas = (root.get("components") or {}).get("schemas") or {}
+    schemas = {
+        name: value
+        for name, value in ((root.get("components") or {}).get("schemas") or {}).items()
+        if name not in OTHER_OWNED_SCHEMAS
+    }
     for name in (
         "TrainingConfigV1",
         "ResolvedTrainingConfig",
@@ -646,9 +657,9 @@ def part_c() -> None:
     if UNDER_MUTATION_GATE:
         return
     faults: dict[str, tuple[str, str]] = {
-        "placeholder path /training/estimate": (
+        "placeholder path /training/runs/{run_id}": (
             "paths:\n",
-            "paths:\n  /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate:\n    post:\n      responses:\n        '200':\n          description: placeholder\n",
+            "paths:\n  /api/v1/organizations/{organization_id}/projects/{project_id}/training/runs/{run_id}:\n    post:\n      responses:\n        '200':\n          description: placeholder\n",
         ),
         "an undeclared method (DELETE) on the item": (
             "    get:\n      summary: Get one training experiment\n",
@@ -1414,8 +1425,8 @@ def part_w() -> None:
     }
     check(
         "WIRED",
-        f"the real app serves exactly the three training operations: {sorted(served_ops)}",
-        served_ops == OPERATIONS,
+        f"the real app serves exactly the three training operations (and the other owners' ones): {sorted(served_ops)}",
+        served_ops == OPERATIONS | OTHER_OWNED_OPERATIONS,
     )
     with running_app_for(app) as base:
         for method, path, body in (
