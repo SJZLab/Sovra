@@ -111,6 +111,8 @@ OUTBOUND: dict[str, int] = {}
 #: `seed_model_catalog_entry`): the discovery stand-in answers per connection, so org B's model
 #: name is genuinely absent from org A's catalog.
 GATEWAY_CATALOG: dict[str, tuple[str, ...]] = {}
+#: Every request the discovery stand-in received (destination and credential reference only).
+GATEWAY_CALLS: list[dict[str, str]] = []
 #: One fixed "checked at" for every stand-in answer: a per-call clock would make two otherwise
 #: identical responses differ in a field the suite itself produced.
 _STAND_IN_CHECKED_AT = datetime(2026, 1, 1, tzinfo=UTC)
@@ -146,6 +148,9 @@ def discovery_stand_in(**kwargs: Any) -> Any:
     )
 
     OUTBOUND["litellm-gateway"] = OUTBOUND.get("litellm-gateway", 0) + 1
+    GATEWAY_CALLS.append(
+        {key: str(kwargs.get(key)) for key in ("base_url", "secret_ref", "secret_config")}
+    )
     names = GATEWAY_CATALOG.get(str(kwargs.get("secret_ref")), ())
     status = next(iter(ModelMetadataStatus))
     return ModelDiscoveryResult(
@@ -702,6 +707,8 @@ def seed_project_kind(
         )
         deps["dataset_quality_report"] = report_id  # the resolve-issue body names it
         issue_hex = marker_sha256(tag, "issue")
+        evidence = hashlib.sha256(f"{issue_hex}:{dataset_sha}".encode()).hexdigest()
+        deps["dataset_quality_issue_evidence"] = evidence
         _insert(
             conn,
             "dataset_quality_issues",
@@ -719,9 +726,7 @@ def seed_project_kind(
                 "record_indices": [],
                 "is_detector_failure": False,
                 "has_positions": False,
-                "evidence_sha256": hashlib.sha256(
-                    f"{issue_hex}:{dataset_sha}".encode()
-                ).hexdigest(),
+                "evidence_sha256": evidence,
             },
         )
         return issue_hex  # type: ignore[return-value]  # the route slot is the hex issue id
@@ -793,6 +798,23 @@ def seed_project_kind(
             },
         )
     if kind == "agent_manifest":
+        # A second, LOCKED version: an evaluation suite binds only to a locked manifest, so the
+        # suite-create reviewer slot is resolved (and exercised) against it.
+        deps["agent_manifest_locked"] = _insert(
+            conn,
+            "agent_manifests",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "target_source_snapshot_id": deps["target_source_snapshot"],
+                "version": 2,
+                "status": "locked",
+                "manifest_sha256": marker_sha256(tag, "manifestsha"),
+                "approved_by": marker(tag, "approver"),
+                "approved_at": datetime.now(UTC),
+                "created_by": "seed",
+            },
+        )
         return _insert(
             conn,
             "agent_manifests",
@@ -1191,6 +1213,7 @@ def seed_model_catalog_entry(
         {"c": ids["litellm_connection"]},
     ).scalar_one()
     GATEWAY_CATALOG[str(secret_ref)] = (name,)
+    tenant["litellm_secret_ref"] = str(secret_ref)
     now = datetime.now(UTC)
     entry_id = _insert(
         conn,
@@ -1274,6 +1297,32 @@ ALL_ROLES = (
 _ORG = "/api/v1/organizations/{organization_id}"
 _ZERO_SHA = "0" * 64
 WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", _ORG + "/projects/{project_id}/model-versions/{model_version_id}/roles"): {
+        "role": "candidate",
+        "idempotency_key": "idor-role-1",
+    },
+    ("POST", _ORG + "/projects/{project_id}/target-connections/{connection_id}/snapshots"): {
+        "commit_sha": "idor",
+        "tree_hash": "idor",
+        "capture_method": "not_a_method",
+        "supersedes_snapshot_id": "$own:target_source_snapshot",
+    },
+    ("PATCH", _ORG + "/projects/{project_id}/manifests/{manifest_id}"): {
+        "agent_name": "idor-agent",
+        "target_source_snapshot_id": "$own:target_source_snapshot",
+    },
+    ("PATCH", _ORG + "/projects/{project_id}/evaluation-suites/{suite_id}"): {
+        "reviewer_id": "$own:member_identity"
+    },
+    ("POST", _ORG + "/projects"): {
+        "workspace_id": "$own:workspace",
+        "name": "idor-probe-project",
+        "project_type": "generic_model_tuning",
+    },
+    ("POST", _ORG + "/projects/{project_id}/model-versions"): {
+        "import_kind": "not_a_kind",
+        "trainable_artifact_id": "$own:trainable_artifact",
+    },
     ("POST", _ORG + "/connections/litellm/{connection_id}/models/{model_name}/training-artifact"): {
         "trainable_artifact_id": "$own:trainable_artifact"
     },
@@ -1299,9 +1348,10 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
         "resolutions": [
             {
                 "issue_id": "$own:dataset_quality_issue",
-                "action": "exclude",
+                "action": "new_version",
                 "reason": "idor probe",
-                "expected_before_evidence_sha256": _ZERO_SHA,
+                "expected_before_evidence_sha256": "$own:dataset_quality_issue_evidence",
+                "successor_dataset_id": "$own:dataset",
             }
         ],
         "expected_resolution_version": 0,
@@ -1357,10 +1407,11 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
         "rationale": "idor probe"
     },
     ("POST", _ORG + "/projects/{project_id}/evaluation-suites"): {
-        "agent_manifest_id": "$own:agent_manifest",
+        "agent_manifest_id": "$own:agent_manifest_locked",
         "purpose": "development",
         "name": "idor-suite",
         "grading_logic_version": 1,
+        "reviewer_id": "$own:member_identity",
     },
     ("POST", _ORG + "/projects/{project_id}/evaluation-suites/{suite_id}/cases"): {
         "cases": [
@@ -1384,11 +1435,10 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
         "evidence_type": "user_input",
         "evidence_json": {},
     },
-    ("POST", _ORG + "/projects/{project_id}/model-imports"): {"requested_origin": "not_an_origin"},
-    ("POST", _ORG + "/projects/{project_id}/model-versions"): {"import_kind": "not_a_kind"},
-    ("POST", _ORG + "/projects/{project_id}/model-versions/{model_version_id}/roles"): {
-        "role": "candidate",
-        "idempotency_key": "idor-role-1",
+    ("POST", _ORG + "/projects/{project_id}/model-imports"): {
+        "requested_origin": "imported_adapter",
+        "parent_model_version_id": "$own:model_version",
+        "trainable_artifact_id": "$own:trainable_artifact",
     },
     ("POST", _ORG + "/projects/{project_id}/reviews/{queue_id}/exports"): {
         "target_purpose": "training",
@@ -1417,7 +1467,12 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     (
         "POST",
         _ORG + "/projects/{project_id}/target-connections/{connection_id}/github-source-snapshot",
-    ): {"credential": "x", "repository_identity": "not a repo", "ref": "main"},
+    ): {
+        "credential": "x",
+        "repository_identity": "not a repo",
+        "ref": "main",
+        "supersedes_snapshot_id": "$own:target_source_snapshot",
+    },
     (
         "POST",
         _ORG + "/projects/{project_id}/target-connections/{connection_id}"
@@ -1443,6 +1498,19 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     },
     ("POST", _ORG + "/projects/{project_id}/upload-sessions/{upload_session_id}/part-urls"): {
         "part_numbers": [1]
+    },
+}
+
+
+#: A body slot that no single valid body can reach together with the route's other slots gets
+#: its own body (model-imports: only `external_endpoint` names a LiteLLM connection, and that
+#: origin refuses an artifact). Keyed (METHOD, template, dotted slot).
+WRITE_BODIES_BY_SLOT: dict[tuple[str, str, str], dict[str, Any]] = {
+    ("POST", _ORG + "/projects/{project_id}/model-imports", "litellm_connection_id"): {
+        "requested_origin": "external_endpoint",
+        "litellm_connection_id": "$own:litellm_connection",
+        "parent_model_version_id": "$own:model_version",
+        "external_provider_model_ref": "idor-ref",
     },
 }
 
@@ -1473,16 +1541,35 @@ def _slot_value(
     `own_ids` replaces alpha's standing rows for the `own` class (a disposable seed)."""
     if slot_kind == "model_role_assignment":
         return "candidate"  # a role name (non-row slot): the same in every class
+    if slot_kind == "member_identity":
+        # A reviewer is named by its identity subject, resolved against the PATH organization's
+        # memberships: org B's evaluator is the foreign value; no project scoping exists.
+        named = {
+            "own": alpha["subjects"]["evaluator"],
+            "foreign_org": bravo["subjects"]["evaluator"],
+            "missing": f"user-{uuid.uuid4().hex}",
+        }
+        return named.get(id_class)
+    if id_class == "missing" and slot_kind == "dataset_quality_issue":
+        return hashlib.sha256(uuid.uuid4().bytes).hexdigest()  # issue ids are sha256 hex
     if id_class == "missing":
         return str(uuid.uuid4())
     if id_class == "own":
         ids = own_ids or {}
         if slot_kind in ids:
             return str(ids[slot_kind])
-        own = {"organization": alpha["organization_id"], "project": alpha["project_id"]}
+        own = {
+            "organization": alpha["organization_id"],
+            "project": alpha["project_id"],
+            "workspace": alpha["workspace_id"],
+        }
         return str(own.get(slot_kind) or alpha["ids"].get(slot_kind))
     if id_class == "foreign_org":
-        foreign = {"organization": bravo["organization_id"], "project": bravo["project_id"]}
+        foreign = {
+            "organization": bravo["organization_id"],
+            "project": bravo["project_id"],
+            "workspace": bravo["workspace_id"],
+        }
         return str(foreign.get(slot_kind) or bravo["ids"].get(slot_kind))
     if id_class == "foreign_project":
         if slot_kind == "project":
@@ -1520,6 +1607,7 @@ def _substitute(value: Any, alpha: dict[str, Any], own_ids: dict[str, Any] | Non
             "organization": alpha["organization_id"],
             "project": alpha["project_id"],
             "workspace": alpha["workspace_id"],
+            "member_identity": alpha["subjects"]["evaluator"],
             **(own_ids or {}),
         }
         return str(named.get(kind) or alpha["ids"][kind])
@@ -1561,6 +1649,35 @@ OUTBOUND_IS_RESOLUTION: dict[tuple[str, str, str], str] = {
 }
 
 
+def gateway_resolution_verdict(
+    calls: list[dict[str, str]],
+    alpha: dict[str, Any],
+    bravo: dict[str, Any],
+    cell: tuple[str, str, str, str, str],
+) -> CellVerdict:
+    """The Control-plane conditions (2026-12-02) on an OUTBOUND_IS_RESOLUTION cell, which ran
+    the never-issued request and then the foreign one: both reached ONLY the acting tenant's own
+    gateway connection, with the same number of calls and identical requests (the typed name is
+    not part of the gateway request), and no request carries anything of the other tenant. The
+    byte-identical answers and the audit/marker scan are the cell's own assertions."""
+    method, template, slot, id_class, role = cell
+    problems: list[str] = []
+    own_ref, foreign_ref = (str(t["litellm_secret_ref"]) for t in (alpha, bravo))
+    if len(calls) % 2:
+        problems.append(f"the two requests made different numbers of gateway calls ({len(calls)})")
+    half = len(calls) // 2
+    if calls[:half] != calls[half:]:
+        problems.append("the foreign and the never-issued request reached the gateway differently")
+    if any(call["secret_ref"] != own_ref for call in calls):
+        problems.append("a call used a gateway connection that is not the acting tenant's own")
+    rendered = repr(calls)
+    if foreign_ref in rendered or any(i and i in rendered for i in _all_ids(bravo)):
+        problems.append("a gateway request carried something of the other tenant")
+    return CellVerdict(
+        method, template, slot, f"{id_class}:gateway", role, len(calls), tuple(problems)
+    )
+
+
 #: A destructive verb whose positive control needs more of the chain than its last path slot:
 #: resolve-issue names a quality report and issue of the dataset in its body.
 DISPOSABLE_LEAF: dict[tuple[str, str], str] = {
@@ -1584,6 +1701,40 @@ def foreign_project_applies(slots: list[Any], index: int) -> bool:
     if slot.where != "path":
         return False
     return any(s.resolves_row and s.where == "path" for s in slots[index + 1 :])
+
+
+def _dotted_parts(dotted: str) -> list[str]:
+    return dotted.replace("[]", ".[]").split(".")
+
+
+def _has_dotted(document: Any, dotted: str) -> bool:
+    node = document
+    for part in _dotted_parts(dotted):
+        if part == "[]":
+            if not isinstance(node, list) or not node:
+                return False
+            node = node[0]
+        elif isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return False
+    return True
+
+
+def _get_dotted(document: Any, dotted: str) -> str:
+    node = document
+    for part in _dotted_parts(dotted):
+        node = node[0] if part == "[]" else node[part]
+    return str(node)
+
+
+def _set_dotted(document: Any, dotted: str, value: str) -> None:
+    """Set a registered body slot (`a.b`, `items[].c`: the first item) in a request body."""
+    parts = _dotted_parts(dotted)
+    node = document
+    for part in parts[:-1]:
+        node = node[0] if part == "[]" else node[part]
+    node[parts[-1]] = value
 
 
 def _slot_value_from(url: str, template: str, name: str) -> str:
@@ -1688,9 +1839,19 @@ def run_live_matrix(
         body_template = WRITE_BODIES.get((method, template), {})
         rows = [s.kind for s in spec.path_slots if s.resolves_row]
         leaf = DISPOSABLE_LEAF.get((method, template), rows[-1])
-        slots = list(spec.path_slots) + [q for q in spec.query_slots if not q.cursor]
+        slots = (
+            list(spec.path_slots)
+            + [q for q in spec.query_slots if not q.cursor]
+            + [b for b in spec.body_slots if b.resolves_row]
+        )
         for index, slot in enumerate(slots):
             if not slot.resolves_row:
+                continue
+            slot_body = WRITE_BODIES_BY_SLOT.get((method, template, slot.name), body_template)
+            if slot.where == "body" and not _has_dotted(slot_body, slot.name):
+                report.not_driven.append(
+                    (method, template, f"body slot {slot.name}: no WRITE_BODIES body names it")
+                )
                 continue
 
             def url_for(
@@ -1702,6 +1863,8 @@ def run_live_matrix(
             ) -> str:
                 path, query = template, []
                 for i, s in enumerate(slots):
+                    if s.where == "body":
+                        continue  # placed in the body by the sender
                     cls = id_class if i == index else "own"
                     value = _slot_value(s.kind, cls, alpha, bravo, own_ids)
                     if value is None:
@@ -1712,7 +1875,10 @@ def run_live_matrix(
                         query.append(f"{s.name}={quote(value, safe='')}")
                 return path + ("?" + "&".join(query) if query else "")
 
-            echo = slot.kind == "model_name"
+            # Free-text identifiers the route echoes back verbatim in its answer (a model name,
+            # a reviewer identity): the echo of what the caller itself sent is not a leak, so it
+            # is masked before the comparison (the marker scan still sees everything else).
+            echo = slot.kind in ("model_name", "member_identity")
             classes = ["foreign_org"]
             if foreign_project_applies(slots, index):
                 classes.append("foreign_project")
@@ -1720,6 +1886,11 @@ def run_live_matrix(
                 report.not_applicable.append(
                     (method, template, slot.name, "foreign_project: P2 is the leaf row")
                 )
+            elif slot.kind == "workspace":
+                report.not_applicable.append(
+                    (method, template, slot.name, "foreign_project: an org-level role owns ws2")
+                )
+            body_slot = slot.name if slot.where == "body" else None
 
             def make_sender(
                 subject: str,
@@ -1729,13 +1900,22 @@ def run_live_matrix(
                 template: str = template,
                 method: str = method,
                 url_for: Any = url_for,
-                body_template: Any = body_template,
+                body_template: Any = slot_body,
+                body_slot: str | None = body_slot,
+                slot_kind: str = slot.kind,
             ) -> Any:
                 def sender(cls: str) -> Observed:
                     ids = own_ids if cls == "own" else None
                     body = None
+                    document: Any = None
                     if method != "GET":
-                        body = json.dumps(_substitute(body_template, alpha, ids)).encode()
+                        document = _substitute(body_template, alpha, ids)
+                        if body_slot is not None and cls != "own":
+                            value = _slot_value(slot_kind, cls, alpha, bravo)
+                            if value is None:
+                                raise IdorSuiteError(f"class {cls} undefined for {slot_kind}")
+                            _set_dotted(document, body_slot, value)
+                        body = json.dumps(document).encode()
                     url = url_for(cls, ids)
                     observed = send(
                         base_url,
@@ -1747,12 +1927,14 @@ def run_live_matrix(
                     )
                     if not echo:
                         return observed
-                    # A free-text model name is echoed back in the body; the echo of what the
-                    # caller itself sent is not a leak, so it is masked before the comparison.
-                    sent = _slot_value_from(url, template, slot_name)
+                    sent = (
+                        _get_dotted(document, body_slot)
+                        if body_slot is not None
+                        else _slot_value_from(url, template, slot_name)
+                    )
                     return dataclasses.replace(
                         observed,
-                        body=observed.body.replace(sent.encode(), b"{model_name}"),
+                        body=observed.body.replace(sent.encode(), b"{echoed}"),
                         headers=tuple(
                             (k, v) for k, v in observed.headers if k.lower() != "content-length"
                         ),
@@ -1764,10 +1946,11 @@ def run_live_matrix(
                 subject = alpha["subjects"][role]
                 # Foreign classes first: a destructive verb must not have consumed anything.
                 for id_class in classes:
+                    resolution = (method, template, slot.name) in OUTBOUND_IS_RESOLUTION
+                    calls_before = len(GATEWAY_CALLS)
                     report.verdicts.append(
                         evaluate_cell(
-                            outbound_allowed=(method, template, slot.name)
-                            in OUTBOUND_IS_RESOLUTION,
+                            outbound_allowed=resolution,
                             method=method,
                             template=template,
                             slot=slot.name,
@@ -1779,6 +1962,15 @@ def run_live_matrix(
                             forbidden=_foreign_ids(id_class, alpha, bravo),
                         )
                     )
+                    if resolution:
+                        report.verdicts.append(
+                            gateway_resolution_verdict(
+                                GATEWAY_CALLS[calls_before:],
+                                alpha,
+                                bravo,
+                                (method, template, slot.name, id_class, role),
+                            )
+                        )
                 own_ids = seed_disposable(owner, alpha, leaf) if spec.destructive else None
                 bound = BLOCKED_EXTERNAL.get((method, template, slot.name))
                 if bound is not None:

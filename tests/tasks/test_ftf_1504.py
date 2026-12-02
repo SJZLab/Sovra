@@ -582,6 +582,42 @@ def test_outbound_rule() -> None:
     )
 
 
+def test_gateway_resolution_rule() -> None:
+    """The OUTBOUND_IS_RESOLUTION conditions, each shown able to fail (no DB)."""
+    sys.path.insert(0, str(ROOT / "tests" / "security"))
+    import idor_live
+
+    alpha = {"litellm_secret_ref": "ref-a", "ids": {}, "ids_project2": {}}
+    alpha.update(organization_id="org-a", project_id="pa", project2_id="pa2")
+    bravo = {"litellm_secret_ref": "ref-b", "ids": {"x": "bravo-row"}, "ids_project2": {}}
+    bravo.update(organization_id="org-b", project_id="pb", project2_id="pb2")
+    own = {"base_url": "https://gw", "secret_ref": "ref-a", "secret_config": "None"}
+    cell = ("GET", "/t", "model_name", "foreign_org", "viewer")
+
+    def ok(calls: list[dict[str, str]]) -> bool:
+        return idor_live.gateway_resolution_verdict(calls, alpha, bravo, cell).passed
+
+    check("FTF-1504-GW", "two identical calls to the own gateway pass", ok([own, own]))
+    check("FTF-1504-GW", "no call at all passes (same number: zero)", ok([]))
+    check(
+        "FTF-1504-F-GW-FOREIGN",
+        "a call through the other tenant's gateway connection is RED",
+        not ok([own, {**own, "secret_ref": "ref-b"}])
+        and not ok([{**own, "secret_ref": "ref-b"}] * 2),
+    )
+    check("FTF-1504-F-GW-COUNT", "different numbers of calls are RED", not ok([own]))
+    check(
+        "FTF-1504-F-GW-DIFF",
+        "a foreign request that reaches the gateway differently is RED",
+        not ok([own, {**own, "base_url": "https://other"}]),
+    )
+    check(
+        "FTF-1504-F-GW-LEAK",
+        "a gateway request carrying the other tenant's id is RED",
+        not ok([{**own, "base_url": "https://gw/bravo-row"}] * 2),
+    )
+
+
 def _obs(status: int, body: bytes) -> suite.Observed:
     return suite.Observed(status, (("content-type", "application/json"),), body)
 
@@ -752,6 +788,7 @@ def main() -> None:
     test_allow_list_scan_ignores_response_view_fields()
     test_role_and_refusal_units()
     test_outbound_rule()
+    test_gateway_resolution_rule()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)

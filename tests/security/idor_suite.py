@@ -204,6 +204,22 @@ def _normalise_template(path: str) -> str:
 
 # -- The registry -----------------------------------------------------------
 
+#: Body properties a route accepts but never resolves to a row (verified by reading the handler);
+#: registered with the reason, no foreign classes generated. Keyed (method, template, dotted name).
+NON_ROW_BODY_SLOTS: dict[tuple[str, str, str], str] = {
+    (
+        "PATCH",
+        "/api/v1/organizations/{organization_id}/projects/{project_id}/manifests/{manifest_id}",
+        "target_source_snapshot_id",
+    ): "accepted and ignored by the PATCH: a manifest's snapshot is fixed at creation",
+    (
+        "POST",
+        "/api/v1/organizations/{organization_id}/projects/{project_id}"
+        "/target-connections/github-branches",
+        "target_application_connection_id",
+    ): "never read by the handler (branches are listed for the repository identity only)",
+}
+
 #: Path parameters that name no stored row, by (collection, param), with the reason. They are
 #: registered (and must keep a kind) but generate no foreign id classes.
 NON_ROW_PATH_PARAMS: dict[tuple[str, str], str] = {
@@ -466,7 +482,16 @@ def build_registry(
         ) + tuple(
             SlotSpec("query", name, "cursor", False, True, _CURSOR_REASON) for name in cursors
         )
-        body_slots = tuple(_body_slot(name, template) for name in body_ids)
+        body_slots = tuple(
+            dataclasses.replace(
+                _body_slot(name, template),
+                resolves_row=False,
+                reason=NON_ROW_BODY_SLOTS[(method, template, name)],
+            )
+            if (method, template, name) in NON_ROW_BODY_SLOTS
+            else _body_slot(name, template)
+            for name in body_ids
+        )
         seed: list[str] = []
         for slot in path_slots + query_slots + body_slots:
             if slot.resolves_row and slot.kind not in seed:
