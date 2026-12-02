@@ -268,6 +268,20 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         return False
 
 
+def _outcome(
+    status: str,
+    code: str | None = None,
+    deployment: Any = None,
+    *,
+    blocked_external: bool = False,
+) -> ServingOutcome:
+    return ServingOutcome(status, code, deployment, blocked_external, provider=PROVIDER)
+
+
+def _status(deployment: Any, observed_state: str, observation: str) -> ServingStatus:
+    return ServingStatus(deployment, observed_state, observation, provider=PROVIDER)
+
+
 def _json(manifest: Mapping[str, object]) -> str:
     return json.dumps(manifest)
 
@@ -383,13 +397,13 @@ class ByocServingController:
         from app.serving.serving_deployment_store import ServingDeploymentError
 
         if not isinstance(deployment_key, str) or _KEY.fullmatch(deployment_key) is None:
-            return ServingOutcome("REFUSED", "invalid_request")
+            return _outcome("REFUSED", "invalid_request")
         if set(serving) & _CONTROLLER_KEYS:
-            return ServingOutcome("REFUSED", "serving_flag_not_allowed")
+            return _outcome("REFUSED", "serving_flag_not_allowed")
         try:
             approved = self._store.approve(project_id, model_version_id)
         except ServingDeploymentError as exc:
-            return ServingOutcome("REFUSED", exc.code)
+            return _outcome("REFUSED", exc.code)
         deployment_id = uuid.uuid4()
         mount = Path(self._settings.serving.weights_mount)
         artifact = VerifiedArtifactRef(
@@ -415,7 +429,7 @@ class ByocServingController:
         try:
             planned = plan_serving_inputs(request, declaration=declaration, artifact=artifact)
         except VllmServingConfigError as exc:
-            return ServingOutcome("REFUSED", exc.code)
+            return _outcome("REFUSED", exc.code)
         plan = PodPlan(
             request=request,
             artifact=artifact,
@@ -437,26 +451,26 @@ class ByocServingController:
         )
         findings = self._provider.preflight(job)
         if isinstance(findings, str):
-            return ServingOutcome("BLOCKED", "serving_preflight_failed", blocked_external=True)
+            return _outcome("BLOCKED", "serving_preflight_failed", blocked_external=True)
         if findings:
-            return ServingOutcome("REFUSED", "serving_pod_exposed")
+            return _outcome("REFUSED", "serving_pod_exposed")
         lease = self._provider.provision_now(job)
         if not isinstance(lease, KubernetesJobLease):
             code = getattr(lease, "code", "job_state_unknown")
             if code == "holder_conflict":
-                return ServingOutcome("REFUSED", "deployment_key_in_use")
-            return ServingOutcome(
+                return _outcome("REFUSED", "deployment_key_in_use")
+            return _outcome(
                 str(getattr(lease, "status", "BLOCKED")),
                 code,
                 blocked_external=bool(getattr(lease, "blocked_external", False)),
             )
         if lease.replayed:
             # this key's Job already runs: never touch a deployment this call did not create
-            return ServingOutcome("REFUSED", "deployment_key_in_use")
+            return _outcome("REFUSED", "deployment_key_in_use")
         problem = self._provider.expose(lease.lease_id)
         if problem is not None:
             self._provider.terminate_now(lease.lease_id)
-            return ServingOutcome("BLOCKED", "serving_exposure_refused")
+            return _outcome("BLOCKED", "serving_exposure_refused")
         name = self._provider.service_name(lease.lease_id)
         address = f"{name}.{self._namespace}.svc:{self._settings.serving.front_port}"
         try:
@@ -475,7 +489,7 @@ class ByocServingController:
             )
         except ServingDeploymentError as exc:
             self._provider.terminate_now(lease.lease_id)
-            return ServingOutcome("REFUSED", exc.code)
+            return _outcome("REFUSED", exc.code)
         self._emit({"event": "starting", "deployment": {"id": row.id, "state": row.state}})
         return self._await_ready(project_id, uuid.UUID(row.id))
 
@@ -486,14 +500,12 @@ class ByocServingController:
             if isinstance(observed, ServingOutcome):
                 return observed
             if observed.observed_state == "ready":
-                return ServingOutcome("STARTED", None, observed.deployment)
+                return _outcome("STARTED", None, observed.deployment)
             if (
                 _CLOSED.get(observed.deployment.state, False)
                 or observed.deployment.state == "failed"
             ):
-                return ServingOutcome(
-                    "FAILED", observed.deployment.failure_code, observed.deployment
-                )
+                return _outcome("FAILED", observed.deployment.failure_code, observed.deployment)
             if self._clock() - started > self._settings.startup_timeout_s:
                 return self._end(observed.deployment, "startup_timeout")
             self._sleep(self._settings.poll_interval_s)
@@ -509,18 +521,18 @@ class ByocServingController:
         try:
             row = self._store.get(project_id, deployment_id)
         except ServingDeploymentError as exc:
-            return ServingOutcome("REFUSED", exc.code)
+            return _outcome("REFUSED", exc.code)
         if row.serving_provider != PROVIDER:
-            return ServingOutcome("REFUSED", "deployment_not_found")
+            return _outcome("REFUSED", "deployment_not_found")
         if row.state not in _LIVE:
-            return ServingStatus(row, row.state, "recorded")
+            return _status(row, row.state, "recorded")
         job = self._provider.get_status_now(row.provider_ref)
         if not isinstance(job, KubernetesJobStatus):
             if getattr(job, "code", None) == "job_not_found":
                 ended = self._end(row, "serving_job_missing")
                 closed = ended.deployment or row
-                return ServingStatus(closed, closed.state, "serving_job_missing")
-            return ServingStatus(row, "unknown", str(getattr(job, "code", "job_state_unknown")))
+                return _status(closed, closed.state, "serving_job_missing")
+            return _status(row, "unknown", str(getattr(job, "code", "job_state_unknown")))
         if job.state in ("failed", "failing", "succeeded", "succeeding"):
             code = (
                 "serving_duration_elapsed"
@@ -529,7 +541,7 @@ class ByocServingController:
             )
             ended = self._end(row, code)
             closed = ended.deployment or row
-            return ServingStatus(closed, closed.state, code)
+            return _status(closed, closed.state, code)
         ready = job.state == "running" and job.ready >= 1
         target = "ready" if ready else ("starting" if row.state == "starting" else "unknown")
         if target != row.state:
@@ -537,7 +549,7 @@ class ByocServingController:
                 project_id, deployment_id, observed=row.state, state=target
             )
             self._emit({"event": target, "deployment": {"id": row.id, "state": row.state}})
-        return ServingStatus(row, target, f"job_{job.state}_ready_{job.ready}")
+        return _status(row, target, f"job_{job.state}_ready_{job.ready}")
 
     def stop(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
@@ -545,11 +557,11 @@ class ByocServingController:
         try:
             row = self._store.get(project_id, deployment_id)
         except ServingDeploymentError as exc:
-            return ServingOutcome("REFUSED", exc.code)
+            return _outcome("REFUSED", exc.code)
         if row.serving_provider != PROVIDER:
-            return ServingOutcome("REFUSED", "deployment_not_found")
+            return _outcome("REFUSED", "deployment_not_found")
         if _CLOSED.get(row.state, False):
-            return ServingOutcome("TERMINATED", row.failure_code, row)
+            return _outcome("TERMINATED", row.failure_code, row)
         return self._end(row, None)
 
     def _end(self, row: Any, failure_code: str | None) -> ServingOutcome:
@@ -573,7 +585,7 @@ class ByocServingController:
                     state="failed",
                     failure_code="serving_job_missing",
                 )
-            return ServingOutcome("BLOCKED", "serving_job_missing", row)
+            return _outcome("BLOCKED", "serving_job_missing", row)
         if status != "TERMINATED":
             if row.state != "failed":
                 row = self._store.transition(
@@ -583,10 +595,10 @@ class ByocServingController:
                     state="failed",
                     failure_code="termination_unverified",
                 )
-            return ServingOutcome("BLOCKED", "termination_unverified", row)
+            return _outcome("BLOCKED", "termination_unverified", row)
         row = self._store.transition(project, deployment, observed=row.state, state="terminated")
         self._emit({"event": "terminated", "deployment": {"id": row.id, "state": row.state}})
-        return ServingOutcome("TERMINATED", row.failure_code, row)
+        return _outcome("TERMINATED", row.failure_code, row)
 
 
 def settings_from_environment(env: Mapping[str, str] | None = None) -> ByocServingSettings:

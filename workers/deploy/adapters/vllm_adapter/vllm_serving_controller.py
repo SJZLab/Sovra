@@ -301,9 +301,10 @@ class ServingOutcome:
     code: str | None = None
     deployment: DeploymentRow | None = None
     blocked_external: bool = False
+    provider: str = PROVIDER
 
     def to_dict(self) -> dict[str, object]:
-        body: dict[str, object] = {"provider": PROVIDER, "status": self.status}
+        body: dict[str, object] = {"provider": self.provider, "status": self.status}
         if self.code is not None:
             body["code"] = self.code
         if self.blocked_external:
@@ -322,10 +323,11 @@ class ServingStatus:
     deployment: DeploymentRow
     observed_state: str
     observation: str
+    provider: str = PROVIDER
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "provider": PROVIDER,
+            "provider": self.provider,
             "status": "STATUS",
             "deployment": _row_dict(self.deployment),
             "observed_state": self.observed_state,

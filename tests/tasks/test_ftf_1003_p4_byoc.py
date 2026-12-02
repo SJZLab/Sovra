@@ -603,12 +603,83 @@ def refusals(factory: Any) -> None:
         pass
 
 
+def cli_suite(factory: Any) -> None:
+    import contextlib
+    import io
+
+    from workers.deploy import __main__ as cli
+    from workers.training import __main__ as training
+
+    k = ServingK8s()
+    saved = (training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY)
+    training.KUBECTL_FACTORY = lambda context: k
+    training.BYOC_JOB_LEASES = lambda environ, org: t804.leases_of(k)
+    training.BYOC_IDENTITY_KEY = lambda environ: t804.IDENTITY_KEY
+    env = {
+        "SOVRA_SERVING_PROVIDER": "byoc_kubernetes",
+        "SOVRA_SERVING_BYOC_IMAGE": IMAGE,
+        "SOVRA_SERVING_ENGINE_PORT": "8000",
+        "SOVRA_SERVING_PORT": "8100",
+        "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM": "sovra-weights",
+        "SOVRA_SERVING_BYOC_KEY_SECRET": "serving-key",
+        "SOVRA_SERVING_BYOC_KEY_SECRET_KEY": "api-key",
+        "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "app=support-agent",
+        "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS": "3600",
+        "SOVRA_SERVING_BYOC_NAMESPACE": NS,
+        "SOVRA_SERVING_BYOC_CONTEXT": "kind-test",
+        "SOVRA_SERVING_BYOC_SERVICE_ACCOUNT": t804.SA,
+        "SOVRA_SERVING_BYOC_JOB_LABELS": "app=sovra-training-job",
+        "SOVRA_SERVING_BYOC_PROBE_IMAGE": t804.PROBE_IMG,
+        "SOVRA_SERVING_BYOC_ALLOWED_EGRESS": "10.0.0.5:8080",
+        "SOVRA_SERVING_BYOC_DENIED_EGRESS": "10.0.0.6:8080",
+    }
+    scope = ["--organization-id", ORG, "--project-id", PROJECT]
+    try:
+        for command, expected_rc, expected in (
+            (
+                ["serving", "status", *scope, "--deployment-id", str(uuid.uuid4())],
+                cli.EXIT_BLOCKED,
+                {"code": "deployment_not_found", "provider": "byoc_kubernetes", "status": "REFUSED"},
+            ),
+            (
+                ["serving", "stop", *scope, "--deployment-id", str(uuid.uuid4())],
+                cli.EXIT_BLOCKED,
+                {"code": "deployment_not_found", "provider": "byoc_kubernetes", "status": "REFUSED"},
+            ),
+            (
+                ["serving", "health", *scope, "--deployment-id", str(uuid.uuid4())],
+                cli.EXIT_USAGE,
+                {"detail": "command_not_offered_for_provider", "status": "USAGE_ERROR"},
+            ),
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(command, env, store=p2.MemoryStore(factory))
+            answer = json.loads(out.getvalue().splitlines()[-1])
+            check(
+                f"cli byoc {command[1]}: {expected_rc} {expected} (got {rc} {answer})",
+                rc == expected_rc and answer == expected,
+            )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(
+                ["serving", "status", *scope, "--deployment-id", str(uuid.uuid4())],
+                {k: v for k, v in env.items() if k != "SOVRA_SERVING_BYOC_NAMESPACE"},
+                store=p2.MemoryStore(factory),
+            )
+        check(f"cli byoc: a missing declaration is a usage error ({rc})", rc == cli.EXIT_USAGE)
+        check("cli byoc: nothing reached the cluster", not k.jobs and not k.objects)
+    finally:
+        training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved
+
+
 def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
         happy(factory)
         lifetimes(factory)
         refusals(factory)
+        cli_suite(factory)
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))

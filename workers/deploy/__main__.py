@@ -151,6 +151,93 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
             signal.signal(sig, handler)
 
 
+def _required(environ: Mapping[str, str], name: str) -> str:
+    value = environ.get(name, "")
+    if not value:
+        raise ValueError(f"{name} is not set")
+    return value
+
+
+def _byoc(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    store: Any,
+) -> int:
+    """FTF-1003-P4: `serving start|status|stop` on the operator's Kubernetes namespace
+    (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
+    durable job lease store are FTF-0804's own (workers.training's swappable factories)."""
+    from workers.deploy.byoc_serving import (
+        ByocServingController,
+        ByocServingSettings,
+        ServingKubernetesProvider,
+    )
+    from workers.training import __main__ as training
+    from workers.training.byoc_kubernetes_provider import AdmissionPolicy
+
+    if args.command not in ("start", "status", "stop"):
+        _print({"status": "USAGE_ERROR", "detail": "command_not_offered_for_provider"})
+        return EXIT_USAGE
+    settings = ByocServingSettings.from_environment(environ)
+    labels = [item for item in environ.get("SOVRA_SERVING_BYOC_JOB_LABELS", "").split(",") if item]
+    policy = AdmissionPolicy(
+        service_account=_required(environ, "SOVRA_SERVING_BYOC_SERVICE_ACCOUNT"),
+        job_labels=training._job_labels(labels),
+        probe_image=_required(environ, "SOVRA_SERVING_BYOC_PROBE_IMAGE"),
+        allowed_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_ALLOWED_EGRESS")),
+        denied_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_DENIED_EGRESS")),
+    )
+    namespace = _required(environ, "SOVRA_SERVING_BYOC_NAMESPACE")
+    if store is None:
+        from workers.deploy.serving_store_binding import SqlServingStore
+
+        store = SqlServingStore.from_environment(
+            environ, organization_id, request_id=f"serving-{uuid.uuid4()}"
+        )
+    tolerations = tuple(
+        key for key in environ.get("SOVRA_SERVING_BYOC_GPU_TOLERATION_KEYS", "").split(",") if key
+    )
+    provider = ServingKubernetesProvider(
+        serving=settings.serving,
+        kubectl=training.KUBECTL_FACTORY(_required(environ, "SOVRA_SERVING_BYOC_CONTEXT")),
+        organization_id=str(organization_id),
+        project_id=str(project_id),
+        namespace=namespace,
+        admission=policy,
+        job_leases=training.BYOC_JOB_LEASES(environ, organization_id),
+        identity_key=training.BYOC_IDENTITY_KEY(environ),
+        events=_event_to_stderr,
+        **({"gpu_toleration_keys": tolerations} if tolerations else {}),
+    )
+    controller = ByocServingController(
+        organization_id=organization_id,
+        settings=settings,
+        store=store,
+        provider=provider,
+        namespace=namespace,
+        emit=_print,
+    )
+    result: ServingOutcome | ServingStatus
+    if args.starting:
+        loaded = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        if type(loaded) is not dict:
+            raise ValueError("the serving configuration file must hold a JSON object")
+        result = controller.start(
+            project_id=project_id,
+            model_version_id=_uuid(args.model_version_id),
+            deployment_key=args.deployment_key,
+            serving=loaded,
+        )
+    elif args.command == "status":
+        result = controller.status(project_id, _uuid(args.deployment_id))
+    else:
+        result = controller.stop(project_id, _uuid(args.deployment_id))
+    _print(result.to_dict())
+    ok = not isinstance(result, ServingOutcome) or result.ok
+    return EXIT_OK if ok else EXIT_BLOCKED
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -172,6 +259,8 @@ def main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
+        if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
+            return _byoc(args, environ, organization_id, project_id, store)
         settings = ServingSettings.from_environment(environ)
         request_id = f"serving-{uuid.uuid4()}"
         if store is None:
