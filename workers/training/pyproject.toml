@@ -7,14 +7,28 @@ dependencies = [
     # FTF-0706: the worker loads the approved base artifact's fast tokenizer
     # (`tokenizer.json`, pure data parsed by the Rust library, no code) to
     # verify it against the model config before any dataset is mounted.
-    # Same package and pin workers/data already locks (FTF-0510); Axolotl
-    # (docs/architecture/REFERENCE_REPOSITORIES.md) brings it too.
-    "tokenizers>=0.20.3,<0.21",
+    # Same package and pin workers/data locks (FTF-0510); moved to 0.23.x with the
+    # Axolotl 0.21.1 pin below (FTF-R003), which requires tokenizers==0.23.3.
+    "tokenizers>=0.23.3,<0.24",
     # FTF-0707: renders the base artifact's own `tokenizer_config.json` chat template (sandboxed,
     # the mechanism REFERENCE_REPOSITORIES.md "Model templates" names). Same package and pin
     # workers/data already locks (FTF-0510), so no new package enters uv.lock.
     "jinja2>=3.1.4,<3.2",
 ]
+
+# FTF-R003: Axolotl, the reused training engine (docs/architecture/REFERENCE_REPOSITORIES.md), pinned to
+# one exact release as an OPTIONAL extra. The default `uv sync --all-packages` never installs it (or
+# torch); only the training worker image and the Axolotl CI job run `uv sync --all-packages --extra
+# axolotl`. The API process never imports it. 0.21.1 requires Python >= 3.12 (the CI and worker
+# interpreter); the marker keeps the 3.11 lock fork resolvable. Axolotl 0.21.1 pins tokenizers
+# 0.23.3, so the base `tokenizers` pin above moved with it: the FTF-0706/0707 preflight then
+# tokenizes with the exact library version the trainer uses.
+# `no-axolotl` is empty: with the root `[tool.uv] conflicts` entry it makes uv resolve the extra
+# in its own fork, so the extra's pins (boto3, s3fs, numpy, huggingface-hub, ...) never move the
+# default environment's versions.
+[project.optional-dependencies]
+axolotl = ["axolotl==0.21.1; python_full_version >= '3.12'"]
+no-axolotl = []
 
 [tool.uv]
 package = false

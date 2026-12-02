@@ -21,7 +21,9 @@ dependencies = [
     # "Default resolution rule" (CLAUDE.md) applied to a new runtime dep,
     # documented here rather than silently added -- same precedent FTF-04A11
     # already used promoting `pyyaml` to a real apps/api runtime dependency.
-    "tokenizers>=0.20.3,<0.21",
+    # FTF-R003: moved 0.20.x -> 0.23.x with the training worker's Axolotl 0.21.1 pin (one version
+    # of the tokenizer library across the data and training workers).
+    "tokenizers>=0.23.3,<0.24",
     "jinja2>=3.1.4,<3.2",
 ]
 
