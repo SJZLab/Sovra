@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# ci-extra: axolotl
+"""FTF-R003-P3 -- real CPU training proof with the pinned Axolotl 0.21.1 (integration; needs the
+extra).
+
+Every number here comes from REAL runs of the pinned release on a tiny real Llama (one layer,
+hidden 16) served through FTF-0706/0707, compiled by FTF-R003-P1 and supervised by FTF-R003-P2:
+
+  - tensors: the supervisor's preflight child builds the trainer exactly as `axolotl.cli.train`
+    does and reports the trainer's own dataset rows and first collated batch; the run is refused
+    unless they are the compiled FTF-0707 rows. Independently, the dataset Axolotl prepared for
+    the preflight is compared with the renderer's tensors, and every label is -100 exactly where
+    the renderer's assistant mask is 0;
+  - gradients: the preflight's backward pass on the trainer's model gives finite, non-zero
+    gradients on every `lora_B` weight (exactly zero on `lora_A`, since `lora_B` starts at zero)
+    and none on the frozen base; after training both factors have moved;
+  - artifact: the produced LoRA adapter loads back on the verified base (in the supervisor's
+    load-check child and again here with `peft`) and changes the logits;
+  - full-state resume: a run killed right after a complete checkpoint (simulated by deleting
+    everything the run wrote after `checkpoint-4`) resumes through `resume_axolotl_run` (trusted
+    checkpoint, same locked config) and reproduces the uninterrupted run's step 5-8 losses and
+    final adapter weights within the tolerance declared below, before running; the optimizer,
+    scheduler and RNG state come from the checkpoint (a resume with them replaced diverges);
+  - network: the same run (preflight, training, load-back) inside a network namespace with only
+    loopback (`unshare -rn`); a host that refuses one is BLOCKED_EXTERNAL, loudly, never a pass.
+
+GPU rows (owner decision 2026-12-02: proven on a simulated GPU in tests/tasks/test_ftf_r003_p3.py,
+owed on real hardware). On an NVIDIA host:
+
+  uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py --profile gpu \
+      --method qlora --precision bf16
+  uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py --profile gpu \
+      --method lora --precision bf16 --base-model <local model directory>
+
+run `run_training_job(profile="gpu")` on the real host (the second on a real model family's
+local safetensors directory) and assert a completed, published receipt on cuda with a passing
+preflight. Without a SUPPORTED FTF-0705 profile each prints BLOCKED_EXTERNAL and exits 2.
+
+Run: uv sync --all-packages --frozen --extra axolotl && uv run --no-sync python3 \
+tests/integration/test_ftf_r003_p3_real_run.py
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+import ftf_r003_fixture as fix  # noqa: E402
+from workers.training import training_run as tr  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
+from workers.training.nvidia_environment_validation import (  # noqa: E402
+    EnvironmentRequirements,
+    SupportedNvidiaProfile,
+    validate_nvidia_environment,
+)
+from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
+
+FAILURES: list[str] = []
+BLOCKED: list[str] = []
+CID = "FTF-R003-P3"
+# Declared before running (Section 17 / 68.4): same host, same locked config, same seed.
+RESUME_LOSS_TOLERANCE = 1e-6
+RESUME_WEIGHT_TOLERANCE = 1e-6
+STATE: dict[str, Any] = {}
+
+
+def check(description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def expect(label: str, action: Any, code: str) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        got = getattr(exc, "code", type(exc).__name__)
+        check(f"{label}: {code} (got {got})", got == code)
+        return
+    check(f"{label}: {code} (got no refusal)", False)
+
+
+def compiled_job(**build: Any) -> tuple[fix.Case, Any, cc.CompiledAxolotlInputs]:
+    case = fix.build(**build)
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    compiled = cc.compile_axolotl_inputs(
+        case.config,
+        job_directory=prepared.job_directory,
+        base_directory=prepared.base.directory,
+        renderer=prepared.chat_renderer,
+        splits=case.splits(),
+    )
+    return case, prepared, compiled
+
+
+def rows_of(path: Path) -> list[tuple[list[int], list[int]]]:
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    return sorted((r["input_ids"], r["labels"]) for r in rows)
+
+
+def losses(checkpoint: Path) -> dict[int, float]:
+    history = json.loads((checkpoint / "trainer_state.json").read_text())["log_history"]
+    return {h["step"]: h["loss"] for h in history if "loss" in h}
+
+
+def supervise(compiled: cc.CompiledAxolotlInputs, job: Path, **over: Any) -> Any:
+    kwargs: dict[str, Any] = {"job_directory": job, "device": "cpu", "wall_clock_seconds": 900}
+    kwargs.update(over)
+    return sv.supervise_axolotl_run(compiled, **kwargs)
+
+
+# -- tensors, gradients, artifact ----------------------------------------------------------------
+
+
+def training_suite() -> None:
+    import torch
+    from peft import PeftModel
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM
+
+    case, prepared, compiled = compiled_job()
+    job = prepared.job_directory
+    receipt = supervise(compiled, job)
+    STATE.update(case=case, prepared=prepared, compiled=compiled, receipt=receipt)
+    check(
+        "run completed after a passing preflight",
+        receipt.status == "completed"
+        and math.isfinite(receipt.preflight_loss)
+        and receipt.publication_generation == 1
+        and receipt.resumed_from_step is None,
+    )
+
+    # Tensors: the trainer's own rows and first batch (preflight report) are the compiled rows,
+    # which are the FTF-0707 renderer's tensors, with -100 exactly where the assistant mask is 0.
+    log = (job / "run" / "preflight.log").read_text(errors="replace")
+    report = json.loads([line for line in log.splitlines() if line.startswith("{")][-1])
+    STATE["report"] = report
+    compiled_rows = rows_of(compiled.datasets[0].path)
+    trainer_rows = sorted((ids, labels) for ids, labels in report["train_rows"])
+    check("the trainer's dataset rows are exactly the compiled rows", trainer_rows == compiled_rows)
+    examples = [
+        prepared.chat_renderer.build_training_example(c, max_seq_length=1024) for c in case.train
+    ]
+    check(
+        "...and those rows are the FTF-0707 renderer's tensors",
+        compiled_rows == sorted((list(e.input_ids), list(e.labels)) for e in examples),
+    )
+    check(
+        "every label is -100 exactly where the renderer's assistant mask is 0",
+        all(
+            all(
+                (lab == -100) == (m == 0) and (m == 0 or lab == tok)
+                for tok, lab, m in zip(e.input_ids, e.labels, e.assistant_mask, strict=True)
+            )
+            for e in examples
+        ),
+    )
+    batch = report["batch"]
+    known = {json.dumps(list(r)) for r in compiled_rows}
+    check(
+        "the trainer's first batch is drawn from those rows, padding never labelled",
+        bool(batch["input_ids"])
+        and all(
+            json.dumps([ids[: sum(mask)], labels[: sum(mask)]]) in known
+            and all(lab == -100 for lab in labels[sum(mask) :])
+            for ids, labels, mask in zip(
+                batch["input_ids"], batch["labels"], batch["attention_mask"], strict=True
+            )
+        ),
+    )
+
+    # Gradients from the trainer's own backward pass (preflight).
+    grads = receipt.adapter_gradient_norms
+    check("adapter gradients for q_proj and v_proj, A and B (4 tensors)", len(grads) == 4)
+    check(
+        "every lora_B gradient finite and non-zero",
+        all(v > 0 and math.isfinite(v) for k, v in grads.items() if ".lora_B." in k),
+    )
+    check(
+        "lora_A gradient exactly zero on the first step (lora_B starts at zero)",
+        all(v == 0.0 for k, v in grads.items() if ".lora_A." in k),
+    )
+    frozen = [n for n in report["parameters"] if ".lora_" not in n]
+    check(
+        "the base model's parameters are frozen and get no gradient",
+        bool(frozen)
+        and all(
+            not report["parameters"][n]["requires_grad"]
+            and report["parameters"][n]["grad_norm"] is None
+            for n in frozen
+        ),
+    )
+    check("the preflight scratch directory is removed", not (job / "preflight").exists())
+
+    # Real updates: both LoRA factors moved from their initialisation.
+    final = load_file(job / "output" / "adapter_model.safetensors")
+    early = load_file(job / "output" / "checkpoint-4" / "adapter_model.safetensors")
+    check(
+        "trained lora_A and lora_B weights are non-zero",
+        all(float(v.abs().max()) > 0 for v in final.values()),
+    )
+    check(
+        "weights changed between checkpoint 4 and the final adapter",
+        any(not torch.equal(final[k], early[k]) for k in final),
+    )
+
+    # Artifact: loads back on the verified base and changes outputs (also P2's load-check child).
+    base = AutoModelForCausalLM.from_pretrained(
+        str(prepared.base.directory), local_files_only=True, trust_remote_code=False
+    )
+    ids = torch.tensor(
+        [json.loads(compiled.datasets[0].path.read_text().splitlines()[0])["input_ids"]]
+    )
+    with torch.no_grad():
+        before = base(input_ids=ids).logits
+        adapted = PeftModel.from_pretrained(base, str(job / "output"), local_files_only=True)
+        after = adapted(input_ids=ids).logits
+    delta = float((after - before).abs().max())
+    check("the adapter loads with peft and changes the logits", delta > 0)
+    check(
+        "the supervisor's load-back measured the same change",
+        abs(delta - receipt.max_logit_delta) <= 1e-6,
+    )
+
+
+# -- full-state resume ---------------------------------------------------------------------------
+
+
+def _kill_after_checkpoint_4(out: Path) -> None:
+    """What a kill right after the complete checkpoint 4 leaves: everything written later goes."""
+    shutil.rmtree(out / "checkpoint-8")
+    for path in out.iterdir():
+        if path.is_file():
+            path.unlink()
+
+
+def resume_suite() -> None:
+    from safetensors.torch import load_file
+
+    prepared, compiled = STATE["prepared"], STATE["compiled"]
+    job = prepared.job_directory
+    out = job / "output"
+    uninterrupted = losses(out / "checkpoint-8")
+    final = load_file(out / "adapter_model.safetensors")
+
+    _kill_after_checkpoint_4(out)
+    receipt = sv.resume_axolotl_run(
+        compiled, job_directory=job, step=4, device="cpu", wall_clock_seconds=900
+    )
+    resume = json.loads((job / "axolotl" / "resume-4.yml").read_text())
+    check(
+        "the resume config is the same config plus resume_from_checkpoint",
+        {k: v for k, v in resume.items() if k != "resume_from_checkpoint"} == dict(compiled.config)
+        and resume["resume_from_checkpoint"] == str(out / "checkpoint-4"),
+    )
+    check(
+        "the resumed run completed from step 4 to step 8",
+        receipt.status == "completed"
+        and receipt.resumed_from_step == 4
+        and receipt.global_step == 8,
+    )
+    publication = json.loads((job / "publication.json").read_text())
+    check(
+        "publication generation advanced and records the resume",
+        receipt.publication_generation == 2
+        and publication["generation"] == 2
+        and publication["resumed_from_step"] == 4,
+    )
+    resumed = losses(out / "checkpoint-8")
+    check("resumed history holds steps 1-8 once each", sorted(resumed) == list(range(1, 9)))
+    for step in (5, 6, 7, 8):
+        check(
+            f"step {step} loss reproduced within {RESUME_LOSS_TOLERANCE} "
+            f"({resumed.get(step)} vs {uninterrupted[step]})",
+            step in resumed and abs(resumed[step] - uninterrupted[step]) <= RESUME_LOSS_TOLERANCE,
+        )
+    after = load_file(out / "adapter_model.safetensors")
+    worst = max(float((after[k] - final[k]).abs().max()) for k in final)
+    check(
+        f"final adapter reproduced within {RESUME_WEIGHT_TOLERANCE} (worst {worst})",
+        worst <= RESUME_WEIGHT_TOLERANCE and set(after) == set(final),
+    )
+    STATE["uninterrupted"] = uninterrupted
+
+    # The state that resume restores matters: the same resume with the checkpoint's optimizer
+    # state replaced by a fresh one (re-published so it is trusted) does not reproduce steps 5-8.
+    case, prepared2, compiled2 = compiled_job()
+    job2 = prepared2.job_directory
+    supervise(compiled2, job2)
+    out2 = job2 / "output"
+    _kill_after_checkpoint_4(out2)
+    import torch
+
+    optimizer = out2 / "checkpoint-4" / "optimizer.pt"
+    state = torch.load(optimizer, weights_only=False)
+    state["state"] = {}
+    torch.save(state, optimizer)
+    document = json.loads((job2 / "publication.json").read_text())
+    for entry in document["checkpoints"]:
+        if entry["step"] == 4:
+            again = sv._publish(out2 / "checkpoint-4", 4)
+            entry["files"] = [list(f) for f in again.files]
+            entry["manifest_sha256"] = again.manifest_sha256
+    (job2 / "publication.json").write_text(json.dumps(document))
+    sv.resume_axolotl_run(
+        compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+    )
+    reset = losses(out2 / "checkpoint-8")
+    check(
+        "a resume without the optimizer state diverges (the restored state is what reproduces)",
+        any(abs(reset[s] - uninterrupted[s]) > RESUME_LOSS_TOLERANCE for s in (5, 6, 7, 8)),
+    )
+
+
+# -- the whole run with no network ---------------------------------------------------------------
+
+
+def network_suite() -> None:
+    probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)  # noqa: S607
+    if probe.returncode != 0:
+        BLOCKED.append(
+            "BLOCKED_EXTERNAL: network-denied run -- this host refuses an unprivileged network "
+            "namespace (`unshare -rn`)"
+        )
+        return
+    _case, prepared, compiled = compiled_job()
+    wrapper = Path(tempfile.mkdtemp(prefix="ftfr003p3-net-")) / "python"
+    wrapper.write_text(f'#!/bin/bash\nexec unshare -rn {sys.executable} "$@"\n')
+    wrapper.chmod(0o700)
+    receipt = supervise(compiled, prepared.job_directory, interpreter=str(wrapper))
+    check(
+        "preflight, training and load-back complete with no network at all",
+        receipt.status == "completed" and receipt.global_step == 8 and receipt.max_logit_delta > 0,
+    )
+    check(
+        "the network-denied run reproduces the networked run's final loss",
+        abs(receipt.final_loss - STATE["receipt"].final_loss) <= RESUME_LOSS_TOLERANCE,
+    )
+
+
+# -- owed on real hardware -----------------------------------------------------------------------
+
+
+def _model_files(directory: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+
+
+def gpu_run(method: str, precision: str, base_model: Path | None) -> int:
+    """`--profile gpu`: the GPU profile on THIS host -- the real FTF-0705 probe, then the pinned
+    Axolotl on CUDA with the preflight. Without a SUPPORTED NVIDIA profile: BLOCKED_EXTERNAL, exit
+    2, never a pass."""
+    if base_model is not None and not base_model.is_dir():
+        print(f"--base-model {base_model} is not a directory")
+        return 64
+
+    def requirements(root: Path) -> EnvironmentRequirements:
+        return EnvironmentRequirements(
+            min_gpu_vram_gb=1,
+            require_bf16=precision == "bf16",
+            storage_path=str(root),
+            min_free_storage_bytes=1,
+            object_store=None,
+        )
+
+    probed = validate_nvidia_environment(requirements(Path(tempfile.mkdtemp(prefix="ftfr003p3-"))))
+    if not isinstance(probed, SupportedNvidiaProfile):
+        print(
+            f"BLOCKED_EXTERNAL: --profile gpu ({method}, {precision}) needs a host with a "
+            "supported NVIDIA profile (FTF-0705 SUPPORTED); this host reports "
+            f"{getattr(probed, 'code', 'blocked')}"
+        )
+        return 2
+    files = None if base_model is None else _model_files(base_model)
+    case = fix.build(method=method, dtype=precision, files=files)
+    result = tr.run_training_job(
+        case.config,
+        case.artifact,
+        profile="gpu",
+        environment=requirements(case.root),
+        connection=fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=fix.mount,
+        splits_of=lambda _m: case.splits(),
+        fetch=case.store.fetch,
+    )
+    receipt = result.receipt
+    check(
+        f"gpu {method}/{precision} run completed on cuda after a passing preflight",
+        result.environment_status == "SUPPORTED"
+        and receipt.status == "completed"
+        and receipt.device == "cuda"
+        and math.isfinite(receipt.preflight_loss)
+        and bool(receipt.adapter_gradient_norms)
+        and receipt.max_logit_delta > 0
+        and receipt.publication_path.is_file(),
+    )
+    if FAILURES:
+        print("\n".join(FAILURES))
+        return 1
+    print(f"{CID} real GPU {method}/{precision} run: all checks passed")
+    return 0
+
+
+def _gpu_arguments(argv: list[str]) -> tuple[str, str, Path | None] | None:
+    options = dict(zip(argv[::2], argv[1::2], strict=False))
+    if len(argv) % 2 or options.get("--profile") != "gpu":
+        return None
+    if set(options) - {"--profile", "--method", "--precision", "--base-model"}:
+        return None
+    method = options.get("--method", "lora")
+    precision = options.get("--precision", "bf16")
+    if method not in ("lora", "qlora") or precision not in ("bf16", "fp16", "fp32"):
+        return None
+    base = options.get("--base-model")
+    return method, precision, None if base is None else Path(base)
+
+
+def main() -> None:
+    logging.disable(logging.CRITICAL)
+    if sys.argv[1:]:
+        parsed = _gpu_arguments(sys.argv[1:])
+        if parsed is None:
+            print(
+                "usage: test_ftf_r003_p3_real_run.py [--profile gpu [--method lora|qlora] "
+                "[--precision bf16|fp16|fp32] [--base-model DIR]]"
+            )
+            sys.exit(64)
+        sys.exit(gpu_run(*parsed))
+    training_suite()
+    resume_suite()
+    network_suite()
+    for line in BLOCKED:
+        print(line)
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID} real Axolotl training proof: all checks passed ({len(BLOCKED)} BLOCKED above)")
+
+
+if __name__ == "__main__":
+    main()

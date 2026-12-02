@@ -260,10 +260,19 @@ def compiled_job(
     return case, compiled, prepared.job_directory
 
 
+# FTF-R003-P3: the supervisor runs the preflight child (`-I <preflight_step.py> <config> <scratch>`)
+# before the trainer. These stand-ins answer it with a correct report built from the compiled rows
+# (the preflight's own refusals are FTF-R003-P3's tests).
+PREFLIGHT_STUB = Path(__file__).resolve().with_name("ftf_r003_preflight_stub.py")
+PREFLIGHT_STANDIN = (
+    f'case "$2" in *preflight_step.py) exec {sys.executable} {PREFLIGHT_STUB} "$3";; esac\n'
+)
+
+
 def interpreter(body: str) -> str:
     """An executable stand-in for the interpreter, receiving the supervisor's exact argv."""
     path = Path(tempfile.mkdtemp(prefix="ftfr003-interp-")) / "python"
-    path.write_text("#!/bin/bash\n" + body)
+    path.write_text("#!/bin/bash\n" + PREFLIGHT_STANDIN + body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return str(path)
 

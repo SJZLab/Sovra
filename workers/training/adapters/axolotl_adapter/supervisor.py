@@ -95,6 +95,7 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     CompiledAxolotlInputs,
     check_axolotl_config,
     check_installed_plugins,
+    compile_resume_config,
     same_digest,
 )
 
@@ -104,7 +105,9 @@ __all__ = [
     "AxolotlRunError",
     "EngineRunReceipt",
     "PublishedFiles",
+    "check_preflight_report",
     "child_environment",
+    "resume_axolotl_run",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
     "verify_run_outputs",
@@ -114,6 +117,8 @@ STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
 ENTRY_MODULE: Final = "axolotl.cli.train"
 LOAD_CHECK: Final = Path(__file__).resolve().with_name("load_check.py")
+PREFLIGHT: Final = Path(__file__).resolve().with_name("preflight_step.py")
+IGNORE_INDEX: Final = -100
 LOAD_CHECK_SECONDS: Final = 600
 MAX_OPEN_FILES: Final = 4096
 
@@ -132,6 +137,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
+    "preflight_failed",
     "prepared_cache_present",
     "resume_incompatible",
     "time_limit_exceeded",
@@ -195,6 +201,10 @@ class EngineRunReceipt:
     max_logit_delta: float
     publication_path: Path
     publication_sha256: str
+    publication_generation: int
+    preflight_loss: float
+    adapter_gradient_norms: Mapping[str, float]
+    resumed_from_step: int | None
 
 
 # -- the child's environment ---------------------------------------------------------------------
@@ -392,6 +402,129 @@ def _load_back(
     return delta
 
 
+# -- the in-trainer preflight (FTF-R003-P3) ------------------------------------------------------
+
+
+def _rows(path: Path) -> list[str]:
+    """The compiled split's rows as canonical `[input_ids, labels]` strings, sorted."""
+    rows = []
+    for line in path.read_text("ascii").splitlines():
+        row = json.loads(line)
+        rows.append(json.dumps([row["input_ids"], row["labels"]], separators=(",", ":")))
+    return sorted(rows)
+
+
+def _preflight_refused(reason: str) -> AxolotlRunError:
+    return _fail("preflight_failed", reason)
+
+
+def _check_batch(batch: object, known: frozenset[str]) -> None:
+    if type(batch) is not dict:
+        raise _preflight_refused("trainer_batch_missing")
+    columns: list[list[Any]] = []
+    for key in ("input_ids", "labels", "attention_mask"):
+        column = batch.get(key)
+        if type(column) is not list:
+            raise _preflight_refused("trainer_batch_malformed")
+        columns.append(column)
+    if len({len(column) for column in columns}) != 1 or not columns[0]:
+        raise _preflight_refused("trainer_batch_malformed")
+    for ids, labels, mask in zip(*columns, strict=True):
+        length = sum(mask)
+        row = json.dumps([ids[:length], labels[:length]], separators=(",", ":"))
+        if row not in known or set(labels[length:]) - {IGNORE_INDEX}:
+            raise _preflight_refused("trainer_batch_is_not_the_compiled_rows")
+
+
+def check_preflight_report(
+    report: object, compiled_rows: Sequence[str]
+) -> tuple[float, dict[str, float]]:
+    """Judges the preflight child's report (`preflight_step.py`): the trainer's dataset rows are
+    exactly the compiled rows (FTF-0707 tensors, -100 exactly where the assistant mask is 0),
+    every row keeps a supervised token, the first collated batch is made of those rows with no
+    label on padding, the loss is finite, every LoRA weight trains with a finite gradient (every
+    `lora_B` one non-zero; `lora_A` is exactly zero on the first step because `lora_B` starts at
+    zero) and no base parameter trains or gets a gradient. Returns the loss and the adapter
+    gradient norms; anything else is `preflight_failed`."""
+    if type(report) is not dict:
+        raise _preflight_refused("preflight_report_missing")
+    rows = report.get("train_rows")
+    if type(rows) is not list or not rows:
+        raise _preflight_refused("trainer_has_no_rows")
+    trainer_rows = sorted(json.dumps(row, separators=(",", ":")) for row in rows)
+    if trainer_rows != list(compiled_rows):
+        raise _preflight_refused("trainer_rows_differ_from_compiled_rows")
+    for _ids, labels in rows:
+        if not set(labels) - {IGNORE_INDEX}:
+            raise _preflight_refused("trainer_row_has_no_supervised_token")
+    _check_batch(report.get("batch"), frozenset(trainer_rows))
+    loss = report.get("loss")
+    if type(loss) is not float or not math.isfinite(loss):
+        raise _preflight_refused("preflight_loss_not_finite")
+    parameters = report.get("parameters")
+    if type(parameters) is not dict:
+        raise _preflight_refused("preflight_parameters_missing")
+    gradients: dict[str, float] = {}
+    for name, facts in sorted(parameters.items()):
+        if type(facts) is not dict:
+            raise _preflight_refused("preflight_parameters_missing")
+        norm = facts.get("grad_norm")
+        trains = facts.get("requires_grad") is True
+        if ".lora_A." not in name and ".lora_B." not in name:
+            if trains or norm is not None:
+                raise _preflight_refused("base_parameter_is_trained")
+            continue
+        if not trains or type(norm) is not float or not math.isfinite(norm):
+            raise _preflight_refused("adapter_parameter_without_finite_gradient")
+        if ".lora_B." in name and norm <= 0.0:
+            raise _preflight_refused("adapter_gradient_is_zero")
+        gradients[name] = norm
+    if not gradients:
+        raise _preflight_refused("no_adapter_parameter")
+    return loss, gradients
+
+
+def _preflight(
+    *,
+    interpreter: str,
+    compiled: CompiledAxolotlInputs,
+    environment: Mapping[str, str],
+    run_directory: Path,
+    job_directory: Path,
+    seconds: float,
+) -> tuple[float, dict[str, float]]:
+    """Runs `preflight_step.py` (same environment, same process-group supervision) on the
+    compiled config, with its output and prepared-dataset cache in a scratch directory removed
+    afterwards, and judges its report."""
+    scratch = job_directory / "preflight"
+    shutil.rmtree(scratch, ignore_errors=True)
+    report_path = run_directory / "preflight.log"
+    # A fresh report per preflight: an earlier verdict must never be read as this one's.
+    report_path.unlink(missing_ok=True)
+    argv = [interpreter, "-I", str(PREFLIGHT), str(compiled.config_path), str(scratch)]
+    try:
+        code, _seconds = _run_child(
+            argv,
+            environment=environment,
+            cwd=run_directory / "cwd",
+            log_path=report_path,
+            seconds=seconds,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if code != 0:
+        raise _preflight_refused("preflight_child_failed")
+    report: object = None
+    for line in reversed(report_path.read_text("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                report = None
+            break
+    return check_preflight_report(report, _rows(compiled.datasets[0].path))
+
+
 def trusted_resume_checkpoint(
     job_directory: Path, checkpoint: Path, training_config_sha256: str
 ) -> Path:
@@ -547,13 +680,31 @@ def _launch_and_publish(
     wall_clock_seconds: float,
     lock_sha256: str,
 ) -> EngineRunReceipt:
+    deadline = time.monotonic() + wall_clock_seconds
+    # Before the trainer: the trainer's own tensors and gradients (nothing is launched or
+    # quarantined when they are refused).
+    preflight_loss, gradients = _preflight(
+        interpreter=interpreter,
+        compiled=compiled,
+        environment=environment,
+        run_directory=run_directory,
+        job_directory=job_directory,
+        seconds=wall_clock_seconds,
+    )
+    resumed_from: int | None = None
+    generation = 1
+    if "resume_from_checkpoint" in config:
+        # `_check_inputs` already trusted this checkpoint and the publication naming it.
+        resumed_from = int(Path(config["resume_from_checkpoint"]).name.split("-")[1])
+        previous = json.loads((job_directory / "publication.json").read_text("ascii"))
+        generation = int(previous["generation"]) + 1
     try:
         code, seconds = _run_child(
             argv,
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=run_directory / "axolotl.log",
-            seconds=wall_clock_seconds,
+            seconds=max(deadline - time.monotonic(), 0.0),
         )
         if code < 0:
             raise _fail("child_killed", "trainer_was_killed_by_a_signal")
@@ -580,7 +731,8 @@ def _launch_and_publish(
     artifact = _publish(output_directory, None)
     published = tuple(_publish(path, n) for n, path in checkpoints)
     document = {
-        "generation": 1,
+        "generation": generation,
+        "resumed_from_step": resumed_from,
         "training_config_sha256": compiled.training_config_sha256,
         "config_sha256": compiled.config_sha256,
         "component_lock_sha256": lock_sha256,
@@ -614,4 +766,37 @@ def _launch_and_publish(
         max_logit_delta=delta,
         publication_path=publication,
         publication_sha256=hashlib.sha256(body).hexdigest(),
+        publication_generation=generation,
+        preflight_loss=preflight_loss,
+        adapter_gradient_norms=MappingProxyType(gradients),
+        resumed_from_step=resumed_from,
+    )
+
+
+def resume_axolotl_run(
+    compiled: CompiledAxolotlInputs,
+    *,
+    job_directory: Path,
+    step: int,
+    device: str,
+    wall_clock_seconds: float,
+    interpreter: str = sys.executable,
+    lock_path: Path | None = None,
+) -> EngineRunReceipt:
+    """Resumes a compiled job from its own published `checkpoint-<step>` (Section 17: exact resume
+    under the same locked configuration): the checkpoint is trusted first
+    (`trusted_resume_checkpoint`), then the same config plus `resume_from_checkpoint` is compiled
+    and validated by the installed release, then supervised like any run (where the checkpoint
+    is trusted again immediately before launch). The trainer restores the adapter, optimizer,
+    scheduler and RNG state from the checkpoint; the publication's generation advances."""
+    checkpoint = job_directory / "output" / f"checkpoint-{step}"
+    trusted_resume_checkpoint(job_directory, checkpoint, compiled.training_config_sha256)
+    resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
+    return supervise_axolotl_run(
+        resumed,
+        job_directory=job_directory,
+        device=device,
+        wall_clock_seconds=wall_clock_seconds,
+        interpreter=interpreter,
+        lock_path=lock_path,
     )
