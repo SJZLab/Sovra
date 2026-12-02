@@ -332,6 +332,7 @@ CASES: list[tuple[str, Any, object, bool]] = [
     ("an unknown profile", _boundary(source=[EP]), "custom", True),
     ("an upper-case profile name", None, "STANDARD", True),
     ("a padded profile name", None, " standard", True),
+    ("an upper-case profile name, host declared", _boundary(source=[EP]), "STANDARD", True),
     ("a profile that is not a string", _boundary(source=[EP]), 1, True),
     ("standard, a configured boundary that does not load", "broken", "standard", True),
 ]
@@ -881,6 +882,7 @@ def test_hugging_face_contracts() -> None:
         ("private_s3", digest.BaseModelDigestResolutionError),
         ("HUGGINGFACE", digest.UnsupportedSourceTypeError),
         ("PRIVATE_S3", digest.UnsupportedSourceTypeError),
+        ("LOCAL_FILESYSTEM", digest.UnsupportedSourceTypeError),
     ):
         artifact = _hf_artifact()
         artifact.source_type = source_type
@@ -931,6 +933,24 @@ def test_github_contracts() -> None:
             f"an unreachable GitHub is the module's own connection error ({out!r})",
             type(out) is token_mod.GitHubConnectionError and "could not reach GitHub" in str(out),
         )
+
+    fetch, _sent = _scripted({"/repos/": _reply({"full_name": "o/r", "default_branch": ""})})
+    out = _outcome(
+        partial(
+            token_mod.validate_github_repository_access,
+            "o/r",
+            access_mode="read_only",
+            token="ghs_test",
+            fetch=fetch,
+            security_profile="standard",
+            **GH,
+        )
+    )
+    check(
+        "FTF-H027-P4C-C-GITHUB_ACCESS",
+        f"a repository answer with an empty default branch is refused ({out!r})",
+        type(out) is token_mod.GitHubConnectionError and "default_branch" in str(out),
+    )
 
     cid = "FTF-H027-P4C-C-GITHUB_COMMIT"
     for label, body, expected, message in (
