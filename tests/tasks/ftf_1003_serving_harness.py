@@ -30,6 +30,10 @@ if __name__ == "__main__":
     options = {}
     if "FTF1003_ENGINE_COMMAND" in os.environ:
         options["engine_command"] = json.loads(os.environ["FTF1003_ENGINE_COMMAND"])
+    if os.environ.get("FTF1003_NO_ENGINE_IDENTITY") == "1":
+        # a host without the pinned engine environment (a developer box): the identity check is
+        # skipped HERE only; CI installs the engine environment and runs the real check
+        options["validate"] = lambda compiled: None
     host = t5.Host()
     run_dir = os.path.realpath(os.environ.get("SOVRA_SERVING_RUN_DIR", "/work"))
     host.work_dirs.add(run_dir)
