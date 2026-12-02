@@ -11290,15 +11290,27 @@ FTF-1004A:
   proving_symbol: ''
   proving_test: ''
 FTF-1005:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Serving health checks
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003.
+    workers/deploy/adapters/vllm_adapter/serving_health_checks.py: ServingHealthChecks, the default
+    probe of ServingController (live caller). Liveness (the pinned release's own native /health,
+    taken from NATIVE_HEALTH_PATHS keyed by the exact pinned version; an unrecorded version is
+    refused at construction; a front that answers 200 for an absent route is not live) is separate
+    from readiness (unauthenticated /v1/models refused, exactly the served model listed, one bounded
+    uncached chat completion whose answer names the served model with an assistant choice, a finish
+    reason and non-zero prompt and completion token usage, no cached prompt tokens). Reports are
+    content-free with per-step timings. The real pinned engine's /health and inference answers on a
+    GPU are proven against a simulated engine and owed on real hardware (the Control plane records
+    the gpu-owed row at certification). LoraEngineProbe (FTF-1004) keeps its own /health literal;
+    it is not routed through NATIVE_HEALTH_PATHS in this slice.
+  proof_state: L1-PROVEN
+  proving_symbol: ServingHealthChecks
+  proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
   certification_state: NONE
   criticality: MUST

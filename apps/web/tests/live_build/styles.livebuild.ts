@@ -34,6 +34,9 @@ import {
 } from "../support/ftf_0520_fixtures";
 
 const WEB = resolve(__dirname, "../..");
+// FTF-0501-F1: long unbroken data the upload screen must wrap, not widen the page with.
+const LONG_CODE = `unrecognised_${"x".repeat(100)}_${"y".repeat(60)}`;
+const LONG_FILE = `${"z".repeat(160)}.jsonl`;
 const NEXT_BIN = resolve(WEB, "node_modules/next/dist/bin/next");
 
 const TOKENS = {
@@ -79,6 +82,13 @@ beforeAll(async () => {
     [ITEMS(QUEUE)]: [200, { items: [item(ITEM_A, 1)], next_after_position: null }],
     [MY_ROLE]: [200, { role: "organization_admin" }],
   };
+  // FTF-0501-F1: creating an upload session is refused with a long, unknown, unbroken code.
+  const postRoutes: Record<string, [number, unknown]> = {
+    [`/api/v1/organizations/${ORG}/projects/${PROJECT}/upload-sessions`]: [
+      422,
+      { detail: LONG_CODE },
+    ],
+  };
   api = createServer((req, res) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
@@ -90,7 +100,7 @@ beforeAll(async () => {
       res.writeHead(204).end();
       return;
     }
-    const hit = req.method === "GET" ? routes[req.url ?? ""] : undefined;
+    const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
@@ -345,10 +355,8 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
     ...rows,
   ].join("\n");
   if (process.env.SOVRA_AXE_TABLE) writeFileSync(process.env.SOVRA_AXE_TABLE, table);
-  // Owned elsewhere, not fixed here: dataset-upload's unlabelled file input (axe `label`) is
-  // FTF-0501-F1, which adds its own real-build pin. Nothing else may remain.
-  const owned = (f: string) => /^dataset-upload (en|ar) (light|dark): label input$/.test(f);
-  expect(all.filter((f) => !owned(f))).toEqual([]);
+  // FTF-0501-F1: dataset-upload's unlabelled file input is fixed; nothing may remain anywhere.
+  expect(all).toEqual([]);
 }, 600_000);
 
 async function size(page: Page, selector: string) {
@@ -415,3 +423,95 @@ test("(6) confirm dialogs: the danger Sync confirm differs from Cancel and from 
     await page.context().close();
   }
 });
+
+test("FTF-0501-F1 dataset-upload on the real build: the file input is named, axe-clean and fits 390 and 320 px, en and ar, light and dark", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const scheme of ["light", "dark"] as const) {
+      for (const width of [1280, 390, 320]) {
+        const context = await browser.newContext({
+          colorScheme: scheme,
+          viewport: { width, height: 900 },
+        });
+        const page = await context.newPage();
+        await page.goto(
+          `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}&lang=${locale}`,
+          { waitUntil: "networkidle" },
+        );
+        const where = `${locale} ${scheme} ${width}px`;
+        const name = await page
+          .getByTestId("upload-file-input")
+          .evaluate((el) => (el as HTMLInputElement).labels?.[0]?.textContent?.trim() ?? "");
+        expect(name, where).toBe(locale === "ar" ? "الملف" : "File");
+        expect(await page.evaluate(() => document.documentElement.lang), where).toBe(locale);
+        expect(await axeOn(page), where).toEqual([]);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${where} horizontal overflow`).toBeLessThanOrEqual(0);
+        await context.close();
+      }
+    }
+  }
+}, 300_000);
+
+test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file name, unknown-code alert) never scrolls sideways at 390/320 px or 200 % zoom, en and ar", async () => {
+  const upload = (locale: string) =>
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}&lang=${locale}`;
+  const draftKey = `sovra.ftf0501.upload-draft.${ORG}.${PROJECT}.${QUEUE}`;
+  const draft = JSON.stringify({
+    organizationId: ORG,
+    projectId: PROJECT,
+    datasetSourceConnectionId: QUEUE,
+    uploadSessionId: "44444444-4444-4444-4444-444444444444",
+    purpose: "training",
+    declaredSizeBytes: 5,
+    declaredSha256: "a".repeat(64),
+    declaredContentType: "application/json",
+    fileName: LONG_FILE,
+  });
+  for (const locale of ["en", "ar"] as const) {
+    for (const [width, zoom] of [
+      [390, 1],
+      [320, 1],
+      [640, 2],
+    ] as const) {
+      const where = `${locale} ${width}px x${zoom}`;
+      const sideways = (page: Page) =>
+        page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+      const zoomIn = (page: Page) =>
+        zoom === 1
+          ? Promise.resolve()
+          : page.evaluate((z) => {
+              (document.body.style as unknown as { zoom: string }).zoom = String(z);
+            }, zoom);
+      // The resume banner names the draft's file.
+      let context = await browser.newContext({ viewport: { width, height: 900 } });
+      let page = await context.newPage();
+      await page.addInitScript(([k, v]) => window.localStorage.setItem(k!, v!), [draftKey, draft]);
+      await page.goto(upload(locale), { waitUntil: "networkidle" });
+      await page.waitForSelector('[data-testid="upload-resume-banner"]');
+      await zoomIn(page);
+      expect(await page.getByTestId("upload-resume-text").innerText(), where).toContain(LONG_FILE);
+      expect(await sideways(page), `${where} resume banner`).toBeLessThanOrEqual(0);
+      await context.close();
+      // Creating the session is refused with an unknown code: the alert shows it.
+      context = await browser.newContext({ viewport: { width, height: 900 } });
+      page = await context.newPage();
+      await page.goto(upload(locale), { waitUntil: "networkidle" });
+      await zoomIn(page);
+      await page.getByTestId("upload-file-input").setInputFiles({
+        name: "data.jsonl",
+        mimeType: "application/jsonl",
+        buffer: Buffer.from('{"a":1}\n'),
+      });
+      await page.getByTestId("upload-start-button").click();
+      await page.waitForSelector('[data-testid="upload-error-text"]');
+      if (locale === "ar")
+        expect(await page.getByTestId("upload-error-text").innerText(), where).toContain(LONG_CODE);
+      expect(await sideways(page), `${where} unknown-code alert`).toBeLessThanOrEqual(0);
+      await context.close();
+    }
+  }
+}, 300_000);
