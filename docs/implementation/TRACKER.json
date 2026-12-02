@@ -1127,9 +1127,11 @@
       "blockers": []
     },
     "FTF-0705": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "5e8e57a476d624e92495b217d23a649f14b77933"
+      ],
       "independent_review": null,
       "blockers": []
     },
