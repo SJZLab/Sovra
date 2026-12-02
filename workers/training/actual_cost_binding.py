@@ -218,10 +218,10 @@ def _identity(request: CostRequest, result: ActualCost) -> dict[str, object]:
     life = request.lifetime
     return {
         "lifetime": [life.started_at, life.ended_at, life.termination_verified],
+        # The meter reading's and the invoice's own identity (as_of, invoice id); everything else
+        # a record says (amounts, minimum, pending charge) is already in the result.
         "meter": request.meter,
         "invoice": request.invoice,
-        "committed_minimum": request.committed_minimum,
-        "pending_charges_open": request.pending_charges_open,
         "result": result.to_dict(),
     }
 
@@ -278,11 +278,14 @@ def record_actual_cost(
         return RecordedCost(seq=row.seq, appended=appended, record_key=key)
 
 
+_STORE_CODES = ("lease_not_found", "cost_binding_mismatch", "cost_profile_required")
+
+
 def _store_code(refusal: str) -> str:
     """The code of a `ValueError` this module raised for a stored-fact refusal."""
-    for code in ("lease_not_found", "cost_binding_mismatch", "cost_profile_required"):
-        if code in refusal:
-            return code
+    found = [code for code in _STORE_CODES if code in refusal]
+    if found:
+        return found[0]
     return "lease_not_found" if "lease refused" in refusal else "cost_store_unavailable"
 
 

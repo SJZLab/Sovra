@@ -348,6 +348,7 @@ class PgLikeSession(Session):
         super().__init__(*args, **kwargs)
         self.rivals: list[Any] = []
         self.fail_with: str | None = None
+        self.fail_class: Any = IntegrityError
         self.savepoints = 0
 
     def begin_nested(self):
@@ -359,7 +360,7 @@ class PgLikeSession(Session):
     def flush(self, objects=None):
         if self.fail_with is not None and self.new:
             message, self.fail_with = self.fail_with, None
-            raise IntegrityError("INSERT", {}, PgOrig(message))
+            raise self.fail_class("INSERT", {}, PgOrig(message))
         return super().flush(objects)
 
 
@@ -441,6 +442,60 @@ def entry_kwargs(binding_row, key: str = "ab" * 32, **over) -> dict[str, Any]:
 
 
 def part_c_store() -> None:
+    from sqlalchemy.exc import DataError
+
+    # a non-integrity database error: the migration's code still maps; anything else propagates
+    with world() as (s, ctx, state):
+        s.fail_class, s.fail_with = DataError, "cost_binding_lease_not_found"
+        check(
+            "C25",
+            "binding: a non-integrity database error carrying the migration's code maps to it",
+            code_of(lambda: bind(s, ctx)) == "lease_not_found",
+        )
+        s.fail_class, s.fail_with = DataError, "some data problem"
+        got = code_of(lambda: bind(s, ctx))
+        check(
+            "C26",
+            f"binding: another database error propagates ({got})",
+            (got or "").startswith("DataError"),
+        )
+        row = bind(s, ctx)
+        s.fail_class, s.fail_with = DataError, "cost_ledger_lease_settled"
+        check(
+            "C27",
+            "append: a non-integrity database error carrying the migration's code maps to it",
+            code_of(lambda: store.append_cost_entry(s, ctx, row, **entry_kwargs(row)))
+            == "cost_ledger_lease_settled",
+        )
+        s.fail_class, s.fail_with = DataError, "some data problem"
+        got = code_of(lambda: store.append_cost_entry(s, ctx, row, **entry_kwargs(row)))
+        check(
+            "C28",
+            f"append: another database error propagates ({got})",
+            (got or "").startswith("DataError"),
+        )
+    for bad in (" lease_not_found", "LEASE_NOT_FOUND", "lease_not_found "):
+        try:
+            store.CostLedgerError(bad)
+            tolerated = True
+        except ValueError:
+            tolerated = False
+        check("C29", f"an error code is exact, {bad!r} is refused", not tolerated)
+    with world() as (s, ctx, state):
+        for bad in (" local_nvidia", "LOCAL_NVIDIA", "local_nvidia "):
+            check(
+                "C30",
+                f"a provider is exact, {bad!r} is invalid_request",
+                code_of(lambda bad=bad: bind(s, ctx, provider=bad)) == "invalid_request",
+            )
+        bind(s, ctx)
+        check(
+            "C31",
+            "a stored provider and job id are compared exactly (no case or whitespace tolerance)",
+            code_of(lambda: bind(s, ctx, job_id="JOB-1")) == "cost_binding_mismatch"
+            and code_of(lambda: bind(s, ctx, provider="byoc_kubernetes"))
+            == "cost_binding_mismatch",
+        )
     with world() as (s, ctx, state):
         first = bind(s, ctx)
         check(
@@ -870,6 +925,19 @@ def part_d_binding() -> None:
                 f"{tag} is refused cost_binding_mismatch",
                 refusal(**over) == "cost ledger refused: cost_binding_mismatch",
             )
+        state["binding"].provider = "byoc_kubernetes"
+        check(
+            "D6b",
+            "a bound provider is compared exactly",
+            refusal(provider="BYOC_KUBERNETES") == "provider is not a shipped compute provider"
+            and refusal(provider="byoc_kubernetes ") != "",
+        )
+        state["binding"].provider = "local_nvidia"
+        check(
+            "D6c",
+            "a bound job id is compared exactly (no case folding)",
+            refusal(job_id="JOB-1") == "cost ledger refused: cost_binding_mismatch",
+        )
         check(
             "D7",
             "a caller that does not name the project is not refused for it",
@@ -920,6 +988,17 @@ def part_d_binding() -> None:
         ("cancellation", {"cancelled": True}),
     ):
         check("D9", f"the key moves with {tag}", key_for(**over) != base)
+    later = ac.ProviderMeter(D("1"), "USD", T0 + timedelta(hours=3))
+    check(
+        "D9b",
+        "the same amount read at another time is another meter record, so another key",
+        key_for(meter=meter) != key_for(meter=later),
+    )
+    check(
+        "D9c",
+        "the same amount under another invoice id is another record, so another key",
+        key_for(invoice=inv) != key_for(invoice=ac.ProviderInvoice("inv-7", D("2"), "USD", False)),
+    )
     first = key_for(meter=meter, invoice=inv)
     check(
         "D10",
@@ -1056,6 +1135,12 @@ def part_d_binding() -> None:
         ) = saved_store
 
     # the reader port: store refusals keep their codes, nothing is written
+    check(
+        "D16b",
+        "a refusal is matched exactly (no case folding)",
+        binding._store_code("LEASE_NOT_FOUND") == "cost_store_unavailable"
+        and binding._store_code("COST_BINDING_MISMATCH") == "cost_store_unavailable",
+    )
     for message, code in (
         ("lease refused: lease_not_found", "lease_not_found"),
         ("cost ledger refused: cost_binding_mismatch", "cost_binding_mismatch"),
