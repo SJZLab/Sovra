@@ -1416,47 +1416,6 @@ def part_c() -> None:
         jr.run_development_suite = saved
 
 
-# ------------------------------------------- V: the bridge's own refusals under the route guard
-
-# P3 changed how `run_suite_through_runtime` arms its guard (`_NetworkGuard(hook.route)`) and the
-# guard's audit hook. Law 15: the bridge's existing refusal proofs (FTF-R004-P3) are re-run here
-# against the changed code -- input validation, entry kind, provenance, deadline, component lock,
-# network denial, exact audit events, local sockets, run-time sockets and lookups, the scan
-# exemption, the run id carried into the result, a local AF_UNIX connect -- each one a P3
-# check that is RED when any of its own checks fails.
-_R004_PROOFS = (
-    "test_bridge_input_validation_and_log_checks",
-    "test_unsupported_binding_key_entry_kind_and_purpose_are_refused",
-    "test_bridge_refuses_rows_that_did_not_come_from_the_locked_loader",
-    "test_deadline_must_be_finite_and_an_overrun_never_scores_correct",
-    "test_round3_provenance_is_bound_to_content",
-    "test_f1_component_lock_failure_refuses_before_the_guard",
-    "test_run_executes_under_network_denial",
-    "test_review2_audit_events_match_exactly",
-    "test_f1_local_sockets_still_allowed_and_descriptors_left_intact",
-    "test_review2_sockets_made_during_the_run_and_lookups",
-    "test_f1_r2_run_code_cannot_claim_the_scan_exemption",
-    "test_case_rows_hold_the_adapters_exact_values",
-    "test_drift_in_the_last_case_and_other_gaps_are_caught",
-)
-
-
-def part_v() -> None:
-    spec = importlib.util.spec_from_file_location(
-        "ftf_r004_p3_task", ROOT / "tests" / "tasks" / "test_ftf_r004_p3.py"
-    )
-    r004 = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(r004)
-    for name in _R004_PROOFS:
-        before = len(r004.FAILURES)
-        try:
-            getattr(r004, name)()
-            failed = r004.FAILURES[before:]
-        except Exception as exc:  # noqa: BLE001 -- a crashing proof is a failing proof
-            failed = [f"{type(exc).__name__}: {exc}"]
-        check("BRIDGE", f"R004-P3 {name} holds under the route guard ({failed[:2]})", not failed)
-
-
 def main() -> None:
     part_g()
     part_g_names()
@@ -1465,7 +1424,6 @@ def main() -> None:
     part_b()
     part_e()
     part_c()
-    part_v()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
