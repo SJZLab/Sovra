@@ -32,6 +32,15 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
+`compute-cost` is the worker-entry stand-in for either provider's Section 18 `get_cost`
+(FTF-0807-P1; the provider methods come with the ledger slice): it reads the lease's own
+acquisition and release, the FTF-0808 reconciliation record of the same key (termination counts as
+verified only when it is `CLEARED`) and the dated cost profile from the database
+(`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
+committed minimum from `--facts` (an optional JSON file of decimal strings), and prints the typed
+`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. Nothing is written:
+persisting to the cost ledger is a later slice. Exit 0 for a cost, 3 for BLOCKED, 2 for usage.
+
 FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
 database path as the device lease; `apps/api` is put on the path for these commands only):
 
@@ -44,6 +53,10 @@ database path as the device lease; `apps/api` is put on the path for these comma
   frozen manifest). Object store: the `SOVRA_STORAGE_S3_*` variables plus `--artifact-bucket` and
   `--tenant-key-prefix`. Exit 0 when recorded, 3 when refused (`{"status": "REFUSED", "code"}`),
   2 for a usage error.
+- `preflight-calibration` (FTF-0703-P2) validates this machine, verifies the experiment's base
+  artifact, runs one real timed preflight of the stored config on `--device-index` and records the
+  measured tokens per second (`preflight_calibration_recording`). Exit 0 when recorded, 3 for a
+  typed refusal (BLOCKED_EXTERNAL when there is no NVIDIA GPU), 2 for a usage error.
 
 `provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
 Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
@@ -93,6 +106,7 @@ from typing import Any
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
 from workers.training import verified_termination as vt
+from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -171,6 +185,24 @@ def _parser() -> argparse.ArgumentParser:
         record.add_argument(flag, required=True)
     record.add_argument("--work-dir", default=None)
     record.set_defaults(handler=_record_auto_inputs)
+    calibrate = commands.add_parser(
+        "preflight-calibration",
+        help="measure and record a real preflight of one stored experiment on one GPU",
+    )
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--experiment-id",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        calibrate.add_argument(flag, required=True)
+    calibrate.add_argument("--device-index", type=int, required=True)
+    calibrate.add_argument("--min-gpu-vram-gb", type=int, required=True)
+    calibrate.add_argument("--min-free-storage-gb", type=int, required=True)
+    calibrate.add_argument("--work-dir", default=None)
+    calibrate.add_argument("--allow-development-host", action="store_true")
+    calibrate.set_defaults(handler=_preflight_calibration)
     inventory = commands.add_parser(
         "compute-inventory", help="the local_nvidia provider's real GPU inventory"
     )
@@ -229,6 +261,23 @@ def _parser() -> argparse.ArgumentParser:
     estimate.add_argument("--allow-development-host", action="store_true")
     estimate.add_argument("--declared-facts", default=None)
     estimate.set_defaults(handler=_compute_estimate)
+
+    cost = commands.add_parser(
+        "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
+    )
+    cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--job-id",
+        "--lease-id",
+        "--cost-profile-id",
+    ):
+        cost.add_argument(flag, required=True)
+    cost.add_argument("--gpu-count", type=int, default=1)
+    cost.add_argument("--cancelled", action="store_true")
+    cost.add_argument("--facts", default=None)
+    cost.set_defaults(handler=_compute_cost)
 
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
@@ -663,6 +712,63 @@ def _record_auto_inputs(
     return EXIT_SUPPORTED
 
 
+def _preflight_calibration(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """FTF-0703-P2: exit 0 when a measurement was recorded, 3 for a typed refusal (BLOCKED, with
+    BLOCKED_EXTERNAL when this machine has no NVIDIA GPU), 2 for a usage error."""
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.preflight_calibration import MeasuredCalibration
+    from workers.training.preflight_calibration_recording import run_preflight_calibration
+
+    try:
+        organization_id = _canonical_id(args.organization_id, "organization id")
+        ids = {
+            name: _canonical_id(getattr(args, name), name)
+            for name in ("project_id", "experiment_id")
+        }
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must exist")
+        worker_id = environ.get(recording.WORKER_ID_ENV, "")
+        if not worker_id:
+            raise ValueError(f"{recording.WORKER_ID_ENV} is required to record a calibration")
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        factory = recording.session_factory_from_environment(environ)
+        store = probe_from_environment(environ)
+
+        def requirements_for(compute_dtype: str) -> EnvironmentRequirements:
+            return EnvironmentRequirements(
+                min_gpu_vram_gb=args.min_gpu_vram_gb,
+                require_bf16=_REQUIRES_BF16[compute_dtype],
+                storage_path=work_dir,
+                min_free_storage_bytes=args.min_free_storage_gb * GIB,
+                object_store=store,
+                allow_development_host=args.allow_development_host,
+            )
+
+        requirements_for(next(iter(_REQUIRES_BF16)))  # every argument checked before any work
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    run = run_preflight_calibration(
+        factory,
+        organization_id,
+        project_id=ids["project_id"],
+        experiment_id=ids["experiment_id"],
+        device_index=args.device_index,
+        requirements_for=requirements_for,
+        connection=connection,
+        work_dir=Path(work_dir),
+        worker_id=worker_id,
+        request_id=f"preflight-calibration-{uuid.uuid4()}",
+        host=host,
+    )
+    print(json.dumps(run.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(run.result, MeasuredCalibration) else EXIT_BLOCKED
+
+
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
     request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
     return asyncio.run(provider.provision(request))
@@ -1020,6 +1126,71 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
 
     factory = session_factory_from_environment(environ)
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
+
+
+_COST_INVOICED = {"local_nvidia": False, "byoc_kubernetes": True}
+
+
+def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import load_cost_inputs
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
+
+
+def _compute_cost(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+) -> int:
+    del host
+    try:
+        # Only a provider that bills through an invoice settles on a final one.
+        invoice_required = _COST_INVOICED.get(args.provider)
+        if invoice_required is None:
+            raise ValueError("provider is not a shipped compute provider")
+        organization_id = _canonical_uuid(args.organization_id)
+        ids = {
+            "provider": args.provider,
+            "job_id": args.job_id,
+            "lease_id": _canonical_uuid(args.lease_id),
+            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+        }
+        _canonical_uuid(args.project_id)
+        facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+        from workers.training.actual_cost_binding import parse_declared_facts
+
+        facts = parse_declared_facts(facts_text)
+        stored = _cost_inputs_loader(environ)(organization_id, **ids)
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = reconcile_actual_cost(
+        CostRequest(
+            organization_id=str(organization_id),
+            project_id=args.project_id,
+            job_id=args.job_id,
+            lease_id=str(ids["lease_id"]),
+            provider=args.provider,
+            invoice_required=invoice_required,
+            lifetime=stored.lifetime,
+            as_of=datetime.now(UTC),
+            gpu_count=args.gpu_count,
+            rate_profile=stored.rate_profile,
+            meter=facts.meter,
+            invoice=facts.invoice,
+            committed_minimum=facts.committed_minimum,
+            pending_charges_open=stored.pending_charges_open,
+            cancelled=args.cancelled,
+            estimate=facts.estimate,
+        )
+    )
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
 
 
 def _compute_estimate(
