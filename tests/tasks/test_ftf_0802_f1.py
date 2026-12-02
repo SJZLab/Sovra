@@ -1190,12 +1190,569 @@ def part_c() -> None:
     )
 
 
+# ---------------------------------------------------------------------------------------------
+# S: the stores, without a database (pinned SQL, validation, refusal mapping)
+# ---------------------------------------------------------------------------------------------
+
+REAP_DUE_SQL = (
+    "SELECT now() >= coalesce(compute_lease_heartbeats.expires_at + make_interval(%(make_interval_1)s, "
+    "%(make_interval_2)s, %(make_interval_3)s, %(make_interval_4)s, %(make_interval_5)s, "
+    "%(make_interval_6)s, compute_lease_heartbeats.interval_seconds), compute_device_leases.acquired_at "
+    "+ make_interval(%(make_interval_7)s, %(make_interval_8)s, %(make_interval_9)s, %(make_interval_10)s, "
+    "%(make_interval_11)s, %(make_interval_12)s, %(make_interval_13)s)) AS anon_1 \nFROM "
+    "compute_device_leases LEFT OUTER JOIN compute_lease_heartbeats ON "
+    "compute_lease_heartbeats.lease_id = compute_device_leases.id \nWHERE "
+    "compute_device_leases.organization_id = %(organization_id_1)s::UUID AND "
+    "compute_device_leases.id = %(id_1)s::UUID"
+)
+TRAINERS_SQL = (
+    "SELECT compute_lease_trainers.lease_id, compute_lease_trainers.organization_id, "
+    "compute_lease_trainers.holder_ref, compute_lease_trainers.fencing_epoch, "
+    "compute_lease_trainers.host_id, compute_lease_trainers.boot_id, compute_lease_trainers.pgid, "
+    "compute_lease_trainers.leader_pid, compute_lease_trainers.leader_start_ticks, "
+    "compute_lease_trainers.recorded_at \nFROM compute_lease_trainers \nWHERE "
+    "compute_lease_trainers.organization_id = %(organization_id_1)s::UUID AND "
+    "compute_lease_trainers.lease_id = %(lease_id_1)s::UUID ORDER BY "
+    "compute_lease_trainers.recorded_at, compute_lease_trainers.leader_pid"
+)
+
+
+class _Rows:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        self.rowcount = 1 if value else 0
+
+    def scalar_one_or_none(self) -> Any:
+        return self.value
+
+    def scalars(self) -> _Rows:
+        return self
+
+    def all(self) -> Any:
+        return self.value
+
+    def first(self) -> Any:
+        return self.value
+
+
+class _Patched:
+    """Swaps a store module's database entry points for recorders for one block."""
+
+    def __init__(self, module: Any, answers: list[Any]) -> None:
+        self.module, self.answers = module, answers
+        self.calls: list[tuple[Any, str, dict[str, Any]]] = []
+        self.audits: list[dict[str, Any]] = []
+
+    def __enter__(self) -> _Patched:
+        from sqlalchemy.dialects import postgresql
+
+        self.saved = (self.module.execute_tenant_scoped, self.module.write_audit_event)
+
+        def execute(session: Any, org: Any, statement: Any) -> Any:
+            compiled = statement.compile(dialect=postgresql.dialect())
+            self.calls.append((org, str(compiled), dict(compiled.params)))
+            return _Rows(self.answers.pop(0))
+
+        self.module.execute_tenant_scoped = execute
+        self.module.write_audit_event = lambda session, **kw: self.audits.append(kw)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.module.execute_tenant_scoped, self.module.write_audit_event = self.saved
+
+
+class _Session:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.added: list[Any] = []
+        self.error = error
+        self.nested = 0
+        self.refreshed: list[Any] = []
+
+    def begin_nested(self) -> Any:
+        import contextlib
+
+        @contextlib.contextmanager
+        def block() -> Any:
+            self.nested += 1
+            yield
+
+        return block()
+
+    def add(self, row: Any) -> None:
+        self.added.append(row)
+
+    def flush(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    def refresh(self, row: Any) -> None:
+        self.refreshed.append(row)
+
+
+def store_code(fn: Any) -> str | None:
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - the stable code is the assertion
+        return getattr(exc, "code", type(exc).__name__)
+    return None
+
+
+def part_s() -> None:
+    from sqlalchemy.exc import DBAPIError
+
+    from app.compute import device_lease_store as dls
+    from app.compute import lease_heartbeat_store as hs
+    from app.compute import lease_trainer_store as ts
+
+    org, lease = uuid.UUID(ORG), uuid.UUID(LEASE)
+    ctx = SimpleNamespace(organization_id=org)
+    actor = dls.DeviceLeaseActor(
+        actor_type="service", actor_id="worker-1", request_id="req-f1-0001"
+    )
+
+    # lease_reap_due: pinned, bound to this organization and lease, grace = expiry + interval
+    settings = hs.HeartbeatSettings(10, 25)
+    for answer, expected in ((True, True), (False, False)):
+        with _Patched(hs, [answer]) as p:
+            due = hs.lease_reap_due(cast(Any, None), ctx, lease, settings=settings)
+        check("S1", f"lease_reap_due returns the database's answer ({answer})", due is expected)
+    sql, params = p.calls[0][1], p.calls[0][2]
+    check(
+        "S1",
+        "lease_reap_due's statement is pinned (row grace, else expiry + grace)",
+        sql == REAP_DUE_SQL,
+    )
+    check(
+        "S1",
+        "...with exactly these parameters (expiry 25 + interval 10, this organization and lease)",
+        params
+        == {
+            **{f"make_interval_{i}": 0 for i in range(1, 13)},
+            "make_interval_13": 35,
+            "organization_id_1": org,
+            "id_1": lease,
+        }
+        and p.calls[0][0] == org,
+    )
+    with _Patched(hs, [None]) as p:
+        missing = store_code(
+            lambda: hs.lease_reap_due(cast(Any, None), ctx, lease, settings=settings)
+        )
+    check(
+        "S1",
+        "a lease that is not this organization's is lease_not_found",
+        missing == "lease_not_found",
+    )
+    with _Patched(hs, []) as p:
+        bad = store_code(
+            lambda: hs.lease_reap_due(cast(Any, None), ctx, cast(Any, LEASE), settings=settings)
+        )
+    check(
+        "S1",
+        "a lease id that is not a UUID is invalid_request, before any query",
+        bad == "invalid_request" and p.calls == [],
+    )
+
+    # lease_trainer_store: validation boundaries
+    def gi(**over: Any) -> Any:
+        values: dict[str, Any] = {"pgid": 4242, "leader_pid": 4242, "leader_start_ticks": 0}
+        values.update(over)
+        return SimpleNamespace(**{**vars(ident()), **values})
+
+    good = gi()
+
+    def rec(session: Any = None, **over: Any) -> Any:
+        args: dict[str, Any] = {
+            "lease_id": lease,
+            "holder_ref": "Holder-1",
+            "fencing_epoch": 1,
+            "identity": good,
+        }
+        args.update(over)
+        return ts.record_trainer(
+            session if session is not None else _Session(),
+            cast(Any, ctx),
+            args.pop("lease_id"),
+            actor=actor,
+            **args,
+        )
+
+    max_pid = ts.MAX_PID
+    for label, over in (
+        ("a lease id that is a string", {"lease_id": LEASE}),
+        ("a holder that is not a str", {"holder_ref": 7}),
+        ("an empty holder", {"holder_ref": ""}),
+        ("a holder of 129 characters", {"holder_ref": "h" * 129}),
+        ("an epoch of 0", {"fencing_epoch": 0}),
+        ("an epoch that is a bool", {"fencing_epoch": True}),
+        ("an epoch that is a float", {"fencing_epoch": 1.0}),
+        ("a host that is not a str", {"identity": gi(host_id=None)}),
+        ("a host that is not 64 hex", {"identity": gi(host_id="A" * 64)}),
+        ("a boot id that is not a str", {"identity": gi(boot_id=None)}),
+        ("a boot id that is not a uuid", {"identity": gi(boot_id="x" * 36)}),
+        ("a pgid of 1", {"identity": gi(pgid=1, leader_pid=1)}),
+        ("a pgid above MAX_PID", {"identity": gi(pgid=max_pid + 1, leader_pid=max_pid + 1)}),
+        ("a pgid that is a bool", {"identity": gi(pgid=True, leader_pid=True)}),
+        ("a leader that is not the group leader", {"identity": gi(pgid=4242, leader_pid=4243)}),
+        ("start ticks that are a str", {"identity": gi(leader_start_ticks="5")}),
+        ("negative start ticks", {"identity": gi(leader_start_ticks=-1)}),
+    ):
+        session = _Session()
+        with _Patched(ts, []) as p:
+            got = store_code(lambda s=session, o=over: rec(s, **o))
+        check(
+            "S2",
+            f"record_trainer refuses {label} as invalid_request, writing nothing",
+            got == "invalid_request" and session.added == [] and p.audits == [],
+        )
+    for label, over in (
+        ("a holder of exactly 128 characters", {"holder_ref": "h" * 128}),
+        (
+            "a pgid of exactly MAX_PID",
+            {
+                "identity": gi(
+                    host_id=HOST,
+                    boot_id=BOOT,
+                    pgid=max_pid,
+                    leader_pid=max_pid,
+                    leader_start_ticks=0,
+                )
+            },
+        ),
+        (
+            "a pgid of 2",
+            {
+                "identity": gi(
+                    host_id=HOST, boot_id=BOOT, pgid=2, leader_pid=2, leader_start_ticks=0
+                )
+            },
+        ),
+    ):
+        with _Patched(ts, []):
+            got = store_code(lambda o=over: rec(**o))
+        check("S2", f"record_trainer accepts {label}", got is None)
+
+    # record_trainer: the row, the savepoint, the audit, the result
+    session = _Session()
+    with _Patched(ts, []) as p:
+        recorded = rec(
+            session,
+            identity=gi(
+                host_id=HOST, boot_id=BOOT, pgid=4242, leader_pid=4242, leader_start_ticks=99
+            ),
+        )
+    row = session.added[0] if session.added else None
+    check(
+        "S3",
+        "record_trainer adds one row inside a savepoint with this organization, holder, epoch and identity",
+        session.nested == 1
+        and len(session.added) == 1
+        and (
+            row.lease_id,
+            row.organization_id,
+            row.holder_ref,
+            row.fencing_epoch,
+            row.host_id,
+            row.boot_id,
+            row.pgid,
+            row.leader_pid,
+            row.leader_start_ticks,
+        )
+        == (lease, org, "Holder-1", 1, HOST, BOOT, 4242, 4242, 99),
+    )
+    check(
+        "S3",
+        "...and returns exactly what it recorded",
+        recorded
+        == ts.RecordedTrainer(
+            lease_id=LEASE,
+            host_id=HOST,
+            boot_id=BOOT,
+            pgid=4242,
+            leader_pid=4242,
+            leader_start_ticks=99,
+        ),
+    )
+    check(
+        "S3",
+        "...and writes one content-free audit event",
+        p.audits
+        == [
+            {
+                "organization_id": org,
+                "actor_type": "service",
+                "actor_id": "worker-1",
+                "action": "compute_lease_trainer.record",
+                "resource_type": "compute_device_lease",
+                "resource_id": LEASE,
+                "request_id": "req-f1-0001",
+                "details": {"fencing_epoch": 1, "pgid": 4242},
+            }
+        ],
+    )
+    for trigger in ("lease_not_found", "lease_not_active", "stale_epoch"):
+        error = DBAPIError("INSERT", {}, Exception(f"lease_trainer_{trigger}\nCONTEXT: PL/pgSQL"))
+        with _Patched(ts, []) as p:
+            got = store_code(lambda e=error: rec(_Session(e)))
+        check(
+            "S3",
+            f"the trigger's lease_trainer_{trigger} is the typed {trigger}, no audit",
+            got == trigger and p.audits == [],
+        )
+    other = DBAPIError("INSERT", {}, Exception("duplicate key value violates unique constraint"))
+    with _Patched(ts, []) as p:
+        try:
+            rec(_Session(other))
+            raised: BaseException | None = None
+        except BaseException as exc:  # noqa: BLE001 - the exception itself is the assertion
+            raised = exc
+    check(
+        "S3",
+        "any other database error propagates unchanged (not a typed refusal)",
+        raised is other and p.audits == [],
+    )
+    check(
+        "S3",
+        "LeaseTrainerError carries its code as its text",
+        str(ts.LeaseTrainerError("stale_epoch")) == "stale_epoch"
+        and ts.LeaseTrainerError("stale_epoch").code == "stale_epoch",
+    )
+
+    # trainers_for: pinned, mapped, typed
+    rows = [
+        ts.LeaseTrainerRow(
+            lease_id=lease,
+            organization_id=org,
+            holder_ref="h",
+            fencing_epoch=1,
+            host_id=HOST,
+            boot_id=BOOT,
+            pgid=pid,
+            leader_pid=pid,
+            leader_start_ticks=pid * 10,
+        )
+        for pid in (300, 400)
+    ]
+    with _Patched(ts, [rows]) as p:
+        found = ts.trainers_for(cast(Any, None), cast(Any, ctx), lease)
+    check(
+        "S4",
+        "trainers_for's statement is pinned (this organization and lease, in record order)",
+        p.calls[0][1] == TRAINERS_SQL
+        and p.calls[0][2] == {"organization_id_1": org, "lease_id_1": lease}
+        and p.calls[0][0] == org,
+    )
+    check(
+        "S4",
+        "...and maps every row to a RecordedTrainer",
+        found
+        == [
+            ts.RecordedTrainer(
+                lease_id=LEASE,
+                host_id=HOST,
+                boot_id=BOOT,
+                pgid=pid,
+                leader_pid=pid,
+                leader_start_ticks=pid * 10,
+            )
+            for pid in (300, 400)
+        ],
+    )
+    with _Patched(ts, []) as p:
+        got = store_code(lambda: ts.trainers_for(cast(Any, None), cast(Any, ctx), cast(Any, LEASE)))
+    check(
+        "S4",
+        "trainers_for refuses a lease id that is not a UUID before any query",
+        got == "invalid_request" and p.calls == [],
+    )
+
+    # _release_lease: the read-back compares the holder exactly (no normalisation)
+    def released(stored: str, given: str, epoch: int = 7, rowcount: int = 1) -> Any:
+        lease_row = SimpleNamespace(id=lease, holder_ref=stored, fencing_epoch=7)
+        update = SimpleNamespace(rowcount=rowcount)
+        with _Patched(dls, []) as p:
+            answers = [update, _Rows(lease_row)]
+            dls.execute_tenant_scoped = lambda s, o, st: answers.pop(0)
+            dls._audit_details = lambda row: {}
+            return store_code(
+                lambda: dls.release_device_lease(
+                    cast(Any, _Session()),
+                    cast(Any, ctx),
+                    actor,
+                    lease,
+                    holder_ref=given,
+                    fencing_epoch=epoch,
+                )
+            ), p.audits
+
+    saved_details = dls._audit_details
+    try:
+        got, audits = released("JOB-1", "JOB-1")
+        check(
+            "S5",
+            "release by the exact holder (mixed case) is a release, audited once",
+            got is None and len(audits) == 1,
+        )
+        got, _ = released("job-1", "JOB-1")
+        check(
+            "S5",
+            "a holder differing only in case is lease_holder_mismatch",
+            got == "lease_holder_mismatch",
+        )
+        got, _ = released(" job-1", "job-1")
+        check(
+            "S5",
+            "a holder differing only in spaces is lease_holder_mismatch",
+            got == "lease_holder_mismatch",
+        )
+        got, _ = released("job-1", "job-1", epoch=8, rowcount=0)
+        check("S5", "the right holder at another epoch is stale_epoch", got == "stale_epoch")
+    finally:
+        dls._audit_details = saved_details
+
+
+# ---------------------------------------------------------------------------------------------
+# M: migration 0058, without a database
+# ---------------------------------------------------------------------------------------------
+
+VERSIONS = ROOT / "apps/api/alembic/versions"
+
+
+class _Ops:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda *args, **kwargs: self.calls.append((name, args))
+
+
+def _load(name: str, alias: str) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(alias, VERSIONS / name)
+    assert spec is not None and spec.loader is not None
+    module: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def part_m() -> None:
+    m58 = _load("0058_lease_fencing_and_trainers.py", "f1_0058")
+    m57 = _load("0057_unbeaten_lease_claims.py", "f1_0057")
+    check(
+        "M1",
+        "0058 revises 0057 (chain 0056 -> 0057 -> 0058)",
+        (m58.revision, m58.down_revision, m57.down_revision)
+        == (
+            "0058_lease_fencing_and_trainers",
+            "0057_unbeaten_lease_claims",
+            "0056_compute_lease_heartbeats",
+        ),
+    )
+    check(
+        "M1",
+        "_previous loads 0057 itself: its guard text is 0057's byte for byte",
+        m58._previous().GUARD_0057 == m57.GUARD_0057 and m58.GUARD_0057 == m57.GUARD_0057,
+    )
+    check(
+        "M1",
+        "the 0058 guard differs from 0057's in exactly the two claim conditions",
+        m58.GUARD_0058
+        == m57.GUARD_0057.replace(
+            "IF now() < OLD.expires_at THEN ",
+            "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN ",
+        ).replace(
+            "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN ",
+            "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) "
+            "+ make_interval(secs => NEW.interval_seconds) THEN ",
+        )
+        and m58.GUARD_0058 != m57.GUARD_0057,
+    )
+    ops = _Ops()
+    m58.op = ops
+    m58.upgrade()
+    up = ops.calls
+    check(
+        "M2",
+        "upgrade: epoch trigger, column grants, trainer table, guard, RLS, then the 0058 guard",
+        [name for name, _ in up]
+        == ["execute"] * 4 + ["create_table", "create_index"] + ["execute"] * 7
+        and up[0][1][0] == m58.EPOCH_SQL
+        and up[2][1][0] == 'REVOKE INSERT ON compute_device_leases FROM "sovra_app"'
+        and up[3][1][0] == m58._COLUMN_GRANT
+        and up[6][1][0] == m58.TRAINER_SQL
+        and up[-1][1][0] == m58.GUARD_0058,
+    )
+    ops = _Ops()
+    m58.op = ops
+    m58.downgrade()
+    check(
+        "M3",
+        "downgrade restores 0057's guard first, then drops everything 0058 added",
+        ops.calls
+        == [
+            ("execute", (m57.GUARD_0057,)),
+            ("execute", ("DROP POLICY IF EXISTS tenant_isolation ON compute_lease_trainers",)),
+            ("execute", ('REVOKE ALL ON compute_lease_trainers FROM "sovra_app"',)),
+            (
+                "execute",
+                ("DROP TRIGGER IF EXISTS compute_lease_trainers_guard ON compute_lease_trainers",),
+            ),
+            ("execute", ("DROP FUNCTION IF EXISTS compute_lease_trainers_guard()",)),
+            ("drop_index", ("ix_compute_lease_trainers_organization_id",)),
+            ("drop_table", ("compute_lease_trainers",)),
+            ("execute", ('REVOKE INSERT ON compute_device_leases FROM "sovra_app"',)),
+            ("execute", ('GRANT INSERT ON compute_device_leases TO "sovra_app"',)),
+            (
+                "execute",
+                ("DROP TRIGGER IF EXISTS compute_device_leases_epoch ON compute_device_leases",),
+            ),
+            ("execute", ("DROP FUNCTION IF EXISTS compute_device_leases_epoch()",)),
+        ],
+    )
+
+
+def part_e() -> None:
+    """The serving engine's identity: none (never a guess) when this host's identity is unreadable."""
+    import workers.deploy.adapters.vllm_adapter.vllm_serving_controller as _vsc
+
+    vsc: Any = _vsc
+
+    saved = (vsc.current_host_id, vsc.current_boot_id)
+    try:
+        for host, boot, label in (
+            (None, BOOT, "the host id"),
+            (HOST, None, "the boot id"),
+            (None, None, "both"),
+        ):
+            vsc.current_host_id, vsc.current_boot_id = (lambda h=host: h), (lambda b=boot: b)
+            check(
+                "E1",
+                f"no engine identity when {label} cannot be read",
+                vsc._engine_identity(4242, 99) is None,
+            )
+        vsc.current_host_id, vsc.current_boot_id = (lambda: HOST), (lambda: BOOT)
+        check(
+            "E1",
+            "the engine's identity is its own session's group on this host and boot",
+            vsc._engine_identity(4242, 99)
+            == pi.TrainerIdentity(
+                host_id=HOST, boot_id=BOOT, pgid=4242, leader_pid=4242, leader_start_ticks=99
+            ),
+        )
+    finally:
+        vsc.current_host_id, vsc.current_boot_id = saved
+
+
 def main() -> int:
     part_p()
     part_g()
     part_l()
     part_v()
     part_c()
+    part_s()
+    part_m()
+    part_e()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:
