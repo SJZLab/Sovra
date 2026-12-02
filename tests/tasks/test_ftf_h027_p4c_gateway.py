@@ -161,8 +161,21 @@ POLICY = ConnectionPolicy(
 )
 
 
+# FTF-H027-P4c-B: the gateway's API key is read from the secret backend, which is itself
+# routed on the `secrets` surface, so every boundary here declares it there; the gateway
+# routing and refusal under test is unchanged.
+SECRET_EP = {
+    "name": "openbao",
+    "scheme": "http",
+    "host": "127.0.0.1",
+    "port": SECRET_PORT,
+    "network": "127.0.0.1/32",
+}
+
+
 def _boundary(**surfaces_in: list[dict[str, Any]]) -> Any:
     surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
+    surfaces["secrets"] = [SECRET_EP]
     surfaces.update(surfaces_in)
     return pb.parse_private_boundary(
         {
@@ -315,10 +328,11 @@ def test_families() -> None:
             check(
                 "FTF-H027-P4C-GW",
                 f"{family}: declared on gateway, it reaches the gateway through the boundary "
-                f"on gateway only, and is not a denial ({routed})",
+                f"on gateway (its key on secrets) only, and is not a denial ({routed})",
                 GATEWAY.requests > before_req
                 and len(surfaces) > before_surf
-                and set(surfaces[before_surf:]) == {"gateway"}
+                # the gateway call on `gateway`, its API-key read on `secrets` (P4c-B)
+                and set(surfaces[before_surf:]) == {"gateway", "secrets"}
                 and not _is_denial(routed, denial),
             )
             for label, boundary in (
@@ -414,18 +428,18 @@ def test_stream_probe_parity() -> None:
         )
     with _ProcessBoundary(_boundary(gateway=[EP])):
         before = GATEWAY.requests
-        refused: BaseException | None = None
-        try:
-            gateway_transport.gateway_stream_fetch(
-                f"{BASE}/v1/chat/completions", POLICY, method="POST", body=b"{}", deadline=5.0
-            )
-        except BaseException as exc:  # noqa: BLE001
-            refused = exc
+        # FTF-H027-P4c-B: the boundary now enforces a total deadline with the plain path's
+        # watchdog (proven by tests/tasks/test_ftf_h027_p4c_b.py), so a gateway call with one
+        # goes through instead of being refused.
+        stream = gateway_transport.gateway_stream_fetch(
+            f"{BASE}/v1/chat/completions", POLICY, method="POST", body=b"{}", deadline=5.0
+        )
+        with stream:
+            status = stream.status
     check(
         "FTF-H027-P4C-STR",
-        "a total deadline through the boundary is refused before any request, never "
-        "weakened to a per-read timeout",
-        type(refused) is ValueError and GATEWAY.requests == before,
+        "a gateway call with a total deadline goes through the boundary and is answered",
+        status == 200 and GATEWAY.requests == before + 1,
     )
 
 
@@ -635,12 +649,6 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "a cut-off stream raised as a bare OutboundGuardError",
         r"            raise StreamCutError\(" r'"in-boundary stream ended before',
         '            raise OutboundGuardError("in-boundary stream ended before',
-    ),
-    (
-        "boundary",
-        "a total deadline accepted through the boundary",
-        r"    if deadline is not None:\n        # The plain path",
-        "    if False:\n        # The plain path",
     ),
     (
         "boundary",

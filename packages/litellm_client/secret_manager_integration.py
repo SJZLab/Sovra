@@ -76,17 +76,23 @@ enforcement point, since the backend alone would still serve it.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlsplit
 
 __all__ = [
     "OpenBaoConfig",
+    "SecretBackendRefusedError",
+    "SecretBackendNotPermittedError",
+    "require_secret_backend_in_boundary",
     "ParsedSecretRef",
     "SecretAccessDeniedError",
     "SecretBackendError",
@@ -173,6 +179,30 @@ class SecretBackendError(SecretManagerError, RuntimeError):
     unexpected status code, a transient failure that exhausted its retry
     budget, or a network/timeout error. Fails closed -- never silently
     treated as success or as an empty secret."""
+
+
+class SecretBackendRefusedError(SecretBackendError):
+    """The declared private boundary refused the secret backend before any request
+    (FTF-H027-P4c-B): the `secrets` surface does not name it. A `SecretBackendError`
+    kind, so every caller still blocks the call, but distinct from an unreachable backend:
+    never retried, never answered from an environment value or a cache, and its text names
+    no address, mount, path or reference."""
+
+    code = "secret_backend_not_permitted"
+
+
+class SecretBackendNotPermittedError(RuntimeError):
+    """Start-up refusal (same pattern as the identity provider): with the private boundary
+    enforced, the configured secret backend must be a declared endpoint of the boundary's
+    `secrets` surface (scheme, host and port exactly as written). Content-free."""
+
+    code = "secret_backend_not_permitted"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "secret backend is not permitted by the private boundary: declare it on the "
+            "boundary's secrets surface"
+        )
 
 
 @dataclass(frozen=True)
@@ -273,12 +303,52 @@ def _send_once(
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with _open(request, timeout) as response:
             return response.status, dict(response.headers), response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers or {}), exc.read()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SecretBackendError(f"secret backend request to {url_path} failed") from exc
+
+
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def _open(request: urllib.request.Request, timeout: float) -> Any:
+    """Plain urllib with no private boundary; through it on the `secrets` surface with one
+    (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
+    loaded, or the variable is present); once it may, the process's cached
+    `runtime_private_boundary()` decides. A refusal is `SecretBackendRefusedError`, raised
+    straight out of `_request`, so it is never retried."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
+    from packages.security.privacy_boundary import (
+        BOUNDARY_REFUSALS,
+        runtime_private_boundary,
+        urlopen_in_boundary,
+    )
+
+    try:
+        return urlopen_in_boundary(
+            request, boundary=runtime_private_boundary(), surface="secrets", timeout=timeout
+        )
+    except BOUNDARY_REFUSALS:
+        raise SecretBackendRefusedError(
+            "secret backend is not permitted by the private boundary"
+        ) from None
+
+
+def require_secret_backend_in_boundary(address: str | None, boundary: Any) -> None:
+    """Raise `SecretBackendNotPermittedError` when a private boundary is enforced and the
+    configured secret backend `address` is not a declared `secrets` endpoint. No boundary,
+    or no backend configured, checks nothing."""
+    if boundary is None or address is None:
+        return
+    from packages.security.privacy_boundary import classify_destination
+
+    if classify_destination(boundary, "secrets", f"{address.rstrip('/')}/").endpoint is None:
+        raise SecretBackendNotPermittedError()
 
 
 def _retry_wait_seconds(headers: Mapping[str, str], default: float) -> float:

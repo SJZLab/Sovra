@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""FTF-H027-P4c-B -- the remaining product transports through the declared private boundary.
+
+Control-plane rulings (2026-12-02): every product transport that leaves the process is
+routed or the parent claim is false. This suite proves, against real local stand-in
+servers and the real boundary transport, one routed-against-refused pair per surface:
+
+  secrets   OpenBao secret reads (`secret_manager_integration`), FTF-0901 `storage`:
+            a refusal is the module's own `SecretBackendRefusedError` (a `SecretBackendError`
+            kind, distinct from an unreachable backend), never retried, never answered from
+            an environment value or a cache, content-free; and the API start-up check names
+            the surface when the configured backend is not declared.
+  review    Argilla, both the identity client and `review_mapping` (one transport),
+            FTF-0901 `data`; its total deadline is kept through the boundary by the same
+            watchdog as on the plain path.
+  registry  the MLflow REST client.
+  preview   the S3/MinIO metadata preview (`PreviewDestinationRefusedError`, never
+            `SourceUnavailableError`).
+  source    the REST/trace source, and the Postgres trace source refused before connect,
+            then pinned to the declared endpoint's validated address (`hostaddr`).
+  data      the platform database engine (`create_platform_engine`): refused at start with
+            a content-free error naming the surface, pinned when declared.
+
+For each: routed -- the call reaches the stand-in through the boundary on that surface only;
+refused -- nothing declared: the module's typed refusal, no request, exactly one boundary
+refusal event on that surface. A sweep guard pins every outbound transport call site in
+product code to the routed list or a named exclusion.
+
+Criterion ids FTF-H027-P4C-B-<SURFACE>, FTF-H027-P4C-B-DEADLINE, FTF-H027-P4C-B-SWEEP.
+Self-injected faults (FAULTS) must each turn it RED.
+Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c_b.py
+"""
+
+from __future__ import annotations
+
+import ast
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+import packages.security.privacy_boundary as pb  # noqa: E402
+from packages.integrations.argilla import client as argilla  # noqa: E402
+from packages.integrations.argilla import review_mapping  # noqa: E402
+from packages.integrations.mlflow import client as mlflow  # noqa: E402
+from packages.litellm_client import secret_manager_integration as secrets  # noqa: E402
+from packages.security import boundary_database  # noqa: E402
+from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
+
+from app.datasets import (  # noqa: E402
+    database_api_trace_source_contract_and_fail_closed_validation as trace,
+)
+from app.datasets import s3_minio_source_validation_metadata_preview as preview  # noqa: E402
+from app.services.storage_semantics_client import S3Credentials, S3Endpoint  # noqa: E402
+
+FAILURES: list[str] = []
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+
+
+# -- one local stand-in for every HTTP service ------------------------------------------
+
+_LIST_VERSIONS = (
+    b'<?xml version="1.0" encoding="UTF-8"?>'
+    b'<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+    b"<IsTruncated>false</IsTruncated>"
+    b"<Version><Key>tenants/t1/a.jsonl</Key><VersionId>v1</VersionId>"
+    b"<IsLatest>true</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+    b"<ETag>&quot;e&quot;</ETag><Size>3</Size></Version>"
+    b"</ListVersionsResult>"
+)
+
+
+class _Server:
+    requests = 0
+    paths: list[str]
+
+
+def _stand_in() -> tuple[int, _Server]:
+    state = _Server()
+    state.paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            state.requests += 1
+            state.paths.append(self.path)
+            if "drip" in self.path:
+                # Each header byte inside the per-read timeout, the whole header phase not.
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                self.wfile.flush()
+                for _ in range(40):
+                    time.sleep(0.15)
+                    try:
+                        self.wfile.write(b"X")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                self.close_connection = True
+                return
+            ctype = "application/json"
+            if "/data/" in self.path:  # OpenBao KV v2
+                body = json.dumps(
+                    {"data": {"data": {"api_key": "sk-test"}, "metadata": {"version": 1}}}
+                ).encode()
+            elif self.path.startswith("/api/v1/status"):
+                body = b'{"version": "2.8.0"}'
+            elif self.path.startswith("/api/v1/me/datasets"):
+                body = b'{"items": []}'
+            elif self.path.startswith("/api/2.0/mlflow/experiments/get-by-name"):
+                body = b'{"experiment": {"experiment_id": "7", "lifecycle_stage": "active"}}'
+            elif self.path.startswith("/bucket"):
+                body, ctype = _LIST_VERSIONS, "application/xml"
+            elif self.path.startswith("/traces"):
+                body = b'{"records": [{"id": 1}], "next": null}'
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        do_GET = _answer  # noqa: N815
+        do_POST = _answer  # noqa: N815
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *_a: None  # type: ignore[method-assign]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], state
+
+
+PORT, SERVER = _stand_in()
+BASE = f"http://127.0.0.1:{PORT}"
+EP = {"name": "svc", "scheme": "http", "host": "127.0.0.1", "port": PORT, "network": "127.0.0.1/32"}
+POLICY = ConnectionPolicy(
+    name="p4cb",
+    allowed_schemes=frozenset({"http"}),
+    allowed_ports=frozenset({PORT}),
+    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+)
+
+
+def _boundary(**surfaces_in: list[dict[str, Any]]) -> Any:
+    surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
+    surfaces.update(surfaces_in)
+    return pb.parse_private_boundary(
+        {
+            "schema_version": 1,
+            "boundary_id": "p4c-b",
+            "profile": "zero_egress",
+            "deployment": {
+                "account": "a",
+                "cluster": "none",
+                "network": "lo",
+                "storage": "s",
+                "region": "r",
+                "operator_identities": ["op"],
+            },
+            "threat_model_exclusions": [
+                "authorized_operator_access",
+                "model_memorization",
+                "privileged_host_compromise",
+                "ciphertext_only_capture",
+            ],
+            "surfaces": surfaces,
+        }
+    )
+
+
+class _ProcessBoundary:
+    def __init__(self, boundary: Any) -> None:
+        self.boundary = boundary
+
+    def __enter__(self) -> None:
+        os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed-by-test"
+        pb._RUNTIME["boundary"] = self.boundary
+
+    def __exit__(self, *_a: object) -> None:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
+def _outcome(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001 -- the outcome under test
+        return exc
+
+
+# -- per-surface calls -----------------------------------------------------------------
+
+SECRET_REF = "openbao://secret/factory/org1/api_key"
+SECRETS = secrets.OpenBaoConfig(address=BASE, token="t")
+_S3 = preview.S3MinioSourceConfig(
+    endpoint=S3Endpoint(scheme="http", host="127.0.0.1", port=PORT),
+    credentials=S3Credentials(access_key="ak", secret_key="sk"),
+    bucket="bucket",
+    tenant_key_prefix="tenants/t1/",
+)
+_REST = trace.RestTraceSourceConfig(
+    base_url=f"{BASE}/traces",
+    records_field="records",
+    cursor_response_field="next",
+    cursor_query_param="cursor",
+)
+
+
+def _secret_refused(r: Any) -> bool:
+    return (
+        type(r) is secrets.SecretBackendRefusedError
+        and isinstance(r, secrets.SecretBackendError)
+        and r.code == "secret_backend_not_permitted"
+        and str(r) == "secret backend is not permitted by the private boundary"
+    )
+
+
+def _argilla_refused(r: Any) -> bool:
+    return type(r) is argilla.ArgillaRejectedError and "denied by policy" in str(r)
+
+
+def _mlflow_refused(r: Any) -> bool:
+    return type(r) is mlflow.TrackingRejectedError and "denied by policy" in str(r)
+
+
+def _preview_refused(r: Any) -> bool:
+    return (
+        type(r) is preview.PreviewDestinationRefusedError
+        and not isinstance(r, preview.SourceUnavailableError)
+        and isinstance(r, OutboundPolicyError)
+        and "bucket" not in str(r)
+    )
+
+
+def _source_refused(r: Any) -> bool:
+    return (
+        type(r) is trace.TraceSourceDestinationRefusedError
+        and not isinstance(r, trace.SourceUnavailableError)
+        and isinstance(r, OutboundPolicyError)
+        and "127.0.0.1" not in str(r)
+    )
+
+
+# (surface, label, call, is the module's typed refusal)
+SURFACE_CALLS: list[tuple[str, str, Callable[[], Any], Callable[[Any], bool]]] = [
+    (
+        "secrets",
+        "OpenBao secret read",
+        lambda: secrets.resolve_secret_ref(SECRET_REF, config=SECRETS),
+        _secret_refused,
+    ),
+    (
+        "review",
+        "Argilla identity client",
+        lambda: argilla.ArgillaClient(BASE, POLICY, api_key="k").get_status(),
+        _argilla_refused,
+    ),
+    (
+        "review",
+        "Argilla review mapping",
+        lambda: review_mapping.ArgillaReviewApi(
+            argilla.ArgillaTransport(BASE, POLICY, api_key="k")
+        )._find_dataset("00000000-0000-4000-8000-000000000001", "d"),
+        _argilla_refused,
+    ),
+    (
+        "registry",
+        "MLflow client",
+        lambda: mlflow.MlflowClient(BASE, POLICY).get_or_create_experiment("exp"),
+        _mlflow_refused,
+    ),
+    (
+        "preview",
+        "S3/MinIO metadata preview",
+        lambda: preview.validate_and_preview_s3_minio_source(_S3, policy=POLICY),
+        _preview_refused,
+    ),
+    (
+        "source",
+        "REST/trace source",
+        lambda: trace.validate_and_preview_rest_trace_source(_REST, policy=POLICY),
+        _source_refused,
+    ),
+]
+
+
+def test_surfaces() -> None:
+    seen: list[str] = []
+    real_open = pb.open_boundary_stream
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        seen.append(str(args[1]))
+        return real_open(*args, **kwargs)
+
+    pb.open_boundary_stream = counting
+    try:
+        for surface, label, call, refused_by in SURFACE_CALLS:
+            cid = f"FTF-H027-P4C-B-{surface.upper()}"
+            with _ProcessBoundary(_boundary(**{surface: [EP]})):
+                before_req, before_seen = SERVER.requests, len(seen)
+                routed = _outcome(call)
+            check(
+                cid,
+                f"{label}: declared on {surface}, it reaches the service through the boundary "
+                f"on {surface} only, and is not refused ({routed!r})",
+                SERVER.requests > before_req
+                and len(seen) > before_seen
+                and set(seen[before_seen:]) == {surface}
+                and not refused_by(routed)
+                and not isinstance(routed, OutboundPolicyError | pb.PrivacyBoundaryError),
+            )
+            other = "data" if surface != "data" else "review"
+            for what, boundary in (
+                ("nothing declared", _boundary()),
+                (f"declared only on {other}", _boundary(**{other: [EP]})),
+            ):
+                with _ProcessBoundary(boundary):
+                    before = SERVER.requests
+                    events_before = len(pb.refusal_events())
+                    refused = _outcome(call)
+                    events = pb.refusal_events()[events_before:]
+                check(
+                    cid,
+                    f"{label}: {what} is the module's typed refusal with no request "
+                    f"({refused!r})",
+                    refused_by(refused) and SERVER.requests == before,
+                )
+                check(
+                    cid,
+                    f"{label}: {what} records exactly one refusal event on {surface} -- one "
+                    f"attempt, never retried ({events})",
+                    len(events) == 1 and events[0][0] == surface,
+                )
+            with _ProcessBoundary(None):
+                before = SERVER.requests
+                plain = _outcome(call)
+            check(
+                cid,
+                f"{label}: with no boundary the plain transport still reaches the service "
+                f"({plain!r})",
+                SERVER.requests > before and not refused_by(plain),
+            )
+    finally:
+        pb.open_boundary_stream = real_open
+
+
+def test_secrets_never_fall_back() -> None:
+    cid = "FTF-H027-P4C-B-SECRETS"
+    os.environ["SOVRA_SECRET_FACTORY_ORG1_API_KEY"] = "sk-from-env"
+    try:
+        with _ProcessBoundary(_boundary(secrets=[EP])):
+            first = _outcome(lambda: secrets.resolve_secret_ref(SECRET_REF, config=SECRETS))
+        with _ProcessBoundary(_boundary()):
+            second = _outcome(lambda: secrets.resolve_secret_ref(SECRET_REF, config=SECRETS))
+    finally:
+        os.environ.pop("SOVRA_SECRET_FACTORY_ORG1_API_KEY", None)
+    check(
+        cid,
+        "a refused read after a successful one is still refused: no cache, no environment "
+        f"value ({first!r}, {second!r})",
+        first == "sk-test" and _secret_refused(second),
+    )
+    text = str(second)
+    check(
+        cid,
+        "the refusal names no address, port, mount, path or reference",
+        all(part not in text for part in ("127.0.0.1", str(PORT), "factory", "org1", "openbao:")),
+    )
+    unreachable = secrets.OpenBaoConfig(address="http://127.0.0.1:9", token="t")
+    endpoint = {**EP, "port": 9}
+    with _ProcessBoundary(_boundary(secrets=[endpoint])):
+        down = _outcome(lambda: secrets.resolve_secret_ref(SECRET_REF, config=unreachable))
+    check(
+        cid,
+        f"an unreachable declared backend stays a backend failure, not a refusal ({down!r})",
+        type(down) is secrets.SecretBackendError,
+    )
+
+
+def test_secret_startup() -> None:
+    cid = "FTF-H027-P4C-B-SECRETS"
+    declared = _boundary(secrets=[EP])
+    check(
+        cid,
+        "a declared backend passes the start-up check",
+        _outcome(lambda: secrets.require_secret_backend_in_boundary(BASE, declared)) is None,
+    )
+    check(
+        cid,
+        "no boundary, or no backend configured, checks nothing",
+        _outcome(lambda: secrets.require_secret_backend_in_boundary(BASE, None)) is None
+        and _outcome(lambda: secrets.require_secret_backend_in_boundary(None, declared)) is None,
+    )
+    for label, boundary, address in (
+        ("nothing declared", _boundary(), BASE),
+        ("declared only on gateway", _boundary(gateway=[EP]), BASE),
+        ("a different port", declared, "http://127.0.0.1:1"),
+        (
+            "the default port left implicit",
+            _boundary(secrets=[{**EP, "port": 80}]),
+            "http://127.0.0.1",
+        ),
+    ):
+        exc = _outcome(partial(secrets.require_secret_backend_in_boundary, address, boundary))
+        check(
+            cid,
+            f"start-up refuses {label}, naming the surface and nothing else ({exc!r})",
+            type(exc) is secrets.SecretBackendNotPermittedError
+            and "secrets surface" in str(exc)
+            and "127.0.0.1" not in str(exc),
+        )
+    main_source = (ROOT / "apps" / "api" / "app" / "main.py").read_text(encoding="utf-8")
+    call = 'require_secret_backend_in_boundary(os.environ.get("SOVRA_OPENBAO_ADDR"), boundary)'
+    check(
+        cid,
+        "create_app runs the check on the loaded boundary, before any engine is created",
+        call in main_source
+        and main_source.index("boundary = runtime_private_boundary()") < main_source.index(call)
+        and main_source.index(call) < main_source.index("create_platform_engine("),
+    )
+
+
+def test_postgres_source() -> None:
+    cid = "FTF-H027-P4C-B-SOURCE"
+    pg = {
+        "name": "pg",
+        "scheme": "tcp",
+        "host": "127.0.0.1",
+        "port": 5432,
+        "network": "127.0.0.1/32",
+    }
+    config = trace.PostgresSourceConfig(
+        conninfo="host=127.0.0.1 port=5432 dbname=d user=u",
+        schema="s",
+        table="t",
+        columns=("c",),
+        stable_key_column="c",
+    )
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _Stop(Exception):
+        pass
+
+    def connect(conninfo: str, **kwargs: Any) -> Any:
+        calls.append((conninfo, kwargs))
+        raise _Stop()
+
+    def run(conf: Any = config) -> Any:
+        return _outcome(lambda: trace.validate_and_preview_postgres_source(conf, connect=connect))
+
+    for label, boundary, conninfo in (
+        ("nothing declared", _boundary(), config.conninfo),
+        ("declared only on data", _boundary(data=[pg]), config.conninfo),
+        ("a socket path", _boundary(source=[pg]), "host=/var/run/postgresql dbname=d"),
+        ("a host list", _boundary(source=[pg]), "host=127.0.0.1,10.0.0.1 port=5432,5432"),
+        ("an address of its own", _boundary(source=[pg]), f"{config.conninfo} hostaddr=10.0.0.1"),
+        ("the default port", _boundary(source=[{**pg, "port": 6000}]), "host=127.0.0.1"),
+    ):
+        calls.clear()
+        with _ProcessBoundary(boundary):
+            events_before = len(pb.refusal_events())
+            refused = run(trace.PostgresSourceConfig(**{**config.__dict__, "conninfo": conninfo}))
+            events = pb.refusal_events()[events_before:]
+        check(
+            cid,
+            f"Postgres source, {label}: refused before connect, content-free ({refused!r})",
+            _source_refused(refused) and calls == [],
+        )
+        check(
+            cid,
+            f"Postgres source, {label}: one refusal event on source ({events})",
+            len(events) == 1 and events[0][0] == "source",
+        )
+    calls.clear()
+    with _ProcessBoundary(_boundary(source=[pg])):
+        routed = run()
+    check(
+        cid,
+        f"Postgres source declared on source: the driver is pinned to the validated address "
+        f"({calls})",
+        isinstance(routed, _Stop)
+        and calls == [(config.conninfo, {"autocommit": False, "hostaddr": "127.0.0.1"})],
+    )
+    calls.clear()
+    with _ProcessBoundary(None):
+        run()
+    check(
+        cid,
+        "with no boundary the driver is called exactly as before",
+        calls == [(config.conninfo, {"autocommit": False})],
+    )
+
+
+def test_platform_database() -> None:
+    cid = "FTF-H027-P4C-B-DATA"
+    pg = {
+        "name": "pg",
+        "scheme": "tcp",
+        "host": "127.0.0.1",
+        "port": 5432,
+        "network": "127.0.0.1/32",
+    }
+    url = "postgresql+psycopg://app:pw@127.0.0.1:5432/sovra"
+    args = boundary_database.platform_database_connect_args
+    with _ProcessBoundary(_boundary(data=[pg])):
+        pinned = _outcome(lambda: args(url))
+        engine = boundary_database.create_platform_engine(url)
+        creator_args = engine.dialect.create_connect_args(engine.url)
+        engine.dispose()
+    check(cid, f"declared on data: pinned ({pinned!r})", pinned == {"hostaddr": "127.0.0.1"})
+    with _ProcessBoundary(_boundary(data=[pg])):
+        kwargs_seen: dict[str, Any] = {}
+        real = boundary_database.create_engine
+
+        def recording(u: str, **kw: Any) -> Any:
+            kwargs_seen.update(kw)
+            return real(u, **kw)
+
+        boundary_database.create_engine = recording  # type: ignore[assignment]
+        try:
+            boundary_database.create_platform_engine(url, connect_args={"connect_timeout": 3})
+        finally:
+            boundary_database.create_engine = real
+    check(
+        cid,
+        f"the engine gets the pin merged into its own connect_args ({kwargs_seen})",
+        kwargs_seen.get("connect_args") == {"connect_timeout": 3, "hostaddr": "127.0.0.1"}
+        and creator_args is not None,
+    )
+    for label, boundary, candidate in (
+        ("nothing declared", _boundary(), url),
+        ("declared only on source", _boundary(source=[pg]), url),
+        ("another port", _boundary(data=[pg]), url.replace(":5432", ":5433")),
+        ("an address of its own", _boundary(data=[pg]), f"{url}?hostaddr=10.0.0.1"),
+        ("a host in the query", _boundary(data=[pg]), f"{url}?host=10.0.0.1"),
+        ("a host list", _boundary(data=[pg]), url.replace("127.0.0.1:5432", "127.0.0.1,10.0.0.1")),
+        ("another backend", _boundary(data=[pg]), "mysql://app@127.0.0.1:5432/x"),
+    ):
+        with _ProcessBoundary(boundary):
+            events_before = len(pb.refusal_events())
+            exc = _outcome(partial(args, candidate))
+            events = pb.refusal_events()[events_before:]
+        check(
+            cid,
+            f"{label}: refused at start, content-free, naming the surface ({exc!r})",
+            type(exc) is boundary_database.PlatformDatabaseNotPermittedError
+            and "data surface" in str(exc)
+            and all(p not in str(exc) for p in ("127.0.0.1", "app", "pw", "sovra")),
+        )
+        check(
+            cid,
+            f"{label}: one refusal event on data ({events})",
+            len(events) == 1 and events[0][0] == "data",
+        )
+    with _ProcessBoundary(_boundary(data=[{**pg, "host": "db.invalid"}])):
+        down = _outcome(lambda: args("postgresql+psycopg://app@db.invalid:5432/x"))
+    check(
+        cid,
+        f"a declared database that does not resolve is an outage, not a refusal ({down!r})",
+        type(down) is boundary_database.PlatformDatabaseUnreachableError,
+    )
+    with _ProcessBoundary(_boundary()):
+        local = _outcome(lambda: args("sqlite:///tmp/x.db"))
+    with _ProcessBoundary(None):
+        plain = _outcome(lambda: args(url))
+    check(
+        cid,
+        "a SQLite file and the no-boundary path are unchanged",
+        local == {} and plain == {},
+    )
+    sites = {
+        "apps/api/app/main.py": "create_platform_engine(app_settings.database_url)",
+        "apps/api/app/auth/membership_admin_cli.py": "create_platform_engine(database_url)",
+        "apps/api/app/datasets/upload_sweeper.py": "create_platform_engine(database_url)",
+        "workers/training/compute_estimate_binding.py": "create_platform_engine(url)",
+        "workers/training/device_lease_binding.py": "create_platform_engine(url)",
+        "workers/training/auto_input_recording.py": "create_platform_engine(url)",
+    }
+    for path, call in sites.items():
+        check(
+            cid,
+            f"{path} opens the platform database through create_platform_engine",
+            call in (ROOT / path).read_text(encoding="utf-8"),
+        )
+
+
+def test_deadline_through_boundary() -> None:
+    cid = "FTF-H027-P4C-B-DEADLINE"
+    url = f"{BASE}/drip"
+    for label, boundary in (("plain path", None), ("boundary", _boundary(review=[EP]))):
+        with _ProcessBoundary(boundary):
+            started = time.monotonic()
+            exc = _outcome(
+                lambda: pb.guarded_stream_fetch_in_boundary(
+                    url, POLICY, surface="review", method="GET", timeout=2.0, deadline=0.8
+                )
+            )
+            elapsed = time.monotonic() - started
+        check(
+            cid,
+            f"{label}: a header phase dripping past the total deadline fails at the deadline "
+            f"as a transport failure ({exc!r}, {elapsed:.2f}s)",
+            isinstance(exc, OutboundGuardError) and elapsed < 2.0,
+        )
+    with _ProcessBoundary(_boundary(review=[EP])):
+        started = time.monotonic()
+        exc = _outcome(
+            lambda: argilla.ArgillaTransport(BASE, POLICY, timeout=0.8).call("GET", "/../drip")
+        )
+        elapsed = time.monotonic() - started
+    check(
+        cid,
+        f"Argilla through the boundary keeps its one total deadline ({exc!r}, {elapsed:.2f}s)",
+        type(exc) is argilla.ArgillaUnavailableError and elapsed < 2.0,
+    )
+    for bad in (0, -1.0, float("nan"), True):
+        with _ProcessBoundary(_boundary(review=[EP])):
+            before = SERVER.requests
+            exc = _outcome(
+                partial(
+                    pb.guarded_stream_fetch_in_boundary,
+                    f"{BASE}/api/v1/status",
+                    POLICY,
+                    surface="review",
+                    method="GET",
+                    deadline=bad,
+                )
+            )
+        check(
+            cid,
+            f"a malformed deadline ({bad!r}) is the plain path's error, before any socket",
+            type(exc) is OutboundGuardError and SERVER.requests == before,
+        )
+    with _ProcessBoundary(_boundary(review=[EP])):
+        stream = pb.guarded_stream_fetch_in_boundary(
+            f"{BASE}/api/v1/status", POLICY, surface="review", method="GET", deadline=5.0
+        )
+        with stream:
+            body = stream.read_chunk(4096)
+        time.sleep(0.1)
+    check(
+        cid,
+        "a call inside its deadline completes, and the timer never fires afterwards",
+        stream.status == 200 and body == b'{"version": "2.8.0"}',
+    )
+
+
+# -- sweep guard: every outbound transport call site is routed or a named exclusion -------
+
+_TRANSPORT_NAMES = {
+    "guarded_fetch",
+    "guarded_stream_fetch",
+    "urlopen",
+    "create_engine",
+    "create_connection",
+}
+
+# (path, function name) -> why it is allowed to call a raw transport.
+SWEEP_ALLOWED: dict[tuple[str, str], str] = {
+    ("packages/litellm_client/gateway_transport.py", "gateway_fetch"): "routed: gateway",
+    ("packages/litellm_client/gateway_transport.py", "gateway_stream_fetch"): "routed: gateway",
+    ("packages/litellm_client/secret_manager_integration.py", "_open"): "routed: secrets",
+    ("packages/integrations/argilla/client.py", "_review_stream_fetch"): "routed: review",
+    ("packages/integrations/mlflow/client.py", "_registry_fetch"): "routed: registry",
+    (
+        "apps/api/app/datasets/s3_minio_source_validation_metadata_preview.py",
+        "preview_fetch",
+    ): "routed: preview",
+    (
+        "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
+        "trace_source_fetch",
+    ): "routed: source",
+    ("packages/security/boundary_database.py", "create_platform_engine"): "routed: data",
+    ("workers/evaluation/llm_judge_grader.py", "_judge_fetch"): "routed: judge",
+    ("workers/training/object_store_probe.py", "_open"): "routed: training",
+    ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
+    ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
+        "excluded: local-stack operator readiness probe (P3b local stack)"
+    ),
+}
+
+# Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
+SWEEP_EXCLUDED_MODULES: dict[str, str] = {
+    "packages/security/outbound_guard.py": "the FTF-H006 transport itself",
+    "packages/security/privacy_boundary.py": "the boundary transport itself",
+    "apps/api/app/component_bindings/component_binding_crud.py": (
+        "health checks: P4c-B2 (second PR, named in this one)"
+    ),
+    "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+    "apps/api/app/target_connectors/github_app_token_read_only_secret_integration.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+    "apps/api/app/target_connectors/github_branch_ref_resolver.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+    "apps/api/app/target_connectors/github_accessible_repository_listing.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+    "apps/api/app/artifacts/hugging_face_artifact_resolver.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+    "apps/api/app/artifacts/base_model_revision_digest_resolver.py": (
+        "acquisition-stage resolver: awaiting the Control-plane ruling"
+    ),
+}
+
+
+def _transport_sites() -> list[tuple[str, str, str]]:
+    """(path, enclosing function, transport name) for every reference to a raw transport
+    in product code -- a call or a default-argument reference."""
+    found: list[tuple[str, str, str]] = []
+    for top in ("apps/api/app", "workers", "packages"):
+        for path in sorted((ROOT / top).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            if "/tests/" in rel or rel.startswith("packages/security/test"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            stack: list[str] = []
+
+            def visit(node: ast.AST, rel: str = rel, stack: list[str] = stack) -> None:
+                pushed = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+                if pushed:
+                    stack.append(node.name)  # type: ignore[attr-defined]
+                if isinstance(node, ast.Name | ast.Attribute) and isinstance(node.ctx, ast.Load):
+                    name = node.id if isinstance(node, ast.Name) else node.attr
+                    raw_socket = (
+                        isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == "socket"
+                    )
+                    if name in _TRANSPORT_NAMES and (name != "create_connection" or raw_socket):
+                        found.append((rel, stack[-1] if stack else "<module>", name))
+                for child in ast.iter_child_nodes(node):
+                    visit(child)
+                if pushed:
+                    stack.pop()
+
+            visit(tree)
+    return found
+
+
+def test_sweep() -> None:
+    cid = "FTF-H027-P4C-B-SWEEP"
+    sites = _transport_sites()
+    unlisted = sorted(
+        {
+            (rel, fn, name)
+            for rel, fn, name in sites
+            if rel not in SWEEP_EXCLUDED_MODULES and (rel, fn) not in SWEEP_ALLOWED
+        }
+    )
+    check(
+        cid,
+        "every raw outbound transport in product code is routed or a named exclusion: "
+        f"{unlisted}",
+        not unlisted,
+    )
+    stale = sorted(key for key in SWEEP_ALLOWED if (key[0], key[1]) not in {s[:2] for s in sites})
+    check(cid, f"no routed entry is stale: {stale}", not stale)
+
+
+# -- faults ----------------------------------------------------------------------------
+
+TARGETS = {
+    "boundary": ROOT / "packages" / "security" / "privacy_boundary.py",
+    "secrets": ROOT / "packages" / "litellm_client" / "secret_manager_integration.py",
+    "main": ROOT / "apps" / "api" / "app" / "main.py",
+    "argilla": ROOT / "packages" / "integrations" / "argilla" / "client.py",
+    "mlflow": ROOT / "packages" / "integrations" / "mlflow" / "client.py",
+    "preview": ROOT / "apps/api/app/datasets/s3_minio_source_validation_metadata_preview.py",
+    "trace": ROOT
+    / "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
+    "database": ROOT / "packages" / "security" / "boundary_database.py",
+}
+
+FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "secrets",
+        "the secret read on the wrong surface",
+        r'surface="secrets", timeout',
+        'surface="gateway", timeout',
+    ),
+    (
+        "secrets",
+        "the boundary gate skipped for secrets",
+        r"    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:"
+        r"\n        return urllib",
+        "    if True:\n        return urllib",
+    ),
+    (
+        "secrets",
+        "a secret refusal surfaced as a plain backend error",
+        r"raise SecretBackendRefusedError\(\n",
+        "raise SecretBackendError(\n",
+    ),
+    (
+        "secrets",
+        "the refusal leaking into the retry loop",
+        r"    except BOUNDARY_REFUSALS:\n        raise SecretBackendRefusedError",
+        "    except ():\n        raise SecretBackendRefusedError",
+    ),
+    (
+        "secrets",
+        "the start-up check inverted",
+        r"\.endpoint is None:\n        raise SecretBackendNotPermittedError",
+        ".endpoint is not None:\n        raise SecretBackendNotPermittedError",
+    ),
+    (
+        "main",
+        "create_app skips the secret-backend check",
+        r"    require_secret_backend_in_boundary\(",
+        "    (lambda *_a: None)(",
+    ),
+    (
+        "argilla",
+        "Argilla on the wrong surface",
+        r'REVIEW_SURFACE = "review"',
+        'REVIEW_SURFACE = "data"',
+    ),
+    (
+        "argilla",
+        "the boundary gate skipped for Argilla",
+        r"    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:"
+        r"\n        return guarded_stream_fetch",
+        "    if True:\n        return guarded_stream_fetch",
+    ),
+    (
+        "argilla",
+        "Argilla calling the raw transport",
+        r"            stream = _review_stream_fetch\(",
+        "            stream = guarded_stream_fetch(",
+    ),
+    (
+        "mlflow",
+        "MLflow on the wrong surface",
+        r'REGISTRY_SURFACE = "registry"',
+        'REGISTRY_SURFACE = "data"',
+    ),
+    (
+        "mlflow",
+        "MLflow calling the raw transport",
+        r"            response = _registry_fetch\(",
+        "            response = guarded_fetch(",
+    ),
+    (
+        "preview",
+        "the preview default left on the raw transport",
+        r"    fetch: GuardedFetchFn = preview_fetch,",
+        "    fetch: GuardedFetchFn = guarded_fetch,",
+    ),
+    (
+        "preview",
+        "a preview refusal reported as an outage",
+        r"        except OutboundPolicyError:\n            # Content-free",
+        "        except KeyError:\n            # Content-free",
+    ),
+    (
+        "trace",
+        "the trace source default left on the raw transport",
+        r"    fetch: GuardedFetchFn = trace_source_fetch,",
+        "    fetch: GuardedFetchFn = guarded_fetch,",
+    ),
+    (
+        "trace",
+        "the Postgres source connecting without its pin",
+        r"autocommit=False, \*\*pin\)",
+        "autocommit=False)",
+    ),
+    (
+        "database",
+        "a platform URL with its own hostaddr admitted",
+        r'        or "hostaddr" in url.query\n',
+        "",
+    ),
+    (
+        "database",
+        "a platform DB outage reported as a refusal",
+        r"        raise PlatformDatabaseUnreachableError\(\) from None",
+        "        raise PlatformDatabaseNotPermittedError() from None",
+    ),
+    (
+        "boundary",
+        "the boundary watchdog not started",
+        r"    watchdog = None if remaining is None else _Watchdog\(conn, remaining\)",
+        "    watchdog = None",
+    ),
+    (
+        "boundary",
+        "the deadline dropped through the boundary",
+        r"        boundary, surface, url, policy, method, headers, body, timeout, deadline\n",
+        "        boundary, surface, url, policy, method, headers, body, timeout\n",
+    ),
+    (
+        "boundary",
+        "a malformed deadline admitted through the boundary",
+        r"    if not _valid_deadline\(deadline\):\n        # The plain path",
+        "    if False:\n        # The plain path",
+    ),
+    (
+        "boundary",
+        "a TCP refusal not recorded as an event",
+        r"    except BOUNDARY_REFUSALS as exc:\n        _record_refusal\(surface, exc\)\n"
+        r"        raise\n\n\ndef _headers",
+        "    except ():\n        raise\n\n\ndef _headers",
+    ),
+]
+
+
+def run_faults() -> None:
+    originals = {name: path.read_text(encoding="utf-8") for name, path in TARGETS.items()}
+    try:
+        for target, description, pattern, replacement in FAULTS:
+            mutated, count = re.subn(
+                pattern, replacement.replace("\\", "\\\\"), originals[target], count=1
+            )
+            check("FTF-H027-P4C-B-FAULT", f"fault pattern matches once: {description}", count == 1)
+            if count != 1:
+                continue
+            TARGETS[target].write_text(mutated, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve())],
+                    env={**os.environ, "FTFH027P4CB_SUITE_FAULT": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            finally:
+                TARGETS[target].write_text(originals[target], encoding="utf-8")
+            check(
+                "FTF-H027-P4C-B-FAULT",
+                f"fault turns the suite RED: {description}",
+                proc.returncode != 0,
+            )
+            print(f"  fault -> {'RED' if proc.returncode else 'GREEN (!)'}: {description}")
+    finally:
+        for name, text in originals.items():
+            TARGETS[name].write_text(text, encoding="utf-8")
+    for name, text in originals.items():
+        check(
+            "FTF-H027-P4C-B-FAULT",
+            f"restored byte-identical: {TARGETS[name].name}",
+            TARGETS[name].read_text(encoding="utf-8") == text,
+        )
+
+
+def main() -> int:
+    os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+    pb._RUNTIME.clear()
+    socket.setdefaulttimeout(30)
+    test_surfaces()
+    test_secrets_never_fall_back()
+    test_secret_startup()
+    test_postgres_source()
+    test_platform_database()
+    test_deadline_through_boundary()
+    test_sweep()
+    if os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1" and not FAILURES:
+        run_faults()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H027-P4c-B: {len(FAILURES)} failure(s)")
+        return 1
+    print("FTF-H027-P4c-B: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

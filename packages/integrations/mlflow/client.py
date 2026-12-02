@@ -7,7 +7,10 @@ SDK (a new runtime dependency would be ask-first, and Section 78.3 allows the
 "pinned SDK/REST surface"). Every request goes through
 `packages.security.outbound_guard.guarded_fetch` with a caller-supplied
 `ConnectionPolicy` (the shared SSRF guard, no redirects, pinned address), so a
-tracking URI can never be steered to an arbitrary or metadata destination.
+tracking URI can never be steered to an arbitrary or metadata destination. With a
+declared private boundary (FTF-H027-P4c-B) the same call goes through it on the
+`registry` surface instead: the server must be a declared `registry` endpoint, and a
+refusal is the existing `TrackingRejectedError` (never retried, never an outage).
 
 Error classes keep the three outcomes apart so a caller can never turn one
 into another (Law 17): `TrackingUnavailableError` (network, timeout, 5xx --
@@ -26,13 +29,32 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 from packages.security.outbound_guard import OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+
+REGISTRY_SURFACE = "registry"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def _registry_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
+    """`guarded_fetch` with no private boundary; through it on `registry` with one
+    (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
+    loaded, or the variable is present); once it may, the process's cached
+    `runtime_private_boundary()` decides. A refusal is H006's `OutboundPolicyError`."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+        return guarded_fetch(url, policy, **kwargs)
+    from packages.security.privacy_boundary import guarded_fetch_in_boundary
+
+    return guarded_fetch_in_boundary(url, policy, surface=REGISTRY_SURFACE, **kwargs)
+
 
 __all__ = [
     "MAX_RESPONSE_BYTES",
@@ -194,7 +216,7 @@ class MlflowClient:
             headers["Authorization"] = f"Bearer {self._token}"
         failure: MlflowClientError | None = None
         try:
-            response = guarded_fetch(
+            response = _registry_fetch(
                 url,
                 self._policy,
                 method=method,

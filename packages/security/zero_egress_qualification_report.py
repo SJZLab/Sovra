@@ -250,6 +250,8 @@ PROBES: dict[str, ProbeSpec] = {
             "telemetry",
             "identity",
             "gateway",
+            "secrets",
+            "review",
         ),
         ("packages/security/privacy_boundary.py",),
         False,

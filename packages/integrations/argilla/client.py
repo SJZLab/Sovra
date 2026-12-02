@@ -9,7 +9,11 @@ precedent exactly). Every request goes through
 `packages.security.outbound_guard.guarded_fetch` with a caller-supplied
 `ConnectionPolicy` (the shared SSRF guard, no redirects, pinned address), so
 the configured Argilla base URL can never be steered to an arbitrary or
-cloud-metadata destination.
+cloud-metadata destination. With a declared private boundary (FTF-H027-P4c-B)
+the same call goes through it on the `review` surface instead: the server must
+be a declared `review` endpoint, a refusal is the existing
+`ArgillaRejectedError` (never retried, never an outage), and the total
+deadline is kept by the boundary's own watchdog.
 
 Route shapes, the `X-Argilla-Api-Key` header name, the user role enum and
 the error-response bodies below are read directly from the pinned
@@ -43,7 +47,9 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import os
 import re
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -214,6 +220,23 @@ def _error_detail_text(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+REVIEW_SURFACE = "review"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def _review_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
+    """`guarded_stream_fetch` with no private boundary; through it on `review` with one
+    (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
+    loaded, or the variable is present); once it may, the process's cached
+    `runtime_private_boundary()` decides. A refusal is H006's `OutboundPolicyError`."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+        return guarded_stream_fetch(url, policy, **kwargs)
+    from packages.security.privacy_boundary import guarded_stream_fetch_in_boundary
+
+    return guarded_stream_fetch_in_boundary(url, policy, surface=REVIEW_SURFACE, **kwargs)
+
+
 @dataclass(frozen=True)
 class ArgillaUser:
     id: str
@@ -287,7 +310,7 @@ class ArgillaTransport:
         status = 0
         raw = b""
         try:
-            stream = guarded_stream_fetch(
+            stream = _review_stream_fetch(
                 url,
                 self._policy,
                 method=method,

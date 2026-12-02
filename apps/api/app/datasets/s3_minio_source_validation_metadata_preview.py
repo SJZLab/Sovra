@@ -148,13 +148,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from xml.etree import ElementTree as ET
 
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint, sign_request
 
@@ -193,6 +195,22 @@ DEFAULT_MAX_PAGE_FETCHES = 10_000
 
 GuardedFetchFn = Callable[..., GuardedResponse]
 
+PREVIEW_SURFACE = "preview"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def preview_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
+    """The preview's default transport (FTF-H027-P4c-B): `guarded_fetch` with no private
+    boundary; through it on `preview` with one. The boundary module is imported only when
+    it may apply (already loaded, or the variable is present); once it may, the process's
+    cached `runtime_private_boundary()` decides. A refusal is `OutboundPolicyError`."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+        return guarded_fetch(url, policy, **kwargs)  # type: ignore[arg-type]
+    from packages.security.privacy_boundary import guarded_fetch_in_boundary
+
+    return guarded_fetch_in_boundary(url, policy, surface=PREVIEW_SURFACE, **kwargs)  # type: ignore[arg-type]
+
 
 class S3MinioSourceValidationError(ValueError):
     """Base class for every real defect this module raises validating/
@@ -219,6 +237,14 @@ class SourceChangedDuringListingError(S3MinioSourceValidationError):
 class SourceUnavailableError(S3MinioSourceValidationError):
     """The real endpoint could not be reached, or returned an unexpected
     (non-200) status or an unparsable response body."""
+
+
+class PreviewDestinationRefusedError(S3MinioSourceValidationError, OutboundPolicyError):
+    """The connection policy or the declared private boundary refused the endpoint before
+    any request (FTF-H027-P4c-B): a refusal, never `SourceUnavailableError` and never
+    retried. Still an FTF-H006 `OutboundPolicyError`, so existing policy handling holds."""
+
+    code = "destination_refused"
 
 
 class VersioningDisabledError(S3MinioSourceValidationError):
@@ -414,7 +440,7 @@ def validate_and_preview_s3_minio_source(
     config: S3MinioSourceConfig,
     *,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = preview_fetch,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> S3MinioSourceValidationResult:
     """Validates and previews exactly one real, versioned S3/MinIO source
@@ -483,6 +509,12 @@ def validate_and_preview_s3_minio_source(
             response: GuardedResponse = fetch(
                 signed.url, active_policy, method="GET", headers=signed.headers, timeout=timeout
             )
+        except OutboundPolicyError:
+            # Content-free: neither the bucket, the prefix nor the endpoint is named.
+            raise PreviewDestinationRefusedError(
+                "the S3/MinIO endpoint is not permitted by the connection policy or the "
+                "private boundary"
+            ) from None
         except OutboundGuardError as exc:
             raise SourceUnavailableError(
                 f"could not reach the S3/MinIO endpoint for bucket {config.bucket!r}: {exc}"

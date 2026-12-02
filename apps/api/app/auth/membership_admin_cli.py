@@ -24,7 +24,7 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.membership_store import MembershipError, grant_membership, revoke_membership
@@ -90,7 +90,7 @@ def main(
         if not database_url:
             print("SOVRA_DATABASE_URL (the migrate-role connection) is required", file=sys.stderr)
             return 2
-        engine = create_engine(database_url)
+        engine = create_platform_engine(database_url)
         session_factory = sessionmaker(bind=engine)
 
     session = session_factory()

@@ -125,8 +125,9 @@ import logging
 import os
 
 from fastapi import FastAPI
+from packages.litellm_client.secret_manager_integration import require_secret_backend_in_boundary
+from packages.security.boundary_database import create_platform_engine
 from packages.security.privacy_boundary import runtime_private_boundary
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.artifacts.artifact_routes import build_trainable_artifact_router
@@ -215,6 +216,8 @@ def create_app() -> FastAPI:
     # FTF-H027-P4c: under an enforced boundary, an identity provider outside it stops the
     # API at start with a typed reason, instead of every login failing closed later.
     require_identity_provider_in_boundary(settings, boundary)
+    # FTF-H027-P4c-B: likewise the configured secret backend must be declared on `secrets`.
+    require_secret_backend_in_boundary(os.environ.get("SOVRA_OPENBAO_ADDR"), boundary)
     app_settings = Settings.from_env()
 
     # See module docstring: resolving `*_secret_ref` to a real value is a
@@ -222,7 +225,7 @@ def create_app() -> FastAPI:
     client_secret = os.environ["SOVRA_OIDC_CLIENT_SECRET_VALUE"]
     signing_key = os.environ["SOVRA_SESSION_SIGNING_KEY_VALUE"].encode("utf-8")
 
-    engine = create_engine(app_settings.database_url)
+    engine = create_platform_engine(app_settings.database_url)
     install_tenant_pool_reset_guard(engine)
     session_factory = sessionmaker(bind=engine)
 

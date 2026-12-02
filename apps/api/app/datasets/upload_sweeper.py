@@ -188,7 +188,8 @@ def _database_expiry_lookup(database_url: str) -> tuple[ExpiryLookup, Callable[[
     role under that session's own tenant context (the organization id comes
     from the key's own `tenants/<org>/` segment), so row-level security applies
     exactly as it does for the API. Returns the lookup and a cleanup."""
-    from sqlalchemy import create_engine, select
+    from packages.security.boundary_database import create_platform_engine
+    from sqlalchemy import select
     from sqlalchemy.orm import sessionmaker
 
     from app.auth.tenant_isolation_query_guards import (
@@ -197,7 +198,7 @@ def _database_expiry_lookup(database_url: str) -> tuple[ExpiryLookup, Callable[[
     )
     from app.datasets.dataset_upload_store import DatasetUploadSession
 
-    engine = create_engine(database_url)
+    engine = create_platform_engine(database_url)
     factory = sessionmaker(bind=engine)
 
     def lookup(organization_id: uuid.UUID, session_id: uuid.UUID) -> datetime | None:
