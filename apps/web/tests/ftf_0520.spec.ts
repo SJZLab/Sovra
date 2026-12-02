@@ -592,3 +592,38 @@ test("every string and every error code has both en and ar text", () => {
     expect(m.ar.trim(), k).not.toBe("");
   }
 });
+
+test("NEG1 only the route's own 'quality_report_not_found' means pending; a plain 404 is an error", async () => {
+  install({ ...fullRoutes(), [URLS.quality]: [404, { detail: "not_found" }] });
+  mount();
+  await settled();
+  expect(screen.queryByTestId("quality-none")).toBeNull();
+  expect(screen.getByTestId("quality-error").textContent).toContain("(not_found)");
+});
+
+test("identity: within one dataset, an older reply that settles after a reload never overwrites it", async () => {
+  const pending: Array<(r: Response) => void> = [];
+  let datasetCalls = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = String(url).slice(API.length);
+      if (path === URLS.dataset) {
+        datasetCalls += 1;
+        return new Promise<Response>((r) => pending.push(r));
+      }
+      return new Promise(() => {});
+    }),
+  );
+  mount();
+  await waitFor(() => expect(datasetCalls).toBe(1));
+  fireEvent.click(screen.getByTestId("reload-all"));
+  await waitFor(() => expect(datasetCalls).toBe(2));
+  // the NEWER request answers first with the dataset, then the OLDER one with a failure
+  pending[1]!(new Response(JSON.stringify(dataset()), { status: 200 }));
+  await waitFor(() => expect(screen.getByTestId("dataset-name")).toBeTruthy());
+  pending[0]!(new Response(JSON.stringify({ detail: "internal_error" }), { status: 500 }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByTestId("dataset-error")).toBeNull();
+  expect(screen.getByTestId("dataset-name").textContent).toBe("support-conversations");
+});
