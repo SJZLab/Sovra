@@ -270,6 +270,74 @@ def test_identity_startup() -> None:
     )
 
 
+def test_identity_opener_gate() -> None:
+    """Both halves of the identity opener's lazy gate, each in a fresh process (the boundary
+    module not yet loaded): with SOVRA_PRIVATE_BOUNDARY naming the committed manifest
+    (identity: []) the call is refused with no request; with no variable it is plain urllib
+    and never imports the boundary module."""
+    import json
+
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/jwks"
+    script = (
+        "import json, sys, urllib.request\n"
+        f"sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]\n"
+        "from app.auth import oidc_login\n"
+        "before = 'packages.security.privacy_boundary' in sys.modules\n"
+        "try:\n"
+        f"    oidc_login.identity_provider_opener(urllib.request.Request({url!r})).close()\n"
+        "    outcome = 'answered'\n"
+        "except Exception as exc:  # noqa: BLE001\n"
+        "    outcome = type(exc).__name__\n"
+        "after = 'packages.security.privacy_boundary' in sys.modules\n"
+        "print(json.dumps({'before': before, 'after': after, 'outcome': outcome}))\n"
+    )
+    base_env = {k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"}
+    manifest = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+    try:
+        for label, env, expect_answer in (
+            ("variable set", {**base_env, "SOVRA_PRIVATE_BOUNDARY": str(manifest)}, False),
+            ("no variable", base_env, True),
+        ):
+            before = len(hits)
+            proc = subprocess.run(
+                [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+            )
+            lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+            result = json.loads(lines[-1]) if lines else {}
+            ok = result.get("before") is False and (
+                (result.get("outcome") == "answered" and len(hits) == before + 1
+                 and result.get("after") is False)
+                if expect_answer
+                else (result.get("outcome") not in (None, "answered") and len(hits) == before)
+            )  # fmt: skip
+            want = (
+                "plain urllib, boundary never imported" if expect_answer else "refused, no request"
+            )
+            check(
+                "FTF-H027-P4C1-I",
+                f"identity opener, {label}, boundary module not loaded: {want} "
+                f"({result or proc.stderr[-300:]})",
+                ok,
+            )
+    finally:
+        server.shutdown()
+
+
 def test_max_bytes() -> None:
     STATE.mode = "ok"
     check(
@@ -1176,6 +1244,7 @@ def main() -> int:
     os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
     pb._RUNTIME.clear()
     test_identity_startup()
+    test_identity_opener_gate()
     test_max_bytes()
     test_truncation_with_max_bytes()
     test_caller_allowlist()

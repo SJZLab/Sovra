@@ -327,6 +327,34 @@ def test_visible_group_gets_allowlisted_fields() -> None:
     )
 
 
+def test_unexpected_status_with_a_valid_body_is_unreachable() -> None:
+    """A non-200 answer is never read as model-group metadata, whatever its body says
+    (FTF-H027-P4c-A mutation gate: the `status != 200` branch)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    body = json.dumps({"data": [{"model_group": "gpt-a", "mode": "chat"}]}).encode("utf-8")
+    for status in (500, 201):
+        server = _start_https_server(
+            _make_static_handler(group_info_status=status, group_info_body=body)
+        )
+        port = server.server_address[1]
+        result = enrich_visible_model_groups(
+            base_url=f"https://127.0.0.1:{port}",
+            secret_ref=_secret_ref(),
+            secret_config=_SECRET_CONFIG,
+            policy=_policy_for(port),
+            visible_model_ids=("gpt-a",),
+            capability_supported=True,
+        )
+        check(
+            "FTF-0206",
+            f"HTTP {status} with a valid body is unreachable and every id stays limited "
+            f"({result.state}, {result.entries})",
+            result.state == GroupInfoState.UNREACHABLE
+            and all(e.metadata_status == ModelMetadataStatus.LIMITED for e in result.entries),
+        )
+
+
 def test_group_lookup_is_exact_never_normalised() -> None:
     """A visible id that differs from a returned model_group only by case or surrounding
     whitespace never borrows that group's metadata (FTF-H027-P4c-A mutation gate)."""

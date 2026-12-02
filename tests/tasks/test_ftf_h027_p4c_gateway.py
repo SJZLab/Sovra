@@ -351,43 +351,59 @@ def test_families() -> None:
 
 
 def test_env_gate() -> None:
-    """The variable half of the lazy gate: in a fresh process with only
-    SOVRA_PRIVATE_BOUNDARY set (the committed manifest, whose gateway surface is empty) and
-    the boundary module not yet loaded, a gateway call is refused with no request."""
-    script = (
-        "import ipaddress, json, sys\n"
-        f"sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]\n"
-        "from packages.litellm_client import gateway_transport as g\n"
-        "from packages.security.url_policy import ConnectionPolicy\n"
-        "loaded = 'packages.security.privacy_boundary' in sys.modules\n"
-        f"policy = ConnectionPolicy(name='gw', allowed_schemes=frozenset({{'http'}}), "
-        f"allowed_ports=frozenset({{{PORT}}}), "
-        "explicit_private_allowlist=(ipaddress.ip_network('127.0.0.1/32'),))\n"
-        "try:\n"
-        f"    g.gateway_fetch({BASE!r} + '/v1/models', policy, method='GET')\n"
-        "    outcome = 'answered'\n"
-        "except Exception as exc:  # noqa: BLE001\n"
-        "    outcome = type(exc).__name__\n"
-        "print(json.dumps({'loaded': loaded, 'outcome': outcome}))\n"
-    )
+    """Both halves of each gateway transport's lazy gate, each in a fresh process with the
+    boundary module not yet loaded: with SOVRA_PRIVATE_BOUNDARY naming the committed manifest
+    (gateway: []) the call is refused with no request; with no variable it reaches the
+    gateway and never imports the boundary module."""
+    calls = {
+        "gateway_fetch": "g.gateway_fetch(BASE + '/v1/models', policy, method='GET')",
+        "gateway_stream_fetch": (
+            "g.gateway_stream_fetch(BASE + '/v1/chat/completions', policy, method='POST', "
+            "body=b'{\"stream\": true}').close()"
+        ),
+    }
     manifest = ROOT / "infra" / "policies" / "private_data_plane.yaml"
-    before = GATEWAY.requests
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env={**os.environ, "SOVRA_PRIVATE_BOUNDARY": str(manifest)},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
-    result = json.loads(lines[-1]) if lines else {}
-    check(
-        "FTF-H027-P4C-GW",
-        "with only SOVRA_PRIVATE_BOUNDARY set and the boundary module not yet loaded, a "
-        f"gateway call is refused with no request ({result or proc.stderr[-400:]})",
-        result == {"loaded": False, "outcome": "OutboundPolicyError"}
-        and GATEWAY.requests == before,
-    )
+    base_env = {k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"}
+    for name, call in calls.items():
+        script = (
+            "import ipaddress, json, sys\n"
+            f"sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]\n"
+            f"BASE = {BASE!r}\n"
+            "from packages.litellm_client import gateway_transport as g\n"
+            "from packages.security.url_policy import ConnectionPolicy\n"
+            "before = 'packages.security.privacy_boundary' in sys.modules\n"
+            f"policy = ConnectionPolicy(name='gw', allowed_schemes=frozenset({{'http'}}), "
+            f"allowed_ports=frozenset({{{PORT}}}), "
+            "explicit_private_allowlist=(ipaddress.ip_network('127.0.0.1/32'),))\n"
+            "try:\n"
+            f"    {call}\n"
+            "    outcome = 'answered'\n"
+            "except Exception as exc:  # noqa: BLE001\n"
+            "    outcome = type(exc).__name__\n"
+            "after = 'packages.security.privacy_boundary' in sys.modules\n"
+            "print(json.dumps({'before': before, 'after': after, 'outcome': outcome}))\n"
+        )
+        for label, env, expected in (
+            (
+                "variable set",
+                {**base_env, "SOVRA_PRIVATE_BOUNDARY": str(manifest)},
+                {"before": False, "after": True, "outcome": "OutboundPolicyError"},
+            ),
+            ("no variable", base_env, {"before": False, "after": False, "outcome": "answered"}),
+        ):
+            before = GATEWAY.requests
+            proc = subprocess.run(
+                [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+            )
+            lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
+            result = json.loads(lines[-1]) if lines else {}
+            reached = GATEWAY.requests - before
+            check(
+                "FTF-H027-P4C-GW",
+                f"{name}, {label}, boundary module not loaded: {expected['outcome']}, "
+                f"{reached} request(s) ({result or proc.stderr[-400:]})",
+                result == expected and reached == (1 if expected["outcome"] == "answered" else 0),
+            )
 
 
 def test_judge_on_gateway_refused() -> None:
