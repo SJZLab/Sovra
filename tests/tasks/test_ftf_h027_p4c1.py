@@ -486,6 +486,79 @@ def test_gateway_family() -> None:
         pb._RUNTIME.clear()
 
 
+_INSPECT_COMPOSITION = """
+import os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path[:0] = [{root!r}, {api!r}]
+import ipaddress
+import packages.security.privacy_boundary as pb
+from packages.security.url_policy import ConnectionPolicy
+from workers.evaluation.adapters.inspect_adapter import runtime_bridge as rb
+hits = []
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        hits.append(1); self.send_response(200); self.send_header("Content-Length", "2")
+        self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+port = srv.server_address[1]
+surfaces = {{s: [] for s in pb.BOUNDARY_SURFACES}}
+surfaces["judge"] = [{{"name": "ep", "scheme": "http", "host": "127.0.0.1", "port": port,
+                      "network": "127.0.0.1/32"}}]
+pb._RUNTIME["boundary"] = pb.parse_private_boundary({{
+    "schema_version": 1, "boundary_id": "inspect-compose", "profile": "zero_egress",
+    "deployment": {{"account": "a", "cluster": "none", "network": "lo", "storage": "s",
+                   "region": "r", "operator_identities": ["op"]}},
+    "threat_model_exclusions": ["authorized_operator_access", "model_memorization",
+                                "privileged_host_compromise", "ciphertext_only_capture"],
+    "surfaces": surfaces}})
+os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed"
+policy = ConnectionPolicy(name="t", allowed_schemes=frozenset({{"http"}}),
+                          allowed_ports=frozenset({{port}}),
+                          explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),))
+url = f"http://127.0.0.1:{{port}}/x"
+outside = pb.guarded_fetch_in_boundary(url, policy, surface="judge").status
+inside = "no-exception"
+with rb._NetworkGuard() as guard:
+    try:
+        pb.guarded_fetch_in_boundary(url, policy, surface="judge")
+        inside = "returned"
+    except BaseException as exc:
+        inside = type(exc).__name__
+print(outside, inside, len(hits), guard.attempts > 0)
+"""
+
+
+def test_inspect_composition() -> None:
+    """The Inspect runtime_bridge keeps its own network guard: inside a bridged run even a
+    call the boundary declares is refused and recorded (no request reaches the endpoint),
+    outside it the same call goes through. The two compose by intersection; neither
+    widens the other. Run in a subprocess: the guard's audit hook cannot be uninstalled."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _INSPECT_COMPOSITION.format(root=str(ROOT), api=str(ROOT / "apps" / "api")),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    fields = proc.stdout.strip().split()
+    check(
+        "FTF-H027-P4C1-N",
+        "a boundary-declared call goes through outside the Inspect guard and is refused and "
+        f"recorded inside it, one request only ({proc.stdout.strip()!r} {proc.stderr[-160:]!r})",
+        proc.returncode == 0
+        and len(fields) == 4
+        and fields[0] == "200"
+        and fields[1] not in ("returned", "no-exception")
+        and fields[2] == "1"
+        and fields[3] == "True",
+    )
+
+
 def test_error_body_bound() -> None:
     import urllib.error
     import urllib.request
@@ -1015,6 +1088,7 @@ def main() -> int:
     test_error_body_bound()
     test_resolver_refusal_coded()
     test_acquisition_stage()
+    test_inspect_composition()
     test_resolver_size()
     test_registry_digest_routing()
     test_loader_refusals()
