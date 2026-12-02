@@ -33,6 +33,10 @@ loopback Argilla container (production default: https-only).
   Y9  A6: the REAL create_app() on the real database: list / get for a real session, 401 for a
       forged one, and its production https-only dial policy refusing the plain-http binding
       before any claim
+  Y10 FTF-R006-P5b (Section 78.4 revalidation): after the queue was built on a clear report, a
+      newer REAL quality report with an unresolved blocking issue makes the export 409
+      quality_not_clear with nothing written and Argilla never listed; a newer clear report
+      lets the same key export 201
   Y8  Law 17: Argilla really stopped -> 503 argilla_unavailable with the pending row; resumed with
       the same key after restart -> 201; a missing binding / storage / mapping is 503 / 409 with
       nothing written
@@ -1060,6 +1064,48 @@ def section_law17(live: Live) -> None:
         )
 
 
+def section_quality(live: Live) -> None:
+    world, env = live.world, live.env
+    org, project = world.org, world.project
+    data = world.dataset("p5b-q", "training", P2.rows_n(3, "p5bq"))
+    live.approve_mapping(data)
+    queue = world.create(data)
+    erin = world.reviewer("p5b-erin")
+    world.respond(queue, 0, data, erin, "accept")
+    env.quality(world.w, data, clean=False)
+    with running_app(live.app()) as address:
+        c = Client(address)
+        c.login("admin", live.subjects["admin"])
+        coll = path(org, project, queue.id)
+        before = world.counts()
+        for purpose in ("training", "validation"):
+            r = c.call(
+                "POST", coll, "admin", body(purpose, f"p5b-q-{purpose}"), key=f"p5b-k-q-{purpose}"
+            )
+            check(
+                f"Y10: a blocking newer quality report refuses a {purpose} export: 409 quality_not_clear ({r.status} {r.detail})",
+                (r.status, r.detail) == (409, "quality_not_clear"),
+            )
+            check(
+                f"Y10: ... with no export row in the body ({sorted((r.json or {}).keys())})",
+                "export" not in (r.json or {}),
+            )
+        check("Y10: the refusals wrote nothing", world.counts() == before)
+        listed = c.call("GET", coll, "admin")
+        check(
+            f"Y10: the queue lists no export ({listed.status})",
+            listed.status == 200 and (listed.json or {}).get("items") == [],
+        )
+        env.quality(world.w, data)
+        r = c.call(
+            "POST", coll, "admin", body("training", "p5b-q-training"), key="p5b-k-q-training"
+        )
+        check(
+            f"Y10: a newer clear report lets the same key export: 201 completed ({r.status} {r.detail})",
+            r.status == 201 and (r.json or {}).get("status") == "completed",
+        )
+
+
 def section_create_app(live: Live, migration_url: str, app_password: str) -> None:
     """A6: the REAL `create_app()` (its own engine on the app role, its own session resolver
     keyed by SOVRA_SESSION_SIGNING_KEY_VALUE, its own DB membership lookup, OpenBao and storage
@@ -1201,6 +1247,7 @@ def main() -> None:
         section_migration(live, migration_url)
         section_v1(live)
         section_law17(live)
+        section_quality(live)
         section_create_app(live, migration_url, app_password)
     finally:
         identity_store.store_secret_ref, store.resolve_secret_ref, routes.resolve_secret_ref = saved

@@ -49,9 +49,11 @@ from sqlalchemy.exc import OperationalError  # noqa: E402
 from workers.data import import_common as ic  # noqa: E402
 from workers.data.immutable_split_manifest import ROLE_PURPOSE  # noqa: E402
 from workers.data.jsonl_importer import jsonl_events  # noqa: E402
+from workers.data.quality_issue_engine import QualityBlockedError  # noqa: E402
 
 import app.reviews.review_export_store as xstore  # noqa: E402
 from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
+from app.datasets.dataset_quality_store import QualityReportNotFoundError  # noqa: E402
 from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     DatasetSourceAuthorizationError,
     DatasetSourceConnectionNotFoundError,
@@ -617,6 +619,9 @@ class XEnv(P2T.Env):
         "create_upload_session",
         "record_upload_verified_and_create_dataset",
         "write_audit_event",
+        "load_resolved_quality_report",
+        "assert_clear_for_split",
+        "assert_clear_for_training",
     )
 
     def __init__(self, records: int = 4, **kwargs: Any) -> None:
@@ -642,6 +647,10 @@ class XEnv(P2T.Env):
         self.after_first_list: Any = None
         self.x_audits: list[dict[str, Any]] = []
         self.x_statements: list[str] = []
+        # P5b (Section 78.4 revalidation): each report load takes the next verdict ("clear",
+        # "split", "training" -- the assert that refuses -- or "missing"); empty means clear.
+        self.x_quality_plan: list[str] = []
+        self.x_quality_calls: list[str] = []
         self._x_saved = {n: getattr(xstore, n) for n in self._NAMES}
         env = self
 
@@ -756,6 +765,29 @@ class XEnv(P2T.Env):
             )
             return SimpleNamespace(id=dataset_id, version=(latest or 0) + 1)
 
+        def load_report(session: Any, context: Any, **kw: Any) -> Any:
+            check(
+                "G",
+                "the quality report is the source dataset's, held-out included",
+                kw["include_held_out"] is True and context.organization_id == env.org,
+            )
+            verdict = env.x_quality_plan.pop(0) if env.x_quality_plan else "clear"
+            env.x_quality_calls.append("load")
+            if verdict == "missing":
+                raise QualityReportNotFoundError("missing")
+            return SimpleNamespace(verdict=verdict)
+
+        def clear_for(kind: str) -> Any:
+            def assert_clear(report: Any) -> None:
+                env.x_quality_calls.append(kind)
+                if report.verdict == kind:
+                    raise QualityBlockedError(kind, ("issue-1",))
+
+            return assert_clear
+
+        xstore.load_resolved_quality_report = load_report
+        xstore.assert_clear_for_split = clear_for("split")
+        xstore.assert_clear_for_training = clear_for("training")
         xstore.execute_tenant_scoped = passthrough
         xstore.tenant_scoped_session = store_scoped(self)
         xstore.get_dataset = get_dataset

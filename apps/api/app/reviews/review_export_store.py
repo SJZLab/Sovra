@@ -23,7 +23,9 @@ export (0046 trigger).
    `grant_changed` (the source connection no longer authorizes the source purpose, re-checked
    live through FTF-0500); `purpose_not_granted` (it does not authorize the TARGET purpose: the
    export is written on the source's own connection, so a source permission is never expanded to
-   training).
+   training); `quality_not_clear` (Section 78.4 poison/PII revalidation: the source's current
+   resolved quality report fails `assert_clear_for_split`, or `assert_clear_for_training` for a
+   training target; a missing report is not clear).
 2. The export row is claimed per (queue, idempotency key). A replay of a `completed` or `failed`
    key returns that row and calls nothing; a `pending` one (an earlier outage) is resumed.
 3. One database transaction holds the export row (`FOR UPDATE NOWAIT`: a concurrent run of the
@@ -40,7 +42,8 @@ export (0046 trigger).
    (`split_role_conflict`: development content into training or the reverse). A completed export
    of the same read into the same purpose is `duplicate_export`. The canonical JSONL is written
    and verified through the upload path; Argilla is listed AGAIN and must still give the same read
-   digest (`export_source_changed` otherwise); then the dataset version, the provenance rows and
+   digest (`export_source_changed` otherwise); the quality verdict is re-read in the same
+   transaction (`quality_not_clear`, terminal); then the dataset version, the provenance rows and
    the completion commit together.
 
 A failure after the claim leaves the row visible (Law 17): `failed` with its `failure_code` for a
@@ -84,11 +87,20 @@ from workers.data.immutable_split_manifest import (
     pinned_role_for_purpose,
 )
 from workers.data.import_common import ImportMapping
+from workers.data.quality_issue_engine import (
+    QualityBlockedError,
+    assert_clear_for_split,
+    assert_clear_for_training,
+)
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped, tenant_scoped_session
 from app.datasets.dataset_object_source import DatasetObjectStorage
-from app.datasets.dataset_quality_store import excluded_batch_positions
+from app.datasets.dataset_quality_store import (
+    QualityReportNotFoundError,
+    excluded_batch_positions,
+    load_resolved_quality_report,
+)
 from app.datasets.dataset_source_connection_crud import (
     DatasetSourceAuthorizationError,
     DatasetSourceConnectionNotFoundError,
@@ -160,6 +172,7 @@ _TERMINAL = frozenset(
         "storage_rejected",
         "grant_changed",
         "argilla_rejected",
+        "quality_not_clear",
     }
 )
 _TRANSIENT = frozenset(
@@ -282,6 +295,28 @@ def locked_role_verdict(role: str, same_project: bool, target_purpose: str) -> s
     return None
 
 
+def _quality_clear(
+    session: Session,
+    context: TenantContext,
+    project_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    target_purpose: str,
+) -> bool:
+    """Section 78.4: an approved export revalidates the poison/PII checks. The source's CURRENT
+    resolved quality report (FTF-0517/0518) must be clear for a split, and for training when the
+    target is training. A missing report is not clear."""
+    try:
+        report = load_resolved_quality_report(
+            session, context, project_id=project_id, dataset_id=dataset_id, include_held_out=True
+        )
+        assert_clear_for_split(report)
+        if target_purpose == "training":
+            assert_clear_for_training(report)
+    except (QualityReportNotFoundError, QualityBlockedError):
+        return False
+    return True
+
+
 def _preflight(
     session: Session, context: TenantContext, queue_id: uuid.UUID, target_purpose: str
 ) -> tuple[Any, uuid.UUID, str]:
@@ -332,6 +367,8 @@ def _preflight(
         )
     except DatasetSourceAuthorizationError:
         raise ReviewExportError("purpose_not_granted") from None
+    if not _quality_clear(session, context, queue.project_id, queue.dataset_id, target_purpose):
+        raise ReviewExportError("quality_not_clear")
     return queue, connection_id, dataset.purpose
 
 
@@ -743,6 +780,12 @@ def _run(
             raise _Stop("export_source_changed") from None
         if again != read:
             raise _Stop("export_source_changed")
+        # The quality verdict is re-read in the transaction that writes the version: a report
+        # that turned blocking after the pre-claim check ends the export `failed`.
+        if not _quality_clear(
+            session, context, queue.project_id, queue.dataset_id, export.target_purpose
+        ):
+            raise _Stop("quality_not_clear")
         try:
             dataset = record_upload_verified_and_create_dataset(
                 session,

@@ -3038,6 +3038,7 @@ x-review-export-error-status:
   no_approved_records: 409
   not_found: 404
   purpose_not_granted: 409
+  quality_not_clear: 409
   queue_not_found: 404
   queue_not_ready: 409
   request_too_large: 413
