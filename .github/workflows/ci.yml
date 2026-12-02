@@ -5469,7 +5469,6 @@ jobs:
     env:
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1504
       SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
-      SOVRA_IDOR_EVIDENCE_DIR: ${{ runner.temp }}/idor-evidence
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install uv
@@ -5477,6 +5476,8 @@ jobs:
       - name: Install Python dependencies (apps/api workspace member)
         run: uv sync --all-packages
       - name: Prove no route or object key lets one tenant or project read or change another's (live matrix, S3 layer, fault -> RED)
+        env:
+          SOVRA_IDOR_EVIDENCE_DIR: ${{ runner.temp }}/idor-evidence
         run: uv run python3 tests/security/idor_live.py
 
   inspect-target-bridge-integration:
