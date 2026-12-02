@@ -257,13 +257,13 @@ def _parser() -> argparse.ArgumentParser:
     lease_beat.add_argument("--organization-id", required=True)
     lease_beat.add_argument("--project-id", required=True)
     lease_beat.add_argument("--state", required=True, choices=sorted(wh.LAST_STATES))
-    lease_beat.set_defaults(lease_run=_lease_heartbeat)
+    lease_beat.set_defaults(handler=_heartbeat_command, lease_run=_lease_heartbeat)
     lease_reap = lease_ops.add_parser(
         "reap-expired", help="terminate (verified) every lease that stopped beating"
     )
     lease_reap.add_argument("--organization-id", required=True)
     _verified_limits(lease_reap)
-    lease_reap.set_defaults(lease_run=_lease_reap)
+    lease_reap.set_defaults(handler=_heartbeat_command, lease_run=_lease_reap)
     lease.set_defaults(handler=_device_lease)
 
     estimate = commands.add_parser(
@@ -360,13 +360,13 @@ def _parser() -> argparse.ArgumentParser:
     _byoc_scope(byoc_beat)
     _beat_args(byoc_beat)
     byoc_beat.add_argument("--lease-record-id", required=True)
-    byoc_beat.set_defaults(byoc_run=_byoc_heartbeat)
+    byoc_beat.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_heartbeat)
     byoc_reap = byoc_ops.add_parser(
         "reap-expired", help="terminate (verified) every job lease that stopped beating"
     )
     _byoc_scope(byoc_reap)
     _verified_limits(byoc_reap)
-    byoc_reap.set_defaults(byoc_run=_byoc_reap)
+    byoc_reap.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_reap)
     byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
 
@@ -594,13 +594,7 @@ def _byoc_kubernetes(
             job_leases=(
                 BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
                 if args.byoc_run
-                in (
-                    _byoc_submit,
-                    _byoc_cancel,
-                    _byoc_terminate_verified,
-                    _byoc_reconcile,
-                    _byoc_reap,
-                )
+                in (_byoc_submit, _byoc_cancel, _byoc_terminate_verified, _byoc_reconcile)
                 else None
             ),
             identity_key=(
@@ -830,12 +824,7 @@ def _device_lease(
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    if args.lease_run in (
-        _lease_terminate_verified,
-        _lease_reconcile,
-        _lease_heartbeat,
-        _lease_reap,
-    ):
+    if args.lease_run in (_lease_terminate_verified, _lease_reconcile):
         try:
             result = args.lease_run(provider, args, environ)
         except ValueError as exc:
@@ -844,15 +833,7 @@ def _device_lease(
     else:
         result = args.lease_run(provider, args)
     print(json.dumps(result.to_dict(), sort_keys=True))
-    ok = isinstance(
-        result,
-        ComputeLease
-        | ComputeStatus
-        | TerminationResult
-        | vt.TerminationResult
-        | wh.BeatOutcome
-        | wh.ReapReport,
-    )
+    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult | vt.TerminationResult)
     return EXIT_SUPPORTED if ok and not _unverified(result) else EXIT_BLOCKED
 
 
@@ -951,8 +932,6 @@ def _refused_result(code: str) -> vt.TerminationResult:
 
 
 def _unverified(result: object) -> bool:
-    if isinstance(result, wh.BeatOutcome | wh.ReapReport | HeartbeatRefusal):
-        return not result.ok
     return isinstance(result, vt.TerminationResult) and result.status != vt.CLEARED
 
 
@@ -1296,6 +1275,52 @@ def _byoc_reap(
     _canonical_uuid(args.project_id)
     port = vt.adapt_byoc_provider(provider)
     return _reap(args, environ, "byoc_kubernetes", port, _byoc_scope_digest(args), args.project_id)
+
+
+def _heartbeat_command(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`device-lease heartbeat|reap-expired` and `byoc-kubernetes heartbeat|reap-expired`: build
+    the provider the verb needs (no machine probe; BYOC job leases only for the reap, which
+    releases them), run it, print the typed result and exit 0 only for ACCEPTED / REAPED."""
+    try:
+        org = _canonical_uuid(args.organization_id)
+        provider: LocalNvidiaProvider | BYOCKubernetesProvider
+        if args.command == "device-lease":
+            run: Callable[..., Any] = args.lease_run
+            provider = LocalNvidiaProvider(
+                approved_paths=ApprovedLocalPaths.from_environment(environ),
+                work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+                min_free_storage_bytes=1,
+                object_store=None,
+                allow_development_host=False,
+                host=host,
+                lease_store=LEASE_STORE(environ, org),
+            )
+        else:
+            run = args.byoc_run
+            provider = BYOCKubernetesProvider(
+                kubectl=KUBECTL_FACTORY(args.context),
+                organization_id=args.organization_id,
+                project_id=args.project_id,
+                namespace=args.namespace,
+                admission=None,
+                gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
+                controls=BYOC_CONTROLS,
+                events=_event_to_stderr,
+                job_leases=BYOC_JOB_LEASES(environ, org) if run is _byoc_reap else None,
+                identity_key=BYOC_IDENTITY_KEY(environ),
+            )
+        result = run(provider, args, environ)
+    except (ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if result.ok else EXIT_BLOCKED
+
+
+# The local lease store for the heartbeat command's provider; the task test swaps it for a double.
+LEASE_STORE: Callable[[Mapping[str, str], uuid.UUID], LeaseStore] = _sql_lease_store
 
 
 def _exact(value: object, keys: tuple[str, ...], name: str) -> dict[str, Any]:
