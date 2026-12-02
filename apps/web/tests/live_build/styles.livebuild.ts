@@ -345,10 +345,8 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
     ...rows,
   ].join("\n");
   if (process.env.SOVRA_AXE_TABLE) writeFileSync(process.env.SOVRA_AXE_TABLE, table);
-  // Owned elsewhere, not fixed here: dataset-upload's unlabelled file input (axe `label`) is
-  // FTF-0501-F1, which adds its own real-build pin. Nothing else may remain.
-  const owned = (f: string) => /^dataset-upload (en|ar) (light|dark): label input$/.test(f);
-  expect(all.filter((f) => !owned(f))).toEqual([]);
+  // FTF-0501-F1: dataset-upload's unlabelled file input is fixed; nothing may remain anywhere.
+  expect(all).toEqual([]);
 }, 600_000);
 
 async function size(page: Page, selector: string) {
@@ -415,3 +413,33 @@ test("(6) confirm dialogs: the danger Sync confirm differs from Cancel and from 
     await page.context().close();
   }
 });
+
+test("FTF-0501-F1 dataset-upload on the real build: the file input is named, axe-clean and fits 390 and 320 px, en and ar, light and dark", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const scheme of ["light", "dark"] as const) {
+      for (const width of [1280, 390, 320]) {
+        const context = await browser.newContext({
+          colorScheme: scheme,
+          viewport: { width, height: 900 },
+        });
+        const page = await context.newPage();
+        await page.goto(
+          `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}&lang=${locale}`,
+          { waitUntil: "networkidle" },
+        );
+        const where = `${locale} ${scheme} ${width}px`;
+        const name = await page
+          .getByTestId("upload-file-input")
+          .evaluate((el) => (el as HTMLInputElement).labels?.[0]?.textContent?.trim() ?? "");
+        expect(name, where).toBe(locale === "ar" ? "الملف" : "File");
+        expect(await page.evaluate(() => document.documentElement.lang), where).toBe(locale);
+        expect(await axeOn(page), where).toEqual([]);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${where} horizontal overflow`).toBeLessThanOrEqual(0);
+        await context.close();
+      }
+    }
+  }
+}, 300_000);
