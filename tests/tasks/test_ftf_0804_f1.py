@@ -35,7 +35,7 @@ import io
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -217,7 +217,10 @@ def section_g() -> None:
         "G11",
         f"admission (dry run, probes) admits the gke allowance ({type(result).__name__})",
         isinstance(result, psp.ProvisioningAdmitted)
-        and result.evidence["cloud_metadata_egress"]["verified_on_real_cluster"] is False,
+        and dict(cast(dict, result.evidence["cloud_metadata_egress"])).get(
+            "verified_on_real_cluster"
+        )
+        is False,
     )
 
 
@@ -293,7 +296,7 @@ def section_a() -> None:
     )
     real = t4.provider(k, adm=t4.policy(storage=decl))
 
-    def controls(target: Any, kubectl: Any, **_: Any) -> tuple[tuple[Any, ...], dict]:
+    def controls(target: Any, kubectl: Any, **_: Any) -> Any:
         return psp.validate_cluster_controls(target, cluster(cloud="aks"), clock=t5.Clock())
 
     real._controls = controls
