@@ -24,6 +24,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1023,14 +1024,26 @@ def seed_project_kind(
             },
         )
         policy_id = ensure_budget_policy(conn, org, project_id)
-        config = {
-            "schema_version": "training_config.v1",
-            "method": "lora",
-            "data": {
-                "train": {"role": "train", "split_manifest_id": str(manifest_id)},
-                "validation": {"role": "validation", "split_manifest_id": str(manifest_id)},
-            },
-        }
+        # A REAL resolved config document: FTF-0703's own AUTO-resolution fixture (the FTF-0702
+        # engine over typed inputs), serialised exactly as the store does, with its own hash --
+        # every read re-verifies the hash and the estimate reads the resolved fields.
+        sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+        import test_ftf_0703 as t0703  # noqa: PLC0415
+
+        from app.training.training_experiment_store import (  # noqa: PLC0415
+            canonical_config_json,
+        )
+
+        # The fixture's split manifest id is a module constant of the FTF-0703/0806 fixtures;
+        # resolving with it set to this project's locked manifest keeps the document consistent
+        # with the row (ck_training_experiments_config_consistency).
+        saved_man = (t0703.MAN, t0703.t806.MAN)
+        t0703.MAN = t0703.t806.MAN = str(manifest_id)
+        try:
+            resolved = t0703.auto_config()
+        finally:
+            t0703.MAN, t0703.t806.MAN = saved_man
+        config = json.loads(canonical_config_json(resolved.doc))
         return _insert(
             conn,
             "training_experiments",
@@ -1039,10 +1052,10 @@ def seed_project_kind(
                 "project_id": project_id,
                 "name": marker(tag, "experiment"),
                 "version": 1,
-                "method": "lora",
-                "config_schema_version": "training_config.v1",
+                "method": config["method"],
+                "config_schema_version": config["schema_version"],
                 "config_json": json.dumps(config),
-                "config_sha256": marker_sha256(tag, "expconfig"),
+                "config_sha256": resolved.config_sha256,
                 "trainable_artifact_id": artifact_id,
                 "split_manifest_id": manifest_id,
                 "frozen_manifest_sha256": frozen,
@@ -1297,6 +1310,10 @@ ALL_ROLES = (
 _ORG = "/api/v1/organizations/{organization_id}"
 _ZERO_SHA = "0" * 64
 WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", _ORG + "/projects/{project_id}/training/estimate"): {
+        "experiment_id": "$own:training_experiment",
+        "cost_profile_id": "$own:cost_profile",
+    },
     ("POST", _ORG + "/projects/{project_id}/model-versions/{model_version_id}/roles"): {
         "role": "candidate",
         "idempotency_key": "idor-role-1",
@@ -1451,7 +1468,7 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     },
     ("POST", _ORG + "/projects/{project_id}/target-connections/github-branches"): {
         "credential": "x",
-        "repository_identity": "not a repo",
+        "repository_identity": "acme/idor-repo",
         "page": 0,
     },
     ("POST", _ORG + "/projects/{project_id}/target-connections/github-repositories"): {
@@ -1460,7 +1477,7 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     },
     ("POST", _ORG + "/projects/{project_id}/target-connections/github-resolve-ref"): {
         "credential": "x",
-        "repository_identity": "not a repo",
+        "repository_identity": "acme/idor-repo",
         "ref": "main",
         "target_application_connection_id": "$own:target_connection",
     },
@@ -1469,7 +1486,7 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
         _ORG + "/projects/{project_id}/target-connections/{connection_id}/github-source-snapshot",
     ): {
         "credential": "x",
-        "repository_identity": "not a repo",
+        "repository_identity": "acme/idor-repo",
         "ref": "main",
         "supersedes_snapshot_id": "$own:target_source_snapshot",
     },
@@ -1676,6 +1693,19 @@ def gateway_resolution_verdict(
     return CellVerdict(
         method, template, slot, f"{id_class}:gateway", role, len(calls), tuple(problems)
     )
+
+
+#: Response fields that carry the server's own clock for THIS request (never anything the caller
+#: or another tenant supplied), masked before comparing two responses, by route-verb.
+VOLATILE_RESPONSE_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("POST", _ORG + "/projects/{project_id}/training/estimate"): ("as_of",),
+}
+
+
+def _mask_volatile(body: bytes, fields: tuple[str, ...]) -> bytes:
+    for name in fields:
+        body = re.sub(rb'"' + name.encode() + rb'":"[^"]*"', b'"' + name.encode() + b'":"*"', body)
+    return body
 
 
 #: A destructive verb whose positive control needs more of the chain than its last path slot:
@@ -1925,6 +1955,15 @@ def run_live_matrix(
                         body=body,
                         headers={"Idempotency-Key": "idor-" + uuid.uuid4().hex},
                     )
+                    volatile = VOLATILE_RESPONSE_FIELDS.get((method, template))
+                    if volatile:
+                        observed = dataclasses.replace(
+                            observed,
+                            body=_mask_volatile(observed.body, volatile),
+                            headers=tuple(
+                                (k, v) for k, v in observed.headers if k.lower() != "content-length"
+                            ),
+                        )
                     if not echo:
                         return observed
                     sent = (
@@ -2549,6 +2588,11 @@ def main() -> None:
         from idor_suite import guard_roles  # noqa: PLC0415
 
         roles = guard_roles(app, t0103a._flatten_routes)
+        drift = sorted(set(roles) ^ set(ROUTE_REGISTRY))
+        if drift:
+            # The live surface and the registry must match here too, not only in the no-DB
+            # gate: a route this run cannot see is a route it cannot drive.
+            raise IdorSuiteError(f"registry differs from the served app: {drift[:5]}")
         started = time.monotonic()
         report = run_live_matrix(base_url, owner, tenants, roles, storage.digest)
         report.verdicts += run_storage_layer(base_url, owner, tenants, storage)
