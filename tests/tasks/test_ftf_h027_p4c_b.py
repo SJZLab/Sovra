@@ -1076,8 +1076,11 @@ def test_bindings_and_entry_points() -> None:
         auto_input_recording,
         compute_estimate_binding,
         device_lease_binding,
+        heartbeat_binding,
         reconciliation_binding,
     )
+
+    from app.compute import lease_heartbeat_store
 
     cid = "FTF-H027-P4C-B-DATA"
     pg = {
@@ -1094,12 +1097,31 @@ def test_bindings_and_entry_points() -> None:
         "job lease store": device_lease_binding.SqlJobLeaseStore,
         "reconciliation store": reconciliation_binding.SqlReconciliationStore,
         "serving store": serving_store_binding.SqlServingStore,
+        "heartbeat store": heartbeat_binding.SqlHeartbeatStore,
     }
     factories = {
         "compute estimate": compute_estimate_binding.session_factory_from_environment,
         "auto inputs": auto_input_recording.session_factory_from_environment,
     }
-    extra: dict[str, dict[str, Any]] = {"reconciliation store": {"scope": "s-1"}}
+    extra: dict[str, dict[str, Any]] = {
+        "reconciliation store": {"scope": "s-1"},
+        "heartbeat store": {"server_key": None},
+    }
+    bad_settings = _outcome(
+        partial(
+            heartbeat_binding.SqlHeartbeatStore.from_environment,
+            {"SOVRA_DATABASE_URL": url, lease_heartbeat_store.INTERVAL_ENV: "soon"},
+            org,
+            server_key=None,
+            request_id="r-1",
+        )
+    )
+    check(
+        cid,
+        f"heartbeat store: malformed heartbeat settings are a ValueError carrying only the "
+        f"refusal code, before any engine ({bad_settings!r})",
+        type(bad_settings) is ValueError and str(bad_settings) == "invalid_heartbeat_settings",
+    )
 
     def held(obj: object) -> list[object]:
         values: list[object] = []
@@ -1765,6 +1787,13 @@ def test_rest_and_preview_contracts() -> None:
         cid,
         f"REST source: an unreachable source is an outage, never a refusal ({out!r})",
         type(out) is trace.SourceUnavailableError and len(sent) == 1,
+    )
+    out, _sent = rest(partial(lambda b, _n: _reply(b), b"{not json"))
+    check(
+        cid,
+        f"REST source: a body that is not JSON is an unknown contract ({out!r})",
+        type(out) is trace.UnknownSourceContractError
+        and str(out).startswith("the REST/trace source's response was not valid JSON"),
     )
     for label, body, message in (
         ("a non-object body", b"[1]", "the REST/trace source's response was not a JSON object"),
