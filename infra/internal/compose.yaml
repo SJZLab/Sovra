@@ -103,15 +103,7 @@ services:
 
   mlflow-bucket:
     build: ./mlflow
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - >-
-        AWS_ACCESS_KEY_ID=$$(cat /run/secrets/sovra_s3_mlflow_access_key)
-        AWS_SECRET_ACCESS_KEY=$$(cat /run/secrets/sovra_s3_mlflow_secret_key)
-        python3 -c "import boto3, botocore;
-        s3 = boto3.client('s3', endpoint_url='http://seaweedfs-mlflow:8333', region_name='us-east-1');
-        names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])];
-        'mlflow-artifacts' in names or s3.create_bucket(Bucket='mlflow-artifacts')"
+    entrypoint: ["/bin/sh", "/opt/mlflow/entrypoint.sh", "bucket"]
     secrets:
       - sovra_s3_mlflow_access_key
       - sovra_s3_mlflow_secret_key
@@ -146,7 +138,7 @@ services:
       - ./redis/start.sh:/etc/sovra/start.sh:ro
     networks: [review]
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --user argilla --pass \"$$(cat /run/secrets/sovra_redis_argilla)\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -179,7 +171,7 @@ services:
       - opensearch_data:/usr/share/opensearch/data
     networks: [review]
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf --cacert /usr/share/opensearch/config/sovra-tls/ca.pem -u \"argilla:$$(cat /run/secrets/sovra_opensearch_argilla)\" https://opensearch:9200/_cluster/health >/dev/null"]
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
       interval: 10s
       timeout: 5s
       retries: 30
