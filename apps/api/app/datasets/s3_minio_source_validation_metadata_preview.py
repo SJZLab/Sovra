@@ -233,10 +233,13 @@ class SourceUnavailableError(S3MinioSourceValidationError):
     (non-200) status or an unparsable response body."""
 
 
-class PreviewDestinationRefusedError(S3MinioSourceValidationError, OutboundPolicyError):
+class PreviewDestinationRefusedError(OutboundPolicyError):
     """The connection policy or the declared private boundary refused the endpoint before
     any request (FTF-H027-P4c-B): a refusal, never `SourceUnavailableError` and never
-    retried. Still an FTF-H006 `OutboundPolicyError`, so existing policy handling holds."""
+    retried. It is an FTF-H006 `OutboundPolicyError` and deliberately NOT an
+    `S3MinioSourceValidationError`: a caller that handles validation defects first (S3
+    ingestion's `snapshot_s3_source`) still reports it as a policy refusal, exactly as it
+    did before this wrapper existed."""
 
     code = "destination_refused"
 

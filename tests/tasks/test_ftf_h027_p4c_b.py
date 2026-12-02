@@ -250,7 +250,7 @@ def _mlflow_refused(r: Any) -> bool:
 def _preview_refused(r: Any) -> bool:
     return (
         type(r) is preview.PreviewDestinationRefusedError
-        and not isinstance(r, preview.SourceUnavailableError)
+        and not isinstance(r, preview.S3MinioSourceValidationError)
         and isinstance(r, OutboundPolicyError)
         and "bucket" not in str(r)
     )
@@ -1215,6 +1215,12 @@ FAULTS: list[tuple[str, str, str, str]] = [
         r"    fetch: GuardedFetchFn = preview_fetch,",
         '    fetch: GuardedFetchFn = __import__("packages.security.outbound_guard", '
         'fromlist=["x"]).guarded_fetch,',
+    ),
+    (
+        "preview",
+        "a preview refusal typed as a validation defect (S3 ingestion would misreport it)",
+        r"class PreviewDestinationRefusedError\(OutboundPolicyError\):",
+        "class PreviewDestinationRefusedError(S3MinioSourceValidationError, OutboundPolicyError):",
     ),
     (
         "preview",
