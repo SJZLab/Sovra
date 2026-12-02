@@ -539,6 +539,12 @@ class _AuthorityGuard:
     ) -> None:
         self._port, self._leases, self._record_id, self._live = port, leases, record_id, live
 
+    def bound(self, request: vt.TerminationRequest) -> _AuthorityGuard:
+        # FTF-0802-F1: the wrapped port is bound to the request's fencing epoch too.
+        return _AuthorityGuard(
+            vt.bind_port(self._port, request), self._leases, self._record_id, self._live
+        )
+
     async def terminate(self, lease_id: str) -> vt.TerminationOutcome:
         authority = await asyncio.to_thread(
             _cleanup_authority, self._leases, lease_id, self._record_id, self._live
@@ -1057,6 +1063,7 @@ async def _sweep_local_org(
             provider=LOCAL,
             request_id=f"sweep-{uuid.uuid4()}",
             holder_ref=holder,
+            fencing_epoch=getattr(lease, "fencing_epoch", None),
             max_attempts=max_attempts,
         )
         result = await vt.terminate_and_verify(

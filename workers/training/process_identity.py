@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Final
 
 __all__ = [
+    "ANOTHER_HOST",
     "GONE",
     "UNVERIFIED",
     "ProcStat",
@@ -46,6 +47,7 @@ __all__ = [
 
 GONE: Final = "gone"
 UNVERIFIED: Final = "unverified"
+ANOTHER_HOST: Final = "another_host"
 PROC: Final = "/proc"
 MACHINE_ID_PATH: Final = "/etc/machine-id"
 BOOT_ID_PATH: Final = "/proc/sys/kernel/random/boot_id"
@@ -198,10 +200,13 @@ def kill_group_and_verify(
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """`gone` once no member of the recorded group is alive, else `unverified`. A group recorded
-    on another host is never touched (`unverified`); one recorded in an earlier boot of THIS host
-    died with that boot (`gone`)."""
-    if host_id() != identity.host_id:
+    on another host is never touched (`another_host`); one recorded in an earlier boot of THIS
+    host died with that boot (`gone`)."""
+    here = host_id()
+    if here is None:
         return UNVERIFIED
+    if here != identity.host_id:
+        return ANOTHER_HOST
     current = boot_id()
     if current is None:
         return UNVERIFIED

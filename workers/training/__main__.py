@@ -243,12 +243,19 @@ def _parser() -> argparse.ArgumentParser:
     provision.add_argument("--allow-development-host", action="store_true")
     provision.set_defaults(lease_run=_lease_provision)
     for name, text, run in (
-        ("status", "read a lease", _lease_status),
-        ("terminate", "release a lease", _lease_terminate),
+        ("status", "read a lease (holder and fencing epoch included)", _lease_status),
+        (
+            "terminate",
+            "kill and verify the lease's trainer and device free on this host, then release it",
+            _lease_terminate,
+        ),
     ):
         op = lease_ops.add_parser(name, help=text)
         op.add_argument("--organization-id", required=True)
         op.add_argument("--lease-id", required=True)
+        if run is _lease_terminate:
+            op.add_argument("--holder-ref", required=True)
+            _epoch_arg(op)
         op.set_defaults(lease_run=run)
     verified = lease_ops.add_parser(
         "terminate-verified", help="release a lease, verify it gone, keep a durable record"
@@ -258,6 +265,7 @@ def _parser() -> argparse.ArgumentParser:
     verified.add_argument("--job-id", required=True)
     verified.add_argument("--lease-id", required=True)
     verified.add_argument("--holder-ref", required=True)
+    _epoch_arg(verified)
     _verified_limits(verified)
     verified.set_defaults(lease_run=_lease_terminate_verified)
     lease_reconcile = lease_ops.add_parser(
@@ -266,6 +274,7 @@ def _parser() -> argparse.ArgumentParser:
     lease_reconcile.add_argument("--organization-id", required=True)
     lease_reconcile.add_argument("--key", required=True)
     lease_reconcile.add_argument("--holder-ref", required=True)
+    _epoch_arg(lease_reconcile)
     _verified_limits(lease_reconcile)
     lease_reconcile.set_defaults(lease_run=_lease_reconcile)
     lease_beat = lease_ops.add_parser("heartbeat", help="send one signed heartbeat for a lease")
@@ -391,6 +400,7 @@ def _parser() -> argparse.ArgumentParser:
     _byoc_scope(byoc_verified)
     byoc_verified.add_argument("--job-id", required=True)
     byoc_verified.add_argument("--lease-id", required=True)
+    _epoch_arg(byoc_verified)
     _verified_limits(byoc_verified)
     byoc_verified.set_defaults(byoc_run=_byoc_terminate_verified)
     byoc_reconcile = byoc_ops.add_parser(
@@ -398,6 +408,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     _byoc_scope(byoc_reconcile)
     byoc_reconcile.add_argument("--key", required=True)
+    _epoch_arg(byoc_reconcile)
     _verified_limits(byoc_reconcile)
     byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
     byoc_beat = byoc_ops.add_parser(
@@ -893,7 +904,42 @@ def _lease_status(provider: LocalNvidiaProvider, args: argparse.Namespace) -> ob
 
 
 def _lease_terminate(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
-    return asyncio.run(provider.terminate(args.lease_id))
+    return asyncio.run(
+        provider.terminate(
+            args.lease_id, holder_ref=args.holder_ref, fencing_epoch=args.fencing_epoch
+        )
+    )
+
+
+def _epoch_arg(parser: argparse.ArgumentParser) -> None:
+    """FTF-0802-F1: the lease's fencing epoch (`device-lease status` / `byoc-kubernetes status`
+    shows it). A terminate at any other epoch is refused `stale_epoch`."""
+    parser.add_argument("--fencing-epoch", type=_positive_epoch, required=True)
+
+
+def _positive_epoch(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or len(text) > 19:
+        raise argparse.ArgumentTypeError("the fencing epoch is a positive integer")
+    value = int(text)
+    if not 1 <= value <= vt.MAX_FENCING_EPOCH:
+        raise argparse.ArgumentTypeError("the fencing epoch is a positive integer")
+    return value
+
+
+def _sql_trainer_facts(environ: Mapping[str, str], organization_id: uuid.UUID) -> object | None:
+    """FTF-0802-F1: the trainer identities and reap-due check a local terminate needs (None with
+    no database: the terminate is then BLOCKED `trainer_store_not_configured`, never a release)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.heartbeat_binding import SqlTrainerFacts
+
+    return SqlTrainerFacts.from_environment(
+        environ, organization_id, request_id=f"trainer-facts-{uuid.uuid4()}"
+    )
+
+
+TRAINER_FACTS = _sql_trainer_facts
 
 
 def _device_lease(
@@ -923,6 +969,7 @@ def _device_lease(
             allow_development_host=probes_machine and args.allow_development_host,
             host=host,
             lease_store=store,
+            termination_facts=cast(Any, TRAINER_FACTS(environ, organization_id)),
         )
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
@@ -1045,6 +1092,7 @@ def _verified_run(
     *,
     reconcile_key: str | None = None,
     reconcile_as: tuple[str, str | None, str | None] = ("", None, None),
+    reconcile_epoch: int | None = None,
     limits: tuple[int, float] = (vt.DEFAULT_MAX_ATTEMPTS, vt.DEFAULT_DEADLINE_SECONDS),
 ) -> vt.TerminationResult:
     """One verified termination. For `reconcile`, the stored record names the resource: `request`
@@ -1080,6 +1128,7 @@ def _verified_run(
                 provider=provider,
                 request_id=f"reconcile-{uuid.uuid4()}",
                 holder_ref=holder,
+                fencing_epoch=reconcile_epoch,
                 max_attempts=attempts,
                 deadline_seconds=deadline,
             )
@@ -1141,6 +1190,7 @@ def _lease_terminate_verified(
         provider="local_nvidia",
         request_id=f"terminate-{uuid.uuid4()}",
         holder_ref=args.holder_ref,
+        fencing_epoch=args.fencing_epoch,
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
@@ -1160,6 +1210,7 @@ def _lease_reconcile(
         None,
         reconcile_key=args.key,
         reconcile_as=("local_nvidia", None, args.holder_ref),
+        reconcile_epoch=args.fencing_epoch,
         limits=limits,
     )
 
@@ -1178,6 +1229,7 @@ def _byoc_terminate_verified(
         lease_id=args.lease_id,
         provider="byoc_kubernetes",
         request_id=f"terminate-{uuid.uuid4()}",
+        fencing_epoch=args.fencing_epoch,
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
@@ -1209,6 +1261,7 @@ def _byoc_reconcile(
         None,
         reconcile_key=args.key,
         reconcile_as=("byoc_kubernetes", args.project_id, None),
+        reconcile_epoch=args.fencing_epoch,
         limits=limits,
     )
 
@@ -1477,6 +1530,7 @@ def _device_lease_sweep(
             allow_development_host=False,
             host=host,
             lease_store=LEASE_STORE(environ, _canonical_uuid(org)),
+            termination_facts=cast(Any, TRAINER_FACTS(environ, _canonical_uuid(org))),
         )
         return vt.adapt_local_nvidia_provider(provider)
 
@@ -1698,6 +1752,7 @@ def _reap(
             provider=provider_name,
             request_id=f"reap-{uuid.uuid4()}",
             holder_ref=stopped.holder_ref if local else None,
+            fencing_epoch=stopped.fencing_epoch,
             max_attempts=attempts,
             deadline_seconds=deadline,
         )
@@ -1763,6 +1818,7 @@ def _heartbeat_command(
                 allow_development_host=False,
                 host=host,
                 lease_store=LEASE_STORE(environ, org),
+                termination_facts=cast(Any, TRAINER_FACTS(environ, org)),
             )
         else:
             run = args.byoc_run

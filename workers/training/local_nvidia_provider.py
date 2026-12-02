@@ -49,10 +49,16 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from workers.training.process_identity import (
+    ANOTHER_HOST,
+    GONE,
+    TrainerIdentity,
+    kill_group_and_verify,
+)
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
@@ -61,6 +67,7 @@ from workers.training.compute_estimation import (
 )
 from workers.training.nvidia_environment_validation import (
     PROBE_ORDER,
+    RealHostAccess,
     BlockedEnvironment,
     EnvironmentRequirements,
     HostAccess,
@@ -126,7 +133,21 @@ LEASE_REFUSAL_CODES: tuple[str, ...] = (
     "device_busy",
     "holder_conflict",
     "lease_not_found",
+    "lease_holder_mismatch",
+    "stale_epoch",
 )
+# FTF-0802-F1: why a local terminate could not verify the device free. Each is a BLOCKED answer:
+# verified termination keeps the lease and its charge open (RECONCILIATION_REQUIRED), never CLEARED.
+TERMINATION_BLOCKED_CODES: tuple[str, ...] = (
+    "trainer_store_not_configured",
+    "trainer_store_unavailable",
+    "gpu_probe_unreadable",
+    "lease_on_another_host",
+    "trainer_unverified",
+    "lease_not_expired",
+    "device_still_in_use",
+)
+NVIDIA_SMI_SECONDS = 30.0
 MAX_HOLDER_REF_CHARS = 128
 MAX_APPROVED_ROOTS = 16
 MAX_PATH_CHARS = 4096
@@ -497,7 +518,59 @@ _REFUSAL_DETAILS: dict[str, str] = {
     "device_busy": "every eligible device already carries an active lease",
     "holder_conflict": "the holder already holds an active lease for a different request",
     "lease_not_found": "no such lease",
+    "lease_holder_mismatch": "the lease is held by another holder",
+    "stale_epoch": "the lease is at another fencing epoch",
 }
+
+_BLOCKED_DETAILS: dict[str, str] = {
+    "trainer_store_not_configured": "no trainer store is configured; the device cannot be verified",
+    "trainer_store_unavailable": "the lease's recorded trainers cannot be read",
+    "gpu_probe_unreadable": "nvidia-smi could not be read on this host",
+    "lease_on_another_host": "the lease's device or trainer is not on this host",
+    "trainer_unverified": "the lease's trainer group could not be verified gone",
+    "lease_not_expired": "no trainer was recorded and the lease is not past its expiry and grace",
+    "device_still_in_use": "a compute process still runs on the lease's device",
+}
+
+
+@dataclass(frozen=True)
+class TerminationBlocked:
+    """FTF-0802-F1: the lease was NOT released because the device could not be verified free."""
+
+    provider: Literal["local_nvidia"]
+    status: Literal["BLOCKED"]
+    operation: str
+    code: str
+    detail: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "operation": self.operation,
+            "code": self.code,
+            "detail": self.detail,
+        }
+
+
+def _termination_blocked(code: str) -> TerminationBlocked:
+    return TerminationBlocked(
+        provider="local_nvidia",
+        status="BLOCKED",
+        operation="terminate",
+        code=code,
+        detail=_BLOCKED_DETAILS[code],
+    )
+
+
+class TerminationFacts(Protocol):
+    """What a local terminate needs beyond the lease row (FTF-0802-F1): the trainer groups recorded
+    for the lease, and whether a lease with none is past its expiry plus the reap grace (the
+    database's clock). Bound to one organization; methods block."""
+
+    def trainers(self, lease_id: uuid.UUID) -> Sequence[TrainerIdentity]: ...
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool: ...
 
 
 def _refused(operation: str, code: str) -> LeaseRefused:
@@ -548,6 +621,8 @@ class LocalNvidiaProvider:
         allow_development_host: bool = False,
         host: HostAccess | None = None,
         lease_store: LeaseStore | None = None,
+        termination_facts: TerminationFacts | None = None,
+        kill_and_verify: Callable[[TrainerIdentity], str] = kill_group_and_verify,
     ) -> None:
         if type(min_free_storage_bytes) is not int or min_free_storage_bytes < 1:
             raise ValueError("min_free_storage_bytes must be a positive int")
@@ -558,6 +633,8 @@ class LocalNvidiaProvider:
         self._allow_development_host = allow_development_host
         self._host = host
         self._lease_store = lease_store
+        self._facts = termination_facts
+        self._kill_and_verify = kill_and_verify
 
     async def validate(self) -> ProviderValidation:
         """Section 18 `validate`: the machine's real inventory, or BLOCKED. The probes block on
@@ -677,19 +754,113 @@ class LocalNvidiaProvider:
             released_at=row.released_at,
         )
 
-    async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused:
-        """Section 18 `terminate`: release the lease (once; a second call is a replay). Never
-        probes the GPU, so a lease on a machine whose driver is gone can still be released."""
-        return await asyncio.to_thread(self.terminate_now, lease_id)
+    async def terminate(
+        self, lease_id: str, *, holder_ref: str, fencing_epoch: int
+    ) -> TerminationResult | LeaseRefused | TerminationBlocked:
+        """Section 18 `terminate` (FTF-0802-F1): stop whatever runs under the lease ON THIS HOST,
+        verify the device free, and only then release the lease at the caller's holder and epoch
+        (once; a second call is a replay). See `terminate_now`."""
+        return await asyncio.to_thread(
+            self.terminate_now, lease_id, holder_ref=holder_ref, fencing_epoch=fencing_epoch
+        )
 
-    def terminate_now(self, lease_id: str) -> TerminationResult | LeaseRefused:
+    def _device_uuids(self) -> set[str] | None:
+        host = self._host or RealHostAccess()
+        done = host.run(
+            ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"), NVIDIA_SMI_SECONDS
+        )
+        if done.returncode != 0:
+            return None
+        return {line.strip() for line in done.stdout.splitlines() if line.strip()}
+
+    def _device_busy(self, device_uuid: str) -> bool | None:
+        host = self._host or RealHostAccess()
+        done = host.run(
+            ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"),
+            NVIDIA_SMI_SECONDS,
+        )
+        if done.returncode != 0:
+            return None
+        rows = [line.split(",") for line in done.stdout.splitlines() if line.strip()]
+        if any(len(row) != 2 for row in rows):
+            return None
+        return any(row[0].strip() == device_uuid for row in rows)
+
+    def _verify_free(self, row: LeaseRow, parsed: uuid.UUID) -> TerminationBlocked | None:
+        """None when the lease's device is verified free on this host, else why not."""
+        facts = self._facts
+        if facts is None:
+            return _termination_blocked("trainer_store_not_configured")
+        devices = self._device_uuids()
+        if devices is None:
+            return _termination_blocked("gpu_probe_unreadable")
+        # Only THIS host's nvidia-smi listing the device counts: a device this host does not have
+        # is another host's lease, never "empty".
+        if row.device_uuid not in devices:
+            return _termination_blocked("lease_on_another_host")
+        try:
+            trainers = list(facts.trainers(parsed))
+            due = None if trainers else facts.reap_due(parsed)
+        except Exception:  # noqa: BLE001 -- unreadable facts never release a lease
+            return _termination_blocked("trainer_store_unavailable")
+        for trainer in trainers:
+            verdict = self._kill_and_verify(trainer)
+            if verdict != GONE:
+                return _termination_blocked(
+                    "lease_on_another_host" if verdict == ANOTHER_HOST else "trainer_unverified"
+                )
+        if not trainers and due is not True:
+            return _termination_blocked("lease_not_expired")
+        busy = self._device_busy(row.device_uuid)
+        if busy is None:
+            return _termination_blocked("gpu_probe_unreadable")
+        if busy:
+            return _termination_blocked("device_still_in_use")
+        return None
+
+    def terminate_now(
+        self, lease_id: str, *, holder_ref: str, fencing_epoch: int
+    ) -> TerminationResult | LeaseRefused | TerminationBlocked:
+        """Kill and verify, then release (FTF-0802-F1):
+
+        1. the stored lease must be this caller's: same holder (`lease_holder_mismatch`) and
+           fencing epoch (`stale_epoch`); a released one is a replay and touches nothing;
+        2. this host's nvidia-smi must list the lease's device (else `lease_on_another_host`);
+        3. every trainer group recorded for the lease is killed and verified gone by its
+           (host, boot, pgid, leader pid + start ticks) identity; a lease with NO recorded
+           trainer must be past its expiry plus the reap grace (database clock);
+        4. no compute process may remain on the device (nvidia-smi --query-compute-apps);
+        5. only then is the lease released, bound to the same holder and epoch.
+
+        Anything that cannot be verified is a typed `TerminationBlocked`: the lease stays held and
+        verified termination keeps its charge open (RECONCILIATION_REQUIRED)."""
         if self._lease_store is None:
             return _refused("terminate", "lease_store_not_configured")
         parsed = _lease_uuid(lease_id)
-        if parsed is None:
+        if (
+            parsed is None
+            or type(holder_ref) is not str
+            or not holder_ref
+            or type(fencing_epoch) is not int
+            or fencing_epoch < 1
+        ):
             return _refused("terminate", "invalid_request")
         try:
-            row, already = self._lease_store.release(parsed)
+            current = self._lease_store.get(parsed)
+        except LeaseStoreRefused as refused:
+            return _refused("terminate", refused.code)
+        if current.holder_ref != holder_ref:
+            return _refused("terminate", "lease_holder_mismatch")
+        if current.fencing_epoch != fencing_epoch:
+            return _refused("terminate", "stale_epoch")
+        if current.state == "active":
+            blocked = self._verify_free(current, parsed)
+            if blocked is not None:
+                return blocked
+        try:
+            row, already = self._lease_store.release(
+                parsed, holder_ref=holder_ref, fencing_epoch=fencing_epoch
+            )
         except LeaseStoreRefused as refused:
             return _refused("terminate", refused.code)
         if row.state != "released" or row.released_at is None:
