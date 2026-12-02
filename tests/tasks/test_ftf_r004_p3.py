@@ -3477,6 +3477,30 @@ def test_f1_reachable_listener_refuses_the_run() -> None:
     check("FTF-R004-P3-F1", "a listener whose address cannot be read is counted", unread is True)
 
 
+def test_f1_component_lock_failure_refuses_before_the_guard() -> None:
+    # the pinned-Inspect lock is verified before the guard is armed: a mismatch refuses the run
+    # with its own code and no adapter call (run_suite_through_runtime is in this item's diff)
+    from workers.evaluation.adapters.inspect_adapter import component_lock
+
+    real_verify = component_lock.verify_installed_inspect_lock
+
+    def mismatch(*_a: Any, **_k: Any) -> Any:
+        raise component_lock.ComponentLockError("wheel digest differs")
+
+    component_lock.verify_installed_inspect_lock = mismatch
+    spy = _Spy(build_isolated_tool_backend_adapter())
+    try:
+        got = _code(_run, spy, _case_set(_records()[:1]))
+    finally:
+        component_lock.verify_installed_inspect_lock = real_verify
+    check(
+        "FTF-R004-P3-F1",
+        f"an installed inspect_ai that does not match its lock -> component_lock_mismatch before "
+        f"any adapter call (got {got})",
+        got == "component_lock_mismatch" and spy.invokes == [] and spy.attests == 0,
+    )
+
+
 def _wrap_refused(guard: Any) -> bool:
     """Under `guard`, in this thread: is wrapping a descriptor (`fileno=`) and making a new inet
     socket each refused and recorded?"""
