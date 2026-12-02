@@ -163,8 +163,9 @@ entries:
     license: Apache-2.0
     notes: >-
       MLflow's own instance: its only identity is mlflow. One instance per owner, because a
-      SeaweedFS CopyObject does not re-check the source bucket. Only the S3 gateway listens on the
-      network; master, volume server and filer bind to the container's loopback.
+      SeaweedFS CopyObject does not re-check the source bucket. Only the S3 gateway and its gRPC
+      service listen on the network; master, volume server and filer bind to the container's
+      loopback, and every gRPC endpoint requires a client certificate (mutual TLS).
   - id: seaweedfs-factory
     kind: object_store
     owner: factory
@@ -176,6 +177,17 @@ entries:
     backup: scripts/object_storage_backup.py (FTF-1601) per sovra-* bucket
     license: Apache-2.0
     notes: The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
+  - id: seaweedfs-tls
+    kind: certificate_authority
+    owner: platform
+    provision: deployed
+    placement: not_applicable
+    compose_services: [seaweedfs-tls]
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72
+    auth: {method: not_a_network_service}
+    backup: none (the CA key never leaves the one-shot container; reissue on rotation)
+    license: Apache-2.0
+    notes: One-shot; issues the certificate every SeaweedFS gRPC endpoint requires.
   - id: mlflow-bucket
     kind: one_shot_job
     owner: mlflow

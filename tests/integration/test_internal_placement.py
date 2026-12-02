@@ -412,8 +412,17 @@ def check_static(t: Texts) -> list[str]:
         and "-s3.ip.bind=0.0.0.0" in t["seaweedfs"],
         "SeaweedFS master, volume or filer listens beyond loopback",
     )
+    check(
+        "S10",
+        "for part in master volume filer s3 client" in t["seaweedfs"]
+        and 'allowed_commonNames = "sovra-seaweedfs"' in t["seaweedfs"]
+        and "cd /tmp" in t["seaweedfs"],
+        "SeaweedFS gRPC does not require the deployment's client certificate",
+    )
     owners = sorted(
-        (svc.get("command") or [""])[0] for n, svc in services.items() if n.startswith("seaweedfs")
+        (svc.get("command") or [""])[0]
+        for n, svc in services.items()
+        if n.startswith("seaweedfs") and svc.get("command")
     )
     check(
         "S10",
@@ -812,6 +821,11 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S10",
     ),
     (
+        "SeaweedFS gRPC without client certificates",
+        _sub("seaweedfs", 'allowed_commonNames = "sovra-seaweedfs"', 'allowed_commonNames = ""'),
+        "S10",
+    ),
+    (
         "a provided dependency nobody declares",
         _sub(
             "inventory", "    declared_by: [SOVRA_INTERNAL_NTP_SERVERS]\n", "    declared_by: []\n"
@@ -1022,7 +1036,7 @@ except Exception as e:
         [
             "-c",
             """
-import os, socket, boto3, botocore, urllib.request, urllib.error
+import os, socket, ssl, concurrent.futures, boto3, botocore, urllib.request, urllib.error
 def c(host, k, s): return boto3.client('s3', endpoint_url='http://%s:8333' % host, region_name='us-east-1', aws_access_key_id=k, aws_secret_access_key=s)
 def t(f):
     try:
@@ -1034,9 +1048,27 @@ for host in ('seaweedfs-mlflow', 'seaweedfs-factory'):
         urllib.request.urlopen('http://%s:8333/' % host, timeout=5); print('unsigned_%s=ok' % host)
     except urllib.error.HTTPError as e:
         print('unsigned_%s=%d' % (host, e.code))
-    for port in (8888, 9333, 8080, 18888, 19333, 18080):
-        s_ = socket.socket(); s_.settimeout(3)
-        print('raw_%s_%d=%s' % (host, port, 'open' if s_.connect_ex((host, port)) == 0 else 'closed')); s_.close()
+    ip = socket.gethostbyname(host)
+    def is_open(port):
+        s_ = socket.socket(); s_.settimeout(1)
+        try:
+            return s_.connect_ex((ip, port)) == 0
+        finally:
+            s_.close()
+    with concurrent.futures.ThreadPoolExecutor(256) as pool:
+        open_ports = sorted(p for p, ok in zip(range(1, 65536), pool.map(is_open, range(1, 65536))) if ok)
+    print('open_%s=%s' % (host, ','.join(map(str, open_ports))))
+    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE; ctx.set_alpn_protocols(['h2'])
+    try:
+        t_ = ctx.wrap_socket(socket.create_connection((ip, 18333), timeout=5)); t_.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+        print('grpc_nocert_%s=answered %d' % (host, len(t_.recv(64))))
+    except Exception as e:
+        print('grpc_nocert_%s=%s' % (host, 'certificate required' if 'CERTIFICATE_REQUIRED' in str(e) else type(e).__name__))
+    try:
+        p_ = socket.create_connection((ip, 18333), timeout=5); p_.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+        print('grpc_plain_%s=answered %d' % (host, len(p_.recv(64))))
+    except Exception as e:
+        print('grpc_plain_%s=%s' % (host, type(e).__name__))
 MK, MS = os.environ['SOVRA_S3_MLFLOW_ACCESS_KEY'], os.environ['SOVRA_S3_MLFLOW_SECRET_KEY']
 FK, FS = os.environ['SOVRA_S3_FACTORY_ACCESS_KEY'], os.environ['SOVRA_S3_FACTORY_SECRET_KEY']
 m = c('seaweedfs-mlflow', MK, MS); f = c('seaweedfs-factory', FK, FS)
@@ -1066,11 +1098,20 @@ print('stolen_absent=' + t(lambda: f.head_object(Bucket='sovra-probe', Key='stol
     )
     live_check(
         "P02",
-        "SeaweedFS: the filer, master and volume ports are not reachable from another container",
+        "SeaweedFS: of all 65535 ports only the S3 gateway (8333) and its gRPC (18333) are reachable",
         all(
-            lines.get(f"raw_{h}_{p}") == "closed"
+            lines.get(f"open_{h}") == "8333,18333"
             for h in ("seaweedfs-mlflow", "seaweedfs-factory")
-            for p in (8888, 9333, 8080, 18888, 19333, 18080)
+        ),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: the S3 gRPC service refuses a client without the deployment's certificate, and plaintext",
+        all(
+            lines.get(f"grpc_nocert_{h}") == "certificate required"
+            and lines.get(f"grpc_plain_{h}") in ("answered 0", "ConnectionResetError")
+            for h in ("seaweedfs-mlflow", "seaweedfs-factory")
         ),
         out,
     )

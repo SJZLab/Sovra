@@ -45,6 +45,17 @@ services:
       timeout: 5s
       retries: 30
 
+  seaweedfs-tls:
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # 3.11-slim
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/sovra/tls.sh"]
+    volumes:
+      - ./seaweedfs/tls.sh:/etc/sovra/tls.sh:ro
+      - seaweedfs_tls:/tls
+    tmpfs: [/tmp]
+    network_mode: none
+    restart: "no"
+
   seaweedfs-mlflow:
     image: &seaweedfs-image chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc # 3.99
     entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
@@ -53,6 +64,9 @@ services:
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
       - seaweedfs_mlflow_data:/data
+      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+    depends_on:
+      seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: &seaweedfs-health
       # The master listens on the container's loopback only; this probe runs inside it.
@@ -69,6 +83,9 @@ services:
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
       - seaweedfs_factory_data:/data
+      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+    depends_on:
+      seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: *seaweedfs-health
 
@@ -253,6 +270,7 @@ volumes:
   postgres_data:
   seaweedfs_mlflow_data:
   seaweedfs_factory_data:
+  seaweedfs_tls:
   openbao_data:
   opensearch_tls:
   opensearch_ca:
