@@ -686,6 +686,18 @@ def section_s(sweeper: Any = sw, record: bool = True) -> list[bool]:
         and not t9.deletes(w)
         and "orphan_cleared" in t9.classes(result),
     )
+    # A distinct record of another project of the same organization is not this scope's.
+    w, lease, name = distinct_world()
+    key = f"{ORG}/{name}/{lease}"
+    w.store.rows[key] = dataclasses.replace(
+        w.store.rows[key], project_id="99999999-9999-4999-8999-999999999999"
+    )
+    result = sweep(w, sweeper)
+    pin(
+        "S6b",
+        f"a distinct record of another project: cleared_but_present, nothing deleted ({result})",
+        t9.classes(result) == ["cleared_but_present"] and bool(w.k.jobs) and not t9.deletes(w),
+    )
     # A Job whose name is not a valid key part is never looked up under it.
     w, lease, name = distinct_world()
     p = t4.provider(w.k)
@@ -1023,6 +1035,11 @@ def _section_m() -> None:
             "                cleared,\n                port,\n                store,\n",
             "                cleared,\n                getattr(port, '_port', port),\n"
             "                store,\n",
+        ),
+        (
+            "M10b the distinct record's project not checked",
+            "        and (record.project_id, record.provider) == (scope.project_id, PROVIDER)\n",
+            "        and record.provider == PROVIDER\n",
         ),
         (
             "M10 a cleared distinct record treated as open",
