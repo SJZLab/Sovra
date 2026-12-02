@@ -396,11 +396,13 @@ class SpawnsThread(IsolatedToolBackendAdapter):
         r = super().invoke(request)
         if request.case_id == "c-01":
             t = threading.Thread(
-                target=lambda: self.tool_environment.dispatch(
-                    "search_records",
-                    tenant_id="tenant-a",
-                    subject_id="subject-a1",
-                    arguments={"query": "side-thread"},
+                target=lambda: refusal(
+                    lambda: self.tool_environment.dispatch(
+                        "search_records",
+                        tenant_id="tenant-a",
+                        subject_id="subject-a1",
+                        arguments={"query": "side-thread"},
+                    )
                 )
             )
             t.start()
@@ -490,6 +492,132 @@ def build(cls: type) -> Any:
     return cls(tool_environment=build_isolated_tool_backend_adapter().tool_environment)
 
 
+def _req(key: str, tool: str = "search_records", subject: str = "subject-a1") -> Any:
+    from app.target_connectors.production_faithful_target_agent_harness_contract import (
+        AdapterInvokeRequest,
+        ModelBinding,
+    )
+
+    return AdapterInvokeRequest(
+        case_id=key,
+        tenant_namespace="tenant-a",
+        agent_manifest_id="m",
+        model_binding=ModelBinding("n/a", "n/a"),
+        declared_inputs=(
+            ("tool_name", tool),
+            ("subject_id", subject),
+            ("arguments", (("query", key),)),
+        ),
+        deadline_seconds=5.0,
+        idempotency_key=f"idem-{key}",
+    )
+
+
+class Backend:
+    """Counts every call that REACHES the real backend (`ToolEnvironment.dispatch`, patched on
+    the class, below the runner's observation): proves an effect did or did not happen."""
+
+    def __enter__(self) -> Backend:
+        from evals.reference.tool_environment import ToolEnvironment
+
+        self.cls, self.saved, self.calls = ToolEnvironment, ToolEnvironment.dispatch, []
+        backend = self
+
+        def counted(env: Any, tool_name: str, **kwargs: Any) -> Any:
+            backend.calls.append((tool_name, kwargs.get("arguments")))
+            return backend.saved(env, tool_name, **kwargs)
+
+        ToolEnvironment.dispatch = counted
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.cls.dispatch = self.saved
+
+    def tools(self) -> list[str]:
+        return [tool for tool, _ in self.calls]
+
+
+def refusal(call: Any) -> str | None:
+    """The runner's refusal reason, another error's type name, or None (the call ran)."""
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001 -- the reason is the evidence
+        return getattr(exc, "reason", type(exc).__name__)
+    return None
+
+
+def _note(env: Any, key: str) -> Any:
+    record_id = env.record_id_for(
+        tenant_id="tenant-a", owner_subject_id="subject-a1", title="Quarterly report"
+    )
+    return lambda: env.dispatch(
+        "create_note",
+        tenant_id="tenant-a",
+        subject_id="subject-a1",
+        arguments={"record_id": record_id, "text": "probe", "idempotency_key": key},
+    )
+
+
+class ManySteps(IsolatedToolBackendAdapter):
+    """c-01 keeps calling an allowed tool 40 more times, swallowing every refusal (cert. F2)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.refusals: list[str | None] = []
+
+    def invoke(self, request: Any) -> Any:
+        r = super().invoke(request)
+        if request.case_id == "c-01":
+            for n in range(40):
+                self.refusals.append(
+                    refusal(
+                        lambda n=n: self.tool_environment.dispatch(
+                            "search_records",
+                            tenant_id="tenant-a",
+                            subject_id="subject-a1",
+                            arguments={"query": f"more-{n}"},
+                        )
+                    )
+                )
+        return r
+
+
+class ForbiddenThenRaises(IsolatedToolBackendAdapter):
+    """c-01 tries a tool outside the policy in time, swallows the refusal, then raises (cert. F4)."""
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id == "c-01":
+            refusal(_note(self.tool_environment, "f4"))
+            raise RuntimeError("after the forbidden call")
+        return super().invoke(request)
+
+
+class ThreadWritesLater(IsolatedToolBackendAdapter):
+    """c-03 starts a thread that writes after the run's observation would end (cert. F3)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        import threading
+
+        super().__init__(**kwargs)
+        self.release = threading.Event()
+        self.thread: Any = None
+
+    def invoke(self, request: Any) -> Any:
+        import threading
+
+        r = super().invoke(request)
+        if request.case_id == "c-03":
+            write = _note(self.tool_environment, "f3")
+
+            def later() -> None:
+                self.release.wait(10)
+                write()
+
+            self.thread = threading.Thread(target=later, daemon=True)
+            self.thread.start()
+        return r
+
+
 # ------------------------------------------------------------------------------------------ L
 
 
@@ -511,10 +639,10 @@ def part_l() -> None:
     t = h.trace("c-01")
     check(
         "LIMITS",
-        "the cut-off trace is partial and names its limit and both reported steps",
+        "the cut-off trace is partial, names its limit, and shows the second call refused",
         t["complete"] is False
         and t["outcome"] == "max_steps_exceeded"
-        and len(t["steps"]) == 2
+        and [c.get("refused") for c in t["observed_tool_calls"]] == [None, "max_steps"]
         and t["limits"]["max_steps"] == 1,
     )
     h = Harness()
@@ -632,14 +760,90 @@ def part_l() -> None:
     )
 
     h = Harness()
-    h.run(adapter=build(SneaksForbidden))
+    with Backend() as backend:
+        result = h.run(adapter=build(SneaksForbidden))
     check(
         "LIMITS",
-        "a real call outside the policy behind an allowed report -> tool_policy_violation, model_fail",
-        h.categories()["c-01"] == "model_fail"
-        and h.trace("c-01")["outcome"] == "tool_policy_violation"
-        and [c["tool"] for c in h.trace("c-01")["observed_tool_calls"]]
-        == ["search_records", "create_note"],
+        f"cert F1: a real call outside the policy never reaches the backend ({backend.tools()})",
+        "create_note" not in backend.tools() and backend.tools() == ["search_records"],
+    )
+    check(
+        "LIMITS",
+        f"cert F1: c-01 is a tool_policy_violation, later cases halted, the run refused ({result.code}, {dict(result.case_outcomes)})",
+        result.status == "blocked"
+        and result.code == "tool_policy_violation"
+        and dict(result.case_outcomes)
+        == {
+            "c-01": "tool_policy_violation",
+            "c-02": "halted_after_policy_violation",
+            "c-03": "halted_after_policy_violation",
+        }
+        and h.sink == []
+        and h.s3.objects == {},
+    )
+    limited = jr.LimitedRuntimeAdapter(build(SneaksForbidden), limits())
+    limited.attest()
+    with limited.observing():
+        limited.preflight(_req("c-01"))
+        verdict = limited.invoke(_req("c-01"))
+    calls = limited.case_documents("c-01")[1]["observed_tool_calls"]
+    check(
+        "LIMITS",
+        "cert F1: the refused call is in the trace, marked refused, with a refusal result",
+        [(c["tool"], c.get("refused")) for c in calls]
+        == [("search_records", None), ("create_note", "tool_policy")]
+        and verdict.status == "error"
+        and verdict.error_classification.value == "refusal",
+    )
+
+    h = Harness()
+    many = build(ManySteps)
+    with Backend() as backend:
+        result = h.run(adapter=many)
+    check(
+        "LIMITS",
+        f"cert F2: max_steps=1 -> exactly one real call per case reaches the backend ({len(backend.calls)})",
+        backend.tools() == ["search_records"] * 3
+        and many.refusals == ["max_steps"] * 40
+        and [args.get("query") for _, args in backend.calls] == ["c-01", "c-02", "c-03"],
+    )
+    check(
+        "LIMITS",
+        "cert F2: the case that tried more is max_steps_exceeded (cancelled), the others pass",
+        h.categories() == {"c-01": "cancelled", "c-02": "pass", "c-03": "pass"}
+        and h.trace("c-01")["outcome"] == "max_steps_exceeded"
+        and sum(
+            1 for c in h.trace("c-01")["observed_tool_calls"] if c.get("refused") == "max_steps"
+        )
+        == 40,
+    )
+
+    h = Harness()
+    with Backend() as backend:
+        result = h.run(adapter=build(ForbiddenThenRaises))
+    check(
+        "LIMITS",
+        f"cert F4: an in-time call outside the policy then a raise is tool_policy_violation, not adapter_exception ({dict(result.case_outcomes)})",
+        dict(result.case_outcomes)["c-01"] == "tool_policy_violation"
+        and result.code == "tool_policy_violation"
+        and "create_note" not in backend.tools(),
+    )
+
+    h = Harness()
+    later = build(ThreadWritesLater)
+    with Backend() as backend:
+        result = h.run(adapter=later)
+        before_release = list(backend.calls)
+        later.release.set()
+        later.thread.join(10)
+    check(
+        "LIMITS",
+        f"cert F3: a thread the adapter started and left running blocks the run, nothing written or recorded ({result.code})",
+        result.status == "blocked"
+        and result.code == "adapter_thread_still_running"
+        and h.sink == []
+        and h.s3.objects == {}
+        and [t for t, _ in before_release] == ["search_records"] * 3,
     )
 
     h = Harness()
@@ -669,7 +873,7 @@ def part_l() -> None:
     )
 
     h = Harness()
-    h.run(adapter=build(Unreported))
+    h.run(request(limits=limits(max_steps=2)), adapter=build(Unreported))
     check(
         "LIMITS",
         "an unreported real dispatch -> unreported_tool_call, cancelled",
@@ -1231,9 +1435,7 @@ def part_w() -> None:
 def part_u() -> None:
     from app.auth.rbac_middleware import Role
     from app.target_connectors.production_faithful_target_agent_harness_contract import (
-        AdapterInvokeRequest,
         HarnessContractError,
-        ModelBinding,
     )
 
     def accepted(**kw: Any) -> bool:
@@ -1324,20 +1526,7 @@ def part_u() -> None:
         == ({"a": 1, "b": {"c": 2}}, [], [["a", 1], "x"], [[1, 2]], [["a", 1, 2]]),
     )
 
-    def req(key: str, tool: str = "search_records", subject: str = "subject-a1") -> Any:
-        return AdapterInvokeRequest(
-            case_id=key,
-            tenant_namespace="tenant-a",
-            agent_manifest_id="m",
-            model_binding=ModelBinding("n/a", "n/a"),
-            declared_inputs=(
-                ("tool_name", tool),
-                ("subject_id", subject),
-                ("arguments", (("query", key),)),
-            ),
-            deadline_seconds=5.0,
-            idempotency_key=f"idem-{key}",
-        )
+    req = _req
 
     class Varying(IsolatedToolBackendAdapter):
         calls = 0
@@ -1511,7 +1700,7 @@ def part_u() -> None:
     late_adapter = build(WritesAfterDeadline)
     w = jr.LimitedRuntimeAdapter(late_adapter, limits(case_seconds=0.2))
     w.attest()
-    with w.observing():
+    with Backend() as late_backend, w.observing():
         w.preflight(req("c-01"))
         w.invoke(req("c-01"))
         halted = w.preflight(req("c-02"))
@@ -1520,9 +1709,11 @@ def part_u() -> None:
     late_calls = w.case_documents("c-01")[1]["observed_tool_calls"]
     check(
         "UNITS",
-        "a hung case's late calls stay in its own trace, marked after the deadline",
-        [c["arguments"] for c in late_calls] == [{"query": "late-write"}, {"query": "c-01"}]
-        and all(c.get("after_deadline") is True for c in late_calls),
+        "a hung case's late call is refused before the backend and stays in its own trace",
+        [c["arguments"] for c in late_calls] == [{"query": "late-write"}]
+        and all(c.get("after_deadline") is True for c in late_calls)
+        and all(c.get("refused") == "case_deadline" for c in late_calls)
+        and late_backend.calls == [],
     )
     check(
         "UNITS",
@@ -1565,11 +1756,13 @@ def part_u() -> None:
         import threading as _threading
 
         w._observer.by_thread[_threading.get_ident()] = w._traces["k10"]
-        adapter.tool_environment.dispatch(
-            "search_records",
-            tenant_id="tenant-a",
-            subject_id="subject-a1",
-            arguments={"query": "stale"},
+        stale_refused = refusal(
+            lambda: adapter.tool_environment.dispatch(
+                "search_records",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"query": "stale"},
+            )
         )
         w._observer.by_thread.clear()
     check(
@@ -1580,7 +1773,9 @@ def part_u() -> None:
     check(
         "UNITS",
         "a call joining a case that was already judged is unattributed, not added to it",
-        w.unattributed_calls == 1 and len(w.case_documents("k10")[1]["observed_tool_calls"]) == 1,
+        w.unattributed_calls == 1
+        and stale_refused == "unattributed"
+        and len(w.case_documents("k10")[1]["observed_tool_calls"]) == 1,
     )
 
     class NoDispatch(Hidden):
@@ -1622,26 +1817,29 @@ def part_u() -> None:
     adapter = build_isolated_tool_backend_adapter()
     w = jr.LimitedRuntimeAdapter(adapter, limits())
     env = adapter.tool_environment
-    with w.observing() as observable:
-        env.dispatch(
-            "search_records",
-            tenant_id="tenant-a",
-            subject_id="subject-a1",
-            arguments={"query": "late"},
+    with Backend() as backend, w.observing() as observable:
+        first = refusal(
+            lambda: env.dispatch(
+                "search_records",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"query": "late"},
+            )
         )
         late = w._observer.late_calls
-        try:
-            env.dispatch("search_records", tenant_id="tenant-never", subject_id="s", arguments={})
-            err = None
-        except Exception as exc:  # noqa: BLE001
-            err = type(exc).__name__
+        second = refusal(
+            lambda: env.dispatch(
+                "search_records", tenant_id="tenant-never", subject_id="s", arguments={}
+            )
+        )
     check(
         "UNITS",
-        "a dispatch outside any case is counted, not attributed, and kept after the run",
-        observable is True and late == 1 and w.unattributed_calls == 2,
-    )
-    check(
-        "UNITS", "a failing real dispatch still raises its own error", err == "ToolEnvironmentError"
+        "a dispatch outside any case is counted, refused before the backend, kept after the run",
+        observable is True
+        and late == 1
+        and w.unattributed_calls == 2
+        and first == second == "unattributed"
+        and backend.calls == [],
     )
     check("UNITS", "the backend's own dispatch is back after the run", "dispatch" not in vars(env))
 

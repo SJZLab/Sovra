@@ -28,28 +28,38 @@ code=...)`, never a run and never a partial record:
      the case as `case_deadline_exceeded` (`timeout`), the adapter's `cancel` is asked;
    * the per-run wall time: once spent, every remaining case is `run_deadline_exceeded`
      (`not_run`, so the run is `blocked` by `incomplete_run`);
-   * the maximum step count over the tool calls the adapter REPORTS (`tool_call:<name>` side
-     effects): more than the limit -> `max_steps_exceeded` (`cancelled`), never a pass;
-   * the tool policy AFTER dispatch, against what the adapter reports it called ->
-     `tool_policy_violation` (`error` / refusal -> `model_fail`);
-   * the real calls: when the adapter exposes its tool backend (`tool_environment.dispatch`),
-     every real dispatch is observed for the run and attributed to the case whose worker thread
-     made it. Any observed call outside the policy -> `tool_policy_violation`; the effective
-     (non-refused) observed calls must be exactly the reported ones -> otherwise
-     `unreported_tool_call` / `reported_call_not_observed` (`cancelled`). An adapter without an
-     observable backend has `observed_tool_calls: null` in its trace (disclosed, never guessed;
-     a dispatch that bypasses the instance attribute is not observed);
-   * a hung case: its worker keeps running after the deadline, on the same backend. Its later
-     calls are still recorded in its own trace (`after_deadline: true`); after any missed
-     deadline no further case runs (`halted_after_hung_case`, `not_run`), so the run is blocked
-     rather than scoring cases on state a timed-out case may have changed; a hung worker still
-     alive when the bridge ends blocks the run outright (`hung_case_still_running`), since what
-     it does next is seen by nothing; a timed-out case whose worker made any real call outside
-     the policy blocks the run too (`tool_policy_violation_after_deadline`). A thread's calls
-     are attributed only while it is that case's live worker: a later thread reusing its
-     ident, or a call joining a case already judged, is unattributed and blocks the run. A
-     dispatch that raised is not counted as an effective call (a backend that writes and then
-     raises is not distinguished: disclosed);
+   * the real calls (FTF-0614-P2-F1): when the adapter exposes its tool backend
+     (`tool_environment.dispatch`), every real dispatch for the run goes through the runner
+     first and is attributed to the case whose worker thread made it. Each limit is decided
+     there, BEFORE the backend runs; a refused call raises `ToolCallRefused` and its effect
+     never happens:
+     - a tool outside the policy -> refused (`tool_policy`); the case is
+       `tool_policy_violation` (`error` / refusal -> `model_fail`), even if the adapter then
+       raised (the unauthorized attempt wins over `adapter_exception`); no later case runs
+       (`halted_after_policy_violation`) and the run is refused (`tool_policy_violation`);
+     - call `max_steps + 1` of a case -> refused (`max_steps`); the case is
+       `max_steps_exceeded` (`cancelled`), never a pass;
+     - a call after the case's deadline (a hung worker) -> refused (`case_deadline`);
+     - a call no live case's worker made (a thread the adapter started, a case already judged)
+       -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`).
+     The effective (let-through, non-failing) calls must then be exactly the reported ones ->
+     otherwise `unreported_tool_call` / `reported_call_not_observed` (`cancelled`). An adapter
+     without an observable backend has `observed_tool_calls: null` in its trace (disclosed);
+     its limits are judged on what it REPORTS: more than `max_steps` tool calls ->
+     `max_steps_exceeded`, a tool outside the policy -> `tool_policy_violation` and no later
+     case runs. Disclosed in-process containment limit: a dispatch that bypasses the instance
+     attribute (`type(env).dispatch(env, ...)`) is not seen; the runner contains an adapter
+     in its own process only, and real isolation of a target runtime (Section 7A.8: disposable
+     test services/sandboxes) belongs to the adapter that runs it, not to this runner;
+   * a hung case: after any missed deadline no further case runs (`halted_after_hung_case`,
+     `not_run`); a hung worker still alive when the bridge ends blocks the run
+     (`hung_case_still_running`); a timed-out case that attempted a tool outside the policy
+     blocks it too (`tool_policy_violation_after_deadline`). A dispatch that raised is not
+     counted as an effective call (a backend that writes and then raises is not
+     distinguished: disclosed);
+   * a thread started during the run and still alive at its end blocks the run
+     (`adapter_thread_still_running`): once the observation ends, what it does is seen by
+     nothing. The check runs while the observation is still in place;
 4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
    the raw output (the adapter's own result) and the step trace (each tool call with its
    arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
@@ -158,6 +168,7 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "adapter_exception": False,
     "adapter_contract_violation": False,
     "halted_after_hung_case": False,
+    "halted_after_policy_violation": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
 _MAX_SECONDS_CEILING: Final = 24 * 3600.0
@@ -289,6 +300,7 @@ class _CaseTrace:
     result: AdapterInvokeResult | None = None
     deadline_passed: bool = False
     checked: bool = False  # its calls were compared and judged; nothing may join them afterwards
+    dispatched: int = 0  # real calls let through to the backend (the max_steps budget)
 
 
 @dataclass
@@ -300,10 +312,22 @@ class _Observer:
     # after that case's deadline (a hung worker keeps running), never to whichever case is current
     by_thread: dict[int, _CaseTrace] = field(default_factory=dict)
     late_calls: int = 0
+    policy_attempts: int = 0  # real calls attempted outside the policy (all refused)
+
+
+class ToolCallRefused(Exception):
+    """A real tool call the runner refused BEFORE it reached the backend. The text is the
+    reason only: `tool_policy`, `max_steps`, `case_deadline` or `unattributed`."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _call_mismatch(observed: list[dict[str, Any]], reported: tuple[str, ...]) -> str | None:
-    effective = Counter(call["tool"] for call in observed if "error" not in call)
+    effective = Counter(
+        call["tool"] for call in observed if "error" not in call and "refused" not in call
+    )
     claimed = Counter(reported)
     if effective - claimed:
         return "unreported_tool_call"
@@ -334,6 +358,8 @@ class LimitedRuntimeAdapter:
         self._fingerprint: str | None = None
         self._observer: _Observer | None = None
         self._hung: list[threading.Thread] = []
+        self._unobserved_violation = False
+        self._policy_attempts_after = 0
         self.unattributed_calls = (
             0  # real dispatches no case's worker made (see run_development_suite)
         )
@@ -368,6 +394,7 @@ class LimitedRuntimeAdapter:
             return
         observer = _Observer()
         clock = self._clock
+        limits = self._limits
 
         def observed(tool_name: str, **kwargs: Any) -> Any:
             started = clock()
@@ -375,14 +402,32 @@ class LimitedRuntimeAdapter:
                 "tool": tool_name,
                 "arguments": _jsonable(kwargs.get("arguments")),
             }
+            # every limit is decided here, BEFORE the real backend runs: a refused call never
+            # reaches it, so its effect never happens (it is recorded and judged afterwards)
+            refused: str | None = None
             with observer.lock:
+                if tool_name not in limits.allowed_tools:
+                    observer.policy_attempts += 1
                 trace = observer.by_thread.get(threading.get_ident())
                 if trace is None or trace.observed is None or trace.checked:
                     observer.late_calls += 1
+                    refused = "unattributed"
                 else:
                     if trace.deadline_passed:
                         entry["after_deadline"] = True
+                        refused = "case_deadline"
+                    elif tool_name not in limits.allowed_tools:
+                        refused = "tool_policy"
+                    elif trace.dispatched >= limits.max_steps:
+                        refused = "max_steps"
+                    else:
+                        trace.dispatched += 1
+                    if refused is not None:
+                        entry["refused"] = refused
                     trace.observed.append(entry)
+            if refused is not None:
+                entry["elapsed_ms"] = 0
+                raise ToolCallRefused(refused)
             try:
                 result = original(tool_name, **kwargs)
             except Exception as exc:
@@ -400,6 +445,7 @@ class LimitedRuntimeAdapter:
         finally:
             del backend.dispatch  # the instance attribute; the class method shows through again
             self._observer = None
+            self._policy_attempts_after = observer.policy_attempts
             with observer.lock:
                 self.unattributed_calls = observer.late_calls
 
@@ -431,6 +477,11 @@ class LimitedRuntimeAdapter:
             # the deadline and changed the shared tool backend before exiting. No later case runs
             # on that state (its outcome would not be independent), whether or not it is alive.
             trace.outcome = "halted_after_hung_case"
+            return False
+        if self.policy_attempted():
+            # a case tried a tool outside the policy (refused before it ran): the run is not
+            # clean, so no later case runs on it
+            trace.outcome = "halted_after_policy_violation"
             return False
         if self._run_remaining() <= 0:
             trace.outcome = "run_deadline_exceeded"
@@ -501,7 +552,15 @@ class LimitedRuntimeAdapter:
             result = self._synthesized(request, "cancelled", (), "case_deadline_exceeded")
             self._results[request.case_id] = result
             return result
+        verdict = self._observed_verdict(trace)
         if "error" in box:
+            if verdict is not None:
+                # the refused call is what ended the case: its limit wins over the exception
+                trace.outcome = verdict
+                result = self._verdict_result(request, verdict, ())
+                trace.checked = True
+                self._results[request.case_id] = result
+                return result
             trace.outcome = "adapter_exception"
             raise box["error"]
         result = box["result"]
@@ -515,23 +574,16 @@ class LimitedRuntimeAdapter:
             if effect.startswith(_TOOL_CALL)
         )
         trace.outcome = result.status
-        if len(trace.reported_tools) > self._limits.max_steps:
+        if verdict is not None:
+            # a real call refused for the policy or the step limit (it never ran)
+            trace.outcome = verdict
+            result = self._verdict_result(request, verdict, result.side_effects)
+        elif len(trace.reported_tools) > self._limits.max_steps:
             trace.outcome = "max_steps_exceeded"
             result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
         elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
-            trace.outcome = "tool_policy_violation"
-            result = self._synthesized(
-                request,
-                "error",
-                result.side_effects,
-                "tool_policy",
-                ErrorClassification.REFUSAL,
-            )
-        elif trace.observed is not None and any(
-            call["tool"] not in self._limits.allowed_tools for call in trace.observed
-        ):
-            # the real dispatches are checked too: an adapter that calls a tool outside the policy
-            # and reports an allowed one is a policy violation
+            if trace.observed is None:
+                self._unobserved_violation = True  # its effect is unknown: no later case runs
             trace.outcome = "tool_policy_violation"
             result = self._synthesized(
                 request,
@@ -550,6 +602,32 @@ class LimitedRuntimeAdapter:
         trace.checked = True
         self._results[request.case_id] = result
         return result
+
+    def _observed_verdict(self, trace: _CaseTrace) -> str | None:
+        """The limit the case's own real calls broke (each refused before it ran), if any."""
+        if trace.observed is None:
+            return None
+        if any(call["tool"] not in self._limits.allowed_tools for call in trace.observed):
+            return "tool_policy_violation"
+        if any(call.get("refused") == "max_steps" for call in trace.observed):
+            return "max_steps_exceeded"
+        return None
+
+    def _verdict_result(
+        self, request: AdapterInvokeRequest, verdict: str, effects: tuple[str, ...]
+    ) -> AdapterInvokeResult:
+        if verdict == "tool_policy_violation":
+            return self._synthesized(
+                request, "error", effects, "tool_policy", ErrorClassification.REFUSAL
+            )
+        return self._synthesized(request, "cancelled", effects, "max_steps")
+
+    def policy_attempted(self) -> bool:
+        """Whether any real call outside the policy was attempted in this run (every one was
+        refused before it ran), or an unobservable adapter reported one."""
+        observer = self._observer
+        attempts = observer.policy_attempts if observer is not None else self._policy_attempts_after
+        return self._unobserved_violation or attempts > 0
 
     def hung_worker_alive(self) -> bool:
         return any(worker.is_alive() for worker in self._hung)
@@ -711,6 +789,8 @@ def run_development_suite(
         approved_settings={},
     )
     release_connections()
+    # every thread alive before the run: one the run starts and leaves running is checked below
+    threads_before = set(threading.enumerate())
     try:
         with limited.observing():
             bridge = run_suite_through_runtime(
@@ -729,6 +809,15 @@ def run_development_suite(
             # taken, and its later calls would be seen by nothing
             still_running = limited.hung_worker_alive()
             late_violations = limited.late_policy_violations()
+            policy_attempted = limited.policy_attempted()
+            # a thread started during the run (by the adapter) and still alive: once the
+            # observation ends, what it does is seen by nothing -> the run is refused. Checked
+            # while the observation is still in place.
+            stray_threads = [
+                thread
+                for thread in threading.enumerate()
+                if thread not in threads_before and thread.is_alive()
+            ]
     except BridgeError as exc:
         return _blocked(exc.code)
     outcomes = tuple(sorted(limited.outcomes().items()))
@@ -740,10 +829,18 @@ def run_development_suite(
         return JobResult(
             status="blocked", code="tool_policy_violation_after_deadline", case_outcomes=outcomes
         )
+    if policy_attempted:
+        # a real call outside the policy was attempted (refused before it ran): the run is not
+        # clean and is not recorded
+        return JobResult(status="blocked", code="tool_policy_violation", case_outcomes=outcomes)
     if limited.unattributed_calls:
         # a real call on the backend that no case's worker made (a thread the adapter started,
         # anything else in the process): its effect cannot be bound to a case -> nothing recorded
         return JobResult(status="blocked", code="unattributed_tool_call", case_outcomes=outcomes)
+    if stray_threads:
+        return JobResult(
+            status="blocked", code="adapter_thread_still_running", case_outcomes=outcomes
+        )
     try:
         artifacts = _write_artifacts(storage, request, case_set, bridge, limited)
     except CaseArtifactError as exc:
