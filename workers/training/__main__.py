@@ -719,13 +719,14 @@ def _device_lease(
 SCOPE_MISMATCH = "reconciliation_scope_mismatch"
 RECORD_NOT_FOUND = "reconciliation_record_not_found"
 STORE_UNAVAILABLE = "reconciliation_store_unavailable"
+STORE_NOT_CONFIGURED = "reconciliation_store_not_configured"
 
 
 def _sql_reconciliation_store(
     environ: Mapping[str, str], organization_id: uuid.UUID, scope: str
 ) -> vt.ReconciliationStore | None:
     """The durable record when the worker has a database; without one the command is REFUSED
-    `reconciliation_store_unavailable` and nothing is terminated (never an unrecorded cleanup)."""
+    `reconciliation_store_not_configured` and nothing is terminated (never an unrecorded cleanup)."""
     if not environ.get("SOVRA_DATABASE_URL"):
         return None
     _api_on_path()
@@ -826,7 +827,7 @@ def _verified_run(
         from workers.training.reconciliation_binding import ScopeMismatchError
 
         if store is None:
-            return _refused_result(STORE_UNAVAILABLE)
+            return _refused_result(STORE_NOT_CONFIGURED)
         key = reconcile_key if request is None else request.key()
         try:
             prior = await store.read(str(key))
@@ -844,14 +845,7 @@ def _verified_run(
                 prior.project_id,
             ):
                 return _refused_result(RECORD_NOT_FOUND)
-            if (prior.state,) == (vt.CLEARED,):
-                return vt.TerminationResult(
-                    status=vt.CLEARED,
-                    code="cleared",
-                    attempts=prior.attempts,
-                    replayed=True,
-                    record=prior,
-                )
+            # A CLEARED record is replayed by the activity itself, before any provider call.
             attempts, deadline = limits
             todo = vt.TerminationRequest(
                 organization_id=prior.organization_id,

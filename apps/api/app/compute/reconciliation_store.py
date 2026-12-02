@@ -215,7 +215,7 @@ def insert_record(
             session.add(record)
             session.flush()
     except IntegrityError as exc:
-        if _constraint(exc) != _KEY_INDEX:
+        if (_constraint(exc),) != (_KEY_INDEX,):
             raise
         raise ReconciliationRecordError("record_conflict") from None
     _audit(session, context, actor, record, "insert")
@@ -255,9 +255,13 @@ def update_record(
     result = execute_tenant_scoped(session, context.organization_id, statement)
     if result.rowcount != 1:
         raise ReconciliationRecordError("record_conflict")
-    record = read_record(session, context, checked.record_key)
-    if record is None:  # pragma: no cover -- the UPDATE above matched this very row
-        raise ReconciliationRecordError("record_conflict")
+    # The UPDATE above matched exactly this row, so it is read back (`one`: never absent).
+    lookup = select(ComputeReconciliationRecord).filter_by(
+        organization_id=context.organization_id, record_key=checked.record_key
+    )
+    record: ComputeReconciliationRecord = (
+        execute_tenant_scoped(session, context.organization_id, lookup).scalars().one()
+    )
     session.refresh(record)
     _audit(session, context, actor, record, "update")
     return record

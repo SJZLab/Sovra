@@ -529,6 +529,12 @@ def section_b() -> None:
         "job id 129": values(job_id="j" * 129),
         "key of another org": values(record_key=f"{OTHER}/{JOB}/{LEASE}"),
         "key out of order": values(record_key=f"{ORG}/{LEASE}/{JOB}"),
+        "key with a trailing space": values(record_key=f"{ORG}/{JOB}/{LEASE} "),
+        "key differing in case": values(job_id="JOB-A", record_key=f"{ORG}/job-a/{LEASE}"),
+        "provider in upper case": values(provider="LOCAL_NVIDIA"),
+        "provider with a space": values(provider=" local_nvidia"),
+        "code in upper case": values(last_code="INTENT"),
+        "code with a space": values(last_code="intent "),
         "provider": values(provider="aws"),
         "scope uppercase": values(scope_digest="A" * 64),
         "scope short": values(scope_digest="a" * 63),
@@ -577,6 +583,15 @@ def section_b() -> None:
     except ValueError:
         unknown = True
     check("B20", "an unknown error code is refused", unknown)
+    for i, near in enumerate(
+        (" record_conflict", "RECORD_CONFLICT", "Record_conflict", "record_conflict\n")
+    ):
+        try:
+            rs.ReconciliationRecordError(near)
+            loose = True
+        except ValueError:
+            loose = False
+        check("B20b", f"an error code is matched exactly, never normalized ({i})", not loose)
     check(
         "B21",
         "the store's closed sets",
@@ -674,6 +689,15 @@ def section_c() -> None:
             "a record naming another organization is invalid_request",
             mismatch == "invalid_request",
         )
+        for i, near in enumerate((str(ORG) + " ", " " + str(ORG), str(ORG).replace("-", ""))):
+            try:
+                run(c.write(record(organization_id=near)))
+                loose = True
+            except rs.ReconciliationRecordError:
+                loose = False
+            check(
+                "C9b", f"the record's organization must equal the store's exactly ({i})", not loose
+            )
         try:
             run(c.write({"key": key}))
             typed = False
@@ -916,10 +940,10 @@ class CLI:
 
         worker.RECONCILIATION_STORE = factory
 
-    def __call__(self, *argv: str) -> tuple[int, dict, list[dict]]:
+    def __call__(self, *argv: str, env: dict | None = None) -> tuple[int, dict, list[dict]]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            rc = worker.main(list(argv), env={}, lease_store=self.leases)
+            rc = worker.main(list(argv), env=env or {}, lease_store=self.leases)
         try:
             payload = json.loads(out.getvalue())
         except ValueError:
@@ -1143,7 +1167,9 @@ def section_e() -> None:
                 unknown == foreign
                 and unknown[0] == 3
                 and unknown[1].get("code") == "reconciliation_record_not_found"
-                and unknown[1].get("status") == "REFUSED",
+                and unknown[1].get("status") == "REFUSED"
+                and unknown[1].get("attempts") == 0
+                and unknown[1].get("record") is None,
             )
             check("E19", "...with no provider call", cli.leases.calls == [])
             rs.insert_record(w.session, CTX, ACTOR, values(provider="byoc_kubernetes"))
@@ -1182,9 +1208,9 @@ def section_e() -> None:
                 rc, out, _ = cli(*local(op, *extra))
                 check(
                     "E22",
-                    f"{op}: no database -> REFUSED reconciliation_store_unavailable, no provider call",
-                    (rc, out.get("status"), out.get("code"))
-                    == (3, "REFUSED", "reconciliation_store_unavailable")
+                    f"{op}: no database -> REFUSED reconciliation_store_not_configured, no provider call",
+                    (rc, out.get("status"), out.get("code"), out.get("attempts"))
+                    == (3, "REFUSED", "reconciliation_store_not_configured", 0)
                     and cli.leases.calls == [],
                 )
         with world() as w:
@@ -1324,6 +1350,96 @@ def section_e() -> None:
             }.items():
                 rc, out, _ = cli(*argv)
                 check("E29", f"{name}: usage error", rc == 2 and out == {})
+            for name, org in (("undashed", ORG.hex), ("braced", "{" + str(ORG) + "}")):
+                before = list(cli.leases.calls)
+                rc, out, _ = cli(
+                    "device-lease", "status", "--organization-id", org, "--lease-id", LEASE
+                )
+                check(
+                    "E32",
+                    f"device-lease status with a {name} organization id: usage error, no lease read",
+                    rc == 2 and out == {} and cli.leases.calls == before,
+                )
+        with world() as w:
+            cli = CLI(w)
+            built: list[dict[str, Any]] = []
+            real = worker.LocalNvidiaProvider
+
+            def spy(**kw: Any) -> Any:
+                built.append(kw)
+                return real(**kw)
+
+            worker.LocalNvidiaProvider = spy
+            try:
+                rc, _, _ = cli(
+                    *local("terminate-verified"), env={"SOVRA_TRAINING_WORK_DIR": "/srv/work"}
+                )
+            finally:
+                worker.LocalNvidiaProvider = real
+            kw = built[0] if built else {}
+            check(
+                "E31",
+                "terminate-verified builds the real provider without probing the machine",
+                rc == 0
+                and kw.get("work_dir") == "/srv/work"
+                and kw.get("min_free_storage_bytes") == 1
+                and kw.get("object_store") is None
+                and kw.get("allow_development_host") is False
+                and kw.get("host") is None
+                and kw.get("lease_store") is cli.leases,
+            )
+        worker.RECONCILIATION_STORE = ORIGINALS["store"]
+        check(
+            "E30",
+            "the real factory: no database URL -> no store",
+            worker._sql_reconciliation_store({}, ORG, SCOPE) is None,
+        )
+        made = worker._sql_reconciliation_store({"SOVRA_DATABASE_URL": "sqlite://"}, ORG, SCOPE)
+        check(
+            "E30",
+            "the real factory binds the organization, the scope and a fresh reconcile request id",
+            isinstance(made, rb.SqlReconciliationStore)
+            and made._context.organization_id == ORG
+            and made._scope == SCOPE
+            and made._actor.request_id.startswith("reconcile-")
+            and len(made._actor.request_id) == len("reconcile-") + 36,
+        )
+        check(
+            "E30",
+            "the worker's default factory is the SQL one",
+            ORIGINALS["store"] is worker._sql_reconciliation_store,
+        )
+        parser = worker._parser()
+        base = [
+            "byoc-kubernetes",
+            "{op}",
+            "--context",
+            "c",
+            "--namespace",
+            "n",
+            "--organization-id",
+            str(ORG),
+            "--project-id",
+            PROJ,
+            "--lease-id",
+            LEASE,
+        ]
+
+        def parses(op: str, *extra: str) -> bool:
+            try:
+                with redirect_stderr(io.StringIO()):
+                    parser.parse_args([a.replace("{op}", op) for a in base] + list(extra))
+            except SystemExit:
+                return False
+            return True
+
+        check(
+            "E33",
+            "only byoc-kubernetes logs takes --limit-bytes",
+            parses("logs", "--limit-bytes", "10")
+            and not parses("status", "--limit-bytes", "10")
+            and not parses("cancel", "--limit-bytes", "10"),
+        )
     finally:
         restore()
 

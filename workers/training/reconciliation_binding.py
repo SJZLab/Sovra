@@ -100,8 +100,7 @@ class SqlReconciliationStore:
         scope: str,
         request_id: str,
     ) -> None:
-        if not isinstance(organization_id, uuid.UUID):
-            raise TypeError("organization_id must be a UUID")
+        # TenantContext refuses an organization id that is not a UUID.
         self._scope = scope
         self._session_factory = session_factory
         self._context = TenantContext(organization_id=organization_id)
@@ -147,7 +146,7 @@ class SqlReconciliationStore:
     def _write(self, record: ReconciliationRecord) -> None:
         if not isinstance(record, ReconciliationRecord):
             raise TypeError("a ReconciliationRecord is required")
-        if record.organization_id != str(self._context.organization_id):
+        if (record.organization_id,) != (str(self._context.organization_id),):
             raise ReconciliationRecordError("invalid_request")
         seen = self._seen.get(record.key)
         if seen is None:
