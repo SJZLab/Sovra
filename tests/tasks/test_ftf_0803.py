@@ -51,7 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -734,7 +734,12 @@ ALLOWED_TOP_RAW: dict[str, dict[str, object]] = {
 
 def _allowed_top(rel: str, resolved: bool) -> dict[str, object]:
     top = dict(ALLOWED_TOP_RAW[rel])
-    if resolved:
+    if resolved and rel == INTERNAL_COMPOSE:
+        project = top["name"]
+        top["networks"] = INTERNAL_TOP_RESOLVED_NETWORKS
+        top["secrets"] = INTERNAL_TOP_RESOLVED_SECRETS
+        top["volumes"] = {k: {"name": f"{project}_{k}"} for k in INTERNAL_TOP_VOLUMES}
+    elif resolved:
         project = top["name"]
         top["networks"] = {"default": {"name": f"{project}_default", "ipam": {}}}
         if isinstance(top.get("volumes"), dict):
@@ -774,6 +779,314 @@ INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {"image", "command", "depends_on", "environment", "networks"}
     ),
 }
+# FTF-R008 (Control-plane ruling, 2026-12-02): the internal compact placement. Same default-deny
+# rules, extended for THIS file only and by exact enumeration: each service joins exactly its listed
+# networks (no default network, so a service with no `networks` key is RED) and every top-level
+# network is exactly `{internal: true}`; `network_mode` is allowed only as "none", only on the three
+# certificate one-shots, which then have no networks, ports or expose. No product service in P1a.
+INTERNAL_COMPOSE = "infra/internal/compose.yaml"
+INTERNAL_SERVICES = frozenset(
+    {
+        "postgres",
+        "seaweedfs-tls",
+        "seaweedfs-mlflow",
+        "seaweedfs-factory",
+        "openbao",
+        "mlflow-bucket",
+        "mlflow",
+        "redis",
+        "opensearch-tls-volume",
+        "opensearch",
+        "argilla-server",
+        "argilla-worker",
+        "temporal-tls",
+        "temporal-schema",
+        "temporal",
+    }
+)
+INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
+    (INTERNAL_COMPOSE, "postgres"): (
+        ("bind", "./postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
+        (
+            "bind",
+            "./postgres/init-databases.sh",
+            "/docker-entrypoint-initdb.d/10-databases.sh",
+            True,
+        ),
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-tls"): (
+        ("bind", "./seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
+        ("volume", "seaweedfs_tls", "/tls", False),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
+        ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "seaweedfs_mlflow_data", "/data", False),
+        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): (
+        ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "seaweedfs_factory_data", "/data", False),
+        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
+    (INTERNAL_COMPOSE, "redis"): (("bind", "./redis/start.sh", "/etc/sovra/start.sh", True),),
+    (INTERNAL_COMPOSE, "opensearch-tls-volume"): (
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+    ),
+    (INTERNAL_COMPOSE, "opensearch"): (
+        ("bind", "./opensearch/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+        ("volume", "opensearch_data", "/usr/share/opensearch/data", False),
+    ),
+    (INTERNAL_COMPOSE, "argilla-server"): (
+        ("bind", "./argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): (
+        ("bind", "./argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-tls"): (
+        ("bind", "./temporal/tls.sh", "/etc/sovra/tls.sh", True),
+        ("volume", "temporal_tls_server", "/tls/server", False),
+        ("volume", "temporal_tls_factory", "/tls/factory", False),
+    ),
+    (INTERNAL_COMPOSE, "temporal-schema"): (
+        ("bind", "./temporal/schema.sh", "/etc/sovra/schema.sh", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal"): (
+        ("bind", "./temporal/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    ),
+}
+INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
+    (INTERNAL_COMPOSE, "argilla-server"): (
+        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): (
+        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
+    ),
+    (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
+    (INTERNAL_COMPOSE, "opensearch"): (
+        ("bind", "infra/internal/opensearch/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+        ("volume", "opensearch_data", "/usr/share/opensearch/data", False),
+    ),
+    (INTERNAL_COMPOSE, "opensearch-tls-volume"): (
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+    ),
+    (INTERNAL_COMPOSE, "postgres"): (
+        ("bind", "infra/internal/postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
+        (
+            "bind",
+            "infra/internal/postgres/init-databases.sh",
+            "/docker-entrypoint-initdb.d/10-databases.sh",
+            True,
+        ),
+        ("volume", "postgres_data", "/var/lib/postgresql/data", False),
+    ),
+    (INTERNAL_COMPOSE, "redis"): (
+        ("bind", "infra/internal/redis/start.sh", "/etc/sovra/start.sh", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): (
+        ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "seaweedfs_factory_data", "/data", False),
+        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
+        ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "seaweedfs_mlflow_data", "/data", False),
+        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-tls"): (
+        ("bind", "infra/internal/seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
+        ("volume", "seaweedfs_tls", "/tls", False),
+    ),
+    (INTERNAL_COMPOSE, "temporal"): (
+        ("bind", "infra/internal/temporal/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-schema"): (
+        ("bind", "infra/internal/temporal/schema.sh", "/etc/sovra/schema.sh", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-tls"): (
+        ("bind", "infra/internal/temporal/tls.sh", "/etc/sovra/tls.sh", True),
+        ("volume", "temporal_tls_server", "/tls/server", False),
+        ("volume", "temporal_tls_factory", "/tls/factory", False),
+    ),
+}
+INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "postgres"): frozenset(
+        {"healthcheck", "volumes", "environment", "secrets", "networks", "command", "image"}
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-tls"): frozenset(
+        {"volumes", "tmpfs", "user", "restart", "entrypoint", "network_mode", "image"}
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset(
+        {
+            "healthcheck",
+            "volumes",
+            "depends_on",
+            "secrets",
+            "entrypoint",
+            "networks",
+            "command",
+            "image",
+        }
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset(
+        {
+            "healthcheck",
+            "volumes",
+            "depends_on",
+            "secrets",
+            "entrypoint",
+            "networks",
+            "command",
+            "image",
+        }
+    ),
+    (INTERNAL_COMPOSE, "openbao"): frozenset({"healthcheck", "build", "networks", "volumes"}),
+    (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
+        {"depends_on", "secrets", "entrypoint", "restart", "networks", "build"}
+    ),
+    (INTERNAL_COMPOSE, "mlflow"): frozenset(
+        {"healthcheck", "depends_on", "secrets", "networks", "build"}
+    ),
+    (INTERNAL_COMPOSE, "redis"): frozenset(
+        {"healthcheck", "volumes", "secrets", "entrypoint", "networks", "image"}
+    ),
+    (INTERNAL_COMPOSE, "opensearch-tls-volume"): frozenset(
+        {"volumes", "user", "restart", "entrypoint", "network_mode", "image"}
+    ),
+    (INTERNAL_COMPOSE, "opensearch"): frozenset(
+        {
+            "healthcheck",
+            "volumes",
+            "depends_on",
+            "secrets",
+            "entrypoint",
+            "networks",
+            "environment",
+            "image",
+        }
+    ),
+    (INTERNAL_COMPOSE, "argilla-server"): frozenset(
+        {
+            "healthcheck",
+            "volumes",
+            "depends_on",
+            "secrets",
+            "entrypoint",
+            "networks",
+            "command",
+            "image",
+        }
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): frozenset(
+        {"volumes", "depends_on", "secrets", "entrypoint", "networks", "command", "image"}
+    ),
+    (INTERNAL_COMPOSE, "temporal-tls"): frozenset(
+        {"volumes", "tmpfs", "user", "restart", "entrypoint", "network_mode", "image"}
+    ),
+    (INTERNAL_COMPOSE, "temporal-schema"): frozenset(
+        {"volumes", "depends_on", "secrets", "restart", "entrypoint", "networks", "image"}
+    ),
+    (INTERNAL_COMPOSE, "temporal"): frozenset(
+        {"healthcheck", "volumes", "depends_on", "secrets", "entrypoint", "networks", "image"}
+    ),
+}
+# (file, service) -> its exact set of networks (every one `internal: true`, see below)
+INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "openbao"): frozenset({"secrets"}),
+    (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "mlflow"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "redis"): frozenset({"review"}),
+    (INTERNAL_COMPOSE, "opensearch"): frozenset({"review"}),
+    (INTERNAL_COMPOSE, "argilla-server"): frozenset({"review", "control", "data"}),
+    (INTERNAL_COMPOSE, "argilla-worker"): frozenset({"review", "data"}),
+    (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "temporal"): frozenset({"control", "data"}),
+}
+NETWORK_MODE_NONE = frozenset(
+    {
+        (INTERNAL_COMPOSE, "seaweedfs-tls"),
+        (INTERNAL_COMPOSE, "opensearch-tls-volume"),
+        (INTERNAL_COMPOSE, "temporal-tls"),
+    }
+)
+INTERNAL_TOP_NETWORKS = {
+    "data": {"internal": True},
+    "control": {"internal": True},
+    "review": {"internal": True},
+    "secrets": {"internal": True},
+}
+INTERNAL_TOP_VOLUMES = {
+    "postgres_data": None,
+    "seaweedfs_mlflow_data": None,
+    "seaweedfs_factory_data": None,
+    "seaweedfs_tls": None,
+    "openbao_data": None,
+    "opensearch_tls": None,
+    "opensearch_ca": None,
+    "opensearch_data": None,
+    "temporal_tls_server": None,
+    "temporal_tls_factory": None,
+}
+INTERNAL_TOP_SECRETS = {
+    "sovra_db_superuser": {"environment": "SOVRA_DB_SUPERUSER_PASSWORD"},
+    "sovra_db_factory_migrate": {"environment": "SOVRA_DB_FACTORY_MIGRATE_PASSWORD"},
+    "sovra_db_factory_app": {"environment": "SOVRA_DB_FACTORY_APP_PASSWORD"},
+    "sovra_db_temporal": {"environment": "SOVRA_DB_TEMPORAL_PASSWORD"},
+    "sovra_db_mlflow": {"environment": "SOVRA_DB_MLFLOW_PASSWORD"},
+    "sovra_db_argilla": {"environment": "SOVRA_DB_ARGILLA_PASSWORD"},
+    "sovra_s3_mlflow_access_key": {"environment": "SOVRA_S3_MLFLOW_ACCESS_KEY"},
+    "sovra_s3_mlflow_secret_key": {"environment": "SOVRA_S3_MLFLOW_SECRET_KEY"},
+    "sovra_s3_factory_access_key": {"environment": "SOVRA_S3_FACTORY_ACCESS_KEY"},
+    "sovra_s3_factory_secret_key": {"environment": "SOVRA_S3_FACTORY_SECRET_KEY"},
+    "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
+    "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},
+    "sovra_redis_argilla": {"environment": "SOVRA_REDIS_ARGILLA_PASSWORD"},
+    "sovra_opensearch_admin": {"environment": "SOVRA_OPENSEARCH_ADMIN_PASSWORD"},
+    "sovra_opensearch_argilla": {"environment": "SOVRA_OPENSEARCH_ARGILLA_PASSWORD"},
+    "sovra_argilla_auth_secret_key": {"environment": "SOVRA_ARGILLA_AUTH_SECRET_KEY"},
+    "sovra_argilla_owner_password": {"environment": "SOVRA_ARGILLA_OWNER_PASSWORD"},
+    "sovra_argilla_owner_api_key": {"environment": "SOVRA_ARGILLA_OWNER_API_KEY"},
+}
+INTERNAL_POSTGRES_IMAGE = (
+    "postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571"
+)
+
+INTERNAL_TOP_RESOLVED_NETWORKS = {
+    n: {"name": f"sovra-internal_{n}", "ipam": {}, "internal": True} for n in INTERNAL_TOP_NETWORKS
+}
+INTERNAL_TOP_RESOLVED_SECRETS = {
+    k: {"name": f"sovra-internal_{k}", **v} for k, v in INTERNAL_TOP_SECRETS.items()
+}
+ALLOWED_COMPOSE_FILES[INTERNAL_COMPOSE] = ("sovra-internal", INTERNAL_SERVICES, frozenset())
+ALLOWED_MOUNTS_RAW.update(INTERNAL_MOUNTS_RAW)
+ALLOWED_MOUNTS_RESOLVED.update(INTERNAL_MOUNTS_RESOLVED)
+INFRA_KEYS.update(INTERNAL_KEYS)
+ALLOWED_TOP_RAW[INTERNAL_COMPOSE] = {
+    "name": "sovra-internal",
+    "x-postgres-image": INTERNAL_POSTGRES_IMAGE,
+    "services": _ANY,
+    "networks": INTERNAL_TOP_NETWORKS,
+    "volumes": INTERNAL_TOP_VOLUMES,
+    "secrets": INTERNAL_TOP_SECRETS,
+}
+# files whose services are held to INTERNAL_SERVICE_NETWORKS instead of the default network
+ENUMERATED_NETWORK_FILES = frozenset({INTERNAL_COMPOSE})
 # The only interpolation an infrastructure service may use: a REQUIRED variable (`${NAME:?msg}`,
 # no default) inside an `environment` value, which is how the Argilla secrets are supplied.
 _REQUIRED_VAR = re.compile(r"\$\{[A-Z][A-Z0-9_]*:\?[^}$]*\}")
@@ -879,7 +1192,16 @@ def service_violations(
         if _mount(volume) not in allowed:
             found.append(f"{name}: mount {json.dumps(volume)} is not an allowed mount")
     if not product:
-        found.extend(f"{name}: forbidden key {k}" for k in sorted(INFRA_FORBIDDEN_KEYS & set(keys)))
+        forbidden = INFRA_FORBIDDEN_KEYS & set(keys)
+        if (rel, name) in NETWORK_MODE_NONE and keys.get("network_mode") == "none":
+            # the one exception (ruling 2026-12-02): no network at all, nothing reachable
+            forbidden -= {"network_mode"}
+            found.extend(
+                f"{name}: network_mode none with {k}"
+                for k in ("networks", "ports", "expose")
+                if k in keys
+            )
+        found.extend(f"{name}: forbidden key {k}" for k in sorted(forbidden))
         allowed_keys = INFRA_KEYS.get((rel, name), frozenset())
         found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - allowed_keys))
         if not resolved:
@@ -888,7 +1210,18 @@ def service_violations(
             if "$" in outside_env or "$" in env_text:
                 found.append(f"{name}: variable interpolation other than a required env variable")
         networks = keys.get("networks")
-        if networks is not None and networks not in ({"default": None}, ["default"]):
+        if rel in ENUMERATED_NETWORK_FILES:
+            if (rel, name) not in NETWORK_MODE_NONE:
+                names = (
+                    frozenset(networks)
+                    if isinstance(networks, list)
+                    or (isinstance(networks, dict) and all(v is None for v in networks.values()))
+                    else None
+                )
+                expected = INTERNAL_SERVICE_NETWORKS.get((rel, name))
+                if names is None or expected is None or names != expected:
+                    found.append(f"{name}: networks {networks!r} are not exactly {expected!r}")
+        elif networks is not None and networks not in ({"default": None}, ["default"]):
             found.append(f"{name}: networks {networks!r} is not the default network")
         return found
     if not resolved and "$" in text:
@@ -1277,6 +1610,70 @@ def part_d_isolation() -> None:
             "injected Argilla fault turns the checker RED",
             compose_violations(faulty, ARGILLA_COMPOSE) != [],
         )
+    # FTF-R008 internal compact placement (ruling 2026-12-02): the same default-deny rules,
+    # extended for this file only by exact enumeration, each extension shown RED.
+    internal_doc = yaml.safe_load((ROOT / INTERNAL_COMPOSE).read_text())
+    check(
+        "D115",
+        f"the internal placement passes its own allow-list: {compose_violations(internal_doc, INTERNAL_COMPOSE)}",
+        compose_violations(internal_doc, INTERNAL_COMPOSE) == [],
+    )
+
+    def _nets(service: str, nets: object) -> Callable[[dict[str, Any]], None]:
+        return lambda c: c["services"][service].update(networks=nets)
+
+    for tag, mutate in (
+        (
+            "D116",
+            lambda c: c["services"].__setitem__("sidecar", {"image": "x", "networks": ["data"]}),
+        ),
+        ("D117", lambda c: c["services"]["redis"]["volumes"].append("./redis/extra.sh:/etc/x:ro")),
+        (
+            "D118",
+            lambda c: c["services"]["postgres"]["volumes"].append(
+                "/var/run/docker.sock:/var/run/docker.sock"
+            ),
+        ),
+        ("D119", _nets("redis", ["review", "data"])),
+        ("D120", lambda c: c["networks"].update(egress={"internal": True})),
+        ("D121", lambda c: c["networks"].update(data={})),
+        ("D122", lambda c: c["services"]["openbao"].pop("networks")),
+        ("D123", lambda c: c["services"]["seaweedfs-tls"].update(network_mode="host")),
+        ("D124", lambda c: c["services"]["temporal-tls"].update(network_mode="service:postgres")),
+        (
+            "D125",
+            lambda c: c["services"]["opensearch-tls-volume"].update(network_mode="container:x"),
+        ),
+        ("D126", lambda c: c["services"]["redis"].update(network_mode="none")),
+        ("D127", lambda c: c["services"]["seaweedfs-tls"].update(ports=["9333:9333"])),
+        ("D128", _nets("mlflow", {"data": None, "control": {"aliases": ["x"]}})),
+        ("D129", lambda c: c["networks"].update(data={"internal": True, "driver": "macvlan"})),
+        ("D130", lambda c: c["services"]["temporal-tls"].update(networks=["data"])),
+        (
+            "D131",
+            lambda c: c["services"]["mlflow-bucket"].update(command=["$$(cat /run/secrets/x)"]),
+        ),
+        ("D132", lambda c: c["services"]["postgres"].update(privileged=True)),
+    ):
+        faulty = copy.deepcopy(internal_doc)
+        mutate(faulty)
+        check(
+            tag,
+            "injected internal-placement fault turns the checker RED",
+            compose_violations(faulty, INTERNAL_COMPOSE) != [],
+        )
+    saved_entry = ALLOWED_COMPOSE_FILES.pop(INTERNAL_COMPOSE)
+    try:
+        check(
+            "D133",
+            "the internal placement removed from the allow-list turns RED",
+            any(
+                v.startswith(INTERNAL_COMPOSE) and "not in the allow-list" in v
+                for v in repository_violations(ROOT)
+            ),
+        )
+    finally:
+        ALLOWED_COMPOSE_FILES[INTERNAL_COMPOSE] = saved_entry
     check(
         "D113",
         "missing docker compose FAILS in CI",
