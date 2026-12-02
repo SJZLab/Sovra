@@ -482,6 +482,7 @@ function ReviewInner({
   const createQueue = async () => {
     if (!createFlight.begin()) return;
     setCreateState({ kind: "pending" });
+    let created = false;
     try {
       const reply = await send(reviews, {
         method: "POST",
@@ -504,6 +505,7 @@ function ReviewInner({
       setCreateState({ kind: "idle" });
       setScan({ state: "ok", value: { queue, checked: 0, next: null } });
       afterQueue(queue);
+      created = true;
     } catch (caught) {
       if (alive.current) {
         setCreateState({ kind: "error", error: networkError(caught, locale, { write: true }) });
@@ -511,7 +513,8 @@ function ReviewInner({
       }
     } finally {
       createFlight.end();
-      if (alive.current) setFocusTo(`${uid}-create-outcome`);
+      // The create outcome unmounts with the empty state on success: focus the queue heading.
+      if (alive.current) setFocusTo(created ? `${uid}-queue` : `${uid}-create-outcome`);
     }
   };
 

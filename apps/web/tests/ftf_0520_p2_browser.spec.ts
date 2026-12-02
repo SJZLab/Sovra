@@ -621,6 +621,39 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 90_000);
 
+  test("FX4 after Queue for review, focus is on the queue heading (ready) or the create outcome (refused)", async () => {
+    for (const [label, reply, status, tag] of [
+      ["ready", queue(QUEUE, DATASET), 201, "H2"],
+      ["refused", { detail: "argilla_not_configured" }, 503, "DIV"],
+    ] as const) {
+      const page = await openState(
+        custom(
+          `create ${label}`,
+          [
+            get(URLS.queues, { items: [], next_after: null }),
+            post(REVIEWS, reply, status),
+            get(ITEMS(QUEUE), { items: PLAIN, next_after_position: null }),
+          ],
+          '[data-testid="queue-create"]',
+        ),
+        "en",
+        "light",
+      );
+      try {
+        await page.getByTestId("queue-create").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.activeElement !== document.body, null, {
+          timeout: 10_000,
+        });
+        const at = await focusInfo(page);
+        expect(at.tag, label).toBe(tag);
+        expect(at.id.endsWith(label === "ready" ? "-queue" : "-create-outcome"), label).toBe(true);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
