@@ -2062,6 +2062,30 @@ def test_r4_deadline_helpers_directly() -> None:
     )
 
 
+_RAW_TRANSPORTS = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_argilla_routes_through_the_private_boundary() -> None:
+    """FTF-H027-P4c-B requalification (the check names the routed transport)."""
+    import ast
+
+    tree = ast.parse((ROOT / "packages/integrations/argilla/client.py").read_text(encoding="utf-8"))
+    calls: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls[node.name] = {
+                sub.func.id if isinstance(sub.func, ast.Name) else getattr(sub.func, "attr", "")
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            }
+    check(
+        "FTF-H027-P4c-B",
+        "the Argilla transport's one call is _review_stream_fetch (the boundary's review surface)",
+        "_review_stream_fetch" in calls.get("call", set())
+        and not calls.get("call", set()) & _RAW_TRANSPORTS,
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -767,15 +767,15 @@ def test_membership_admin_cli_behaviour() -> None:
             _Engine.disposed = True
 
     fake_session = _FakeSession(lambda sql, params: _FakeResult(rowcount=1))
-    saved_ce, saved_sm = cli.create_engine, cli.sessionmaker
-    cli.__dict__["create_engine"] = lambda url: _Engine()
+    saved_ce, saved_sm = cli.create_platform_engine, cli.sessionmaker
+    cli.__dict__["create_platform_engine"] = lambda url: _Engine()
     cli.__dict__["sessionmaker"] = lambda bind: (lambda: fake_session)
     os.environ["SOVRA_DATABASE_URL"] = "postgresql+psycopg://migrate@localhost/none"
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             code = cli.main(["revoke", *common])
     finally:
-        cli.__dict__["create_engine"], cli.__dict__["sessionmaker"] = saved_ce, saved_sm
+        cli.__dict__["create_platform_engine"], cli.__dict__["sessionmaker"] = saved_ce, saved_sm
         if saved is None:
             os.environ.pop("SOVRA_DATABASE_URL", None)
         else:
@@ -997,6 +997,7 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
     import tempfile
 
     import yaml
+    from packages.security.boundary_database import PlatformDatabaseNotPermittedError
 
     from app.auth.oidc_login import IdentityProviderNotPermittedError
 
@@ -1017,6 +1018,7 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
     with_idp = Path(tempfile.mkdtemp(prefix="ftf0103a-")) / "boundary.yaml"
     with_idp.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     refused: BaseException | None = None
+    database_refused: BaseException | None = None
     try:
         os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
         pb._RUNTIME.clear()
@@ -1027,13 +1029,26 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
         pb._RUNTIME.clear()
         # The boundary matches (scheme, host, port) exactly as written: the provider's
         # server-side URLs spell the port they were declared with.
+        # FTF-H027-P4c-B: the platform database must be a declared `data` endpoint too; the
+        # committed manifest declares Postgres at 127.0.0.1:5432, so the app names it there.
+        # (Engine creation never connects, so no server is needed.)
         _build_real_app_with(
             {
                 "SOVRA_OIDC_TOKEN_ENDPOINT": "https://idp.internal.example:443/token",
                 "SOVRA_OIDC_JWKS_URI": "https://idp.internal.example:443/jwks",
+                "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app:s3cr3t@127.0.0.1:5432/sovra",
             }
         )
         configured = [(r.levelno, r.getMessage()) for r in records]
+        try:
+            _build_real_app_with(
+                {
+                    "SOVRA_OIDC_TOKEN_ENDPOINT": "https://idp.internal.example:443/token",
+                    "SOVRA_OIDC_JWKS_URI": "https://idp.internal.example:443/jwks",
+                }
+            )
+        except PlatformDatabaseNotPermittedError as exc:
+            database_refused = exc
         os.environ["SOVRA_PRIVATE_BOUNDARY"] = str(committed)
         pb._RUNTIME.clear()
         try:
@@ -1063,6 +1078,13 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
         "FTF-0103A",
         "an enforced boundary that does not declare the identity provider stops the API at start",
         getattr(refused, "code", None) == "identity_provider_not_permitted",
+    )
+    check(
+        "FTF-0103A",
+        "an enforced boundary that does not declare the platform database stops the API at "
+        "start, naming the data surface (FTF-H027-P4c-B)",
+        getattr(database_refused, "code", None) == "platform_database_not_permitted"
+        and "data surface" in str(database_refused),
     )
 
 

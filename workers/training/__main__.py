@@ -280,6 +280,19 @@ def _parser() -> argparse.ArgumentParser:
     lease_reap.add_argument("--organization-id", required=True)
     _verified_limits(lease_reap)
     lease_reap.set_defaults(handler=_heartbeat_command, lease_run=_lease_reap)
+    lease_sweep = lease_ops.add_parser(
+        "sweep",
+        help="FTF-0809-P2: claim and terminate (verified) the configured organizations' device "
+        "leases that never beat",
+    )
+    lease_sweep.add_argument(
+        "--organization-id", action="append", default=None, metavar="ORGANIZATION_ID"
+    )
+    lease_sweep.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
+    lease_sweep.add_argument("--every", type=float, default=sweeper.DEFAULT_EVERY_SECONDS)
+    lease_sweep.add_argument("--passes", type=int, default=1)
+    lease_sweep.add_argument("--evidence-out", default=None)
+    lease_sweep.set_defaults(handler=_device_lease_sweep)
     lease.set_defaults(handler=_device_lease)
 
     estimate = commands.add_parser(
@@ -1398,6 +1411,114 @@ def _byoc_sweep(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_BLOCKED if summary.needs_attention else EXIT_SUPPORTED
+
+
+# --- FTF-0809-P2: the local sweep of device leases that never beat ------------------------------
+
+SWEEP_ORGANIZATIONS_ENV = "SOVRA_SWEEP_ORGANIZATIONS"
+
+
+def _sql_unbeaten_claims(environ: Mapping[str, str], organization_id: uuid.UUID) -> Any:
+    """FTF-0802's heartbeat store plus the P2 claim calls, or None without a database."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.unbeaten_claim_binding import SqlUnbeatenClaims
+
+    return SqlUnbeatenClaims.from_environment(
+        environ, organization_id, server_key=None, request_id=f"sweep-{uuid.uuid4()}"
+    )
+
+
+# The claim store; the task test swaps it for a double.
+UNBEATEN_CLAIMS: Callable[[Mapping[str, str], uuid.UUID], Any] = _sql_unbeaten_claims
+
+
+def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The organizations this host's local worker serves: `--organization-id` (repeatable) or
+    SOVRA_SWEEP_ORGANIZATIONS (comma-separated), canonical UUIDs. None is not an error here: the
+    pass is BLOCKED with an alert."""
+    given = list(args.organization_id or [])
+    if not given:
+        parts = [part.strip() for part in environ.get(SWEEP_ORGANIZATIONS_ENV, "").split(",")]
+        given = [part for part in parts if part]
+    for org in given:
+        _canonical_uuid(org)
+    if len(set(given)) != len(given):
+        raise ValueError("an organization is listed twice")
+    return tuple(given)
+
+
+def _device_lease_sweep(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        every, passes, attempts = float(args.every), args.passes, args.max_attempts
+        if not sweeper.MIN_EVERY_SECONDS <= every <= sweeper.MAX_EVERY_SECONDS:
+            raise ValueError(
+                f"--every must be {sweeper.MIN_EVERY_SECONDS:g}-"
+                f"{sweeper.MAX_EVERY_SECONDS:g} seconds"
+            )
+        if isinstance(passes, bool) or not 1 <= passes <= sweeper.MAX_PASSES:
+            raise ValueError(f"--passes must be 1-{sweeper.MAX_PASSES}")
+        if isinstance(attempts, bool) or not 1 <= attempts <= vt.DEFAULT_MAX_ATTEMPTS:
+            raise ValueError(f"--max-attempts must be 1-{vt.DEFAULT_MAX_ATTEMPTS}")
+        organizations = _sweep_organizations(args, environ)
+    except (ValueError, TypeError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+
+    def port_for(org: str) -> vt.ProviderPort:
+        provider = LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=1,
+            object_store=None,
+            allow_development_host=False,
+            host=host,
+            lease_store=LEASE_STORE(environ, _canonical_uuid(org)),
+        )
+        return vt.adapt_local_nvidia_provider(provider)
+
+    def store_for(org: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, _canonical_uuid(org), sweeper.LOCAL_SCOPE)
+
+    async def run() -> list[sweeper.LocalSweepResult]:
+        done: list[sweeper.LocalSweepResult] = []
+        for number in range(passes):
+            if number:
+                await SWEEP_SLEEP(every)
+            result = await sweeper.sweep_local(
+                organizations,
+                request_id=f"sweep-{uuid.uuid4()}",
+                claims_for=lambda org: UNBEATEN_CLAIMS(environ, _canonical_uuid(org)),
+                port_for=port_for,
+                store_for=store_for,
+                alerts=_SweepAlertEvents(_event_to_stderr),
+                termination_alerts=_AlertEvents(_event_to_stderr),
+                sleep=VERIFIED_SLEEP,
+                on_event=_sweep_events(_event_to_stderr),
+                max_attempts=attempts,
+            )
+            print(json.dumps(result.to_dict(), sort_keys=True))
+            done.append(result)
+        return done
+
+    passes_done = asyncio.run(run())
+    attention = sum(p.needs_attention for p in passes_done)
+    text = json.dumps(
+        {
+            "status": "SWEEP_RUN",
+            "passes": len(passes_done),
+            "passes_needing_attention": attention,
+            "last": passes_done[-1].to_dict(),
+        },
+        sort_keys=True,
+    )
+    print(text)
+    if args.evidence_out:
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    return EXIT_BLOCKED if attention else EXIT_SUPPORTED
 
 
 def _canonical_uuid(value: str) -> uuid.UUID:
