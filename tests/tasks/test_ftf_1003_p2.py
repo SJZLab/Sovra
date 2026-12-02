@@ -1068,7 +1068,7 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     base_url = f"http://127.0.0.1:{case.health_port}"
 
     # Readiness is fresh for one whole probe round after the last good probe (readiness_window_s:
-    # 0.05 s + 40 s here), so every read below is an assertion at the sampled instant -- the
+    # 0.05 s + 50 s here), so every read below is an assertion at the sampled instant -- the
     # P2-F1 window fix, not a wait, is what keeps a healthy engine ready on a loaded runner
     # (readiness_window: ready on every read while each probe takes 3 x the interval).
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
@@ -1928,17 +1928,17 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
         and case.result.deployment.failure_code == "lease_release_failed",
     )
     # (5) readiness is fresh only within one probe round of the last full probe
-    #     (readiness_window_s: 0.05 + 40 = 40.05 s here)
+    #     (readiness_window_s: 0.05 + 50 = 50.05 s here)
     case = Case(fx, gate, factory)
     now = [100.0]
     case.controller._clock = lambda: now[0]
     alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         case.controller._supervision = vc._Supervision(
-            row, alive, 0, t803.LEASE_A, last_ready_at=60.0, ready=True, ever_ready=True
+            row, alive, 0, t803.LEASE_A, last_ready_at=50.0, ready=True, ever_ready=True
         )
         check("fresh within one probe round", case.controller.health() == (True, True))
-        case.controller._supervision.last_ready_at = 59.9
+        case.controller._supervision.last_ready_at = 49.9
         check("stale beyond one probe round", case.controller.health() == (True, False))
         case.controller._supervision.last_ready_at = 100.0
         case.controller._supervision.ready = False
@@ -2144,10 +2144,38 @@ def readiness_window(fx: Any, gate: Gate, factory: Any) -> None:
     from unittest import mock
 
     interval = 0.05
+    from workers.deploy.adapters.vllm_adapter import serving_health_checks as shc
+
     check(
-        "the window is one probe round: the interval plus 4 requests x the request bound",
-        vc.readiness_window_s(interval) == interval + 4 * vc._PROBE_TIMEOUT_S
-        and vc.readiness_window_s(5.0) == 45.0,
+        "the window is one probe round: the interval plus every FTF-1005 probe request x the bound",
+        vc.readiness_window_s(interval) == interval + len(shc.PROBE_STEPS) * vc._PROBE_TIMEOUT_S
+        and vc.readiness_window_s(5.0) == 55.0,
+    )
+    # the count is the probe's own: a first round on a healthy engine makes exactly PROBE_STEPS
+    answers = {
+        "/health": (200, b""),
+        "/v1/chat/completions": (
+            200,
+            json.dumps(
+                {
+                    "model": "m",
+                    "choices": [{"message": {"role": "assistant"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+                }
+            ).encode(),
+        ),
+    }
+
+    def http(method: str, url: str, headers: Any = None, body: Any = None) -> tuple[int, bytes]:
+        path = url.split("127.0.0.1:1", 1)[1]
+        if path == "/v1/models":
+            return (200, b'{"data": [{"id": "m"}]}') if headers else (401, b"")
+        return answers.get(path, (404, b""))
+
+    report = shc.ServingHealthChecks(http=http).check("127.0.0.1:1", "m", "k")
+    check(
+        f"a first healthy round makes exactly the PROBE_STEPS requests ({report.code} {report.steps})",
+        report.ready and tuple(name for name, _ in report.steps) == shc.PROBE_STEPS,
     )
     case = Case(fx, gate, factory)
     shaped = ShapedProbe(case.controller._probe, 3 * interval)
@@ -2614,7 +2642,7 @@ def edge_suite() -> None:
         provider=None,  # type: ignore[arg-type]
     )
     check("health before any launch: neither live nor ready", idle.health() == (False, False))
-    # readiness is fresh for exactly one probe round (0.5 + 4 x 10 = 40.5 s) after the last ready
+    # readiness is fresh for exactly one probe round (0.5 + 5 x 10 = 50.5 s) after the last ready
     # probe
     now = [0.0]
     timed = vc.ServingController(
@@ -2629,7 +2657,7 @@ def edge_suite() -> None:
     )
     running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
     timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
-    for at, expected in ((10.0, (True, True)), (50.5, (True, True)), (50.5001, (True, False))):
+    for at, expected in ((10.0, (True, True)), (60.5, (True, True)), (60.5001, (True, False))):
         now[0] = at
         check(f"health freshness at {at}: {expected}", timed.health() == expected)
     timed._supervision.ready = False

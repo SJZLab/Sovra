@@ -11,7 +11,7 @@ one JSON line per lifecycle event (`starting`, `ready`, `unknown`, `failed`, `te
 final JSON result, and returns on stop (SIGTERM/SIGINT, or `serving stop`) or failure. While it
 supervises, the controller's own `/health/ready` (on SOVRA_SERVING_HEALTH_PORT) is 200 only while
 the latest full readiness probe succeeded within one probe round: the probe interval plus the
-probe's own bound of 40 s (4 requests x 10 s); a failing probe ends readiness at once, a hung one
+probe's own bound of 50 s (5 requests x 10 s); a failing probe ends readiness at once, a hung one
 within that bound. The other commands print one JSON object. Exit codes: 0 ok
 (started-and-stopped cleanly, status, health answered), 3 blocked / refused / failed (a database
 that cannot be reached is BLOCKED `store_unavailable`), 2 usage.
