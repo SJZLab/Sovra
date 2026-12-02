@@ -362,6 +362,48 @@ def part_u(m: Any = est) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+def part_recorded() -> None:
+    """The two FTF-0806 helpers the API estimates through (it never names a GPU-probe module)."""
+    for code, external in (("nvidia_smi_not_found", True), ("insufficient_vram", False)):
+        check(
+            "N0",
+            f"a recorded BLOCKED {code} is FTF-0806's typed BlockedEstimate, external={external}",
+            ce.recorded_profile_blocked(blocked_env(code))
+            == ce.BlockedEstimate(
+                provider="local_nvidia",
+                code=code,
+                detail=f"probe failed: {code}",
+                blocked_external=external,
+            ),
+        )
+    check("N0", "a SUPPORTED profile is not blocked", ce.recorded_profile_blocked(A100) is None)
+    check(
+        "N0",
+        "the inventory of a SUPPORTED profile is the provider's own mapping",
+        ce.recorded_inventory(A100) == lp._inventory(A100).devices,
+    )
+    for label, value in (("BLOCKED", blocked_env("gpu_absent")), ("absent", None)):
+        try:
+            ce.recorded_inventory(value)
+        except ValueError:
+            refused = True
+        else:
+            refused = False
+        check("N0", f"a {label} profile has no inventory (ValueError)", refused)
+    api = (ROOT / "apps" / "api").rglob("*.py")
+    leaks = [
+        str(f.relative_to(ROOT))
+        for f in api
+        if any(
+            mod in f.read_text(encoding="utf-8")
+            for mod in ("local_nvidia_provider", "nvidia_environment_validation")
+        )
+    ]
+    check(
+        "N0", f"apps/api names no provider or GPU-probe module (FTF-0803 D18): {leaks}", leaks == []
+    )
+
+
 def part_n(m: Any = est) -> None:
     body = build(m, stored(auto=auto_inputs(hardware=None)))
     check(
@@ -1464,7 +1506,7 @@ FAULTS: list[tuple[str, list[tuple[str, str]]]] = [
     ("stop_lag_ignored", [('    reasons.append("stop_lag_headroom_unknown")\n', "")]),
     (
         "blocked_profile_not_external",
-        [('"blocked_external": blocked_by_gpu_absence(hardware),', '"blocked_external": False,')],
+        [('"blocked_external": refused.blocked_external,', '"blocked_external": False,')],
     ),
     (
         "no_profile_estimates_nothing_silently",
@@ -1543,6 +1585,7 @@ def part_f() -> None:
 def main() -> None:
     logging.disable(logging.NOTSET)
     part_u()
+    part_recorded()
     part_n()
     part_i()
     part_l()

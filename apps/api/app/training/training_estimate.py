@@ -51,18 +51,15 @@ from workers.training.auto_config_rule_engine import (
     TokenStatistics,
     hardware_facts_from_profile,
 )
+from workers.training.auto_input_derivation import HardwareResult
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
     EstimateRequest,
     RateProfile,
     estimate_compute,
-)
-from workers.training.local_nvidia_provider import _inventory
-from workers.training.nvidia_environment_validation import (
-    BlockedEnvironment,
-    SupportedNvidiaProfile,
-    blocked_by_gpu_absence,
+    recorded_inventory,
+    recorded_profile_blocked,
 )
 from workers.training.training_config_schema import (
     BudgetFacts,
@@ -227,7 +224,7 @@ def _model_view(model: ModelFacts | None) -> dict[str, Any] | None:
     }
 
 
-def _hardware_view(hardware: SupportedNvidiaProfile | BlockedEnvironment | None) -> Any:
+def _hardware_view(hardware: HardwareResult | None) -> Any:
     """The FTF-0702 `auto_resolution.inputs.hardware` shape; None when AUTO could not use it."""
     try:
         facts = hardware_facts_from_profile(hardware)
@@ -287,7 +284,7 @@ def _auto_inputs_state(doc: Mapping[str, Any], current: Mapping[str, Any]) -> di
     return {"status": "changed" if changed else "current", "changed": changed}
 
 
-def _hardware_sha256(hardware: SupportedNvidiaProfile | BlockedEnvironment | None) -> Any:
+def _hardware_sha256(hardware: HardwareResult | None) -> Any:
     return None if hardware is None else _digest(hardware.to_dict())
 
 
@@ -313,7 +310,7 @@ def _rate_view(stored: StoredInputs) -> dict[str, Any] | None:
 # ------------------------------------------------------------------ the estimate
 
 
-def _hardware_blocked(hardware: SupportedNvidiaProfile | BlockedEnvironment | None) -> Any:
+def _hardware_blocked(hardware: HardwareResult | None) -> Any:
     """The typed BLOCKED answer when the recorded inventory cannot be estimated on; None when
     it is a SUPPORTED profile."""
     if hardware is None:
@@ -322,11 +319,12 @@ def _hardware_blocked(hardware: SupportedNvidiaProfile | BlockedEnvironment | No
             "detail": "no unexpired hardware profile is recorded for this organization",
             "blocked_external": False,
         }
-    if type(hardware) is BlockedEnvironment:
+    refused = recorded_profile_blocked(hardware)
+    if refused is not None:
         return {
-            "code": hardware.code,
-            "detail": hardware.detail,
-            "blocked_external": blocked_by_gpu_absence(hardware),
+            "code": refused.code,
+            "detail": refused.detail,
+            "blocked_external": refused.blocked_external,
         }
     return None
 
@@ -444,9 +442,8 @@ def build_training_estimate(
     blocked = _hardware_blocked(auto.hardware)
     devices: list[dict[str, Any]] = []
     if blocked is None:
-        hardware = auto.hardware
-        assert type(hardware) is SupportedNvidiaProfile
-        inventory = _inventory(hardware).devices
+        assert auto.hardware is not None
+        inventory = recorded_inventory(auto.hardware)
         tokens = auto.tokens
         for device in inventory:
             request = EstimateRequest(
