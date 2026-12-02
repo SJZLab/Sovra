@@ -31,6 +31,7 @@ import {
   AlertMessage,
   Breadcrumbs,
   Button,
+  Dialog,
   EmptyState,
   StatusBadge,
   kindForStatus,
@@ -311,7 +312,13 @@ interface Draft {
 }
 type Outcome =
   | { kind: "recorded"; decision: "accept" | "reject" }
-  | { kind: "alert"; message: string; next: string; testKind: "conflict" | "refused" | "unknown" };
+  | {
+      kind: "alert";
+      message: string;
+      next: string;
+      testKind: "conflict" | "refused" | "unknown";
+      reference?: string | null;
+    };
 
 function ReviewInner({
   apiBaseUrl,
@@ -360,6 +367,8 @@ function ReviewInner({
   const createFlight = useSingleFlight();
   const adminFlight = useSingleFlight();
   // FTF-0520-P2a: render-only. Unknown, failed or non-admin -> no admin control (fail closed).
+  const [syncConfirming, setSyncConfirming] = useState(false);
+  const [syncOpener, setSyncOpener] = useState<HTMLElement | null>(null);
   const [myRole, setMyRole] = useState<
     { state: "loading" } | { state: "ok"; role: string } | { state: "failed" }
   >({ state: "loading" });
@@ -575,8 +584,16 @@ function ReviewInner({
       return rest;
     });
     const outcomeId = `${uid}-${item.id}-outcome`;
-    const alert = (message: string, next: string, testKind: "conflict" | "refused" | "unknown") => {
-      setOutcomes((o) => ({ ...o, [item.id]: { kind: "alert", message, next, testKind } }));
+    const alert = (
+      message: string,
+      next: string,
+      testKind: "conflict" | "refused" | "unknown",
+      reference: string | null = null,
+    ) => {
+      setOutcomes((o) => ({
+        ...o,
+        [item.id]: { kind: "alert", message, next, testKind, reference },
+      }));
       setFocusTo(outcomeId);
     };
     try {
@@ -605,11 +622,18 @@ function ReviewInner({
         } else {
           const text = code ? reviewError(code, locale) : null;
           alert(
-            [tr("failedRespond"), text?.reason, `(${code ?? `HTTP ${reply.status}`})`]
-              .filter(Boolean)
-              .join(" "),
-            text?.next ?? "",
+            [
+              tr("failedRespond"),
+              text
+                ? `${text.reason} (${code})`
+                : code
+                  ? tr("unexpectedAnswer")
+                  : `(HTTP ${reply.status})`,
+            ].join(" "),
+            // Every refusal names a next step, a code this screen does not know included (P4-F5).
+            text?.next ?? tr("unexpectedDecisionNext"),
             "refused",
+            text ? null : code,
           );
         }
       }
@@ -630,15 +654,33 @@ function ReviewInner({
       {tr(key)}
     </p>
   );
-  const blockedOrError = (r: Refusal, lead: MRKey, testId: string, retry: () => void) => {
+  // One label, one meaning: "Reload" only reads; a retry that writes says what it repeats; a
+  // control that only closes the message says "Dismiss" (P4-F3).
+  type Action = "reload" | "retryCreate" | "dismiss";
+  // A code this screen does not know: a localized "unexpected answer" with the code as a
+  // reference, and a next step that fits (the server answered; never "check your connection").
+  // The code is shown once, on its own line, in its own <bdi>.
+  const refLine = (testId: string, lead: MRKey, code: string) => (
+    <p data-testid={testId}>
+      {tr(lead)} <bdi>{code}</bdi>
+    </p>
+  );
+  const blockedOrError = (
+    r: Refusal,
+    lead: MRKey,
+    testId: string,
+    retry: () => void,
+    action: Action = "reload",
+  ) => {
     const text = r.code ? reviewError(r.code, locale) : null;
-    const reason = text?.reason ?? r.code ?? `HTTP ${r.status}`;
+    const reason = text?.reason ?? (r.code ? tr("unexpectedAnswer") : `HTTP ${r.status}`);
+    const kind = kindForStatus(r.status);
     return (
       <div data-testid={testId} data-kind={r.blocking ? "blocked" : "error"}>
         {r.blocking ? (
           <p role="alert">
             <StatusBadge state="blocked" detail={reason} locale={locale} />
-            {r.code ? (
+            {r.code && text ? (
               <>
                 {" "}
                 (<bdi>{r.code}</bdi>)
@@ -649,23 +691,32 @@ function ReviewInner({
           <AlertMessage
             error={uiError(
               `${tr(lead)} ${reason}${r.code && text ? ` (${r.code})` : ""}`,
-              kindForStatus(r.status),
+              !text && kind === "retry" ? "verify-state" : kind,
             )}
             locale={locale}
           />
         )}
-        {text ? <p data-testid={`${testId}-next`}>{text.next}</p> : null}
+        {text ? (
+          <p data-testid={`${testId}-next`}>{text.next}</p>
+        ) : r.code ? (
+          refLine(`${testId}-next`, "unexpectedNext", r.code)
+        ) : null}
         <Button data-testid={`${testId}-reload`} onClick={retry}>
-          {tr("reload")}
+          {tr(action)}
         </Button>
       </div>
     );
   };
-  const errorBlock = (error: UiError, testId: string, retry: () => void) => (
+  const errorBlock = (
+    error: UiError,
+    testId: string,
+    retry: () => void,
+    action: Action = "reload",
+  ) => (
     <div data-testid={testId} data-kind="error">
       <AlertMessage error={error} locale={locale} />
       <Button data-testid={`${testId}-reload`} onClick={retry}>
-        {tr("reload")}
+        {tr(action)}
       </Button>
     </div>
   );
@@ -683,6 +734,7 @@ function ReviewInner({
         "failedCreate",
         "create-refused",
         () => void createQueue(),
+        "retryCreate",
       );
     if (createState.kind === "error")
       return errorBlock(createState.error, "create-error", () => void loadQueue(null, true));
@@ -825,7 +877,17 @@ function ReviewInner({
               <p role="alert">
                 <bdi>{outcome.message}</bdi>
               </p>
-              {outcome.next ? <p>{outcome.next}</p> : null}
+              {outcome.next ? (
+                <p>
+                  {outcome.next}
+                  {outcome.reference ? (
+                    <>
+                      {" "}
+                      <bdi data-testid={`item-ref-${item.id}`}>{outcome.reference}</bdi>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -891,12 +953,21 @@ function ReviewInner({
                 {tr("rationaleTooLong")}
               </p>
             ) : null}
+            {submitting === item.id ? (
+              <p role="status" aria-busy="true" data-testid={`item-busy-${item.id}`}>
+                {tr("recordingStatus")}
+              </p>
+            ) : null}
             <div>
               <Button
                 type="submit"
                 variant="primary"
                 data-testid={`item-submit-${item.id}`}
-                disabled={submitting !== null}
+                // The in-flight button keeps focus (aria-disabled, not disabled: a disabled
+                // focused button drops focus to <body>); a second press is ignored by the
+                // single-flight guard. Other records' buttons wait, disabled.
+                disabled={submitting !== null && submitting !== item.id}
+                aria-disabled={submitting === item.id ? true : undefined}
                 disabledReason={submitting === null && problem ? problem : undefined}
               >
                 {submitting === item.id
@@ -980,6 +1051,39 @@ function ReviewInner({
       );
     if (!(ADMIN_ROLES as readonly string[]).includes(myRole.role)) return null;
     const pending = adminOutcome.kind === "pending";
+    const confirmSync = (
+      <Dialog
+        open={syncConfirming}
+        onOpenChange={(open) => {
+          if (!open) setSyncConfirming(false);
+        }}
+        locale={locale}
+        title={tr("syncConfirmTitle")}
+        restoreFocusTo={syncOpener}
+        data-testid="sync-dialog"
+        description={tr("syncConfirmBody")}
+      >
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+          {/* The least destructive control comes first, so it takes the initial focus: a
+              double Enter on "Sync reviewers" can never revoke access (H5). */}
+          <Button data-testid="sync-cancel" onClick={() => setSyncConfirming(false)}>
+            {tr("keep")}
+          </Button>
+          <Button
+            variant="danger"
+            data-testid="sync-confirm"
+            onClick={() => {
+              // After a confirm, focus goes to the outcome (focusTo), not back to the opener.
+              setSyncOpener(null);
+              setSyncConfirming(false);
+              void runAdmin("sync", queue);
+            }}
+          >
+            {tr("syncConfirm")}
+          </Button>
+        </div>
+      </Dialog>
+    );
     const dismissAdmin = () => {
       setAdminOutcome({ kind: "idle" });
       setFocusTo(`${uid}-admin`);
@@ -1001,11 +1105,16 @@ function ReviewInner({
           <Button
             data-testid="admin-sync"
             disabled={pending}
-            onClick={() => void runAdmin("sync", queue)}
+            onClick={(e) => {
+              // Sync removes reviewers and revokes their access: confirm first (P4-F6).
+              setSyncOpener(e.currentTarget);
+              setSyncConfirming(true);
+            }}
           >
             {tr("syncReviewers")}
           </Button>
         </div>
+        {confirmSync}
         <div id={`${uid}-admin-outcome`} tabIndex={-1}>
           {adminOutcome.kind === "pending" ? (
             busy(adminOutcome.action === "reconcile" ? "reconciling" : "syncing", "admin-pending")
@@ -1020,9 +1129,15 @@ function ReviewInner({
               {num(adminOutcome.result.revoked)}
             </p>
           ) : adminOutcome.kind === "refused" ? (
-            blockedOrError(adminOutcome.refusal, "failedAdmin", "admin-refused", dismissAdmin)
+            blockedOrError(
+              adminOutcome.refusal,
+              "failedAdmin",
+              "admin-refused",
+              dismissAdmin,
+              "dismiss",
+            )
           ) : adminOutcome.kind === "error" ? (
-            errorBlock(adminOutcome.error, "admin-error", dismissAdmin)
+            errorBlock(adminOutcome.error, "admin-error", dismissAdmin, "dismiss")
           ) : null}
         </div>
       </section>

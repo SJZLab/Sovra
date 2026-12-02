@@ -152,7 +152,7 @@ type Outcome =
   | { kind: "none" }
   | { kind: "pending" }
   | { kind: "done"; row: ExportRow; replayed: boolean }
-  | { kind: "resumable"; message: string; reason: string | null; code: string | null }
+  | { kind: "resumable"; lost: boolean; message: string; code: string | null }
   | { kind: "failed"; row: ExportRow | null; code: string | null; status: number }
   | { kind: "refused"; refusal: Refusal }
   | { kind: "unbound" };
@@ -238,7 +238,9 @@ export function ExportSection({
   }, [load]);
 
   useEffect(() => {
-    if (outcome.kind !== "none" && outcome.kind !== "pending") outcomeRef.current?.focus();
+    // Every outcome, the in-flight one included, takes focus: Resume and Confirm unmount the
+    // control that had it, and focus must never fall to <body> (WCAG 2.4.3).
+    if (outcome.kind !== "none") outcomeRef.current?.focus();
   }, [outcome]);
 
   const run = async () => {
@@ -253,15 +255,10 @@ export function ExportSection({
           headers: { "Content-Type": "application/json", "Idempotency-Key": a.key },
           body: JSON.stringify(a.body),
         });
-      } catch (caught) {
+      } catch {
         if (!alive.current) return;
         // Outcome unknown: keep the attempt (same key) so Resume continues or replays it.
-        setOutcome({
-          kind: "resumable",
-          message: networkError(caught, locale, { write: true }).message,
-          reason: null,
-          code: null,
-        });
+        setOutcome({ kind: "resumable", lost: true, message: tr("exportLost"), code: null });
         void load(null);
         return;
       }
@@ -290,13 +287,9 @@ export function ExportSection({
         setOutcome({ kind: "unbound" });
       } else if (reply.status === 503 && isRec(body.export)) {
         // Claimed, then an outage: the export stays pending and resumes with the same key.
-        const text = code ? reviewError(code, locale) : null;
-        setOutcome({
-          kind: "resumable",
-          message: tr("exportPending"),
-          reason: text?.reason ?? code,
-          code,
-        });
+        // The service's own reason ("... Nothing was changed.") would contradict a pending
+        // export; the code is kept as a reference only.
+        setOutcome({ kind: "resumable", lost: false, message: tr("exportPending"), code });
       } else if (reply.status === 409 && isRec(body.export)) {
         attempt.current = null;
         setOutcome({
@@ -305,6 +298,10 @@ export function ExportSection({
           code,
           status: reply.status,
         });
+      } else if (reply.status >= 500 && code === null) {
+        // A 5xx with no code of the route's own (a proxy timeout, a gateway error) says nothing
+        // about the export: treat it as a lost reply -- keep the attempt and its key.
+        setOutcome({ kind: "resumable", lost: true, message: tr("exportLost"), code: null });
       } else {
         attempt.current = null;
         setOutcome({
@@ -354,9 +351,39 @@ export function ExportSection({
   const reasonOf = (
     code: string | null,
     status: number,
-  ): { reason: string; next: string | null } => {
+  ): { reason: string; next: string | null; known: boolean } => {
     const text = code ? reviewError(code, locale) : null;
-    return { reason: text?.reason ?? code ?? `HTTP ${status}`, next: text?.next ?? null };
+    if (text) return { reason: text.reason, next: text.next, known: true };
+    // A code this screen does not know: localized; the code is shown once, on the reference
+    // line, in its own <bdi> (P4-F4/F5).
+    if (code) return { reason: tr("unexpectedAnswer"), next: null, known: false };
+    return { reason: `HTTP ${status}`, next: null, known: false };
+  };
+  const refLine = (testId: string, code: string) => (
+    <p data-testid={testId}>
+      {tr("unexpectedNext")} <bdi>{code}</bdi>
+    </p>
+  );
+
+  // A lost or unbound reply leaves an attempt whose outcome is unknown: a NEW attempt (new key)
+  // is refused until it is resumed or explicitly discarded (never two exports by accident).
+  const unresolved = (outcome.kind === "resumable" && outcome.lost) || outcome.kind === "unbound";
+  const discardButton = (
+    <Button
+      data-testid="export-discard"
+      onClick={() => {
+        attempt.current = null;
+        setOutcome({ kind: "none" });
+        headingRef.current?.focus();
+      }}
+    >
+      {tr("discardAttempt")}
+    </Button>
+  );
+  const openConfirm = (opener: HTMLElement | null) => {
+    if (busy || unresolved || nameProblem !== null) return;
+    setRestoreTo(opener);
+    setConfirming(true);
   };
 
   const outcomeView = () => {
@@ -383,24 +410,32 @@ export function ExportSection({
       );
     if (outcome.kind === "resumable")
       return (
-        <div data-testid="export-resumable">
-          <p role="alert">
-            <bdi>{outcome.message}</bdi>
-            {outcome.code ? (
-              <>
-                {" "}
-                {outcome.reason} (<bdi>{outcome.code}</bdi>)
-              </>
-            ) : null}
-          </p>
-          <Button
-            variant="primary"
-            data-testid="export-resume"
-            disabled={busy}
-            onClick={() => void run()}
-          >
-            {tr("resume")}
-          </Button>
+        <div data-testid="export-resumable" data-lost={outcome.lost ? "true" : "false"}>
+          {outcome.lost ? (
+            // Outcome unknown: say it may have run, with the verify-state recovery line.
+            <AlertMessage error={uiError(outcome.message, "verify-state")} locale={locale} />
+          ) : (
+            <p role="alert">
+              {outcome.message}
+              {outcome.code ? (
+                <>
+                  {" "}
+                  (<bdi>{outcome.code}</bdi>)
+                </>
+              ) : null}
+            </p>
+          )}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+            <Button
+              variant="primary"
+              data-testid="export-resume"
+              disabled={busy}
+              onClick={() => void run()}
+            >
+              {tr("resume")}
+            </Button>
+            {outcome.lost ? discardButton : null}
+          </div>
         </div>
       );
     if (outcome.kind === "failed") {
@@ -409,14 +444,18 @@ export function ExportSection({
         <div data-testid="export-failed">
           <p role="alert">
             <StatusBadge state="failed" locale={locale} /> {tr("failedExport")} {r.reason}
-            {outcome.code ? (
+            {r.known && outcome.code ? (
               <>
                 {" "}
                 (<bdi>{outcome.code}</bdi>)
               </>
             ) : null}
           </p>
-          {r.next ? <p data-testid="export-failed-next">{r.next}</p> : null}
+          {r.next ? (
+            <p data-testid="export-failed-next">{r.next}</p>
+          ) : outcome.code ? (
+            refLine("export-failed-next", outcome.code)
+          ) : null}
         </div>
       );
     }
@@ -429,15 +468,22 @@ export function ExportSection({
               [
                 tr("refusedExport"),
                 r.reason,
-                outcome.refusal.code ? `(${outcome.refusal.code})` : null,
+                r.known && outcome.refusal.code ? `(${outcome.refusal.code})` : null,
               ]
                 .filter(Boolean)
                 .join(" "),
-              kindForStatus(outcome.refusal.status),
+              // The server answered: an unknown code never gets "check your connection".
+              !r.known && kindForStatus(outcome.refusal.status) === "retry"
+                ? "verify-state"
+                : kindForStatus(outcome.refusal.status),
             )}
             locale={locale}
           />
-          {r.next ? <p data-testid="export-refused-next">{r.next}</p> : null}
+          {r.next ? (
+            <p data-testid="export-refused-next">{r.next}</p>
+          ) : outcome.refusal.code ? (
+            refLine("export-refused-next", outcome.refusal.code)
+          ) : null}
         </div>
       );
     }
@@ -445,14 +491,17 @@ export function ExportSection({
       return (
         <div data-testid="export-unbound">
           <AlertMessage error={uiError(tr("exportUnknown"), "verify-state")} locale={locale} />
-          <Button
-            variant="primary"
-            data-testid="export-resume"
-            disabled={busy}
-            onClick={() => void run()}
-          >
-            {tr("resume")}
-          </Button>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+            <Button
+              variant="primary"
+              data-testid="export-resume"
+              disabled={busy}
+              onClick={() => void run()}
+            >
+              {tr("resume")}
+            </Button>
+            {discardButton}
+          </div>
         </div>
       );
     return null;
@@ -466,18 +515,23 @@ export function ExportSection({
         </p>
       );
     if (list.state === "refused" || list.state === "error") {
+      const r = list.state === "refused" ? reasonOf(list.refusal.code, list.refusal.status) : null;
+      const unknown = list.state === "refused" && r !== null && !r.known ? list.refusal.code : null;
       const error =
         list.state === "error"
           ? list.error
           : uiError(
-              [tr("failedExports"), reasonOf(list.refusal.code, list.refusal.status).reason]
+              [tr("failedExports"), r!.reason]
                 .join(" ")
-                .concat(list.refusal.code ? ` (${list.refusal.code})` : ""),
-              kindForStatus(list.refusal.status),
+                .concat(r!.known && list.refusal.code ? ` (${list.refusal.code})` : ""),
+              unknown && kindForStatus(list.refusal.status) === "retry"
+                ? "verify-state"
+                : kindForStatus(list.refusal.status),
             );
       return (
         <div data-testid="exports-error">
           <AlertMessage error={error} locale={locale} />
+          {unknown ? refLine("exports-error-ref", unknown) : null}
           <Button data-testid="exports-reload" onClick={() => void load(null, true)}>
             {tr("reload")}
           </Button>
@@ -549,7 +603,9 @@ export function ExportSection({
                 e.dataset_id ? (
                   <a href={reportHref(e.dataset_id)} data-testid={`export-result-${e.id}`}>
                     {tr("openReport")}
-                    {e.dataset_version !== null ? ` (v${num(e.dataset_version)})` : ""}
+                    {e.dataset_version !== null
+                      ? ` (${tr("version")} ${num(e.dataset_version)})`
+                      : ""}
                   </a>
                 ) : (
                   tr("notRecorded")
@@ -584,6 +640,8 @@ export function ExportSection({
           onSubmit={(e) => {
             e.preventDefault();
             setTouched(true);
+            // Enter in the name field opens the same confirm dialog as the button.
+            openConfirm(e.currentTarget.querySelector<HTMLElement>('[data-testid="export-open"]'));
           }}
           style={{ display: "grid", gap: "var(--space-2)", maxInlineSize: "40rem" }}
         >
@@ -619,21 +677,22 @@ export function ExportSection({
           <p id={`${uid}-name-help`} style={{ margin: 0 }}>
             {tr("datasetNameHelp")}
           </p>
-          {touched && nameProblem ? (
-            <p id={`${uid}-name-err`} data-testid="export-name-error">
-              {nameProblem}
-            </p>
-          ) : null}
+          <div aria-live="polite">
+            {touched && nameProblem ? (
+              <p id={`${uid}-name-err`} data-testid="export-name-error">
+                {nameProblem}
+              </p>
+            ) : null}
+          </div>
           <div>
             <Button
               variant="primary"
               data-testid="export-open"
               disabled={busy}
-              disabledReason={!busy && nameProblem ? nameProblem : undefined}
-              onClick={(e) => {
-                setRestoreTo(e.currentTarget);
-                setConfirming(true);
-              }}
+              disabledReason={
+                busy ? undefined : unresolved ? tr("resolveFirst") : (nameProblem ?? undefined)
+              }
+              onClick={(e) => openConfirm(e.currentTarget)}
             >
               {tr("exportAction")}
             </Button>
@@ -668,6 +727,11 @@ export function ExportSection({
         }
       >
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+          {/* The least destructive control first, so it takes the initial focus: a double
+              Enter can never start an irreversible export (H5). */}
+          <Button data-testid="export-cancel" onClick={() => setConfirming(false)}>
+            {tr("keep")}
+          </Button>
           <Button
             variant="primary"
             data-testid="export-confirm"
@@ -684,9 +748,6 @@ export function ExportSection({
             }}
           >
             {tr("confirmExport")}
-          </Button>
-          <Button data-testid="export-cancel" onClick={() => setConfirming(false)}>
-            {tr("keep")}
           </Button>
         </div>
       </Dialog>
