@@ -864,7 +864,9 @@ def check_bound_release(
     )
 
 
-def check_lease_held(label: str, case: Any, code: str, prefix: tuple[str, ...] = ("acquire",)) -> None:
+def check_lease_held(
+    label: str, case: Any, code: str, prefix: tuple[str, ...] = ("acquire",)
+) -> None:
     """The provider refused to release: TerminationBlocked `code`, no store release call."""
     calls = [c[0] for c in case.leases.calls]
     check(f"{label}: the lease stays held ({calls})", calls == [*prefix, "get"])
@@ -1813,7 +1815,10 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
         and run_file.exists()
         and case.store.get(PROJECT, deployment_id).state == "starting",
     )
-    check("orphan stop, lease status unreadable: the engine was stopped", orphan.returncode is not None)
+    check(
+        "orphan stop, lease status unreadable: the engine was stopped",
+        orphan.returncode is not None,
+    )
     case.leases.get_result = t803.lease_row()
     case.leases.calls.clear()
     orphan = subprocess.Popen(
@@ -2284,7 +2289,9 @@ def edge_suite() -> None:
         clock=lambda: now[0],
     )
     running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
-    timed._supervision = vc._Supervision(None, running, 1, compute_lease(), last_ready_at=10.0, ready=True)
+    timed._supervision = vc._Supervision(
+        None, running, 1, compute_lease(), last_ready_at=10.0, ready=True
+    )
     for at, expected in ((10.0, (True, True)), (11.0, (True, True)), (11.0001, (True, False))):
         now[0] = at
         check(f"health freshness at {at}: {expected}", timed.health() == expected)
@@ -2855,6 +2862,11 @@ def cli_suite() -> None:
                 ("health", "HEALTH"),
                 ("stop", "TERMINATED"),
             ):
+                if command == "stop" and lines[-1].get("status") != "TERMINATED":
+                    # a stop of a record left open would signal its recorded controller: this
+                    # very test process (the start above already failed its check)
+                    check("cli stop: skipped, the start did not close the record", False)
+                    continue
                 out = io_capture()
                 with out:
                     rc = cli.main(["serving", command, *ids], env, **parts)

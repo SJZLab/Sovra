@@ -3,7 +3,8 @@ recorded host double in place of the real GPU host probes (CLAUDE.md "GPU eviden
 the GPU-present path on a simulated GPU). Everything else is real: the database, the lease store,
 the trainer facts (FTF-0802-F1), the controller, the engine process and its signals. Usage: the
 CLI's own arguments, plus the environment variable FTF1003_ENGINE_COMMAND (a JSON list) to name the
-engine command.
+engine command; FTF1003_COMPUTE_APPS / FTF1003_GPU_LIST (raw nvidia-smi stdout) script the two
+termination queries instead of deriving them.
 
 `ServingHost` also answers the two nvidia-smi queries a local terminate makes (FTF-0802-F1): the
 device list (`--query-gpu=uuid`) is the recorded host's own nvidia-smi devices, and the compute
@@ -115,6 +116,11 @@ if __name__ == "__main__":
     base.work_dirs.add(run_dir)
     base.existing.add(run_dir)
     host = ServingHost(base, run_dir)
+    # a proof may script the termination queries' answers (a busy device, a foreign device)
+    if "FTF1003_COMPUTE_APPS" in os.environ:
+        host.apps = t5.nv.CommandResult(0, os.environ["FTF1003_COMPUTE_APPS"], "")
+    if "FTF1003_GPU_LIST" in os.environ:
+        host.gpus = t5.nv.CommandResult(0, os.environ["FTF1003_GPU_LIST"], "")
     raise SystemExit(
         main(
             sys.argv[1:],
