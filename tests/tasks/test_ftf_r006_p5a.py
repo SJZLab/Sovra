@@ -1051,15 +1051,68 @@ def test_h_responses() -> None:
             "a stale version -> 409 review_version_conflict",
             (r.status_code, r.json()) == (409, {"detail": "review_version_conflict"}),
         )
-        r = h.post(
-            "ml",
-            h.url(qid, "responses"),
-            {"record_id": "nope", "decision": "accept", "expected_version": 0},
+        # Another queue of the SAME project, with its own item: its record id is not this queue's.
+        other_queue = uuid.uuid4()
+        env.sql(
+            "INSERT INTO review_queues (id, organization_id, project_id, dataset_id, dataset_name, "
+            "dataset_purpose, dataset_version, dataset_sha256, scope_id, argilla_dataset_name, "
+            "quality_report_id, quality_report_sha256, excluded_positions_sha256, "
+            "queue_snapshot_sha256, record_count, schema_version, status, created_by) SELECT "
+            ":id, organization_id, project_id, :ds, dataset_name, dataset_purpose, dataset_version, "
+            "dataset_sha256, scope_id, 'other-q', quality_report_id, quality_report_sha256, "
+            "excluded_positions_sha256, queue_snapshot_sha256, 1, schema_version, 'ready', "
+            "created_by FROM review_queues WHERE id = :q",
+            id=other_queue,
+            ds=uuid.uuid4(),
+            q=qid,
         )
+        env.sql(
+            "INSERT INTO review_items (id, organization_id, queue_id, record_id, batch_position, "
+            "group_id, record_sha256, fields_sha256) VALUES (:i, :o, :q, 'other-record:0', 0, "
+            "'g', :h, :h)",
+            i=uuid.uuid4(),
+            o=env.org,
+            q=other_queue,
+            h="0" * 64,
+        )
+
+        def state() -> tuple[Any, ...]:
+            return (
+                len(env.server.review_calls),
+                len(env.resolved),
+                len(h.calls),
+                env.sql("SELECT count(*) FROM review_responses")[0][0],
+                env.sql("SELECT count(*) FROM argilla_reviewer_identities")[0][0],
+            )
+
+        answers = {}
+        for label, record in (
+            ("never issued", "nope"),
+            ("another queue of the same project", "other-record:0"),
+            ("this queue's record id with padding", f" {rid}"),
+        ):
+            before = state()
+            r = h.post(
+                "ml",
+                h.url(qid, "responses"),
+                {"record_id": record, "decision": "accept", "expected_version": 0},
+            )
+            answers[label] = (r.status_code, r.content)
+            check(
+                "H",
+                f"a record {label} -> 404 review_item_not_found ({r.status_code} {r.text[:80]})",
+                (r.status_code, r.json()) == (404, {"detail": "review_item_not_found"}),
+            )
+            check(
+                "H",
+                f"... refused before visibility, binding, secret, provisioning or any Argilla "
+                f"call, nothing written ({label})",
+                state() == before,
+            )
         check(
             "H",
-            "an unknown record -> 404",
-            (r.status_code, r.json()) == (404, {"detail": "review_item_not_found"}),
+            "another queue's record answers byte-identically to one never issued",
+            len(set(answers.values())) == 1,
         )
         ensures = len(h.named("ensure_identity"))
         r = h.post(

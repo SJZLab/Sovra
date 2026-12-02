@@ -259,6 +259,21 @@ def _queue_row(
     return row
 
 
+def _item_exists(
+    session: Session, context: TenantContext, queue_id: uuid.UUID, record_id: str
+) -> bool:
+    """The record is an item of THIS queue (already resolved within the path's project)."""
+    return (
+        execute_tenant_scoped(
+            session,
+            context.organization_id,
+            text("SELECT 1 FROM review_items WHERE queue_id = :queue AND record_id = :record"),
+            {"queue": queue_id, "record": record_id},
+        ).first()
+        is not None
+    )
+
+
 def _scope_record(session: Session, context: TenantContext, scope_id: uuid.UUID) -> Any:
     row = execute_tenant_scoped(
         session,
@@ -614,6 +629,11 @@ def build_review_queue_router(
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
                 queue = _queue_row(session, context, project_id, queue_id)
+                if not _item_exists(session, context, queue.id, record_id):
+                    # Refused before the binding, the secret or any Argilla call: a record of
+                    # another queue, project or organisation answers exactly like one never
+                    # issued (FTF-1504 drives this slot).
+                    return _error("review_item_not_found")
                 try:
                     _include, reveal = dataset_visibility(
                         session,
