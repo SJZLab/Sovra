@@ -39,6 +39,14 @@ typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only g
 `ProvisioningBlocked` (every missing, weak or unproven control, and no manifest) as one JSON object,
 optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
 usage error.
+
+`byoc-kubernetes submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider (FTF-0804,
+Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and `--project-id` to
+one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission first (the same
+flags as `provisioning-security admit`) and creates the Kubernetes Job only when the namespace is
+ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that tenant only. Each
+prints the typed result as one JSON object and exits 0 when the operation succeeded, 3 when it was
+blocked or refused and 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -55,6 +63,13 @@ from pathlib import Path
 from typing import Any
 
 from workers.training.auto_config_rule_engine import ModelFacts
+from workers.training.byoc_kubernetes_provider import (
+    AdmissionPolicy,
+    BYOCKubernetesProvider,
+    KubernetesJobBlocked,
+    KubernetesJobRefused,
+    KubernetesJobRequest,
+)
 from workers.training.compute_estimation import (
     ComputeEstimate,
     EstimateRequest,
@@ -164,7 +179,46 @@ def _parser() -> argparse.ArgumentParser:
     admit.add_argument("--writable-root-filesystem", action="store_true")
     admit.add_argument("--evidence-out", default=None)
     security.set_defaults(handler=_provisioning_security)
+
+    byoc = commands.add_parser(
+        "byoc-kubernetes", help="the byoc_kubernetes provider: one tenant's Kubernetes jobs"
+    )
+    byoc_ops = byoc.add_subparsers(dest="byoc_command", required=True)
+    submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
+    _byoc_scope(submit)
+    submit.add_argument("--service-account", required=True)
+    submit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    submit.add_argument("--probe-image", required=True)
+    submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--holder-ref", required=True)
+    submit.add_argument("--image", required=True)
+    submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
+    submit.add_argument("--cpu-millicores", type=int, required=True)
+    submit.add_argument("--memory-mib", type=int, required=True)
+    submit.add_argument("--ephemeral-storage-mib", type=int, required=True)
+    submit.add_argument("--gpu-count", type=int, required=True)
+    submit.add_argument("--active-deadline-seconds", type=int, required=True)
+    submit.add_argument("--evidence-out", default=None)
+    submit.set_defaults(byoc_run=_byoc_submit)
+    for byoc_name, byoc_text, byoc_run in (
+        ("status", "read a job's real state", _byoc_status),
+        ("logs", "read a job's bounded log", _byoc_logs),
+        ("cancel", "delete a job and verify nothing of it remains", _byoc_cancel),
+    ):
+        byoc_op = byoc_ops.add_parser(byoc_name, help=byoc_text)
+        _byoc_scope(byoc_op)
+        byoc_op.add_argument("--lease-id", required=True)
+        if byoc_run is _byoc_logs:
+            byoc_op.add_argument("--limit-bytes", type=int, default=65536)
+        byoc_op.set_defaults(byoc_run=byoc_run)
+    byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _byoc_scope(op: argparse.ArgumentParser) -> None:
+    for flag in ("--context", "--namespace", "--organization-id", "--project-id"):
+        op.add_argument(flag, required=True)
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -205,6 +259,74 @@ def _provisioning_security(
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _job_labels(items: Sequence[str]) -> dict[str, str]:
+    labels = dict(item.split("=", 1) for item in items if "=" in item)
+    if len(labels) != len(items):
+        raise ValueError("every --job-label must be KEY=VALUE, each key once")
+    return labels
+
+
+def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    command = json.loads(args.command_json)
+    if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
+        raise ValueError("--command-json must be a JSON array of strings")
+    request = KubernetesJobRequest(
+        holder_ref=args.holder_ref,
+        image=args.image,
+        command=tuple(command),
+        cpu_millicores=args.cpu_millicores,
+        memory_mib=args.memory_mib,
+        ephemeral_storage_mib=args.ephemeral_storage_mib,
+        gpu_count=args.gpu_count,
+        active_deadline_seconds=args.active_deadline_seconds,
+    )
+    return asyncio.run(provider.provision(request))
+
+
+def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_status(args.lease_id))
+
+
+def _byoc_logs(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_logs(args.lease_id, args.limit_bytes))
+
+
+def _byoc_cancel(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.terminate(args.lease_id))
+
+
+def _byoc_kubernetes(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        admission = None
+        if args.byoc_run is _byoc_submit:
+            admission = AdmissionPolicy(
+                service_account=args.service_account,
+                job_labels=_job_labels(args.job_label),
+                probe_image=args.probe_image,
+                allowed_egress=_endpoint(args.allowed_egress),
+                denied_egress=_endpoint(args.denied_egress),
+            )
+        provider = BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(args.context),
+            organization_id=args.organization_id,
+            project_id=args.project_id,
+            namespace=args.namespace,
+            admission=admission,
+        )
+        result = args.byoc_run(provider, args)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    text = json.dumps(result.to_dict(), sort_keys=True)
+    print(text)
+    if getattr(args, "evidence_out", None):
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused)
+    return EXIT_BLOCKED if failed else EXIT_SUPPORTED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
