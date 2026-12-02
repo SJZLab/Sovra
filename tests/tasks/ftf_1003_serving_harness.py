@@ -2,7 +2,9 @@
 recorded host double in place of the real GPU host probes (CLAUDE.md "GPU evidence until release":
 the GPU-present path on a simulated GPU). Everything else is real: the database, the lease store,
 the controller, the engine process and its signals. Usage: the CLI's own arguments, plus the
-environment variable FTF1003_ENGINE_COMMAND (a JSON list) to name the engine command.
+environment variable FTF1003_ENGINE_COMMAND (a JSON list) to name the engine command, and
+FTF1003_TEST_API_KEY for a fixed endpoint key (without it the key is resolved from OpenBao by the
+CLI's own source, as in production).
 """
 
 from __future__ import annotations
@@ -37,7 +39,8 @@ if __name__ == "__main__":
             sys.argv[1:],
             host=host,
             object_store=t5.Store(),
-            secrets_source=FixedSecret(),
+            # the fixed test key when one is given; otherwise the CLI's real OpenBao source
+            secrets_source=FixedSecret() if "FTF1003_TEST_API_KEY" in os.environ else None,
             controller_options=options,
         )
     )
