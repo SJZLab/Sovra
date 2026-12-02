@@ -1,29 +1,43 @@
 #!/bin/sh
-# FTF-R008 -- SeaweedFS S3 with one identity per component, built at start from Docker secrets.
-# No anonymous identity: an unsigned request is refused. Each identity is limited to its own
-# buckets: `mlflow` to mlflow-artifacts; `factory` to the Factory's tenant buckets (sovra-*).
+# FTF-R008 -- one SeaweedFS instance per storage owner (usage: start.sh mlflow | factory).
+#
+# Isolation is by instance, not only by identity: each instance holds exactly one identity, so no
+# request can name another owner's bucket as a source (an S3 CopyObject / UploadPartCopy does not
+# re-check the source bucket's permission in SeaweedFS, so two owners never share an instance).
+#
+# Only the S3 gateway listens on the network. The master, volume server and filer -- which accept
+# unauthenticated reads and writes of raw objects -- bind to the container's loopback and are
+# reachable from no other container. There is no anonymous identity: an unsigned request is refused.
 set -eu
+owner=${1:-}
+case "$owner" in
+mlflow) buckets="mlflow-artifacts" ;;
+factory) buckets="sovra-*" ;;
+*)
+	echo "usage: start.sh mlflow|factory" >&2
+	exit 2
+	;;
+esac
 secret() {
 	value=$(cat "/run/secrets/$1")
 	[ -n "$value" ] || { echo "secret $1 is empty" >&2; exit 1; }
 	printf '%s' "$value"
 }
+access=$(secret "sovra_s3_${owner}_access_key")
+key=$(secret "sovra_s3_${owner}_secret_key")
 umask 077
 cat > /tmp/s3-identities.json <<JSON
 {
   "identities": [
     {
-      "name": "mlflow",
-      "credentials": [{"accessKey": "$(secret sovra_s3_mlflow_access_key)", "secretKey": "$(secret sovra_s3_mlflow_secret_key)"}],
-      "actions": ["Admin:mlflow-artifacts", "Read:mlflow-artifacts", "Write:mlflow-artifacts", "List:mlflow-artifacts", "Tagging:mlflow-artifacts"]
-    },
-    {
-      "name": "factory",
-      "credentials": [{"accessKey": "$(secret sovra_s3_factory_access_key)", "secretKey": "$(secret sovra_s3_factory_secret_key)"}],
-      "actions": ["Admin:sovra-*", "Read:sovra-*", "Write:sovra-*", "List:sovra-*", "Tagging:sovra-*"]
+      "name": "${owner}",
+      "credentials": [{"accessKey": "${access}", "secretKey": "${key}"}],
+      "actions": ["Admin:${buckets}", "Read:${buckets}", "Write:${buckets}", "List:${buckets}", "Tagging:${buckets}"]
     }
   ]
 }
 JSON
-exec weed server -dir=/data -s3 -s3.port=8333 -s3.config=/tmp/s3-identities.json \
-	-master.volumeSizeLimitMB=64
+unset access key
+exec weed server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 \
+	-s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 -s3.config=/tmp/s3-identities.json \
+	-master.volumeSizeLimitMB=64 -volume.max=64

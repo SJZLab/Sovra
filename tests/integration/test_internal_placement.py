@@ -82,6 +82,7 @@ SOURCES = {
     "init": INIT_DB,
     "hba": PG_HBA,
     "redis": INTERNAL / "redis/start.sh",
+    "seaweedfs": INTERNAL / "seaweedfs/start.sh",
     "opensearch": INTERNAL / "opensearch/start.sh",
     "mlflow": INTERNAL / "mlflow/entrypoint.sh",
     "openbao": INTERNAL / "openbao/config.hcl",
@@ -107,7 +108,7 @@ REQUIRED_KINDS = {
     "factory_process",
 }
 DIGEST = re.compile(r"^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$")
-SECRET_NAME = re.compile(r"PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE", re.I)
+SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
 
 Texts = dict[str, str]
 
@@ -405,6 +406,37 @@ def check_static(t: Texts) -> list[str]:
         "OpenSearch HTTP TLS or anonymous access",
     )
     check("S10", "user default off" in t["redis"], "Redis default user is on")
+    check(
+        "S10",
+        "-ip=127.0.0.1 -ip.bind=127.0.0.1" in t["seaweedfs"]
+        and "-s3.ip.bind=0.0.0.0" in t["seaweedfs"],
+        "SeaweedFS master, volume or filer listens beyond loopback",
+    )
+    owners = sorted(
+        (svc.get("command") or [""])[0] for n, svc in services.items() if n.startswith("seaweedfs")
+    )
+    check(
+        "S10",
+        owners == sorted(set(owners)) and set(owners) == {"mlflow", "factory"},
+        f"each storage owner needs its own SeaweedFS instance: {owners}",
+    )
+    acl = re.findall(r"^user argilla .*$", t["redis"], re.M)
+    check(
+        "S10",
+        acl
+        == [
+            "user argilla on >${pw} ~* &* +@all -@admin -@dangerous +client|list +client|setname +client|getname +client|id +info"
+        ],
+        f"Redis argilla ACL is not exactly the reviewed one: {acl}",
+    )
+    role = re.search(r"^sovra_argilla:\n(.*?)^YML$", t["opensearch"], re.M | re.S)
+    check(
+        "S10",
+        role is not None
+        and role.group(1)
+        == '  reserved: true\n  cluster_permissions: [cluster_monitor, cluster_composite_ops, "indices:data/read/scroll*"]\n  index_permissions:\n    - index_patterns: ["rg.*"]\n      allowed_actions: [indices_all]\n',
+        "OpenSearch sovra_argilla role is not exactly the reviewed one",
+    )
     check(
         "S10",
         "--app-name basic-auth" in t["mlflow"]
@@ -751,6 +783,35 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S13",
     ),
     (
+        "Redis argilla ACL without -@dangerous",
+        _sub("redis", " -@admin -@dangerous +client", " -@admin +client"),
+        "S10",
+    ),
+    (
+        "OpenSearch argilla role with cluster_all",
+        _sub(
+            "opensearch",
+            "cluster_permissions: [cluster_monitor, cluster_composite_ops,",
+            "cluster_permissions: [cluster_all, cluster_monitor, cluster_composite_ops,",
+        ),
+        "S10",
+    ),
+    (
+        "OpenSearch argilla role on every index",
+        _sub("opensearch", '- index_patterns: ["rg.*"]', '- index_patterns: ["*"]'),
+        "S10",
+    ),
+    (
+        "SeaweedFS master bound to every interface",
+        _sub("seaweedfs", "-ip=127.0.0.1 -ip.bind=127.0.0.1", "-ip=0.0.0.0 -ip.bind=0.0.0.0"),
+        "S10",
+    ),
+    (
+        "two storage owners on one SeaweedFS instance",
+        _sub("compose", '    command: ["factory"]', '    command: ["mlflow"]'),
+        "S10",
+    ),
+    (
         "a provided dependency nobody declares",
         _sub(
             "inventory", "    declared_by: [SOVRA_INTERNAL_NTP_SERVERS]\n", "    declared_by: []\n"
@@ -944,7 +1005,7 @@ except Exception as e:
         limit,
     )
 
-    # P02 SeaweedFS (boto3 is in the MLflow image)
+    # P02 SeaweedFS: one instance per owner (boto3 is in the MLflow image)
     s3 = {
         k: secrets_env[k]
         for k in (
@@ -961,33 +1022,57 @@ except Exception as e:
         [
             "-c",
             """
-import os, boto3, botocore, urllib.request, urllib.error
-def c(k, s): return boto3.client('s3', endpoint_url='http://seaweedfs:8333', region_name='us-east-1', aws_access_key_id=k, aws_secret_access_key=s)
+import os, socket, boto3, botocore, urllib.request, urllib.error
+def c(host, k, s): return boto3.client('s3', endpoint_url='http://%s:8333' % host, region_name='us-east-1', aws_access_key_id=k, aws_secret_access_key=s)
 def t(f):
     try:
         f(); return 'ok'
     except botocore.exceptions.ClientError as e:
         return e.response['Error']['Code']
-try:
-    urllib.request.urlopen('http://seaweedfs:8333/mlflow-artifacts/', timeout=5); print('unsigned=ok')
-except urllib.error.HTTPError as e:
-    print('unsigned=%d' % e.code)
-m = c(os.environ['SOVRA_S3_MLFLOW_ACCESS_KEY'], os.environ['SOVRA_S3_MLFLOW_SECRET_KEY'])
-f = c(os.environ['SOVRA_S3_FACTORY_ACCESS_KEY'], os.environ['SOVRA_S3_FACTORY_SECRET_KEY'])
-w = c(os.environ['SOVRA_S3_MLFLOW_ACCESS_KEY'], 'wrong')
-print('own=' + t(lambda: m.put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'x')))
-print('wrong=' + t(lambda: w.put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'x')))
+for host in ('seaweedfs-mlflow', 'seaweedfs-factory'):
+    try:
+        urllib.request.urlopen('http://%s:8333/' % host, timeout=5); print('unsigned_%s=ok' % host)
+    except urllib.error.HTTPError as e:
+        print('unsigned_%s=%d' % (host, e.code))
+    for port in (8888, 9333, 8080, 18888, 19333, 18080):
+        s_ = socket.socket(); s_.settimeout(3)
+        print('raw_%s_%d=%s' % (host, port, 'open' if s_.connect_ex((host, port)) == 0 else 'closed')); s_.close()
+MK, MS = os.environ['SOVRA_S3_MLFLOW_ACCESS_KEY'], os.environ['SOVRA_S3_MLFLOW_SECRET_KEY']
+FK, FS = os.environ['SOVRA_S3_FACTORY_ACCESS_KEY'], os.environ['SOVRA_S3_FACTORY_SECRET_KEY']
+m = c('seaweedfs-mlflow', MK, MS); f = c('seaweedfs-factory', FK, FS)
+print('own=' + t(lambda: m.put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'mlflowdata')))
+print('wrong=' + t(lambda: c('seaweedfs-mlflow', MK, 'wrong').put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'x')))
 print('factory_own=' + t(lambda: f.create_bucket(Bucket='sovra-probe')))
-print('factory_reads_mlflow=' + t(lambda: f.get_object(Bucket='mlflow-artifacts', Key='probe')))
-print('mlflow_reads_factory=' + t(lambda: m.list_objects_v2(Bucket='sovra-probe')))
+print('factory_put=' + t(lambda: f.put_object(Bucket='sovra-probe', Key='probe', Body=b'factorydata')))
 print('factory_other_bucket=' + t(lambda: f.create_bucket(Bucket='other-probe')))
+print('mlflow_other_bucket=' + t(lambda: m.create_bucket(Bucket='sovra-other')))
+print('factory_key_on_mlflow_store=' + t(lambda: c('seaweedfs-mlflow', FK, FS).get_object(Bucket='mlflow-artifacts', Key='probe')))
+print('mlflow_key_on_factory_store=' + t(lambda: c('seaweedfs-factory', MK, MS).get_object(Bucket='sovra-probe', Key='probe')))
+print('copy_from_mlflow=' + t(lambda: f.copy_object(Bucket='sovra-probe', Key='stolen', CopySource={'Bucket': 'mlflow-artifacts', 'Key': 'probe'})))
+up = f.create_multipart_upload(Bucket='sovra-probe', Key='stolen-part')
+print('upload_part_copy_from_mlflow=' + t(lambda: f.upload_part_copy(Bucket='sovra-probe', Key='stolen-part', UploadId=up['UploadId'], PartNumber=1, CopySource={'Bucket': 'mlflow-artifacts', 'Key': 'probe'})))
+print('stolen_absent=' + t(lambda: f.head_object(Bucket='sovra-probe', Key='stolen')))
 """,
         ],
         entrypoint="python3",
     )
     lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     live_check(
-        "P02", "SeaweedFS: an unsigned request is refused", lines.get("unsigned") == "403", out
+        "P02",
+        "SeaweedFS: unsigned requests are refused on both instances",
+        (lines.get("unsigned_seaweedfs-mlflow"), lines.get("unsigned_seaweedfs-factory"))
+        == ("403", "403"),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: the filer, master and volume ports are not reachable from another container",
+        all(
+            lines.get(f"raw_{h}_{p}") == "closed"
+            for h in ("seaweedfs-mlflow", "seaweedfs-factory")
+            for p in (8888, 9333, 8080, 18888, 19333, 18080)
+        ),
+        out,
     )
     live_check(
         "P02",
@@ -998,15 +1083,30 @@ print('factory_other_bucket=' + t(lambda: f.create_bucket(Bucket='other-probe'))
     live_check(
         "P02",
         "SeaweedFS: each identity writes its own buckets",
-        lines.get("own") == "ok" and lines.get("factory_own") == "ok",
+        (lines.get("own"), lines.get("factory_own"), lines.get("factory_put"))
+        == ("ok", "ok", "ok"),
         out,
     )
     live_check(
         "P02",
-        "SeaweedFS: neither identity reaches the other's buckets or an unowned one",
-        lines.get("factory_reads_mlflow") == "AccessDenied"
-        and lines.get("mlflow_reads_factory") == "AccessDenied"
-        and lines.get("factory_other_bucket") == "AccessDenied",
+        "SeaweedFS: no identity creates a bucket outside its own",
+        (lines.get("factory_other_bucket"), lines.get("mlflow_other_bucket"))
+        == ("AccessDenied", "AccessDenied"),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: an identity's key is refused on the other owner's instance",
+        lines.get("factory_key_on_mlflow_store") == "InvalidAccessKeyId"
+        and lines.get("mlflow_key_on_factory_store") == "InvalidAccessKeyId",
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: CopyObject and UploadPartCopy cannot read the other owner's objects",
+        lines.get("copy_from_mlflow") not in ("ok", None)
+        and lines.get("upload_part_copy_from_mlflow") not in ("ok", None)
+        and lines.get("stolen_absent") in ("404", "NoSuchKey"),
         out,
     )
 
@@ -1098,7 +1198,7 @@ print('none=%s' % get()); print('wrong=%s' % get(b('sovra-admin:wrong'))); print
         [
             "sh",
             "-c",
-            'echo "none=$(redis-cli -h redis ping 2>&1 | head -n 1)"; echo "wrong=$(redis-cli -h redis --user argilla --pass wrong --no-auth-warning ping 2>&1 | grep -v "^$" | head -n 1)"; echo "own=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning ping)"; echo "admin=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning config get dir 2>&1 | head -n 1)"',
+            'echo "none=$(redis-cli -h redis ping 2>&1 | head -n 1)"; echo "wrong=$(redis-cli -h redis --user argilla --pass wrong --no-auth-warning ping 2>&1 | grep -v "^$" | head -n 1)"; echo "own=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning ping)"; echo "admin=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning config get dir 2>&1 | head -n 1)"; for c in "KEYS *" FLUSHALL "MIGRATE 127.0.0.1 6380 k 0 1000" "SLAVEOF 127.0.0.1 6380" "DEBUG SLEEP 0" "ACL LIST"; do echo "cmd_$(echo $c | cut -d" " -f1)=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning $c 2>&1 | head -n 1)"; done',
         ],
     )
     lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
@@ -1114,15 +1214,32 @@ print('none=%s' % get()); print('wrong=%s' % get(b('sovra-admin:wrong'))); print
         lines.get("own") == "PONG" and "NOPERM" in lines.get("admin", ""),
         out,
     )
-
+    live_check(
+        "P05",
+        "Redis: KEYS, FLUSHALL, MIGRATE, SLAVEOF, DEBUG and ACL are refused to the Argilla user",
+        all(
+            "NOPERM" in lines.get(f"cmd_{c}", "")
+            for c in ("KEYS", "FLUSHALL", "MIGRATE", "SLAVEOF", "ACL")
+        )
+        # DEBUG is refused for every client by the server's own default (enable-debug-command no).
+        and (
+            "NOPERM" in lines.get("cmd_DEBUG", "")
+            or "DEBUG command not allowed" in lines.get("cmd_DEBUG", "")
+        ),
+        out,
+    )
     # P06 OpenSearch
     out = run_in(
         "review",
         OPENSEARCH,
-        {"AP": secrets_env["SOVRA_OPENSEARCH_ARGILLA_PASSWORD"]},
+        {
+            "AP": secrets_env["SOVRA_OPENSEARCH_ARGILLA_PASSWORD"],
+            "SETTINGS": json.dumps({"persistent": {"cluster.routing.allocation.enable": "all"}}),
+            "SNAPSHOT": json.dumps({"type": "fs", "settings": {"location": "/tmp/x"}}),
+        },
         [
             "-c",
-            'C="curl -s -o /dev/null -w %{http_code} --cacert /ca/ca.pem"; echo "none=$($C https://opensearch:9200/)"; echo "wrong=$($C -u argilla:wrong https://opensearch:9200/)"; echo "plain=$(curl -s -o /dev/null -w %{http_code} http://opensearch:9200/ || true)"; echo "own=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/rg.probe)"; echo "other=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/other-probe)"; echo "security=$($C -u "argilla:$AP" https://opensearch:9200/_plugins/_security/api/internalusers)"',
+            'C="curl -s -o /dev/null -w %{http_code} --cacert /ca/ca.pem"; echo "none=$($C https://opensearch:9200/)"; echo "wrong=$($C -u argilla:wrong https://opensearch:9200/)"; echo "plain=$(curl -s -o /dev/null -w %{http_code} http://opensearch:9200/ || true)"; echo "own=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/rg.probe)"; echo "other=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/other-probe)"; echo "security=$($C -u "argilla:$AP" https://opensearch:9200/_plugins/_security/api/internalusers)"; echo "settings=$($C -u "argilla:$AP" -X PUT -H content-type:application/json -d "$SETTINGS" https://opensearch:9200/_cluster/settings)"; echo "snapshot=$($C -u "argilla:$AP" -X PUT -H content-type:application/json -d "$SNAPSHOT" https://opensearch:9200/_snapshot/probe)"; echo "allindices=$($C -u "argilla:$AP" https://opensearch:9200/_all/_search)"',
         ],
         volumes=(f"{PROJECT}_opensearch_ca:/ca:ro",),
         entrypoint="sh",
@@ -1141,7 +1258,13 @@ print('none=%s' % get()); print('wrong=%s' % get(b('sovra-admin:wrong'))); print
         (lines.get("own"), lines.get("other"), lines.get("security")) == ("200", "403", "403"),
         out,
     )
-
+    live_check(
+        "P06",
+        "OpenSearch: the Argilla user cannot change cluster settings, register a snapshot repository or search every index",
+        (lines.get("settings"), lines.get("snapshot"), lines.get("allindices"))
+        == ("403", "403", "403"),
+        out,
+    )
     # P07 Argilla
     out = run_in(
         "control",

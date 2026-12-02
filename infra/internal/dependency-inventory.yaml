@@ -44,7 +44,7 @@ entries:
     image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin], tls: false}
     factory_reachable: false
-    database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 10}}
+    database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 30}}
     backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
     license: Apache-2.0
     notes: >-
@@ -71,7 +71,7 @@ entries:
     compose_services: [temporal]
     image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
-    database: {databases: [temporal, temporal_visibility], roles: {temporal: 40}}
+    database: {databases: [temporal, temporal_visibility], roles: {temporal: 100}}
     backup: Postgres databases temporal and temporal_visibility
     license: MIT
     notes: Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
@@ -151,17 +151,31 @@ entries:
     notes: >-
       One cluster, one database and one least-privilege role per component, each database REVOKEd
       from PUBLIC, SCRAM only over TCP, default reject (infra/internal/postgres).
-  - id: seaweedfs
+  - id: seaweedfs-mlflow
     kind: object_store
-    owner: platform
+    owner: mlflow
     provision: deployed
-    placement: shared
-    compose_services: [seaweedfs]
+    placement: isolated
+    compose_services: [seaweedfs-mlflow]
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
-    auth: {method: s3_signature, principals: [mlflow, factory], tls: false}
-    backup: scripts/object_storage_backup.py (FTF-1601) per bucket
+    auth: {method: s3_signature, principals: [mlflow], tls: false}
+    backup: scripts/object_storage_backup.py (FTF-1601) for the mlflow-artifacts bucket
     license: Apache-2.0
-    notes: One identity per component, each limited to its own buckets; no anonymous identity.
+    notes: >-
+      MLflow's own instance: its only identity is mlflow. One instance per owner, because a
+      SeaweedFS CopyObject does not re-check the source bucket. Only the S3 gateway listens on the
+      network; master, volume server and filer bind to the container's loopback.
+  - id: seaweedfs-factory
+    kind: object_store
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [seaweedfs-factory]
+    image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
+    auth: {method: s3_signature, principals: [factory], tls: false}
+    backup: scripts/object_storage_backup.py (FTF-1601) per sovra-* bucket
+    license: Apache-2.0
+    notes: The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
   - id: mlflow-bucket
     kind: one_shot_job
     owner: mlflow

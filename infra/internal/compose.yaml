@@ -45,23 +45,32 @@ services:
       timeout: 5s
       retries: 30
 
-  seaweedfs:
-    image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc # 3.99
+  seaweedfs-mlflow:
+    image: &seaweedfs-image chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc # 3.99
     entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
-    secrets:
-      - sovra_s3_mlflow_access_key
-      - sovra_s3_mlflow_secret_key
-      - sovra_s3_factory_access_key
-      - sovra_s3_factory_secret_key
+    command: ["mlflow"]
+    secrets: [sovra_s3_mlflow_access_key, sovra_s3_mlflow_secret_key]
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
-      - seaweedfs_data:/data
+      - seaweedfs_mlflow_data:/data
     networks: [data]
-    healthcheck:
+    healthcheck: &seaweedfs-health
+      # The master listens on the container's loopback only; this probe runs inside it.
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 30
+
+  seaweedfs-factory:
+    image: *seaweedfs-image
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    command: ["factory"]
+    secrets: [sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
+    volumes:
+      - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
+      - seaweedfs_factory_data:/data
+    networks: [data]
+    healthcheck: *seaweedfs-health
 
   openbao:
     build: ./openbao
@@ -83,14 +92,14 @@ services:
         AWS_ACCESS_KEY_ID=$$(cat /run/secrets/sovra_s3_mlflow_access_key)
         AWS_SECRET_ACCESS_KEY=$$(cat /run/secrets/sovra_s3_mlflow_secret_key)
         python3 -c "import boto3, botocore;
-        s3 = boto3.client('s3', endpoint_url='http://seaweedfs:8333', region_name='us-east-1');
+        s3 = boto3.client('s3', endpoint_url='http://seaweedfs-mlflow:8333', region_name='us-east-1');
         names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])];
         'mlflow-artifacts' in names or s3.create_bucket(Bucket='mlflow-artifacts')"
     secrets:
       - sovra_s3_mlflow_access_key
       - sovra_s3_mlflow_secret_key
     depends_on:
-      seaweedfs: {condition: service_healthy}
+      seaweedfs-mlflow: {condition: service_healthy}
     networks: [data]
     restart: "no"
 
@@ -201,6 +210,7 @@ services:
       - ./temporal/tls.sh:/etc/sovra/tls.sh:ro
       - temporal_tls_server:/tls/server
       - temporal_tls_factory:/tls/factory
+    tmpfs: [/tmp]
     network_mode: none
     restart: "no"
 
@@ -241,7 +251,8 @@ networks:
 
 volumes:
   postgres_data:
-  seaweedfs_data:
+  seaweedfs_mlflow_data:
+  seaweedfs_factory_data:
   openbao_data:
   opensearch_tls:
   opensearch_ca:

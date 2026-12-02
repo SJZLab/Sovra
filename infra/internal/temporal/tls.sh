@@ -3,8 +3,9 @@
 # "authenticated worker task queues"). Run in the pinned Python base image (it has openssl).
 #   /tls/server   the server/frontend certificate and key, and the CA certificate (Temporal only)
 #   /tls/factory  one client certificate and key for the Factory, and the CA certificate
-# The CA's private key exists only in this container's /tmp and is gone when it exits, so no
-# further certificate can be issued from these volumes. Existing material is kept (idempotent).
+# The CA's private key exists only in this container's /tmp (a tmpfs) and is deleted once the two
+# certificates are signed, so no further certificate can be issued from these volumes. Existing
+# material is kept (idempotent).
 set -eu
 S=/tls/server
 F=/tls/factory
@@ -41,4 +42,7 @@ chmod 600 "$S/server.key" "$F/client.key"
 # Temporal's own user, and the unprivileged user the Factory processes run as.
 chown -R 1000:1000 "$S"
 chown -R 65534:65534 "$F"
+# The CA key exists only to sign the two certificates above. Delete it (and the requests) now;
+# /tmp is also a tmpfs in compose, so nothing of it survives in the exited container.
+rm -f /tmp/ca.key /tmp/ca.srl /tmp/server.csr /tmp/client.csr
 echo "temporal TLS material created"

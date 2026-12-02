@@ -12,13 +12,15 @@ secret() {
 urlpart() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 
 db_password=$(urlpart "$(secret sovra_db_mlflow)")
-backend="postgresql://mlflow:${db_password}@postgres:5432/mlflow"
+# Passed in the environment, never on the command line (a command line is visible to `ps`).
+MLFLOW_BACKEND_STORE_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow"
+export MLFLOW_BACKEND_STORE_URI
 
-# Object storage: the mlflow identity, allowed only on the mlflow-artifacts bucket (seaweedfs).
+# Object storage: MLflow's own SeaweedFS instance, whose only identity is mlflow (mlflow-artifacts).
 AWS_ACCESS_KEY_ID=$(secret sovra_s3_mlflow_access_key)
 AWS_SECRET_ACCESS_KEY=$(secret sovra_s3_mlflow_secret_key)
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-export MLFLOW_S3_ENDPOINT_URL=http://seaweedfs:8333 AWS_DEFAULT_REGION=us-east-1
+export MLFLOW_S3_ENDPOINT_URL=http://seaweedfs-mlflow:8333 AWS_DEFAULT_REGION=us-east-1
 
 # Built-in authentication: no anonymous access, an admin from a secret, permissions in Postgres.
 admin_password=$(secret sovra_mlflow_admin_password)
@@ -44,7 +46,6 @@ MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth
 unset db_password
 exec mlflow server \
 	--app-name basic-auth \
-	--backend-store-uri "$backend" \
 	--artifacts-destination s3://mlflow-artifacts \
 	--serve-artifacts \
 	--host 0.0.0.0 --port 5000

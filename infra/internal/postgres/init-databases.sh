@@ -53,13 +53,13 @@ role factory_app sovra_db_factory_app 40
 database factory factory_migrate factory_app
 
 # Temporal: its default and visibility stores, one role (the schema tool and the server).
-role temporal sovra_db_temporal 40
+role temporal sovra_db_temporal 100
 database temporal temporal
 database temporal_visibility temporal
 
 # MLflow: the tracking/registry backend and, separately, its built-in auth store (the two keep their
 # own Alembic version tables and cannot share a database).
-role mlflow sovra_db_mlflow 10
+role mlflow sovra_db_mlflow 30
 database mlflow mlflow
 database mlflow_auth mlflow
 

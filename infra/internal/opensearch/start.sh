@@ -36,6 +36,8 @@ if [ ! -s "$T/node.p12" ]; then
 	keytool -importcert -noprompt -alias node -file /tmp/node.pem -keystore "$T/node.p12" -storepass "$KS"
 	keytool -importcert -noprompt -alias ca -file "$T/ca.pem" -keystore "$T/trust.p12" \
 		-storetype PKCS12 -storepass "$KS"
+	# The CA key is needed only to sign the node certificate above; delete it now.
+	rm -f /tmp/ca.p12 /tmp/node.pem
 	chmod 644 "$T/ca.pem"
 	cp "$T/ca.pem" "$CA/ca.pem"
 	chmod 644 "$CA/ca.pem"
