@@ -455,6 +455,54 @@ def test_json_looking_prose_is_not_json() -> None:
     )
 
 
+def test_each_failure_result_is_complete_and_names_its_reason() -> None:
+    """A non-200, a body that is not a chat completion and a schema violation each return
+    one complete result with its own state and detail, never a raised error
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    server = _start_https_server(_ChatGatewayHandler)
+    port = server.server_address[1]
+    cases = (
+        (
+            500,
+            _success_body('{"word": "pong", "count": 1}'),
+            StructuredOutputProbeState.UNREACHABLE,
+            "gateway returned unexpected status 500",
+        ),
+        (
+            200,
+            b'{"id": "x", "choices": []}',
+            StructuredOutputProbeState.MALFORMED_RESPONSE,
+            "gateway response was not a valid chat completion",
+        ),
+        (
+            200,
+            _success_body('{"word": "pong"}'),
+            StructuredOutputProbeState.SCHEMA_VIOLATION,
+            "gateway response content did not validate against the probe schema",
+        ),
+    )
+    for status, body, state, detail in cases:
+        _reset_gateway()
+        _CHAT_STATE.status = status
+        _CHAT_STATE.body = body
+        outcome: object
+        try:
+            outcome = _probe(port)
+        except Exception as exc:  # noqa: BLE001 -- a raised error is the failure under test
+            outcome = exc
+        check(
+            "FTF-0213",
+            f"HTTP {status} {body[:30]!r} is {state.value} with its own detail ({outcome!r})",
+            getattr(outcome, "state", None) == state
+            and getattr(outcome, "detail", None) == detail
+            and getattr(outcome, "parsed_content", "unset") is None
+            and getattr(outcome, "probed_at", None) is not None,
+        )
+    _reset_gateway()
+
+
 def test_coerced_type_is_a_schema_violation_not_probed() -> None:
     """This task's own negative_acceptance: "...coercion is not silently
     treated as strict schema support." A real response with `count` sent

@@ -1,0 +1,775 @@
+"""FTF-0614-P2 -- the evaluation job runner: one locked development suite through the target
+runtime, every step captured, limits enforced in the runtime, the run recorded.
+
+Sections 23-25, 30, 69, 77-80; Control-plane rulings 1-6 and the P2 rulings (2026-12-02): the
+runner drives WHICHEVER `RuntimeAdapterProtocol` adapter is registered for the target (today the
+certified FTF-04A26 reference tool backend); it adds no agent loop and no second engine. Inspect AI
+stays the execution layer: the FTF-R004 bridge (`run_suite_through_runtime`) runs the cases,
+`normalize_bridge_run` reads the log and `record_bridge_run` records the run.
+
+`run_development_suite`, in order -- every refusal is a typed `JobResult(status="blocked",
+code=...)`, never a run and never a partial record:
+
+1. preflights: exactly one target (`target_not_pinned`); a registered adapter
+   (`unknown_target_adapter`); evaluation artifact storage configured
+   (`case_artifact_storage_not_configured`; nothing is ever written unencrypted); the installed
+   inspect_ai matches its lock (`component_lock_mismatch`, FTF-R004-P6); the suite is read through
+   the tenant session, locked and of `development` purpose (`final_suite_requires_freeze`,
+   `suite_not_locked`, `unsupported_suite_purpose`, `not_found`; a final suite is FTF-H020's sealed
+   run); the adapter's attested source fingerprint is the pinned target identity
+   (`target_identity_mismatch`);
+2. `release_connections()` (the engine's `dispose`): the bridge refuses to start while any
+   connected non-local socket exists (FTF-R004-P3-F1), so the run starts with none;
+3. the bridge run, through `LimitedRuntimeAdapter`, which enforces the limits at the protocol
+   boundary for any adapter:
+   * the tool policy BEFORE dispatch (the case's declared tool) -> `tool_policy_denied`, the case
+     never reaches the adapter (`not_run`);
+   * the per-case wall time: `invoke` runs on a worker thread with the case deadline; a hang ends
+     the case as `case_deadline_exceeded` (`timeout`), the adapter's `cancel` is asked;
+   * the per-run wall time: once spent, every remaining case is `run_deadline_exceeded`
+     (`not_run`, so the run is `blocked` by `incomplete_run`);
+   * the maximum step count over the tool calls the adapter REPORTS (`tool_call:<name>` side
+     effects): more than the limit -> `max_steps_exceeded` (`cancelled`), never a pass;
+   * the tool policy AFTER dispatch, against what the adapter reports it called ->
+     `tool_policy_violation` (`error` / refusal -> `model_fail`);
+   * the real calls: when the adapter exposes its tool backend (`tool_environment.dispatch`),
+     every real dispatch is observed for the run and attributed to the case whose worker thread
+     made it. Any observed call outside the policy -> `tool_policy_violation`; the effective
+     (non-refused) observed calls must be exactly the reported ones -> otherwise
+     `unreported_tool_call` / `reported_call_not_observed` (`cancelled`). An adapter without an
+     observable backend has `observed_tool_calls: null` in its trace (disclosed, never guessed;
+     a dispatch that bypasses the instance attribute is not observed);
+   * a hung case: its worker keeps running after the deadline, on the same backend. Its later
+     calls are still recorded in its own trace (`after_deadline: true`); after any missed
+     deadline no further case runs (`halted_after_hung_case`, `not_run`), so the run is blocked
+     rather than scoring cases on state a timed-out case may have changed; a hung worker still
+     alive when the bridge ends blocks the run outright (`hung_case_still_running`), since what
+     it does next is seen by nothing; a timed-out case whose worker made any real call outside
+     the policy blocks the run too (`tool_policy_violation_after_deadline`). A thread's calls
+     are attributed only while it is that case's live worker: a later thread reusing its
+     ident, or a call joining a case already judged, is unattributed and blocks the run. A
+     dispatch that raised is not counted as an effective call (a backend that writes and then
+     raises is not distinguished: disclosed);
+4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
+   the raw output (the adapter's own result) and the step trace (each tool call with its
+   arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
+   case that did not finish (any limit, a cancel, an adapter exception) says `complete: false`;
+5. `release_connections()` again, then `record_bridge_run` with the session factory (the guarded
+   business-state recheck runs before any tenant session opens) and the configured bucket, which
+   the store pins.
+
+Model turns and token counts: the registered adapter reports neither (the FTF-04A26 backend runs
+one declared tool call and calls no model). Each trace records `model_turns` as
+`blocked_dependency` on the reference agent runtime (FTF-1702..1715); no turn is invented.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import threading
+import time
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+from app.auth.rbac_middleware import Role
+from app.db.tenant_context import TenantContext
+from app.evaluation.evaluation_run_store import (
+    ArtifactReference,
+    EvaluationRunActor,
+    EvaluationRunError,
+)
+from app.evaluation.evaluation_suite_crud import EvaluationSuiteNotFoundError
+from app.target_connectors.isolated_real_tool_backend_adapter_contract_tests import (
+    build_isolated_tool_backend_adapter,
+)
+from app.target_connectors.production_faithful_target_agent_harness_contract import (
+    AdapterDescribeResult,
+    AdapterInvokeRequest,
+    AdapterInvokeResult,
+    ErrorClassification,
+    ModelBinding,
+    RuntimeAdapterProtocol,
+    RuntimeAttestation,
+)
+from workers.evaluation.adapters.inspect_adapter import component_lock
+from workers.evaluation.adapters.inspect_adapter.case_adapter import (
+    CaseAdapterError,
+    SuiteCaseSet,
+    load_locked_development_suite,
+)
+from workers.evaluation.adapters.inspect_adapter.evaluation_run_recorder import (
+    SessionOpener,
+    record_bridge_run,
+)
+from workers.evaluation.adapters.inspect_adapter.provider_boundary import ScreeningPolicy
+from workers.evaluation.adapters.inspect_adapter.result_reader import ResultReaderError
+from workers.evaluation.adapters.inspect_adapter.runtime_bridge import (
+    BridgeError,
+    BridgeHook,
+    BridgeRunResult,
+    run_suite_through_runtime,
+)
+from workers.evaluation.case_artifact_writer import (
+    CaseArtifactError,
+    CaseArtifactStorage,
+    artifact_run_key,
+    write_case_artifact,
+)
+
+__all__ = [
+    "ADAPTERS",
+    "OUTCOMES",
+    "JobRequest",
+    "JobResult",
+    "LimitedRuntimeAdapter",
+    "RegisteredAdapter",
+    "RunLimits",
+    "run_development_suite",
+]
+
+TRACE_SCHEMA: Final = "sovra.evaluation_case_trace.v1"
+RAW_SCHEMA: Final = "sovra.evaluation_case_raw_output.v1"
+_TOOL_CALL: Final = "tool_call:"
+_MODEL_LESS: Final = ModelBinding(model_id="n/a", provider="n/a")
+_MODEL_TURNS_BLOCKED: Final = {
+    "status": "blocked_dependency",
+    "reason": "the registered adapter reports no model turns; the reference agent runtime "
+    "is FTF-1702..FTF-1715",
+}
+# outcome -> whether the case finished (a trace of an unfinished case is partial)
+OUTCOMES: Final[Mapping[str, bool]] = {
+    "completed": True,
+    "error": True,
+    "preflight_refused": True,
+    "tool_policy_denied": True,
+    "tool_policy_violation": True,
+    "max_steps_exceeded": False,
+    "unreported_tool_call": False,
+    "reported_call_not_observed": False,
+    "case_deadline_exceeded": False,
+    "run_deadline_exceeded": False,
+    "cancelled": False,
+    "adapter_exception": False,
+    "adapter_contract_violation": False,
+    "halted_after_hung_case": False,
+}
+_MAX_STEPS_CEILING: Final = 1000
+_MAX_SECONDS_CEILING: Final = 24 * 3600.0
+
+
+@dataclass(frozen=True)
+class RunLimits:
+    """Enforced in the runtime for every case of the run (Section 25)."""
+
+    max_steps: int
+    case_seconds: float
+    run_seconds: float
+    allowed_tools: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if type(self.max_steps) is not int or not 1 <= self.max_steps <= _MAX_STEPS_CEILING:
+            raise ValueError("max_steps must be an int in 1..1000")
+        for name in ("case_seconds", "run_seconds"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 < value <= _MAX_SECONDS_CEILING:
+                raise ValueError(f"{name} must be a positive number of seconds up to 24h")
+        if self.case_seconds > self.run_seconds:
+            raise ValueError("case_seconds cannot exceed run_seconds")
+        if type(self.allowed_tools) is not frozenset or not self.allowed_tools:
+            raise ValueError("allowed_tools must be a non-empty frozenset")
+        if not all(type(t) is str and t and t == t.strip() for t in self.allowed_tools):
+            raise ValueError("allowed_tools must be non-empty tool names")
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "max_steps": self.max_steps,
+            "case_seconds": self.case_seconds,
+            "run_seconds": self.run_seconds,
+            "allowed_tools": sorted(self.allowed_tools),
+        }
+
+
+@dataclass(frozen=True)
+class RegisteredAdapter:
+    """A target runtime the runner may drive: its factory and the FTF-04A25 entry kind its
+    qualification is evaluated under."""
+
+    build: Callable[[], RuntimeAdapterProtocol]
+    entry_kind: str
+
+
+# The certified FTF-04A26 native adapter over the FTF-1702 reference backend, under the entry kind
+# the certified FTF-R004 bridge proofs qualified it with.
+ADAPTERS: Final[Mapping[str, RegisteredAdapter]] = {
+    "reference_tool_backend": RegisteredAdapter(
+        build=build_isolated_tool_backend_adapter, entry_kind="signed_container"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class JobRequest:
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    suite_id: uuid.UUID
+    model_version_id: uuid.UUID | None
+    baseline_catalog_entry_id: uuid.UUID | None
+    adapter_name: str
+    expected_source_fingerprint: str
+    tenant_namespace: str
+    bridge_run_id: str
+    limits: RunLimits
+    actor: EvaluationRunActor
+
+
+@dataclass(frozen=True)
+class JobResult:
+    status: str  # "recorded" | "blocked"
+    code: str | None
+    evaluation_run_id: uuid.UUID | None = None
+    run_status: str | None = None
+    replayed: bool | None = None
+    case_outcomes: tuple[tuple[str, str], ...] = ()
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "code": self.code,
+            "evaluation_run_id": (
+                None if self.evaluation_run_id is None else str(self.evaluation_run_id)
+            ),
+            "run_status": self.run_status,
+            "replayed": self.replayed,
+            "case_outcomes": dict(self.case_outcomes),
+        }
+
+
+def _blocked(code: str) -> JobResult:
+    return JobResult(status="blocked", code=code)
+
+
+def _jsonable(value: object) -> Any:
+    if value is None or type(value) in (str, int, bool):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_jsonable(v) for v in value]
+    return repr(value)
+
+
+def _thaw(value: object) -> Any:
+    """Declared case input back to JSON: `case_adapter.freeze_declared_inputs` stores an object as
+    a tuple of (key, value) pairs and an array as a tuple."""
+    if type(value) is tuple:
+        if value and all(type(i) is tuple and len(i) == 2 and type(i[0]) is str for i in value):
+            return {k: _thaw(v) for k, v in value}
+        return [_thaw(v) for v in value]
+    return _jsonable(value)
+
+
+@dataclass
+class _CaseTrace:
+    case_key: str
+    declared_tool: str | None
+    declared_arguments: Any
+    started: float | None = None
+    elapsed_ms: int | None = None
+    outcome: str = "pending"  # every path through preflight / invoke sets the real one
+    reported_tools: tuple[str, ...] = ()
+    observed: list[dict[str, Any]] | None = None
+    result: AdapterInvokeResult | None = None
+    deadline_passed: bool = False
+    checked: bool = False  # its calls were compared and judged; nothing may join them afterwards
+
+
+@dataclass
+class _Observer:
+    """Records every real dispatch of an observable tool backend, per case."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # worker thread -> its case: a call is attributed to the case whose worker made it, even
+    # after that case's deadline (a hung worker keeps running), never to whichever case is current
+    by_thread: dict[int, _CaseTrace] = field(default_factory=dict)
+    late_calls: int = 0
+
+
+def _call_mismatch(observed: list[dict[str, Any]], reported: tuple[str, ...]) -> str | None:
+    effective = Counter(call["tool"] for call in observed if "error" not in call)
+    claimed = Counter(reported)
+    if effective - claimed:
+        return "unreported_tool_call"
+    if claimed - effective:
+        return "reported_call_not_observed"
+    return None
+
+
+class LimitedRuntimeAdapter:
+    """`RuntimeAdapterProtocol` around any registered adapter, enforcing `RunLimits` at the
+    protocol boundary (see the module docstring). It deliberately has no `bind_bridge_hook`: the
+    runner drives only model-less bindings, and a binding naming a model is refused by the bridge
+    (`bridge_hook_unbindable`)."""
+
+    def __init__(
+        self,
+        inner: RuntimeAdapterProtocol,
+        limits: RunLimits,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._inner = inner
+        self._limits = limits
+        self._clock = clock
+        self._run_started: float | None = None
+        self._results: dict[str, AdapterInvokeResult] = {}
+        self._traces: dict[str, _CaseTrace] = {}
+        self._fingerprint: str | None = None
+        self._observer: _Observer | None = None
+        self._hung: list[threading.Thread] = []
+        self.unattributed_calls = (
+            0  # real dispatches no case's worker made (see run_development_suite)
+        )
+
+    # -- delegated identity ------------------------------------------------------------------
+
+    def describe(self) -> AdapterDescribeResult:
+        return self._inner.describe()
+
+    def attest(self) -> RuntimeAttestation:
+        attestation = self._inner.attest()
+        if self._fingerprint is None and type(attestation) is RuntimeAttestation:
+            self._fingerprint = attestation.source_fingerprint
+        return attestation
+
+    def reset(self, tenant_namespace: str) -> None:
+        self._inner.reset(tenant_namespace)
+
+    def cancel(self, case_id: str) -> AdapterInvokeResult:
+        return self._inner.cancel(case_id)
+
+    # -- observation of the real tool backend ---------------------------------------------------
+
+    @contextmanager
+    def observing(self) -> Iterator[bool]:
+        """Observes every real dispatch of the adapter's tool backend for the run, if it exposes
+        one. Yields whether it does."""
+        backend = getattr(self._inner, "tool_environment", None)
+        original = getattr(backend, "dispatch", None)
+        if backend is None or not callable(original):
+            yield False
+            return
+        observer = _Observer()
+        clock = self._clock
+
+        def observed(tool_name: str, **kwargs: Any) -> Any:
+            started = clock()
+            entry: dict[str, Any] = {
+                "tool": tool_name,
+                "arguments": _jsonable(kwargs.get("arguments")),
+            }
+            with observer.lock:
+                trace = observer.by_thread.get(threading.get_ident())
+                if trace is None or trace.observed is None or trace.checked:
+                    observer.late_calls += 1
+                else:
+                    if trace.deadline_passed:
+                        entry["after_deadline"] = True
+                    trace.observed.append(entry)
+            try:
+                result = original(tool_name, **kwargs)
+            except Exception as exc:
+                entry["error"] = type(exc).__name__
+                raise
+            finally:
+                entry["elapsed_ms"] = int((clock() - started) * 1000)
+            entry["result"] = _jsonable(result)
+            return result
+
+        backend.dispatch = observed
+        self._observer = observer
+        try:
+            yield True
+        finally:
+            del backend.dispatch  # the instance attribute; the class method shows through again
+            self._observer = None
+            with observer.lock:
+                self.unattributed_calls = observer.late_calls
+
+    # -- the protocol, limited ------------------------------------------------------------------
+
+    def _trace(self, request: AdapterInvokeRequest) -> _CaseTrace:
+        trace = self._traces.get(request.case_id)
+        if trace is None:
+            inputs = dict(request.declared_inputs)
+            tool = inputs.get("tool_name")
+            trace = _CaseTrace(
+                case_key=request.case_id,
+                declared_tool=tool if type(tool) is str else None,
+                declared_arguments=_thaw(inputs.get("arguments")),
+            )
+            self._traces[request.case_id] = trace
+        return trace
+
+    def _run_remaining(self) -> float:
+        now = self._clock()
+        if self._run_started is None:
+            self._run_started = now
+        return self._limits.run_seconds - (now - self._run_started)
+
+    def preflight(self, request: AdapterInvokeRequest) -> bool:
+        trace = self._trace(request)
+        if self._hung:
+            # a case missed its deadline: its worker may still be running, or may have run past
+            # the deadline and changed the shared tool backend before exiting. No later case runs
+            # on that state (its outcome would not be independent), whether or not it is alive.
+            trace.outcome = "halted_after_hung_case"
+            return False
+        if self._run_remaining() <= 0:
+            trace.outcome = "run_deadline_exceeded"
+            return False
+        if trace.declared_tool not in self._limits.allowed_tools:
+            trace.outcome = "tool_policy_denied"  # before dispatch: the adapter never sees it
+            return False
+        admitted = self._inner.preflight(request)
+        if admitted is not True:
+            trace.outcome = "preflight_refused"
+        return admitted
+
+    def _synthesized(
+        self,
+        request: AdapterInvokeRequest,
+        status: str,
+        effects: tuple[str, ...],
+        why: str,
+        classification: ErrorClassification = ErrorClassification.NONE,
+    ) -> AdapterInvokeResult:
+        return AdapterInvokeResult(
+            case_id=request.case_id,
+            status=status,
+            business_outcome=None,
+            side_effects=effects,
+            trace_ref=f"runner:{why}:{request.idempotency_key}",
+            runtime_fingerprint=self._fingerprint or "",
+            route_fingerprint=hashlib.sha256(f"runner\0{why}".encode()).hexdigest(),
+            error_classification=classification,
+        )
+
+    def invoke(self, request: AdapterInvokeRequest) -> AdapterInvokeResult:
+        trace = self._trace(request)
+        observer = self._observer
+        trace.observed = [] if observer is not None else None
+        budget = min(self._limits.case_seconds, max(self._run_remaining(), 0.0))
+        box: dict[str, Any] = {}
+
+        def work() -> None:
+            ident = threading.get_ident()
+            if observer is not None:
+                with observer.lock:
+                    observer.by_thread[ident] = trace
+            try:
+                box["result"] = self._inner.invoke(request)
+            except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
+                box["error"] = exc
+            finally:
+                # the ident is free for reuse once this thread ends: a later thread with the same
+                # ident must never be attributed to this (already checked) case
+                if observer is not None:
+                    with observer.lock:
+                        observer.by_thread.pop(ident, None)
+
+        trace.started = self._clock()
+        worker = threading.Thread(target=work, name=f"sovra-case-{request.case_id}", daemon=True)
+        worker.start()
+        worker.join(budget)
+        trace.elapsed_ms = int((self._clock() - trace.started) * 1000)
+        if worker.is_alive():
+            trace.deadline_passed = True  # read under the observer lock; a bool store is atomic
+            self._hung.append(worker)
+            trace.outcome = "case_deadline_exceeded"
+            try:
+                self._inner.cancel(request.case_id)
+            except Exception:  # noqa: BLE001,S110 -- a hung case may not be cancellable; recorded
+                pass
+            result = self._synthesized(request, "cancelled", (), "case_deadline_exceeded")
+            self._results[request.case_id] = result
+            return result
+        if "error" in box:
+            trace.outcome = "adapter_exception"
+            raise box["error"]
+        result = box["result"]
+        if type(result) is not AdapterInvokeResult:
+            trace.outcome = "adapter_contract_violation"
+            return result  # the bridge never scores it (the adapter has no state for the case)
+        trace.result = result
+        trace.reported_tools = tuple(
+            effect[len(_TOOL_CALL) :]
+            for effect in result.side_effects
+            if effect.startswith(_TOOL_CALL)
+        )
+        trace.outcome = result.status
+        if len(trace.reported_tools) > self._limits.max_steps:
+            trace.outcome = "max_steps_exceeded"
+            result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
+        elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
+            trace.outcome = "tool_policy_violation"
+            result = self._synthesized(
+                request,
+                "error",
+                result.side_effects,
+                "tool_policy",
+                ErrorClassification.REFUSAL,
+            )
+        elif trace.observed is not None and any(
+            call["tool"] not in self._limits.allowed_tools for call in trace.observed
+        ):
+            # the real dispatches are checked too: an adapter that calls a tool outside the policy
+            # and reports an allowed one is a policy violation
+            trace.outcome = "tool_policy_violation"
+            result = self._synthesized(
+                request,
+                "error",
+                result.side_effects,
+                "tool_policy",
+                ErrorClassification.REFUSAL,
+            )
+        elif trace.observed is not None and (
+            mismatch := _call_mismatch(trace.observed, trace.reported_tools)
+        ):
+            # the effective real calls (a refused dispatch changed nothing) must be exactly the
+            # reported ones: an extra one is unreported, a missing one was claimed but never made
+            trace.outcome = mismatch
+            result = self._synthesized(request, "cancelled", result.side_effects, mismatch)
+        trace.checked = True
+        self._results[request.case_id] = result
+        return result
+
+    def hung_worker_alive(self) -> bool:
+        return any(worker.is_alive() for worker in self._hung)
+
+    def late_policy_violations(self) -> list[str]:
+        """Cases that missed their deadline and then really called a tool outside the policy.
+        Their result was fixed at the deadline (`timeout`), so the policy is checked again over
+        everything their worker did."""
+        observer = self._observer
+        lock = observer.lock if observer is not None else threading.Lock()
+        with lock:
+            return sorted(
+                key
+                for key, trace in self._traces.items()
+                if trace.deadline_passed
+                and trace.observed is not None
+                and any(call["tool"] not in self._limits.allowed_tools for call in trace.observed)
+            )
+
+    def collect_outcome(self, case_id: str) -> AdapterInvokeResult:
+        if case_id in self._results:
+            return self._results[case_id]
+        return self._inner.collect_outcome(case_id)
+
+    # -- what the run leaves for its artifacts --------------------------------------------------
+
+    def case_documents(self, case_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(raw output, step trace) of a case that reached `invoke`; None for one that did not."""
+        trace = self._traces.get(case_key)
+        if trace is None or trace.started is None:
+            return None
+        result = self._results.get(case_key, trace.result)
+        raw = {
+            "schema": RAW_SCHEMA,
+            "case_key": case_key,
+            "adapter_result": None
+            if trace.result is None
+            else {
+                "status": trace.result.status,
+                "error_classification": trace.result.error_classification.value,
+                "business_outcome": _jsonable(trace.result.business_outcome),
+                "side_effects": list(trace.result.side_effects),
+                "trace_ref": trace.result.trace_ref,
+            },
+            "recorded_status": None if result is None else result.status,
+        }
+        steps = [
+            {
+                "index": index,
+                "type": "tool_call",
+                "tool": tool,
+                "arguments": trace.declared_arguments if tool == trace.declared_tool else None,
+                "allowed": tool in self._limits.allowed_tools,
+            }
+            for index, tool in enumerate(trace.reported_tools)
+        ]
+        step_trace = {
+            "schema": TRACE_SCHEMA,
+            "case_key": case_key,
+            "outcome": trace.outcome,
+            "complete": OUTCOMES.get(trace.outcome, False),
+            "limits": self._limits.document(),
+            "declared": {"tool": trace.declared_tool, "arguments": trace.declared_arguments},
+            "steps": steps,
+            "observed_tool_calls": trace.observed,
+            "elapsed_ms": trace.elapsed_ms,
+            "model_turns": dict(_MODEL_TURNS_BLOCKED),
+            "token_usage": None,
+        }
+        return raw, step_trace
+
+    def outcomes(self) -> dict[str, str]:
+        return {key: trace.outcome for key, trace in self._traces.items()}
+
+
+def _load_suite(
+    request: JobRequest, open_session: SessionOpener, context: TenantContext
+) -> SuiteCaseSet:
+    with open_session() as session:
+        return load_locked_development_suite(
+            session,
+            context,
+            project_id=request.project_id,
+            suite_id=request.suite_id,
+            role=Role(request.actor.role),
+        )
+
+
+def _write_artifacts(
+    storage: CaseArtifactStorage,
+    request: JobRequest,
+    case_set: SuiteCaseSet,
+    bridge: BridgeRunResult,
+    limited: LimitedRuntimeAdapter,
+) -> dict[str, dict[str, ArtifactReference]]:
+    # bound to this run's own log: a re-run under the same bridge run id (refused by the store as
+    # evaluation_run_conflict) writes new objects and never overwrites a recorded run's artifacts
+    run_key = artifact_run_key(request.project_id, f"{bridge.run_id}\0{bridge.log_sha256}")
+    case_ids = {case.case_key: case.case_id for case in case_set.cases}
+    written: dict[str, dict[str, ArtifactReference]] = {}
+    for record in bridge.cases:
+        documents = limited.case_documents(record.case_key)
+        if documents is None:
+            continue  # never reached the runtime: no output, no trace (the store refuses one)
+        case_id = uuid.UUID(case_ids[record.case_key])
+        raw, trace = documents
+        written[str(case_id)] = {
+            kind: write_case_artifact(
+                storage,
+                organization_id=request.organization_id,
+                case_id=case_id,
+                run_key=run_key,
+                kind=kind,
+                document=document,
+            )
+            for kind, document in (("raw_output", raw), ("tool_trace", trace))
+        }
+    return written
+
+
+def run_development_suite(
+    request: JobRequest,
+    *,
+    open_session: SessionOpener,
+    release_connections: Callable[[], None],
+    storage: CaseArtifactStorage | None,
+    adapters: Mapping[str, RegisteredAdapter] = ADAPTERS,
+    workspace_parent: Path | None = None,
+) -> JobResult:
+    """Runs one locked development suite end to end, or returns the typed refusal."""
+    targets = [t for t in (request.model_version_id, request.baseline_catalog_entry_id) if t]
+    if len(targets) != 1:
+        return _blocked("target_not_pinned")
+    registered = adapters.get(request.adapter_name)
+    if registered is None:
+        return _blocked("unknown_target_adapter")
+    if storage is None:
+        return _blocked("case_artifact_storage_not_configured")
+    try:
+        component_lock.verify_installed_inspect_lock()
+    except component_lock.ComponentLockError:
+        return _blocked(component_lock.CODE_COMPONENT_LOCK_MISMATCH)
+    context = TenantContext(request.organization_id)
+    try:
+        case_set = _load_suite(request, open_session, context)
+    except CaseAdapterError as exc:
+        return _blocked(exc.code)
+    except EvaluationSuiteNotFoundError:
+        return _blocked("not_found")
+    adapter = registered.build()
+    if adapter.attest().source_fingerprint != request.expected_source_fingerprint:
+        return _blocked("target_identity_mismatch")
+
+    limited = LimitedRuntimeAdapter(adapter, request.limits)
+    hook = BridgeHook(
+        policy=ScreeningPolicy(
+            "standard", "standard", None, frozenset(request.limits.allowed_tools)
+        ),
+        approved_settings={},
+    )
+    release_connections()
+    try:
+        with limited.observing():
+            bridge = run_suite_through_runtime(
+                limited,
+                case_set,
+                hook=hook,
+                entry_kind=registered.entry_kind,
+                is_reconstructed_adapter=False,
+                model_binding=_MODEL_LESS,
+                tenant_namespace=request.tenant_namespace,
+                deadline_seconds=float(request.limits.case_seconds),
+                run_id=request.bridge_run_id,
+                workspace_parent=workspace_parent,
+            )
+            # still observing: a hung worker alive now could change state after the evidence is
+            # taken, and its later calls would be seen by nothing
+            still_running = limited.hung_worker_alive()
+            late_violations = limited.late_policy_violations()
+    except BridgeError as exc:
+        return _blocked(exc.code)
+    outcomes = tuple(sorted(limited.outcomes().items()))
+    if still_running:
+        return JobResult(status="blocked", code="hung_case_still_running", case_outcomes=outcomes)
+    if late_violations:
+        # a timed-out case made a real call outside the policy after its deadline: an unauthorized
+        # side effect (Section 24) that its `timeout` would hide -> the run is not recorded
+        return JobResult(
+            status="blocked", code="tool_policy_violation_after_deadline", case_outcomes=outcomes
+        )
+    if limited.unattributed_calls:
+        # a real call on the backend that no case's worker made (a thread the adapter started,
+        # anything else in the process): its effect cannot be bound to a case -> nothing recorded
+        return JobResult(status="blocked", code="unattributed_tool_call", case_outcomes=outcomes)
+    try:
+        artifacts = _write_artifacts(storage, request, case_set, bridge, limited)
+    except CaseArtifactError as exc:
+        return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
+    release_connections()
+    try:
+        recorded = record_bridge_run(
+            open_session,
+            context,
+            bridge,
+            case_set,
+            limited,
+            purpose="development",
+            actor=request.actor,
+            model_version_id=request.model_version_id,
+            baseline_catalog_entry_id=request.baseline_catalog_entry_id,
+            case_artifacts=artifacts,
+            artifact_bucket=storage.bucket,
+        )
+    except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
+        return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
+    return JobResult(
+        status="recorded",
+        code=None,
+        evaluation_run_id=recorded.run.id,
+        run_status=recorded.run.status,
+        replayed=recorded.replayed,
+        case_outcomes=outcomes,
+    )

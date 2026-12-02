@@ -16,7 +16,7 @@ G  the S3 grant: exactly endpoint/region/bucket/prefix and a key pair, nothing e
 S  the snapshot through FTF-0500B's listing: latest live versions only, pinned, sorted; every
    listing verdict mapped to a stable code; bounded; content type from the suffix
 J  a stored snapshot is re-checked against its own digest
-W  reading pinned versions: `versionId`, `Range` and `If-Match` on every window; a deleted or
+W  reading pinned versions: `versionId` and `Range` on every window (no If-Match); a deleted or
    replaced version, a wrong range or ETag is `source_changed`; a cut body is transient; separators
    between JSONL shards; a resume at a separator position
 T  the transport: the declared boundary's `source` surface when set, FTF-H006 otherwise
@@ -659,8 +659,13 @@ class FakeS3:
         )
         if version is None:
             return 404, {}, b"<Error><Code>NoSuchVersion</Code></Error>"
-        if headers.get("if-match") != f'"{version["etag"]}"':
+        if "if-match" in headers:
+            # SeaweedFS 3.99 (the repository's pinned stand-in) refuses If-Match on a versioned
+            # bucket even for the right ETag; the double does the same.
             return 412, {}, b""
+        if self.override.get("ignore_version"):
+            # A server that ignores versionId and serves the latest live version instead.
+            version = next(v for v in reversed(self.versions[key]) if not v["marker"])
         first, last = (int(x) for x in headers["range"].removeprefix("bytes=").split("-"))
         data = version["data"]
         body = data[first : last + 1]
@@ -1144,8 +1149,8 @@ def part_w() -> None:
         )
         check(
             "W-PIN",
-            "every read sends If-Match with the pinned ETag and a bounded Range",
-            headers["if-match"] == f'"{snap.objects[0].etag}"'
+            "every read sends a bounded Range and no If-Match",
+            "if-match" not in headers
             and headers["range"] == "bytes=0-9"
             and fake.requests[2][1]["range"] == "bytes=20-23",
         )
@@ -1208,7 +1213,15 @@ def part_w() -> None:
                 lambda f, s: f.drop("teams/a/1.jsonl", s.objects[0].version_id),
                 "source_changed",
             ),
-            ("412 from If-Match", lambda f, s: f.override.update(status=412), "source_changed"),
+            ("412", lambda f, s: f.override.update(status=412), "source_changed"),
+            (
+                "a server that ignores versionId and serves a newer version of the same size",
+                lambda f, s: (
+                    f.put("teams/a/1.jsonl", f.versions["teams/a/1.jsonl"][0]["data"][::-1]),
+                    f.override.update(ignore_version=True),
+                ),
+                "source_changed",
+            ),
             ("416", lambda f, s: f.override.update(status=416), "source_changed"),
             ("409", lambda f, s: f.override.update(status=409), "source_changed"),
             ("403", lambda f, s: f.override.update(status=403), "source_access_denied"),
@@ -3139,7 +3152,7 @@ def part_v() -> None:
             )
         cid17, seventeenth = single(c)
         saved_digest = service._stored_digest
-        service._stored_digest = lambda runtime, key: (len(c) + 1, "0" * 64)
+        service._stored_digest = lambda runtime, key, verifier: (len(c) + 1, "0" * 64)
         try:
             mismatch = w.run(cid17, seventeenth["id"])
         finally:
@@ -3196,7 +3209,6 @@ def part_v() -> None:
         w.source.put("teams/a/x.jsonl", c)
         requests = len(w.source.requests)
         for source_type, code in (
-            ("database", "connector_not_available"),
             ("api", "connector_not_available"),
             ("agent_traces", "connector_not_available"),
             ("production_conversations", "connector_not_available"),
@@ -3212,7 +3224,7 @@ def part_v() -> None:
         check(
             "V-TYPE", "minio is an S3 connector", w.start(w.connect("minio"), "k-minio")[1] is True
         )
-        for variant in ("S3", " s3", "Upload", "upload "):
+        for variant in ("S3", " s3", "Upload", "upload ", "Database", "database "):
             check(
                 "V-TYPE",
                 f"source type {variant!r} is matched exactly (connector_not_available)",
@@ -3787,7 +3799,7 @@ def part_r() -> None:
         )
         check("R-SCOPE", "an organization without membership is 403", status == 403)
         for source_type, want, code in (
-            ("database", 409, "connector_not_available"),
+            ("api", 409, "connector_not_available"),
             ("upload", 409, "not_an_ingestion_source"),
         ):
             other = w.connect(source_type)
@@ -4470,6 +4482,21 @@ def part_c() -> None:
 
 def part_x() -> None:
     """Exact-match and fallback rules the parts above leave implicit."""
+    for endpoint, want in (
+        ("https://s3.customer.example:0", "source_config_invalid"),
+        ("https://s3.customer.example:1", None),
+        ("https://s3.customer.example", None),
+    ):
+        check(
+            "X-PORT",
+            f"endpoint {endpoint}: {want} (an explicit :0 is not the default port)",
+            code_of(
+                lambda endpoint=endpoint: s3.parse_s3_source_grant(
+                    {**CONFIG, "endpoint": endpoint}, CREDENTIAL
+                )
+            )
+            == want,
+        )
     http_policy = s3.source_policy(
         s3.parse_s3_source_grant({**CONFIG, "endpoint": "http://minio.internal:9000"}, CREDENTIAL),
         (),

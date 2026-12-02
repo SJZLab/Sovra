@@ -378,7 +378,7 @@ def enrich_visible_model_groups(
 
     entries = []
     for model_id in ids:
-        raw = by_group.get(model_id) if model_id in by_group else None
+        raw = by_group.get(model_id)
         fields = _allowlisted_fields(raw)
         status = ModelMetadataStatus.ENRICHED if fields else ModelMetadataStatus.LIMITED
         entries.append(ModelGroupMetadataEntry(id=model_id, metadata_status=status, fields=fields))

@@ -50,12 +50,14 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from packages.litellm_client.real_tool_call_probe import (  # noqa: E402
     ChatProbeNotAuthorizedError,
+    RouteIdentityState,
     ToolCallProbeState,
     _arguments_are_structurally_valid,
     _classify_guard_failure,
@@ -251,7 +253,7 @@ def _start_https_server(handler_cls: type[BaseHTTPRequestHandler]) -> ThreadingH
 
 def _tool_call_body(
     *,
-    model: str = "gpt-4o-mini-2024-07-18",
+    model: str | None = "gpt-4o-mini-2024-07-18",
     name: str = "get_probe_time",
     arguments: str = '{"timezone": "UTC"}',
 ) -> bytes:
@@ -343,6 +345,65 @@ def _probe(port: int, *, model_id: str = "org-agent-small", timeout: float = 10.
 
 
 # -- Tests ----------------------------------------------------------------
+
+
+def test_unexpected_status_and_route_identity_are_exact() -> None:
+    """A non-200 carrying a valid tool call is unreachable, never a tool call; identity is
+    verified only when the gateway names the resolved model (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    server = _start_https_server(_ChatGatewayHandler)
+    port = server.server_address[1]
+    _reset_gateway()
+    _CHAT_STATE.status = 500
+    result = _probe(port)
+    check(
+        "FTF-0212",
+        f"HTTP 500 with a valid tool call is unreachable ({result.state})",
+        result.state == ToolCallProbeState.UNREACHABLE
+        and result.route_identity_state == RouteIdentityState.UNVERIFIED,
+    )
+    _reset_gateway()
+    named = _probe(port)
+    _CHAT_STATE.body = _tool_call_body(model=None)
+    unnamed = _probe(port)
+    check(
+        "FTF-0212",
+        f"identity is verified with a named model, unverified without one "
+        f"({named.route_identity_state}, {unnamed.route_identity_state})",
+        named.route_identity_state == RouteIdentityState.VERIFIED
+        and unnamed.route_identity_state == RouteIdentityState.UNVERIFIED,
+    )
+    _reset_gateway()
+
+
+def test_probed_at_is_the_supplied_clock() -> None:
+    """A caller-supplied `now` is the result's timestamp; with none, a real timezone-aware
+    current time (FTF-H027-P4c-A mutation gate). Uses the secret-not-found path, which
+    returns before any gateway call."""
+    from datetime import UTC, datetime
+
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    common: dict[str, Any] = {
+        "base_url": "https://127.0.0.1:1",
+        "model_id": "org-agent-small",
+        "approved_model_ids": frozenset({"org-agent-small"}),
+        "secret_ref": "openbao://secret/does/not/exist/api_key",
+        "secret_config": _SECRET_CONFIG,
+        "policy": _policy_for(1),
+        "timeout": 1.0,
+    }
+    pinned = probe_tool_call(**common, now=fixed)
+    current = probe_tool_call(**common)
+    check(
+        "FTF-0212",
+        f"probed_at is the supplied clock, else a real aware now ({pinned.probed_at}, "
+        f"{current.probed_at})",
+        pinned.probed_at == fixed
+        and isinstance(current.probed_at, datetime)
+        and current.probed_at.tzinfo is not None
+        and current.probed_at != fixed,
+    )
 
 
 def test_probe_succeeds_and_records_advertised_vs_observed() -> None:
