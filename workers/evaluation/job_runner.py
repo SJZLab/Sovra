@@ -59,8 +59,9 @@ code=...)`, never a run and never a partial record:
      distinguished: disclosed);
    * a thread started during the run and still alive at its end blocks the run
      (`adapter_thread_still_running`): once the observation ends, what it does is seen by
-     nothing. The check runs while the observation is still in place. The bridge's own pooled
-     AnyIO worker threads (which idle after the run) are excluded by their exact class;
+     nothing. The check runs while the observation is still in place. The bridge's AnyIO pool
+     workers (shutting down once its event loop has closed) get a bounded grace to exit; one
+     still alive after it -- e.g. still running a call an adapter handed it -- is a stray thread;
 4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
    the raw output (the adapter's own result) and the step trace (each tool call with its
    arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
@@ -172,6 +173,8 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "halted_after_policy_violation": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
+# total time the bridge's own AnyIO pool workers get to finish shutting down after the run
+_POOL_WORKER_GRACE_SECONDS: Final = 2.0
 _MAX_SECONDS_CEILING: Final = 24 * 3600.0
 
 
@@ -704,13 +707,31 @@ class LimitedRuntimeAdapter:
         return {key: trace.outcome for key, trace in self._traces.items()}
 
 
-def _is_bridge_worker(thread: threading.Thread) -> bool:
-    """The Inspect bridge's own pooled AnyIO worker thread (it runs each case's `invoke` call and
-    then idles for up to 10 s before exiting), matched on its exact class -- never on a thread
-    name an adapter could choose. An in-process adapter constructing that class itself is the
-    disclosed in-process containment limit (module docstring)."""
+def _is_pool_worker(thread: threading.Thread) -> bool:
+    """An AnyIO pooled worker thread, matched on its exact class -- never on a name an adapter
+    could choose."""
     kind = type(thread)
     return kind.__module__ == "anyio._backends._asyncio" and kind.__qualname__ == "WorkerThread"
+
+
+def _stray_threads(
+    before: set[threading.Thread], *, grace_seconds: float = _POOL_WORKER_GRACE_SECONDS
+) -> list[threading.Thread]:
+    """Threads started during the run that are still alive. The bridge's AnyIO pool workers are
+    shutting down when its event loop has closed; each is given a bounded grace to exit. A class
+    match never exempts a thread by itself: one still alive after the grace (a worker still
+    running a call it was handed, whoever handed it) is a stray thread like any other."""
+    deadline = time.monotonic() + grace_seconds
+    stray: list[threading.Thread] = []
+    for thread in threading.enumerate():
+        if thread in before or not thread.is_alive():
+            continue
+        if _is_pool_worker(thread):
+            thread.join(max(deadline - time.monotonic(), 0.0))
+            if not thread.is_alive():
+                continue
+        stray.append(thread)
+    return stray
 
 
 def _load_suite(
@@ -823,13 +844,7 @@ def run_development_suite(
             # a thread started during the run (by the adapter) and still alive: once the
             # observation ends, what it does is seen by nothing -> the run is refused. Checked
             # while the observation is still in place.
-            stray_threads = [
-                thread
-                for thread in threading.enumerate()
-                if thread not in threads_before
-                and thread.is_alive()
-                and not _is_bridge_worker(thread)
-            ]
+            stray_threads = _stray_threads(threads_before)
     except BridgeError as exc:
         return _blocked(exc.code)
     outcomes = tuple(sorted(limited.outcomes().items()))

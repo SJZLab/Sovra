@@ -596,6 +596,49 @@ class ForbiddenThenRaises(IsolatedToolBackendAdapter):
         return super().invoke(request)
 
 
+class HandsToAnyioWorker(IsolatedToolBackendAdapter):
+    """c-03 hands a dispatch to an AnyIO pool worker (`anyio.to_thread.run_sync`) and returns
+    while that worker is still running it (abandoned on cancel): the worker is the exact class
+    the bridge uses, but it is not idle (Control-plane attack on the class exemption)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        import threading
+
+        super().__init__(**kwargs)
+        self.release = threading.Event()
+        self.workers: list[Any] = []
+
+    def invoke(self, request: Any) -> Any:
+        import threading
+
+        import anyio
+
+        r = super().invoke(request)
+        if request.case_id != "c-03":
+            return r
+        env = self.tool_environment
+
+        def write() -> Any:  # an allowed tool: only the thread rule can stop it
+            return env.dispatch(
+                "search_records",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"query": "handed-over"},
+            )
+
+        def job() -> None:
+            self.workers.append(threading.current_thread())
+            self.release.wait(10)
+            write()  # after the run, if the worker were let go unobserved
+
+        async def hand_over() -> None:
+            with anyio.move_on_after(0.2):
+                await anyio.to_thread.run_sync(job, abandon_on_cancel=True)
+
+        anyio.run(hand_over)
+        return r
+
+
 class ThreadWritesLater(IsolatedToolBackendAdapter):
     """c-03 starts a thread that writes after the run's observation would end (cert. F3)."""
 
@@ -833,6 +876,25 @@ def part_l() -> None:
     )
 
     h = Harness()
+    handed = build(HandsToAnyioWorker)
+    with Backend() as backend:
+        result = h.run(adapter=handed)
+        before_release = list(backend.calls)
+        handed.release.set()
+        for worker in handed.workers:
+            worker.join(10)
+    check(
+        "LIMITS",
+        f"an AnyIO pool worker still running a handed-over call blocks the run; nothing it did reached the backend ({result.code})",
+        result.status == "blocked"
+        and result.code == "adapter_thread_still_running"
+        and h.sink == []
+        and h.s3.objects == {}
+        and [t for t, _ in before_release] == ["search_records"] * 3
+        and type(handed.workers[0]).__qualname__ == "WorkerThread",
+    )
+
+    h = Harness()
     later = build(ThreadWritesLater)
     with Backend() as backend:
         result = h.run(adapter=later)
@@ -846,9 +908,9 @@ def part_l() -> None:
     check(
         "LIMITS",
         "only the bridge's own AnyIO worker class is exempt, never a thread by its name",
-        jr._is_bridge_worker(WorkerThread.__new__(WorkerThread))
-        and not jr._is_bridge_worker(threading.Thread(name="AnyIO worker thread"))
-        and not jr._is_bridge_worker(threading.Thread()),
+        jr._is_pool_worker(WorkerThread.__new__(WorkerThread))
+        and not jr._is_pool_worker(threading.Thread(name="AnyIO worker thread"))
+        and not jr._is_pool_worker(threading.Thread()),
     )
     check(
         "LIMITS",
