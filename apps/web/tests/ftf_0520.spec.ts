@@ -960,3 +960,67 @@ test("H3 focus: Check more and a section Reload move focus to the section headin
   expect(document.activeElement?.tagName).toBe("H2");
   expect(document.activeElement?.textContent).toBe("Quality findings");
 });
+
+// ---- pre-review round 2 fixes ---------------------------------------------------------------
+
+test("FIX1 reload: scans still in flight when the dataset becomes unreadable never land a verdict", async () => {
+  const held: Array<() => void> = [];
+  let datasetReads = 0;
+  const base = fullRoutes();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = String(url).slice(API.length);
+      calls.push(path);
+      if (path === URLS.dataset) {
+        datasetReads += 1;
+        return datasetReads === 1
+          ? new Response(JSON.stringify(dataset()), { status: 200 })
+          : new Response(JSON.stringify({ detail: "not_found" }), { status: 404 });
+      }
+      if (path === URLS.splits || path === URLS.queues) {
+        // hold the first scan page open until the dataset has been reloaded
+        await new Promise<void>((r) => held.push(r));
+        return new Response(JSON.stringify({ items: [], next_after: null }), { status: 200 });
+      }
+      const hit = base[path];
+      return new Response(JSON.stringify(hit ? hit[1] : { detail: "not_found" }), {
+        status: hit ? hit[0] : 404,
+      });
+    }),
+  );
+  mount();
+  await waitFor(() => expect(held.length).toBe(2));
+  fireEvent.click(screen.getByTestId("reload-all"));
+  await waitFor(() => expect(screen.getByTestId("dataset-error")).toBeTruthy());
+  for (const release of held) release();
+  await new Promise((r) => setTimeout(r, 30));
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  expect(screen.getByTestId("review-waiting")).toBeTruthy();
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.queryByTestId("review-none")).toBeNull();
+});
+
+test("FIX1 a dataset read that fails at the network starts no scan and gives no verdict", async () => {
+  install({ ...fullRoutes(), [URLS.dataset]: [-1, null] });
+  mount();
+  await settled();
+  expect(screen.getByTestId("dataset-error")).toBeTruthy();
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  expect(screen.getByTestId("review-waiting")).toBeTruthy();
+  expect(calls).not.toContain(URLS.splits);
+  expect(calls).not.toContain(URLS.queues);
+});
+
+test("stated caps: 4 split pages, 5 queue pages, 5 export pages per pass", () => {
+  expect([SPLIT_SCAN_PAGES, QUEUE_SCAN_PAGES, EXPORT_SCAN_PAGES]).toEqual([4, 5, 5]);
+});
+
+test("H3 focus: Check more moves focus to the section heading, not <body>", async () => {
+  install(splitPages(SPLIT_SCAN_PAGES + 1));
+  mount();
+  await settled();
+  fireEvent.click(screen.getByTestId("splits-more"));
+  expect(document.activeElement?.tagName).toBe("H2");
+  expect(document.activeElement?.textContent).toBe("Split statistics");
+});
