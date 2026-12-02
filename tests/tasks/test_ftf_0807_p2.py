@@ -132,6 +132,25 @@ def blocked(result: Any, code: str) -> bool:
 
 # --- A: the P1 reviewer nits --------------------------------------------------------------------
 def part_a_nits() -> None:
+    big = ac.ProviderInvoice("inv-9", D("5"), "USD", True)
+    check(
+        "A12",
+        "a final invoice on an ENDED but UNVERIFIED lifetime is only a floor (partial basis)",
+        ac.reconcile_actual_cost(req(lifetime=life(1, verified=False), invoice=big)).basis
+        == "partial_invoice_and_accrual",
+    )
+    check(
+        "A13",
+        "a final invoice on a VERIFIED but still OPEN lifetime is only a floor (partial basis)",
+        ac.reconcile_actual_cost(req(lifetime=life(None, verified=True), invoice=big)).basis
+        == "partial_invoice_and_accrual",
+    )
+    check(
+        "A14",
+        "a final invoice on an ended, verified lifetime is the answer",
+        ac.reconcile_actual_cost(req(lifetime=life(1, verified=True), invoice=big)).basis
+        == "final_invoice",
+    )
     settled = ac.reconcile_actual_cost(req())
     check(
         "A1",
@@ -475,12 +494,39 @@ def part_c_store() -> None:
             (got or "").startswith("DataError"),
         )
     for bad in (" lease_not_found", "LEASE_NOT_FOUND", "lease_not_found "):
+        for cls in (store.CostLedgerError, ac.CostReaderRefused):
+            try:
+                cls(bad)
+                tolerated = True
+            except ValueError:
+                tolerated = False
+            check("C29", f"{cls.__name__}: a code is exact, {bad!r} is refused", not tolerated)
+    with world() as (s, ctx, state):
+        s.fail_class, s.fail_with = DataError, "cost_ledger_lease_settled"
+        check(
+            "C32",
+            "binding: a non-integrity error maps to ITS OWN code, not a fallback",
+            code_of(lambda: bind(s, ctx)) == "cost_ledger_lease_settled",
+        )
+    with world() as (s, ctx, state):
+        saved_get = store.get_cost_binding
+        store.get_cost_binding = lambda session, context, lease: None
         try:
-            store.CostLedgerError(bad)
-            tolerated = True
-        except ValueError:
-            tolerated = False
-        check("C29", f"an error code is exact, {bad!r} is refused", not tolerated)
+            got = code_of(lambda: bind(s, ctx))
+        finally:
+            store.get_cost_binding = saved_get
+        check(
+            "C33",
+            "binding: a lease id whose binding is not visible after the insert is lease_not_found",
+            got == "lease_not_found",
+        )
+    with world() as (s, ctx, state):
+        bind(s, ctx, job_id="JOB-1")
+        check(
+            "C34",
+            "a stored upper-case job id is not the lower-case one",
+            code_of(lambda: bind(s, ctx, job_id="job-1")) == "cost_binding_mismatch",
+        )
     with world() as (s, ctx, state):
         for bad in (" local_nvidia", "LOCAL_NVIDIA", "local_nvidia "):
             check(
@@ -933,6 +979,14 @@ def part_d_binding() -> None:
             and refusal(provider="byoc_kubernetes ") != "",
         )
         state["binding"].provider = "local_nvidia"
+        state["binding"].job_id = "JOB-1"
+        check(
+            "D6d",
+            "a stored upper-case job id is not the caller's lower-case one",
+            refusal(job_id="JOB-1") == ""
+            and refusal(job_id="job-1") == "cost ledger refused: cost_binding_mismatch",
+        )
+        state["binding"].job_id = "job-1"
         check(
             "D6c",
             "a bound job id is compared exactly (no case folding)",
@@ -1148,6 +1202,35 @@ def part_d_binding() -> None:
         ("something else", "cost_store_unavailable"),
     ):
         check("D16", f"{message!r} maps to {code}", binding._store_code(message) == code)
+    saved_get_binding = binding.get_cost_binding
+
+    def raising(session: Any, context: Any, lease: Any) -> Any:
+        raise store.CostLedgerError("invalid_request")
+
+    binding.get_cost_binding = raising
+    binding.tenant_scoped_session_for = scoped
+    binding.get_device_lease = lambda session, context, lease: state["lease"]
+    try:
+        binding.load_cost_inputs(
+            "f",
+            ORG1,
+            provider="local_nvidia",
+            job_id="job-1",
+            lease_id=LEASE,
+            cost_profile_id=PROFILE,
+        )
+        raised_msg = ""
+    except ValueError as exc:
+        raised_msg = str(exc)
+    finally:
+        binding.get_cost_binding = saved_get_binding
+        binding.tenant_scoped_session_for = saved[0]
+        binding.get_device_lease = saved[1]
+    check(
+        "D15b",
+        "a store refusal while reading the binding is a ValueError carrying its code",
+        raised_msg == "cost ledger refused: invalid_request",
+    )
     saved_load = binding.load_cost_inputs
     try:
         stored_ok = binding.StoredCostInputs(

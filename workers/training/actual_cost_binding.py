@@ -19,6 +19,7 @@ declares them (`parse_declared_facts`), strictly, as decimal strings. Importing 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -177,8 +178,7 @@ def load_cost_inputs(
                 (cost_profile_id is not None and cost_profile_id != binding.cost_profile_id)
                 or (gpu_count is not None and gpu_count != binding.gpu_count)
                 or (project_id is not None and binding.project_id != project_id)
-                or binding.job_id != job_id
-                or binding.provider != provider
+                or (binding.job_id, binding.provider) != (job_id, provider)
             ):
                 raise ValueError("cost ledger refused: cost_binding_mismatch")
             cost_profile_id, gpu_count = binding.cost_profile_id, binding.gpu_count
@@ -215,9 +215,7 @@ class RecordedCost:
 
 
 def _identity(request: CostRequest, result: ActualCost) -> dict[str, object]:
-    life = request.lifetime
     return {
-        "lifetime": [life.started_at, life.ended_at, life.termination_verified],
         # The meter reading's and the invoice's own identity (as_of, invoice id); everything else
         # a record says (amounts, minimum, pending charge) is already in the result.
         "meter": request.meter,
@@ -278,14 +276,14 @@ def record_actual_cost(
         return RecordedCost(seq=row.seq, appended=appended, record_key=key)
 
 
-_STORE_CODES = ("lease_not_found", "cost_binding_mismatch", "cost_profile_required")
+_STORE_CODE = re.compile("lease_not_found|cost_binding_mismatch|cost_profile_required")
 
 
 def _store_code(refusal: str) -> str:
     """The code of a `ValueError` this module raised for a stored-fact refusal."""
-    found = [code for code in _STORE_CODES if code in refusal]
-    if found:
-        return found[0]
+    found = _STORE_CODE.search(refusal)
+    if found is not None:
+        return found.group(0)
     return "lease_not_found" if "lease refused" in refusal else "cost_store_unavailable"
 
 

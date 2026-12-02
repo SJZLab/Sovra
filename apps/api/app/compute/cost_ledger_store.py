@@ -82,6 +82,7 @@ _DATABASE_CODES: Final = {
     "cost_ledger_binding_mismatch": "cost_binding_mismatch",
     "cost_ledger_lease_settled": "cost_ledger_lease_settled",
 }
+_DATABASE_CODE = re.compile("|".join(_DATABASE_CODES))
 _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _KEY = re.compile(r"^[0-9a-f]{64}$")
 
@@ -156,11 +157,8 @@ def record_key_for(lease_id: uuid.UUID, identity: dict[str, object]) -> str:
 
 
 def _database_code(exc: DBAPIError) -> str | None:
-    text = str(exc.orig)
-    for database_code, code in _DATABASE_CODES.items():
-        if database_code in text:
-            return code
-    return None
+    found = _DATABASE_CODE.search(str(exc.orig))
+    return None if found is None else _DATABASE_CODES.get(found.group(0))
 
 
 def get_cost_binding(
@@ -237,12 +235,12 @@ def bind_cost_profile(
         if existing is None:  # not visible after the insert: another organization's lease id
             raise CostLedgerError("lease_not_found")
     if (
-        existing.provider != provider
-        or existing.project_id != project_id
-        or existing.job_id != job_id
-        or existing.cost_profile_id != cost_profile_id
-        or existing.gpu_count != gpu_count
-    ):
+        existing.provider,
+        existing.project_id,
+        existing.job_id,
+        existing.cost_profile_id,
+        existing.gpu_count,
+    ) != (provider, project_id, job_id, cost_profile_id, gpu_count):
         raise CostLedgerError("cost_binding_mismatch")
     return existing
 
