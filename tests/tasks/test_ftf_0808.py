@@ -1153,6 +1153,15 @@ def part_i_exactness() -> None:
 
 
 def part_k_survivors() -> None:
+    for inv_, code in ((PRESENT, "inventory_present"), (UNKNOWN, "inventory_unreadable")):
+        ev: list[Any] = []
+        go(request(max_attempts=1), Provider([OK], [inv_]), events=ev)
+        check(
+            f"K0-{code}",
+            "the read-back is named in the event",
+            [(e["event"], e["code"]) for e in ev]
+            == [("not_verified", code), ("reconciliation_required", "attempts_exhausted")],
+        )
     mine = vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref="Holder-A")
     p = Provider([OK], [mine, ABSENT])
     result, *_ = go(request(provider="local_nvidia", holder_ref="Holder-A"), p)
@@ -1174,7 +1183,7 @@ def part_k_survivors() -> None:
     check(
         "K2",
         "a replay returns the stored record",
-        result.record is cleared and result.attempts == 2,
+        result.record is cleared and result.attempts == 2 and result.code == "cleared",
     )
     for state in ("ACTIVE", " active", "Released", "released "):
         port = vt.adapt_local_nvidia_provider(
