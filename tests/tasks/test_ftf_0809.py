@@ -1402,6 +1402,47 @@ def section_f() -> None:
         "fault: the authority guard removed -> the re-adopted Job is deleted (A16 turns red)",
         mine.job_name not in w.k.jobs,
     )
+    # 8. The no-delete guard made to delete: J1 turns red.
+    m = _mutant(
+        "        reading = await self._port.inventory(lease_id)\n        if reading.kind is vt.InventoryKind.PRESENT:",
+        "        return await self._port.terminate(lease_id)\n        reading = await self._port.inventory(lease_id)\n        if reading.kind is vt.InventoryKind.PRESENT:",
+    )
+    check(
+        "F8",
+        "fault: the no-delete guard calls the provider's terminate -> J1 turns red",
+        section_j(sweeper=m) == [False],
+    )
+    # 9. Unknown scope by digest only (round 2, B2): J2's rebound namespace is missed.
+    m = _mutant(
+        "                if digest is not None and (org, digest) not in live_scopes:",
+        "                if digest is not None and digest not in {d for _o, d in live_scopes}:",
+    )
+    w = cluster_world()
+    w.k.extra_namespaces = [namespace("ns2", org=t4.OTHER_ORG, project=t4.PROJ)]
+    ns2 = vt.scope_digest("byoc_kubernetes", "ks-uid", "ns2")
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest=ns2
+    )
+    other_leases = with_list_active(t4.JobLeases())
+    result = asyncio.run(
+        m.sweep_clusters(
+            (Target(w.k),),
+            request_id="r",
+            leases_for=lambda org: w.leases if org == t4.ORG else other_leases,
+            store_for=lambda org, live: w.store,
+            adapt=vt.adapt_byoc_provider,
+            alerts=w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+            now=lambda: NOW,
+        )
+    )
+    check(
+        "F9",
+        "fault: unknown scope judged by digest alone -> the rebound namespace's lease is missed",
+        not result.unknown_scope_leases,
+    )
 
 
 # --- G: active leases with no Job, and unfinished records (Control-plane rulings 3, 4, 9) -----------
@@ -1834,6 +1875,331 @@ def section_h() -> None:
         )
 
 
+# --- J: pre-review round 2 pins ---------------------------------------------------------------------
+
+
+def hidden_listing(w: World, lease):
+    """A provider whose sweep listing misses `lease`'s Job (it appears right after the listing)."""
+    p = t4.provider(w.k)
+    original = p.sweep_inventory_now
+
+    def listing():
+        saved = w.k.jobs.pop(lease.job_name)
+        try:
+            return original()
+        finally:
+            w.k.jobs[lease.job_name] = saved
+
+    p.sweep_inventory_now = listing
+    return p
+
+
+def exact_result_dict(result) -> bool:
+    return set(result.to_dict()) == {
+        "status",
+        "code",
+        "provider",
+        "counts",
+        "findings",
+        "alerts",
+        "alerts_undelivered",
+        "terminations",
+        "absent_leases",
+    }
+
+
+def section_j(sweeper=None) -> list[bool]:
+    """Returns the pass/fail of each pin (section F's fault injection reruns the first)."""
+    mod = sweeper or sw
+    outcomes: list[bool] = []
+
+    def pin(tag, text, ok):
+        outcomes.append(bool(ok))
+        if sweeper is None:
+            check(tag, text, ok)
+
+    # J1: an old, twice-absent lease whose Job appears between the listing and the terminate.
+    w = world()
+    mine = job(w)
+    result = sweep(
+        w, provider=hidden_listing(w, mine), absent=frozenset({mine.lease_id}), sweeper=mod
+    )
+    pin(
+        "J1",
+        "the no-delete guard: a Job that appears after the listing is never deleted on the stale-"
+        "lease path; its lease stays active; the run reports it unresolved",
+        mine.job_name in w.k.jobs
+        and not deletes(w)
+        and w.leases.rows[mine.lease_record_id].state == "active"
+        and [(f.classification, f.code) for f in result.findings]
+        == [("orphan_unresolved", "termination_refused")],
+    )
+    if sweeper is not None:
+        return outcomes
+    # J2: an org-A lease whose namespace is now bound to org B: unknown for A (alerted).
+    w = cluster_world()
+    w.k.extra_namespaces = [namespace("ns2", org=t4.OTHER_ORG, project=t4.PROJ)]
+    ns2 = vt.scope_digest("byoc_kubernetes", "ks-uid", "ns2")
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest=ns2
+    )
+    other_leases = with_list_active(t4.JobLeases())
+    result = clusters(w, leases_for=lambda org: w.leases if org == t4.ORG else other_leases)
+    check(
+        "J2",
+        "a lease whose scope is now visited only by ANOTHER organization's pass is "
+        "lease_scope_unknown for its own organization (alerted, never cleared)",
+        result.unknown_scope_leases == (mine.lease_id,)
+        and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    # J3: a young lease without its Job and an open record for it: the grace period holds.
+    w = world()
+    mine = job(w)
+    w.leases.acquired[mine.lease_record_id] = NOW - timedelta(seconds=5)
+    gone(w, mine)
+    key = f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}"
+    w.store.rows[key] = vt.ReconciliationRecord(
+        key,
+        t4.ORG,
+        t4.PROJ,
+        mine.lease_id,
+        mine.lease_id,
+        "byoc_kubernetes",
+        "RECONCILIATION_REQUIRED",
+        3,
+        "attempts_exhausted",
+        True,
+        "r",
+    )
+    result = sweep(w, absent=frozenset({mine.lease_id}))
+    check(
+        "J3",
+        "an open record never bypasses the grace period: a 5 s old lease with no Job is reported, "
+        "not re-driven, not released",
+        classes(result) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active"
+        and w.store.rows[key].state == "RECONCILIATION_REQUIRED",
+    )
+    # J4: the result shapes are exact (they are the run's evidence).
+    w = world()
+    mine = job(w)
+    result = sweep(w)
+    check(
+        "J4",
+        "SweepFinding and SweepResult serialise exactly",
+        result.findings[0].to_dict()
+        == {"lease_id": mine.lease_id, "classification": "in_use", "code": ""}
+        and exact_result_dict(result)
+        and result.to_dict()["findings"] == [result.findings[0].to_dict()]
+        and result.to_dict()["absent_leases"] == []
+        and result.to_dict()["alerts_undelivered"] == 0
+        and result.to_dict()["code"] == "swept",
+    )
+    # J5: a BLOCKED pass keeps what it already did and raised.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+
+    def broken_list():
+        raise RuntimeError("db down")
+
+    w.leases.list_active = broken_list
+    result = sweep(w)
+    check(
+        "J5",
+        "a pass BLOCKED after a termination keeps that termination, its findings and its alert",
+        result.status == "BLOCKED"
+        and len(result.terminations) == 1
+        and result.to_dict()["terminations"][0]["status"] == "CLEARED"
+        and classes(result) == ["orphan_cleared"]
+        and result.alerts == ("lease_store_unavailable",)
+        and exact_result_dict(result),
+    )
+    # J6: an undeliverable alert on a SWEPT pass is counted.
+    w = world()
+    mine = job(w)
+    del w.leases.rows[mine.lease_record_id]
+    result = sweep(w, alerts=Alerts(fail=True))
+    check(
+        "J6",
+        "a SWEPT pass whose alert cannot be delivered counts it (alerts_undelivered 1)",
+        result.status == "SWEPT"
+        and result.alerts_undelivered == 1
+        and result.to_dict()["alerts_undelivered"] == 1,
+    )
+    # J7: RECONCILIATION_REQUIRED raises FTF-0808's alert only, no extra sweeper alert.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    w.k.delete_keeps = True
+    result = sweep(w)
+    check(
+        "J7",
+        "an unresolved orphan raises FTF-0808's alert and no extra sweeper alert",
+        classes(result) == ["orphan_unresolved"]
+        and not w.alerts.raised
+        and len(w.termination_alerts.raised) == 1,
+    )
+    # J8: malformed lease rows are BLOCKED, never a crash.
+    for what in ("get", "find"):
+        w = world()
+        mine = job(w)
+        setattr(w.leases, what, lambda *_a: object())
+        result = sweep(w)
+        check(
+            "J8",
+            f"a malformed row from the lease store's {what}: BLOCKED lease_store_unavailable",
+            (result.status, result.code) == ("BLOCKED", "lease_store_unavailable"),
+        )
+    # J9: the open-record list: not a list, and the exact bound.
+    w = world()
+
+    async def not_a_list(provider):
+        return "x"
+
+    w.store.list_open = not_a_list
+    result = sweep(w)
+    check(
+        "J9",
+        "an open-record listing that is not a list: BLOCKED reconciliation_store_unavailable",
+        (result.status, result.code) == ("BLOCKED", "reconciliation_store_unavailable"),
+    )
+    for size, blocked in ((sw.MAX_OPEN_RECORDS, False), (sw.MAX_OPEN_RECORDS + 1, True)):
+        w = world()
+        foreign = vt.ReconciliationRecord(
+            "k",
+            t4.ORG,
+            t4.OTHER_PROJ,
+            "j",
+            "l",
+            "byoc_kubernetes",
+            "TERMINATING",
+            0,
+            "intent",
+            True,
+            "r",
+        )
+
+        async def many(provider, size=size, foreign=foreign):
+            return [foreign] * size
+
+        w.store.list_open = many
+        result = sweep(w)
+        check(
+            "J9b",
+            f"{size} open records: {'BLOCKED' if blocked else 'read'}",
+            (result.status == "BLOCKED") is blocked,
+        )
+    w = world()
+    w.leases.list_active = (
+        lambda: [
+            types.SimpleNamespace(
+                lease_record_id="r",
+                resource_id="x",
+                state="active",
+                scope_digest="1" * 64,
+                acquired_at=OLD,
+            )
+        ]
+        * sw.MAX_ACTIVE_LEASES
+    )
+    result = sweep(w)
+    check("J10", "exactly MAX_ACTIVE_LEASES active leases are read", result.status == "SWEPT")
+    # J11: the cluster result shape, a cluster alert that cannot be delivered.
+    w = cluster_world()
+    w.k.extra_namespaces = [namespace("half", org=t4.ORG)]
+    result = clusters(w, alerts=Alerts(fail=True))
+    check(
+        "J11",
+        "the cluster result serialises exactly and counts an undelivered cluster alert",
+        set(result.to_dict())
+        == {
+            "status",
+            "provider",
+            "scopes",
+            "blocked_clusters",
+            "alerts",
+            "alerts_undelivered",
+            "unknown_scope_leases",
+        }
+        and set(result.to_dict()["scopes"][0])
+        >= {"cluster", "organization_id", "project_id", "scope_digest", "counts"}
+        and result.to_dict()["scopes"][0]["cluster"] == 0
+        and result.alerts_undelivered == 1
+        and result.to_dict()["alerts_undelivered"] == 1,
+    )
+    # J12: the per-organization unknown-scope listing: not a list, the exact bound.
+    w = cluster_world()
+    w.leases.list_active = lambda: "x"
+    real = with_list_active(t4.JobLeases())
+    result = clusters(w, leases_for=lambda org: w.leases)
+    check(
+        "J12",
+        "an active-lease listing that is not a list at the cluster level alerts "
+        "lease_store_unavailable",
+        result.alerts.count("lease_store_unavailable") >= 1,
+    )
+    w = cluster_world()
+    rows = [
+        types.SimpleNamespace(
+            lease_record_id="r",
+            resource_id="x",
+            state="active",
+            scope_digest=LIVE,
+            acquired_at=OLD,
+        )
+    ] * sw.MAX_ACTIVE_LEASES
+    w.leases.list_active = lambda: rows
+    result = clusters(w)
+    check(
+        "J12b",
+        "exactly MAX_ACTIVE_LEASES at the cluster level: read, none unknown, no alert",
+        not result.unknown_scope_leases and "lease_store_unavailable" not in result.alerts,
+    )
+    del real
+    # J13: a failed read that still printed JSON is a failure; the exact job bound.
+    k = ClusterK8s()
+    k.fail["kube-system"] = t4.R(1, json.dumps({"metadata": {"uid": "x"}}), "boom")
+    check(
+        "J13",
+        "a nonzero kubectl exit with valid JSON on stdout is cluster_unreachable",
+        getattr(bk.discover_sweep_scopes(k), "code", None) == "cluster_unreachable",
+    )
+    w = world()
+    template = job_named(w, job(w))
+    for i in range(bk.MAX_SWEEP_JOBS - 1):
+        copy = json.loads(json.dumps(template))
+        copy["metadata"]["name"] = f"copy-{i}"
+        w.k.jobs[f"copy-{i}"] = copy
+    inventory = t4.provider(w.k).sweep_inventory_now()
+    check(
+        "J13b",
+        "exactly MAX_SWEEP_JOBS Jobs are read by one pass",
+        isinstance(inventory, bk.SweepInventory) and len(inventory.jobs) == bk.MAX_SWEEP_JOBS,
+    )
+    # J14: the CLI's per-scope provider writes its own content-free span/log events.
+    saved = {n: getattr(worker, n) for n in CLI_SAVED}
+    try:
+        w = cluster_world()
+        mine = job(w)
+        release(w, mine)
+        rc, lines, events, *_ = run_sweep_cli(w.k)
+        check(
+            "J14",
+            "the sweep's provider emits its span and log events (the terminate is observed)",
+            rc == 0
+            and any(
+                e.get("event") == "span" and e.get("name") == "byoc_kubernetes_terminate"
+                for e in events
+            ),
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+    return outcomes
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -1845,6 +2211,7 @@ def main() -> None:
         section_g,
         section_h,
         section_i,
+        section_j,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

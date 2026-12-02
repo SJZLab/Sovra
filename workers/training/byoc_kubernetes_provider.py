@@ -1518,11 +1518,6 @@ class BYOCKubernetesProvider:
     def lease_store_configured(self) -> bool:
         return self._job_leases is not None
 
-    @property
-    def job_lease_store(self) -> JobLeaseStore | None:
-        """FTF-0809: the durable lease store this provider was built with (None without one)."""
-        return self._job_leases
-
     def cluster_scope_now(self) -> str | KubernetesJobBlocked:
         """FTF-0808-P2-F1: the live scope digest verified termination compares and records."""
         return self._cluster_scope("terminate")

@@ -728,7 +728,9 @@ async def sweep_clusters(
         return ClusterSweepResult((), 1, tuple(raised), undelivered, ())
     outcomes: list[ScopeOutcome] = []
     blocked = 0
-    live_scopes: set[str] = set()
+    # (organization, scope digest) of every visited scope: a lease is "known" only where ITS
+    # organization's pass visits its scope (a namespace rebound to another org is not).
+    live_scopes: set[tuple[str, str]] = set()
     stores: dict[str, SweepLeases | None] = {}
     absent: dict[str, frozenset[str]] = {}
     for index, cluster in enumerate(clusters):
@@ -750,8 +752,8 @@ async def sweep_clusters(
                 await alert(code)
         for binding in found.bindings:  # type: ignore[union-attr]
             digest = found.scope_digest(binding)  # type: ignore[union-attr]
-            live_scopes.add(digest)
             org = binding.organization_id
+            live_scopes.add((org, digest))
             if org not in stores:
                 try:
                     stores[org] = leases_for(org)
@@ -799,7 +801,7 @@ async def sweep_clusters(
                     await alert("lease_store_unavailable", org)
                     break
                 digest = fields[3]
-                if digest is not None and digest not in live_scopes:
+                if digest is not None and (org, digest) not in live_scopes:
                     unknown.append(str(fields[1]))
                     await alert("lease_scope_unknown", org, str(fields[1]))
     return ClusterSweepResult(
