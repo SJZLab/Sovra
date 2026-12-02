@@ -609,6 +609,13 @@ def part_h() -> None:
         "connections released before the bridge and again before recording; the session only through the factory",
         h.events == ["load", "release", "release", "record", "session"],
     )
+    first_keys = set(h.s3.objects)
+    h.run(req)  # the same bridge run id again: a new Inspect log, so new objects
+    check(
+        "HAPPY",
+        "a re-run under the same bridge run id never overwrites the first run's objects",
+        len(h.s3.objects) == 12 and first_keys < set(h.s3.objects),
+    )
     check(
         "HAPPY",
         "the observed dispatch is restored after the run",

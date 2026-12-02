@@ -550,7 +550,9 @@ def _write_artifacts(
     bridge: BridgeRunResult,
     limited: LimitedRuntimeAdapter,
 ) -> dict[str, dict[str, ArtifactReference]]:
-    run_key = artifact_run_key(request.project_id, bridge.run_id)
+    # bound to this run's own log: a re-run under the same bridge run id (refused by the store as
+    # evaluation_run_conflict) writes new objects and never overwrites a recorded run's artifacts
+    run_key = artifact_run_key(request.project_id, f"{bridge.run_id}\0{bridge.log_sha256}")
     case_ids = {case.case_key: case.case_id for case in case_set.cases}
     written: dict[str, dict[str, ArtifactReference]] = {}
     for record in bridge.cases:
