@@ -41,6 +41,7 @@ import tempfile
 import threading
 import types
 import urllib.error
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,13 @@ def check(tag: str, description: str, condition: object) -> None:
 # --------------------------------------------------------------------------------------------
 # Test-only host: recorded probe output
 # --------------------------------------------------------------------------------------------
+
+A100_UUID = "GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab"
+
+
+def device_uuid(index: int) -> str:
+    return A100_UUID if index == 0 else f"GPU-6f1c2d3e-aaaa-bbbb-cccc-{index:012x}"
+
 
 SMI_A100 = "0, NVIDIA A100-SXM4-80GB, GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab, 535.104.05, 81920, 81000, 8.0\n"
 
@@ -97,6 +105,8 @@ def torch_report(**overrides: Any) -> str:
             if not isinstance(d, dict):
                 continue
             capable = isinstance(d.get("capability"), list) and d["capability"] >= [8, 0]
+            if isinstance(d.get("index"), int):
+                d.setdefault("uuid", device_uuid(d["index"]))
             d.setdefault("bf16_native", capable)
             d.setdefault("bf16_matmul_ok", True if capable else None)
             d.update(bf16)
@@ -140,8 +150,35 @@ class Host:
         }
         self.calls: list[tuple[tuple[str, ...], float]] = []
 
+    def _smi_for_torch(self) -> str:
+        try:
+            devices = json.loads(self.commands[sys.executable].stdout)["devices"]
+            rows = []
+            for d in devices:
+                total, free = d["total_bytes"], d["free_bytes"]
+                if not all(
+                    type(v) is int and v >= 0 for v in (d["index"], total, free, *d["capability"])
+                ):
+                    return SMI_A100
+                if d["index"] == 0 and total == 80 * GIB:
+                    total_mib, free_mib = 81920, 81000  # the recorded A100 answer
+                else:
+                    total_mib, free_mib = total // MIB, min(free, total) // MIB
+                rows.append(
+                    f"{d['index']}, {d['name']}, {d['uuid']}, 535.104.05, {total_mib}, "
+                    f"{free_mib}, {d['capability'][0]}.{d['capability'][1]}\n"
+                )
+            return "".join(rows) or SMI_A100
+        except Exception:
+            return SMI_A100
+
     def run(self, argv, timeout):
         self.calls.append((tuple(argv), timeout))
+        smi = self.commands.get("nvidia-smi")
+        if argv[0] == "nvidia-smi" and smi is not None and smi.stdout is SMI_A100:
+            # An untouched default nvidia-smi answer describes the same cards the torch report
+            # lists, as on a real host; a test that sets its own nvidia-smi text is never rewritten.
+            return nv.CommandResult(0, self._smi_for_torch(), "")
         return self.commands.get(argv[0], nv.CommandResult(None, "", "not found"))
 
     def system(self):
@@ -449,10 +486,29 @@ def part_v_nvidia_smi() -> None:
             "nvidia_smi",
             "nvidia_smi_unparseable",
         )
+
+    def with_torch_device(h: Host, **device: Any) -> Host:
+        base = {
+            "index": 0,
+            "name": "NVIDIA A100-SXM4-80GB",
+            "capability": [8, 0],
+            "total_bytes": 80 * GIB,
+            "free_bytes": 79 * GIB,
+        }
+        h.commands[sys.executable] = nv.CommandResult(
+            0, torch_report(devices=[{**base, **device}]), ""
+        )
+        return h
+
     expect_supported(
         "N8 name 200 chars",
         run(
-            with_smi(nv.CommandResult(0, SMI_A100.replace("NVIDIA A100-SXM4-80GB", "N" * 200), ""))
+            with_torch_device(
+                with_smi(
+                    nv.CommandResult(0, SMI_A100.replace("NVIDIA A100-SXM4-80GB", "N" * 200), "")
+                ),
+                name="N" * 200,
+            )
         ),
     )
     expect_supported(
@@ -461,7 +517,12 @@ def part_v_nvidia_smi() -> None:
     )
     expect_supported(
         "N8 MIG uuid",
-        run(with_smi(nv.CommandResult(0, SMI_A100.replace("GPU-5f1c", "MIG-5f1c"), ""))),
+        run(
+            with_torch_device(
+                with_smi(nv.CommandResult(0, SMI_A100.replace("GPU-5f1c", "MIG-5f1c"), "")),
+                uuid=A100_UUID.replace("GPU-", "MIG-"),
+            )
+        ),
     )
     spaced = "   \n" + SMI_A100.replace(", ", " , ").replace("0 , NVIDIA", " 0 ,NVIDIA") + "\t\n"
     expect_supported(
@@ -838,7 +899,18 @@ def part_v_cuda() -> None:
         "T13",
         "parse devices",
         rep.devices
-        == (nv.TorchDevice(0, "NVIDIA A100-SXM4-80GB", (8, 0), 80 * GIB, 79 * GIB, True, True),),
+        == (
+            nv.TorchDevice(
+                0,
+                "NVIDIA A100-SXM4-80GB",
+                (8, 0),
+                80 * GIB,
+                79 * GIB,
+                True,
+                True,
+                A100_UUID.lower(),
+            ),
+        ),
     )
     check(
         "T13",
@@ -860,6 +932,74 @@ def part_v_cuda() -> None:
     )
     rep = nv.parse_torch_report("\n  \n" + torch_report() + "\n\t\n")
     check("T13", "blank lines around one JSON line are fine", rep.importable)
+
+
+def part_v_identity() -> None:
+    """N14: torch's device order is cross-checked against nvidia-smi by UUID (FTF-0705-F1)."""
+    a, b = device_uuid(0), device_uuid(1)
+    smi = (
+        f"0, NVIDIA A100-SXM4-80GB, {a}, 535.104.05, 81920, 81000, 8.0\n"
+        f"1, NVIDIA A10G, {b}, 535.104.05, 24576, 24000, 8.6\n"
+    )
+
+    def dev(index: int, name: str, cap: list[int], gib: int, uid: str | None) -> dict[str, Any]:
+        return {
+            "index": index,
+            "name": name,
+            "uuid": uid,
+            "capability": cap,
+            "total_bytes": gib * GIB,
+            "free_bytes": (gib - 1) * GIB,
+        }
+
+    big = dev(0, "NVIDIA A100-SXM4-80GB", [8, 0], 80, a)
+    small = dev(1, "NVIDIA A10G", [8, 6], 24, b)
+
+    def host(devices: list[dict[str, Any]], smi_text: str = smi) -> Host:
+        h = Host()
+        h.commands["nvidia-smi"] = nv.CommandResult(0, smi_text, "")
+        h.commands[sys.executable] = nv.CommandResult(0, torch_report(devices=devices), "")
+        return h
+
+    ok = run(host([big, small]), min_gpu_vram_gb=20)
+    expect_supported("N14 same order", ok)
+    check("N14", "both qualified in smi order", ok.qualified_device_indices == (0, 1))
+    # torch lists the 24 GiB card first; a 24 GiB job must not be qualified on index 0's A100 slot
+    swapped = run(
+        host([{**small, "index": 0}, {**big, "index": 1}]),
+        min_gpu_vram_gb=24,
+    )
+    expect_blocked("N14 order swapped", swapped, "cuda_runtime", "device_order_mismatch")
+    expect_blocked(
+        "N14 unknown uuid",
+        run(host([{**big, "uuid": "GPU-00000000-0000-0000-0000-000000000000"}, small])),
+        "cuda_runtime",
+        "device_identity_mismatch",
+    )
+    expect_blocked(
+        "N14 no uuid",
+        run(host([{**big, "uuid": None}, small])),
+        "cuda_runtime",
+        "device_identity_unverified",
+    )
+    expect_blocked(
+        "N14 model disagrees",
+        run(host([{**big, "name": "NVIDIA A100 40GB"}, small])),
+        "cuda_runtime",
+        "device_identity_mismatch",
+    )
+    expect_blocked(
+        "N14 capability disagrees",
+        run(host([{**big, "capability": [9, 0]}, small])),
+        "cuda_runtime",
+        "device_identity_mismatch",
+    )
+    expect_blocked(
+        "N14 bad uuid text",
+        run(host([{**big, "uuid": "5f1c"}, small])),
+        "cuda_runtime",
+        "cuda_probe_unparseable",
+    )
 
 
 def part_v_bf16() -> None:
@@ -1305,6 +1445,9 @@ def part_v_requirements() -> None:
 # --------------------------------------------------------------------------------------------
 
 
+FAKE_PROPS_UUID = uuid.UUID("5f1c2d3e-aaaa-bbbb-cccc-0123456789ab")
+
+
 def _fake_torch(
     *,
     cuda: str | None = "12.4",
@@ -1367,6 +1510,7 @@ def _fake_torch(
         get_device_capability=lambda i: caps[i],
         mem_get_info=lambda i: (10 * GIB, 40 * GIB),
         get_device_name=lambda i: f"GPU{i}",
+        get_device_properties=lambda i: types.SimpleNamespace(uuid=FAKE_PROPS_UUID),
         is_bf16_supported=is_bf16_supported,
         synchronize=synced.append,
         device=device,
@@ -1420,6 +1564,7 @@ def part_p_script() -> None:
             {
                 "index": 0,
                 "name": "GPU0",
+                "uuid": "GPU-" + str(FAKE_PROPS_UUID),
                 "capability": [8, 0],
                 "total_bytes": 40 * GIB,
                 "free_bytes": 10 * GIB,
@@ -2278,6 +2423,7 @@ def main() -> None:
     part_v_driver()
     part_v_container()
     part_v_cuda()
+    part_v_identity()
     part_v_bf16()
     part_v_memory()
     part_v_storage()

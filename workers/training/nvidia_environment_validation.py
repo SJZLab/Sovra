@@ -151,7 +151,12 @@ if report["cuda_available"]:
             except Exception as exc:
                 report["bf16_error"] = type(exc).__name__
                 matmul = False
+        try:
+            device_uuid = "GPU-" + str(torch.cuda.get_device_properties(index).uuid)
+        except Exception:
+            device_uuid = None
         devices.append({"index": index, "name": torch.cuda.get_device_name(index),
+                        "uuid": device_uuid,
                         "capability": [int(major), int(minor)],
                         "total_bytes": int(total), "free_bytes": int(free),
                         "bf16_native": native, "bf16_matmul_ok": matmul})
@@ -206,6 +211,7 @@ class TorchDevice:
     free_bytes: int
     bf16_native: bool | None
     bf16_matmul_ok: bool | None
+    uuid: str | None = None
 
     @property
     def bf16_ok(self) -> bool:
@@ -549,9 +555,15 @@ def parse_torch_report(stdout: str) -> _TorchReport:
         free = _strict_int(item.get("free_bytes"))
         if free > total:
             raise _ParseError("free memory exceeds total memory")
+        device_uuid = item.get("uuid")
+        if device_uuid is not None and (
+            not isinstance(device_uuid, str) or _UUID_RE.match(device_uuid) is None
+        ):
+            raise _ParseError("device uuid must be a GPU-/MIG- identifier or null")
         devices.append(
             TorchDevice(
                 index=_strict_int(item.get("index")),
+                uuid=device_uuid.lower() if device_uuid is not None else None,
                 name=name,
                 capability=(_strict_int(capability[0]), _strict_int(capability[1])),
                 total_bytes=total,
@@ -709,6 +721,43 @@ def _probe_container(host: HostAccess, st: _State) -> ProbeOutcome:
     )
 
 
+def _cross_check_devices(
+    torch_devices: tuple[TorchDevice, ...], gpus: tuple[GpuDevice, ...]
+) -> ProbeOutcome | None:
+    """torch numbers devices by its own order, nvidia-smi by PCI bus. Every torch device must be
+    the same card as the nvidia-smi device at the same index (matched by UUID), or the qualified
+    indices would point at a different card than the one that was qualified."""
+    by_uuid = {g.uuid.lower(): g for g in gpus}
+    for device in torch_devices:
+        if device.uuid is None:
+            return _fail(
+                "cuda_runtime",
+                "device_identity_unverified",
+                f"torch device {device.index} reported no UUID to match against nvidia-smi",
+            )
+        smi = by_uuid.get(device.uuid)
+        if smi is None:
+            return _fail(
+                "cuda_runtime",
+                "device_identity_mismatch",
+                f"torch device {device.index} is not a device nvidia-smi listed",
+            )
+        if smi.name != device.name or smi.compute_capability != device.capability:
+            return _fail(
+                "cuda_runtime",
+                "device_identity_mismatch",
+                f"torch device {device.index} and nvidia-smi device {smi.index} disagree on model",
+            )
+        if smi.index != device.index:
+            return _fail(
+                "cuda_runtime",
+                "device_order_mismatch",
+                f"torch device {device.index} is nvidia-smi device {smi.index}; "
+                "set CUDA_DEVICE_ORDER=PCI_BUS_ID",
+            )
+    return None
+
+
 def _probe_cuda(host: HostAccess, st: _State) -> ProbeOutcome:
     result = host.run((sys.executable, "-I", "-c", TORCH_PROBE_SCRIPT), TORCH_PROBE_TIMEOUT_SECONDS)
     if result.timed_out:
@@ -742,6 +791,9 @@ def _probe_cuda(host: HostAccess, st: _State) -> ProbeOutcome:
             "cuda_driver_mismatch",
             f"CUDA {report.cuda_version} needs driver >= {need}, found {st.driver_text}",
         )
+    mismatch = _cross_check_devices(report.devices, st.gpus)
+    if mismatch is not None:
+        return mismatch
     st.torch = report
     return _ok("cuda_runtime", f"torch {report.torch_version}, CUDA {report.cuda_version}")
 

@@ -322,6 +322,7 @@ def part_b_provider(tmp: Path) -> None:
                 {
                     "index": 1,
                     "name": "NVIDIA T400",
+                    "uuid": "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab",
                     "capability": [7, 5],
                     "total_bytes": 512 * 1024 * 1024,
                     "free_bytes": 500 * 1024 * 1024,
@@ -1675,6 +1676,7 @@ def two_device_host(work: str) -> t5.Host:
                 {
                     "index": 1,
                     "name": "NVIDIA T400",
+                    "uuid": "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab",
                     "capability": [7, 5],
                     "total_bytes": 512 * 1024 * 1024,
                     "free_bytes": 500 * 1024 * 1024,
@@ -1814,6 +1816,7 @@ def part_f_lease(tmp: Path) -> None:
                 {
                     "index": 1,
                     "name": "NVIDIA T400",
+                    "uuid": "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab",
                     "capability": [7, 5],
                     "total_bytes": 512 * 1024 * 1024,
                     "free_bytes": 500 * 1024 * 1024,
