@@ -52,6 +52,7 @@ from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E
 from app.component_bindings.component_binding_crud import (  # noqa: E402
     ActorInfo,
     ComponentBindingNotFoundError,
+    ComponentBindingNotPermittedError,
     ComponentBindingVersionConflictError,
     create_component_binding,
     default_component_health_policy,
@@ -268,6 +269,9 @@ def build_component_binding_router(
                 body = _serialize(binding)
         except (ComponentBindingNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        except ComponentBindingNotPermittedError as exc:
+            # FTF-H027-P4c-B2: a boundary refusal, never a health result; the binding is unchanged.
+            raise HTTPException(status_code=403, detail=exc.code) from exc
         return JSONResponse(body, status_code=200)
 
     @router.get(_STATUS_PATH)

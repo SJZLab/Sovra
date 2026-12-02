@@ -1448,8 +1448,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: compute_health, transports: [guarded_fetch], route: guard",
-            "symbol: compute_health, transports: [guarded_fetch], route: boundary",
+            "symbol: _unmapped_health_fetch, transports: [guarded_fetch], route: guard",
+            "symbol: _unmapped_health_fetch, transports: [guarded_fetch], route: boundary",
         ),
         None,
         None,
@@ -1510,7 +1510,11 @@ FAULTS: list[Fault] = [
     ),
     (
         "an unbounded site with no follow-up",
-        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B2 (component bindings)", "follow_up: ''"),
+        lambda t: _mutate(
+            t,
+            "follow_up: FTF-H027-P4c-B2 (unmapped component kind; refused while the boundary is enforced)",
+            "follow_up: ''",
+        ),
         None,
         None,
         None,
@@ -1543,7 +1547,7 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::compute_health\n",
+            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::_unmapped_health_fetch\n",
             "",
             t,
         ),

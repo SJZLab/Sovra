@@ -1377,32 +1377,33 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
         "excluded: local-stack operator readiness probe (P3b local stack)"
     ),
+    ("apps/api/app/component_bindings/component_binding_crud.py", "_unmapped_health_fetch"): (
+        "P4c-B2: a component kind with no boundary surface -- refused while the boundary is "
+        "enforced, the FTF-H006 guard otherwise"
+    ),
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
 SWEEP_EXCLUDED_MODULES: dict[str, str] = {
     "packages/security/outbound_guard.py": "the FTF-H006 transport itself",
     "packages/security/privacy_boundary.py": "the boundary transport itself",
-    "apps/api/app/component_bindings/component_binding_crud.py": (
-        "health checks: P4c-B2 (second PR, named in this one)"
-    ),
     "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_app_token_read_only_secret_integration.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_branch_ref_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_accessible_repository_listing.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/artifacts/hugging_face_artifact_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/artifacts/base_model_revision_digest_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
 }
 
