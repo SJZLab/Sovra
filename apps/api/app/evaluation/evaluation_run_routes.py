@@ -12,7 +12,9 @@ It sits behind `require_role` with the readers of the evaluation-suite GET
 (`EVALUATION_SUITE_READ_ROLES`). All domain work is `app.evaluation.evaluation_run_store`; a
 refusal is `{"detail": code}` with the store's own status, and a missing id, an id of another
 project and an id of another organization are the same 404 `not_found`. There is no write route:
-runs are recorded by the evaluation worker (FTF-0614 owns the job runner).
+runs are recorded by the evaluation worker (FTF-0614 owns the job runner). The caller's role is
+passed to the store, which serves case artifact references (raw output, tool trace; FTF-0614-P1)
+only to `ARTIFACT_READ_ROLES`.
 """
 
 from __future__ import annotations
@@ -73,7 +75,7 @@ def build_evaluation_run_router(
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
                 body = get_evaluation_engine_evidence(
-                    session, tenant_context, project_id, evaluation_run_id
+                    session, tenant_context, project_id, evaluation_run_id, role=ctx.role.value
                 )
         except TenantContextError:
             raise HTTPException(status_code=404, detail="not_found") from None

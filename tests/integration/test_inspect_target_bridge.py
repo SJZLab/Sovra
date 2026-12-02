@@ -423,6 +423,10 @@ def main() -> None:
         approved_settings={},
     )
     statements.clear()
+    # The bridge refuses to start while any connected non-local socket is open (its
+    # OS descriptor scan sees the pool's idle libpq connections): close them first.
+    for engine in (owner_engine, app_engine):
+        engine.dispose()
     result = run_suite_through_runtime(
         adapter,
         case_set,
@@ -513,6 +517,10 @@ def main() -> None:
     tampered = load(org1_id, p1_id, dev_suite)
     object.__setattr__(tampered.cases[0], "declared_inputs", (("tool_name", "create_note"),))
     try:
+        # The bridge refuses to start while any connected non-local socket is open (its
+        # OS descriptor scan sees the pool's idle libpq connections): close them first.
+        for engine in (owner_engine, app_engine):
+            engine.dispose()
         run_suite_through_runtime(
             adapter,
             tampered,

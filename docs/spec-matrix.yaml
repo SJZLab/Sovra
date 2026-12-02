@@ -9659,11 +9659,15 @@ FTF-0702:
   description: AUTO config rule engine
   evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
-    PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
-    hardware profile and token statistics are recorded where the API can read them. Independent L2 review
-    2026-12-01: no blocking finding, FTF-0701 requalified. Stays PROVISIONAL and uncounted until the live
-    path can resolve AUTO (slice FTF-0702-P2 records the three inputs; a real-GPU profile is BLOCKED_EXTERNAL).'
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
+    PR #1126 (merge ae87b741) and slice P2, PR #1149 (merge 16fed647, migration 0047_auto_config_inputs):
+    model facts, token statistics and a hardware profile are recorded where the API reads them, and the
+    live route (create_training_experiment on the real create_app) now resolves AUTO from them and
+    refuses with a typed error when an input is missing, expired, blocked or of another tenant.
+    Independent L2 review 2026-12-02: P2 CERTIFIED, no blocking finding; every buildable clause met.
+    NOT COUNTED: the clause "uses actual hardware" is proven with a typed fixture profile only; a real
+    SUPPORTED profile is written by validate-environment on a GPU host (Owner actions). Stays PROVISIONAL.
   proof_state: L1-PROVEN
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
@@ -9918,14 +9922,18 @@ FTF-0804:
   description: BYOCKubernetesProvider
   evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805. P1 (PR #1161): BYOCKubernetesProvider submit/status/logs/cancel for a CPU job,
-    every submission behind FTF-0805 admit_provisioning, tenant/project scoped by labels; worker entry
-    byoc-kubernetes; namespace must carry both organization and project labels (Control-plane ruling
-    2026-12-01); real kind+Calico proof is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL:
-    the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path).
-    P2 GPU qualification and P3 estimate/cost/reconciliation hooks remain. PROVISIONAL; independent
-    L2 pending.'
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
+    FTF-0803, FTF-0805. P1 (PR #1161, round 2 PR #1166, merge bf814fb4): BYOCKubernetesProvider submit,
+    status, logs and cancel for a CPU job on a real kind and Calico cluster (byoc-kubernetes-integration),
+    every submission behind FTF-0805 admit_provisioning with the full pod label set, namespace bound to
+    organisation and project and re-checked before create, live Job read back against the admitted
+    template, logs redacted and bounded. P1 CERTIFIED 2026-12-02 by an independent L2 reviewer on round
+    2. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on
+    the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
+    qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
+    eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
+    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run.
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -14495,8 +14503,13 @@ FTF-R003:
   description: Integrate Axolotl behind the real training worker
   evidence_hash: ''
   implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
-    FTF-0701, FTF-0707
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
+    FTF-0701, FTF-0707. Slice P1 (PR #1141, merge 69afddc9) CERTIFIED 2026-12-02: compile_axolotl_inputs
+    compiles an approved configuration into inputs the pinned Axolotl 0.21.1 release validates, and
+    refuses plugins, custom code, remote references, telemetry and held-out data. Library-only until
+    slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
+    QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
   proof_state: UNPROVEN
   proving_symbol: ''
   proving_test: ''
@@ -14674,14 +14687,17 @@ FTF-R006:
   description: Integrate internal Argilla review, reviewer identity and immutable export
   evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: 'kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
-    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a/P1b/P2/P3 certified (client, identity scope,
-    review queues, approved immutable export). P4: the Section 77.6 /reviews/{id}/exports routes on
-    create_app() (session identity only, cross-tenant/project 404, typed errors in 05-interface.yaml),
-    migration 0047 binding each export approval to its response''s item and reviewer, read-time
-    source_changed_since_export; real-stack proof tests/integration/test_argilla_review_export_routes.py
-    in argilla-review-export-integration. Parent still open: the queue/response routes and the
-    reviewer UI (see the P4 PR closure table). PROVISIONAL; independent L2 pending.'
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
+    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a, P1b, P2 and P3 certified (client, identity
+    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168, in review):
+    the Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
+    and cross-project 404, typed errors in 05-interface.yaml), migration 0048_review_export_binding
+    (renumbered from 0047 by PR #1170) binding each export approval to the item and reviewer of its
+    response, read-time source_changed_since_export; real-stack proof
+    tests/integration/test_argilla_review_export_routes.py in argilla-review-export-integration. Parent
+    still open: queue and response routes with live callers for reconcile and revocation (slice P5), the
+    reviewer UI and the Section 78.4 lifecycle record. PROVISIONAL.
   proof_state: L1-PROVEN
   proving_symbol: build_review_export_router
   proving_test: tests/tasks/test_ftf_r006_p4.py
