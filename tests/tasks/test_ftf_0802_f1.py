@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1744,6 +1745,635 @@ def part_e() -> None:
         vsc.current_host_id, vsc.current_boot_id = saved
 
 
+# ---------------------------------------------------------------------------------------------
+# K: boundaries and fail-closed branches the mutation gate found unpinned
+# ---------------------------------------------------------------------------------------------
+
+
+class _Clock:
+    """A fake monotonic clock: `values` are returned in turn, the last one repeats."""
+
+    def __init__(self, *values: float) -> None:
+        self.values = list(values)
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > 5:
+            raise RuntimeError("looping")
+
+
+class _Proc:
+    """A trainer that never exits: each wait sets the clock (if told to) and times out."""
+
+    def __init__(self, clock: _Clock, after: Any = None, pid: int = FAKE_PID) -> None:
+        self.clock, self.after, self.pid = clock, after, pid
+        self.waits: list[float | None] = []
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if len(self.waits) > 3:
+            raise RuntimeError("looping")
+        if self.after is not None:
+            self.clock.values = [self.after(self.clock.values[0], timeout)]
+        raise subprocess.TimeoutExpired("trainer", timeout or 0.0)
+
+
+def _supervised(clock: _Clock, proc: _Proc, hook: Any, seconds: float, started: float) -> Any:
+    saved = sup.time
+    sup.time = cast(Any, clock)
+    token = sup.RUN_HEARTBEAT.set(hook)
+    try:
+        return sup._wait(cast(Any, proc), seconds, started)
+    except Exception as exc:  # noqa: BLE001 - the exception is the assertion
+        return exc
+    finally:
+        sup.RUN_HEARTBEAT.reset(token)
+        sup.time = saved
+
+
+def _load_guard() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"guard_k_{uuid.uuid4().hex}", GUARD)
+    assert spec is not None and spec.loader is not None
+    module: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _guard_stubs(g: Any, *, pdeath: bool, go: bytes | None) -> tuple[Any, list[Any], Any]:
+    """Stub the guard's process-wide effects; returns (popen calls, status read end)."""
+    popened: list[Any] = []
+    handlers: list[Any] = []
+    g.signal = SimpleNamespace(
+        SIGTERM=signal.SIGTERM,
+        SIGKILL=signal.SIGKILL,
+        SIGSTOP=signal.SIGSTOP,
+        SIG_IGN=signal.SIG_IGN,
+        SIG_DFL=signal.SIG_DFL,
+        signal=lambda *args: handlers.append(args),
+    )
+    g._set_parent_death_signal = lambda: pdeath
+
+    class _Child:
+        def __init__(self, argv: Any, **kwargs: Any) -> None:
+            popened.append((list(argv), kwargs))
+
+        def wait(self) -> int:
+            return 0
+
+    g.subprocess = SimpleNamespace(Popen=_Child)
+    status_r, status_w = os.pipe()
+    go_r, go_w = os.pipe()
+    if go is not None:
+        os.write(go_w, go)
+    os.close(go_w)
+    return popened, [status_r, status_w, go_r], handlers
+
+
+def _read_all(fd: int) -> bytes:
+    os.set_blocking(fd, False)
+    try:
+        return os.read(fd, 64)
+    except BlockingIOError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def part_k() -> None:
+    # --- supervisor _wait: the boundaries are inclusive ---------------------------------------
+    beats: list[float] = []
+
+    def beat() -> bool:
+        beats.append(1.0)
+        return True
+
+    clock = _Clock(100.0)
+    proc = _Proc(clock)
+    got = _supervised(clock, proc, (beat, 10.0, lambda: 100.0), 1000.0, 100.0)
+    check(
+        "K1",
+        "a lease deadline already reached on entry is lease_lost before any wait or beat",
+        code(got) == "lease_lost" and proc.waits == [] and beats == [],
+    )
+    clock = _Clock(100.0)
+    proc = _Proc(clock, after=lambda now, timeout: now + timeout)
+    got = _supervised(clock, proc, (beat, 10.0, lambda: 10_000.0), 1.0, 100.0)
+    check(
+        "K1",
+        "a wait that ends exactly at the wall-clock budget is the budget's timeout (no beat)",
+        isinstance(got, subprocess.TimeoutExpired) and proc.waits == [1.0] and beats == [],
+    )
+    clock = _Clock(100.0)
+    proc = _Proc(clock, after=lambda now, timeout: 110.0)
+    got = _supervised(clock, proc, (beat, 10.0, lambda: 110.0), 1000.0, 100.0)
+    check(
+        "K1",
+        "a wait that ends exactly at the lease deadline is lease_lost without another beat",
+        code(got) == "lease_lost" and proc.waits == [5.0] and beats == [],
+    )
+
+    # --- supervisor _guard_ready: no read once the window has closed ---------------------------
+    status_r, status_w = os.pipe()
+    os.write(status_w, b"ready")
+    saved_time = sup.time
+    sup.time = cast(Any, _Clock(0.0, sup.GUARD_READY_SECONDS))
+    try:
+        ready = sup._guard_ready(status_r)
+    finally:
+        sup.time = saved_time
+        os.close(status_r)
+        os.close(status_w)
+    check("K2", "the guard's ready is not read once its window has closed", ready is False)
+
+    # --- supervisor _start_guarded: an unreadable identity starts nothing ----------------------
+    recorded: list[Any] = []
+    go_r, go_w = os.pipe()
+    supm: Any = sup
+    saved = (supm._guard_ready, supm.identity_of)
+    supm._guard_ready = lambda status: True
+    supm.identity_of = no_identity
+    token = sup.RUN_TRAINER_RECORD.set(recorded.append)
+    try:
+        try:
+            sup._start_guarded(cast(Any, SimpleNamespace(pid=FAKE_PID)), -1, go_w)
+            started: Any = None
+        except sup.AxolotlRunError as exc:
+            started = exc
+    finally:
+        sup.RUN_TRAINER_RECORD.reset(token)
+        supm._guard_ready, supm.identity_of = saved
+        os.close(go_w)
+    check(
+        "K3",
+        "an unreadable trainer identity is trainer_identity_unrecorded: nothing recorded, no go",
+        code(started) == "trainer_identity_unrecorded"
+        and recorded == []
+        and _read_all(go_r) == b"",
+    )
+
+    # --- the guard script: usage, no guard, the go byte ----------------------------------------
+    for label, argv_of, pdeath, go, expect, popen in (
+        (
+            "exactly one trainer argument, no parent-death signal",
+            lambda s, g: [s, g, "1", "--", "t"],
+            False,
+            None,
+            70,
+            [],
+        ),
+        ("no `--` separator", lambda s, g: [s, g, "1", "x", "t"], True, b"g", 64, []),
+        ("four arguments", lambda s, g: [s, g, "1", "--"], True, b"g", 64, []),
+        ("an empty go pipe", lambda s, g: [s, g, "1", "--", "t"], True, None, 0, []),
+        ("a go byte that is not `g`", lambda s, g: [s, g, "1", "--", "t"], True, b"x", 0, []),
+        ("the go byte", lambda s, g: [s, g, "1", "--", "t", "a"], True, b"g", 0, [["t", "a"]]),
+    ):
+        g = _load_guard()
+        popened, fds, _handlers = _guard_stubs(g, pdeath=pdeath, go=go)
+        status_r, status_w, go_r2 = fds
+        try:
+            rc = g.main(argv_of(str(status_w), str(go_r2)))
+        finally:
+            for fd in (status_w, go_r2):
+                with contextlib_suppress():
+                    os.close(fd)
+        said = _read_all(status_r)
+        check(
+            "K4",
+            f"the guard with {label}: exit {expect}, trainer started {popen}",
+            rc == expect
+            and [argv for argv, _ in popened] == popen
+            and (said == b"noguard" if expect == 70 else True),
+        )
+
+    # --- the guard's group stop: the grace bound and the reap pacing ---------------------------
+    for label, grace, reaped, sleeps, waits in (
+        ("a zero grace", 0.0, [], [], 0),
+        ("a child still running, then none", 10.0, [(0, 0)], [0.05], 2),
+        ("a child reaped, then none", 10.0, [(4321, 0)], [], 2),
+    ):
+        g = _load_guard()
+        _guard_stubs(g, pdeath=True, go=None)
+        killed: list[Any] = []
+        calls: list[int] = []
+        script = list(reaped)
+
+        def waitpid(pid: int, options: int, calls: Any = calls, script: Any = script) -> Any:
+            calls.append(pid)
+            if not script:
+                raise ChildProcessError
+            return script.pop(0)
+
+        def _exit(status: int) -> None:
+            raise SystemExit(status)
+
+        clock = _Clock(50.0)
+        g.time = clock
+        g.os = SimpleNamespace(
+            killpg=lambda pgid, sig, killed=killed: killed.append((pgid, sig)),
+            waitpid=waitpid,
+            WNOHANG=os.WNOHANG,
+            _exit=_exit,
+        )
+        try:
+            g._stop_group(grace)
+            ended: Any = None
+        except SystemExit as exc:
+            ended = exc.code
+        check(
+            "K5",
+            f"the guard's group stop with {label}: TERM, paced reap ({sleeps}), KILL, exit 1",
+            ended == 1
+            and killed == [(0, signal.SIGTERM), (0, signal.SIGKILL)]
+            and clock.sleeps == sleeps
+            and len(calls) == waits,
+        )
+
+    # --- process identity: whitespace, empty, the stat shape, the kill bound -------------------
+    saved_read = pi._read
+    try:
+        for label, machine, boot, host_expect, boot_expect in (
+            ("padded ids", "  abc  \n", "  b00t  \n", hashlib_sha256("abc"), "b00t"),
+            ("blank ids", "  \n", " \n", None, None),
+            ("unreadable ids", None, None, None, None),
+        ):
+            files = {pi.MACHINE_ID_PATH: machine, pi.BOOT_ID_PATH: boot}
+            pim_read: Any = pi
+            pim_read._read = lambda path, files=files: files.get(path)
+            check(
+                "K6",
+                f"host and boot id of {label}",
+                pi.current_host_id() == host_expect and pi.current_boot_id() == boot_expect,
+            )
+    finally:
+        pi._read = saved_read
+    with tempfile.TemporaryDirectory() as procdir:
+        tail20 = ["S", "1", "777"] + ["0"] * 16 + ["4242"]
+        lines = {
+            901: "901 (x) " + " ".join(tail20),
+            902: ") " + " ".join(tail20),
+            903: "903 (x) " + " ".join(tail20[:19]),
+        }
+        for pid, line in lines.items():
+            os.makedirs(f"{procdir}/{pid}")
+            Path(f"{procdir}/{pid}/stat").write_text(line, encoding="ascii")
+        check(
+            "K6",
+            "read_stat: exactly 20 fields after the command parse; no command or 19 fields do not",
+            pi.read_stat(901, proc=procdir)
+            == pi.ProcStat(pid=901, state="S", pgrp=777, start_ticks=4242)
+            and pi.read_stat(902, proc=procdir) is None
+            and pi.read_stat(903, proc=procdir) is None,
+        )
+    pim: Any = pi
+    saved_pi = (pim.signal_members, pim.members)
+    signalled: list[int] = []
+    pim.signal_members = lambda identity, sig, proc="": note(signalled, sig, True)
+    pim.members = lambda identity, proc="": [
+        pi.ProcStat(pid=FAKE_PID, state="S", pgrp=FAKE_PID, start_ticks=100)
+    ]
+    clock = _Clock(7.0)
+    try:
+        verdict = pi.kill_group_and_verify(
+            ident(),
+            grace_seconds=0,
+            host_id=lambda: HOST,
+            boot_id=lambda: BOOT,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+    except RuntimeError:
+        verdict = "looped"
+    finally:
+        pim.signal_members, pim.members = saved_pi
+    check(
+        "K7",
+        "a group still alive when the grace (0) is reached is unverified after TERM then KILL, no wait",
+        verdict == pi.UNVERIFIED
+        and signalled == [signal.SIGTERM, signal.SIGKILL]
+        and clock.sleeps == [],
+    )
+
+    # --- the local provider: padded nvidia-smi, verdict and holder exactness, unknown state ----
+    padded = f"  {DEVICE}  \n"
+    for label, host, kill, store, want in (
+        (
+            "the device listed with padding",
+            Host(gpus=padded, apps=f" {OTHER_DEVICE} , 7\n"),
+            None,
+            Store(),
+            ("TERMINATED", None),
+        ),
+        (
+            "a compute process listed with padding",
+            Host(apps=f"  {DEVICE}  , 7\n"),
+            None,
+            Store(),
+            ("BLOCKED", "device_still_in_use"),
+        ),
+        (
+            "a verdict that only differs in case",
+            Host(),
+            lambda i: "ANOTHER_HOST",
+            Store(),
+            ("BLOCKED", "trainer_unverified"),
+        ),
+        (
+            "a mixed-case stored holder",
+            Host(),
+            None,
+            Store(holder="Holder-1"),
+            ("TERMINATED", None),
+        ),
+    ):
+        p = provider(store, host, Facts(trainers=[ident()]), kill)
+        got = term(p, holder=store.holder)
+        check("K8", f"local terminate with {label} -> {want}", outcome(got) == want)
+    unknown = Store(state="RELEASED")
+    got = term(provider(unknown, Host(), None))
+    check(
+        "K8",
+        "a stored state that only looks like released (case) is verified first, never released",
+        outcome(got) == ("BLOCKED", "trainer_store_not_configured") and unknown.released == [],
+    )
+
+    # --- BYOC: no store, and the bound release's refusals --------------------------------------
+    import workers.training.byoc_kubernetes_provider as bkp
+
+    byoc: Any = bkp.BYOCKubernetesProvider.__new__(bkp.BYOCKubernetesProvider)
+    byoc._job_leases = None
+    got = byoc._epoch_refusal(uuid.uuid4(), 3)
+    check(
+        "K9",
+        "a BYOC terminate with no lease store is BLOCKED lease_store_not_configured",
+        (got.status, got.code) == ("BLOCKED", "lease_store_not_configured"),
+    )
+    held = SimpleNamespace(lease_record_id=str(uuid.uuid4()), holder_ref="h", fencing_epoch=3)
+    for label, refusal, cause, fenced in (
+        (
+            "stale_epoch after the fence found it superseded",
+            "stale_epoch",
+            "lease_not_active",
+            True,
+        ),
+        (
+            "lease_holder_mismatch after the fence",
+            "lease_holder_mismatch",
+            "lease_not_active",
+            True,
+        ),
+        ("stale_epoch with any other cause", "stale_epoch", "image_not_allowed", False),
+        ("another refusal after the fence", "lease_not_found", "lease_not_active", False),
+    ):
+
+        class _Leases:
+            def release(self, *args: Any, refusal: str = refusal, **kwargs: Any) -> Any:
+                raise lnp.LeaseStoreRefused(refusal)
+
+        byoc._job_leases = _Leases()
+        result = SimpleNamespace(status="BLOCKED", code=cause)
+        got = byoc._release_after(result, held)
+        check(
+            "K9",
+            f"BYOC release refused {label}: {'the fence cause stands' if fenced else 'lease_store_unavailable'}",
+            got is result
+            if fenced
+            else (got.status, got.code) == ("BLOCKED", "lease_store_unavailable"),
+        )
+
+    # --- the CLI's epoch parser and the trainer-facts factory ----------------------------------
+    import argparse
+
+    for text, parsed_epoch in (
+        ("1", 1),
+        ("1000000000000000000", 10**18),
+        (str(vt.MAX_FENCING_EPOCH), vt.MAX_FENCING_EPOCH),
+        (str(vt.MAX_FENCING_EPOCH + 1), None),
+        ("0", None),
+        ("+5", None),
+        ("-5", None),
+        (" 5", None),
+        ("５", None),
+        ("00000000000000000001", None),
+    ):
+        try:
+            value: Any = cli._positive_epoch(text)
+        except argparse.ArgumentTypeError:
+            value = None
+        check("K10", f"--fencing-epoch {text!r} -> {parsed_epoch}", value == parsed_epoch)
+    from workers.training import heartbeat_binding as hb
+
+    asked: list[Any] = []
+    facts_cls: Any = hb.SqlTrainerFacts
+    saved_from = facts_cls.from_environment
+    facts_cls.from_environment = classmethod(
+        lambda cls, env, org, *, request_id: note(asked, (env, org, request_id), "FACTS")
+    )
+    try:
+        none = cli._sql_trainer_facts({}, uuid.UUID(ORG))
+        env = {"SOVRA_DATABASE_URL": "postgresql+psycopg://h/db"}
+        made = cli._sql_trainer_facts(env, uuid.UUID(ORG))
+    finally:
+        facts_cls.from_environment = saved_from
+    check(
+        "K11",
+        "trainer facts: none without a database; else built for this organization, a fresh request id",
+        none is None
+        and made == "FACTS"
+        and len(asked) == 1
+        and asked[0][0] is env
+        and asked[0][1] == uuid.UUID(ORG)
+        and re.fullmatch(r"trainer-facts-[0-9a-f-]{36}", asked[0][2]) is not None,
+    )
+    part_kb(hb)
+
+
+def part_kb(hb: Any) -> None:
+    """SqlTrainerFacts without a database: scoping, mapping, refusals, construction."""
+    import contextlib
+
+    from app.compute.device_lease_store import DeviceLeaseActor
+    from app.compute.lease_heartbeat_store import HeartbeatSettings
+    from app.compute.lease_trainer_store import LeaseTrainerError, RecordedTrainer
+
+    org = uuid.UUID(ORG)
+    scoped: list[Any] = []
+    calls: list[Any] = []
+
+    @contextlib.contextmanager
+    def session_for(factory: Any, context: Any) -> Any:
+        scoped.append((factory, context))
+        yield "SESSION"
+
+    names = (
+        "tenant_scoped_session_for",
+        "trainers_for",
+        "lease_reap_due",
+        "record_trainer",
+        "create_engine",
+        "install_tenant_pool_reset_guard",
+        "sessionmaker",
+    )
+    saved = {n: getattr(hb, n) for n in names}
+    settings = HeartbeatSettings(10, 30)
+    try:
+        hb.tenant_scoped_session_for = session_for
+        facts = hb.SqlTrainerFacts("FACTORY", org, settings=settings, request_id="req-t")
+        check(
+            "K12",
+            "trainer facts keep the organization, the settings and the worker actor",
+            facts._context.organization_id == org
+            and facts._settings is settings
+            and facts._actor == DeviceLeaseActor("worker", "training-worker", "req-t"),
+        )
+        lease = uuid.UUID(LEASE)
+        hb.trainers_for = lambda s, c, lid: note(
+            calls,
+            ("trainers", s, c, lid),
+            [
+                RecordedTrainer(
+                    lease_id=LEASE,
+                    host_id=HOST,
+                    boot_id=BOOT,
+                    pgid=300,
+                    leader_pid=300,
+                    leader_start_ticks=9,
+                )
+            ],
+        )
+        found = facts.trainers(lease)
+        check(
+            "K12",
+            "trainers: one tenant-scoped read, each record mapped to its identity",
+            found
+            == [
+                pi.TrainerIdentity(
+                    host_id=HOST, boot_id=BOOT, pgid=300, leader_pid=300, leader_start_ticks=9
+                )
+            ]
+            and calls[-1] == ("trainers", "SESSION", facts._context, lease)
+            and scoped[-1] == ("FACTORY", facts._context),
+        )
+        for answer in (True, False):
+            hb.lease_reap_due = lambda s, c, lid, *, settings, a=answer: note(
+                calls, ("due", s, c, lid, settings), a
+            )
+            check(
+                "K12",
+                f"reap_due returns the store's answer ({answer}) with the server settings",
+                facts.reap_due(lease) is answer
+                and calls[-1] == ("due", "SESSION", facts._context, lease, settings),
+            )
+        written: list[Any] = []
+        hb.record_trainer = lambda s, c, lid, **kw: written.append((s, c, lid, kw))
+        record = facts.recorder(lease, holder_ref="holder-1", fencing_epoch=7)
+        out = record(ident())
+        check(
+            "K12",
+            "the recorder writes the identity at this holder and epoch as the worker",
+            out is None
+            and written
+            == [
+                (
+                    "SESSION",
+                    facts._context,
+                    lease,
+                    {
+                        "holder_ref": "holder-1",
+                        "fencing_epoch": 7,
+                        "identity": ident(),
+                        "actor": facts._actor,
+                    },
+                )
+            ],
+        )
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise LeaseTrainerError("stale_epoch")
+
+        hb.record_trainer = refuse
+        try:
+            record(ident())
+            refused: Any = None
+        except Exception as exc:  # noqa: BLE001 - the exception is the assertion
+            refused = exc
+        check(
+            "K12",
+            "a store refusal is HeartbeatRefused with its code (the trainer never starts)",
+            isinstance(refused, wh.HeartbeatRefused) and refused.code == "stale_epoch",
+        )
+        built: list[Any] = []
+        hb.create_engine = lambda url, **kw: note(built, ("engine", url, kw), "ENGINE")
+        hb.install_tenant_pool_reset_guard = lambda engine: built.append(("guard", engine))
+        hb.sessionmaker = lambda **kw: note(built, ("maker", kw), "MAKER")
+        for env, expect in (
+            ({}, "SOVRA_DATABASE_URL is not set"),
+            ({"SOVRA_DATABASE_URL": ""}, "SOVRA_DATABASE_URL is not set"),
+            (
+                {"SOVRA_DATABASE_URL": "u", "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "x"},
+                "invalid_heartbeat_settings",
+            ),
+        ):
+            try:
+                hb.SqlTrainerFacts.from_environment(env, org, request_id="req-e")
+                message: Any = None
+            except ValueError as exc:
+                message = str(exc)
+            check(
+                "K13",
+                f"from_environment refuses {sorted(env)}: {expect}",
+                message == expect and built == [],
+            )
+        made = hb.SqlTrainerFacts.from_environment(
+            {
+                "SOVRA_DATABASE_URL": "postgresql+psycopg://h/db",
+                "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "10",
+                "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "30",
+            },
+            org,
+            request_id="req-e",
+        )
+        check(
+            "K13",
+            "from_environment builds one bounded engine with the pool guard, this organization and request id",
+            built
+            == [
+                ("engine", "postgresql+psycopg://h/db", {"connect_args": hb.STORE_CONNECT_ARGS}),
+                ("guard", "ENGINE"),
+                ("maker", {"bind": "ENGINE"}),
+            ]
+            and made._session_factory == "MAKER"
+            and made._context.organization_id == org
+            and made._settings == settings
+            and made._actor.request_id == "req-e",
+        )
+    finally:
+        for n, v in saved.items():
+            setattr(hb, n, v)
+
+
+def note(into: list[Any], item: Any, result: Any) -> Any:
+    into.append(item)
+    return result
+
+
+def hashlib_sha256(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def contextlib_suppress() -> Any:
+    import contextlib
+
+    return contextlib.suppress(OSError)
+
+
 def main() -> int:
     part_p()
     part_g()
@@ -1753,6 +2383,7 @@ def main() -> int:
     part_s()
     part_m()
     part_e()
+    part_k()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:

@@ -41,7 +41,7 @@ Create Date: 2026-12-02
 
 from __future__ import annotations
 
-import importlib.util
+import importlib.machinery
 from pathlib import Path
 from types import ModuleType
 
@@ -70,11 +70,12 @@ def _raise(code: str) -> str:
 
 
 def _previous() -> ModuleType:
-    path = Path(__file__).with_name("0057_unbeaten_lease_claims.py")
-    spec = importlib.util.spec_from_file_location("_sovra_0057", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    loader = importlib.machinery.SourceFileLoader(
+        "_sovra_0057", str(Path(__file__).with_name("0057_unbeaten_lease_claims.py"))
+    )
+    module = ModuleType(loader.name)
+    module.__file__ = loader.path
+    loader.exec_module(module)
     return module
 
 
