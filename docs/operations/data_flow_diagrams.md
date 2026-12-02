@@ -145,6 +145,8 @@ the declared boundary through a documented path. The test computes this statemen
 (`strict_privacy_blockers`). It holds only when every one of these is true:
 
 - the profile is `zero_egress` or `air_gapped`;
+- `SOVRA_PRIVATE_BOUNDARY` names the manifest, so every `boundary_or_guard` call site takes the
+  boundary (without it they run on the guard alone);
 - the map is written for this exact manifest (digest);
 - every declared endpoint is documented, and no undeclared one is;
 - every outbound call site in the code is documented;
@@ -161,6 +163,7 @@ the claim. The test shows this both ways:
   - an external gateway, identity provider or database in the settings;
   - an undeclared or public judge endpoint;
   - a relaxed profile;
+  - `SOVRA_PRIVATE_BOUNDARY` not set;
   - a judge call site routed off the boundary;
   - a new unguarded call site;
   - a judge flow documented as leaving the deployment.
@@ -175,8 +178,9 @@ through the boundary. They fall into four groups:
   guard. They are still outbound, and they are not refused under `zero_egress`; that refusal is
   still open as ruling (c) of FTF-H027-P4c-1.
 - **The local-stack readiness check.** It opens raw TCP connections to the stack's own services.
-- **One unwired path.** The MLflow client is `library-only`, but it is counted anyway, so it cannot
-  become live unnoticed.
+
+Two of the blockers are `library-only` today: the MLflow client and the REST trace source. They
+are counted anyway, so neither can become live unnoticed.
 
 ## 5. Limits
 
@@ -189,8 +193,22 @@ These are the limits of this map. They are not claims about the product.
 
   It does not prove that a route group's `flows` list is complete. The import closure of a group
   over-approximates what it calls, so the list is a reviewed reading, not a derived set.
-- **Inventory scope.** The call-site inventory covers HTTP, raw sockets and SQLAlchemy engines in
-  `apps/api/app`, `workers` and `packages`. It does not cover these:
+- **Inventory scope.** The call-site inventory recognises exactly these transports in
+  `apps/api/app`, `workers` and `packages`:
+  - the FTF-H006 guard;
+  - the private-boundary entry points;
+  - the LiteLLM gateway transport;
+  - `urllib.request.urlopen`, `socket.create_connection` and `sqlalchemy.create_engine`.
+
+  It recognises them under any import spelling, including aliased, lazy, dotted and re-exported
+  names. Other network libraries are not recognised: httpx, requests, aiohttp, boto3,
+  `http.client` used directly, `socket.socket().connect` and async engines. No production module
+  uses them today. A new one would need adding to the test before it could be documented.
+  Route groups mounted other than by `include_router(build_*_router(...))` in
+  `apps/api/app/main.py` are caught by the real-app check, which walks `APIRoute`s. Starlette
+  `add_route` and websocket routes are not walked; none exist today.
+
+  The inventory also does not cover these:
   - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The `kubectl`
     binary is covered separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
@@ -200,10 +218,20 @@ These are the limits of this map. They are not claims about the product.
 - **Temporal.** No production module imports `temporalio` yet. F21 is the declared history path. It
   has no caller in code until the workflow tasks land, and the test fails when one appears without
   a map entry.
-- **Deployment settings.** The committed verdict is computed with no deployment settings, because
-  the repository commits none for the product API. The same function checks an operator's settings:
-  the gateway, identity-provider, object-store and database URLs must each be an endpoint their
-  surface declares.
+- **Deployment settings.** The committed verdict is computed with one setting:
+  `SOVRA_PRIVATE_BOUNDARY` names the committed manifest, as the CI jobs set it (FTF-H027-P4
+  ruling 4). The repository commits no other setting for the product API. The same function checks
+  an operator's settings: the gateway, identity-provider, object-store and database URLs must each
+  be an endpoint their surface declares. `SOVRA_STORAGE_S3_HOST`, `SOVRA_OBJECT_STORE_ENDPOINT` and
+  the OpenBao address are read by the code but not checked this way. The OpenBao lookup is already a
+  blocker.
+- **What the gateway does upstream.** An internal LiteLLM gateway that forwards to an external
+  provider is invisible to this map: the map sees only the call to the gateway. Route attestation
+  (C-MOD-02, still `library-only`) and the FTF-0909 report are the controls for that.
+- **Trust boundary of an unbounded flow.** A flow with a surface takes its surface's crossing and
+  trust boundary. A flow without a surface is TB5 exactly when one of its call sites, or a module it
+  imports, sets a module-level `*DEFAULT*` destination to a public host (GitHub, Hugging Face). Any
+  other surface-less flow's trust boundary is a reviewed reading.
 - **What is not proven.** "Strict privacy claim" here means only what section 4 computes. It is not
   a measurement of egress, which is the FTF-0909 zero-egress report's job. A blocked claim says no
   more than that the listed paths exist. A claim that holds does not show that no data can ever
@@ -221,6 +249,9 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
   entry point with no flow says why in `local`.
 - `call_sites` is exactly the derived inventory, with transports, route, surface and wiring as
   computed.
+- A flow on a surface takes that surface's `crosses` and `trust_boundary`. Only the telemetry
+  surface carries `telemetry_only`. A surface-less flow is TB5 exactly when a call site feeding it
+  defaults to a public host.
 - `strict_privacy` is exactly what the test computes.
 
 ```yaml data-flow-map

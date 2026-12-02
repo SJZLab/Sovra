@@ -155,6 +155,9 @@ ROUTE_SETTINGS: Mapping[str, str] = {
     "SOVRA_EVALUATION_S3_ENDPOINT": "data",
     "SOVRA_DATABASE_URL": "data",
 }
+# The deployed profile's settings: the private boundary names the committed manifest, as the
+# CI jobs set it (FTF-H027-P4 ruling 4). The repository commits no other setting for the API.
+DEPLOYED_ENV: Mapping[str, str] = {pb.BOUNDARY_ENV_VAR: "infra/policies/private_data_plane.yaml"}
 TOP_KEYS = {
     "version",
     "written_against",
@@ -261,7 +264,35 @@ def _surface_literal(call: ast.Call, constants: Mapping[str, object]) -> str | N
     return None
 
 
+TRANSPORT_FULL: Mapping[str, str] = {
+    f"{src}.{name}": name for name, src in TRANSPORT_SOURCES.items()
+}
+
+
+def _resolver(files: Files) -> Callable[[str | None], str | None]:
+    """Maps a fully qualified name to the transport it is, following re-exports (a name another
+    repository module imported and so offers under its own path), or None."""
+    index = _module_index(files)
+    trees = _trees(files)
+    maps = {module_name(rel): _import_maps(tree)[0] for rel, tree in trees.items()}
+
+    def resolve(qualified: str | None, depth: int = 0) -> str | None:
+        while qualified is not None and depth < 8:
+            if qualified in TRANSPORT_FULL:
+                return TRANSPORT_FULL[qualified]
+            module, _, attr = qualified.rpartition(".")
+            if module not in index or attr not in maps.get(module, {}):
+                return None
+            qualified, depth = maps[module][attr], depth + 1
+        return None
+
+    return resolve
+
+
 def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
+    """Every top-level definition that references a transport, by any spelling the imports
+    allow: a plain, aliased, lazy or dotted import, or a name another module re-exports."""
+    resolve = _resolver(files)
     sites: dict[tuple[str, str], CallSite] = {}
     for rel, tree in _trees(files).items():
         me = module_name(rel)
@@ -276,32 +307,40 @@ def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
                 and isinstance(n.value, ast.Constant)
             ):
                 constants[n.targets[0].id] = n.value.value
+
+        def transport_of(
+            node: ast.AST,
+            names: Mapping[str, str] = names,
+            modules: Mapping[str, str] = modules,
+            own: set[str] = own,
+            me: str = me,
+        ) -> str | None:
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                return None
+            if not isinstance(node, ast.Name | ast.Attribute):
+                return None
+            qualified = _qualified(node, names, modules)
+            if qualified is None and isinstance(node, ast.Name) and node.id in own:
+                qualified = f"{me}.{node.id}"
+            return resolve(qualified)
+
         for top in tree.body:
             symbol = getattr(top, "name", None) or "<module>"
             for node in ast.walk(top):
-                name: str | None = None
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                    name = node.id
-                elif isinstance(node, ast.Attribute):
-                    name = node.attr
-                if name is None or name not in TRANSPORT_SOURCES or name == symbol:
+                name = transport_of(node)
+                if name is None or (name == symbol and me == TRANSPORT_SOURCES[name]):
                     continue
-                expected = f"{TRANSPORT_SOURCES[name]}.{name}"
-                hit = _qualified(node, names, modules) == expected or (
-                    isinstance(node, ast.Name) and me == TRANSPORT_SOURCES[name] and name in own
-                )
-                if not hit:
-                    continue
-                site = sites.setdefault((me, symbol), CallSite())
-                site.transports.add(name)
+                sites.setdefault((me, symbol), CallSite()).transports.add(name)
+            if (me, symbol) not in sites:
+                continue
             for node in ast.walk(top):
                 if isinstance(node, ast.Call):
-                    callee = node.func.id if isinstance(node.func, ast.Name) else None
-                    if callee in BOUNDARY_TRANSPORTS and (me, symbol) in sites:
+                    callee = transport_of(node.func)
+                    if callee in BOUNDARY_TRANSPORTS:
                         literal = _surface_literal(node, constants)
                         if literal is not None:
                             sites[(me, symbol)].surfaces.add(literal)
-                    if callee in GATEWAY_TRANSPORTS and (me, symbol) in sites:
+                    if callee in GATEWAY_TRANSPORTS:
                         sites[(me, symbol)].surfaces.add("gateway")
     return sites
 
@@ -485,6 +524,11 @@ def mounted_endpoint_modules() -> set[str]:
     return found
 
 
+def mounted_mismatch(group_modules: set[str], mounted: set[str]) -> tuple[list[str], list[str]]:
+    """(modules with a mounted route but no mapped group, mapped groups with no mounted route)."""
+    return sorted(mounted - group_modules), sorted(group_modules - mounted)
+
+
 # -- the page ------------------------------------------------------------------------------------
 
 
@@ -564,6 +608,9 @@ def strict_privacy_blockers(
             blockers.add(f"undocumented_call_site:{key[0]}::{key[1]}")
         if derive_route(key[0], site.transports) in UNBOUNDED_ROUTES:
             blockers.add(f"outside_boundary:{key[0]}::{key[1]}")
+    if not env.get(pb.BOUNDARY_ENV_VAR):
+        # Without it every boundary_or_guard site runs on the guard alone (risk R15).
+        blockers.add("boundary_not_enforced")
     for setting, surface in ROUTE_SETTINGS.items():
         url = env.get(setting)
         if not url:
@@ -602,17 +649,63 @@ class Derived:
     reached: set[str]
     cluster_clients: set[str]
     temporal_clients: set[str]
+    public_sites: set[tuple[str, str]]
+
+
+PUBLIC_DEFAULT = re.compile(r"^(?:https://)?(?:[a-z0-9-]+\.)+(?:com|co|io|org|ai|net)/?$")
+PRIVATE_NAME = re.compile(r"\.(?:internal|local)(?:/|:|$)|example\.(?:com|org|net)")
+
+
+def derive_public_sites(
+    files: Files, sites: Mapping[tuple[str, str], CallSite]
+) -> set[tuple[str, str]]:
+    """The unbounded call sites whose module, or a module it imports, sets a module-level
+    `*DEFAULT*` destination to a public host: their traffic leaves the deployment (TB5)."""
+    index = _module_index(files)
+    trees = _trees(files)
+    graph = {module_name(rel): _imports(rel, tree, index) for rel, tree in trees.items()}
+    public: set[str] = set()
+    for rel, tree in trees.items():
+        for n in tree.body:
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and "DEFAULT" in n.targets[0].id
+                and isinstance(n.value, ast.Constant)
+                and isinstance(n.value.value, str)
+                and PUBLIC_DEFAULT.match(n.value.value)
+                and not PRIVATE_NAME.search(n.value.value)
+            ):
+                public.add(module_name(rel))
+    out: set[tuple[str, str]] = set()
+    for key, site in sites.items():
+        if derive_route(key[0], site.transports) not in UNBOUNDED_ROUTES:
+            continue
+        seen: set[str] = set()
+        stack = [key[0]]
+        while stack:
+            m = stack.pop()
+            if m in seen:
+                continue
+            seen.add(m)
+            stack.extend(graph.get(m, ()))
+        if seen & public:
+            out.add(key)
+    return out
 
 
 def derive(files: Files) -> Derived:
+    sites = derive_call_sites(files)
     return Derived(
         files=files,
-        call_sites=derive_call_sites(files),
+        call_sites=sites,
         route_groups=derive_route_groups(files),
         entry_points=derive_entry_points(files),
         reached=derive_reached(files),
         cluster_clients=derive_cluster_clients(files),
         temporal_clients=derive_temporal_clients(files),
+        public_sites=derive_public_sites(files, sites),
     )
 
 
@@ -700,6 +793,21 @@ def check_document(
             f.get("surface") is None or f.get("surface") in pb.BOUNDARY_SURFACES,
             f"{fid}: surface",
         )
+        surface = f.get("surface")
+        if surface in pb.BOUNDARY_SURFACES and isinstance(surfaces.get(surface), Mapping):
+            own = surfaces[surface]
+            check(
+                "M04",
+                (f.get("crosses"), f.get("trust_boundary"))
+                == (own.get("crosses"), own.get("trust_boundary")),
+                f"{fid}: crosses and trust_boundary must be its surface's",
+            )
+        else:
+            check(
+                "M04",
+                f.get("crosses") != "telemetry_only",
+                f"{fid}: only the telemetry surface carries telemetry_only",
+            )
     for cat in CATEGORIES:
         check(
             "M04",
@@ -807,6 +915,33 @@ def check_document(
                 f"{label}: an unbounded site names its follow-up",
             )
 
+    # M13 -- a site whose code defaults to a public host leaves the deployment (TB5), and a
+    # surface-less flow says TB5 only when such a site feeds it.
+    tb5_fed: set[str] = set()
+    for key in d.public_sites:
+        c = documented_sites.get(key)
+        if c is None:
+            continue
+        for fid in c.get("flow") if isinstance(c.get("flow"), list) else [c.get("flow")]:
+            f = flows.get(str(fid))
+            tb5_fed.add(str(fid))
+            check(
+                "M13",
+                isinstance(f, Mapping) and f.get("trust_boundary") == OUTSIDE_DEPLOYMENT,
+                f"{key[0]}::{key[1]} defaults to a public host; flow {fid} must be {OUTSIDE_DEPLOYMENT}",
+            )
+    for fid, f in flows.items():
+        if (
+            isinstance(f, Mapping)
+            and f.get("surface") is None
+            and f.get("trust_boundary") == OUTSIDE_DEPLOYMENT
+        ):
+            check(
+                "M13",
+                str(fid) in tb5_fed,
+                f"{fid}: {OUTSIDE_DEPLOYMENT} with no site that defaults to a public host",
+            )
+
     # M09 -- cluster and Temporal clients.
     clusters = {str(c.get("module")): c for c in doc.get("cluster_clients") or []}
     check(
@@ -832,7 +967,7 @@ def check_document(
     # M11 -- the strict-privacy statement equals the computed one.
     sp = doc.get("strict_privacy") or {}
     computed = strict_privacy_blockers(
-        doc, manifest_text, Inventory(d.call_sites), env if env is not None else {}
+        doc, manifest_text, Inventory(d.call_sites), env if env is not None else DEPLOYED_ENV
     )
     check(
         "M11",
@@ -1074,6 +1209,100 @@ FAULTS: list[Fault] = [
         "M08",
     ),
     (
+        "an aliased transport import",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            NEW_SITE.replace("import guarded_fetch", "import guarded_fetch as gf").replace(
+                "return guarded_fetch(", "return gf("
+            ),
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a lazy aliased gateway import",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            "def push(url, policy):\n    from packages.litellm_client.gateway_transport import gateway_fetch as gw\n\n    return gw(url, policy)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a transport re-exported by another module",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            "from app.datasets.source_s3 import guarded_fetch\n\n\ndef push(url, policy):\n    return guarded_fetch(url, policy)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a content flow relabelled telemetry",
+        lambda t: _mutate(
+            t,
+            "to: argilla, surface: null, trust_boundary: TB8, crosses: content",
+            "to: argilla, surface: null, trust_boundary: TB8, crosses: telemetry_only",
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a surface flow with another crossing",
+        lambda t: _mutate(
+            t,
+            'surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads',
+            'surface: data, trust_boundary: TB3, crosses: reference_only, summary: "Dataset uploads',
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a surface flow on another trust boundary",
+        lambda t: _mutate(
+            t, "surface: gateway, trust_boundary: TB4", "surface: gateway, trust_boundary: TB2"
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a public-host flow kept inside the deployment",
+        lambda t: _mutate(
+            t,
+            "to: hf, surface: null, trust_boundary: TB5",
+            "to: hf, surface: null, trust_boundary: TB4",
+        ),
+        None,
+        None,
+        None,
+        "M13",
+    ),
+    (
+        "an internal flow claimed to leave the deployment",
+        lambda t: _mutate(
+            t,
+            "to: argilla, surface: null, trust_boundary: TB8",
+            "to: argilla, surface: null, trust_boundary: TB5",
+        ),
+        None,
+        None,
+        None,
+        "M13",
+    ),
+    ("the boundary not enforced in the deployment settings", None, None, None, {}, "M11"),
+    (
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
@@ -1236,7 +1465,7 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
         k: v for k, v in doc["flows"].items() if v.get("trust_boundary") != OUTSIDE_DEPLOYMENT
     }
     inv = bounded_only(d.call_sites)
-    base = strict_privacy_blockers(clean_doc, manifest, inv, {})
+    base = strict_privacy_blockers(clean_doc, manifest, inv, DEPLOYED_ENV)
     print(f"{'ok  ' if not base else 'FAIL'} all-bounded configuration: claim holds ({base[:2]})")
     if base:
         out.append("all-bounded configuration still blocked")
@@ -1332,7 +1561,7 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
         ),
     ]
     for name, doc_i, man_i, inv_i, env_i, expected in cases:
-        got = strict_privacy_blockers(doc_i, man_i, inv_i, env_i)
+        got = strict_privacy_blockers(doc_i, man_i, inv_i, {**DEPLOYED_ENV, **env_i})
         hit = expected in got
         print(f"{'ok  ' if hit else 'FAIL'} strict claim RED on {name} ({expected})")
         if not hit:
@@ -1341,7 +1570,14 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
         "SOVRA_DATABASE_URL": "postgresql+psycopg://u@127.0.0.1:5432/x",
         "SOVRA_UPLOAD_S3_ENDPOINT": "http://127.0.0.1:8333",
     }
-    got = strict_privacy_blockers(clean_doc, manifest, inv, inside)
+    unenforced = strict_privacy_blockers(clean_doc, manifest, inv, {})
+    hit = unenforced == ["boundary_not_enforced"]
+    print(
+        f"{'ok  ' if hit else 'FAIL'} strict claim RED when the boundary is not enforced ({unenforced[:2]})"
+    )
+    if not hit:
+        out.append(f"boundary not enforced: got {unenforced[:3]}")
+    got = strict_privacy_blockers(clean_doc, manifest, inv, {**DEPLOYED_ENV, **inside})
     print(
         f"{'ok  ' if not got else 'FAIL'} declared database and object store keep the claim ({got[:2]})"
     )
@@ -1384,8 +1620,20 @@ def main() -> int:
 
     mounted = mounted_endpoint_modules()
     group_modules = {str(g["module"]) for g in doc["route_groups"]}
-    stray = sorted(mounted - group_modules)
-    empty = sorted(group_modules - mounted)
+    stray, empty = mounted_mismatch(group_modules, mounted)
+    # Shown able to fail: a route mounted from a module no group maps (app.add_api_route,
+    # app.mount or a router included through a variable all land here), and a mapped group
+    # with no mounted route.
+    caught = mounted_mismatch(group_modules, mounted | {"app.extra.unmapped_routes"})[0] == [
+        "app.extra.unmapped_routes"
+    ] and mounted_mismatch(group_modules | {"app.extra.unmounted_routes"}, mounted)[1] == [
+        "app.extra.unmounted_routes"
+    ]
+    print(
+        f"{'ok  ' if caught else 'FAIL'} fault 'a route mounted outside a mapped group' -> {'RED' if caught else 'not detected'}"
+    )
+    if not caught:
+        return 1
     print(
         f"{'ok  ' if not stray and not empty else 'FAIL'} real app: {len(mounted)} endpoint modules, each in a mapped group (stray {stray[:2]}, empty {empty[:2]})"
     )
