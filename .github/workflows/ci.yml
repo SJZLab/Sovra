@@ -544,6 +544,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0612.py
       - name: FTF-0613 negative-test proof (Cost grader, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0613.py
+      - name: FTF-0614-P1 negative-test proof (evaluation case artifact references -- reference and digest rules, tenant and case prefix, not_run cases carry none, store validation and result hash, engine-evidence view roles and final redaction, 06 contract; the real-service half is the evaluation-case-artifact-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0614_p1.py
       - name: FTF-0517 negative-test proof (Group-aware split engine, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0517.py
       - name: FTF-0518 negative-test proof (Split leakage detector, no DB required)
@@ -653,6 +655,8 @@ jobs:
           python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H027-P2 negative-test proof (metadata-only Temporal histories -- declared workflow contracts, HTTP API request builders through the payload codec, sanitized terminate reasons, history audit over both payload JSON forms, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p2.py
+      - name: FTF-H027-P3a negative-test proof (private boundary rendered into cluster enforcement -- one deny-by-default NetworkPolicy per surface workload through the FTF-0902 renderer, declared endpoint and port only, kube-dns only, IPv6 and loopback endpoints refused, no service-account token, fault-injected module copies, no cluster required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3a.py
       - name: FTF-H027-P4a negative-test proof (streamed private data path through the declared boundary -- open_boundary_stream admission, no redirect followed, truncation is a coded failure, S3Client routed with urllib-equivalent errors, SOVRA_PRIVATE_BOUNDARY loaded once and fail closed, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4a.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
@@ -3309,6 +3313,43 @@ jobs:
       - name: Prove the real Postgres source-connector evidence against the live database
         run: uv run python3 tests/integration/test_ftf_0500c_database_api_trace_source.py
 
+  evaluation-case-artifact-integration:
+    # FTF-0614-P1: evaluation case artifact references on real services -- the migration on real
+    # Postgres (reversible by revision name, one head, RLS still forced, sovra_app SELECT+INSERT
+    # only), raw output and tool trace written to the SeaweedFS S3 API (the compose `s3` service,
+    # booted by the test) with SSE-C through the FTF-R017 S3Client, references and digests recorded
+    # by the store under the tenant context, the database refusing foreign prefixes and malformed
+    # references, and the engine-evidence view serving them only to permitted roles --
+    # tests/integration/test_ftf_0614_p1_case_artifacts.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' evaluation-case-artifact-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0614p1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0614p1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0614p1
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members, incl. the pinned inspect_ai)
+        run: uv sync --all-packages
+      - name: Prove evaluation case artifact references against real Postgres and the real S3 API
+        run: uv run python3 tests/integration/test_ftf_0614_p1_case_artifacts.py
+
   evaluation-run-integration:
     # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --
     # RLS forced, SELECT+INSERT only for sovra_app, a real P3 run recorded through the composer and
@@ -5108,6 +5149,37 @@ jobs:
       - name: Prove metadata-only workflow histories against a real Temporal server
         run: uv run python3 tests/integration/test_ftf_h027_p2_temporal_history.py
 
+
+  private-boundary-cluster-integration:
+    # FTF-H027-P3a: the private boundary enforced by a real CNI (Section 12). One disposable
+    # dual-stack kind cluster with Calico (same pins as network-policy-enforcement-integration,
+    # Calico patched for IPv6). A boundary declaring one in-cluster store is loaded through
+    # load_private_boundary, rendered by render_boundary_policies and applied; every probe runs
+    # before (must be reachable) and after (declared store only; undeclared port, IPv6, other
+    # pods, a non-kube-dns resolver, the API server and metadata denied; no token). A cluster
+    # that never becomes ready FAILS the job, never skips it.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-boundary-cluster-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove the rendered private boundary is enforced by Calico on a dual-stack cluster
+        run: uv run python3 tests/integration/test_ftf_h027_p3a_cluster.py
   development-suite-import-integration:
     # FTF-1704: real Postgres evidence that the 300 generated development
     # cases import through the real evaluation-case routes under the restricted
@@ -5383,6 +5455,7 @@ jobs:
       - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration
+      - evaluation-case-artifact-integration
       - evaluation-run-integration
       - evaluation-suite-integration
       - organization-gateway-policy-integration
@@ -5425,6 +5498,7 @@ jobs:
       - egress-verification-integration
       - private-data-path-integration
       - temporal-history-integration
+      - private-boundary-cluster-integration
       - development-suite-import-integration
       - device-lease-integration
       - evaluation-suite-lock-gate-integration
