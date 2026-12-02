@@ -95,6 +95,7 @@ from workers.training.provisioning_security_policies import (
     Endpoint,
     Kubectl,
     KubectlResult,
+    ObjectStorage,
     ProvisioningAdmitted,
     ProvisioningBlocked,
     ProvisioningTarget,
@@ -102,8 +103,11 @@ from workers.training.provisioning_security_policies import (
     build_job_pod_manifest,
     validate_cluster_controls,
 )
+from workers.training.verified_termination import scope_digest
 
 __all__ = [
+    "StorageDeclaration",
+    "storage_location",
     "BLOCKED_CODES",
     "JOB_STATES",
     "OPERATIONS",
@@ -330,6 +334,43 @@ def _request_valid(request: object) -> bool:
     )
 
 
+def storage_location(organization_id: str, project_id: str) -> tuple[str, str]:
+    """(bucket, prefix) of one organisation's project: derived from the two ids, never taken from
+    a request. The bucket is per (organisation, project), so a storage identity scoped to it
+    cannot reach another tenant's or another project's objects; the prefix names both again."""
+    digest = hashlib.sha256(f"{organization_id}\n{project_id}".encode()).hexdigest()[:24]
+    return f"sovra-{digest}", f"org-{organization_id}/project-{project_id}/"
+
+
+@dataclass(frozen=True)
+class StorageDeclaration:
+    """The tenant's declared object storage (FTF-0804-P4): the private endpoint (it must be the
+    policy's allowed egress) and one identity mode. The bucket and prefix are not declared: the
+    provider derives them from its organisation and project (`storage_location`)."""
+
+    endpoint: Endpoint
+    mode: str
+    cloud: str | None = None
+    binding: str | None = None
+    secret_name: str | None = None
+
+    def bound(self, organization_id: str, project_id: str) -> ObjectStorage:
+        bucket, prefix = storage_location(organization_id, project_id)
+        return ObjectStorage(
+            endpoint=self.endpoint,
+            bucket=bucket,
+            prefix=prefix,
+            mode=self.mode,
+            cloud=self.cloud,
+            binding=self.binding,
+            secret_name=self.secret_name,
+        )
+
+    def __post_init__(self) -> None:
+        # FTF-0805's own ObjectStorage validation, at configuration time (ValueError otherwise).
+        self.bound(str(uuid.UUID(int=0)), str(uuid.UUID(int=0)))
+
+
 @dataclass(frozen=True)
 class AdmissionPolicy:
     """How FTF-0805 proves the namespace before each submission: the job's ServiceAccount and the
@@ -341,8 +382,11 @@ class AdmissionPolicy:
     probe_image: str
     allowed_egress: Endpoint
     denied_egress: Endpoint
+    storage: StorageDeclaration | None = None
 
     def __post_init__(self) -> None:
+        if self.storage is not None and not isinstance(self.storage, StorageDeclaration):
+            raise ValueError("storage must be a StorageDeclaration")
         # FTF-0805's own target validation, at configuration time: the ServiceAccount, the job
         # labels, the probe image's digest, the endpoints and the flag (ValueError otherwise).
         ProvisioningTarget(
@@ -1028,6 +1072,9 @@ class JobLeaseRow:
     resource_id: str
     state: str
     fencing_epoch: int
+    # 0054: where the Job lives (sha256 of provider, kube-system UID, namespace); None only on a
+    # row from before 0054, which verified termination treats as unverified.
+    scope_digest: str | None = None
 
 
 class JobLeaseStore(Protocol):
@@ -1035,11 +1082,15 @@ class JobLeaseStore(Protocol):
     decides what an id can see). A refusal raises `LeaseStoreRefused` with its code; any other
     exception is a store fault. The fencing epoch is the store's, never the caller's."""
 
-    def acquire(self, holder_ref: str, resource_id: str) -> tuple[JobLeaseRow, bool]: ...
+    def acquire(
+        self, holder_ref: str, resource_id: str, scope_digest: str
+    ) -> tuple[JobLeaseRow, bool]: ...
 
     def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow: ...
 
     def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]: ...
+
+    def find(self, resource_id: str) -> JobLeaseRow | None: ...
 
 
 class BYOCKubernetesProvider:
@@ -1308,6 +1359,44 @@ class BYOCKubernetesProvider:
             return held
         return self._lease_from_job(job, request, fingerprint, True, {}, held)
 
+    def _cluster_scope(self, operation: str) -> str | KubernetesJobBlocked:
+        """Where this provider's Jobs live, read live: sha256 of the provider, the cluster's
+        kube-system namespace UID (a context name can be reused for another cluster; the UID
+        cannot) and the namespace. An unreadable UID is BLOCKED, never a guess."""
+        try:
+            kube_system = self._get_json(("get", "namespace", "kube-system"))
+            uid = _object(kube_system or {}, "metadata").get("uid")
+        except (_ClusterUnreadable, _Malformed) as exc:
+            return _blocked(operation, "cluster_unreachable", f"cluster identity: {exc}")
+        if not isinstance(uid, str) or not uid or "\n" in uid:
+            return _blocked(operation, "cluster_unreachable", "kube-system has no uid")
+        return scope_digest(PROVIDER_KIND, uid, self._namespace)
+
+    @property
+    def lease_store_configured(self) -> bool:
+        return self._job_leases is not None
+
+    def cluster_scope_now(self) -> str | KubernetesJobBlocked:
+        """FTF-0808-P2-F1: the live scope digest verified termination compares and records."""
+        return self._cluster_scope("terminate")
+
+    def lease_scope_now(self, lease_id: str, live_scope: str) -> str:
+        """FTF-0808-P2-F1: how the shared lease of `lease_id` relates to `live_scope` -- `match`,
+        `mismatch` (the lease was written for another cluster or namespace), `unverified` (an
+        active lease with no stored scope: a row from before 0054), `released_unscoped` (a
+        released lease with no stored scope), `absent` (no lease) or `unknown` (no store, a
+        store fault). Read before any reconciliation record is written or any delete is sent."""
+        try:
+            # No store (None) raises here too: the same `unknown` as a store fault.
+            row = cast(JobLeaseStore, self._job_leases).find(lease_id)
+        except Exception:  # noqa: BLE001 -- an unreadable lease is never a match
+            return "unknown"
+        if row is None:
+            return "absent"
+        if row.scope_digest is None:
+            return "released_unscoped" if (row.state,) == ("released",) else "unverified"
+        return "match" if (row.scope_digest,) == (live_scope,) else "mismatch"
+
     def _discover_gpu_pool(self, operation: str) -> GpuPool | Unsuccessful:
         """The live GPU node pool and NVIDIA device plugins (cluster-scoped reads)."""
         try:
@@ -1468,11 +1557,15 @@ class BYOCKubernetesProvider:
             denied_egress=policy.denied_egress,
             gpu_count=request.gpu_count,
             read_only_root_filesystem=True,
+            storage=(
+                None if policy.storage is None else policy.storage.bound(self._org, self._project)
+            ),
         )
         pod = build_job_pod_manifest(target, name)
         metadata = cast(dict, pod["metadata"])
         spec = cast(dict, pod["spec"])
-        metadata["labels"] = dict(labels)
+        # The policy, tenant and lease labels plus any the declared storage identity needs.
+        metadata["labels"] = {**cast(dict, metadata.get("labels") or {}), **labels}
         amounts = {
             "cpu": f"{request.cpu_millicores}m",
             "memory": f"{request.memory_mib}Mi",
@@ -1483,9 +1576,16 @@ class BYOCKubernetesProvider:
         container = spec["containers"][0]
         container["command"] = list(request.command)
         container["resources"] = {"requests": dict(amounts), "limits": dict(amounts)}
-        container["volumeMounts"] = [{"name": SCRATCH_VOLUME, "mountPath": SCRATCH_MOUNT}]
+        # Scratch beside the declared storage token mount (if any), never instead of it.
+        container["volumeMounts"] = [
+            {"name": SCRATCH_VOLUME, "mountPath": SCRATCH_MOUNT},
+            *cast(list, container.get("volumeMounts") or []),
+        ]
         scratch = {"sizeLimit": f"{request.ephemeral_storage_mib}Mi"}
-        spec["volumes"] = [{"name": SCRATCH_VOLUME, "emptyDir": scratch}]
+        spec["volumes"] = [
+            {"name": SCRATCH_VOLUME, "emptyDir": scratch},
+            *cast(list, spec.get("volumes") or []),
+        ]
         if pool is not None:
             # Only the taints of the eligible GPU nodes, on operator-approved keys.
             tolerations = pool.tolerations(request.gpu_count)
@@ -1844,10 +1944,14 @@ class BYOCKubernetesProvider:
         return self._lease_from_job(obj, request, fingerprint, False, evidence, held)
 
     def _acquire(self, holder_ref: str, lease_id: str) -> JobLeaseRow | Unsuccessful:
-        """The holder's durable lease on this Job (a replay returns the same row and epoch)."""
+        """The holder's durable lease on this Job (a replay returns the same row and epoch),
+        written with the live scope of the cluster the Job is created in (0054)."""
+        scope = self._cluster_scope("provision")
+        if not isinstance(scope, str):
+            return scope
         store = cast(JobLeaseStore, self._job_leases)
         try:
-            row, _ = store.acquire(holder_ref, lease_id)
+            row, _ = store.acquire(holder_ref, lease_id, scope)
         except LeaseStoreRefused as exc:
             if (exc.code,) == ("holder_conflict",):
                 detail = "the holder already holds an active lease on another job"
@@ -1856,7 +1960,12 @@ class BYOCKubernetesProvider:
         except Exception as exc:  # noqa: BLE001 -- a store fault is BLOCKED, never a lease
             detail = f"the lease store failed: {type(exc).__name__}"
             return _blocked("provision", "lease_store_unavailable", detail)
-        if (row.holder_ref, row.resource_id, row.state) != (holder_ref, lease_id, "active"):
+        if (row.holder_ref, row.resource_id, row.state, row.scope_digest) != (
+            holder_ref,
+            lease_id,
+            "active",
+            scope,
+        ):
             return _blocked("provision", "lease_store_unavailable", "the lease row does not match")
         return row
 
@@ -1984,6 +2093,49 @@ class BYOCKubernetesProvider:
             truncated=cut_at_fetch or len(redacted) > limit_bytes,
             redacted=True,
         )
+
+    async def job_lease_state(self, lease_id: str) -> str:
+        """FTF-0808-P2-F1: what the shared lease store says about a Job this cluster reports
+        "not found". `released` is the only answer verified termination believes as absent.
+
+        - a released lease: `released`;
+        - an active lease written for THIS cluster and namespace (its stored scope equals the live
+          one), with no Job and no pod of the lease left here: the Job was removed out of band,
+          so this provider releases the lease itself and answers `released`;
+        - an active lease of another scope: `active` (the Job may run there);
+        - an active lease with no stored scope (before 0054): `unverified`;
+        - no lease: `absent`; no store, a store fault, an unreadable cluster: `unknown`."""
+        return await asyncio.to_thread(self.job_lease_state_now, lease_id)
+
+    def job_lease_state_now(self, lease_id: str) -> str:
+        store = cast(JobLeaseStore, self._job_leases)
+        try:
+            # No store (None) raises here too: the same `unknown` as a store fault.
+            row = store.find(lease_id)
+        except Exception:  # noqa: BLE001 -- an unreadable lease is never "released"
+            return "unknown"
+        if row is None:
+            return "absent"
+        if (row.state,) == ("released",):
+            return "released"
+        if row.scope_digest is None:
+            return "unverified"
+        live = self._cluster_scope("terminate")
+        if not isinstance(live, str):
+            return "unknown"
+        if (live,) != (row.scope_digest,):
+            return "active"
+        try:
+            left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
+        except _ClusterUnreadable:
+            return "unknown"
+        if left:
+            return "active"
+        try:
+            store.release(uuid.UUID(row.lease_record_id))
+        except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
+            return "unknown"
+        return "released"
 
     async def terminate(self, lease_id: str) -> TerminateResult:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""

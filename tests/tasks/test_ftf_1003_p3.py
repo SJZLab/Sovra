@@ -853,10 +853,10 @@ def front_review_findings() -> None:
                     answer.startswith(status_line) and want in answer,
                 )
             before = ok.accepted
-            for extra in ({"n": 1}, {"n": None}, {"best_of": 1}, {"MAX_TOKENS": 99999}):
+            for extra in ({"n": 1}, {"n": None}, {"best_of": 1}, {"MAX_TOKENS": 99999}, {"N": 4}):
                 status, payload = call(port, "POST", "/v1/chat/completions", chat(**extra))
                 check(f"admitted: {extra} ({status})", status == 200)
-            check("admitted requests reached the engine once each", ok.accepted == before + 4)
+            check("admitted requests reached the engine once each", ok.accepted == before + 5)
             malformed = raw(port, b"NOT A REQUEST\r\n\r\n")
             check(
                 f"an unparsable request line -> typed 400 ({malformed[:60]!r})",
@@ -923,13 +923,25 @@ def front_review_findings() -> None:
         listener.close()
         answered.set()
 
+    engine_connects: list[int] = []
+    real_connect = socket.create_connection
+
+    def counted(address: Any, *args: Any, **kwargs: Any) -> Any:
+        if address[1] == late_port:
+            engine_connects.append(1)  # every attempt at the engine, immediate retries included
+        return real_connect(address, *args, **kwargs)
+
     try:
         threading.Thread(target=appear_late, daemon=True).start()
-        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        with mock.patch.object(serving_front.socket, "create_connection", counted):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
         answered.wait(5)
         check(
-            f"zero retries: a refused engine connect -> 502 engine_unreachable, a late listener never tried ({status} {payload!r} {late_accepts})",
-            status == 502 and code(payload) == "engine_unreachable" and late_accepts == [],
+            f"zero retries: a refused engine connect -> 502 engine_unreachable after exactly one attempt, a late listener never tried ({status} {payload!r} {engine_connects} {late_accepts})",
+            status == 502
+            and code(payload) == "engine_unreachable"
+            and engine_connects == [1]
+            and late_accepts == [],
         )
     finally:
         front.close()
@@ -977,6 +989,20 @@ def front_review_findings() -> None:
         finally:
             front.close()
             slow.close()
+
+    # close() ends the listener: the serving port refuses connections afterwards
+    front, events, port = standalone(p2.free_port())
+    status, _ = call(port, "GET", "/health/live", auth=False)
+    front.close()
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        closed = False
+    except ConnectionRefusedError:
+        closed = True
+    check(
+        f"close: the front answered ({status}) and its port refuses connections once closed",
+        status == 200 and closed,
+    )
 
     # (3) the deadline covers reading the request: slow headers and slow bodies are closed
     front, events, port = standalone(ok.port, max_response_s=1.0)

@@ -22,7 +22,6 @@ restricted `sovra_app` role (`SOVRA_DATABASE_URL`), never the migration owner.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import uuid
 from collections.abc import Callable, Mapping
 
@@ -40,7 +39,11 @@ from app.compute.reconciliation_store import (
     update_record,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
-from workers.training.verified_termination import ReconciliationRecord
+from workers.training.verified_termination import (
+    ReconciliationRecord,
+    ScopeMismatchError,
+    scope_digest,
+)
 
 __all__ = [
     "DATABASE_URL_ENV",
@@ -57,22 +60,6 @@ WORKER_ACTOR_ID = "training-worker"
 
 class StaleRecordError(RuntimeError):
     """This store's view of the record is not the stored one; the text is a stable code."""
-
-
-class ScopeMismatchError(RuntimeError):
-    """The stored record belongs to another scope (provider, cluster context or namespace) than
-    this run's; the text is the stable code `reconciliation_scope_mismatch`."""
-
-    def __init__(self) -> None:
-        super().__init__("reconciliation_scope_mismatch")
-
-
-def scope_digest(provider: str, *parts: str) -> str:
-    """Where a resource lives, as a content-free digest: the provider, then (BYOC) the cluster
-    context and namespace. Newline-joined; no part may contain a newline."""
-    if any("\n" in part for part in (provider, *parts)):
-        raise ValueError("a scope part cannot contain a newline")
-    return hashlib.sha256("\n".join((provider, *parts)).encode("utf-8")).hexdigest()
 
 
 def _record(row: ComputeReconciliationRecord) -> ReconciliationRecord:

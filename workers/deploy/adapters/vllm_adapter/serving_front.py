@@ -51,13 +51,14 @@ _POLL_S: Final = 0.05
 _CHUNK: Final = 65536
 _CHAT: Final = "/v1/chat/completions"
 _MODELS: Final = "/v1/models"
-_HEALTH: Final = {"/health/live": "live", "/health/ready": "ready"}
-ALLOWED: Final[Mapping[str, str]] = {
-    _CHAT: "POST",
-    _MODELS: "GET",
-    "/health/live": "GET",
-    "/health/ready": "GET",
+# path -> (its one method, the canonical path sent upstream, the health answer it serves or None)
+_ROUTES: Final[Mapping[str, tuple[str, str, str | None]]] = {
+    _CHAT: ("POST", _CHAT, None),
+    _MODELS: ("GET", _MODELS, None),
+    "/health/live": ("GET", "/health/live", "live"),
+    "/health/ready": ("GET", "/health/ready", "ready"),
 }
+ALLOWED: Final[Mapping[str, str]] = {path: route[0] for path, route in _ROUTES.items()}
 _TOKEN_KEYS: Final = ("max_tokens", "max_completion_tokens")
 _MULTIPLIER_KEYS: Final = ("n", "best_of")
 _LENGTH: Final = re.compile(r"[0-9]{1,10}")
@@ -119,9 +120,10 @@ def bounded_body(raw: bytes, cap: int) -> bytes:
             raise _Refused(400, "output_tokens_above_cap")
     if not given:
         document["max_tokens"] = cap
-    for key in _MULTIPLIER_KEYS:
-        # one completion per request: n or best_of above 1 would multiply the output cap
-        if key in document and document[key] not in (None, 1):
+    for key, value in document.items():
+        # one completion per request: n or best_of above 1 would multiply the output cap (the
+        # request's own keys, matched exactly)
+        if key in _MULTIPLIER_KEYS and value not in (None, 1):
             raise _Refused(400, "sampling_multiplier_refused")
     return json.dumps(document).encode()
 
@@ -168,15 +170,19 @@ class ServingFront:
             return
 
     def serve(self, handler: BaseHTTPRequestHandler) -> None:
-        path, method = handler.path, handler.command
+        # the request's own path is read exactly once, for the allow-list lookup; everything after
+        # it uses the route's canonical values
+        route = _ROUTES.get(handler.path)
         connection: socket.socket = handler.connection
-        if path not in ALLOWED:
+        if route is None:
             return self.refuse(connection, 404, "path_not_allowed")
-        if method != ALLOWED[path]:
+        allowed_method, path, health = route
+        method = handler.command
+        if method != allowed_method:
             return self.refuse(connection, 405, "method_not_allowed")
-        if path in _HEALTH:
+        if health is not None:
             _request_read(handler)
-            status, body = self._health(_HEALTH[path])
+            status, body = self._health(health)
             head = f"HTTP/1.1 {status} {'OK' if status == 200 else 'Service Unavailable'}\r\n"
             head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
             head += "Connection: close\r\n\r\n"
