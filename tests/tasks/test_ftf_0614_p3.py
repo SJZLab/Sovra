@@ -1339,6 +1339,9 @@ def part_c() -> None:
     status = ["blocked_external"]
     saved = jr.run_development_suite
 
+    # a command that never reached the job (e.g. a usage error) leaves an empty request
+    nothing = (SimpleNamespace(model_route=None, gateway_connection_id=None), {})
+
     def fake(req_: Any, **kw: Any) -> Any:
         captured.append((req_, kw))
         return jr.JobResult(
@@ -1376,6 +1379,14 @@ def part_c() -> None:
         "SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/x",
         "SOVRA_EVALUATION_WORKER_ID": "w1",
     }
+    parsed = entry._parser().parse_args(base)
+    check(
+        "CLI",
+        "the real parser always supplies model_route and gateway_connection_id (None when omitted)",
+        "model_route" in vars(parsed)
+        and "gateway_connection_id" in vars(parsed)
+        and (parsed.model_route, parsed.gateway_connection_id) == (None, None),
+    )
     jr.run_development_suite = fake
     try:
         with (
@@ -1385,7 +1396,7 @@ def part_c() -> None:
             rc = entry.main(
                 [*base, "--model-route", "eval-route", "--gateway-connection-id", str(CONN)], env
             )
-        req_, kw = captured[-1]
+        req_, kw = captured[-1] if captured else nothing
         check(
             "CLI",
             f"--model-route and --gateway-connection-id reach the job request (exit {rc})",
@@ -1405,9 +1416,13 @@ def part_c() -> None:
             callable(resolver) and resolver("openbao://secret/litellm/p3/key") is None,
         )
         status[0] = "recorded"
+        captured.clear()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            rc = entry.main(base, env)
-        req_, kw = captured[-1]
+            try:
+                rc = entry.main(base, env)
+            except AttributeError:  # the parser did not supply an argument the command reads
+                rc = -1
+        req_, kw = captured[-1] if captured else nothing
         check(
             "CLI",
             "without the options the run is model-less (no route), exit 0",

@@ -1179,6 +1179,9 @@ def test_bindings_and_entry_points() -> None:
         expected_source_fingerprint="f",
         tenant_namespace="t",
         bridge_run_id="b",
+        # the parser's defaults for FTF-0614-P3's optional model route (no route: model-less)
+        model_route=None,
+        gateway_connection_id=None,
     )
     for env in (
         {},
