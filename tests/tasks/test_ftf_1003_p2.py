@@ -819,11 +819,12 @@ class Case:
         gate.version.weights_digest = fx.artifact.registry_weights_digest
         self.store = MemoryStore(factory)
         self.run_dir = Path(tempfile.mkdtemp(dir=fx.base))
-        self.port, self.health_port = free_port(), free_port()
+        self.port, self.health_port, self.engine_port = free_port(), free_port(), free_port()
         self.settings = vc.ServingSettings(
             bind_host="127.0.0.1",
             port=self.port,
             health_port=self.health_port,
+            engine_port=self.engine_port,
             api_key_secret_ref=p1.SECRET_REF,
             approved_roots=(fx.root,),
             run_dir=self.run_dir,
@@ -901,6 +902,9 @@ SERVING: dict[str, object] = {
     "max_model_len": 4096,
     "max_num_seqs": 16,
     "max_num_queued_reqs": 64,
+    "max_request_bytes": 65536,
+    "max_output_tokens": 512,
+    "max_response_s": 120,
     "gpu_memory_utilization": 0.85,
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
@@ -1950,6 +1954,7 @@ def settings_suite() -> None:
         "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
         "SOVRA_SERVING_PORT": "8100",
         "SOVRA_SERVING_HEALTH_PORT": "8101",
+        "SOVRA_SERVING_ENGINE_PORT": "8102",
         "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
         "SOVRA_SERVING_APPROVED_ROOTS": f"/srv/a{os.pathsep}/srv/b",
         "SOVRA_SERVING_RUN_DIR": "/run/x",
@@ -1963,6 +1968,7 @@ def settings_suite() -> None:
             "127.0.0.1",
             8100,
             8101,
+            8102,
             p1.SECRET_REF,
             (Path("/srv/a"), Path("/srv/b")),
             Path("/run/x"),
@@ -1974,12 +1980,26 @@ def settings_suite() -> None:
     )
     declared = got.declaration()
     check(
-        "declaration",
+        "declaration: the engine is declared on loopback and the engine port only",
         declared
         == sc.ServingDeclaration(
-            "127.0.0.1", (8100,), p1.SECRET_REF, (Path("/srv/a"), Path("/srv/b"))
-        ),
+            "127.0.0.1", (8102,), p1.SECRET_REF, (Path("/srv/a"), Path("/srv/b"))
+        )
+        and vc.ServingSettings.from_environment({**base, "SOVRA_SERVING_BIND_HOST": "10.0.0.5"})
+        .declaration()
+        .bind_host
+        == "127.0.0.1",
     )
+    for clash in (
+        {"SOVRA_SERVING_ENGINE_PORT": "8100"},
+        {"SOVRA_SERVING_ENGINE_PORT": "8101"},
+        {"SOVRA_SERVING_HEALTH_PORT": "8100"},
+    ):
+        try:
+            vc.ServingSettings.from_environment({**base, **clash})
+            check(f"settings: ports must differ {clash}", False)
+        except ValueError:
+            pass
     tuned = vc.ServingSettings.from_environment(
         {
             **base,
@@ -2014,7 +2034,7 @@ def settings_suite() -> None:
         except ValueError:
             pass
     check("v6 health server class", vc._V6Server.address_family == socket.AF_INET6)
-    for name in ("SOVRA_SERVING_PORT", "SOVRA_SERVING_HEALTH_PORT"):
+    for name in ("SOVRA_SERVING_PORT", "SOVRA_SERVING_HEALTH_PORT", "SOVRA_SERVING_ENGINE_PORT"):
         for value, ok in (
             ("0", False),
             ("65536", False),
@@ -2064,6 +2084,7 @@ def cli_suite() -> None:
                 "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
                 "SOVRA_SERVING_PORT": str(port),
                 "SOVRA_SERVING_HEALTH_PORT": str(health_port),
+                "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
                 "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
                 "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
                 "SOVRA_SERVING_RUN_DIR": str(run_dir),

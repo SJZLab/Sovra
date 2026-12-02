@@ -13,7 +13,8 @@ commands print one JSON object. Exit codes: 0 ok (started-and-stopped cleanly, s
 answered), 3 blocked / refused / failed, 2 usage.
 
 Configuration (environment): `SOVRA_DATABASE_URL` (app role), `SOVRA_SERVING_BIND_HOST`,
-`SOVRA_SERVING_PORT`, `SOVRA_SERVING_HEALTH_PORT`, `SOVRA_SERVING_API_KEY_REF`
+`SOVRA_SERVING_PORT` (the bounded front), `SOVRA_SERVING_HEALTH_PORT`,
+`SOVRA_SERVING_ENGINE_PORT` (the engine, loopback only), `SOVRA_SERVING_API_KEY_REF`
 (`openbao://...`), `SOVRA_SERVING_APPROVED_ROOTS`, `SOVRA_SERVING_RUN_DIR`,
 `SOVRA_SERVING_MIN_VRAM_GB`, `SOVRA_OPENBAO_ADDR` / `SOVRA_OPENBAO_TOKEN`, and the local provider's
 own `SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS` (the run directory must lie under one).

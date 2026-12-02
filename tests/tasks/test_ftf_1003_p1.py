@@ -173,6 +173,9 @@ class Fixture:
             "max_model_len": 4096,
             "max_num_seqs": 16,
             "max_num_queued_reqs": 256,
+            "max_request_bytes": 65536,
+            "max_output_tokens": 512,
+            "max_response_s": 120,
             "gpu_memory_utilization": 0.85,
             "dtype": "bfloat16",
             "tensor_parallel_size": 1,
@@ -332,7 +335,17 @@ def acceptance_suite(fx: Fixture) -> None:
         "adapter_digests": {},
         "vllm_version": "0.34.0",
         "deployment_id": "dep-support-1",
+        "front_limits": {
+            "max_request_bytes": 65536,
+            "max_output_tokens": 512,
+            "max_response_s": 120,
+        },
     }
+    check(
+        "front limits carried to the controller, never to the engine",
+        dict(compiled.front_limits) == identity["front_limits"]
+        and not any("request-bytes" in a or "response-s" in a for a in compiled.argv),
+    )
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     check(
         "serving_config_sha256 is the canonical identity hash",
@@ -378,6 +391,19 @@ def acceptance_suite(fx: Fixture) -> None:
         "waiting-queue bound equal to concurrency accepted",
         accepted(lambda: fx.compile(fx.request(max_num_seqs=32, max_num_queued_reqs=32))),
     )
+    refused(
+        "output cap not below the context",
+        lambda: fx.compile(fx.request(max_output_tokens=4096)),
+        "serving_value_invalid",
+        "output_cap_not_below_context",
+    )
+    for front_key in sc.FRONT_LIMIT_KEYS:
+        refused(
+            f"front limit {front_key} missing",
+            lambda k=front_key: fx.compile(fx.request(**{k: DROP})),
+            "serving_value_invalid",
+            "required_key_missing",
+        )
     refused(
         "waiting-queue bound missing",
         lambda: fx.compile(fx.request(max_num_queued_reqs=DROP)),
@@ -459,9 +485,17 @@ def acceptance_suite(fx: Fixture) -> None:
         ("max_num_queued_reqs", 4096),
         ("max_num_queued_tokens", 16),
         ("max_num_queued_tokens", 1048576),
+        ("max_request_bytes", 1024),
+        ("max_request_bytes", 16 << 20),
+        ("max_output_tokens", 1),
+        ("max_output_tokens", 4095),
+        ("max_response_s", 1),
+        ("max_response_s", 3600),
     ):
         try:
-            fx.compile(fx.request(**{key: value}))
+            # the smallest context leaves room for an output cap of 8
+            room = {"max_output_tokens": 8} if (key, value) == ("max_model_len", 16) else {}
+            fx.compile(fx.request(**{key: value, **room}))
         except sc.VllmServingConfigError as exc:
             check(f"boundary {key}={value} accepted (got {exc.code}/{exc.reason})", False)
     eight = [f"a{i}" for i in range(8)]
@@ -574,6 +608,14 @@ def refusal_suite(fx: Fixture) -> None:
         ("max_num_queued_reqs", True),
         ("max_num_queued_tokens", 15),
         ("max_num_queued_tokens", 1048577),
+        ("max_request_bytes", 1023),
+        ("max_request_bytes", (16 << 20) + 1),
+        ("max_output_tokens", 0),
+        ("max_output_tokens", 131073),
+        ("max_output_tokens", 512.0),
+        ("max_response_s", 0),
+        ("max_response_s", 3601),
+        ("max_response_s", 1.5),
         ("gpu_memory_utilization", 0.09),
         ("gpu_memory_utilization", 0.96),
         ("gpu_memory_utilization", 1),

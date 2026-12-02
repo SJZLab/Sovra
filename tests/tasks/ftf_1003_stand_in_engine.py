@@ -14,16 +14,23 @@ directory, then behaves per <mode>:
   flap         ready for the first 3 health probes, then /health 503
   exit         exits with status 7 after 0.3 s
   ignore_term  as serve, but ignores SIGTERM (needs SIGKILL)
+
+A chat body may carry `"stand_in": {"hold": s, "chunks": n, "delay": s}` (FTF-1003-P3 front tests):
+hold s seconds before answering, or stream n SSE chunks `delay` apart. A request whose client
+closed the connection while it was held or streamed is recorded with `"aborted": true`.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import select
 import signal
+import socket
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +49,13 @@ def main() -> None:
     }
     path = Path("stand-in-record.json")
 
+    lock = threading.Lock()
+
     def save() -> None:
-        path.write_text(json.dumps(record))
+        with lock:
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(record))
+            temporary.replace(path)
 
     save()
     if mode == "exit":
@@ -87,19 +99,52 @@ def main() -> None:
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
-            record["requests"].append({"method": "POST", "path": self.path,
-                                       "auth": self._authorized(), "body": body})  # fmt: skip
+            entry = {"method": "POST", "path": self.path, "auth": self._authorized(), "body": body}
+            record["requests"].append(entry)
             save()
             if self.path != "/v1/chat/completions" or not self._authorized():
                 self._send(401, {"error": "unauthorized"})
                 return
+            test = body.get("stand_in", {})
+            deadline = time.monotonic() + float(test.get("hold", 0))
+            while time.monotonic() < deadline:
+                if self._client_closed(0.02):
+                    entry["aborted"] = True
+                    save()
+                    return
+            if test.get("chunks"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for index in range(int(test["chunks"])):
+                        self.wfile.write(f'data: {{"index": {index}}}\n\n'.encode())
+                        self.wfile.flush()
+                        entry["sent"] = index + 1
+                        if self._client_closed(float(test.get("delay", 0))):
+                            raise BrokenPipeError
+                except (BrokenPipeError, ConnectionResetError):
+                    entry["aborted"] = True
+                save()
+                self.close_connection = True
+                return
             self._send(200, {"choices": [{"index": 0, "message": {"role": "assistant",
                                                                   "content": "ok"}}]})  # fmt: skip
+
+        def _client_closed(self, wait: float) -> bool:
+            readable, _, _ = select.select([self.connection], [], [], wait)
+            if not readable:
+                return False
+            try:
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-    server = HTTPServer((option(argv, "--host"), int(option(argv, "--port"))), Handler)
+    server = ThreadingHTTPServer((option(argv, "--host"), int(option(argv, "--port"))), Handler)
+    server.daemon_threads = True
     server.serve_forever()
 
 

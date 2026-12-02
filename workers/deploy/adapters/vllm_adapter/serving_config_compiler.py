@@ -234,6 +234,8 @@ class CompiledServingInputs:
     expected_namespace: Mapping[str, Any]
     expected_engine: Mapping[str, Any]
     serving_config_sha256: str
+    # Section 36 bounds the engine cannot enforce itself, held by the controller's bounded front
+    front_limits: Mapping[str, int]
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,8 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _LORA_RANKS: Final = frozenset({8, 16, 32, 64, 128, 256})
 _UNSAFE_WEIGHT_SUFFIXES: Final = (".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")
 
+# Section 36 bounds held by the controller's front, never passed to the engine.
+FRONT_LIMIT_KEYS: Final = ("max_request_bytes", "max_output_tokens", "max_response_s")
 _IDENTITY_KEYS: Final = ("organization_id", "project_id", "deployment_id", "model_version_id")
 _REQUIRED_KEYS: Final = frozenset(
     {
@@ -283,6 +287,7 @@ _REQUIRED_KEYS: Final = frozenset(
         "dtype",
         "tensor_parallel_size",
         "seed",
+        *FRONT_LIMIT_KEYS,
     }
 )
 _OPTIONAL_KEYS: Final = frozenset(
@@ -317,6 +322,9 @@ _VALUE_CHECKS: Final = MappingProxyType(
         # Section 36 waiting-queue bound: the pinned engine answers 503 past it
         "max_num_queued_reqs": lambda v: _is_int(v, 1, 4096),
         "max_num_queued_tokens": lambda v: _is_int(v, 16, 1048576),
+        "max_request_bytes": lambda v: _is_int(v, 1024, 16 << 20),
+        "max_output_tokens": lambda v: _is_int(v, 1, 131072),
+        "max_response_s": lambda v: _is_int(v, 1, 3600),
         "max_num_batched_tokens": lambda v: _is_int(v, 16, 262144),
         "gpu_memory_utilization": _is_utilization,
         "dtype": lambda v: v in ("auto", "bfloat16", "float16"),
@@ -428,6 +436,9 @@ def _check_values(request: Mapping[str, Any]) -> None:
     if request["max_num_queued_reqs"] < request["max_num_seqs"]:
         # in-flight cap below concurrency would refuse work the engine could run
         raise _fail("serving_value_invalid", "queue_bound_below_concurrency")
+    if request["max_output_tokens"] >= request["max_model_len"]:
+        # the output cap must leave room for a prompt inside the context
+        raise _fail("serving_value_invalid", "output_cap_not_below_context")
 
 
 # -- artifacts -----------------------------------------------------------------------------------
@@ -786,6 +797,7 @@ def compile_serving_inputs(
     compiled_argv = tuple(argv)
     check_vllm_arguments(compiled_argv, declaration)
     adapter_digests = {name: digest for name, _d, digest in resolved_adapters}
+    front_limits = {key: config[key] for key in FRONT_LIMIT_KEYS}
     identity = {
         "argv": list(compiled_argv),
         "environment": dict(ENGINE_ENVIRONMENT),
@@ -794,6 +806,7 @@ def compile_serving_inputs(
         "adapter_digests": adapter_digests,
         "vllm_version": VLLM_PINNED_VERSION,
         "deployment_id": config["deployment_id"],
+        "front_limits": front_limits,
     }
     return CompiledServingInputs(
         argv=compiled_argv,
@@ -805,6 +818,7 @@ def compile_serving_inputs(
         expected_namespace=MappingProxyType(namespace),
         expected_engine=MappingProxyType(engine),
         serving_config_sha256=_sha256(_canonical(identity)),
+        front_limits=MappingProxyType(front_limits),
     )
 
 

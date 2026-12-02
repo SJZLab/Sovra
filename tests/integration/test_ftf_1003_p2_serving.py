@@ -83,6 +83,9 @@ SERVING = {
     "max_model_len": 4096,
     "max_num_seqs": 16,
     "max_num_queued_reqs": 64,
+    "max_request_bytes": 65536,
+    "max_output_tokens": 512,
+    "max_response_s": 120,
     "gpu_memory_utilization": 0.85,
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
@@ -563,6 +566,7 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
         "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
         "SOVRA_SERVING_PORT": str(port),
         "SOVRA_SERVING_HEALTH_PORT": str(health_port),
+        "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
         "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
         "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
         "SOVRA_SERVING_RUN_DIR": str(run_dir),
@@ -648,6 +652,7 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
             [sys.executable, str(STAND_IN), "serve"],
             SOVRA_SERVING_PORT=str(free_port()),
             SOVRA_SERVING_HEALTH_PORT=str(free_port()),
+            SOVRA_SERVING_ENGINE_PORT=str(free_port()),
         )
         output, _ = again.communicate(timeout=120)
         last = json.loads(output.splitlines()[-1])
@@ -668,6 +673,7 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
             [sys.executable, str(STAND_IN), "serve"],
             SOVRA_SERVING_PORT=str(free_port()),
             SOVRA_SERVING_HEALTH_PORT=str(health_port),
+            SOVRA_SERVING_ENGINE_PORT=str(free_port()),
         )
         output, _ = clash.communicate(timeout=120)
         last = json.loads(output.splitlines()[-1])

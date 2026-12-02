@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # mypy: disable-error-code="attr-defined,index,misc,union-attr"
+# ruff: noqa: E501
 """FTF-1003-P3 -- Section 36 serving bounds and the controller's content-free evidence.
 
 1. Waiting-queue bound: the compiler emits the pinned engine's own admission flags
@@ -18,7 +19,12 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import signal
+import socket
+import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -249,6 +255,7 @@ def cli_evidence() -> None:
             "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
             "SOVRA_SERVING_PORT": str(p2.free_port()),
             "SOVRA_SERVING_HEALTH_PORT": str(p2.free_port()),
+            "SOVRA_SERVING_ENGINE_PORT": str(p2.free_port()),
             "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
             "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
             "SOVRA_SERVING_RUN_DIR": str(fx.base),
@@ -293,11 +300,408 @@ def cli_evidence() -> None:
         )
 
 
+# -- the bounded front (Control-plane ruling 2026-12-02, condition by condition) ----------------
+
+KEY = "sk-test-key"
+
+
+def raw(port: int, request: bytes, *, read: bool = True, timeout: float = 10.0) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+        conn.sendall(request)
+        if not read:
+            return b""
+        chunks = []
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def call(
+    port: int,
+    method: str,
+    path: str,
+    body: object | None = None,
+    *,
+    auth: bool = True,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    data = b"" if body is None else json.dumps(body).encode()
+    lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{port}"]
+    if auth:
+        lines.append(f"Authorization: Bearer {KEY}")
+    if body is not None:
+        lines += ["Content-Type: application/json", f"Content-Length: {len(data)}"]
+    lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+    answer = raw(port, ("\r\n".join([*lines, "", ""])).encode() + data)
+    head, _, payload = answer.partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1]) if head.startswith(b"HTTP/") else 0
+    return status, payload
+
+
+def code(payload: bytes) -> str | None:
+    try:
+        return json.loads(payload)["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def chat(**extra: object) -> dict[str, object]:
+    return {"model": "support-agent-v7", "messages": [{"role": "user", "content": "hi"}], **extra}
+
+
+@contextlib.contextmanager
+def serving(**serving_over: object) -> Iterator[tuple[Any, Sink, Any]]:
+    with world() as (fx, gate, factory):
+        case = p2.Case(fx, gate, factory)
+        sink = instrumented(case)
+        thread = case.start_async("front-" + uuid.uuid4().hex[:8]) if not serving_over else None
+        if serving_over:
+            thread = __import__("threading").Thread(
+                target=lambda: setattr(
+                    case, "result", case.start("front-tuned", {**p2.SERVING, **serving_over})
+                ),
+                daemon=True,
+            )
+            thread.start()
+        check("front: the deployment became ready through the front", case.wait_event("ready"))
+        try:
+            yield case, sink, fx
+        finally:
+            case.controller.request_stop()
+            thread.join(30)
+
+
+def engine_requests(case: Any) -> list[dict[str, Any]]:
+    deployment = str(case.events[0]["deployment"]["id"])
+    return list(case.record(deployment).get("requests", []))
+
+
+def front_allow_list_and_bounds() -> None:
+    with serving() as (case, sink, fx):
+        port = case.port
+        argv = case.record(str(case.events[0]["deployment"]["id"]))["argv"]
+        check(
+            f"front: the engine listens on loopback and the engine port only ({argv})",
+            argv[argv.index("--host") + 1] == "127.0.0.1"
+            and argv[argv.index("--port") + 1] == str(case.engine_port)
+            and case.events[0]["deployment"]["endpoint"] == f"127.0.0.1:{port}",
+        )
+        before = len(engine_requests(case))
+        for method, path, expected, want in (
+            ("POST", "/v1/load_lora_adapter", 404, "path_not_allowed"),
+            ("POST", "/v1/unload_lora_adapter", 404, "path_not_allowed"),
+            ("GET", "/metrics", 404, "path_not_allowed"),
+            ("GET", "/health", 404, "path_not_allowed"),
+            ("GET", "/docs", 404, "path_not_allowed"),
+            ("POST", "/tokenize", 404, "path_not_allowed"),
+            ("POST", "/v1/completions", 404, "path_not_allowed"),
+            ("POST", "/v1/responses", 404, "path_not_allowed"),
+            ("POST", "/sleep", 404, "path_not_allowed"),
+            ("POST", "/collective_rpc", 404, "path_not_allowed"),
+            ("GET", "/v1/models?x=1", 404, "path_not_allowed"),
+            ("GET", "/v1/models/", 404, "path_not_allowed"),
+            ("GET", "/../v1/models", 404, "path_not_allowed"),
+            ("DELETE", "/v1/models", 405, "method_not_allowed"),
+            ("POST", "/v1/models", 405, "method_not_allowed"),
+            ("GET", "/v1/chat/completions", 405, "method_not_allowed"),
+            ("PUT", "/v1/chat/completions", 405, "method_not_allowed"),
+            ("BREW", "/v1/chat/completions", 405, "method_not_allowed"),
+            ("POST", "/health/ready", 405, "method_not_allowed"),
+        ):
+            status, payload = call(port, method, path, {} if method != "GET" else None)
+            check(
+                f"front: {method} {path} -> {expected} {want} ({status} {payload[:80]!r})",
+                status == expected and code(payload) == want,
+            )
+        after = engine_requests(case)
+        forwarded = [r for r in after[before:] if not r["path"].startswith("/health")]
+        forwarded = [
+            r for r in forwarded if r["path"] not in ("/v1/models", "/v1/chat/completions")
+        ]
+        check(f"front: no refused path reached the engine ({forwarded})", forwarded == [])
+        check(
+            "front: each refusal is a content-free warning event",
+            len(sink.logs("path_not_allowed")) == 13
+            and len(sink.logs("method_not_allowed")) == 6
+            and all(f["level"] == "warning" for f in sink.logs("path_not_allowed")),
+        )
+        status, payload = call(port, "GET", "/health/ready", auth=False)
+        check(
+            f"front: /health/ready is the controller's own ({status} {payload!r})",
+            status == 200
+            and json.loads(payload)["deployment_id"] == case.events[0]["deployment"]["id"],
+        )
+        status, _ = call(port, "GET", "/health/live", auth=False)
+        check("front: /health/live answers", status == 200)
+
+        # authentication stays the engine's: no key -> the engine's 401, relayed
+        status, _ = call(port, "GET", "/v1/models", auth=False)
+        check(f"front: /v1/models without the key -> the engine's 401 ({status})", status == 401)
+        status, payload = call(port, "GET", "/v1/models")
+        check(
+            f"front: /v1/models with the key ({status})",
+            status == 200 and json.loads(payload)["data"][0]["id"] == "support-agent-v7",
+        )
+
+        # request bytes: refused before the body is read
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            conn.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 65537\r\n\r\n"
+            )
+            answer = conn.recv(65536)
+        check(
+            f"front: a body declared above the bound -> 413 before it is sent ({answer[:60]!r})",
+            answer.startswith(b"HTTP/1.1 413") and b"request_too_large" in answer,
+        )
+        status, payload = call(port, "POST", "/v1/chat/completions", chat(pad="x" * 70000))
+        check(f"front: an oversized body -> 413 ({status})", status == 413)
+        answer = raw(
+            port,
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"2\r\n{}\r\n0\r\n\r\n",
+        )
+        check(
+            "front: a chunked body -> 411",
+            answer.startswith(b"HTTP/1.1 411") and b"content_length_required" in answer,
+        )
+        answer = raw(port, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n")
+        check("front: no Content-Length -> 411", answer.startswith(b"HTTP/1.1 411"))
+        for body, want in (
+            (b"not json", "request_not_json"),
+            (b"[1]", "request_not_an_object"),
+        ):
+            answer = raw(
+                port,
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body,
+            )
+            check(
+                f"front: {body!r} -> 400 {want}",
+                answer.startswith(b"HTTP/1.1 400") and want.encode() in answer,
+            )
+        answer = raw(
+            port,
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{}",
+            timeout=15,
+        )
+        check(
+            f"front: a short body -> 400 request_incomplete ({answer[:40]!r})",
+            b"request_incomplete" in answer,
+        )
+
+        # output tokens
+        for extra, want in (
+            ({"max_tokens": 513}, "output_tokens_above_cap"),
+            ({"max_completion_tokens": 1000}, "output_tokens_above_cap"),
+            ({"max_tokens": 10, "max_completion_tokens": 513}, "output_tokens_above_cap"),
+            ({"max_tokens": 0}, "output_tokens_invalid"),
+            ({"max_tokens": "5"}, "output_tokens_invalid"),
+            ({"max_tokens": True}, "output_tokens_invalid"),
+            ({"max_tokens": 5.0}, "output_tokens_invalid"),
+            ({"max_tokens": None}, "output_tokens_invalid"),
+        ):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat(**extra))
+            check(
+                f"front: {extra} -> 400 {want} ({status} {payload!r})",
+                status == 400 and code(payload) == want,
+            )
+        mark = len(engine_requests(case))
+        status, _ = call(port, "POST", "/v1/chat/completions", chat(user="absent"))
+        status2, _ = call(port, "POST", "/v1/chat/completions", chat(user="given", max_tokens=512))
+        relayed = [r for r in engine_requests(case)[mark:] if "user" in r.get("body", {})]
+        check(
+            f"front: the cap is injected when absent and a value at the cap passes ({relayed})",
+            status == status2 == 200
+            and [(r["body"]["user"], r["body"]["max_tokens"]) for r in relayed]
+            == [("absent", 512), ("given", 512)]
+            and all(r["auth"] for r in relayed),
+        )
+        status, _ = call(port, "POST", "/v1/chat/completions", chat(), auth=False)
+        check(f"front: chat without the key -> the engine's 401 ({status})", status == 401)
+
+        # streaming: relayed as it arrives, never buffered whole
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            body = json.dumps(chat(stream=True, stand_in={"chunks": 20, "delay": 0.1})).encode()
+            began = time.monotonic()
+            conn.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                + KEY.encode()
+                + b"\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body
+            )
+            first = b""
+            while b"data:" not in first:
+                first += conn.recv(65536)
+            first_at = time.monotonic() - began
+            rest = b""
+            while chunk := conn.recv(65536):
+                rest += chunk
+            total = time.monotonic() - began
+        check(
+            f"front: the first streamed chunk arrives before the stream ends ({first_at:.2f}s of {total:.2f}s)",
+            first_at < 1.0 and total > 1.5 and (first + rest).count(b"data:") == 20,
+        )
+
+        check(
+            f"front: a complete answer is never logged as a disconnect ({sink.logs('client_disconnected')})",
+            sink.logs("client_disconnected") == [],
+        )
+
+        # client disconnect closes the upstream at once
+        disconnects: tuple[tuple[str, dict[str, object]], ...] = (
+            ("while streaming", {"stream": True, "stand_in": {"chunks": 200, "delay": 0.05}}),
+            ("while the engine holds", {"stand_in": {"hold": 5}}),
+        )
+        for label, held in disconnects:
+            mark = len(engine_requests(case))
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            body = json.dumps(chat(**held)).encode()
+            conn.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                + KEY.encode()
+                + b"\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body
+            )
+            time.sleep(0.4)
+            conn.close()
+            aborted = None
+            for _ in range(100):
+                entries = [
+                    r for r in engine_requests(case)[mark:] if "stand_in" in r.get("body", {})
+                ]
+                if entries and "aborted" in entries[-1]:
+                    aborted = entries[-1]
+                    break
+                time.sleep(0.05)
+            check(
+                f"front: client closed {label} -> the engine saw its connection close ({aborted})",
+                aborted is not None and aborted["aborted"] is True and aborted.get("sent", 0) < 200,
+            )
+        check(
+            f"front: exactly the two disconnects are logged ({sink.logs('client_disconnected')})",
+            len(sink.logs("client_disconnected")) == 2,
+        )
+        content_free("front", sink, fx, case)
+
+
+def front_deadline_and_capacity() -> None:
+    with serving(max_response_s=1, max_num_seqs=1, max_num_queued_reqs=1) as (case, sink, _fx):
+        port = case.port
+        began = time.monotonic()
+        status, payload = call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 4}))
+        took = time.monotonic() - began
+        check(
+            f"front: past the deadline with nothing relayed -> 504 ({status} {payload!r} {took:.2f}s)",
+            status == 504 and code(payload) == "response_deadline_exceeded" and took < 2.5,
+        )
+        began = time.monotonic()
+        answer = raw(
+            port,
+            (
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                + KEY
+                + "\r\nContent-Length: "
+            ).encode()
+            + str(
+                len(json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1})))
+            ).encode()
+            + b"\r\n\r\n"
+            + json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1})).encode(),
+        )
+        took = time.monotonic() - began
+        check(
+            f"front: a stream past the deadline is cut, both sides closed ({took:.2f}s, {answer.count(b'data:')} chunks)",
+            took < 2.5 and 0 < answer.count(b"data:") < 100,
+        )
+        check("front: deadline events", len(sink.logs("response_deadline_exceeded")) == 2)
+
+        # one relay slot (max_num_queued_reqs = 1): a second request while one is held -> 503
+        held = __import__("threading").Thread(
+            target=lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 0.8})),
+            daemon=True,
+        )
+        held.start()
+        time.sleep(0.3)
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"front: past the relay bound -> 503 front_queue_full ({status} {payload!r})",
+            status == 503 and code(payload) == "front_queue_full",
+        )
+        held.join(5)
+        status, _ = call(port, "POST", "/v1/chat/completions", chat())
+        check(f"front: the slot is free again ({status})", status == 200)
+
+        # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed
+        idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(5)]
+        time.sleep(0.2)
+        try:
+            answer = raw(port, b"GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n")
+            check(
+                f"front: past every thread slot -> 503 front_saturated ({answer[:60]!r})",
+                answer.startswith(b"HTTP/1.1 503") and b"front_saturated" in answer,
+            )
+        finally:
+            for conn in idle:
+                conn.close()
+        time.sleep(0.3)
+        status, _ = call(port, "GET", "/health/live", auth=False)
+        check(f"front: slots come back when idle connections close ({status})", status == 200)
+
+
+FAIL_CLOSED = """
+import sys, time
+sys.path[:0] = [sys.argv[1]]
+from workers.deploy.adapters.vllm_adapter.serving_front import FrontLimits, ServingFront
+front = ServingFront(bind_host="127.0.0.1", port=int(sys.argv[2]), engine_port=int(sys.argv[3]),
+    limits=FrontLimits(1024, 8, 5.0, 1), health=lambda w: (200, b"{}"), event=lambda l, c: None)
+front.start()
+print("listening", flush=True)
+time.sleep(600)
+"""
+
+
+def front_fails_closed() -> None:
+    port = p2.free_port()
+    process = subprocess.Popen(
+        [sys.executable, "-c", FAIL_CLOSED, str(ROOT), str(port), str(p2.free_port())],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout is not None
+    check("fail closed: the front listens", process.stdout.readline().strip() == "listening")
+    status, _ = call(port, "GET", "/health/live", auth=False)
+    check(f"fail closed: answering while its process lives ({status})", status == 200)
+    os.kill(process.pid, signal.SIGKILL)
+    process.wait(10)
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        refused = False
+    except ConnectionRefusedError:
+        refused = True
+    check("fail closed: the serving port refuses connections once the controller dies", refused)
+
+
 def main() -> None:
     lifecycle_evidence()
     refusal_evidence()
     failure_evidence()
     cli_evidence()
+    front_allow_list_and_bounds()
+    front_deadline_and_capacity()
+    front_fails_closed()
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))

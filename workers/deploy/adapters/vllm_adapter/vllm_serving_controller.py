@@ -84,6 +84,7 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     compile_serving_inputs,
     validate_with_pinned_vllm,
 )
+from workers.deploy.adapters.vllm_adapter.serving_front import FrontLimits, ServingFront
 from workers.training.local_nvidia_provider import (
     ComputeLease,
     ComputeRequest,
@@ -116,6 +117,7 @@ LAUNCH_VARIABLES: Final = frozenset(
 )
 FIXED_PATH: Final = "/usr/bin:/bin"
 _KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+ENGINE_HOST: Final = "127.0.0.1"
 _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
@@ -191,7 +193,9 @@ class ProbeResult:
 
 
 class EngineProbe(Protocol):
-    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult: ...
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult: ...
 
 
 # -- settings ------------------------------------------------------------------------------------
@@ -204,6 +208,7 @@ class ServingSettings:
     bind_host: str
     port: int
     health_port: int
+    engine_port: int
     api_key_secret_ref: str
     approved_roots: tuple[Path, ...]
     run_dir: Path
@@ -230,6 +235,7 @@ class ServingSettings:
             bind_host=required("SOVRA_SERVING_BIND_HOST"),
             port=_port(required("SOVRA_SERVING_PORT")),
             health_port=_port(required("SOVRA_SERVING_HEALTH_PORT")),
+            engine_port=_port(required("SOVRA_SERVING_ENGINE_PORT")),
             api_key_secret_ref=required("SOVRA_SERVING_API_KEY_REF"),
             approved_roots=roots,
             run_dir=run_dir,
@@ -239,10 +245,16 @@ class ServingSettings:
             stop_grace_s=_bounded(env, "SOVRA_SERVING_STOP_GRACE_S", 30.0, 0.1, 600.0),
         )
 
+    def __post_init__(self) -> None:
+        if len({self.port, self.health_port, self.engine_port}) != 3:
+            raise ValueError("the serving, health and engine ports must differ")
+
     def declaration(self) -> ServingDeclaration:
+        """The engine's declaration: loopback only, on the engine port. The declared serving
+        address is held by the controller's bounded front (serving_front.py)."""
         return ServingDeclaration(
-            bind_host=self.bind_host,
-            ports=(self.port,),
+            bind_host=ENGINE_HOST,
+            ports=(self.engine_port,),
             api_key_secret_ref=self.api_key_secret_ref,
             approved_roots=self.approved_roots,
         )
@@ -421,9 +433,13 @@ class HttpEngineProbe:
     def __init__(self, http: Callable[..., tuple[int, bytes]] = _http) -> None:
         self._http = http
 
-    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult:
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult:
+        """The engine's own `/health` on its loopback address (`engine`), then the API, the key
+        check and an uncached inference through the serving address (the bounded front)."""
         base = f"http://{endpoint}"
-        status, _ = self._http("GET", f"{base}/health")
+        status, _ = self._http("GET", f"http://{engine or endpoint}/health")
         if status != 200:
             return ProbeResult(False, "engine_health_unavailable")
         status, _ = self._http("GET", f"{base}/v1/models")
@@ -643,9 +659,16 @@ class ServingController:
         except OSError:
             return ServingOutcome("REFUSED", "health_port_unavailable")
         try:
-            return self._lease_and_launch(
-                project_id, model_version_id, deployment_key, compiled, api_key
-            )
+            try:
+                front = self._serve_front(compiled)
+            except OSError:
+                return ServingOutcome("REFUSED", "serving_port_unavailable")
+            try:
+                return self._lease_and_launch(
+                    project_id, model_version_id, deployment_key, compiled, api_key
+                )
+            finally:
+                front.close()
         finally:
             server.shutdown()
             server.server_close()
@@ -707,8 +730,8 @@ class ServingController:
             "project_id": approved.project_id,
             "model_version_id": approved.model_version_id,
             "deployment_id": deployment_key,
-            "host": self._settings.bind_host,
-            "port": self._settings.port,
+            "host": ENGINE_HOST,
+            "port": self._settings.engine_port,
         }
         artifact = VerifiedArtifactRef(
             organization_id=approved.organization_id,
@@ -814,7 +837,12 @@ class ServingController:
         while not self._stop.is_set():
             if supervision.process.poll() is not None:
                 return self._terminate_and_close("engine_exited")
-            result = self._probe.probe(supervision.row.endpoint, served, api_key)
+            result = self._probe.probe(
+                supervision.row.endpoint,
+                served,
+                api_key,
+                engine=_address(ENGINE_HOST, self._settings.engine_port),
+            )
             if result.unsafe:
                 return self._terminate_and_close(result.code)
             if result.ready:
@@ -897,26 +925,43 @@ class ServingController:
         )
         return live, live and fresh and supervision.ready
 
+    def _health_answer(self, which: str) -> tuple[int, bytes]:
+        live, ready = self.health()
+        ok = live if which == "live" else ready
+        body = json.dumps(
+            {"status": "ok" if ok else "unavailable", "deployment_id": self.serving_id()}
+        ).encode()
+        return (200 if ok else 503), body
+
+    def _serve_front(self, compiled: CompiledServingInputs) -> ServingFront:
+        limits = compiled.front_limits
+        front = ServingFront(
+            bind_host=self._settings.bind_host,
+            port=self._settings.port,
+            engine_port=self._settings.engine_port,
+            limits=FrontLimits(
+                max_request_bytes=limits["max_request_bytes"],
+                max_output_tokens=limits["max_output_tokens"],
+                max_response_s=float(limits["max_response_s"]),
+                max_in_flight=int(compiled.expected_namespace["max_num_queued_reqs"]),
+            ),
+            health=self._health_answer,
+            event=lambda level, code: self._log(level, code, self.serving_id()),
+        )
+        front.start()
+        return front
+
     def _serve_health(self) -> ThreadingHTTPServer:
         controller = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 -- http.server's hook name
-                live, ready = controller.health()
-                if self.path == "/health/live":
-                    ok = live
-                elif self.path == "/health/ready":
-                    ok = ready
-                else:
+                which = {"/health/live": "live", "/health/ready": "ready"}.get(self.path)
+                if which is None:
                     self.send_error(404)
                     return
-                body = json.dumps(
-                    {
-                        "status": "ok" if ok else "unavailable",
-                        "deployment_id": controller.serving_id(),
-                    }
-                ).encode()
-                self.send_response(200 if ok else 503)
+                status, body = controller._health_answer(which)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

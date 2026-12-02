@@ -9,6 +9,7 @@ Run on the GPU host (no host double, no stand-in engine):
   uv sync --all-packages && uv sync --project workers/deploy/vllm_engine --frozen
   SOVRA_DATABASE_URL=... SOVRA_APP_DB_PASSWORD=... SOVRA_FTF1003_MODEL_DIR=/approved/models/<small chat model> \\
   SOVRA_OPENBAO_ADDR=... SOVRA_OPENBAO_TOKEN=... SOVRA_SERVING_API_KEY_REF=openbao://... \\
+  SOVRA_FTF1003_API_KEY=<the key that reference resolves to, for the load rows> \\
   uv run --no-sync python3 tests/integration/test_ftf_1003_real_gpu.py
 
 SOVRA_FTF1003_MODEL_DIR is a small chat model in safetensors form (config.json, tokenizer files,
@@ -43,6 +44,85 @@ def blocked(reason: str) -> None:
     sys.exit(2)
 
 
+def _chat(port: int, key: str, body: dict[str, Any]) -> tuple[int, float]:
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    began = time.monotonic()
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            request, timeout=600
+        ) as r:
+            r.read()
+            return r.status, time.monotonic() - began
+    except urllib.error.HTTPError as exc:
+        return exc.code, time.monotonic() - began
+
+
+def front_under_load(port: int, key: str, run_dir: Path, deployment_id: str) -> None:
+    """Owed rows (docs/certifications/gpu-owed.md): the bounded front under load on the real
+    engine, the engine's own queue bound answering 503, and a client disconnect aborting the
+    request inside the engine."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not key:
+        p2i.check(
+            "SOVRA_FTF1003_API_KEY (the endpoint key the reference resolves to) is set", False
+        )
+        return
+    long = {
+        "model": p2i.SERVING["served_model_name"],
+        "messages": [{"role": "user", "content": "Count from one to two hundred in words."}],
+        "max_tokens": 256,
+        "temperature": 0,
+    }
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(lambda _: _chat(port, key, long), range(12)))
+    statuses = sorted(status for status, _ in results)
+    p2i.check(
+        f"load: 12 concurrent requests -> served or a typed 503, nothing else ({statuses})",
+        set(statuses) <= {200, 503} and 200 in statuses and 503 in statuses,
+    )
+    served = sorted(t for status, t in results if status == 200)
+    print(
+        json.dumps(
+            {
+                "front_load": {
+                    "served": len(served),
+                    "refused_503": statuses.count(503),
+                    "latency_s_p50": served[len(served) // 2] if served else None,
+                }
+            }
+        )
+    )
+    over, _ = _chat(port, key, {**long, "max_tokens": 257})
+    p2i.check(f"load: max_tokens above the cap -> 400 at the front ({over})", over == 400)
+    import socket as _socket
+
+    body = json.dumps({**long, "stream": True}).encode()
+    conn = _socket.create_connection(("127.0.0.1", port), timeout=60)
+    conn.sendall(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+        + key.encode()
+        + b"\r\nContent-Type: application/json\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    while b"data:" not in conn.recv(65536):
+        pass
+    conn.close()
+    time.sleep(3)
+    log = (run_dir / deployment_id / "engine.log").read_text(errors="replace").lower()
+    p2i.check("disconnect: the engine aborted the streamed request", "abort" in log)
+
+
 def main() -> None:
     if (
         shutil.which("nvidia-smi") is None
@@ -54,6 +134,7 @@ def main() -> None:
         "SOVRA_APP_DB_PASSWORD",
         "SOVRA_FTF1003_MODEL_DIR",
         "SOVRA_SERVING_API_KEY_REF",
+        "SOVRA_FTF1003_API_KEY",
         "SOVRA_OPENBAO_ADDR",
         "SOVRA_OPENBAO_TOKEN",
     ):
@@ -81,7 +162,17 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config = run_dir / "ftf1003-real-gpu.json"
     config.write_text(
-        json.dumps({**p2i.SERVING, "max_model_len": 2048, "gpu_memory_utilization": 0.8})
+        json.dumps(
+            {
+                **p2i.SERVING,
+                "max_model_len": 2048,
+                "gpu_memory_utilization": 0.8,
+                # small bounds so the real engine's queue and the front's cap are reached
+                "max_num_seqs": 2,
+                "max_num_queued_reqs": 4,
+                "max_output_tokens": 256,
+            }
+        )
     )
     port, health_port = p2i.free_port(), p2i.free_port()
     env = {
@@ -90,6 +181,7 @@ def main() -> None:
         "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
         "SOVRA_SERVING_PORT": str(port),
         "SOVRA_SERVING_HEALTH_PORT": str(health_port),
+        "SOVRA_SERVING_ENGINE_PORT": str(p2i.free_port()),
         "SOVRA_SERVING_APPROVED_ROOTS": str(model.parent),
         "SOVRA_SERVING_RUN_DIR": str(run_dir),
         "SOVRA_SERVING_MIN_VRAM_GB": "4",
@@ -149,6 +241,9 @@ def main() -> None:
         )
         rc, out = p2i.run_cli(["serving", "status", *args], env)
         p2i.check(f"status ready ({out})", rc == 0 and out[-1]["observed_state"] == "ready")
+        front_under_load(
+            port, os.environ.get("SOVRA_FTF1003_API_KEY", ""), real.base, deployment_id
+        )
         rc, out = p2i.run_cli(["serving", "stop", *args], env)
         p2i.check(f"stop -> TERMINATED ({out})", rc == 0 and out[-1]["status"] == "TERMINATED")
     start.wait(120)
