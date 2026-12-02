@@ -113,6 +113,8 @@ export interface DatasetIssueResolutionUIProps {
 
 const REASON_MAX = 2000;
 const PAGE_SIZE = 50;
+// FTF-0516-F1: native buttons meet the 24 px target size (WCAG 2.5.8; --target-min in tokens.css).
+const TARGET = { minBlockSize: "var(--target-min)", minInlineSize: "var(--target-min)" } as const;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_TIME = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
@@ -824,7 +826,12 @@ export function DatasetIssueResolutionUI({
       style={{ overflowWrap: "anywhere", minInlineSize: 0, maxInlineSize: "100%" }}
     >
       <h2>{tr("heading")}</h2>
-      <button type="button" onClick={() => void load()} disabled={loading || submitting}>
+      <button
+        style={TARGET}
+        type="button"
+        onClick={() => void load()}
+        disabled={loading || submitting}
+      >
         {loading ? tr("loading") : tr("loadReport")}
       </button>
       {error ? <p role="alert">{renderError(error)}</p> : null}
@@ -906,6 +913,7 @@ export function DatasetIssueResolutionUI({
                   </span>
                 ) : null}
                 <button
+                  style={TARGET}
                   type="button"
                   onClick={() => {
                     setSelected(entry.issue_id);
@@ -920,7 +928,12 @@ export function DatasetIssueResolutionUI({
             ))}
           </ul>
           {loaded.next !== null ? (
-            <button type="button" onClick={() => void loadMore()} disabled={loading || submitting}>
+            <button
+              style={TARGET}
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loading || submitting}
+            >
               {tr("loadMore")}
             </button>
           ) : null}
@@ -997,7 +1010,7 @@ export function DatasetIssueResolutionUI({
                       ))}
                     </ul>
                   ) : null}
-                  <button type="submit" disabled={!canSubmit}>
+                  <button style={TARGET} type="submit" disabled={!canSubmit}>
                     {submitting ? tr("submitting") : tr("recordDecision")}
                   </button>
                 </div>
