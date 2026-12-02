@@ -26,7 +26,11 @@ from typing import Any, Final
 from sqlalchemy import BigInteger, DateTime, Integer, String, select
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, Session, mapped_column
-from workers.training.preflight_calibration import CALIBRATION_PROBE_SHA256, MeasuredCalibration
+from workers.training.preflight_calibration import (
+    CALIBRATION_PROBE_SHA256,
+    MAX_STORED_INT,
+    MeasuredCalibration,
+)
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
@@ -47,6 +51,8 @@ __all__ = [
 ]
 
 _MAX_TEXT: Final = 200
+# tokens_per_step and measured_steps are INTEGER columns.
+MAX_INT32: Final = 2**31 - 1
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -127,7 +133,9 @@ def _measured_ok(m: object) -> bool:
         return False
     numbers = (m.tokens_per_second, m.tokens_per_step, m.measured_steps, m.elapsed_ns)
     return (
-        all(type(n) is int and n > 0 for n in (*numbers, m.peak_memory_bytes))
+        all(type(n) is int and 0 < n <= MAX_STORED_INT for n in (*numbers, m.peak_memory_bytes))
+        and m.tokens_per_step <= MAX_INT32
+        and m.measured_steps <= MAX_INT32
         and _hex64(m.config_sha256)
         and _hex64(m.report_sha256)
         and _hex64(m.probe_sha256)

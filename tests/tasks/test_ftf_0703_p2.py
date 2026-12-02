@@ -232,6 +232,17 @@ def part_r(m: Any = pc) -> None:
             "blocked_external": False,
         },
     )
+    script = pc.CALIBRATION_PROBE_SCRIPT
+    check(
+        "R1",
+        "the timer stops only after the device is synchronized, and starts after warm-up and a sync",
+        script.index("torch.cuda.synchronize(device)\n    torch.cuda.reset_peak_memory_stats")
+        < script.index("started = time.perf_counter_ns()")
+        < script.index('for _ in range(args["measured_steps"])')
+        < script.rindex(
+            "torch.cuda.synchronize(device)\n    elapsed = time.perf_counter_ns() - started"
+        ),
+    )
     check(
         "R1",
         "the probe digest is the script's sha256",
@@ -326,6 +337,18 @@ def part_r(m: Any = pc) -> None:
             cases.append(
                 (f"{key}={bad!r}", text(report(**{key: bad})), "calibration_probe_unparseable")
             )
+    cases.append(
+        (
+            "peak memory past BIGINT",
+            text(report(peak_memory_bytes=2**63)),
+            "calibration_probe_unparseable",
+        )
+    )
+    check(
+        "R2",
+        "peak memory exactly at the BIGINT bound is read",
+        code(parsed(m, text(report(peak_memory_bytes=2**63 - 1)))) is None,
+    )
     for key in ("device_name", "torch_version", "cuda_version"):
         for bad in ("", None, 3):
             cases.append(
@@ -699,6 +722,10 @@ def part_s(m: Any = store) -> None:
             ("driver_version", ""),
             ("cuda_version", "1" * 65),
             ("torch_version", "\x00"),
+            ("peak_memory_bytes", 2**63),
+            ("elapsed_ns", 2**63),
+            ("tokens_per_step", 2**31),
+            ("measured_steps", 2**31),
             ("measured_at", NOW.replace(tzinfo=None)),
             ("measured_at", "2026-12-01"),
         ):
@@ -724,6 +751,22 @@ def part_s(m: Any = store) -> None:
         check("S2", "no refusal wrote an audit event", len(audits) == before)
         state["experiment"] = SimpleNamespace(id=EXP, project_id=PROJECT, config_sha256=SHA)
         _, row = record(worker_id="w" * 200, actor=RecordingActor("a" * 200, "r" * 200))
+        check(
+            "S2",
+            "the largest storable numbers are accepted",
+            isinstance(
+                record(
+                    measured=measured(
+                        config_sha256=SHA,
+                        peak_memory_bytes=2**63 - 1,
+                        elapsed_ns=2**63 - 1,
+                        tokens_per_step=2**31 - 1,
+                        measured_steps=2**31 - 1,
+                    )
+                )[1],
+                m.TrainingPreflightCalibration,
+            ),
+        )
         check(
             "S2",
             "ids of exactly 200 characters are accepted",

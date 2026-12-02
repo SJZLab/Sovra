@@ -437,6 +437,7 @@ def section_live(env: Any, client: Any, fx: Any, art: Any, app_url: str) -> dict
         and body["devices"][0]["estimate"]["duration"]["min_seconds"] is None,
     )
     state["row"] = row[0] if row else None
+    state["measured"] = run.result
     state["cfg"] = cfg
     return state
 
@@ -462,6 +463,40 @@ def section_tamper(env: Any, fx: Any, foreign: Any, state: dict[str, Any]) -> No
     check(
         f"the guard refuses a row naming another organization's project for this experiment ({failed})",
         failed is not None,
+    )
+    # Same organization, another project: the guard alone refuses it (the experiment is visible to
+    # this tenant, only its project differs).
+    sibling = env.world("cal-0703-sibling").project_id
+    failed = owner_fails(env, insert, **{**row, "project_id": sibling})
+    check(
+        f"owner: the guard refuses a row naming another project of the same organization ({failed})",
+        failed is not None
+        and "a calibration names an experiment of its project at its config hash" in failed,
+    )
+
+    def sibling_insert(session: Session) -> None:
+        session.execute(text(insert), {**row, "project_id": sibling})
+
+    _, error = fx.run(sibling_insert)
+    check(
+        f"sovra_app: the guard refuses a row naming another project of the same organization ({error})",
+        error is not None
+        and "a calibration names an experiment of its project at its config hash" in str(error),
+    )
+    _, error = fx.run(
+        lambda s: store.record_preflight_calibration(
+            s,
+            fx.ctx,
+            project_id=sibling,
+            experiment_id=row["experiment_id"],
+            measured=state["measured"],
+            worker_id="w",
+            actor=ACTOR,
+        )
+    )
+    check(
+        f"the store: the experiment under another project of the same organization is not_found ({error})",
+        isinstance(error, store.PreflightCalibrationError) and error.code == "not_found",
     )
     for sql in (f"UPDATE {TABLE} SET tokens_per_second = 1", f"DELETE FROM {TABLE}"):
         _, error = fx.run(lambda s, sql=sql: s.execute(text(sql)))

@@ -61,6 +61,8 @@ MEASURED_STEPS: Final = 8
 INPUT_KIND: Final = "uniform_random_token_ids"
 PROBE_TIMEOUT_SECONDS: Final = 1800.0
 MAX_REPORT_CHARS: Final = 65536
+# The largest value a PostgreSQL BIGINT holds; a larger measured number is refused, typed.
+MAX_STORED_INT: Final = 2**63 - 1
 CALIBRATION_BLOCKED_CODES: Final = (
     "device_not_qualified",
     "invalid_calibration_request",
@@ -305,7 +307,8 @@ def calibration_request(
 
 
 def _positive_int(value: object) -> bool:
-    return type(value) is int and value > 0
+    """A positive integer that fits the BIGINT column it is stored in."""
+    return type(value) is int and 0 < value <= MAX_STORED_INT
 
 
 def parse_calibration_report(
