@@ -1,0 +1,403 @@
+# Data-flow diagrams (FTF-1804)
+
+Version 1. Written against `relay/FTF-H027-P4c1-r1` at 7d3560b6 (2026-12-02). That branch adds the
+`gateway` boundary surface.
+
+This page maps where Factory data goes. It covers seven categories: source, browser, control, data,
+history, model and telemetry. It describes what the code does, not what the Release 1
+specification asks for.
+
+The map in section 6 is not typed in and trusted. `tests/documentation/test_ftf_1804.py` derives
+each list below from the repository and fails when the page differs from the code:
+
+- **Boundary surfaces.** These come from `packages/security/privacy_boundary.py`
+  (`BOUNDARY_SURFACES`, the FTF-0901 effect surface of each, and where the boundary refuses a raw
+  body).
+- **Declared endpoints.** These come from the committed manifest
+  `infra/policies/private_data_plane.yaml`, together with its profile and digest.
+- **Route groups.** These are the routers `apps/api/app/main.py` mounts. The test also builds the
+  real app and checks that every mounted route belongs to a mapped group.
+- **Process entry points.** These are every `__main__` module under `apps/api/app` and `workers`,
+  with its sub-commands.
+- **Outbound call sites.** A call site is every top-level definition that references an outbound
+  transport, resolved through its imports. The transports are:
+  - the FTF-H006 guard;
+  - the private-boundary entry points;
+  - the LiteLLM gateway transport;
+  - `urllib.request.urlopen`, `socket.create_connection` and `sqlalchemy.create_engine`.
+
+  For each call site, the test computes the route it takes and the boundary surface the code names.
+  It also computes whether an entry point imports its way to it (`live`) or none does
+  (`library-only`).
+- **Cluster and Temporal clients.** These are modules that name the `kubectl` binary and modules
+  that import `temporalio`.
+- **Trust boundaries.** These are the TB table of `docs/operations/security_architecture.md`.
+
+The test also derives two things the page must agree with:
+
+- **The diagrams.** Every flow is drawn exactly once, as a labelled edge in a diagram below, and no
+  edge is unlabelled.
+- **The strict-privacy statement.** Section 4 states a verdict that the test computes, never one
+  the page asserts.
+
+## 1. How to read a flow
+
+Each flow has an id (`F01`...). It names the trust boundary it crosses (TB1–TB10, as defined in the
+security architecture), the boundary surface it is policed on (if any), and what crosses that
+boundary:
+
+| `crosses` | Meaning |
+|---|---|
+| `content` | Tenant content can cross: datasets, prompts, model outputs, review records, artifacts. |
+| `reference_only` | Only a reference crosses: a repository or model name, a revision or a digest. No tenant dataset or prompt crosses. |
+| `identity_only` | Only identity material crosses: OIDC token, refresh and key-set calls. |
+| `secret_only` | Only a secret reference is resolved: OpenBao lookups. |
+| `health_only` | Only a reachability or health check crosses. |
+| `telemetry_only` | Only FTF-0903 content-free events cross. The boundary refuses a raw body on this surface. |
+
+A call site's `route` is computed from the transports it uses:
+
+| `route` | Meaning |
+|---|---|
+| `boundary` | Always through the private boundary (`*_in_boundary`, `boundary_fetch`, `open_boundary_stream`). |
+| `boundary_or_guard` | Through the boundary when `SOVRA_PRIVATE_BOUNDARY` names a manifest. Otherwise through the FTF-H006 guard only (risk R15 in the security architecture). |
+| `guard` | Through the FTF-H006 guard only. The boundary never sees it. |
+| `raw` | A raw socket or `urlopen` with neither guard nor boundary. |
+| `database` | A SQLAlchemy engine to Postgres. The manifest declares Postgres on the `data` surface for network-policy rendering (FTF-H027-P3a). The in-process boundary does not police it. |
+| `transport` | The implementation of a transport itself. It has no flow of its own. |
+
+## 2. Deployed profile
+
+The map is written for the committed manifest: boundary `sovra-local-stack`, profile `zero_egress`.
+
+- **Declared endpoints.** The API is declared on the `preview` and `browser` surfaces. Object
+  storage is declared on `data`, `training` and `registry`, Postgres on `data`, and Temporal on
+  `history`.
+- **Empty surfaces.** `source`, `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
+  nothing. Under this profile every call on those surfaces is refused before a socket opens.
+- **Scope.** The shipped Docker stack's `api` service runs the readiness bootstrap
+  (`app.config.docker_local_stack`), not the product API. CI runs the routed transports with
+  `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
+- **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
+  committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
+  (`map_not_for_this_manifest`) until the map is rewritten for it.
+
+## 3. Diagrams
+
+Edges are labelled with their flow id. The full record of each flow (surface, trust boundary and
+what crosses it) is in section 6.
+
+### 3.1 Browser and control
+
+```mermaid
+flowchart LR
+  browser[User browser] -->|F01| api[Factory API]
+  api -->|F02| idp[Organization identity provider]
+  api -->|F03| pg[(Factory Postgres)]
+  api -->|F10| openbao[OpenBao secret manager]
+  api -->|F12| components[MLflow and Argilla health endpoints]
+  ops[Operator commands] -->|F23| pg
+  ops -->|F24| stack[Local stack services]
+  trainw[Training worker] -->|F17| pg
+```
+
+### 3.2 Source and data
+
+```mermaid
+flowchart LR
+  api[Factory API] -->|F04| objstore[(Private object storage)]
+  api -->|F05| datasrc[Customer dataset stores]
+  api -->|F06| datasrc
+  api -->|F07| github[GitHub]
+  api -->|F13| argilla[Argilla]
+  evalw[Evaluation worker] -->|F19| pg[(Factory Postgres)]
+  evalw -->|F20| objstore
+  ops[Operator commands] -->|F26| objstore
+```
+
+### 3.3 Model
+
+```mermaid
+flowchart LR
+  api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
+  evalw[Evaluation worker] -->|F09| gateway
+  api -->|F11| hf[Hugging Face]
+  trainw[Training worker] -->|F14| mlflow[MLflow]
+  api -->|F15| objstore[(Private object storage)]
+  trainw -->|F16| objstore
+  trainw -->|F18| cluster[GPU node or Kubernetes namespace]
+```
+
+### 3.4 History and telemetry
+
+```mermaid
+flowchart LR
+  api[Factory API] -->|F21| temporal[(Temporal history)]
+  api -->|F22| logs[Process logs and telemetry]
+```
+
+## 4. Strict privacy statement
+
+Strict privacy claim: **BLOCKED**
+
+The claim is that, under the deployed profile, no tenant content can reach a destination outside
+the declared boundary through a documented path. The test computes this statement
+(`strict_privacy_blockers`). It holds only when every one of these is true:
+
+- the profile is `zero_egress` or `air_gapped`;
+- the map is written for this exact manifest (digest);
+- every declared endpoint is documented, and no undeclared one is;
+- every outbound call site in the code is documented;
+- no call site takes a `guard` or `raw` route;
+- no deployment setting points a gateway, identity provider, object store or database at an
+  address its surface does not declare;
+- no documented flow carries content out of the deployment (TB5).
+
+An undocumented content path, or an external judge or provider route in the configuration, blocks
+the claim. The test shows this both ways:
+
+- On a copy of this configuration where every call site goes through the boundary, the claim holds.
+- The claim turns RED if any one of these is added:
+  - an external gateway, identity provider or database in the settings;
+  - an undeclared or public judge endpoint;
+  - a relaxed profile;
+  - a judge call site routed off the boundary;
+  - a new unguarded call site;
+  - a judge flow documented as leaving the deployment.
+
+Today the claim is **blocked**. The 18 blockers in section 6 are the call sites that do not go
+through the boundary. They fall into four groups:
+
+- **FTF-H027-P4c-B follow-ups.** These are MLflow, Argilla, the component-binding health checks,
+  the OpenBao secret lookup, the S3/MinIO source preview and the REST trace source.
+- **Acquisition-stage reads.** These are the GitHub and Hugging Face reads. A Control-plane ruling
+  allows them outside the boundary because they read by reference and stay behind the FTF-H006
+  guard. They are still outbound, and they are not refused under `zero_egress`; that refusal is
+  still open as ruling (c) of FTF-H027-P4c-1.
+- **The local-stack readiness check.** It opens raw TCP connections to the stack's own services.
+- **One unwired path.** The MLflow client is `library-only`, but it is counted anyway, so it cannot
+  become live unnoticed.
+
+## 5. Limits
+
+These are the limits of this map. They are not claims about the product.
+
+- **Flows.** Each flow is written by hand from the code. The test proves:
+  - each one is drawn and has a known boundary;
+  - every call site, route group and entry point names an existing flow;
+  - a boundary call site's flow is on the surface the code names.
+
+  It does not prove that a route group's `flows` list is complete. The import closure of a group
+  over-approximates what it calls, so the list is a reviewed reading, not a derived set.
+- **Inventory scope.** The call-site inventory covers HTTP, raw sockets and SQLAlchemy engines in
+  `apps/api/app`, `workers` and `packages`. It does not cover these:
+  - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The `kubectl`
+    binary is covered separately, as a cluster client.
+  - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
+  - **Subprocesses that open their own sockets.**
+  - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
+    network policy (FTF-0902, FTF-H027-P3a) are the controls for those.
+- **Temporal.** No production module imports `temporalio` yet. F21 is the declared history path. It
+  has no caller in code until the workflow tasks land, and the test fails when one appears without
+  a map entry.
+- **Deployment settings.** The committed verdict is computed with no deployment settings, because
+  the repository commits none for the product API. The same function checks an operator's settings:
+  the gateway, identity-provider, object-store and database URLs must each be an endpoint their
+  surface declares.
+- **What is not proven.** "Strict privacy claim" here means only what section 4 computes. It is not
+  a measurement of egress, which is the FTF-0909 zero-egress report's job. A blocked claim says no
+  more than that the listed paths exist. A claim that holds does not show that no data can ever
+  leave: operator access, model memorization and a privileged host compromise stay outside the
+  threat model, as the manifest records.
+
+## 6. Data-flow map (machine-checked)
+
+Field rules are enforced by the test, and section 3 must draw every flow below.
+
+- `surfaces` lists every boundary surface in code order. Each has its category and FTF-0901 effect
+  surface, the manifest's endpoint names, and `telemetry_only` exactly where the boundary refuses a
+  raw body.
+- `route_groups` and `entry_points` are exactly the mounted routers and the `__main__` modules. An
+  entry point with no flow says why in `local`.
+- `call_sites` is exactly the derived inventory, with transports, route, surface and wiring as
+  computed.
+- `strict_privacy` is exactly what the test computes.
+
+```yaml data-flow-map
+version: 1
+written_against: 7d3560b6
+profile:
+  manifest: infra/policies/private_data_plane.yaml
+  boundary_id: sovra-local-stack
+  profile: zero_egress
+  digest: aae68797df6089ae45780667713bd7d8622677bbbe8987de577493122691a1b3
+surfaces:
+  source: {category: source, effect_surface: source, crosses: content, trust_boundary: TB3, endpoints: []}
+  preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: [api]}
+  data: {category: data, effect_surface: data, crosses: content, trust_boundary: TB3, endpoints: [object-store, postgres]}
+  embedding: {category: model, effect_surface: model, crosses: content, trust_boundary: TB4, endpoints: []}
+  training: {category: model, effect_surface: model, crosses: content, trust_boundary: TB3, endpoints: [object-store]}
+  judge: {category: model, effect_surface: judge, crosses: content, trust_boundary: TB4, endpoints: []}
+  registry: {category: model, effect_surface: storage, crosses: content, trust_boundary: TB3, endpoints: [object-store]}
+  history: {category: history, effect_surface: history, crosses: content, trust_boundary: TB7, endpoints: [temporal]}
+  browser: {category: browser, effect_surface: browser, crosses: content, trust_boundary: TB1, endpoints: [api]}
+  telemetry: {category: telemetry, effect_surface: history, crosses: telemetry_only, trust_boundary: TB7, endpoints: []}
+  identity: {category: control, effect_surface: source, crosses: identity_only, trust_boundary: TB5, endpoints: []}
+  gateway: {category: model, effect_surface: model, crosses: content, trust_boundary: TB4, endpoints: []}
+flows:
+  F01: {category: browser, from: browser, to: api, surface: browser, trust_boundary: TB1, crosses: content, summary: "UI requests and responses under a session cookie; tenant data shown to an authorized member"}
+  F02: {category: control, from: api, to: idp, surface: identity, trust_boundary: TB5, crosses: identity_only, summary: "OIDC token, refresh and key-set calls"}
+  F03: {category: control, from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Tenant-scoped rows under FORCE row-level security and the non-superuser app role"}
+  F04: {category: data, from: api, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads, reads and review exports through the platform storage client"}
+  F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer S3 or MinIO dataset source during ingestion"}
+  F06: {category: source, from: api, to: datasrc, surface: null, trust_boundary: TB3, crosses: content, summary: "S3 or MinIO source preview and REST trace source validation, guard only"}
+  F07: {category: source, from: api, to: github, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "GitHub repository listing, branch refs and snapshot trees, read by reference"}
+  F08: {category: model, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Model calls; catalog discovery, connection validation, capability probes and route attestation"}
+  F09: {category: model, from: evalw, to: gateway, surface: judge, trust_boundary: TB4, crosses: content, summary: "LLM judge grading of candidate output (library-only today)"}
+  F10: {category: control, from: api, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "Connection secret references resolved"}
+  F11: {category: model, from: api, to: hf, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "Hugging Face revision and file digests, read by reference"}
+  F12: {category: control, from: api, to: components, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Component binding validation and health checks"}
+  F13: {category: data, from: api, to: argilla, surface: null, trust_boundary: TB8, crosses: content, summary: "Review records read from Argilla for an approved export"}
+  F14: {category: model, from: trainw, to: mlflow, surface: null, trust_boundary: TB4, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
+  F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
+  F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, reconciliation records, estimates and AUTO inputs"}
+  F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
+  F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
+  F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
+  F21: {category: history, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Declared workflow history path; no production Temporal client yet"}
+  F22: {category: telemetry, from: api, to: logs, surface: telemetry, trust_boundary: TB7, crosses: telemetry_only, summary: "Content-free FTF-0903 events and redacted log lines"}
+  F23: {category: control, from: ops, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Membership grant and revoke; upload expiry lookup"}
+  F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
+  F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+route_groups:
+  - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
+  - {builder: build_litellm_connection_router, module: app.litellm.connection_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_catalog_router, module: app.litellm.model_catalog_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_catalog_mapping_router, module: app.litellm.model_catalog_mapping_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_capability_router, module: app.litellm.model_capability_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_trainable_artifact_router, module: app.artifacts.artifact_routes, category: model, flows: [F01, F03]}
+  - {builder: build_project_router, module: app.projects.project_routes, category: control, flows: [F01, F03]}
+  - {builder: build_tool_definition_router, module: app.tools.tool_definition_routes, category: control, flows: [F01, F03]}
+  - {builder: build_critical_behavior_requirement_router, module: app.tools.critical_behavior_requirement_routes, category: control, flows: [F01, F03]}
+  - {builder: build_budget_policy_router, module: app.budget.budget_policy_routes, category: control, flows: [F01, F03]}
+  - {builder: build_cost_profile_router, module: app.costs.cost_profile_routes, category: control, flows: [F01, F03]}
+  - {builder: build_model_version_router, module: app.model_versions.model_version_routes, category: model, flows: [F01, F03]}
+  - {builder: build_model_import_router, module: app.model_versions.model_import_routes, category: model, flows: [F01, F03]}
+  - {builder: build_model_role_router, module: app.model_versions.model_role_routes, category: model, flows: [F01, F03]}
+  - {builder: build_dataset_source_connection_router, module: app.datasets.dataset_source_connection_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_dataset_router, module: app.datasets.dataset_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_quality_router, module: app.datasets.dataset_quality_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_split_manifest_router, module: app.datasets.dataset_split_manifest_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_mapping_router, module: app.datasets.dataset_mapping_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_direct_upload_router, module: app.datasets.direct_object_storage_upload_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_source_ingestion_router, module: app.datasets.dataset_source_ingestion_routes, category: source, flows: [F01, F03, F04, F05, F06, F10]}
+  - {builder: build_target_application_connection_router, module: app.target_connectors.target_application_connection_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_github_repository_listing_router, module: app.target_connectors.github_repository_listing_routes, category: source, flows: [F01, F03, F07]}
+  - {builder: build_github_branch_ref_router, module: app.target_connectors.github_branch_ref_routes, category: source, flows: [F01, F03, F07, F10]}
+  - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_github_source_snapshot_router, module: app.target_connectors.github_source_snapshot_routes, category: source, flows: [F01, F03, F07, F10]}
+  - {builder: build_discovered_agent_candidate_router, module: app.target_connectors.discovered_agent_candidate_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_component_binding_router, module: app.component_bindings.component_binding_routes, category: control, flows: [F01, F03, F12]}
+  - {builder: build_agent_manifest_router, module: app.target_connectors.agent_manifest_routes, category: source, flows: [F01, F03]}
+  - {builder: build_manifest_evidence_router, module: app.target_connectors.manifest_evidence_routes, category: source, flows: [F01, F03]}
+  - {builder: build_evaluation_suite_router, module: app.evaluation.evaluation_suite_routes, category: model, flows: [F01, F03]}
+  - {builder: build_evaluation_case_router, module: app.evaluation.evaluation_case_routes, category: model, flows: [F01, F03]}
+  - {builder: build_evaluation_run_router, module: app.evaluation.evaluation_run_routes, category: model, flows: [F01, F03]}
+  - {builder: build_discovered_agent_candidate_selection_router, module: app.target_connectors.discovered_agent_candidate_selection_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_training_experiment_router, module: app.training.training_experiment_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
+  - {builder: build_training_estimate_router, module: app.training.training_estimate_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
+  - {builder: build_review_export_router, module: app.reviews.review_export_routes, category: data, flows: [F01, F03, F04, F10, F12, F13]}
+entry_points:
+  - {module: app.auth.membership_admin_cli, commands: [grant, revoke], flows: [F23]}
+  - {module: app.config.docker_local_stack, commands: [], flows: [F24]}
+  - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
+  - {module: app.services.environment_preflight, commands: [], flows: [F24]}
+  - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
+  - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
+  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, preflight-calibration, provision, provisioning-security, reconcile, record-auto-inputs, submit, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
+call_sites:
+  - {module: app.artifacts.base_model_revision_digest_resolver, symbol: HuggingFaceResolutionInputs, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.artifacts.private_s3_artifact_resolver, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F15, wiring: live}
+  - {module: app.auth.membership_admin_cli, symbol: main, transports: [create_engine], route: database, surface: null, flow: F23, wiring: live}
+  - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: compute_health, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B (component bindings)}
+  - {module: app.component_bindings.component_binding_crud, symbol: validate_component_binding, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B (component bindings)}
+  - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, follow_up: none assigned (local stack readiness check; for a Control-plane ruling)}
+  - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_rest_trace_source, transports: [guarded_fetch], route: guard, surface: null, flow: F06, wiring: library-only, follow_up: FTF-H027-P4c-B (database and trace sources)}
+  - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: validate_and_preview_s3_minio_source, transports: [guarded_fetch], route: guard, surface: null, flow: F06, wiring: live, follow_up: FTF-H027-P4c-B (S3 source preview)}
+  - {module: app.datasets.source_s3, symbol: SourceTransport, transports: [boundary_fetch, guarded_fetch, guarded_stream_fetch, open_boundary_stream], route: boundary_or_guard, surface: source, flow: F05, wiring: live}
+  - {module: app.datasets.upload_sweeper, symbol: _database_expiry_lookup, transports: [create_engine], route: database, surface: null, flow: F23, wiring: live}
+  - {module: app.main, symbol: create_app, transports: [create_engine], route: database, surface: null, flow: F03, wiring: live}
+  - {module: app.services.storage_semantics_client, symbol: S3Client, transports: [urlopen_in_boundary], route: boundary, surface: data, flow: [F04, F20, F26], wiring: live}
+  - {module: app.target_connectors.github_accessible_repository_listing, symbol: list_accessible_repositories, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_app_token_read_only_secret_integration, symbol: validate_github_repository_access, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_branch_ref_resolver, symbol: list_branches, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_branch_ref_resolver, symbol: resolve_ref_to_commit, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: capture_github_source_snapshot, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: fetch_commit_tree_sha, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: list_tree_recursive, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: packages.integrations.argilla.client, symbol: ArgillaTransport, transports: [guarded_stream_fetch], route: guard, surface: null, flow: F13, wiring: live, follow_up: FTF-H027-P4c-B (Argilla)}
+  - {module: packages.integrations.mlflow.client, symbol: MlflowClient, transports: [guarded_fetch], route: guard, surface: null, flow: F14, wiring: library-only, follow_up: FTF-H027-P4c-B (MLflow)}
+  - {module: packages.litellm_client.connection_validation, symbol: _check_management, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.connection_validation, symbol: validate_connection, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.gateway_transport, symbol: gateway_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.gateway_transport, symbol: gateway_stream_fetch, transports: [guarded_stream_fetch, guarded_stream_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.litellm_registration_capability_detection, symbol: detect_registration_capability, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.model_group_info_optional_enrichment, symbol: enrich_visible_model_groups, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.real_chat_probe, symbol: probe_chat, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.real_constrained_decoding_probe, symbol: probe_constrained_choice, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: library-only}
+  - {module: packages.litellm_client.real_streaming_probe, symbol: probe_stream_chat, transports: [gateway_stream_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.real_structured_output_probe, symbol: probe_structured_output, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.real_tool_call_probe, symbol: probe_tool_call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.route_attestation, symbol: attest_route, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: library-only}
+  - {module: packages.litellm_client.secret_manager_integration, symbol: _send_once, transports: [urlopen], route: raw, surface: null, flow: F10, wiring: live, follow_up: FTF-H027-P4c-B (secret manager)}
+  - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPSConnection, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
+  - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_engine], route: database, surface: null, flow: F19, wiring: live}
+  - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
+  - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
+  - {module: workers.training.compute_estimate_binding, symbol: session_factory_from_environment, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
+  - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+cluster_clients:
+  - {module: app.services.environment_preflight, flow: null, note: "runs kubectl version --client only; contacts no cluster"}
+  - {module: workers.training.provisioning_security_policies, flow: F18}
+temporal_clients: []
+strict_privacy:
+  verdict: blocked
+  blockers:
+    - outside_boundary:app.artifacts.base_model_revision_digest_resolver::HuggingFaceResolutionInputs
+    - outside_boundary:app.artifacts.hugging_face_artifact_resolver::resolve_and_verify_huggingface_artifact
+    - outside_boundary:app.artifacts.hugging_face_artifact_resolver::resolve_huggingface_snapshot
+    - outside_boundary:app.component_bindings.component_binding_crud::compute_health
+    - outside_boundary:app.component_bindings.component_binding_crud::validate_component_binding
+    - outside_boundary:app.config.docker_local_stack::check_tcp_reachable
+    - outside_boundary:app.datasets.database_api_trace_source_contract_and_fail_closed_validation::validate_and_preview_rest_trace_source
+    - outside_boundary:app.datasets.s3_minio_source_validation_metadata_preview::validate_and_preview_s3_minio_source
+    - outside_boundary:app.target_connectors.github_accessible_repository_listing::list_accessible_repositories
+    - outside_boundary:app.target_connectors.github_app_token_read_only_secret_integration::validate_github_repository_access
+    - outside_boundary:app.target_connectors.github_branch_ref_resolver::list_branches
+    - outside_boundary:app.target_connectors.github_branch_ref_resolver::resolve_ref_to_commit
+    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::capture_github_source_snapshot
+    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::fetch_commit_tree_sha
+    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::list_tree_recursive
+    - outside_boundary:packages.integrations.argilla.client::ArgillaTransport
+    - outside_boundary:packages.integrations.mlflow.client::MlflowClient
+    - outside_boundary:packages.litellm_client.secret_manager_integration::_send_once
+```
