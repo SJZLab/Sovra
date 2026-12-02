@@ -53,6 +53,7 @@ import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
 import workers.training.local_nvidia_provider as lp  # noqa: E402
 
 ORIGINAL_JOB_LEASES = worker.BYOC_JOB_LEASES
+ORIGINAL_IDENTITY_KEY = worker.BYOC_IDENTITY_KEY
 # The job identity signing key the tests sign with (the real one comes from the secret manager).
 IDENTITY_KEY = bytes(range(32))
 import workers.training.provisioning_security_policies as psp  # noqa: E402
@@ -5633,6 +5634,269 @@ def section_u() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# V P3c: signed resource identity (FTF-R002 job_identity envelope)
+# ------------------------------------------------------------------------------------------------
+
+
+def section_v() -> None:
+    from datetime import UTC
+    from datetime import datetime as dt
+
+    from packages.component_contracts import job_identity as ji
+
+    k = FakeK8s()
+    lease = provider(k).provision_now(request())
+    ann = k.jobs[lease.job_name]["metadata"]["annotations"]
+    ident = ji.verify_worker_job_identity(
+        ann[bk.IDENTITY_ANNOTATION],
+        signing_key=IDENTITY_KEY,
+        now=dt(2026, 12, 1, 12, 0, tzinfo=UTC),
+    )
+    check(
+        "V1",
+        "the Job carries an identity signed with the key, naming exactly its org, project, lease, epoch",
+        (ident.organization_id, ident.project_id, ident.job_id, ident.fencing_epoch)
+        == (uuid.UUID(ORG), uuid.UUID(PROJ), uuid.UUID(lease.lease_id), lease.fencing_epoch)
+        and (ident.component_key, ident.policy_version)
+        == (bk.IDENTITY_COMPONENT, bk.IDENTITY_POLICY_VERSION)
+        and ident.allowed_object_refs == frozenset()
+        and (ident.expires_at - ident.issued_at).total_seconds()
+        == request().active_deadline_seconds + 3600,
+    )
+    p = provider(k)
+    check(
+        "V2",
+        "status, logs and cancel work on a Job whose identity verifies",
+        isinstance(p.get_status_now(lease.lease_id), bk.KubernetesJobStatus)
+        and not is_refused(p.get_logs_now(lease.lease_id), "job_not_found", "get_logs"),
+    )
+
+    def forged(ll, **over):
+        """An envelope for the Job under test, signed with the test key unless `key` says
+        otherwise, with exactly the given fields forged."""
+        values = {
+            "organization_id": uuid.UUID(ORG),
+            "project_id": uuid.UUID(PROJ),
+            "job_id": uuid.UUID(ll.lease_id),
+            "component_key": bk.IDENTITY_COMPONENT,
+            "policy_version": bk.IDENTITY_POLICY_VERSION,
+            "allowed_object_refs": frozenset(),
+            "issued_at": dt(2026, 12, 1, 11, 59, tzinfo=UTC),
+            "ttl_seconds": 7200,
+            "fencing_epoch": ll.fencing_epoch,
+        }
+        key = over.pop("key", IDENTITY_KEY)
+        values.update(over)
+        return ji.sign_worker_job_identity(ji.mint_worker_job_identity(**values), signing_key=key)
+
+    early = dt(2026, 12, 1, 10, 0, tzinfo=UTC)
+    for tag, desc, token_for in (
+        ("V3", "no identity", lambda ll: None),
+        ("V4", "an unsigned or garbage token", lambda ll: "not-a-token"),
+        ("V5", "signed with another key", lambda ll: forged(ll, key=b"x" * 32)),
+        (
+            "V6a",
+            "signed for another organization",
+            lambda ll: forged(ll, organization_id=uuid.UUID(OTHER_ORG)),
+        ),
+        ("V6b", "signed for another project", lambda ll: forged(ll, project_id=uuid.uuid4())),
+        ("V6c", "signed for no project", lambda ll: forged(ll, project_id=None)),
+        ("V6d", "signed for another lease", lambda ll: forged(ll, job_id=uuid.uuid4())),
+        (
+            "V6e",
+            "signed for another fencing epoch",
+            lambda ll: forged(ll, fencing_epoch=ll.fencing_epoch + 1),
+        ),
+        ("V6f", "signed for another component", lambda ll: forged(ll, component_key="vllm")),
+        ("V6g", "signed under another policy version", lambda ll: forged(ll, policy_version="v0")),
+        (
+            "V7",
+            "already expired when the Job was created",
+            lambda ll: forged(ll, issued_at=early, ttl_seconds=60),
+        ),
+        ("V7b", "the control: a correct forged-by-us envelope verifies", lambda ll: forged(ll)),
+    ):
+        kk = FakeK8s()
+        ll = provider(kk).provision_now(request())
+        annotations = kk.jobs[ll.job_name]["metadata"]["annotations"]
+        token = token_for(ll)
+        if token is None:
+            del annotations[bk.IDENTITY_ANNOTATION]
+        else:
+            annotations[bk.IDENTITY_ANNOTATION] = token
+        pk = provider(kk)
+        results = (
+            pk.get_status_now(ll.lease_id),
+            pk.get_logs_now(ll.lease_id),
+            pk.terminate_now(ll.lease_id),
+        )
+        if tag == "V7b":
+            check(
+                tag,
+                desc,
+                isinstance(results[0], bk.KubernetesJobStatus)
+                and isinstance(results[2], bk.KubernetesJobCancelled),
+            )
+            continue
+        check(
+            tag,
+            f"{desc} -> job_not_found on status, logs and cancel; the Job is untouched",
+            all(
+                is_refused(r, "job_not_found", op)
+                for r, op in zip(results, ("get_status", "get_logs", "terminate"), strict=True)
+            )
+            and ll.job_name in kk.jobs
+            and not any("delete" in c[0] for c in kk.calls),
+        )
+    kk = FakeK8s()
+    ll = provider(kk).provision_now(request())
+    kk.jobs[ll.job_name]["metadata"]["annotations"][bk.EPOCH_ANNOTATION] = str(ll.fencing_epoch + 1)
+    check(
+        "V8",
+        "an epoch annotation the identity does not name -> job_not_found",
+        is_refused(provider(kk).get_status_now(ll.lease_id), "job_not_found", "get_status"),
+    )
+    for i, created in enumerate((None, "2026-12-01T12:00:00", "yesterday")):
+        kk = FakeK8s()
+        ll = provider(kk).provision_now(request())
+        if created is None:
+            del kk.jobs[ll.job_name]["metadata"]["creationTimestamp"]
+        else:
+            kk.jobs[ll.job_name]["metadata"]["creationTimestamp"] = created
+        check(
+            "V9",
+            f"a missing, naive or malformed creation time -> job_not_found ({i})",
+            is_refused(provider(kk).get_status_now(ll.lease_id), "job_not_found", "get_status"),
+        )
+    kk = FakeK8s()
+    ll = provider(kk).provision_now(request())
+    kk.jobs[ll.job_name]["metadata"]["creationTimestamp"] = "2026-12-01T12:00:00Z"
+    late = provider(kk)
+    late._clock = lambda: dt(2026, 12, 20, tzinfo=UTC)
+    check(
+        "V10",
+        "a long Job stays reachable after its envelope's expiry (checked as of its creation)",
+        isinstance(late.get_status_now(ll.lease_id), bk.KubernetesJobStatus),
+    )
+    kk, aa = FakeK8s(), Admit()
+    pn = provider(kk, aa)
+    pn._identity_key = None
+    check(
+        "V11",
+        "no identity key -> submit BLOCKED identity_key_not_configured before admission, no Job",
+        is_blocked(pn.provision_now(request()), "identity_key_not_configured", "provision")
+        and aa.calls == []
+        and not creates(kk),
+    )
+    kk = FakeK8s()
+    ll = provider(kk).provision_now(request())
+    pn = provider(kk)
+    pn._identity_key = None
+    check(
+        "V12",
+        "no identity key -> status, logs and cancel BLOCKED identity_key_not_configured, the Job untouched",
+        all(
+            is_blocked(r, "identity_key_not_configured", op)
+            for r, op in (
+                (pn.get_status_now(ll.lease_id), "get_status"),
+                (pn.get_logs_now(ll.lease_id), "get_logs"),
+                (pn.terminate_now(ll.lease_id), "terminate"),
+            )
+        )
+        and ll.job_name in kk.jobs,
+    )
+    for i, key in enumerate((b"short", "x" * 40, bytearray(40))):
+        try:
+            bk.BYOCKubernetesProvider(
+                kubectl=FakeK8s(),
+                organization_id=ORG,
+                project_id=PROJ,
+                namespace=NS,
+                identity_key=key,
+            )
+            ok = False
+        except ValueError:
+            ok = True
+        check("V13", f"a key that is not at least 32 bytes is refused ({i})", ok)
+    kk = FakeK8s()
+    ll = provider(kk).provision_now(request())
+    del kk.jobs[ll.job_name]["metadata"]["annotations"][bk.IDENTITY_ANNOTATION]
+    check(
+        "V14",
+        "a replay onto a Job without a valid identity -> holder_conflict",
+        is_refused(provider(kk).provision_now(request()), "holder_conflict", "provision"),
+    )
+    # CLI: the key comes from a secret REFERENCE through FTF-0202's resolver; never printed.
+    import packages.litellm_client.secret_manager_integration as smi
+
+    check(
+        "V15",
+        "the CLI's key resolver is the secret-reference one",
+        ORIGINAL_IDENTITY_KEY is worker._resolve_identity_key,
+    )
+    check("V16", "no reference -> no key", worker._resolve_identity_key({}) is None)
+    err = io.StringIO()
+    with redirect_stderr(err):
+        none = worker._resolve_identity_key(
+            {"SOVRA_JOB_IDENTITY_KEY_REF": "openbao://kv/sovra/job-identity/key"}
+        )
+    check(
+        "V17",
+        "a reference without a reachable secret manager -> no key, the failure class only",
+        none is None and "SecretManagerConfigurationError" in err.getvalue(),
+    )
+    saved = smi.resolve_secret_ref
+    secret = "s3cr3t-identity-key-value-0123456789abcdef"
+    try:
+        smi.resolve_secret_ref = lambda ref, *, config, now=None: secret
+        env = {
+            "SOVRA_JOB_IDENTITY_KEY_REF": "openbao://kv/sovra/job-identity/key",
+            "SOVRA_OPENBAO_ADDR": "https://bao.example",
+            "SOVRA_OPENBAO_TOKEN": "t",
+        }
+        check(
+            "V18",
+            "a resolved reference -> its value is the key",
+            worker._resolve_identity_key(env) == secret.encode(),
+        )
+        smi.resolve_secret_ref = lambda ref, *, config, now=None: "too-short"
+        check(
+            "V19",
+            "a resolved key shorter than 32 bytes -> no key",
+            worker._resolve_identity_key(env) is None,
+        )
+
+        def boom(ref, *, config, now=None):
+            raise smi.SecretNotFoundError(f"field missing for {secret}")
+
+        smi.resolve_secret_ref = boom
+        err = io.StringIO()
+        with redirect_stderr(err):
+            r = worker._resolve_identity_key(env)
+        check(
+            "V20",
+            "a failed resolution never echoes the error text (which could carry a value)",
+            r is None and secret not in err.getvalue() and "SecretNotFoundError" in err.getvalue(),
+        )
+    finally:
+        smi.resolve_secret_ref = saved
+    kk = FakeK8s()
+    saved_admit = bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"]
+    bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = Admit()
+    try:
+        rc, out, err_text = run_cli(submit_argv(), kk)
+    finally:
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+    check(
+        "V21",
+        "the key never appears in the CLI's result, events or evidence",
+        rc == 0
+        and IDENTITY_KEY.hex() not in json.dumps(out) + err_text
+        and str(IDENTITY_KEY) not in json.dumps(out) + err_text,
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -5654,6 +5918,7 @@ def main() -> None:
         section_s,
         section_t,
         section_u,
+        section_v,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
