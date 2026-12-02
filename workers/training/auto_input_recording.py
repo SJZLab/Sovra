@@ -30,8 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from packages.security.boundary_database import create_platform_engine
 from packages.security.url_policy import ConnectionPolicy
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.artifacts.artifact_crud import ArtifactNotFoundError, get_artifact
@@ -75,7 +75,7 @@ def session_factory_from_environment(env: Mapping[str, str]) -> Callable[[], Ses
     url = env.get(DATABASE_URL_ENV, "")
     if not url:
         raise ValueError(f"{DATABASE_URL_ENV} is not set")
-    engine = create_engine(url)
+    engine = create_platform_engine(url)
     install_tenant_pool_reset_guard(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)
 

@@ -71,7 +71,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, cast
 
 from workers.training import verified_termination as vt
 from workers.training.local_nvidia_provider import LeaseStoreRefused
@@ -111,6 +111,10 @@ CLASSES: Final = (
     "cleared_but_present",
     "lease_without_resource",
     "stale_lease_cleared",
+    # FTF-0809-P2 (local_nvidia): a never-beaten lease whose claim lost (a beat won, it is no
+    # longer past its window or it was released meanwhile), and one claimed and cleared.
+    "claim_lost",
+    "unbeaten_cleared",
 )
 
 # Closed alert codes (packages/security/content_free_telemetry.SWEEPER_ALERT_CODES).
@@ -130,6 +134,10 @@ ALERT_CODES: Final = (
     "unbound_factory_jobs",
     "namespace_binding_conflict",
     "lease_scope_unknown",
+    "context_not_bound",
+    "scope_org_not_bound",
+    "unsigned_job_claims_lease",
+    "organizations_not_configured",
 )
 
 # A signed Job's class that also raises an alert (and which alert).
@@ -184,9 +192,10 @@ class SweepAlert:
     request_id: str
     code: str
     lease_id: str | None = None
+    provider: str = PROVIDER
 
     def to_dict(self) -> dict[str, object]:
-        out: dict[str, object] = {"request_id": self.request_id, "provider": PROVIDER}
+        out: dict[str, object] = {"request_id": self.request_id, "provider": self.provider}
         for name, value in (
             ("organization_id", self.organization_id),
             ("project_id", self.project_id),
@@ -213,6 +222,7 @@ class SweepResult:
     terminations: tuple[Mapping[str, object], ...] = field(default_factory=tuple)
     # Active leases of this scope with no Job this pass: the next pass's `previously_absent`.
     absent_leases: frozenset[str] = frozenset()
+    provider: str = PROVIDER
 
     @property
     def needs_attention(self) -> bool:
@@ -230,7 +240,7 @@ class SweepResult:
         return {
             "status": self.status,
             "code": self.code,
-            "provider": PROVIDER,
+            "provider": self.provider,
             "counts": self.counts(),
             "findings": [f.to_dict() for f in self.findings],
             "alerts": list(self.alerts),
@@ -363,6 +373,9 @@ async def sweep_once(
     findings: list[SweepFinding] = []
     # Every lease id a listed Job carries, signed or not: such a lease is never "without its Job".
     present = {job.lease_id for job in jobs if job.lease_id is not None}
+    # Lease ids an UNSIGNED Job carries: the lease is still skipped below (never released while
+    # a Job claims it), but never silently -- `unsigned_job_claims_lease` alerts it.
+    unsigned = {job.lease_id for job in jobs if job.lease_id is not None and not job.signed}
     for job in jobs:
         if not job.signed or job.lease_id is None or job.lease_record_id is None:
             findings.append(SweepFinding(job.lease_id, "unowned"))
@@ -400,6 +413,8 @@ async def sweep_once(
             return await blocked("lease_store_unavailable", tuple(findings))
         _record_id, resource, _state, digest = fields
         lease_id = str(resource)
+        if unsigned.issuperset((lease_id,)):
+            await alert("unsigned_job_claims_lease", lease_id)
         if present.issuperset((lease_id,)):
             continue  # its Job is listed: judged above
         if digest is None:
@@ -602,9 +617,13 @@ def _cleanup_authority(leases: SweepLeases, lease_id: str, record_id: str, live:
     if newest is None:
         return "unknown"
     row_record, resource, state, digest = newest
-    if (row_record, resource) != (record_id, lease_id):
+    if (resource,) != (lease_id,):
+        return "unknown"  # the store answered for another Job: never authority
+    if (row_record,) != (record_id,) and (state,) != ("released",):
         # A newer lease holds the Job (a holder replayed onto it): the signed one is history.
         return "lease_superseded"
+    # The signed lease is the newest, or every lease of this Job is released (a re-adoption that
+    # lost the race to a release gave its new lease back, FTF-0809-P2a): judged by the newest.
     if digest is None:
         return "scope_unverified"
     if (digest,) != (live,):
@@ -647,7 +666,10 @@ class ClusterSweepResult:
     # Active leases of a visited organization whose scope matches no live scope of any configured
     # cluster: reported and alerted (reconciliation required), never cleared here.
     unknown_scope_leases: tuple[str, ...]
-    # Leases absent on this pass per scope digest: the next pass's memory.
+    # Namespaces whose organization label names an organization the deployment did not bind to
+    # that kube context: never passed to that organization's stores (Control-plane ruling).
+    unbound_org_scopes: int = 0
+    # Leases absent on this pass per (organization, scope digest): the next pass's memory.
     absent: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     @property
@@ -656,6 +678,7 @@ class ClusterSweepResult:
             bool(self.blocked_clusters)
             or bool(self.alerts)
             or bool(self.unknown_scope_leases)
+            or bool(self.unbound_org_scopes)
             or any(s.result.needs_attention for s in self.scopes)
         )
 
@@ -668,11 +691,16 @@ class ClusterSweepResult:
             "alerts": list(self.alerts),
             "alerts_undelivered": self.alerts_undelivered,
             "unknown_scope_leases": list(self.unknown_scope_leases),
+            "unbound_org_scopes": self.unbound_org_scopes,
         }
 
 
 class ClusterTarget(Protocol):
-    """One configured cluster: its scopes, and a provider bound to one scope of it."""
+    """One configured cluster: the organizations the deployment bound to it, its scopes, and a
+    provider bound to one scope of it."""
+
+    @property
+    def organizations(self) -> frozenset[str]: ...
 
     def discover(self) -> object: ...
 
@@ -697,8 +725,14 @@ async def sweep_clusters(
 ) -> ClusterSweepResult:
     """One pass over every configured cluster. Each cluster's scopes come from its own live
     namespaces (organization AND project binding labels); each scope gets `sweep_once` with that
-    organization's tenant-scoped lease store and reconciliation store. No organization is named
-    by a human, and no database row is read across organizations."""
+    organization's tenant-scoped lease store and reconciliation store. No database row is read
+    across organizations.
+
+    A cluster's labels and kube-system UID are customer-controlled data, not an authenticator: a
+    scope is visited only when the deployment bound its organization to that cluster's context
+    (`organizations`). A context bound to none is BLOCKED (`context_not_bound`); a namespace
+    naming an organization not bound to its context is counted and alerted
+    (`scope_org_not_bound`) and nothing of that organization is read, cleared or released."""
     raised: list[str] = []
     undelivered = 0
 
@@ -729,7 +763,13 @@ async def sweep_clusters(
     live_scopes: set[tuple[str, str]] = set()
     stores: dict[str, SweepLeases | None] = {}
     absent: dict[str, frozenset[str]] = {}
+    unbound_scopes = 0
     for index, cluster in enumerate(clusters):
+        allowed = getattr(cluster, "organizations", None)
+        if not isinstance(allowed, frozenset) or not allowed:
+            blocked += 1
+            await alert("context_not_bound")
+            continue
         try:
             found = await asyncio.to_thread(cluster.discover)
         except Exception:  # noqa: BLE001 -- an undiscoverable cluster is never "no scopes"
@@ -749,6 +789,10 @@ async def sweep_clusters(
         for binding in found.bindings:  # type: ignore[union-attr]
             digest = found.scope_digest(binding)  # type: ignore[union-attr]
             org = binding.organization_id
+            if not allowed.issuperset((org,)):
+                unbound_scopes += 1
+                await alert("scope_org_not_bound")
+                continue
             live_scopes.add((org, digest))
             if stores.get(org, _UNSET) is _UNSET:
                 try:
@@ -772,10 +816,10 @@ async def sweep_clusters(
                 sleep=sleep,
                 monotonic=monotonic,
                 on_event=on_event,
-                previously_absent=memory.get(digest, frozenset()),
+                previously_absent=memory.get(_memory_key(org, digest), frozenset()),
                 now=now,
             )
-            absent[digest] = result.absent_leases
+            absent[_memory_key(org, digest)] = result.absent_leases
             outcomes.append(ScopeOutcome(index, org, binding.project_id, digest, result))
     unknown: list[str] = []
     if not blocked:
@@ -806,8 +850,15 @@ async def sweep_clusters(
         alerts=tuple(raised),
         alerts_undelivered=undelivered,
         unknown_scope_leases=tuple(unknown),
+        unbound_org_scopes=unbound_scopes,
         absent=absent,
     )
+
+
+def _memory_key(org: str, digest: str) -> str:
+    """The two-pass memory of one scope of one organization: another organization's scope with
+    the same digest (a hostile cluster reporting this one's identity) never shares it."""
+    return f"{org}\n{digest}"
 
 
 def _is_discovery(value: object) -> bool:
@@ -822,4 +873,230 @@ def _is_discovery(value: object) -> bool:
         and bool(uid)
         and isinstance(bindings, tuple)
         and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts)
+    )
+
+
+# --- FTF-0809-P2: local_nvidia device leases that never beat ---------------------------------
+
+LOCAL: Final = "local_nvidia"
+# A device lease carries no project: the reconciliation record says so truthfully.
+UNBOUND_PROJECT: Final = "unbound"
+LOCAL_SCOPE: Final = vt.scope_digest(LOCAL)
+# Claim refusals that mean "not ours (any more)": the lease is left alone and reported.
+_CLAIM_LOST: Final = frozenset({"lease_has_heartbeat", "not_expired", "lease_not_active"})
+
+
+class LocalClaims(Protocol):
+    """FTF-0802's heartbeat store for one organization plus the P2 claim calls (0057)."""
+
+    def unbeaten(self, provider: str) -> object: ...
+
+    def claim_unbeaten(self, lease_id: uuid.UUID, provider: str) -> object: ...
+
+    def claimed_unbeaten(self, provider: str) -> object: ...
+
+
+@dataclass(frozen=True)
+class LocalSweepResult:
+    organizations: tuple[tuple[str, SweepResult], ...]
+    alerts: tuple[str, ...]
+    alerts_undelivered: int
+
+    @property
+    def needs_attention(self) -> bool:
+        return bool(self.alerts) or any(r.needs_attention for _o, r in self.organizations)
+
+    def to_dict(self) -> dict[str, object]:
+        # No organization swept means none was configured (that pass raised its alert).
+        return {
+            # BLOCKED when no organization is configured or any configured one is BLOCKED.
+            "status": BLOCKED
+            if not self.organizations
+            or any((r.status,) == (BLOCKED,) for _org, r in self.organizations)
+            else SWEPT,
+            "provider": LOCAL,
+            "organizations": [
+                {"organization_id": org, **result.to_dict()} for org, result in self.organizations
+            ],
+            "alerts": list(self.alerts),
+            "alerts_undelivered": self.alerts_undelivered,
+        }
+
+
+async def sweep_local(
+    organizations: tuple[str, ...],
+    *,
+    request_id: str,
+    claims_for: Callable[[str], LocalClaims | None],
+    port_for: Callable[[str], vt.ProviderPort | None],
+    store_for: Callable[[str], vt.ReconciliationStore | None],
+    alerts: SweepAlertSink,
+    termination_alerts: vt.AlertSink,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    on_event: Callable[[Mapping[str, object]], None] = _discard,
+    max_attempts: int = vt.DEFAULT_MAX_ATTEMPTS,
+) -> LocalSweepResult:
+    """One pass over the configured organizations' local device leases that NEVER beat (FTF-0802
+    reaps the ones that stopped beating). Each is claimed first (0057: the claim and a late first
+    beat collide on one primary key, the first commit wins) and only a claimed lease is
+    terminated, through FTF-0808's verified path. Coverage limit: an organization this host's
+    configuration does not list is not swept by this host."""
+    raised: list[str] = []
+    undelivered = 0
+
+    async def cluster_alert(code: str) -> None:
+        nonlocal undelivered
+        raised.append(code)
+        try:
+            await alerts.raise_alert(
+                SweepAlert(None, None, request_id=request_id, code=code, provider=LOCAL)
+            )
+        except Exception:  # noqa: BLE001 -- reported in the result, never hidden
+            undelivered += 1
+
+    if not organizations:
+        await cluster_alert("organizations_not_configured")
+        return LocalSweepResult((), tuple(raised), undelivered)
+    outcomes: list[tuple[str, SweepResult]] = []
+    for org in organizations:
+        outcomes.append(
+            (
+                org,
+                await _sweep_local_org(
+                    org,
+                    request_id=request_id,
+                    claims_for=claims_for,
+                    port_for=port_for,
+                    store_for=store_for,
+                    alerts=alerts,
+                    termination_alerts=termination_alerts,
+                    sleep=sleep,
+                    monotonic=monotonic,
+                    on_event=on_event,
+                    max_attempts=max_attempts,
+                ),
+            )
+        )
+    return LocalSweepResult(tuple(outcomes), tuple(raised), undelivered)
+
+
+async def _sweep_local_org(
+    org: str,
+    *,
+    request_id: str,
+    claims_for: Callable[[str], LocalClaims | None],
+    port_for: Callable[[str], vt.ProviderPort | None],
+    store_for: Callable[[str], vt.ReconciliationStore | None],
+    alerts: SweepAlertSink,
+    termination_alerts: vt.AlertSink,
+    sleep: Callable[[float], Awaitable[None]],
+    monotonic: Callable[[], float],
+    on_event: Callable[[Mapping[str, object]], None],
+    max_attempts: int,
+) -> SweepResult:
+    raised: list[str] = []
+    undelivered = 0
+    findings: list[SweepFinding] = []
+    terminations: list[Mapping[str, object]] = []
+
+    async def alert(code: str, lease_id: str | None = None) -> None:
+        nonlocal undelivered
+        raised.append(code)
+        try:
+            await alerts.raise_alert(
+                SweepAlert(
+                    org, None, request_id=request_id, code=code, lease_id=lease_id, provider=LOCAL
+                )
+            )
+        except Exception:  # noqa: BLE001 -- reported in the result, never hidden
+            undelivered += 1
+
+    async def blocked(code: str) -> SweepResult:
+        await alert(code)
+        return SweepResult(
+            status=BLOCKED,
+            code=code,
+            findings=tuple(findings),
+            alerts=tuple(raised),
+            alerts_undelivered=undelivered,
+            # Every terminate comes after the last point a pass can block: none to report here.
+            provider=LOCAL,
+        )
+
+    built: list[object] = []
+    for factory in (claims_for, port_for, store_for):
+        try:
+            built.append(factory(org))
+        except Exception:  # noqa: BLE001 -- a store that cannot be built is none: alerted
+            built.append(None)
+    claims, port, store = built
+    # A missing claim store fails its first read below (lease_store_unavailable, alerted).
+    if port is None:
+        return await blocked("lease_store_unavailable")
+    if store is None:
+        return await blocked("reconciliation_store_unavailable")
+    claims = cast(LocalClaims, claims)
+    try:
+        unbeaten = await asyncio.to_thread(claims.unbeaten, LOCAL)
+    except Exception:  # noqa: BLE001
+        return await blocked("lease_store_unavailable")
+    if not isinstance(unbeaten, list) or len(unbeaten) > MAX_ACTIVE_LEASES:
+        return await blocked("lease_store_unavailable")
+    for lease_id in unbeaten:
+        try:
+            await asyncio.to_thread(claims.claim_unbeaten, uuid.UUID(str(lease_id)), LOCAL)
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and _CLAIM_LOST.issuperset((code,)):
+                # A beat won (or the lease left its unbeaten state): it is not ours. Left alone.
+                findings.append(SweepFinding(str(lease_id), "claim_lost", code))
+                continue
+            return await blocked("lease_store_unavailable")
+    try:
+        claimed = await asyncio.to_thread(claims.claimed_unbeaten, LOCAL)
+    except Exception:  # noqa: BLE001
+        return await blocked("lease_store_unavailable")
+    if not isinstance(claimed, list) or len(claimed) > MAX_ACTIVE_LEASES:
+        return await blocked("lease_store_unavailable")
+    for lease in claimed:
+        lease_id, holder = getattr(lease, "lease_id", None), getattr(lease, "holder_ref", None)
+        if not isinstance(lease_id, str) or not isinstance(holder, str):
+            return await blocked("lease_store_unavailable")
+        request = vt.TerminationRequest(
+            organization_id=org,
+            project_id=UNBOUND_PROJECT,
+            job_id=lease_id,
+            lease_id=lease_id,
+            provider=LOCAL,
+            request_id=f"sweep-{uuid.uuid4()}",
+            holder_ref=holder,
+            max_attempts=max_attempts,
+        )
+        result = await vt.terminate_and_verify(
+            request,
+            provider=cast(vt.ProviderPort, port),
+            store=cast(vt.ReconciliationStore, store),
+            alerts=termination_alerts,
+            sleep=sleep,
+            monotonic=monotonic,
+            on_event=on_event,
+        )
+        terminations.append(result.to_dict())
+        if (result.status,) == (vt.CLEARED,):
+            findings.append(SweepFinding(lease_id, "unbeaten_cleared", result.code))
+            continue
+        if (result.status,) == (vt.REFUSED,):
+            await alert("orphan_termination_refused", lease_id)
+        # RECONCILIATION_REQUIRED raised FTF-0808's own alert; the claim row keeps it in the
+        # next pass's claimed list, so it is re-driven until it clears.
+        findings.append(SweepFinding(lease_id, "orphan_unresolved", result.code))
+    return SweepResult(
+        status=SWEPT,
+        code="swept",
+        findings=tuple(findings),
+        alerts=tuple(raised),
+        alerts_undelivered=undelivered,
+        terminations=tuple(terminations),
+        provider=LOCAL,
     )
