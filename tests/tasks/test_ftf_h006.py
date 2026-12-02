@@ -53,6 +53,7 @@ sys.path.insert(0, str(ROOT))
 from packages.security.outbound_guard import (  # noqa: E402
     GuardedResponse,
     OutboundGuardError,
+    ResponseTooLargeError,
     guarded_fetch,
     guarded_stream_fetch,
 )
@@ -563,6 +564,35 @@ def test_redirect_loop_bounded_by_max_redirects() -> None:
         check("FTF-H006", "a redirect loop is bounded by policy.max_redirects, not infinite", False)
     except OutboundPolicyError:
         check("FTF-H006", "a redirect loop is bounded by policy.max_redirects, not infinite", True)
+
+
+def test_max_bytes_bounds_the_body_on_every_hop() -> None:
+    """FTF-H027-P4c requalification: a caller's `max_bytes` accepts a body of exactly that
+    size, refuses a larger one (also after a followed redirect), and a malformed bound is
+    refused before any socket."""
+    exact = guarded_fetch(_url("/ok"), _ALLOWLISTED_HTTP, max_bytes=len(b"guarded-ok"))
+    check("FTF-H006", "a body of exactly max_bytes is returned whole", exact.body == b"guarded-ok")
+    for label, url, policy in (
+        ("direct", "/ok", _ALLOWLISTED_HTTP),
+        ("after a followed redirect", "/redirect-to-ok", _REDIRECTING_HTTP),
+    ):
+        try:
+            guarded_fetch(_url(url), policy, max_bytes=3)
+            outcome: object = "returned"
+        except ResponseTooLargeError as exc:
+            outcome = exc
+        check(
+            "FTF-H006",
+            f"{label}: a body larger than max_bytes is ResponseTooLargeError ({outcome!r})",
+            isinstance(outcome, ResponseTooLargeError),
+        )
+    for bad in (-1, True, 1.5):
+        try:
+            guarded_fetch(_url("/ok"), _ALLOWLISTED_HTTP, max_bytes=bad)  # type: ignore[arg-type]
+            refused = False
+        except ValueError:
+            refused = True
+        check("FTF-H006", f"max_bytes={bad!r} is refused before any socket", refused)
 
 
 # -- 7. DNS-rebinding defense: resolve once, connect pinned ------------------

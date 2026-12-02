@@ -69,6 +69,10 @@ from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 
 FAILURES: list[str] = []
+# `scripts/mutation_gate.py` edits the real modules in place and re-runs this file once per
+# mutant; the on-disk self-attack faults would race that and only repeat its work, so they
+# step aside there (the FTF-0616-F1 / FTF-0617 precedent).
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 CID = "FTF-0616"
 MODULE_PATH = ROOT / "workers" / "evaluation" / "llm_judge_grader.py"
 
@@ -2808,10 +2812,36 @@ def test_self_attack_unapproved_model_guard_is_load_bearing() -> None:
     )
 
 
+def test_judge_calls_go_through_the_judge_surface() -> None:
+    """FTF-H027-P4c requalification: the judge's one network call is `_judge_fetch` (the
+    boundary's `judge` surface when one is configured), never the FTF-H006 guard directly."""
+    import ast
+
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    callers = {
+        fn.name: {
+            node.func.id
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.FunctionDef)
+    }
+    check(
+        "FTF-H027-P4c",
+        "grade_llm_judge calls _judge_fetch, and only _judge_fetch calls guarded_fetch",
+        "_judge_fetch" in callers.get("grade_llm_judge", set())
+        and {name for name, calls in callers.items() if "guarded_fetch" in calls}
+        == {"_judge_fetch"},
+    )
+
+
 def main() -> None:
     try:
         for name, fn in sorted(globals().items()):
             if name.startswith("test_") and callable(fn):
+                if UNDER_MUTATION_GATE and name.startswith("test_self_attack_"):
+                    continue
                 try:
                     fn()
                 except Exception as exc:  # noqa: BLE001 - a crash is a failed test, reported by name
