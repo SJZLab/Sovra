@@ -739,12 +739,11 @@ def _isolation_violations(pod: Mapping[str, object], gpu_count: int) -> list[str
         if c.get("envFrom"):
             out.append(f"{name}: envFrom")
         resources = c.get("resources") or {}
+        expected = gpu_count if c is (spec.get("containers") or [None])[0] else 0
         for kind in ("limits", "requests"):
-            got = str((resources.get(kind) or {}).get(GPU_RESOURCE, "0"))
-            main = c is (spec.get("containers") or [None])[0]
-            want = str(gpu_count) if main else "0"
-            if got != want:
-                out.append(f"{name}: {kind} {GPU_RESOURCE}={got}, expected {want}")
+            actual = (resources.get(kind) or {}).get(GPU_RESOURCE, "0")
+            if str(actual) != str(expected):
+                out.append(f"{name}: {kind} {GPU_RESOURCE}={actual}, expected {expected}")
     return out
 
 

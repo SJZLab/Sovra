@@ -2391,7 +2391,9 @@ def section_p() -> None:
     check(
         "P2",
         "validate names the cluster, tenant, namespace and time",
-        d["server_version"] == "v1.31.2"
+        d["provider"] == "byoc_kubernetes"
+        and d["status"] == "AVAILABLE"
+        and d["server_version"] == "v1.31.2"
         and d["kube_system_uid"] == "ks-uid"
         and d["organization_id"] == ORG
         and d["project_id"] == PROJ
@@ -2462,6 +2464,12 @@ def section_p() -> None:
         ("P10", "version a list", "version", R(0, "[]", "")),
         ("P11", "kube-system unreadable", "kube-system", R(1, "", "Forbidden")),
         ("P12", "kube-system without uid", "kube-system", R(0, json.dumps({"metadata": {}}), "")),
+        (
+            "P12b",
+            "kube-system with an empty uid",
+            "kube-system",
+            R(0, json.dumps({"metadata": {"uid": ""}}), ""),
+        ),
         (
             "P13",
             "kube-system metadata a list",
@@ -2566,6 +2574,13 @@ def section_p() -> None:
             [{"key": "x", "value": "y", "effect": "PreferNoSchedule"}],
             ("nvidia.com/gpu",),
             True,
+        ),
+        (
+            "P26b",
+            "a taint key differing only in case from an approved key",
+            [{"key": "Dedicated", "value": "x", "effect": "NoSchedule"}],
+            ("nvidia.com/gpu", "dedicated"),
+            False,
         ),
         (
             "P27",
@@ -2884,6 +2899,7 @@ def section_p() -> None:
             ],
         ),
         ("P59", "a node without a name", [{"metadata": {}, "status": {}}]),
+        ("P59b", "a node with an empty name", [{"metadata": {"name": ""}, "status": {}}]),
         ("P60", "a taint without an effect", [node("1", taints=[{"key": "k"}])]),
         (
             "P61",
