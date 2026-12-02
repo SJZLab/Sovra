@@ -40,13 +40,15 @@ typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only g
 optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
 usage error.
 
-`byoc-kubernetes submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider (FTF-0804,
-Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and `--project-id` to
-one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission first (the same
-flags as `provisioning-security admit`) and creates the Kubernetes Job only when the namespace is
-ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that tenant only. Each
-prints the typed result as one JSON object and exits 0 when the operation succeeded, 3 when it was
-blocked or refused and 2 for a usage error.
+`byoc-kubernetes validate|submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider
+(FTF-0804, Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and
+`--project-id` to one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission
+first (the same flags as `provisioning-security admit`) and creates the Kubernetes Job only when
+the namespace is ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that
+tenant only. `validate` reports the cluster, the namespace and the GPU node pool (FTF-0804-P2);
+`--gpu-toleration-key` (repeatable, default `nvidia.com/gpu`) names the taint keys a GPU job may
+tolerate. Each prints the typed result as one JSON object and exits 0 when the operation succeeded,
+3 when it was blocked or refused and 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -184,6 +186,11 @@ def _parser() -> argparse.ArgumentParser:
         "byoc-kubernetes", help="the byoc_kubernetes provider: one tenant's Kubernetes jobs"
     )
     byoc_ops = byoc.add_subparsers(dest="byoc_command", required=True)
+    byoc_validate = byoc_ops.add_parser(
+        "validate", help="the cluster, the tenant's namespace and the GPU node pool, live"
+    )
+    _byoc_scope(byoc_validate)
+    byoc_validate.set_defaults(byoc_run=_byoc_validate)
     submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
     _byoc_scope(submit)
     submit.add_argument("--service-account", required=True)
@@ -220,6 +227,7 @@ def _parser() -> argparse.ArgumentParser:
 def _byoc_scope(op: argparse.ArgumentParser) -> None:
     for flag in ("--context", "--namespace", "--organization-id", "--project-id"):
         op.add_argument(flag, required=True)
+    op.add_argument("--gpu-toleration-key", action="append", default=None, metavar="TAINT_KEY")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -286,6 +294,10 @@ def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> 
     return asyncio.run(provider.provision(request))
 
 
+def _byoc_validate(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.validate())
+
+
 def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
     return asyncio.run(provider.get_status(args.lease_id))
 
@@ -318,6 +330,7 @@ def _byoc_kubernetes(
             project_id=args.project_id,
             namespace=args.namespace,
             admission=admission,
+            gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
         )
         result = args.byoc_run(provider, args)
     except ValueError as exc:
