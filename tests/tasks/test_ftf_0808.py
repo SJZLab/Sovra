@@ -18,8 +18,10 @@ E  unknown is not success: provider exceptions, malformed answers and an unreada
    record is reported;
 F  replay: CLEARED replays with no provider call; RECONCILIATION_REQUIRED / TERMINATING are
    worked again; a not-found terminate clears only with the recorded intent and an absent read-back;
-G  cleanup authority: a local lease held by another holder is refused before any terminate, and
-   the BYOC `job_not_found` of a foreign Job is never CLEARED;
+G  cleanup authority: a local request must name its holder and is terminated only when a
+   readable pre-read shows exactly that holder (another holder: mismatch; unreadable: unverified;
+   both before any write or terminate); a BYOC request carries no holder (its authority is the
+   provider's signed identity, so job_not_found + absent read-back is the only not-found clearance);
 H  real providers: the adapters over the real `LocalNvidiaProvider` (store-backed) and the real
    BYOC result types.
 
@@ -236,8 +238,19 @@ def part_a_validation() -> None:
             f"{field}={value} is accepted at its edge",
             result.status == vt.CLEARED,
         )
-    result, *_ = go(request(holder_ref="holder-1"), Provider([OK], [ABSENT]))
+    mine = vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref="holder-1")
+    result, *_ = go(
+        request(provider="local_nvidia", holder_ref="holder-1"), Provider([OK], [mine, ABSENT])
+    )
     check("A-holder", "a valid holder is accepted", result.status == vt.CLEARED)
+    for kw in ({"provider": "local_nvidia"}, {"holder_ref": "holder-1"}):
+        p = Provider([OK], [mine, ABSENT])
+        result, store, *_ = go(request(**kw), p)
+        check(
+            f"A-holder-shape-{sorted(kw)[0]}",
+            "a local request without a holder, or a BYOC request with one, is invalid",
+            result.code == "invalid_request" and p.order == [] and store.written == [],
+        )
 
 
 def part_b_write_ahead() -> None:
@@ -672,20 +685,27 @@ def part_h_real_providers() -> None:
             min_free_storage_bytes=1,
             object_store=None,
         )
-        result, *_ = go(request(provider="local_nvidia"), vt.adapt_local_nvidia_provider(no_store))
+        result, *_ = go(
+            request(provider="local_nvidia", holder_ref="holder-1"),
+            vt.adapt_local_nvidia_provider(no_store),
+        )
         check(
             "H4",
             "a provider with no lease store never clears",
-            result.status == vt.RECONCILIATION_REQUIRED,
+            result.status == vt.REFUSED and result.code == "cleanup_owner_unverified",
         )
         result, *_ = go(
-            request(provider="local_nvidia", lease_id="99999999-2222-4333-8444-555555555555"),
+            request(
+                provider="local_nvidia",
+                holder_ref="holder-1",
+                lease_id="99999999-2222-4333-8444-555555555555",
+            ),
             vt.adapt_local_nvidia_provider(provider2),
         )
         check(
             "H5",
             "a lease id the store does not know never clears",
-            result.status == vt.RECONCILIATION_REQUIRED,
+            result.status == vt.REFUSED and result.code == "cleanup_owner_unverified",
         )
 
     class Byoc:
@@ -1152,6 +1172,98 @@ def part_i_exactness() -> None:
     )
 
 
+def part_l_review() -> None:
+    # R1: the real provider, a lease of ANOTHER holder, and a store that blips on the pre-read
+    with tempfile.TemporaryDirectory() as tmp:
+
+        class Blip(Leases):
+            def __init__(self) -> None:
+                super().__init__(holder="holder-OTHER")
+                self.gets = 0
+
+            def get(self, lease_id):
+                self.gets += 1
+                if self.gets == 1:
+                    raise lp.LeaseStoreRefused("lease_store_unavailable")
+                return super().get(lease_id)
+
+        leases = Blip()
+        provider = lp.LocalNvidiaProvider(
+            approved_paths=lp.ApprovedLocalPaths((tmp,)),
+            work_dir=tmp,
+            min_free_storage_bytes=1,
+            object_store=None,
+            lease_store=leases,
+        )
+        result, store, alerts, _ = go(
+            request(provider="local_nvidia", holder_ref="holder-1"),
+            vt.adapt_local_nvidia_provider(provider),
+        )
+        check(
+            "L1",
+            "an unreadable owner never releases another holder's lease",
+            result.status == vt.REFUSED
+            and result.code == "cleanup_owner_unverified"
+            and leases.release_calls == 0
+            and leases.row.state == "active"
+            and store.written == [],
+        )
+        result, *_ = go(
+            request(provider="local_nvidia", holder_ref="holder-1"),
+            vt.adapt_local_nvidia_provider(provider),
+        )
+        check(
+            "L2",
+            "once readable, another holder's lease is still refused",
+            result.code == "cleanup_owner_mismatch" and leases.release_calls == 0,
+        )
+    p = Provider([OK], [vt.Inventory(kind=vt.InventoryKind.ABSENT, holder_ref=None)])
+    result, *_ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
+    check(
+        "L3",
+        "a readable pre-read without the holder is a mismatch",
+        result.code == "cleanup_owner_mismatch" and p.terminate_calls == 0,
+    )
+    p = Provider([OK], [RuntimeError("x")])
+    result, *_ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
+    check(
+        "L4",
+        "a raising pre-read is unverified",
+        result.code == "cleanup_owner_unverified" and p.terminate_calls == 0,
+    )
+
+    # R2: every real BYOC Job state reads back as PRESENT
+    class OneStatus:
+        def __init__(self, status):
+            self.status = status
+
+        async def get_status(self, lease_id):
+            return self.status
+
+    for state in bp.JOB_STATES:
+        st = bp.KubernetesJobStatus(
+            provider="byoc_kubernetes",
+            status="STATUS",
+            lease_id=LEASE,
+            job_name="j",
+            job_uid="u",
+            state=state,
+            active=1,
+            ready=0,
+            succeeded=0,
+            failed=0,
+            start_time=None,
+            completion_time=None,
+            observed_at="t",
+        )
+        reading = run(vt.adapt_byoc_provider(OneStatus(st)).inventory(LEASE))
+        check(
+            f"L5-{state}",
+            "a BYOC Job in any state is PRESENT",
+            reading.kind is vt.InventoryKind.PRESENT,
+        )
+
+
 def part_k_survivors() -> None:
     for inv_, code in ((PRESENT, "inventory_present"), (UNKNOWN, "inventory_unreadable")):
         ev: list[Any] = []
@@ -1231,6 +1343,7 @@ def main() -> None:
     part_h_real_providers()
     part_i_exactness()
     part_k_survivors()
+    part_l_review()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

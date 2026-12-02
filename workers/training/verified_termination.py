@@ -22,8 +22,10 @@ termination call alone:
 - Replay. A stored `CLEARED` is returned as a replay with no provider call. A stored
   `RECONCILIATION_REQUIRED` or `TERMINATING` record is worked again, so a crashed activity is
   resumed, never forgotten.
-- Cleanup authority. A local lease whose holder is not the request's holder is refused
-  (`cleanup_owner_mismatch`) before any terminate. The BYOC provider answers a Job whose signed
+- Cleanup authority. A local request must name its holder (a BYOC request must not); the lease is
+  terminated only when a readable pre-read shows exactly that holder. Another holder is
+  `cleanup_owner_mismatch`, an unreadable owner `cleanup_owner_unverified`: both refuse before any
+  write or terminate. The BYOC provider answers a Job whose signed
   identity is not this tenant's, project's or lease's with `job_not_found` (the same answer as no
   Job), and that answer clears only with this activity's own recorded intent AND a read-back that
   shows the resource absent.
@@ -100,6 +102,7 @@ ERROR_CODES: Final = (
     "invalid_request",
     "reconciliation_store_unavailable",
     "cleanup_owner_mismatch",
+    "cleanup_owner_unverified",
 )
 RECONCILIATION_CODES: Final = (
     "attempts_exhausted",
@@ -147,6 +150,9 @@ class TerminationRequest:
         ):
             raise TerminationRequestError("invalid_request")
         if self.provider not in PROVIDERS:
+            raise TerminationRequestError("invalid_request")
+        # A local lease needs its holder; a BYOC Job's authority is the provider's signed identity.
+        if (self.provider == "local_nvidia") != (self.holder_ref is not None):
             raise TerminationRequestError("invalid_request")
         if (
             isinstance(self.max_attempts, bool)
@@ -375,12 +381,18 @@ async def terminate_and_verify(
             status=CLEARED, code="cleared", attempts=prior.attempts, replayed=True, record=prior
         )
 
-    # Cleanup authority: a local lease held by someone else is not ours to terminate.
-    if request.holder_ref is not None:
+    # Cleanup authority (fail closed): a local lease is terminated only when the pre-read is
+    # readable and its holder is exactly the request's. An unreadable owner is not ours to release.
+    if request.provider == "local_nvidia":
         pre = await _safe_inventory(provider, request.lease_id)
-        if pre.holder_ref is not None and pre.holder_ref != request.holder_ref:
-            emit("termination_refused", 0, "cleanup_owner_mismatch")
-            return _refused("cleanup_owner_mismatch")
+        if pre.kind is InventoryKind.UNKNOWN or pre.holder_ref != request.holder_ref:
+            code = (
+                "cleanup_owner_unverified"
+                if pre.kind is InventoryKind.UNKNOWN
+                else "cleanup_owner_mismatch"
+            )
+            emit("termination_refused", 0, code)
+            return _refused(code)
 
     try:
         await store.write(_record(request, TERMINATING, 0, "intent"))
