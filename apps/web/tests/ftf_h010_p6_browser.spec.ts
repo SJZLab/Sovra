@@ -520,6 +520,42 @@ describe("[H010P6-BROWSER] focus, dialogs, wrap and bilingual behaviour in a rea
     }
   }, 60_000);
 
+  for (const [state, opener] of [
+    ["revoke dialog open", "revoke-teacher"],
+    ["assign dialog open", "assign-open"],
+  ] as const) {
+    test(`FTF-H010-F1 the ${state.split(" ")[0]} dialog opens on Keep; Enter, Enter changes nothing and returns focus`, async () => {
+      const page = await openState(find(state), "en", "light");
+      try {
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "dialog-cancel",
+          undefined,
+          { timeout: 5000 },
+        );
+        const order = await page
+          .locator('[data-testid="role-dialog"] button[data-testid^="dialog-"]')
+          .evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
+        expect(order).toEqual(["dialog-cancel", "dialog-confirm"]);
+        const outcome = () =>
+          page.evaluate(
+            () => document.querySelector('[data-testid="role-outcome"]')?.textContent ?? "",
+          );
+        const before = await outcome();
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Enter");
+        await page.waitForSelector('[data-testid="role-dialog"]', { state: "detached" });
+        expect(await outcome()).toBe(before);
+        await page.waitForFunction(
+          (id) => document.activeElement?.getAttribute("data-testid") === id,
+          opener,
+          { timeout: 5000 },
+        );
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+
   for (const id of [
     "assigned notice",
     "assign refused 403",
