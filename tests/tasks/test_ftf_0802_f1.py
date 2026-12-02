@@ -1568,12 +1568,15 @@ def part_s() -> None:
     )
 
     # _release_lease: the read-back compares the holder exactly (no normalisation)
+    statements: list[Any] = []
+
     def released(stored: str, given: str, epoch: int = 7, rowcount: int = 1) -> Any:
+        statements.clear()
         lease_row = SimpleNamespace(id=lease, holder_ref=stored, fencing_epoch=7)
         update = SimpleNamespace(rowcount=rowcount)
         with _Patched(dls, []) as p:
             answers = [update, _Rows(lease_row)]
-            dls.execute_tenant_scoped = lambda s, o, st: answers.pop(0)
+            dls.execute_tenant_scoped = lambda s, o, st: note(statements, st, answers.pop(0))
             dls._audit_details = lambda row: {}
             return store_code(
                 lambda: dls.release_device_lease(
@@ -1593,6 +1596,38 @@ def part_s() -> None:
             "S5",
             "release by the exact holder (mixed case) is a release, audited once",
             got is None and len(audits) == 1,
+        )
+        from sqlalchemy.dialects import postgresql
+
+        update_sql = statements[0].compile(dialect=postgresql.dialect())
+        check(
+            "S5",
+            "the release UPDATE itself is bound to this organization, provider, lease, active "
+            "state, holder and fencing epoch (not only the read-back)",
+            str(update_sql).startswith("UPDATE compute_device_leases SET")
+            and "compute_device_leases.holder_ref = %(holder_ref_1)s" in str(update_sql)
+            and "compute_device_leases.fencing_epoch = %(fencing_epoch_1)s" in str(update_sql)
+            and {
+                k: v
+                for k, v in update_sql.params.items()
+                if k
+                in (
+                    "organization_id_1",
+                    "provider_1",
+                    "id_1",
+                    "state_1",
+                    "holder_ref_1",
+                    "fencing_epoch_1",
+                )
+            }
+            == {
+                "organization_id_1": org,
+                "provider_1": "local_nvidia",
+                "id_1": lease,
+                "state_1": "active",
+                "holder_ref_1": "JOB-1",
+                "fencing_epoch_1": 7,
+            },
         )
         got, _ = released("job-1", "JOB-1")
         check(
@@ -2459,6 +2494,86 @@ def part_k2() -> None:
         )
 
 
+def part_k3() -> None:
+    """The lost first reviewer's green faults: the guard's parent re-check, the grant time, and
+    the groups an in-process caller says it started."""
+    for label, parents in (
+        ("a parent that changed after the guard was set", [500, 600]),
+        ("init as the parent", [1, 1]),
+    ):
+        g = _load_guard()
+        popened, fds, _handlers = _guard_stubs(g, pdeath=True, go=b"g")
+        status_r, status_w, go_r = fds
+        seq = list(parents)
+        g.os = SimpleNamespace(
+            getppid=lambda seq=seq: seq.pop(0) if len(seq) > 1 else seq[0],
+            write=os.write,
+            close=os.close,
+            read=os.read,
+            getpid=os.getpid,
+            kill=os.kill,
+        )
+        try:
+            rc = g.main([str(status_w), str(go_r), "1", "--", "t"])
+        finally:
+            for fd in (status_w, go_r):
+                with contextlib_suppress():
+                    os.close(fd)
+        said = _read_all(status_r)
+        check(
+            "K19",
+            f"the guard with {label}: no guard (exit 70, noguard), trainer never started",
+            rc == 70 and said == b"noguard" and popened == [],
+        )
+    binding = wh.LeaseBinding(
+        organization_id=ORG,
+        project_id=ORG,
+        job_id=LEASE,
+        lease_id=LEASE,
+        provider="local_nvidia",
+        holder_ref="holder-1",
+        fencing_epoch=7,
+        worker_id="worker-1",
+    )
+    for label, granted, expect in (
+        ("granted 60 s before it was built", 40.0, 100.0),
+        ("no grant time", None, 160.0),
+        ("a grant time in the future (clamped to now)", 150.0, 160.0),
+    ):
+        hb = wh.Heartbeater(
+            binding,
+            b"k" * 32,
+            cast(Any, None),
+            interval_seconds=30,
+            expiry_seconds=90,
+            monotonic=lambda: 100.0,
+            granted_at=granted,
+        )
+        check(
+            "K20",
+            f"the worker's deadline counts from the grant: {label} -> {expect}",
+            hb.deadline() == expect,
+        )
+    started = ident(pgid=4242, leader_pid=4242, leader_start_ticks=5)
+    for label, verdict, want in (
+        ("not verified gone", pi.UNVERIFIED, ("BLOCKED", "trainer_unverified")),
+        ("verified gone", pi.GONE, ("TERMINATED", None)),
+    ):
+        seen: list[Any] = []
+        facts = Facts(trainers=[], due=False)
+        p = provider(
+            Store(), Host(), facts, lambda identity, v=verdict, seen=seen: note(seen, identity, v)
+        )
+        got = p.terminate_now(LEASE, holder_ref="holder-1", fencing_epoch=7, started=[started])
+        check(
+            "K21",
+            f"a group the caller started, {label}, is killed and verified like a recorded one -> {want}",
+            outcome(got) == want
+            and seen == [started]
+            and ("due", uuid.UUID(LEASE)) not in facts.calls,
+        )
+
+
 def note(into: list[Any], item: Any, result: Any) -> Any:
     into.append(item)
     return result
@@ -2487,6 +2602,7 @@ def main() -> int:
     part_e()
     part_k()
     part_k2()
+    part_k3()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:
