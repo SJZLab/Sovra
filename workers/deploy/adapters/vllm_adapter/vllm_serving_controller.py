@@ -71,7 +71,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
@@ -558,6 +558,35 @@ class _Supervision:
     ready: bool = False
     ever_ready: bool = False
 
+    @property
+    def group(self) -> EngineGroup:
+        return EngineGroup(self.process.pid, self.start_time)
+
+
+@dataclass(frozen=True)
+class EngineGroup:
+    """The engine's recorded process-group identity -- the ONE place it is held: the group id is
+    the engine leader's pid (it starts its own session) and `start_ticks` is the leader's start
+    time (`/proc/<pid>/stat` field 22). Everything that ends an engine verifies this group through
+    `group_members` (supervision, `stop`'s orphan path, a lost store); the run file records it as
+    `engine_pid` / `engine_start_time`."""
+
+    leader_pid: int
+    start_ticks: int
+
+    @property
+    def pgid(self) -> int:
+        return self.leader_pid
+
+    @classmethod
+    def from_run_file(cls, record: Mapping[str, object]) -> EngineGroup | None:
+        """The group a run file records, or None unless both values are plain integers (a bool or
+        a null is neither)."""
+        pid, start = record.get("engine_pid"), record.get("engine_start_time")
+        if (type(pid), type(start)) != (int, int):
+            return None
+        return cls(cast(int, pid), cast(int, start))
+
 
 class ServingController:
     def __init__(
@@ -782,7 +811,8 @@ class ServingController:
         supervision = self._supervision
         assert supervision is not None
         self._emit({"event": "store_unavailable", "deployment": {"id": supervision.row.id}})
-        if not self._stop_engine(supervision.process.pid, supervision.start_time):
+        group = supervision.group
+        if not self._stop_engine(group.pgid, group.start_ticks):
             return ServingOutcome("BLOCKED", "termination_unverified", supervision.row)
         supervision.process.wait()
         with contextlib.suppress(Exception):  # an unreachable lease store keeps the lease
@@ -859,7 +889,8 @@ class ServingController:
     def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
         supervision = self._supervision
         assert supervision is not None
-        if not self._stop_engine(supervision.process.pid, supervision.start_time):
+        group = supervision.group
+        if not self._stop_engine(group.pgid, group.start_ticks):
             self._transition("failed", "termination_unverified")
             return ServingOutcome("FAILED", "termination_unverified", supervision.row)
         supervision.process.wait()
@@ -1029,9 +1060,9 @@ class ServingController:
             return ServingOutcome(
                 "BLOCKED", "stop_unconfirmed", self._store.get(project_id, deployment_id)
             )
-        engine_pid, engine_start = record.get("engine_pid"), record.get("engine_start_time")
-        if (type(engine_pid), type(engine_start)) != (int, int):
+        group = EngineGroup.from_run_file(record)
+        if group is None:
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
-        if not self._stop_engine(engine_pid, engine_start):
+        if not self._stop_engine(group.pgid, group.start_ticks):
             return ServingOutcome("BLOCKED", "termination_unverified", row)
         return self._close(row, row.provider_ref, "controller_lost")
