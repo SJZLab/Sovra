@@ -244,7 +244,9 @@ def _run(migration_url: str, app_password: str) -> None:
     secret_config = OpenBaoConfig(address=BAO_ADDRESS, token=BAO_TOKEN)
     owner_dsn = migration_url.replace("postgresql+psycopg://", "postgresql://")
     src = _seed_source(owner_dsn, suffix)
-    loopback = (ipaddress.ip_network("127.0.0.0/8"),)
+    # Both loopbacks (as in the P1 proof): on a CI runner `localhost` is also ::1, and FTF-H006 requires
+    # every resolved address to be allowed. The grants here name 127.0.0.1 literally.
+    loopback = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
 
     def runtime(**changes: Any) -> IngestionRuntime:
         args: dict[str, Any] = {
