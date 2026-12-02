@@ -112,6 +112,10 @@ export const MR = {
   recordDecision: { en: "Record decision", ar: "تسجيل القرار" },
   changeDecision: { en: "Change decision", ar: "تغيير القرار" },
   recording: { en: "Recording…", ar: "جارٍ التسجيل…" },
+  recordingStatus: {
+    en: "Recording your decision in Argilla…",
+    ar: "جارٍ تسجيل قرارك في Argilla…",
+  },
   recorded: { en: "Decision recorded:", ar: "تم تسجيل القرار:" },
   failedRespond: { en: "The decision was not recorded.", ar: "لم يُسجَّل القرار." },
   conflict: {
@@ -139,6 +143,29 @@ export const MR = {
   },
   reconcile: { en: "Reconcile with Argilla", ar: "المطابقة مع Argilla" },
   syncReviewers: { en: "Sync reviewers", ar: "مزامنة المراجعين" },
+  syncConfirmTitle: {
+    en: "Sync the reviewers with the project's members?",
+    ar: "هل تريد مزامنة المراجعين مع أعضاء المشروع؟",
+  },
+  syncConfirmBody: {
+    en: "Reviewers who are no longer project members are removed from the Argilla workspace and their access is revoked. Their recorded decisions stay.",
+    ar: "يُزال المراجعون الذين لم يعودوا أعضاء في المشروع من مساحة Argilla ويُلغى وصولهم. تبقى قراراتهم المسجلة.",
+  },
+  syncConfirm: { en: "Sync and revoke access", ar: "مزامنة وإلغاء الوصول" },
+  retryCreate: { en: "Try queueing again", ar: "أعد محاولة الإضافة إلى المراجعة" },
+  dismiss: { en: "Dismiss", ar: "إغلاق" },
+  unexpectedAnswer: {
+    en: "The server gave an answer this screen does not recognise.",
+    ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",
+  },
+  unexpectedNext: {
+    en: "If this happens again, give this reference to an administrator:",
+    ar: "إذا تكرر ذلك، أعطِ هذا المرجع للمسؤول:",
+  },
+  unexpectedDecisionNext: {
+    en: "The record below shows its current state. If this happens again, give this reference to an administrator:",
+    ar: "يعرض السجل أدناه حالته الحالية. إذا تكرر ذلك، أعطِ هذا المرجع للمسؤول:",
+  },
   reconciling: { en: "Reconciling with Argilla…", ar: "جارٍ المطابقة مع Argilla…" },
   syncing: { en: "Syncing reviewers…", ar: "جارٍ مزامنة المراجعين…" },
   reconciledBefore: { en: "Reconciled:", ar: "تمت المطابقة:" },
@@ -209,6 +236,15 @@ export const MR = {
     ar: "كان هذا التصدير قد اكتمل بالفعل؛ تُعرض نتيجته المخزنة.",
   },
   exportRecords: { en: "records in", ar: "سجلات في" },
+  exportLost: {
+    en: "The answer to this export was lost, so it may already have run. Resume sends the same request again: if it ran, its result is shown, and nothing is duplicated.",
+    ar: "فُقد الرد على هذا التصدير، لذا ربما يكون قد نُفّذ بالفعل. يُرسل الاستئناف الطلب نفسه مرة أخرى: إن كان قد نُفّذ تظهر نتيجته، ولا يتكرر شيء.",
+  },
+  resolveFirst: {
+    en: "Resume or discard the unfinished export first.",
+    ar: "استأنف التصدير غير المكتمل أو تجاهله أولًا.",
+  },
+  discardAttempt: { en: "Discard this attempt", ar: "تجاهل هذه المحاولة" },
   exportPending: {
     en: "The export is pending: a service did not answer. Resume continues the same export; nothing is duplicated.",
     ar: "التصدير قيد الانتظار: لم تستجب إحدى الخدمات. يُكمل الاستئناف التصدير نفسه دون تكرار.",
