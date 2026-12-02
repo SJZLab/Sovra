@@ -10036,16 +10036,28 @@ FTF-0808:
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Orphan-resource sweeper
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0807,
-    FTF-0808
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0807,
+    FTF-0808. PROVISIONAL, P1 (byoc_kubernetes): workers/training/orphan_resource_sweeper.py sweep_once
+    (path refined from services/workflow-worker/activities/, which does not exist). One pass per
+    organization, project and namespace: Jobs read by an exact tenant label selector and re-checked;
+    cleanup authority only when the FTF-0804 signed identity verifies, the lease record it names is
+    the Job's newest lease, its 0054 scope digest equals the live scope, and that lease is released;
+    such an orphan is terminated through FTF-0808 terminate_and_verify (durable record, verified
+    delete, RECONCILIATION_REQUIRED + alert when not shown gone). Unowned, foreign, lookalike,
+    other-scope, unscoped, missing or superseded leases are never touched. Lost credentials, an
+    unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert
+    event. Live caller: `python -m workers.training byoc-kubernetes sweep` (--every 60, --passes N).
+    Proven by tests/tasks/test_ftf_0809.py and on kind + Postgres (test_ftf_0809_sweeper.py,
+    byoc-kubernetes-integration). Not self-certified (Law 4).
+  proof_state: L1-PROVEN
+  proving_symbol: sweep_once
+  proving_test: tests/tasks/test_ftf_0809.py
 FTF-0810:
   certification_state: NONE
   criticality: MUST
