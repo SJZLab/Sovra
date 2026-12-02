@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -55,7 +55,7 @@ def session_factory_from_environment(env: Mapping[str, str]) -> Callable[[], Ses
     url = env.get(DATABASE_URL_ENV, "")
     if not url:
         raise ValueError(f"{DATABASE_URL_ENV} is not set")
-    engine = create_engine(url)
+    engine = create_platform_engine(url)
     install_tenant_pool_reset_guard(engine)
     return sessionmaker(bind=engine)
 

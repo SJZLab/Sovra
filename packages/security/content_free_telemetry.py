@@ -115,6 +115,10 @@ SWEEPER_ALERT_CODES: tuple[str, ...] = (
     "unbound_factory_jobs",
     "namespace_binding_conflict",
     "lease_scope_unknown",
+    "context_not_bound",
+    "scope_org_not_bound",
+    "unsigned_job_claims_lease",
+    "organizations_not_configured",
 )
 
 WORKFLOW_STATES: tuple[str, ...] = (

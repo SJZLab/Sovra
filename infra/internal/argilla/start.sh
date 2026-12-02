@@ -23,10 +23,22 @@ export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABL
 
 case "${1:-}" in
 server)
-	export USERNAME=sovra-owner WORKSPACE=sovra-default
-	PASSWORD="$(secret sovra_argilla_owner_password)"
-	API_KEY="$(secret sovra_argilla_owner_api_key)"
-	export PASSWORD API_KEY
+	# The owner user is created here, not by the upstream start script: that script prints the new
+	# user's API key to the log. Every output of the create step is discarded; an existing owner
+	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
+	python -m argilla_server database migrate
+	if ! python -m argilla_server database users create \
+		--first-name sovra-owner --username sovra-owner --role owner --workspace sovra-default \
+		--password "$(secret sovra_argilla_owner_password)" \
+		--api-key "$(secret sovra_argilla_owner_api_key)" > /dev/null 2> /tmp/owner-create.err; then
+		if ! grep -qi "already exists" /tmp/owner-create.err; then
+			: > /tmp/owner-create.err
+			echo "argilla owner user could not be created" >&2
+			exit 1
+		fi
+	fi
+	: > /tmp/owner-create.err
+	unset USERNAME PASSWORD API_KEY
 	exec /bin/bash /home/argilla/start_argilla_server.sh
 	;;
 worker)

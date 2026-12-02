@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,method-assign,misc"
+# ci-gate: every-change
 """FTF-0803-P1 negative-test proof: the local_nvidia ComputeProvider, its phase-08 contract and the
 isolation of GPU control from the web/API (no GPU, database or network required).
 
@@ -779,11 +780,20 @@ INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {"image", "command", "depends_on", "environment", "networks"}
     ),
 }
-# FTF-R008 (Control-plane ruling, 2026-12-02): the internal compact placement. Same default-deny
-# rules, extended for THIS file only and by exact enumeration: each service joins exactly its listed
-# networks (no default network, so a service with no `networks` key is RED) and every top-level
-# network is exactly `{internal: true}`; `network_mode` is allowed only as "none", only on the three
-# certificate one-shots, which then have no networks, ports or expose. No product service in P1a.
+# FTF-R008 (Control-plane rulings, 2026-12-02): the internal compact placement. The same default-deny
+# rules, extended for THIS file only and by exact enumeration:
+#   * networks: each service joins exactly its listed networks (no default network, so a service with
+#     no `networks` key is RED); every top-level network is exactly `{internal: true}` except `edge`,
+#     the one front-door network, whose members are exactly the two declared front doors;
+#   * `network_mode`: only "none", only on the three certificate one-shots (then no networks, ports
+#     or expose);
+#   * product services (the API, the web UI, the two workers): their exact keys, which may add
+#     `secrets` (each service's own credentials only) and `profiles` to PRODUCT_KEYS; interpolation
+#     only as the exact enumerated (field, literal) set, in environment values, the web build arg and
+#     the front doors' host address; exact builds and ports; no credential in an environment value;
+#   * `profiles` only as listed; the NVIDIA reservation only on vllm (an infrastructure service), as
+#     the exact value below. Training cannot run on a GPU inside this placement: training-worker
+#     holds no device (dependency inventory; GPU worker placement is FTF-R008-P2).
 INTERNAL_COMPOSE = "infra/internal/compose.yaml"
 INTERNAL_SERVICES = frozenset(
     {
@@ -802,7 +812,17 @@ INTERNAL_SERVICES = frozenset(
         "temporal-tls",
         "temporal-schema",
         "temporal",
+        "factory-migrate",
+        "factory-buckets",
+        "factory-api",
+        "factory-web",
+        "training-worker",
+        "evaluation-worker",
+        "vllm",
     }
+)
+INTERNAL_PRODUCTS = frozenset(
+    {"evaluation-worker", "factory-api", "factory-web", "training-worker"}
 )
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "postgres"): (
@@ -817,17 +837,18 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     ),
     (INTERNAL_COMPOSE, "seaweedfs-tls"): (
         ("bind", "./seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
-        ("volume", "seaweedfs_tls", "/tls", False),
+        ("volume", "seaweedfs_tls_mlflow", "/tls/mlflow", False),
+        ("volume", "seaweedfs_tls_factory", "/tls/factory", False),
     ),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
         ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "seaweedfs_mlflow_data", "/data", False),
-        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+        ("volume", "seaweedfs_tls_mlflow", "/etc/sovra/seaweedfs-tls", True),
     ),
     (INTERNAL_COMPOSE, "seaweedfs-factory"): (
         ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "seaweedfs_factory_data", "/data", False),
-        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+        ("volume", "seaweedfs_tls_factory", "/etc/sovra/seaweedfs-tls", True),
     ),
     (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
     (INTERNAL_COMPOSE, "redis"): (("bind", "./redis/start.sh", "/etc/sovra/start.sh", True),),
@@ -861,27 +882,12 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "./temporal/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
     ),
+    (INTERNAL_COMPOSE, "vllm"): (
+        ("bind", "./vllm/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "vllm_models", "/models", True),
+    ),
 }
 INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
-    (INTERNAL_COMPOSE, "argilla-server"): (
-        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
-        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
-    ),
-    (INTERNAL_COMPOSE, "argilla-worker"): (
-        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
-        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
-    ),
-    (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
-    (INTERNAL_COMPOSE, "opensearch"): (
-        ("bind", "infra/internal/opensearch/start.sh", "/etc/sovra/start.sh", True),
-        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
-        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
-        ("volume", "opensearch_data", "/usr/share/opensearch/data", False),
-    ),
-    (INTERNAL_COMPOSE, "opensearch-tls-volume"): (
-        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
-        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
-    ),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "infra/internal/postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
         (
@@ -892,118 +898,185 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
         ),
         ("volume", "postgres_data", "/var/lib/postgresql/data", False),
     ),
-    (INTERNAL_COMPOSE, "redis"): (
-        ("bind", "infra/internal/redis/start.sh", "/etc/sovra/start.sh", True),
-    ),
-    (INTERNAL_COMPOSE, "seaweedfs-factory"): (
-        ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
-        ("volume", "seaweedfs_factory_data", "/data", False),
-        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+    (INTERNAL_COMPOSE, "seaweedfs-tls"): (
+        ("bind", "infra/internal/seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
+        ("volume", "seaweedfs_tls_mlflow", "/tls/mlflow", False),
+        ("volume", "seaweedfs_tls_factory", "/tls/factory", False),
     ),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
         ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "seaweedfs_mlflow_data", "/data", False),
-        ("volume", "seaweedfs_tls", "/etc/sovra/seaweedfs-tls", True),
+        ("volume", "seaweedfs_tls_mlflow", "/etc/sovra/seaweedfs-tls", True),
     ),
-    (INTERNAL_COMPOSE, "seaweedfs-tls"): (
-        ("bind", "infra/internal/seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
-        ("volume", "seaweedfs_tls", "/tls", False),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): (
+        ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "seaweedfs_factory_data", "/data", False),
+        ("volume", "seaweedfs_tls_factory", "/etc/sovra/seaweedfs-tls", True),
     ),
-    (INTERNAL_COMPOSE, "temporal"): (
-        ("bind", "infra/internal/temporal/start.sh", "/etc/sovra/start.sh", True),
-        ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
+    (INTERNAL_COMPOSE, "redis"): (
+        ("bind", "infra/internal/redis/start.sh", "/etc/sovra/start.sh", True),
     ),
-    (INTERNAL_COMPOSE, "temporal-schema"): (
-        ("bind", "infra/internal/temporal/schema.sh", "/etc/sovra/schema.sh", True),
+    (INTERNAL_COMPOSE, "opensearch-tls-volume"): (
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+    ),
+    (INTERNAL_COMPOSE, "opensearch"): (
+        ("bind", "infra/internal/opensearch/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_tls", "/usr/share/opensearch/config/sovra-tls", False),
+        ("volume", "opensearch_ca", "/usr/share/opensearch/config/sovra-ca", False),
+        ("volume", "opensearch_data", "/usr/share/opensearch/data", False),
+    ),
+    (INTERNAL_COMPOSE, "argilla-server"): (
+        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): (
+        ("bind", "infra/internal/argilla/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "opensearch_ca", "/etc/sovra/opensearch-ca", True),
     ),
     (INTERNAL_COMPOSE, "temporal-tls"): (
         ("bind", "infra/internal/temporal/tls.sh", "/etc/sovra/tls.sh", True),
         ("volume", "temporal_tls_server", "/tls/server", False),
         ("volume", "temporal_tls_factory", "/tls/factory", False),
     ),
+    (INTERNAL_COMPOSE, "temporal-schema"): (
+        ("bind", "infra/internal/temporal/schema.sh", "/etc/sovra/schema.sh", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal"): (
+        ("bind", "infra/internal/temporal/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "vllm"): (
+        ("bind", "infra/internal/vllm/start.sh", "/etc/sovra/start.sh", True),
+        ("volume", "vllm_models", "/models", True),
+    ),
 }
+# infrastructure services: their only keys
 INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset(
-        {"healthcheck", "volumes", "environment", "secrets", "networks", "command", "image"}
+        {"command", "environment", "healthcheck", "image", "networks", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "seaweedfs-tls"): frozenset(
-        {"volumes", "tmpfs", "user", "restart", "entrypoint", "network_mode", "image"}
+        {"entrypoint", "image", "network_mode", "restart", "tmpfs", "user", "volumes"}
     ),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset(
         {
-            "healthcheck",
-            "volumes",
-            "depends_on",
-            "secrets",
-            "entrypoint",
-            "networks",
             "command",
+            "depends_on",
+            "entrypoint",
+            "healthcheck",
             "image",
+            "networks",
+            "secrets",
+            "volumes",
         }
     ),
     (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset(
         {
-            "healthcheck",
-            "volumes",
-            "depends_on",
-            "secrets",
-            "entrypoint",
-            "networks",
             "command",
+            "depends_on",
+            "entrypoint",
+            "healthcheck",
             "image",
+            "networks",
+            "secrets",
+            "volumes",
         }
     ),
-    (INTERNAL_COMPOSE, "openbao"): frozenset({"healthcheck", "build", "networks", "volumes"}),
+    (INTERNAL_COMPOSE, "openbao"): frozenset({"build", "healthcheck", "networks", "volumes"}),
     (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
-        {"depends_on", "secrets", "entrypoint", "restart", "networks", "build"}
+        {"build", "depends_on", "entrypoint", "networks", "restart", "secrets"}
     ),
     (INTERNAL_COMPOSE, "mlflow"): frozenset(
-        {"healthcheck", "depends_on", "secrets", "networks", "build"}
+        {"build", "depends_on", "healthcheck", "networks", "secrets"}
     ),
     (INTERNAL_COMPOSE, "redis"): frozenset(
-        {"healthcheck", "volumes", "secrets", "entrypoint", "networks", "image"}
+        {"entrypoint", "healthcheck", "image", "networks", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "opensearch-tls-volume"): frozenset(
-        {"volumes", "user", "restart", "entrypoint", "network_mode", "image"}
+        {"entrypoint", "image", "network_mode", "restart", "user", "volumes"}
     ),
     (INTERNAL_COMPOSE, "opensearch"): frozenset(
         {
-            "healthcheck",
-            "volumes",
             "depends_on",
-            "secrets",
             "entrypoint",
-            "networks",
             "environment",
+            "healthcheck",
             "image",
+            "networks",
+            "secrets",
+            "volumes",
         }
     ),
     (INTERNAL_COMPOSE, "argilla-server"): frozenset(
         {
-            "healthcheck",
-            "volumes",
-            "depends_on",
-            "secrets",
-            "entrypoint",
-            "networks",
             "command",
+            "depends_on",
+            "entrypoint",
+            "healthcheck",
             "image",
+            "networks",
+            "secrets",
+            "volumes",
         }
     ),
     (INTERNAL_COMPOSE, "argilla-worker"): frozenset(
-        {"volumes", "depends_on", "secrets", "entrypoint", "networks", "command", "image"}
+        {"command", "depends_on", "entrypoint", "image", "networks", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "temporal-tls"): frozenset(
-        {"volumes", "tmpfs", "user", "restart", "entrypoint", "network_mode", "image"}
+        {"entrypoint", "image", "network_mode", "restart", "tmpfs", "user", "volumes"}
     ),
     (INTERNAL_COMPOSE, "temporal-schema"): frozenset(
-        {"volumes", "depends_on", "secrets", "restart", "entrypoint", "networks", "image"}
+        {"depends_on", "entrypoint", "image", "networks", "restart", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "temporal"): frozenset(
-        {"healthcheck", "volumes", "depends_on", "secrets", "entrypoint", "networks", "image"}
+        {"depends_on", "entrypoint", "healthcheck", "image", "networks", "secrets", "volumes"}
+    ),
+    (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
+        {"build", "depends_on", "environment", "networks", "restart", "secrets"}
+    ),
+    (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
+        {"build", "depends_on", "environment", "networks", "restart", "secrets"}
+    ),
+    (INTERNAL_COMPOSE, "vllm"): frozenset(
+        {
+            "deploy",
+            "entrypoint",
+            "environment",
+            "healthcheck",
+            "image",
+            "networks",
+            "profiles",
+            "secrets",
+            "volumes",
+        }
     ),
 }
-# (file, service) -> its exact set of networks (every one `internal: true`, see below)
+# product services: their exact keys (a subset of PRODUCT_KEYS plus `secrets` and `profiles`)
+INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "factory-api"): frozenset(
+        {
+            "build",
+            "depends_on",
+            "environment",
+            "healthcheck",
+            "networks",
+            "ports",
+            "secrets",
+            "user",
+        }
+    ),
+    (INTERNAL_COMPOSE, "factory-web"): frozenset(
+        {"build", "healthcheck", "networks", "ports", "user"}
+    ),
+    (INTERNAL_COMPOSE, "training-worker"): frozenset(
+        {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
+    ),
+    (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
+        {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
+    ),
+}
 INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset({"data"}),
@@ -1013,11 +1086,19 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "mlflow"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "redis"): frozenset({"review"}),
     (INTERNAL_COMPOSE, "opensearch"): frozenset({"review"}),
-    (INTERNAL_COMPOSE, "argilla-server"): frozenset({"review", "control", "data"}),
-    (INTERNAL_COMPOSE, "argilla-worker"): frozenset({"review", "data"}),
+    (INTERNAL_COMPOSE, "argilla-server"): frozenset({"control", "data", "review"}),
+    (INTERNAL_COMPOSE, "argilla-worker"): frozenset({"data", "review"}),
     (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "temporal"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "factory-migrate"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "factory-buckets"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "factory-api"): frozenset({"control", "data", "edge"}),
+    (INTERNAL_COMPOSE, "factory-web"): frozenset({"edge"}),
+    (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
+FRONT_DOOR_NETWORKS = {"edge": frozenset({"factory-api", "factory-web"})}
 NETWORK_MODE_NONE = frozenset(
     {
         (INTERNAL_COMPOSE, "seaweedfs-tls"),
@@ -1025,7 +1106,121 @@ NETWORK_MODE_NONE = frozenset(
         (INTERNAL_COMPOSE, "temporal-tls"),
     }
 )
+# product service -> its only secrets (its own credentials, nothing else)
+PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "factory-api"): frozenset(
+        {"sovra_db_sovra_app", "sovra_oidc_client_secret", "sovra_session_signing_key"}
+    ),
+    (INTERNAL_COMPOSE, "factory-web"): frozenset(),
+    (INTERNAL_COMPOSE, "training-worker"): frozenset(
+        {"sovra_db_sovra_app", "sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
+        {
+            "sovra_db_sovra_app",
+            "sovra_evaluation_sse_c_key",
+            "sovra_s3_factory_access_key",
+            "sovra_s3_factory_secret_key",
+        }
+    ),
+}
+# product service -> every interpolated value it may hold: field path -> exact literal
+PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
+    (INTERNAL_COMPOSE, "factory-api"): {
+        "environment.SOVRA_ENVIRONMENT": "${SOVRA_ENVIRONMENT:?set the deployment environment}",
+        "environment.SOVRA_DATABASE_PASSWORD_SECRET_REF": "${SOVRA_DATABASE_PASSWORD_SECRET_REF:?}",
+        "environment.SOVRA_LITELLM_GATEWAY_URL": "${SOVRA_LITELLM_GATEWAY_URL:?}",
+        "environment.SOVRA_LITELLM_API_KEY_SECRET_REF": "${SOVRA_LITELLM_API_KEY_SECRET_REF:?}",
+        "environment.SOVRA_PRIVACY_POLICY": "${SOVRA_PRIVACY_POLICY:?}",
+        "environment.SOVRA_TLS_VERIFY": "${SOVRA_TLS_VERIFY:?}",
+        "environment.SOVRA_MAX_TRAINING_BUDGET_USD": "${SOVRA_MAX_TRAINING_BUDGET_USD:?}",
+        "environment.SOVRA_OIDC_ISSUER": "${SOVRA_OIDC_ISSUER:?}",
+        "environment.SOVRA_OIDC_CLIENT_ID": "${SOVRA_OIDC_CLIENT_ID:?}",
+        "environment.SOVRA_OIDC_CLIENT_SECRET_REF": "${SOVRA_OIDC_CLIENT_SECRET_REF:?}",
+        "environment.SOVRA_OIDC_REDIRECT_URI": "${SOVRA_OIDC_REDIRECT_URI:?}",
+        "environment.SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "${SOVRA_OIDC_AUTHORIZATION_ENDPOINT:?}",
+        "environment.SOVRA_OIDC_TOKEN_ENDPOINT": "${SOVRA_OIDC_TOKEN_ENDPOINT:?}",
+        "environment.SOVRA_OIDC_JWKS_URI": "${SOVRA_OIDC_JWKS_URI:?}",
+        "environment.SOVRA_OIDC_ALLOWED_ORIGIN": "${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}",
+        "environment.SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "${SOVRA_SESSION_SIGNING_KEY_SECRET_REF:?}",
+        "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080",
+    },
+    (INTERNAL_COMPOSE, "factory-web"): {
+        "build.args.NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}",
+        "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000",
+    },
+    (INTERNAL_COMPOSE, "training-worker"): {
+        "environment.SOVRA_TRAINING_WORKER_ID": "${SOVRA_TRAINING_WORKER_ID:-training-worker}",
+    },
+    (INTERNAL_COMPOSE, "evaluation-worker"): {
+        "environment.SOVRA_EVALUATION_WORKER_ID": "${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}",
+    },
+}
+FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
+    (INTERNAL_COMPOSE, "factory-api"): ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"],
+    (INTERNAL_COMPOSE, "factory-web"): ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"],
+}
+FRONT_DOOR_PORTS_RESOLVED: dict[tuple[str, str], list[object]] = {
+    (INTERNAL_COMPOSE, "factory-api"): [
+        {
+            "mode": "ingress",
+            "host_ip": "127.0.0.1",
+            "target": 8080,
+            "published": "8080",
+            "protocol": "tcp",
+        }
+    ],
+    (INTERNAL_COMPOSE, "factory-web"): [
+        {
+            "mode": "ingress",
+            "host_ip": "127.0.0.1",
+            "target": 3000,
+            "published": "3000",
+            "protocol": "tcp",
+        }
+    ],
+}
+SERVICE_PROFILES: dict[tuple[str, str], list[str]] = {
+    (INTERNAL_COMPOSE, "training-worker"): ["jobs"],
+    (INTERNAL_COMPOSE, "evaluation-worker"): ["jobs"],
+    (INTERNAL_COMPOSE, "vllm"): ["gpu"],
+}
+VLLM_DEPLOY_RAW = {
+    "resources": {
+        "reservations": {"devices": [{"driver": "nvidia", "count": 1, "capabilities": ["gpu"]}]}
+    }
+}
+VLLM_DEPLOY_RESOLVED = {
+    "resources": {
+        "reservations": {"devices": [{"capabilities": ["gpu"], "driver": "nvidia", "count": 1}]}
+    },
+    "placement": {},
+}
+INTERNAL_BUILDS_RAW: dict[str, object] = {
+    "factory-api": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-web": {
+        "context": "../..",
+        "dockerfile": "infra/internal/web/Dockerfile",
+        "args": {
+            "NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}"
+        },
+    },
+    "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "evaluation-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
+# resolved: the context is the repository root (made absolute before comparing)
+INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
+    "factory-api": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-web": {
+        "context": "",
+        "dockerfile": "infra/internal/web/Dockerfile",
+        "args": {"NEXT_PUBLIC_API_BASE_URL": "resolved-config-check"},
+    },
+    "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
 INTERNAL_TOP_NETWORKS = {
+    "edge": {},
     "data": {"internal": True},
     "control": {"internal": True},
     "review": {"internal": True},
@@ -1035,18 +1230,20 @@ INTERNAL_TOP_VOLUMES = {
     "postgres_data": None,
     "seaweedfs_mlflow_data": None,
     "seaweedfs_factory_data": None,
-    "seaweedfs_tls": None,
+    "seaweedfs_tls_mlflow": None,
+    "seaweedfs_tls_factory": None,
     "openbao_data": None,
     "opensearch_tls": None,
     "opensearch_ca": None,
     "opensearch_data": None,
     "temporal_tls_server": None,
     "temporal_tls_factory": None,
+    "vllm_models": None,
 }
 INTERNAL_TOP_SECRETS = {
     "sovra_db_superuser": {"environment": "SOVRA_DB_SUPERUSER_PASSWORD"},
     "sovra_db_factory_migrate": {"environment": "SOVRA_DB_FACTORY_MIGRATE_PASSWORD"},
-    "sovra_db_factory_app": {"environment": "SOVRA_DB_FACTORY_APP_PASSWORD"},
+    "sovra_db_sovra_app": {"environment": "SOVRA_DB_SOVRA_APP_PASSWORD"},
     "sovra_db_temporal": {"environment": "SOVRA_DB_TEMPORAL_PASSWORD"},
     "sovra_db_mlflow": {"environment": "SOVRA_DB_MLFLOW_PASSWORD"},
     "sovra_db_argilla": {"environment": "SOVRA_DB_ARGILLA_PASSWORD"},
@@ -1055,6 +1252,7 @@ INTERNAL_TOP_SECRETS = {
     "sovra_s3_factory_access_key": {"environment": "SOVRA_S3_FACTORY_ACCESS_KEY"},
     "sovra_s3_factory_secret_key": {"environment": "SOVRA_S3_FACTORY_SECRET_KEY"},
     "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
+    "sovra_mlflow_factory_password": {"environment": "SOVRA_MLFLOW_FACTORY_PASSWORD"},
     "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},
     "sovra_redis_argilla": {"environment": "SOVRA_REDIS_ARGILLA_PASSWORD"},
     "sovra_opensearch_admin": {"environment": "SOVRA_OPENSEARCH_ADMIN_PASSWORD"},
@@ -1062,18 +1260,51 @@ INTERNAL_TOP_SECRETS = {
     "sovra_argilla_auth_secret_key": {"environment": "SOVRA_ARGILLA_AUTH_SECRET_KEY"},
     "sovra_argilla_owner_password": {"environment": "SOVRA_ARGILLA_OWNER_PASSWORD"},
     "sovra_argilla_owner_api_key": {"environment": "SOVRA_ARGILLA_OWNER_API_KEY"},
+    "sovra_oidc_client_secret": {"environment": "SOVRA_OIDC_CLIENT_SECRET"},
+    "sovra_session_signing_key": {"environment": "SOVRA_SESSION_SIGNING_KEY"},
+    "sovra_evaluation_sse_c_key": {"environment": "SOVRA_EVALUATION_SSE_C_KEY"},
+    "sovra_vllm_api_key": {"environment": "SOVRA_VLLM_API_KEY"},
 }
 INTERNAL_POSTGRES_IMAGE = (
     "postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571"
 )
+# the only variables `docker compose config` needs to render this file (placeholders, never used)
+INTERNAL_RESOLVE_ENV = {
+    k: "resolved-config-check"
+    for k in [
+        "SOVRA_DATABASE_PASSWORD_SECRET_REF",
+        "SOVRA_ENVIRONMENT",
+        "SOVRA_LITELLM_API_KEY_SECRET_REF",
+        "SOVRA_LITELLM_GATEWAY_URL",
+        "SOVRA_MAX_TRAINING_BUDGET_USD",
+        "SOVRA_OIDC_AUTHORIZATION_ENDPOINT",
+        "SOVRA_OIDC_CLIENT_ID",
+        "SOVRA_OIDC_CLIENT_SECRET_REF",
+        "SOVRA_OIDC_ISSUER",
+        "SOVRA_OIDC_JWKS_URI",
+        "SOVRA_OIDC_REDIRECT_URI",
+        "SOVRA_OIDC_TOKEN_ENDPOINT",
+        "SOVRA_PRIVACY_POLICY",
+        "SOVRA_PUBLIC_API_URL",
+        "SOVRA_PUBLIC_WEB_ORIGIN",
+        "SOVRA_SESSION_SIGNING_KEY_SECRET_REF",
+        "SOVRA_TLS_VERIFY",
+    ]
+}
+INTERNAL_RESOLVE_PROFILES = ["gpu", "jobs"]
 
 INTERNAL_TOP_RESOLVED_NETWORKS = {
-    n: {"name": f"sovra-internal_{n}", "ipam": {}, "internal": True} for n in INTERNAL_TOP_NETWORKS
+    n: (
+        {"name": f"sovra-internal_{n}", "ipam": {}, "internal": True}
+        if v == {"internal": True}
+        else {"name": f"sovra-internal_{n}", "ipam": {}}
+    )
+    for n, v in INTERNAL_TOP_NETWORKS.items()
 }
 INTERNAL_TOP_RESOLVED_SECRETS = {
     k: {"name": f"sovra-internal_{k}", **v} for k, v in INTERNAL_TOP_SECRETS.items()
 }
-ALLOWED_COMPOSE_FILES[INTERNAL_COMPOSE] = ("sovra-internal", INTERNAL_SERVICES, frozenset())
+ALLOWED_COMPOSE_FILES[INTERNAL_COMPOSE] = ("sovra-internal", INTERNAL_SERVICES, INTERNAL_PRODUCTS)
 ALLOWED_MOUNTS_RAW.update(INTERNAL_MOUNTS_RAW)
 ALLOWED_MOUNTS_RESOLVED.update(INTERNAL_MOUNTS_RESOLVED)
 INFRA_KEYS.update(INTERNAL_KEYS)
@@ -1087,6 +1318,85 @@ ALLOWED_TOP_RAW[INTERNAL_COMPOSE] = {
 }
 # files whose services are held to INTERNAL_SERVICE_NETWORKS instead of the default network
 ENUMERATED_NETWORK_FILES = frozenset({INTERNAL_COMPOSE})
+PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles"})
+VLLM = (INTERNAL_COMPOSE, "vllm")
+# An environment key that names a credential; a *_SECRET_REF is a reference, never the value.
+_CREDENTIAL_ENV = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
+_NOT_A_CREDENTIAL = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
+
+
+def _dollar_paths(node: object, path: str = "") -> list[tuple[str, str]]:
+    """Every string holding a `$`, with its dotted field path."""
+    if isinstance(node, dict):
+        return [p for k, v in node.items() for p in _dollar_paths(v, f"{path}.{k}" if path else k)]
+    if isinstance(node, list):
+        return [p for i, v in enumerate(node) for p in _dollar_paths(v, f"{path}.{i}")]
+    return [(path, node)] if isinstance(node, str) and "$" in node else []
+
+
+def _network_names(networks: object) -> frozenset[str] | None:
+    if isinstance(networks, list) and all(isinstance(n, str) for n in networks):
+        return frozenset(networks)
+    if isinstance(networks, dict) and all(v is None for v in networks.values()):
+        return frozenset(networks)
+    return None
+
+
+def internal_network_violations(rel: str, name: str, keys: dict[str, Any]) -> list[str]:
+    if (rel, name) in NETWORK_MODE_NONE:
+        return []
+    networks = keys.get("networks")
+    names = _network_names(networks)
+    expected = INTERNAL_SERVICE_NETWORKS.get((rel, name))
+    found = []
+    if names is None or expected is None or names != expected:
+        found.append(f"{name}: networks {networks!r} are not exactly {expected!r}")
+    for net, members in FRONT_DOOR_NETWORKS.items():
+        if names is not None and (net in names) != (name in members):
+            found.append(f"{name}: {net} membership differs from the front doors {sorted(members)}")
+    return found
+
+
+def internal_product_violations(
+    name: str, keys: dict[str, Any], *, resolved: bool, repo: Path, rel: str
+) -> list[str]:
+    pair = (rel, name)
+    found: list[str] = []
+    expected_keys = INTERNAL_PRODUCT_KEYS.get(pair)
+    if expected_keys is None or not expected_keys <= PRODUCT_KEYS | PRODUCT_EXTRA_KEYS:
+        found.append(f"{name}: no product key list for this file")
+    elif set(keys) != expected_keys:
+        found.append(f"{name}: keys {sorted(set(keys) ^ expected_keys)} differ from its list")
+    if not resolved:
+        got = dict(_dollar_paths(keys))
+        if got != PRODUCT_INTERPOLATIONS.get(pair, {}):
+            found.append(f"{name}: interpolation {got!r} is not its enumerated set")
+    user = keys.get("user")
+    if not isinstance(user, str) or _PRODUCT_USER.match(user) is None:
+        found.append(f"{name}: user {user!r} is not a literal non-zero uid:gid")
+    secrets_held = {
+        x if isinstance(x, str) else (x or {}).get("source") for x in keys.get("secrets") or []
+    }
+    if secrets_held != PRODUCT_SECRETS.get(pair, frozenset()):
+        found.append(f"{name}: secrets {sorted(map(str, secrets_held))} are not exactly its own")
+    environment = keys.get("environment") or {}
+    for key in environment if isinstance(environment, dict) else ["<list>"]:
+        if _CREDENTIAL_ENV.search(str(key)) and not _NOT_A_CREDENTIAL.search(str(key)):
+            found.append(f"{name}: credential {key} in an environment value")
+    ports = (FRONT_DOOR_PORTS_RESOLVED if resolved else FRONT_DOOR_PORTS_RAW).get(pair, [])
+    if (keys.get("ports") or []) != ports:
+        found.append(f"{name}: ports {keys.get('ports')!r} are not {ports!r}")
+    if keys.get("profiles") != SERVICE_PROFILES.get(pair):
+        found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
+    build = INTERNAL_BUILDS_RAW.get(name)
+    if resolved and isinstance(INTERNAL_BUILDS_RESOLVED.get(name), dict):
+        build = {**INTERNAL_BUILDS_RESOLVED[name], "context": str(repo)}  # type: ignore[dict-item]
+    if keys.get("build") != build:
+        found.append(f"{name}: build {keys.get('build')!r} is not an allowed build")
+    found.extend(internal_network_violations(rel, name, keys))
+    return found
+
+
 # The only interpolation an infrastructure service may use: a REQUIRED variable (`${NAME:?msg}`,
 # no default) inside an `environment` value, which is how the Argilla secrets are supplied.
 _REQUIRED_VAR = re.compile(r"\$\{[A-Z][A-Z0-9_]*:\?[^}$]*\}")
@@ -1211,19 +1521,21 @@ def service_violations(
                 found.append(f"{name}: variable interpolation other than a required env variable")
         networks = keys.get("networks")
         if rel in ENUMERATED_NETWORK_FILES:
-            if (rel, name) not in NETWORK_MODE_NONE:
-                names = (
-                    frozenset(networks)
-                    if isinstance(networks, list)
-                    or (isinstance(networks, dict) and all(v is None for v in networks.values()))
-                    else None
-                )
-                expected = INTERNAL_SERVICE_NETWORKS.get((rel, name))
-                if names is None or expected is None or names != expected:
-                    found.append(f"{name}: networks {networks!r} are not exactly {expected!r}")
+            found.extend(internal_network_violations(rel, name, keys))
+            if keys.get("profiles") != SERVICE_PROFILES.get((rel, name)):
+                found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
+            if "deploy" in keys and (
+                (rel, name) != VLLM
+                or keys["deploy"] != (VLLM_DEPLOY_RESOLVED if resolved else VLLM_DEPLOY_RAW)
+            ):
+                found.append(f"{name}: deploy {keys['deploy']!r} is not the one NVIDIA reservation")
         elif networks is not None and networks not in ({"default": None}, ["default"]):
             found.append(f"{name}: networks {networks!r} is not the default network")
         return found
+    if rel in ENUMERATED_NETWORK_FILES:
+        return found + internal_product_violations(
+            name, keys, resolved=resolved, repo=repo, rel=rel
+        )
     if not resolved and "$" in text:
         found.append(f"{name}: variable interpolation in the service definition")
     found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - PRODUCT_KEYS))
@@ -1400,10 +1712,15 @@ def docker_compose_available() -> bool:
 def resolved_violations(repo: Path) -> list[str]:
     """The same allow-list applied to what Compose itself resolves for each allowed file."""
     found: list[str] = []
-    env = {**os.environ, **RESOLVE_ENV}
+    env = {**os.environ, **RESOLVE_ENV, **INTERNAL_RESOLVE_ENV}
     for rel in ALLOWED_COMPOSE_FILES:
+        profiles = [
+            arg
+            for p in (INTERNAL_RESOLVE_PROFILES if rel == INTERNAL_COMPOSE else [])
+            for arg in ("--profile", p)
+        ]
         done = subprocess.run(
-            ["docker", "compose", "-f", str(repo / rel), "config", "--format", "json"],
+            ["docker", "compose", "-f", str(repo / rel), *profiles, "config", "--format", "json"],
             capture_output=True,
             text=True,
             timeout=120,
@@ -1660,6 +1977,131 @@ def part_d_isolation() -> None:
         check(
             tag,
             "injected internal-placement fault turns the checker RED",
+            compose_violations(faulty, INTERNAL_COMPOSE) != [],
+        )
+    check(
+        "D134",
+        "every enumerated top-level network is internal except the front-door network",
+        all(
+            v == {"internal": True} or (n in FRONT_DOOR_NETWORKS and v == {})
+            for n, v in INTERNAL_TOP_NETWORKS.items()
+        )
+        and FRONT_DOOR_NETWORKS == {"edge": frozenset({"factory-api", "factory-web"})},
+    )
+    p1b_faults: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+        # (A) secrets: own credentials only, never a credential in an environment value
+        (
+            "D135",
+            lambda c: c["services"]["factory-api"]["secrets"].append("sovra_db_factory_migrate"),
+        ),
+        (
+            "D136",
+            lambda c: c["services"]["training-worker"]["secrets"].append("sovra_db_superuser"),
+        ),
+        ("D137", lambda c: c["services"]["factory-web"].update(secrets=["sovra_db_sovra_app"])),
+        (
+            "D138",
+            lambda c: c["services"]["factory-api"]["environment"].update(SOVRA_DB_PASSWORD="x"),
+        ),
+        (
+            "D139",
+            lambda c: c["services"]["evaluation-worker"]["environment"].update(
+                SOVRA_S3_SECRET_KEY="${SOVRA_S3_SECRET_KEY:?}"
+            ),
+        ),
+        # (B) interpolation: only the enumerated (field, literal) set
+        ("D140", lambda c: c["services"]["factory-api"].update(user="${SOVRA_API_UID:?}")),
+        (
+            "D141",
+            lambda c: c["services"]["factory-web"].update(
+                ports=["${SOVRA_FRONT_DOOR_ADDRESS:-0.0.0.0}:3000:3000"]
+            ),
+        ),
+        (
+            "D142",
+            lambda c: c["services"]["training-worker"]["environment"].update(
+                SOVRA_TRAINING_WORKER_ID="${SOVRA_TRAINING_WORKER_ID:-root}"
+            ),
+        ),
+        ("D143", lambda c: c["services"]["training-worker"].update(volumes=["${SOVRA_DIR:?}:/x"])),
+        (
+            "D144",
+            lambda c: c["services"]["factory-api"]["environment"].update(
+                SOVRA_EXTRA="${SOVRA_EXTRA:?}"
+            ),
+        ),
+        (
+            "D145",
+            lambda c: c["services"]["factory-web"]["build"].update(
+                context="${SOVRA_BUILD_CONTEXT:-../..}"
+            ),
+        ),
+        # (C) profiles
+        ("D146", lambda c: c["services"]["training-worker"].update(profiles=["default"])),
+        ("D147", lambda c: c["services"]["factory-api"].update(profiles=["jobs"])),
+        ("D148", lambda c: c["services"]["factory-web"].update(profiles=["gpu"])),
+        ("D149", lambda c: c["services"]["vllm"].update(profiles=["jobs"])),
+        ("D150", lambda c: c["services"]["postgres"].update(profiles=["gpu"])),
+        # (D) GPU: the one exact reservation, on vllm only
+        (
+            "D151",
+            lambda c: c["services"]["vllm"]["deploy"]["resources"]["reservations"]["devices"][
+                0
+            ].update(count=2),
+        ),
+        ("D152", lambda c: c["services"]["vllm"].update(privileged=True)),
+        ("D153", lambda c: c["services"]["vllm"].update(runtime="nvidia")),
+        ("D154", lambda c: c["services"]["vllm"].update(cap_add=["SYS_ADMIN"])),
+        (
+            "D155",
+            lambda c: c["services"]["training-worker"].update(
+                deploy=copy.deepcopy(VLLM_DEPLOY_RAW)
+            ),
+        ),
+        (
+            "D156",
+            lambda c: c["services"]["factory-migrate"].update(
+                deploy=copy.deepcopy(VLLM_DEPLOY_RAW)
+            ),
+        ),
+        # (E) networks: edge is exactly the two front doors
+        ("D157", lambda c: c["services"]["training-worker"]["networks"].append("edge")),
+        ("D158", lambda c: c["services"]["factory-web"].update(networks=["data"])),
+        ("D159", lambda c: c["networks"].update(edge={"driver_opts": {"x": "y"}})),
+        ("D160", lambda c: c["services"]["vllm"]["networks"].append("edge")),
+        # products keep every older product rule
+        ("D161", lambda c: c["services"]["factory-api"].update(user="0:0")),
+        ("D162", lambda c: c["services"]["factory-web"].pop("user")),
+        ("D163", lambda c: c["services"]["factory-api"].update(entrypoint=["/bin/sh"])),
+        ("D164", lambda c: c["services"]["evaluation-worker"].update(network_mode="host")),
+        (
+            "D165",
+            lambda c: c["services"]["factory-web"].update(volumes=["/var/run/docker.sock:/s"]),
+        ),
+        ("D166", lambda c: c["services"]["factory-api"].update(ports=["8080:8080", "5678:5678"])),
+        ("D167", lambda c: c["services"]["training-worker"].update(ports=["9000:9000"])),
+    ]
+    for svc_tag, svc in enumerate(sorted(INTERNAL_PRODUCTS)):
+        for key_tag, (key, value) in enumerate(
+            (
+                ("devices", ["/dev/nvidia0:/dev/nvidia0"]),
+                ("gpus", "all"),
+                ("runtime", "nvidia"),
+                ("privileged", True),
+            )
+        ):
+            p1b_faults.append(
+                (
+                    f"D{168 + svc_tag * 4 + key_tag}",
+                    lambda c, s_=svc, k_=key, v_=value: c["services"][s_].update({k_: v_}),
+                )
+            )
+    for tag, mutate in p1b_faults:
+        faulty = copy.deepcopy(internal_doc)
+        mutate(faulty)
+        check(
+            tag,
+            "injected P1b fault turns the checker RED",
             compose_violations(faulty, INTERNAL_COMPOSE) != [],
         )
     saved_entry = ALLOWED_COMPOSE_FILES.pop(INTERNAL_COMPOSE)

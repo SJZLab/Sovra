@@ -1077,3 +1077,45 @@ test("P4-F4 an unknown error code reads as a localized unexpected answer; the co
     cleanup();
   }
 });
+
+// ---- FTF-H029-P0-F1 N1: a link to another journey keeps the language ---------------------------
+test("N1 under ar every link from the report to another journey carries lang=ar; under en none does", async () => {
+  const q = (dataset: string) => `organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}`;
+  for (const locale of ["ar", "en"] as const) {
+    install(fullRoutes());
+    mount(locale);
+    await settled();
+    const tail = locale === "ar" ? "&lang=ar" : "";
+    const href = (id: string) => screen.getByTestId(id).getAttribute("href");
+    expect(href("link-issues"), locale).toBe(`/dataset-issues?${q(DATASET)}${tail}`);
+    expect(href("link-mapping"), locale).toBe(`/dataset-mapping?${q(DATASET)}${tail}`);
+    expect(href("link-review"), locale).toBe(`/dataset-review?${q(DATASET)}${tail}`);
+    expect(href(`export-result-${EXPORT_DONE}`), locale).toBe(
+      `/dataset-report?${q(RESULT_DATASET)}${tail}`,
+    );
+    cleanup();
+  }
+});
+
+test("(7) under ar the dataset and manifest versions read as a word, not a Latin v; English keeps v3", async () => {
+  for (const locale of ["ar", "en"] as const) {
+    cleanup();
+    routes = fullRoutes();
+    mount(locale);
+    await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
+    const heading = screen.getByTestId(`manifest-${MANIFEST}`).querySelector("h3")!.textContent!;
+    const label = screen.getByTestId("report-dataset-label").textContent!;
+    if (locale === "ar") {
+      expect(heading).not.toMatch(/\bv\d|v[٠-٩]/);
+      expect(heading).toContain("الإصدار");
+      const name = screen.getByTestId(`manifest-${MANIFEST}`).getAttribute("aria-label")!;
+      expect(name).toContain("الإصدار");
+      expect(name).not.toMatch(/ v\d/);
+      expect(label).toContain("الإصدار");
+      expect(label).not.toMatch(/ v/);
+    } else {
+      expect(heading).toMatch(/ v\d/);
+      expect(label).toMatch(/ v\d+$/);
+    }
+  }
+});
