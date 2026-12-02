@@ -84,6 +84,7 @@ from app.target_connectors.target_application_connection_crud import (  # noqa: 
 from app.target_connectors.target_application_connection_crud import (  # noqa: E402
     TargetApplicationConnectionNotFoundError,
     TargetApplicationConnectionStateError,
+    get_target_application_connection,
     update_target_application_connection,
 )
 
@@ -237,6 +238,10 @@ def resolve_project_github_ref(
     `github_branch_ref_resolver`'s own `GitHubConnectionError` subclasses
     -- never silently returns a partial or fabricated result."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-1504-F2: the connection named in the body must belong to this project BEFORE the
+    # GitHub call, so another project's or organization's connection (or a never-issued id) is
+    # refused exactly like a missing one, with no outbound call and no audit row.
+    get_target_application_connection(session, context, project_id, connection_id)
 
     try:
         resolved = resolve_ref_to_commit(

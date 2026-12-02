@@ -628,8 +628,9 @@ def main() -> None:
         check(
             "FTF-0601",
             "negative_acceptance: 'Wrong project/manifest ... rejected' -- "
-            "a manifest belonging to a different project is refused (409)",
-            r.status == 409,
+            "a manifest belonging to a different project is refused as not found (404, "
+            "FTF-1504-F2: no cross-project existence oracle)",
+            r.status == 404 and r.json() == {"detail": "not_found"},
         )
 
         # -- negative_acceptance: wrong manifest (not locked) --

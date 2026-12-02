@@ -196,6 +196,7 @@ def _database_expiry_lookup(database_url: str) -> tuple[ExpiryLookup, Callable[[
         execute_tenant_scoped,
         tenant_scoped_session,
     )
+    from app.datasets.dataset_source_ingestion_store import DatasetSourceIngestion
     from app.datasets.dataset_upload_store import DatasetUploadSession
 
     engine = create_platform_engine(database_url)
@@ -206,7 +207,15 @@ def _database_expiry_lookup(database_url: str) -> tuple[ExpiryLookup, Callable[[
             statement = select(DatasetUploadSession.expires_at).where(
                 DatasetUploadSession.id == session_id
             )
-            return execute_tenant_scoped(db, organization_id, statement).scalars().one_or_none()
+            found = execute_tenant_scoped(db, organization_id, statement).scalars().one_or_none()
+            if found is not None:
+                return found
+            # FTF-H012: a source ingestion writes its extract at the key of the upload session
+            # it will create on completion; until then the ingestion's own 24 h expiry dates it.
+            planned = select(DatasetSourceIngestion.expires_at).where(
+                DatasetSourceIngestion.extract_session_id == session_id
+            )
+            return execute_tenant_scoped(db, organization_id, planned).scalars().one_or_none()
 
     return lookup, engine.dispose
 
