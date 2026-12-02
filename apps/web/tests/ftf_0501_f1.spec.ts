@@ -18,6 +18,7 @@ import {
   partUrlsUrl,
   ResumableDatasetUploadUI,
   sessionsUrl,
+  sessionUrl,
 } from "../components/dataset-factory/resumable_dataset_upload_ui";
 
 const API_BASE = "http://localhost:8000";
@@ -28,6 +29,7 @@ const SESSION_ID = "44444444-4444-4444-4444-444444444444";
 const DATASET_ID = "55555555-5555-5555-5555-555555555555";
 
 const SESSIONS_URL = sessionsUrl(API_BASE, ORG_ID, PROJECT_ID);
+const SESSION_URL = sessionUrl(API_BASE, ORG_ID, PROJECT_ID, SESSION_ID);
 const PARTS_URL = partsUrl(API_BASE, ORG_ID, PROJECT_ID, SESSION_ID);
 const PART_URLS_URL = partUrlsUrl(API_BASE, ORG_ID, PROJECT_ID, SESSION_ID);
 const FINALIZE_URL = finalizeUrl(API_BASE, ORG_ID, PROJECT_ID, SESSION_ID);
@@ -38,6 +40,7 @@ const DRAFT_KEY = draftStorageKey(ORG_ID, PROJECT_ID, CONNECTION_ID);
 
 // 5 bytes, split as part_size_bytes=3/part_count=2 -> parts of 3 and 2 bytes.
 const FILE_BYTES = new Uint8Array([10, 20, 30, 40, 50]);
+const OTHER_BYTES = new Uint8Array([9, 9, 9, 9, 9]);
 // SHA-256 of FILE_BYTES, fixed at module load: the generated case tables below are built
 // when this file is collected, before any beforeAll hook could fill a variable in. A test
 // further down proves the constant is the real digest of those bytes.
@@ -429,4 +432,143 @@ test("AR-7 the catalogue is complete: every message and code has Arabic, with th
     expect(holes(m.ar), k).toEqual(holes(m.en));
   }
   for (const p of ALLOWED_PURPOSES) expect(ARABIC.test(PURPOSES_AR[p] ?? ""), p).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Pre-review r1: every remaining Arabic state pinned
+// ---------------------------------------------------------------------------
+
+async function resumeArWith(reply: Reply, bytes = FILE_BYTES) {
+  seedDraft();
+  renderAr();
+  enqueue("GET", SESSION_URL, reply);
+  fireEvent.change(screen.getByTestId("upload-resume-file-input"), {
+    target: { files: [testFile(bytes)] },
+  });
+}
+
+test("AR-8 rejected: a known reason is its Arabic text; an unknown one says rejected and the unexpected answer, the code once in <bdi>; none says rejected", async () => {
+  await resumeArWith(ok(session({ status: "rejected", rejection_reason: "sha256_mismatch" })));
+  await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-rejected-text").textContent).toBe(
+    ERRORS_0501.sha256_mismatch!.ar,
+  );
+  cleanup();
+  replies = {};
+  window.localStorage.clear();
+  await resumeArWith(ok(session({ status: "rejected", rejection_reason: "brand_new_reason" })));
+  await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
+  const alert = screen.getByTestId("upload-rejected-text");
+  expect(alert.textContent).toBe(
+    `${M0501.rejected.ar}: ${M0501.unexpectedAnswer.ar} (brand_new_reason)`,
+  );
+  expect(alert.querySelector("bdi")?.textContent).toBe("brand_new_reason");
+  expect(latinOutsideData()).toEqual([]);
+  cleanup();
+  replies = {};
+  window.localStorage.clear();
+  await resumeArWith(ok(session({ status: "rejected", rejection_reason: null })));
+  await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-rejected-text").textContent).toBe(M0501.rejected.ar);
+});
+
+test("AR-9 already verified, and a resume read that fails, read in Arabic", async () => {
+  await resumeArWith(
+    ok(session({ status: "verified", finalized_at: "2026-10-09T00:03:00+00:00" })),
+  );
+  await waitFor(() => expect(screen.getByTestId("upload-already-verified-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-already-verified-text").textContent).toBe(
+    M0501.alreadyVerified.ar,
+  );
+  cleanup();
+  replies = {};
+  window.localStorage.clear();
+  await resumeArWith(fail(500, null));
+  await waitFor(() => expect(screen.getByTestId("upload-resume-error")).toBeTruthy());
+  expect(screen.getByTestId("upload-resume-error").textContent).toBe(
+    M0501.requestFailed.ar.replace("{status}", new Intl.NumberFormat("ar").format(500)),
+  );
+  expect(latinOutsideData()).toEqual([]);
+});
+
+test("AR-10 the file mismatch on resume is Arabic", async () => {
+  seedDraft();
+  renderAr();
+  fireEvent.change(screen.getByTestId("upload-resume-file-input"), {
+    target: { files: [testFile(OTHER_BYTES)] },
+  });
+  await waitFor(() => expect(screen.getByTestId("upload-resume-error")).toBeTruthy());
+  expect(screen.getByTestId("upload-resume-error").textContent).toBe(M0501.fileMismatch.ar);
+});
+
+test("AR-11 a refused part PUT is the Arabic part-failed line", async () => {
+  renderAr();
+  enqueue("POST", SESSIONS_URL, ok(session(), 201));
+  enqueue("GET", PARTS_URL, ok(listing()));
+  enqueue("POST", PART_URLS_URL, ok(grants([1, 2])));
+  enqueue("PUT", PART1_URL, ok({}));
+  enqueue("PUT", PART2_URL, { status: 403, body: {} });
+  await selectFileAndStart(testFile(FILE_BYTES));
+  await waitFor(() => expect(screen.getByTestId("upload-interrupted")).toBeTruthy());
+  const fmt = (n: number) => new Intl.NumberFormat("ar").format(n);
+  expect(screen.getByTestId("upload-interrupted-reason").textContent).toBe(
+    M0501.partFailed.ar.replace("{part}", fmt(2)).replace("{status}", fmt(403)),
+  );
+  expect(latinOutsideData()).toEqual([]);
+});
+
+test("AR-12 malformed: the alert, Check status and Back are Arabic; Finalizing is Arabic", async () => {
+  await uploadToReadyAr();
+  let release!: () => void;
+  fireEvent.change(screen.getByTestId("upload-dataset-name-input"), {
+    target: { value: "my-dataset" },
+  });
+  enqueue(
+    "POST",
+    FINALIZE_URL,
+    new Promise<Plain>((r) => {
+      release = () => r(ok({}, 201));
+    }),
+  );
+  fireEvent.click(screen.getByTestId("upload-finalize-button"));
+  await waitFor(() => expect(screen.getByTestId("upload-finalizing-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-finalizing-text").textContent).toBe(M0501.finalizing.ar);
+  release();
+  await waitFor(() => expect(screen.getByTestId("upload-malformed-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-malformed-text").textContent).toBe(M0501.malformed.ar);
+  expect(screen.getByTestId("upload-check-status-button").textContent).toBe(M0501.checkStatus.ar);
+  expect(screen.getByTestId("upload-malformed-back-button").textContent).toBe(M0501.back.ar);
+  expect(latinOutsideData()).toEqual([]);
+});
+
+test("AR-13 progress before the part count is known reads in Arabic with a question mark", async () => {
+  renderAr();
+  enqueue("POST", SESSIONS_URL, new Promise<Plain>(() => undefined));
+  await selectFileAndStart(testFile(FILE_BYTES));
+  await waitFor(() => expect(screen.getByTestId("upload-progress-text")).toBeTruthy());
+  expect(screen.getByTestId("upload-progress-text").textContent).toBe(
+    M0501.progress.ar
+      .replace("{done}", new Intl.NumberFormat("ar").format(0))
+      .replace("{total}", "?"),
+  );
+});
+
+test("EN-3 the certified English text of every code and message is unchanged", () => {
+  // The certified FTF-0501 literals (resumable_dataset_upload_ui.tsx before FTF-0501-F1).
+  expect(ERRORS_0501.upload_session_not_open!.en).toBe("This upload session is no longer open.");
+  expect(ERRORS_0501.dataset_version_conflict!.en).toBe(
+    "A dataset with this name and version already exists; choose another name. The upload is kept.",
+  );
+  expect(ERRORS_0501.storage_not_configured!.en).toBe(
+    "Storage is not configured; this upload can be retried once it is.",
+  );
+  expect(M0501.malformed.en).toBe(
+    "The server's reply could not be verified against what was requested, so it was not used.",
+  );
+  expect(M0501.interrupted.en).toBe(
+    "Upload interrupted after {done} of {total} parts. The session is still open; resuming only re-uploads the parts storage does not already have.",
+  );
+  expect(M0501.alreadyVerified.en).toBe(
+    "This upload session was already finalized and verified; its Dataset exists. Nothing more to upload.",
+  );
 });

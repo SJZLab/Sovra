@@ -1122,7 +1122,15 @@ function UploadInner({
       setErrorMessage(
         reason === null
           ? txt("rejected")
-          : (codeText(reason) ?? { en: `rejected: ${reason}`, ar: unexpected(reason) }),
+          : (codeText(reason) ?? {
+              en: `rejected: ${reason}`,
+              // The upload was rejected for a reason this screen does not know: say both.
+              ar: (
+                <>
+                  {M0501.rejected.ar}: {unexpected(reason)}
+                </>
+              ),
+            }),
       );
       setPhase("rejected");
       return;
