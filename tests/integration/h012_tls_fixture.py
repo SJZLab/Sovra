@@ -8,6 +8,7 @@ REST source is https with the server verified. The proofs therefore run real TLS
   workspace already installs.
 - `enable_server_tls(owner_dsn, cert, key)` turns on the PostgreSQL server's own TLS with that
   certificate, so libpq's `require` / `verify-full` negotiate real TLS with the real server.
+- `reject_plaintext(owner_dsn, role, probe_dsn)` makes the server refuse that role without TLS.
 - `CutRelay` is a plain TCP relay; `cut_after` drops the connection after that many bytes from
   the server (an interrupt mid-extract).
 """
@@ -192,6 +193,37 @@ def enable_server_tls(owner_dsn: str, cert: Path, key: Path) -> None:
             pass
         threading.Event().wait(0.1)
     raise RuntimeError("the PostgreSQL server did not enable TLS")
+
+
+def reject_plaintext(owner_dsn: str, role: str, probe_dsn: str) -> None:
+    """Make the server refuse `role` on any connection without TLS (a `hostnossl ... reject` line
+    ahead of every other pg_hba.conf line), then prove it: `probe_dsn` (the role's own login)
+    is refused with sslmode=disable and accepted with sslmode=require. A source connection the
+    connector ever made in plaintext would then fail the proof."""
+    import psycopg
+    from psycopg import sql
+
+    with psycopg.connect(owner_dsn, autocommit=True) as conn:
+        row = conn.execute("SHOW hba_file").fetchone()
+        assert row is not None
+        hba = row[0]
+        line = f"hostnossl all {role} all reject"
+        conn.execute(
+            sql.SQL("COPY (SELECT {}) TO PROGRAM {}").format(
+                sql.Literal(line),
+                sql.Literal(f"cat - '{hba}' > '{hba}.new' && cat '{hba}.new' > '{hba}'"),
+            )
+        )
+        conn.execute("SELECT pg_reload_conf()")
+    for _ in range(100):
+        try:
+            psycopg.connect(probe_dsn, sslmode="disable", connect_timeout=5).close()
+        except psycopg.OperationalError:
+            break
+        threading.Event().wait(0.1)
+    else:
+        raise RuntimeError("the server still accepts the source role in plaintext")
+    psycopg.connect(probe_dsn, sslmode="require", connect_timeout=5).close()
 
 
 class CutRelay:

@@ -271,6 +271,13 @@ def _run(migration_url: str, app_password: str) -> None:
     tls_dir = Path(tempfile.mkdtemp(prefix="h012p2-tls-"))
     certs = tls.make_ca(tls_dir)
     tls.enable_server_tls(owner_dsn, certs["cert"], certs["key"])
+    # ...and refuses the source role on any connection without TLS, so a plaintext source
+    # connection anywhere below would fail the proof.
+    tls.reject_plaintext(
+        owner_dsn,
+        src["role"],
+        f"postgresql://{src['role']}:{src['password']}@127.0.0.1:{src['port']}/{src['database']}",
+    )
 
     def runtime(**changes: Any) -> IngestionRuntime:
         args: dict[str, Any] = {
