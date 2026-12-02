@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""FTF-H027-P4c-1 -- hardening of the transports P4a/P4b already routed, and the
+identity-provider startup refusal (Control-plane rulings of 2026-12-02).
+
+Criterion ids:
+  FTF-H027-P4C1-I  under an enforced boundary the API refuses to start unless the OIDC
+                   token and JWKS endpoints are declared identity endpoints (typed, named
+                   reason, no URL echoed, no bypass); no boundary checks nothing
+  FTF-H027-P4C1-M  a caller `max_bytes` bounds the read on both paths (plain H006
+                   `guarded_fetch` and the in-boundary read): exactly max_bytes passes,
+                   one more byte is `ResponseTooLargeError` (an `OutboundGuardError`)
+  FTF-H027-P4C1-A  the caller's own H006 allowlist is applied to the address the boundary
+                   pinned: the boundary narrows a call, never widens it
+  FTF-H027-P4C1-R  the private S3 resolver passes its known size as `max_bytes` and names
+                   an oversized body as the size mismatch it is (`PartialUploadError`)
+  FTF-H027-P4C1-L  a connection-policy or boundary refusal while loading a base artifact
+                   (manifest, listing or file) is the coded `artifact_location_denied`
+                   refusal (state failed), never a raw exception or an outage
+  FTF-H027-P4C1-C  a malformed Content-Length on the storage stream is an `S3Error`
+
+Every guarantee is pinned by a self-injected fault (FAULTS) that turns this suite RED.
+Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c1.py
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ipaddress  # noqa: E402
+
+import packages.security.privacy_boundary as pb  # noqa: E402
+import test_ftf_0706 as t6  # noqa: E402
+from packages.security.outbound_guard import (  # noqa: E402
+    GuardedResponse,
+    OutboundGuardError,
+    ResponseTooLargeError,
+    guarded_fetch,
+    read_capped,
+)
+from packages.security.privacy_boundary import (  # noqa: E402
+    BOUNDARY_SURFACES,
+    guarded_fetch_in_boundary,
+    parse_private_boundary,
+)
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
+from workers.training import base_artifact_loading as bal  # noqa: E402
+
+from app.artifacts import private_s3_artifact_resolver as s3_resolver  # noqa: E402
+from app.auth import oidc_login  # noqa: E402
+from app.auth.oidc_settings import OidcSettings  # noqa: E402
+from app.services.storage_semantics_client import (  # noqa: E402
+    S3Client,
+    S3Credentials,
+    S3Endpoint,
+    S3Error,
+)
+
+FAILURES: list[str] = []
+BODY = bytes(range(64))
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+
+
+def _err(fn: Any) -> BaseException | None:
+    try:
+        result = fn()
+        if hasattr(result, "__next__"):
+            list(result)
+    except BaseException as exc:  # noqa: BLE001 - the type is the assertion
+        return exc
+    return None
+
+
+class _State:
+    mode = "ok"
+    requests = 0
+
+
+def _server() -> tuple[int, _State]:
+    state = _State()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            state.requests += 1
+            self.send_response(200)
+            if state.mode == "badlen":
+                self.send_header("Content-Length", "64x")
+            else:
+                self.send_header("Content-Length", str(len(BODY)))
+            self.end_headers()
+            self.wfile.write(BODY)
+            self.close_connection = True
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *_a: None  # type: ignore[method-assign]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], state
+
+
+PORT, STATE = _server()
+URL = f"http://127.0.0.1:{PORT}/bucket/object"
+LOOPBACK = ConnectionPolicy(
+    name="t",
+    allowed_schemes=frozenset({"http"}),
+    allowed_ports=frozenset({PORT}),
+    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+)
+
+
+def _boundary(**surfaces_in: list[dict[str, Any]]) -> Any:
+    surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in BOUNDARY_SURFACES}
+    surfaces.update(surfaces_in)
+    return parse_private_boundary(
+        {
+            "schema_version": 1,
+            "boundary_id": "p4c1-test",
+            "profile": "zero_egress",
+            "deployment": {
+                "account": "a",
+                "cluster": "none",
+                "network": "lo",
+                "storage": "s",
+                "region": "r",
+                "operator_identities": ["op"],
+            },
+            "threat_model_exclusions": [
+                "authorized_operator_access",
+                "model_memorization",
+                "privileged_host_compromise",
+                "ciphertext_only_capture",
+            ],
+            "surfaces": surfaces,
+        }
+    )
+
+
+def _ep(port: int, host: str = "127.0.0.1", scheme: str = "http") -> dict[str, Any]:
+    return {"name": "ep", "scheme": scheme, "host": host, "port": port, "network": f"{host}/32"}
+
+
+class _ProcessBoundary:
+    def __init__(self, boundary: Any) -> None:
+        self.boundary = boundary
+
+    def __enter__(self) -> None:
+        os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed-by-test"
+        pb._RUNTIME["boundary"] = self.boundary
+
+    def __exit__(self, *_a: object) -> None:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
+def _oidc_settings(idp: str) -> Any:
+    return OidcSettings.from_env(
+        {
+            "SOVRA_OIDC_ISSUER": idp,
+            "SOVRA_OIDC_CLIENT_ID": "c",
+            "SOVRA_OIDC_CLIENT_SECRET_REF": "secret://oidc/client-secret",
+            "SOVRA_OIDC_REDIRECT_URI": "http://127.0.0.1:8080/auth/callback",
+            "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": f"{idp}/authorize",
+            "SOVRA_OIDC_TOKEN_ENDPOINT": f"{idp}/token",
+            "SOVRA_OIDC_JWKS_URI": f"{idp}/jwks",
+            "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "secret://session/signing-key",
+            "SOVRA_OIDC_ALLOWED_ORIGIN": "http://127.0.0.1:3000",
+        },
+        production=False,
+    )
+
+
+def test_identity_startup() -> None:
+    idp = "http://127.0.0.1:9443"
+    settings = _oidc_settings(idp)
+    declared = _boundary(identity=[_ep(9443)])
+    check(
+        "FTF-H027-P4C1-I",
+        "a declared identity provider passes the startup check",
+        _err(lambda: oidc_login.require_identity_provider_in_boundary(settings, declared)) is None,
+    )
+    check(
+        "FTF-H027-P4C1-I",
+        "no boundary configured checks nothing",
+        _err(lambda: oidc_login.require_identity_provider_in_boundary(settings, None)) is None,
+    )
+    for label, boundary in (
+        ("nothing declared on identity", _boundary()),
+        ("the provider declared only on data, not identity", _boundary(data=[_ep(9443)])),
+        ("another port on the provider's host", _boundary(identity=[_ep(9444)])),
+    ):
+        exc = _err(lambda b=boundary: oidc_login.require_identity_provider_in_boundary(settings, b))
+        check(
+            "FTF-H027-P4C1-I",
+            f"startup refuses with the typed reason: {label}",
+            type(exc) is oidc_login.IdentityProviderNotPermittedError
+            and getattr(exc, "code", None) == "identity_provider_not_permitted"
+            and "identity provider host is not permitted by the private boundary" in str(exc)
+            and "9443" not in str(exc)
+            and exc.__cause__ is None,
+        )
+    jwks_only = _oidc_settings(idp)
+    object.__setattr__(jwks_only, "jwks_uri", "http://127.0.0.1:9555/jwks")
+    check(
+        "FTF-H027-P4C1-I",
+        "the JWKS endpoint is checked too, not only the token endpoint",
+        type(_err(lambda: oidc_login.require_identity_provider_in_boundary(jwks_only, declared)))
+        is oidc_login.IdentityProviderNotPermittedError,
+    )
+    token_only = _oidc_settings(idp)
+    object.__setattr__(token_only, "token_endpoint", "http://127.0.0.1:9555/token")
+    check(
+        "FTF-H027-P4C1-I",
+        "the token endpoint is checked",
+        type(_err(lambda: oidc_login.require_identity_provider_in_boundary(token_only, declared)))
+        is oidc_login.IdentityProviderNotPermittedError,
+    )
+    browser_only = _oidc_settings(idp)
+    object.__setattr__(browser_only, "authorization_endpoint", "https://public.example/authorize")
+    check(
+        "FTF-H027-P4C1-I",
+        "the browser-side authorization endpoint is not a server call and is not checked",
+        _err(lambda: oidc_login.require_identity_provider_in_boundary(browser_only, declared))
+        is None,
+    )
+    main_source = (ROOT / "apps" / "api" / "app" / "main.py").read_text(encoding="utf-8")
+    check(
+        "FTF-H027-P4C1-I",
+        "create_app runs the check on the loaded boundary, right after the OIDC settings",
+        "require_identity_provider_in_boundary(settings, boundary)" in main_source
+        and main_source.index("settings = OidcSettings.from_env")
+        < main_source.index("require_identity_provider_in_boundary(settings, boundary)")
+        < main_source.index("app_settings = Settings.from_env()"),
+    )
+
+
+def test_max_bytes() -> None:
+    STATE.mode = "ok"
+    check(
+        "FTF-H027-P4C1-M",
+        "read_capped without a limit reads everything",
+        read_capped(lambda *a: BODY, None) == BODY,
+    )
+    exact = guarded_fetch(URL, LOOPBACK, max_bytes=len(BODY))
+    check("FTF-H027-P4C1-M", "plain path: exactly max_bytes is accepted", exact.body == BODY)
+    over = _err(lambda: guarded_fetch(URL, LOOPBACK, max_bytes=len(BODY) - 1))
+    check(
+        "FTF-H027-P4C1-M",
+        "plain path: one byte over is ResponseTooLargeError, an OutboundGuardError",
+        type(over) is ResponseTooLargeError and isinstance(over, OutboundGuardError),
+    )
+    check(
+        "FTF-H027-P4C1-M",
+        "plain path: no limit reads the whole body",
+        guarded_fetch(URL, LOOPBACK).body == BODY,
+    )
+    for bad in (-1, 1.5, "64", True):
+        check(
+            "FTF-H027-P4C1-M",
+            f"an invalid max_bytes ({bad!r}) is refused",
+            type(_err(lambda b=bad: read_capped(lambda *a: BODY, b))) is ValueError,
+        )
+    zero = _err(lambda: read_capped(lambda n: BODY[:n], 0))
+    check(
+        "FTF-H027-P4C1-M",
+        "max_bytes=0 refuses a non-empty body",
+        type(zero) is ResponseTooLargeError,
+    )
+    check(
+        "FTF-H027-P4C1-M", "max_bytes=0 accepts an empty body", read_capped(lambda n: b"", 0) == b""
+    )
+    with _ProcessBoundary(_boundary(registry=[_ep(PORT)])):
+        inside = guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry", max_bytes=len(BODY))
+        check(
+            "FTF-H027-P4C1-M", "boundary path: exactly max_bytes is accepted", inside.body == BODY
+        )
+        over_b = _err(
+            lambda: guarded_fetch_in_boundary(
+                URL, LOOPBACK, surface="registry", max_bytes=len(BODY) - 1
+            )
+        )
+        check(
+            "FTF-H027-P4C1-M",
+            "boundary path: one byte over is ResponseTooLargeError",
+            type(over_b) is ResponseTooLargeError,
+        )
+        whole = guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry")
+        check("FTF-H027-P4C1-M", "boundary path: no limit reads the whole body", whole.body == BODY)
+
+
+def test_caller_allowlist() -> None:
+    STATE.mode = "ok"
+    elsewhere = ConnectionPolicy(
+        name="elsewhere",
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({PORT}),
+        explicit_private_allowlist=(ipaddress.ip_network("10.0.0.0/8"),),
+    )
+    with _ProcessBoundary(_boundary(registry=[_ep(PORT)])):
+        before = STATE.requests
+        exc = _err(lambda: guarded_fetch_in_boundary(URL, elsewhere, surface="registry"))
+        check(
+            "FTF-H027-P4C1-A",
+            "a declared endpoint the caller's allowlist excludes is refused before any request",
+            type(exc) is OutboundPolicyError and STATE.requests == before,
+        )
+        check(
+            "FTF-H027-P4C1-A",
+            "a declared endpoint inside the caller's allowlist goes through",
+            guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry").status == 200,
+        )
+    boundary = _boundary(registry=[_ep(PORT)])
+    refused = _err(
+        lambda: pb.open_boundary_stream(
+            boundary, "registry", URL, caller_policy=elsewhere, **pb.boundary_profiles(boundary)
+        )
+    )
+    check(
+        "FTF-H027-P4C1-A",
+        "open_boundary_stream applies a caller policy as a coded boundary refusal",
+        type(refused) is pb.ResolvedOutsideBoundaryError,
+    )
+    bad = _err(
+        lambda: pb.open_boundary_stream(
+            boundary,
+            "registry",
+            URL,
+            caller_policy={"x": 1},  # type: ignore[arg-type]
+            **pb.boundary_profiles(boundary),
+        )
+    )
+    check(
+        "FTF-H027-P4C1-A",
+        "a caller_policy that is not a ConnectionPolicy is refused",
+        type(bad) is pb.InvalidBoundaryRequestError,
+    )
+    with pb.open_boundary_stream(
+        boundary, "registry", URL, **pb.boundary_profiles(boundary)
+    ) as stream:
+        check(
+            "FTF-H027-P4C1-A",
+            "no caller policy keeps the boundary's own check",
+            stream.read() == BODY,
+        )
+
+
+def test_resolver_size() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def fetch(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+        seen.append(kwargs)
+        if kwargs.get("max_bytes") is not None and kwargs["max_bytes"] < 10:
+            raise ResponseTooLargeError("too large")
+        return GuardedResponse(status=200, headers={"ETag": '"e"'}, body=b"x" * 10, final_url=url)
+
+    connection = t6.CONNECTION
+    uri = f"s3://{t6.BUCKET}/{t6.PREFIX}model.safetensors"
+    s3_resolver.resolve_private_s3_object(
+        uri, "v1", connection=connection, expected_size_bytes=10, fetch=fetch
+    )
+    check(
+        "FTF-H027-P4C1-R",
+        "a known size is passed down as max_bytes",
+        seen[-1].get("max_bytes") == 10,
+    )
+    s3_resolver.resolve_private_s3_object(uri, "v1", connection=connection, fetch=fetch)
+    check(
+        "FTF-H027-P4C1-R",
+        "no known size passes no max_bytes (an injected fetch keeps its old signature)",
+        "max_bytes" not in seen[-1],
+    )
+    exc = _err(
+        lambda: s3_resolver.resolve_private_s3_object(
+            uri, "v1", connection=connection, expected_size_bytes=4, fetch=fetch
+        )
+    )
+    check(
+        "FTF-H027-P4C1-R",
+        "an oversized body is the size mismatch (PartialUploadError), not an unreachable store",
+        type(exc) is s3_resolver.PartialUploadError and exc.__cause__ is None,
+    )
+
+
+def test_registry_digest_routing() -> None:
+    import dataclasses
+
+    from app.artifacts import base_model_revision_digest_resolver as digest
+
+    fields = {f.name: f.default for f in dataclasses.fields(digest.PrivateS3ResolutionInputs)}
+    check(
+        "FTF-H027-P4C1-R",
+        "the approved digest of a private_s3 artifact is computed through the boundary "
+        "(registry surface) by default",
+        fields["fetch"] is s3_resolver._fetch_in_boundary,
+    )
+
+
+def test_loader_refusals() -> None:
+    def refuse_when(predicate: Any) -> Any:
+        def fail(url: str) -> GuardedResponse | None:
+            if predicate(url):
+                raise OutboundPolicyError("refused")
+            return None
+
+        return fail
+
+    for label, predicate in (
+        ("the manifest", lambda url: bal.MANIFEST_NAME in url),
+        ("the version listing", lambda url: "versions" in url),
+        ("a model file", lambda url: "model.safetensors" in url),
+    ):
+        case = t6.build_case()
+        case.store.fail = refuse_when(predicate)
+        outcome = t6.run(case)
+        error = outcome.error
+        check(
+            "FTF-H027-P4C1-L",
+            f"a refusal fetching {label} is the coded artifact_location_denied (failed)",
+            error is not None
+            and error.code == "artifact_location_denied"
+            and error.state == bal.STATE_FAILED
+            and error.__cause__ is None
+            and not outcome.job_dir_exists_after,
+        )
+    case = t6.build_case()
+    check("FTF-H027-P4C1-L", "the same case with no refusal loads", t6.run(case).error is None)
+
+
+def test_content_length() -> None:
+    client = S3Client(
+        S3Endpoint("http", "127.0.0.1", PORT),
+        S3Credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+        timeout_seconds=5,
+        boundary=None,
+    )
+    STATE.mode = "badlen"
+    try:
+        exc = _err(lambda: client.stream_object("bucket", "object"))
+    finally:
+        STATE.mode = "ok"
+    check(
+        "FTF-H027-P4C1-C",
+        "a malformed Content-Length is an S3Error, never a bare ValueError",
+        type(exc) is S3Error and getattr(exc, "code", None) == "BadContentLength",
+    )
+    check(
+        "FTF-H027-P4C1-C",
+        "a well-formed length still streams the object",
+        b"".join(client.stream_object("bucket", "object")) == BODY,
+    )
+
+
+TARGETS = {
+    "oidc": ROOT / "apps" / "api" / "app" / "auth" / "oidc_login.py",
+    "main": ROOT / "apps" / "api" / "app" / "main.py",
+    "guard": ROOT / "packages" / "security" / "outbound_guard.py",
+    "boundary": ROOT / "packages" / "security" / "privacy_boundary.py",
+    "resolver": ROOT / "apps" / "api" / "app" / "artifacts" / "private_s3_artifact_resolver.py",
+    "bal": ROOT / "workers" / "training" / "base_artifact_loading.py",
+    "client": ROOT / "apps" / "api" / "app" / "services" / "storage_semantics_client.py",
+    "digest": ROOT
+    / "apps"
+    / "api"
+    / "app"
+    / "artifacts"
+    / "base_model_revision_digest_resolver.py",
+}
+
+FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "oidc",
+        "an undeclared provider is accepted",
+        r"        if classify_destination\(boundary, \"identity\", url\)\.endpoint is None:\n",
+        "        if False:\n",
+    ),
+    (
+        "oidc",
+        "only the token endpoint is checked",
+        r"    for url in \(settings\.token_endpoint, settings\.jwks_uri\):",
+        "    for url in (settings.token_endpoint,):",
+    ),
+    (
+        "oidc",
+        "the identity provider checked on the data surface",
+        r'classify_destination\(boundary, "identity", url\)',
+        'classify_destination(boundary, "data", url)',
+    ),
+    (
+        "main",
+        "create_app skips the identity check",
+        r"    require_identity_provider_in_boundary\(settings, boundary\)\n",
+        "",
+    ),
+    (
+        "guard",
+        "the plain path ignores max_bytes",
+        r"        raw_body = read_capped\(response\.read, max_bytes\)",
+        "        raw_body = response.read()",
+    ),
+    (
+        "guard",
+        "an oversized body accepted",
+        r"    if len\(data\) > max_bytes:\n",
+        "    if False:\n",
+    ),
+    (
+        "guard",
+        "an invalid max_bytes accepted",
+        r"    if type\(max_bytes\) is not int or max_bytes < 0:\n",
+        "    if False:\n",
+    ),
+    (
+        "boundary",
+        "the boundary path ignores max_bytes",
+        r"            data = read_capped\(stream\.read, max_bytes\)",
+        "            data = stream.read()",
+    ),
+    ("boundary", "the caller's policy not applied", r"            caller_policy=policy,\n", ""),
+    (
+        "boundary",
+        "the caller's allowlist never checked",
+        r"        if caller_policy is not None:\n            # FTF-H027-P4c",
+        "        if False:\n            # FTF-H027-P4c",
+    ),
+    (
+        "boundary",
+        "a non-policy caller_policy accepted",
+        r"    if caller_policy is not None and type\(caller_policy\) is not ConnectionPolicy:\n",
+        "    if False:\n",
+    ),
+    (
+        "resolver",
+        "the known size not passed",
+        r"    size_limit = \{\} if expected_size_bytes is None else "
+        r'\{"max_bytes": expected_size_bytes\}',
+        "    size_limit: dict = {}",
+    ),
+    (
+        "resolver",
+        "an oversized body reported as unreachable",
+        r"    except ResponseTooLargeError:\n        raise PartialUploadError\(",
+        "    except ValueError:\n        raise PartialUploadError(",
+    ),
+    (
+        "bal",
+        "a manifest refusal escapes raw",
+        r"    except OutboundPolicyError:\n        # FTF-H027-P4c",
+        "    except ValueError:\n        # FTF-H027-P4c",
+    ),
+    (
+        "bal",
+        "a file refusal escapes raw",
+        r'"size_differs_from_manifest"\) from None\n    except OutboundPolicyError:',
+        '"size_differs_from_manifest") from None\n    except ValueError:',
+    ),
+    (
+        "bal",
+        "a listing refusal reported as an outage",
+        r"        except OutboundPolicyError:\n"
+        r'            raise _fail\("artifact_location_denied", "outside_the_connection_policy"\)'
+        r" from None\n        except OutboundGuardError:",
+        "        except OutboundGuardError:",
+    ),
+    (
+        "digest",
+        "the private_s3 digest computed outside the boundary",
+        r"    fetch: FetchFn = _fetch_in_boundary\n",
+        "    fetch: FetchFn = guarded_fetch\n",
+    ),
+    (
+        "client",
+        "a malformed length accepted",
+        r"    if not \(value\.isascii\(\) and value\.isdigit\(\)\):\n",
+        "    if False:\n",
+    ),
+]
+
+
+def run_faults() -> None:
+    originals = {name: path.read_text(encoding="utf-8") for name, path in TARGETS.items()}
+    try:
+        for target, description, pattern, replacement in FAULTS:
+            mutated, count = re.subn(
+                pattern, replacement.replace("\\", "\\\\"), originals[target], count=1
+            )
+            check("FTF-H027-P4C1-FAULT", f"fault pattern matches once: {description}", count == 1)
+            if count != 1:
+                continue
+            TARGETS[target].write_text(mutated, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve())],
+                    env={**os.environ, "FTFH027P4C1_SUITE_FAULT": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            finally:
+                TARGETS[target].write_text(originals[target], encoding="utf-8")
+            check(
+                "FTF-H027-P4C1-FAULT",
+                f"fault turns the suite RED: {description}",
+                proc.returncode != 0,
+            )
+            print(f"  fault -> {'RED' if proc.returncode else 'GREEN (!)'}: {description}")
+    finally:
+        for name, text in originals.items():
+            TARGETS[name].write_text(text, encoding="utf-8")
+    for name, text in originals.items():
+        check(
+            "FTF-H027-P4C1-FAULT",
+            f"restored byte-identical: {TARGETS[name].name}",
+            TARGETS[name].read_text(encoding="utf-8") == text,
+        )
+
+
+def main() -> int:
+    os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+    pb._RUNTIME.clear()
+    test_identity_startup()
+    test_max_bytes()
+    test_caller_allowlist()
+    test_resolver_size()
+    test_registry_digest_routing()
+    test_loader_refusals()
+    test_content_length()
+    if os.environ.get("FTFH027P4C1_SUITE_FAULT") != "1" and not FAILURES:
+        run_faults()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H027-P4c-1: {len(FAILURES)} failure(s)")
+        return 1
+    print("FTF-H027-P4c-1: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

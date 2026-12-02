@@ -85,6 +85,7 @@ from packages.security.outbound_guard import (
     OutboundGuardError,
     _build_connection,
     guarded_fetch,
+    read_capped,
     resolve_and_validate,
 )
 from packages.security.security_profile_enforcement import (
@@ -665,7 +666,12 @@ def endpoint_connection_policy(endpoint: BoundaryEndpoint) -> ConnectionPolicy:
     )  # ConnectionPolicy's defaults: no redirects, max_redirects 0
 
 
-def _pinned_address(url: str, endpoint: BoundaryEndpoint, policy: ConnectionPolicy) -> str:
+def _pinned_address(
+    url: str,
+    endpoint: BoundaryEndpoint,
+    policy: ConnectionPolicy,
+    caller_policy: ConnectionPolicy | None = None,
+) -> str:
     try:
         literal = normalize_host_literal(endpoint.host)
         if literal is not None:
@@ -685,6 +691,15 @@ def _pinned_address(url: str, endpoint: BoundaryEndpoint, policy: ConnectionPoli
             raise ResolvedOutsideBoundaryError(
                 "declared endpoint resolved outside its declared network"
             )
+        if caller_policy is not None:
+            # FTF-H027-P4c: the caller's own H006 policy still governs the address the
+            # boundary pinned -- the boundary narrows a call, it never widens one.
+            try:
+                validate_resolved_address(endpoint.host, address, caller_policy)
+            except OutboundPolicyError:
+                raise ResolvedOutsideBoundaryError(
+                    "declared endpoint is outside the caller's own connection policy"
+                ) from None
     return str(addresses[0])
 
 
@@ -710,6 +725,7 @@ def _open(
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
+    caller_policy: ConnectionPolicy | None = None,
 ) -> tuple[HTTPConnection, HTTPResponse]:
     """Validate the request target, pin the endpoint's validated address, send the
     request and return the open connection and response (body not yet read)."""
@@ -720,7 +736,7 @@ def _open(
     if not _REQUEST_TARGET_RE.fullmatch(path):
         raise InvalidBoundaryRequestError("request path must be printable ASCII")
     policy = endpoint_connection_policy(endpoint)
-    pinned_ip = _pinned_address(url, endpoint, policy)
+    pinned_ip = _pinned_address(url, endpoint, policy, caller_policy)
     request_headers = dict(headers)
     request_headers["Connection"] = "close"
     conn: HTTPConnection = _build_connection(
@@ -1011,6 +1027,7 @@ def open_boundary_stream(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    caller_policy: ConnectionPolicy | None = None,
 ) -> BoundaryStream:
     """Open one in-boundary HTTP(S) exchange and hand back the response stream,
     or raise a coded refusal before any socket. The caller closes the stream."""
@@ -1018,6 +1035,8 @@ def open_boundary_stream(
         raise InvalidBoundaryRequestError("method is not permitted")
     if body is not None and type(body) is not bytes:
         raise InvalidBoundaryRequestError("body must be bytes")
+    if caller_policy is not None and type(caller_policy) is not ConnectionPolicy:
+        raise InvalidBoundaryRequestError("caller_policy must be a ConnectionPolicy")
     name, endpoint, decision, request_headers = _admit(
         boundary,
         surface,
@@ -1030,7 +1049,9 @@ def open_boundary_stream(
         timeout=timeout,
         allow_telemetry=False,
     )
-    conn, response = _open(url, endpoint, method, request_headers, body, float(timeout))
+    conn, response = _open(
+        url, endpoint, method, request_headers, body, float(timeout), caller_policy
+    )
     return BoundaryStream(name, endpoint.name, decision, conn, response)
 
 
@@ -1138,19 +1159,27 @@ def guarded_fetch_in_boundary(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    max_bytes: int | None = None,
 ) -> GuardedResponse:
     """FTF-H006 `guarded_fetch`'s signature and result, through the process boundary.
 
     No process boundary (`SOVRA_PRIVATE_BOUNDARY` unset): `guarded_fetch` itself,
     unchanged. With one: the caller's own H006 policy still shapes the URL (scheme,
     port, userinfo), then the request goes through `open_boundary_stream` on `surface`
-    and the whole body is read (artifacts can exceed the 1 MiB fetch cap). A refusal
+    and the body is read whole, or up to the caller's `max_bytes` (FTF-H027-P4c). The
+    caller's policy must also admit the address the boundary pinned. A refusal
     maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
     transport failure to `OutboundGuardError`, so callers keep their handling."""
     boundary = runtime_private_boundary()
     if boundary is None:
         return guarded_fetch(
-            url, policy, method=method, headers=headers, body=body, timeout=timeout
+            url,
+            policy,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_bytes=max_bytes,
         )
     validate_url_shape(url, policy)
     try:
@@ -1162,9 +1191,10 @@ def guarded_fetch_in_boundary(
             headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
             body=body,
             timeout=timeout,
+            caller_policy=policy,
             **boundary_profiles(boundary),
         ) as stream:
-            data = stream.read()
+            data = read_capped(stream.read, max_bytes)
             return GuardedResponse(
                 status=stream.status,
                 headers=dict(stream.headers.items()),

@@ -124,7 +124,11 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.outbound_guard import (
+    GuardedResponse,
+    OutboundGuardError,
+    ResponseTooLargeError,
+)
 from packages.security.privacy_boundary import guarded_fetch_in_boundary
 from packages.security.url_policy import ConnectionPolicy
 
@@ -301,10 +305,23 @@ def resolve_private_s3_object(
     )
 
     active_policy = policy or default_private_s3_resolver_policy()
+    # FTF-H027-P4c: a known size bounds the read, so an oversized or endless body is
+    # refused after expected+1 bytes instead of filling memory.
+    size_limit = {} if expected_size_bytes is None else {"max_bytes": expected_size_bytes}
     try:
         response: GuardedResponse = fetch(
-            signed.url, active_policy, method="GET", headers=signed.headers, timeout=timeout
+            signed.url,
+            active_policy,
+            method="GET",
+            headers=signed.headers,
+            timeout=timeout,
+            **size_limit,
         )
+    except ResponseTooLargeError:
+        raise PartialUploadError(
+            f"{bucket}/{key}@{version_id} was expected to be {expected_size_bytes} bytes but "
+            "more bytes were received"
+        ) from None
     except OutboundGuardError as exc:
         raise PrivateS3ResolutionError(
             f"could not reach the private S3 endpoint for {bucket}/{key}: {exc}"

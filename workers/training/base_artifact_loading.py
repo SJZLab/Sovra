@@ -90,7 +90,7 @@ from typing import Any, Final
 
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
 from packages.security.privacy_boundary import guarded_fetch_in_boundary
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from tokenizers import Tokenizer
 
 from app.artifacts.artifact_schema import TrainableArtifact
@@ -350,6 +350,8 @@ def _fetch_object(
         raise _fail(missing_code, "object_version_absent") from None
     except PartialUploadError:
         raise _fail("artifact_file_size_mismatch", "size_differs_from_manifest") from None
+    except OutboundPolicyError:
+        raise _fail("artifact_location_denied", "outside_the_connection_policy") from None
     except PrivateS3ResolutionError:
         # Also covers a bucket/prefix refusal, unreachable here: every file key is built under the
         # manifest's own bucket and prefix, which FTF-0303 already accepted for the manifest.
@@ -400,6 +402,8 @@ def _list_current_keys(
             response = fetch(
                 signed.url, policy, method="GET", headers=signed.headers, timeout=_TIMEOUT_SECONDS
             )
+        except OutboundPolicyError:
+            raise _fail("artifact_location_denied", "outside_the_connection_policy") from None
         except OutboundGuardError:
             raise _blocked("listing_unreachable") from None
         if response.status != 200:
@@ -716,6 +720,10 @@ def _load(
         raise _fail("digest_mismatch", "manifest_differs_from_approved_digest") from None
     except (BucketMismatchError, CrossTenantPrefixError):
         raise _fail("artifact_location_denied", "outside_the_connection_scope") from None
+    except OutboundPolicyError:
+        # FTF-H027-P4c: the connection policy or the declared private boundary refused the
+        # store -- a refusal (failed), never an outage (blocked).
+        raise _fail("artifact_location_denied", "outside_the_connection_policy") from None
     except ObjectVersionUnavailableError:
         raise _fail("artifact_file_missing", "manifest_version_absent") from None
     except PrivateS3ResolutionError:

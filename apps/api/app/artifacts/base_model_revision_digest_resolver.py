@@ -107,6 +107,7 @@ from app.artifacts.hugging_face_artifact_resolver import (
 from app.artifacts.local_artifact_resolver import resolve_local_artifact
 from app.artifacts.private_s3_artifact_resolver import (
     PrivateS3ConnectionConfig,
+    _fetch_in_boundary,
     resolve_and_verify_private_s3_artifact,
 )
 from app.auth.audit_event_writer import write_audit_event
@@ -176,7 +177,10 @@ class PrivateS3ResolutionInputs:
     connection: PrivateS3ConnectionConfig
     expected_size_bytes: int | None = None
     policy: ConnectionPolicy | None = None
-    fetch: FetchFn = guarded_fetch
+    # FTF-H027-P4c: the private store is inside the boundary, so the approved digest is
+    # computed through it on the `registry` surface when one is configured (plain FTF-H006
+    # `guarded_fetch` when not) -- the same default as FTF-0303's own entry points.
+    fetch: FetchFn = _fetch_in_boundary
     timeout: float = _DEFAULT_TIMEOUT_SECONDS
 
 
