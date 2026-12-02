@@ -73,7 +73,7 @@ def run_development_suite_command(
     args: argparse.Namespace, environ: Mapping[str, str]
 ) -> tuple[int, dict[str, object]]:
     _api_on_path()
-    from sqlalchemy import create_engine
+    from packages.security.boundary_database import create_platform_engine
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import NullPool
 
@@ -94,7 +94,7 @@ def run_development_suite_command(
         allowed_tools=frozenset(args.allowed_tool),
     )
     storage = CaseArtifactStorage.from_env(environ)
-    engine = create_engine(url, poolclass=NullPool)
+    engine = create_platform_engine(url, poolclass=NullPool)
     install_tenant_pool_reset_guard(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     context = TenantContext(args.organization_id)

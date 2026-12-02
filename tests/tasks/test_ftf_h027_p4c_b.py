@@ -660,6 +660,8 @@ def test_platform_database() -> None:
         "workers/training/compute_estimate_binding.py": "create_platform_engine(url)",
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
+        "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
+        "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
             'connect_args=platform_database_connect_args(configuration["sqlalchemy.url"])'
         ),
@@ -1037,6 +1039,20 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ): "routed: source",
     ("packages/security/boundary_database.py", "create_platform_engine"): "routed: data",
     ("apps/api/alembic/env.py", "run_migrations_online"): "routed: data (pinned connect_args)",
+    # FTF-H012-P2's Postgres source (on main): with a boundary, resolve_source_address requires
+    # a declared `tcp` endpoint on `source` and every address in its network, and the driver
+    # is called with that one address as `hostaddr` and every libpq parameter explicit; the
+    # raw `psycopg.connect` is only the injectable default those calls use.
+    ("apps/api/app/datasets/source_postgres.py", "connect_source"): "routed: source (pinned)",
+    ("apps/api/app/datasets/source_postgres.py", "snapshot_postgres_source"): (
+        "routed: source (pinned)"
+    ),
+    ("apps/api/app/datasets/source_postgres.py", "postgres_extract_chunks"): (
+        "routed: source (pinned)"
+    ),
+    ("apps/api/app/datasets/dataset_source_ingestion_service.py", "<module>"): (
+        "routed: source (IngestionRuntime.connect, passed only to source_postgres)"
+    ),
     ("apps/api/app/datasets/source_s3.py", "fetch"): (
         "routed: source (boundary_fetch with a boundary; the raw call is its no-boundary path)"
     ),
