@@ -13,9 +13,9 @@ dataset's approved FTF-H011 mapping, proposed and approved through the real mapp
 test-supplied dependency is the outbound connection policy, which here allows plain http to the
 loopback Argilla container (production default: https-only).
 
-  Y1  migration 0047 (V2): upgrade / downgrade BY REVISION NAME / upgrade; one Alembic head with
-      0047 on its chain; the composite approval -> response binding exists and the old key is gone;
-      a provenance row naming another reviewer's response is accepted at 0046 and refused at 0047
+  Y1  migration 0048 (V2): upgrade / downgrade BY REVISION NAME / upgrade; one Alembic head with
+      0048 on its chain; the composite approval -> response binding exists and the old key is gone;
+      a provenance row naming another reviewer's response is accepted at 0047 and refused at 0048
   Y2  auth: 401 without / with a forged session, 403 for viewer (read) and ml_engineer (create),
       a foreign organisation's admin is 403 on our path; RBAC writes nothing
   Y3  create: 201, completed on the real server and storage; `created_by` and the audit actor are
@@ -92,8 +92,8 @@ CID = "FTF-R006-P4"
 FAILURES: list[str] = []
 ISSUER = P2.ISSUER
 SIGNING_KEY = b"ftf-r006-p4-integration-signing-key"
-REVISION = "0047_review_export_binding"
-PREVIOUS = "0046_review_exports"
+REVISION = "0048_review_export_binding"
+PREVIOUS = "0047_auto_config_inputs"
 MAPPING_DOCUMENT = {
     "shape": "prompt_completion",
     "prompt": {"key": "prompt"},

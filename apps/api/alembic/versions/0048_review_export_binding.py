@@ -17,8 +17,12 @@ No table, grant or policy changes: both tables keep ENABLE + FORCE row-level sec
 `tenant_isolation` policy from 0043 / 0046. Existing rows already satisfy the new key (the store
 always wrote the response's own item and identity); the constraint is validated on creation.
 
-Revision ID: 0047_review_export_binding
-Revises: 0046_review_exports
+Revision ID: 0048_review_export_binding
+Revises: 0047_auto_config_inputs
+
+Renumbered from 0047 on 2026-12-02: FTF-0702-P2 landed `0047_auto_config_inputs` on 0046 minutes
+before this migration merged on the same parent, which left main with two heads. The two touch
+unrelated tables, so this one now follows it; its DDL is unchanged.
 Create Date: 2026-12-02
 """
 
@@ -26,8 +30,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0047_review_export_binding"
-down_revision = "0046_review_exports"
+revision = "0048_review_export_binding"
+down_revision = "0047_auto_config_inputs"
 branch_labels = None
 depends_on = None
 
