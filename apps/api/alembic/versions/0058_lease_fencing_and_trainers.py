@@ -1,7 +1,7 @@
 """Lease fencing from the sequence only, the local trainer's recorded identity, and the reap grace
 (FTF-0802-F1; Sections 18-20, 65.1, 70.2).
 
-Three changes, one revision (Control-plane ruling: one file, on 0057).
+Four changes, one revision (Control-plane ruling: one file, on 0057).
 
 1. `compute_device_leases.fencing_epoch` always comes from `compute_device_lease_epoch_seq`.
    The application role loses INSERT on that one column (it keeps INSERT on every other column,
@@ -28,12 +28,27 @@ Three changes, one revision (Control-plane ruling: one file, on 0057).
    - a BEAT row (the UPDATE that sets `reaped_at`): `now() >= expires_at + interval_seconds`;
    - a CLAIM row of a lease that never beat (FTF-0809-P2's INSERT):
      `now() >= acquired_at + expiry_seconds + interval_seconds`.
-   Each is refused `lease_heartbeat_not_expired` before that. The function is 0057's with exactly
-   these two conditions changed (derived from 0057's text, asserted); the beat rules are
-   untouched.
+   Each is refused `lease_heartbeat_not_expired` before that.
 
-Downgrade restores 0057's guard function byte for byte, drops the trainer table and the epoch
-trigger, and gives back the table-wide INSERT grant.
+4. One first-beat window per lease (Control-plane ruling on FTF-0809-P2's review). The window is
+   fixed when the lease is acquired: `compute_device_leases.first_beat_seconds` (10..1800, the
+   acquiring worker's heartbeat expiry; a row from before this revision gets 1800, the safest
+   value). `sovra_app` may name it on INSERT but has no UPDATE on it, and the one-way trigger
+   refuses any change. The guard judges BOTH the first beat and a never-beaten lease's claim by
+   that stored value only, never by the beat's or the claim's own `expiry_seconds`:
+   - first beat: refused `lease_heartbeat_expired` once `now() >= acquired_at + first_beat_seconds`;
+   - claim row: refused `lease_heartbeat_not_expired` while
+     `now() < acquired_at + first_beat_seconds + interval_seconds`.
+   So a claimant configured with a shorter expiry cannot claim a lease whose worker is starting,
+   and a first beat inside the lease's window always wins against any claim.
+
+The guard function is 0057's with exactly these conditions changed and `first_beat_seconds` read
+from the lease (derived from 0057's text, each replacement asserted); the beat rules are
+otherwise untouched.
+
+Downgrade restores 0057's guard function and 0054's one-way trigger byte for byte, drops the
+trainer table, the epoch trigger and `first_beat_seconds`, and gives back the table-wide INSERT
+grant.
 
 Revision ID: 0058_lease_fencing_and_trainers
 Revises: 0057_unbeaten_lease_claims
@@ -70,30 +85,65 @@ def _raise(code: str) -> str:
     return f"RAISE EXCEPTION '{code}' USING ERRCODE = '23514';"
 
 
-def _previous() -> ModuleType:
-    loader = importlib.machinery.SourceFileLoader(
-        "_sovra_0057", str(Path(__file__).with_name("0057_unbeaten_lease_claims.py"))
-    )
+def _sibling(filename: str, name: str) -> ModuleType:
+    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).with_name(filename)))
     module = ModuleType(loader.name)
     module.__file__ = loader.path
     loader.exec_module(module)
     return module
 
 
-GUARD_0057: str = _previous().GUARD_0057
+def _previous() -> ModuleType:
+    return _sibling("0057_unbeaten_lease_claims.py", "_sovra_0057")
 
-# The two claim conditions, each moved one interval later.
-_BEAT_CLAIM = "IF now() < OLD.expires_at THEN "
-_BEAT_CLAIM_0058 = "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN "
-_FIRST_CLAIM = "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN "
-_FIRST_CLAIM_0058 = (
-    "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) "
-    "+ make_interval(secs => NEW.interval_seconds) THEN "
+
+GUARD_0057: str = _previous().GUARD_0057
+_ONE_WAY_0054 = _sibling("0054_byoc_lease_scope.py", "_sovra_0054")
+ONE_WAY_0054: str = _ONE_WAY_0054._one_way((*_ONE_WAY_0054._COLUMNS, "scope_digest"))
+ONE_WAY_0058: str = _ONE_WAY_0054._one_way(
+    (*_ONE_WAY_0054._COLUMNS, "scope_digest", "first_beat_seconds")
 )
-assert GUARD_0057.count(_BEAT_CLAIM) == 1 and GUARD_0057.count(_FIRST_CLAIM) == 1
-GUARD_0058 = GUARD_0057.replace(_BEAT_CLAIM, _BEAT_CLAIM_0058).replace(
-    _FIRST_CLAIM, _FIRST_CLAIM_0058
+
+WINDOW_COLUMN = "first_beat_seconds"
+WINDOW_MAX = 1800
+WINDOW_CHECK = "ck_compute_device_leases_first_beat_seconds"
+
+# Each replacement: 0057's text -> 0058's (asserted to occur exactly once).
+GUARD_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # the lease's stored window is read with the lease
+    (
+        "SELECT organization_id, provider, holder_ref, fencing_epoch, state, acquired_at INTO l ",
+        "SELECT organization_id, provider, holder_ref, fencing_epoch, state, acquired_at, "
+        "first_beat_seconds INTO l ",
+    ),
+    # a beat row's claim: one interval of grace past its expiry
+    (
+        "IF now() < OLD.expires_at THEN ",
+        "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN ",
+    ),
+    # a never-beaten lease's claim: the lease's own window plus one interval of grace
+    (
+        "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN ",
+        "IF now() < l.acquired_at + make_interval(secs => l.first_beat_seconds) "
+        "+ make_interval(secs => NEW.interval_seconds) THEN ",
+    ),
+    # the first beat: inside the lease's own window
+    (
+        "IF now() >= l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN ",
+        "IF now() >= l.acquired_at + make_interval(secs => l.first_beat_seconds) THEN ",
+    ),
 )
+
+
+def _guard_0058() -> str:
+    guard = GUARD_0057
+    for old, new in GUARD_REPLACEMENTS:
+        assert guard.count(old) == 1, old
+        guard = guard.replace(old, new)
+    return guard
+
+
+GUARD_0058 = _guard_0058()
 
 EPOCH_SQL = (
     f"CREATE FUNCTION {EPOCH_GUARD}() RETURNS trigger AS $$ BEGIN "
@@ -135,6 +185,19 @@ TRAINER_SQL = (
 
 
 def upgrade() -> None:
+    # 4 (first: the column grant below reads the catalog). The lease's own first-beat window.
+    op.add_column(
+        LEASES,
+        sa.Column(
+            WINDOW_COLUMN,
+            sa.Integer(),
+            nullable=False,
+            server_default=sa.text(str(WINDOW_MAX)),
+        ),
+    )
+    op.create_check_constraint(WINDOW_CHECK, LEASES, f"{WINDOW_COLUMN} BETWEEN 10 AND {WINDOW_MAX}")
+    op.execute(ONE_WAY_0058)
+
     # 1. the epoch comes from the sequence only
     op.execute(EPOCH_SQL)
     op.execute(
@@ -199,7 +262,7 @@ def upgrade() -> None:
         f"WITH CHECK (organization_id = {_TENANT})"
     )
 
-    # 3. the reap grace, for beat rows and claim rows alike
+    # 3 and 4. the reap grace and the lease's own window, for beat rows and claim rows alike
     op.execute(GUARD_0058)
 
 
@@ -215,3 +278,6 @@ def downgrade() -> None:
     op.execute(f'GRANT INSERT ON {LEASES} TO "{APP_ROLE_NAME}"')
     op.execute(f"DROP TRIGGER IF EXISTS {EPOCH_GUARD} ON {LEASES}")
     op.execute(f"DROP FUNCTION IF EXISTS {EPOCH_GUARD}()")
+    op.execute(ONE_WAY_0054)
+    op.drop_constraint(WINDOW_CHECK, LEASES, type_="check")
+    op.drop_column(LEASES, WINDOW_COLUMN)

@@ -516,12 +516,13 @@ def lease_reap_due(
 ) -> bool:
     """FTF-0802-F1: whether the lease is past its expiry plus the reap grace of one interval, by
     the database's clock: a beaten lease by its own row (`expires_at + interval_seconds`), a lease
-    that never beat by its first-beat window (`acquired_at + expiry + interval`, the server
-    settings). A lease that is not this organization's is `lease_not_found`."""
+    that never beat by its OWN first-beat window, fixed at acquire (`acquired_at +
+    first_beat_seconds`, 0058), plus the server's interval. A lease that is not this
+    organization's is `lease_not_found`."""
     if not isinstance(lease_id, uuid.UUID):
         raise _fail("invalid_request")
     window = func.make_interval(
-        0, 0, 0, 0, 0, 0, settings.expiry_seconds + settings.interval_seconds
+        0, 0, 0, 0, 0, 0, ComputeDeviceLease.first_beat_seconds + settings.interval_seconds
     )
     beaten = LeaseHeartbeatRow.expires_at + func.make_interval(
         0, 0, 0, 0, 0, 0, LeaseHeartbeatRow.interval_seconds

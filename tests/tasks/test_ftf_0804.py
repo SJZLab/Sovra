@@ -5693,8 +5693,17 @@ def section_u() -> None:
         "no epoch can be supplied anywhere down the BYOC acquire path: store and binding take "
         "only holder and Job",
         list(inspect.signature(lease_store_mod.acquire_job_lease).parameters)
-        # FTF-0808-P2-F1 (0054) adds only the scope digest; still no epoch parameter.
-        == ["session", "context", "actor", "holder_ref", "resource_id", "scope_digest"]
+        # FTF-0808-P2-F1 (0054) adds only the scope digest, FTF-0802-F1 (0058) the lease's own
+        # first-beat window; still no epoch parameter.
+        == [
+            "session",
+            "context",
+            "actor",
+            "holder_ref",
+            "resource_id",
+            "scope_digest",
+            "first_beat_seconds",
+        ]
         and list(inspect.signature(binding_mod.SqlJobLeaseStore.acquire).parameters)
         == ["self", "holder_ref", "resource_id", "scope_digest"],
     )

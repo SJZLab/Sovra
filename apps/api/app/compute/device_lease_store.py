@@ -49,7 +49,7 @@ from typing import Final
 from sqlalchemy import BigInteger, DateTime, Integer, String, func, select, update
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, deferred, mapped_column
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
@@ -161,6 +161,12 @@ class ComputeDeviceLease(Base):
     )
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    # 0058 (FTF-0802-F1): the lease's own first-beat window, fixed at acquire (the acquiring
+    # worker's heartbeat expiry; the database default 1800 when not given, so it is never written
+    # as NULL). Deferred: no SELECT loads it unless asked for.
+    first_beat_seconds: Mapped[int] = deferred(
+        mapped_column(Integer, nullable=False, server_default="1800")
+    )
 
 
 @dataclass(frozen=True)
@@ -238,6 +244,20 @@ def _constraint(exc: IntegrityError) -> str | None:
     return name if isinstance(name, str) else None
 
 
+FIRST_BEAT_BOUNDS: Final = (10, 1800)
+
+
+def _window(first_beat_seconds: object) -> dict[str, int]:
+    """The lease's first-beat window as INSERT values: none (the column default, 1800) or a
+    whole number of seconds inside FIRST_BEAT_BOUNDS."""
+    if first_beat_seconds is None:
+        return {}
+    low, high = FIRST_BEAT_BOUNDS
+    if type(first_beat_seconds) is not int or not low <= first_beat_seconds <= high:
+        raise DeviceLeaseError("invalid_request")
+    return {"first_beat_seconds": first_beat_seconds}
+
+
 def acquire_device_lease(
     session: Session,
     context: TenantContext,
@@ -246,7 +266,9 @@ def acquire_device_lease(
     holder_ref: str,
     min_vram_bytes: int,
     candidates: Sequence[DeviceCandidate],
+    first_beat_seconds: int | None = None,
 ) -> AcquiredLease:
+    window = _window(first_beat_seconds)
     checked = _check_request(holder_ref, min_vram_bytes, candidates)
     existing = _find_active_for_holder(session, context, holder_ref)
     if existing is not None:
@@ -274,6 +296,7 @@ def acquire_device_lease(
             min_vram_bytes=min_vram_bytes,
             state=ACTIVE,
             created_by=actor.actor_id,
+            **window,
         )
         try:
             with session.begin_nested():
@@ -463,6 +486,7 @@ def acquire_job_lease(
     holder_ref: str,
     resource_id: str,
     scope_digest: str | None = None,
+    first_beat_seconds: int | None = None,
 ) -> AcquiredLease:
     """One active `byoc_kubernetes` lease for one Kubernetes Job (its resource id). The same holder
     asking again for the same Job replays it; for another Job, or holding a local device lease, it
@@ -472,6 +496,7 @@ def acquire_job_lease(
     `scope_digest` (0054) is where the Job lives, written in the same INSERT. The worker binding
     always passes it; a row without one is unverified and verified termination fails closed on
     it. A replay in another scope is `holder_conflict`."""
+    window = _window(first_beat_seconds)
     _check_job(holder_ref, resource_id, scope_digest)
     existing = _find_active_for_holder(session, context, holder_ref)
     if existing is not None:
@@ -485,6 +510,7 @@ def acquire_job_lease(
         scope_digest=scope_digest,
         state=ACTIVE,
         created_by=actor.actor_id,
+        **window,
     )
     try:
         with session.begin_nested():

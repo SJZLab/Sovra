@@ -1200,7 +1200,8 @@ REAP_DUE_SQL = (
     "%(make_interval_2)s, %(make_interval_3)s, %(make_interval_4)s, %(make_interval_5)s, "
     "%(make_interval_6)s, compute_lease_heartbeats.interval_seconds), compute_device_leases.acquired_at "
     "+ make_interval(%(make_interval_7)s, %(make_interval_8)s, %(make_interval_9)s, %(make_interval_10)s, "
-    "%(make_interval_11)s, %(make_interval_12)s, %(make_interval_13)s)) AS anon_1 \nFROM "
+    "%(make_interval_11)s, %(make_interval_12)s, compute_device_leases.first_beat_seconds + "
+    "%(first_beat_seconds_1)s)) AS anon_1 \nFROM "
     "compute_device_leases LEFT OUTER JOIN compute_lease_heartbeats ON "
     "compute_lease_heartbeats.lease_id = compute_device_leases.id \nWHERE "
     "compute_device_leases.organization_id = %(organization_id_1)s::UUID AND "
@@ -1315,21 +1316,21 @@ def part_s() -> None:
     settings = hs.HeartbeatSettings(10, 25)
     for answer, expected in ((True, True), (False, False)):
         with _Patched(hs, [answer]) as p:
-            due = hs.lease_reap_due(cast(Any, None), ctx, lease, settings=settings)
+            due = hs.lease_reap_due(cast(Any, None), cast(Any, ctx), lease, settings=settings)
         check("S1", f"lease_reap_due returns the database's answer ({answer})", due is expected)
     sql, params = p.calls[0][1], p.calls[0][2]
     check(
         "S1",
-        "lease_reap_due's statement is pinned (row grace, else expiry + grace)",
+        "lease_reap_due's statement is pinned (row grace, else the lease's own window + grace)",
         sql == REAP_DUE_SQL,
     )
     check(
         "S1",
-        "...with exactly these parameters (expiry 25 + interval 10, this organization and lease)",
+        "...with exactly these parameters (the server interval 10 on top of the lease's window, this organization and lease)",
         params
         == {
             **{f"make_interval_{i}": 0 for i in range(1, 13)},
-            "make_interval_13": 35,
+            "first_beat_seconds_1": 10,
             "organization_id_1": org,
             "id_1": lease,
         }
@@ -1337,7 +1338,7 @@ def part_s() -> None:
     )
     with _Patched(hs, [None]) as p:
         missing = store_code(
-            lambda: hs.lease_reap_due(cast(Any, None), ctx, lease, settings=settings)
+            lambda: hs.lease_reap_due(cast(Any, None), cast(Any, ctx), lease, settings=settings)
         )
     check(
         "S1",
@@ -1346,7 +1347,9 @@ def part_s() -> None:
     )
     with _Patched(hs, []) as p:
         bad = store_code(
-            lambda: hs.lease_reap_due(cast(Any, None), ctx, cast(Any, LEASE), settings=settings)
+            lambda: hs.lease_reap_due(
+                cast(Any, None), cast(Any, ctx), cast(Any, LEASE), settings=settings
+            )
         )
     check(
         "S1",
@@ -1576,8 +1579,9 @@ def part_s() -> None:
         update = SimpleNamespace(rowcount=rowcount)
         with _Patched(dls, []) as p:
             answers = [update, _Rows(lease_row)]
-            dls.execute_tenant_scoped = lambda s, o, st: note(statements, st, answers.pop(0))
-            dls._audit_details = lambda row: {}
+            dlsm: Any = dls
+            dlsm.execute_tenant_scoped = lambda s, o, st: note(statements, st, answers.pop(0))
+            dlsm._audit_details = lambda row: {}
             return store_code(
                 lambda: dls.release_device_lease(
                     cast(Any, _Session()),
@@ -1644,7 +1648,8 @@ def part_s() -> None:
         got, _ = released("job-1", "job-1", epoch=8, rowcount=0)
         check("S5", "the right holder at another epoch is stale_epoch", got == "stale_epoch")
     finally:
-        dls._audit_details = saved_details
+        dlsm_restore: Any = dls
+        dlsm_restore._audit_details = saved_details
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1692,17 +1697,41 @@ def part_m() -> None:
     )
     check(
         "M1",
-        "the 0058 guard differs from 0057's in exactly the two claim conditions",
+        "the 0058 guard differs from 0057's in exactly: the lease's window read with the lease, "
+        "the two claim conditions (grace; a never-beaten claim judged by the lease's window), and "
+        "the first beat judged by the lease's window",
         m58.GUARD_0058
         == m57.GUARD_0057.replace(
+            "SELECT organization_id, provider, holder_ref, fencing_epoch, state, acquired_at INTO l ",
+            "SELECT organization_id, provider, holder_ref, fencing_epoch, state, acquired_at, "
+            "first_beat_seconds INTO l ",
+        )
+        .replace(
             "IF now() < OLD.expires_at THEN ",
             "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN ",
-        ).replace(
+        )
+        .replace(
             "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN ",
-            "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) "
+            "IF now() < l.acquired_at + make_interval(secs => l.first_beat_seconds) "
             "+ make_interval(secs => NEW.interval_seconds) THEN ",
         )
-        and m58.GUARD_0058 != m57.GUARD_0057,
+        .replace(
+            "IF now() >= l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN ",
+            "IF now() >= l.acquired_at + make_interval(secs => l.first_beat_seconds) THEN ",
+        )
+        and m58.GUARD_0058 != m57.GUARD_0057
+        and "NEW.expiry_seconds) THEN" not in m58.GUARD_0058,
+    )
+    check(
+        "M1",
+        "the one-way trigger also freezes the window; the downgrade restores 0054's exactly",
+        m58.ONE_WAY_0058
+        == m58.ONE_WAY_0054.replace(
+            "OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest ",
+            "OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest "
+            "OR NEW.first_beat_seconds IS DISTINCT FROM OLD.first_beat_seconds ",
+        )
+        and m58.ONE_WAY_0058 != m58.ONE_WAY_0054,
     )
     check(
         "M1",
@@ -1717,13 +1746,28 @@ def part_m() -> None:
     up = ops.calls
     check(
         "M2",
-        "upgrade: epoch trigger, column grants, trainer table, guard, RLS, then the 0058 guard",
+        "upgrade: the window column (before the catalog-read grant), its CHECK and the one-way "
+        "trigger; epoch trigger, column grants, trainer table, guard, RLS, then the 0058 guard",
         [name for name, _ in up]
-        == ["execute"] * 4 + ["create_table", "create_index"] + ["execute"] * 7
-        and up[0][1][0] == m58.EPOCH_SQL
-        and up[2][1][0] == 'REVOKE INSERT ON compute_device_leases FROM "sovra_app"'
-        and up[3][1][0] == m58._COLUMN_GRANT
-        and up[6][1][0] == m58.TRAINER_SQL
+        == ["add_column", "create_check_constraint", "execute"]
+        + ["execute"] * 4
+        + ["create_table", "create_index"]
+        + ["execute"] * 7
+        and up[0][1][0] == "compute_device_leases"
+        and up[0][1][1].name == "first_beat_seconds"
+        and up[0][1][1].nullable is False
+        and str(up[0][1][1].server_default.arg) == "1800"
+        and up[1][1]
+        == (
+            "ck_compute_device_leases_first_beat_seconds",
+            "compute_device_leases",
+            "first_beat_seconds BETWEEN 10 AND 1800",
+        )
+        and up[2][1][0] == m58.ONE_WAY_0058
+        and up[3][1][0] == m58.EPOCH_SQL
+        and up[5][1][0] == 'REVOKE INSERT ON compute_device_leases FROM "sovra_app"'
+        and up[6][1][0] == m58._COLUMN_GRANT
+        and up[9][1][0] == m58.TRAINER_SQL
         and up[-1][1][0] == m58.GUARD_0058,
     )
     ops = _Ops()
@@ -1731,7 +1775,7 @@ def part_m() -> None:
     m58.downgrade()
     check(
         "M3",
-        "downgrade restores 0057's guard first, then drops everything 0058 added",
+        "downgrade restores 0057's guard first, then drops everything 0058 added, restores 0054's one-way trigger and drops the window",
         ops.calls
         == [
             ("execute", (m57.GUARD_0057,)),
@@ -1751,6 +1795,12 @@ def part_m() -> None:
                 ("DROP TRIGGER IF EXISTS compute_device_leases_epoch ON compute_device_leases",),
             ),
             ("execute", ("DROP FUNCTION IF EXISTS compute_device_leases_epoch()",)),
+            ("execute", (m58.ONE_WAY_0054,)),
+            (
+                "drop_constraint",
+                ("ck_compute_device_leases_first_beat_seconds", "compute_device_leases"),
+            ),
+            ("drop_column", ("compute_device_leases", "first_beat_seconds")),
         ],
     )
 
@@ -2581,6 +2631,120 @@ def part_k3() -> None:
         )
 
 
+def part_w() -> None:
+    """The lease's own first-beat window (0058): validated, stored only when given, and taken by
+    the bindings from the acquiring worker's heartbeat settings."""
+    from app.compute import device_lease_store as dls
+
+    org = uuid.UUID(ORG)
+    ctx = SimpleNamespace(organization_id=org)
+    actor = dls.DeviceLeaseActor(actor_type="worker", actor_id="w", request_id="req-w")
+    for bad in (9, 1801, 0, True, 30.0, "30"):
+        with _Patched(dls, []) as p:
+            got = store_code(
+                lambda b=bad: dls.acquire_job_lease(
+                    cast(Any, _Session()),
+                    cast(Any, ctx),
+                    actor,
+                    holder_ref="holder-w",
+                    resource_id="job-w",
+                    first_beat_seconds=b,
+                )
+            )
+        check(
+            "W1",
+            f"a first-beat window of {bad!r} is invalid_request before any query",
+            got == "invalid_request" and p.calls == [],
+        )
+    for given, stored in ((None, None), (10, 10), (1800, 1800)):
+        session = _Session()
+        with _Patched(dls, [None]):
+            dls.acquire_job_lease(
+                cast(Any, session),
+                cast(Any, ctx),
+                actor,
+                holder_ref="holder-w",
+                resource_id="job-w",
+                first_beat_seconds=given,
+            )
+        row = session.added[0]
+        check(
+            "W1",
+            f"window {given!r}: "
+            + (
+                "left to the column default (never written as NULL)"
+                if given is None
+                else "stored on the lease"
+            ),
+            row.__dict__.get("first_beat_seconds") == stored,
+        )
+        session = _Session()
+        with _Patched(dls, [None]):
+            dls.acquire_device_lease(
+                cast(Any, session),
+                cast(Any, ctx),
+                actor,
+                holder_ref="holder-w",
+                min_vram_bytes=1,
+                candidates=[
+                    dls.DeviceCandidate(
+                        index=0, name="sim", uuid=DEVICE, memory_total_bytes=8, memory_free_bytes=8
+                    )
+                ],
+                first_beat_seconds=given,
+            )
+        check(
+            "W1",
+            f"a local lease with window {given!r} stores the same",
+            session.added[0].__dict__.get("first_beat_seconds") == stored,
+        )
+    from workers.training import device_lease_binding as _dlb
+
+    dlb: Any = _dlb
+    names = ("create_engine", "install_tenant_pool_reset_guard", "sessionmaker")
+    saved = {n: getattr(dlb, n) for n in names}
+    try:
+        dlb.create_engine = lambda url, **kw: "ENGINE"
+        dlb.install_tenant_pool_reset_guard = lambda engine: None
+        dlb.sessionmaker = lambda **kw: "MAKER"
+        for store_cls in (dlb.SqlLeaseStore, dlb.SqlJobLeaseStore):
+            base = {"SOVRA_DATABASE_URL": "postgresql+psycopg://h/db"}
+            made = store_cls.from_environment(
+                {
+                    **base,
+                    "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "20",
+                    "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
+                },
+                org,
+                request_id="req-w",
+            )
+            default = store_cls.from_environment(base, org, request_id="req-w")
+            try:
+                store_cls.from_environment(
+                    {**base, "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "abc"}, org, request_id="req-w"
+                )
+                refused: Any = None
+            except ValueError as exc:
+                refused = str(exc)
+            check(
+                "W2",
+                f"{store_cls.__name__}.from_environment stores the worker's own expiry as the window "
+                "(60; the default settings' expiry when unset); a malformed one refuses to start",
+                made._first_beat_seconds == 60
+                and default._first_beat_seconds == wh_settings_default_expiry()
+                and refused == "invalid_heartbeat_settings",
+            )
+    finally:
+        for n, v in saved.items():
+            setattr(dlb, n, v)
+
+
+def wh_settings_default_expiry() -> int:
+    from app.compute.lease_heartbeat_store import HeartbeatSettings
+
+    return HeartbeatSettings().expiry_seconds
+
+
 def note(into: list[Any], item: Any, result: Any) -> Any:
     into.append(item)
     return result
@@ -2610,6 +2774,7 @@ def main() -> int:
     part_k()
     part_k2()
     part_k3()
+    part_w()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:

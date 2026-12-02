@@ -199,7 +199,11 @@ def main() -> None:
         org_a, org_b = orgs[0].id, orgs[1].id
     server_key = os.urandom(32)
     other_key = os.urandom(32)
-    leases = SqlLeaseStore(factory, org_a, request_id="req-0802")
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production
+    # (FTF-0802-F1, 0058).
+    leases = SqlLeaseStore(
+        factory, org_a, request_id="req-0802", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(n: int) -> Any:
         return lp.InventoryDevice(

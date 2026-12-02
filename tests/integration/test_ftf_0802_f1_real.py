@@ -48,7 +48,7 @@ from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -200,7 +200,9 @@ device = lp.InventoryDevice(
     0, "SIMULATED GPU (FTF-0802-F1)", os.environ["F1_DEVICE"], "535", 80 << 30, 79 << 30, (8, 0), True
 )
 granted = time.monotonic()
-held, _ = SqlLeaseStore(factory, org, request_id="req-f1-worker").acquire(
+held, _ = SqlLeaseStore(
+    factory, org, request_id="req-f1-worker", first_beat_seconds=settings.expiry_seconds
+).acquire(
     os.environ["F1_HOLDER"], 10 << 30, (device,)
 )
 lease_uuid = uuid.UUID(held.lease_id)
@@ -384,13 +386,18 @@ def main() -> None:
     with Session(owner) as session:
         orgs = [
             Organization(name=f"F1 {tag} {suffix}", slug=f"f1-{tag}-{suffix}")
-            for tag in ("a", "b", "r1", "r2", "r3")
+            for tag in ("a", "b", "r1", "r2", "r3", "s")
         ]
         session.add_all(orgs)
         session.commit()
-        org_a, org_b, org_r1, org_r2, org_r3 = (o.id for o in orgs)
-    leases_a = SqlLeaseStore(factory, org_a, request_id="req-f1")
-    leases_b = SqlLeaseStore(factory, org_b, request_id="req-f1")
+        org_a, org_b, org_r1, org_r2, org_r3, org_s = (o.id for o in orgs)
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production.
+    leases_a = SqlLeaseStore(
+        factory, org_a, request_id="req-f1", first_beat_seconds=FAST.expiry_seconds
+    )
+    leases_b = SqlLeaseStore(
+        factory, org_b, request_id="req-f1", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(uuid_text: str, n: int = 0) -> Any:
         return lp.InventoryDevice(
@@ -954,6 +961,254 @@ def main() -> None:
         == "lease_not_found",
     )
 
+    # ============================== W: one first-beat window per lease ==============================
+    # Control-plane ruling on FTF-0809-P2's review: the window is the lease's own (stored at
+    # acquire); neither a claim's nor a beat's expiry_seconds can move it.
+    def age_lease(lease_id: str, seconds: float) -> None:
+        """Setup only: the lease was acquired `seconds` ago (owner, one-way trigger off)."""
+        with owner.begin() as conn:
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
+            conn.execute(
+                text(
+                    f"UPDATE {LEASES} SET acquired_at = now() - make_interval(secs => :s) "
+                    "WHERE id = CAST(:l AS uuid)"
+                ),
+                {"s": seconds, "l": lease_id},
+            )
+
+    w_window = 20
+    short = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)  # a shorter-configured host
+    leases_w = SqlLeaseStore(factory, org_a, request_id="req-f1-w", first_beat_seconds=w_window)
+    col = {
+        p: env.rows(
+            "SELECT has_column_privilege('sovra_app', :t, 'first_beat_seconds', :p) AS ok",
+            t=LEASES,
+            p=p,
+        )[0]["ok"]
+        for p in ("INSERT", "UPDATE")
+    }
+    w_default = acquire(
+        SqlLeaseStore(factory, org_a, request_id="req-f1-w0"), "w-dflt", dev_id("wd")
+    )
+    check(
+        "W1",
+        f"sovra_app may name the window on INSERT but never UPDATE it ({col}); a lease acquired "
+        "without one gets the safest value, 1800",
+        col == {"INSERT": True, "UPDATE": False}
+        and lease_row(w_default.lease_id)["first_beat_seconds"] == 1800,
+    )
+    ws = acquire(leases_w, "w-short", dev_id("ws"))
+    owner_err = env.owner_fails(
+        f"UPDATE {LEASES} SET first_beat_seconds = 10 WHERE id = CAST(:l AS uuid)", l=ws.lease_id
+    )
+    check(
+        "W2",
+        f"the window is stored at acquire ({w_window}) and even the owner cannot change it "
+        f"({str(owner_err)[:60]})",
+        lease_row(ws.lease_id)["first_beat_seconds"] == w_window
+        and owner_err is not None
+        and "compute_device_lease_immutable" in owner_err,
+    )
+
+    def claim_short(lease_id: str) -> Any:
+        return in_tenant(
+            org_a,
+            lambda s: claim_unbeaten(
+                s,
+                TenantContext(org_a),
+                uuid.UUID(lease_id),
+                provider="local_nvidia",
+                settings=short,
+                actor=ACTOR,
+            ),
+        )
+
+    age_lease(ws.lease_id, 16)  # past the claimant's 10 + 5, inside the lease's 20 + 5
+    check(
+        "W3",
+        "a claim with a shorter expiry than the lease's window is refused not_expired",
+        code_of(lambda: claim_short(ws.lease_id)) == "not_expired"
+        and env.rows(
+            f"SELECT count(*) AS n FROM {BEATS} WHERE lease_id = CAST(:l AS uuid)", l=ws.lease_id
+        )[0]["n"]
+        == 0,
+    )
+    age_lease(ws.lease_id, w_window + short.interval_seconds + 1)
+    check(
+        "W4",
+        "...and accepted once the lease's own window plus the grace has passed",
+        code_of(lambda: claim_short(ws.lease_id)) is None
+        and env.rows(
+            f"SELECT reaped_at FROM {BEATS} WHERE lease_id = CAST(:l AS uuid)", l=ws.lease_id
+        )[0]["reaped_at"]
+        is not None,
+    )
+    wb = acquire(leases_w, "w-beat", dev_id("wb"))
+    age_lease(wb.lease_id, 16)  # past a 10 s beat expiry, inside the lease's 20 s window
+    w_server_key = os.urandom(32)
+    w_store = SqlHeartbeatStore(
+        factory, org_a, settings=short, server_key=w_server_key, request_id="req-f1-w"
+    )
+    w_beater = wh.Heartbeater(
+        wh.LeaseBinding(
+            organization_id=str(org_a),
+            project_id=str(uuid.uuid4()),
+            job_id=str(uuid.uuid4()),
+            lease_id=wb.lease_id,
+            provider="local_nvidia",
+            holder_ref=wb.holder_ref,
+            fencing_epoch=wb.fencing_epoch,
+            worker_id="worker-w",
+        ),
+        derive_lease_key(w_server_key, org_a, uuid.UUID(wb.lease_id), wb.fencing_epoch),
+        w_store,
+        interval_seconds=short.interval_seconds,
+        expiry_seconds=short.expiry_seconds,
+    )
+    try:
+        w_beater.beat("starting")
+        w_beat: str | None = None
+    except (wh.LeaseLost, wh.HeartbeatRefused) as refused:
+        w_beat = refused.code
+    check(
+        "W5",
+        f"a first beat inside the lease's window is accepted even with a shorter beat expiry ({w_beat})",
+        w_beat is None
+        and env.rows(
+            f"SELECT job_id FROM {BEATS} WHERE lease_id = CAST(:l AS uuid)", l=wb.lease_id
+        )[0]["job_id"]
+        is not None,
+    )
+    age_lease(wb.lease_id, w_window + short.interval_seconds + 1)
+    lost = code_of(lambda: claim_short(wb.lease_id))
+    wb_row = env.rows(
+        f"SELECT job_id, reaped_at FROM {BEATS} WHERE lease_id = CAST(:l AS uuid)", l=wb.lease_id
+    )
+    check(
+        "W6",
+        f"...and wins against the short claim, which is refused ({lost}); the beat row stands",
+        lost == "lease_has_heartbeat"
+        and len(wb_row) == 1
+        and wb_row[0]["job_id"] is not None
+        and wb_row[0]["reaped_at"] is None
+        and lease_row(wb.lease_id)["state"] == "active",
+    )
+
+    # ============================== S: the sweep kills and verifies too ==============================
+    # The fourth caller of local termination (FTF-0809-P2's `device-lease sweep`) goes through the
+    # same kill-and-verify as terminate-verified, reconcile and reap-expired: a real child process
+    # as the never-beaten lease's trainer, the simulated nvidia-smi listing it while it lives.
+    s_env = {
+        **os.environ,
+        "SOVRA_DATABASE_URL": app_url,
+        "SOVRA_HEARTBEAT_INTERVAL_SECONDS": str(FAST.interval_seconds),
+        "SOVRA_HEARTBEAT_EXPIRY_SECONDS": str(FAST.expiry_seconds),
+    }
+    leases_s = SqlLeaseStore(
+        factory, org_s, request_id="req-f1-s", first_beat_seconds=FAST.expiry_seconds
+    )
+
+    def sweep(host: ScriptedHost) -> tuple[int, dict[str, str]]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(
+                ["device-lease", "sweep", "--organization-id", str(org_s), "--max-attempts", "1"],
+                s_env,
+                host=cast(Any, host),
+            )
+        found: dict[str, str] = {}
+        for line in out.getvalue().splitlines():
+            if line.startswith("{"):
+                for org_entry in json.loads(line).get("organizations") or []:
+                    for f in org_entry.get("findings", []):
+                        found[f["lease_id"]] = f["classification"]
+        return rc, found
+
+    def records(lease_id: str) -> list[str]:
+        return [
+            r["state"]
+            for r in env.rows(
+                "SELECT state FROM compute_reconciliation_records WHERE lease_id = :l "
+                "ORDER BY updated_at",
+                l=lease_id,
+            )
+        ]
+
+    s_children: list[subprocess.Popen[bytes]] = []
+
+    def child() -> tuple[subprocess.Popen[bytes], pi.TrainerIdentity]:
+        proc = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        s_children.append(proc)
+        identity = pi.identity_of(proc.pid)
+        assert identity is not None, "this host's identity must be readable for the S proof"
+        return proc, identity
+
+    try:
+        s_dev1, s_dev2 = dev_id("s1"), dev_id("s2")
+        s1 = acquire(leases_s, "s-live", s_dev1)
+        trainer, s1_identity = child()
+        s1_rec = code_of(
+            lambda: record(org_s, s1.lease_id, "s-live", s1.fencing_epoch, s1_identity)
+        )
+        age_lease(s1.lease_id, 60)
+        host1 = ScriptedHost(
+            [s_dev1, s_dev2], [(s_dev1, trainer.pid, s1_identity.leader_start_ticks)]
+        )
+        rc, found = sweep(host1)
+        wait_for(lambda: trainer.poll() is not None, 15)
+        check(
+            "S1",
+            f"sweep, a never-beaten lease whose recorded trainer is alive ({s1_rec}): the trainer is "
+            f"killed (SIGTERM) and verified gone, the device probed free, only then the lease "
+            f"released ({rc} {found.get(s1.lease_id)} {trainer.returncode} {records(s1.lease_id)})",
+            s1_rec is None
+            and found.get(s1.lease_id) == "unbeaten_cleared"
+            and trainer.returncode == -signal.SIGTERM
+            and lease_row(s1.lease_id)["state"] == "released"
+            and records(s1.lease_id)[-1:] == ["CLEARED"]
+            and ("query-compute-apps", False) in [(c[0], c[2]) for c in host1.calls],
+        )
+        s2 = acquire(leases_s, "s-stray", s_dev2)
+        recorded, s2_identity = child()
+        stray, stray_identity = child()  # a live process on the device the lease never recorded
+        s2_rec = code_of(
+            lambda: record(org_s, s2.lease_id, "s-stray", s2.fencing_epoch, s2_identity)
+        )
+        age_lease(s2.lease_id, 60)
+        host2 = ScriptedHost(
+            [s_dev1, s_dev2], [(s_dev2, stray.pid, stray_identity.leader_start_ticks)]
+        )
+        rc, found = sweep(host2)
+        wait_for(lambda: recorded.poll() is not None, 15)
+        check(
+            "S2",
+            f"sweep while another live process holds the device ({s2_rec}): the recorded trainer is "
+            f"killed, but the lease is NOT released while the device is in use; its record is "
+            f"RECONCILIATION_REQUIRED ({rc} {found.get(s2.lease_id)} {records(s2.lease_id)})",
+            s2_rec is None
+            and recorded.returncode == -signal.SIGTERM
+            and stray.poll() is None
+            and found.get(s2.lease_id) == "orphan_unresolved"
+            and lease_row(s2.lease_id)["state"] == "active"
+            and records(s2.lease_id)[-1:] == ["RECONCILIATION_REQUIRED"],
+        )
+        stray.kill()
+        stray.wait(15)
+        rc, found = sweep(host2)
+        check(
+            "S3",
+            f"...once that process is gone, the next sweep releases it ({rc} {found.get(s2.lease_id)} "
+            f"{records(s2.lease_id)})",
+            found.get(s2.lease_id) == "unbeaten_cleared"
+            and lease_row(s2.lease_id)["state"] == "released"
+            and records(s2.lease_id)[-1:] == ["CLEARED"],
+        )
+    finally:
+        for proc in s_children:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(10)
+
     # ============================== R: the certifier's repro ==============================
     scratch = Path(tempfile.mkdtemp(prefix="ftf0802f1-"))
     worker_script = scratch / "f1_worker.py"
@@ -1089,7 +1344,9 @@ def main() -> None:
         )[0]["expires_at"]
 
     def busy_code(org: uuid.UUID, dev: str, holder: str) -> tuple[str | None, Any]:
-        store = SqlLeaseStore(factory, org, request_id="req-f1-r")
+        store = SqlLeaseStore(
+            factory, org, request_id="req-f1-r", first_beat_seconds=R_SETTINGS.expiry_seconds
+        )
         got: list[Any] = []
         code = code_of(lambda: got.append(acquire(store, holder, dev)))
         return code, (got[0] if got else None)
@@ -1377,6 +1634,20 @@ def main() -> None:
         "R-end",
         "no process this proof started is left alive",
         not any(alive(pid, ticks) for pid, ticks in tracked),
+    )
+
+    # ============================== W7: migrated rows get the safest window ==============================
+    done = p2._alembic(["downgrade", PARENT], migration_url)
+    up = p2._alembic(["upgrade", "head"], migration_url)
+    windows = env.rows(
+        f"SELECT count(*) AS n, count(*) FILTER (WHERE first_beat_seconds <> 1800) AS other "
+        f"FROM {LEASES}"
+    )[0]
+    check(
+        "W7",
+        f"a lease row from before 0058 (round trip through {PARENT}) gets the maximum window, "
+        f"1800 ({windows})",
+        done.returncode == 0 and up.returncode == 0 and windows["n"] > 0 and windows["other"] == 0,
     )
     _finish()
 

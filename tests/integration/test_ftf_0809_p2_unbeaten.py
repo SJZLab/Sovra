@@ -215,6 +215,14 @@ def main() -> None:
         and bool(env.rows("SELECT 1 FROM pg_constraint WHERE conname = :c", c=m57.KIND)),
     )
 
+    # The code under test is head's: 0058 (FTF-0802-F1) keeps 0057's claim rules but judges a
+    # never-beaten lease by its OWN first-beat window (stored at acquire) plus one interval of
+    # grace. The migration checks above and below stay pinned to 0057 by name.
+    done = p2._alembic(["upgrade", "head"], migration_url)
+    check(
+        f"alembic upgrade head for the behaviour proofs\n{done.stderr[-800:]}", done.returncode == 0
+    )
+
     suffix = uuid.uuid4().hex[:8]
     with Session(owner) as session:
         orgs = [
@@ -224,8 +232,13 @@ def main() -> None:
         session.add_all(orgs)
         session.commit()
         org_a, org_b = orgs[0].id, orgs[1].id
-    leases_a = SqlLeaseStore(factory, org_a, request_id="req-0809p2")
-    leases_b = SqlLeaseStore(factory, org_b, request_id="req-0809p2-b")
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production.
+    leases_a = SqlLeaseStore(
+        factory, org_a, request_id="req-0809p2", first_beat_seconds=FAST.expiry_seconds
+    )
+    leases_b = SqlLeaseStore(
+        factory, org_b, request_id="req-0809p2-b", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(n: int) -> Any:
         return lp.InventoryDevice(
@@ -431,7 +444,9 @@ def main() -> None:
     age(racer_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     raw_beat(beat_tx, racer_lease, org_a)  # inside the window, not committed yet
-    time.sleep(3)  # the window closes while the beat is in flight
+    # The window closes while the beat is in flight, and (FTF-0802-F1) the claim's grace of one
+    # interval passes too.
+    time.sleep(3 + FAST.interval_seconds)
     result: list[Any] = []
 
     def claim_racer() -> None:
@@ -468,7 +483,7 @@ def main() -> None:
     age(claim_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     beat_tx.execute(text("SELECT now()"))  # its transaction time is now inside the window
-    time.sleep(3)
+    time.sleep(3 + FAST.interval_seconds)  # past the window and (FTF-0802-F1) its grace
     claim_tx = app_session(org_a)
     ucs.claim_unbeaten(
         claim_tx,
@@ -676,6 +691,11 @@ def main() -> None:
     )
 
     # --- downgrade: refused while a claim row exists, then exact ---
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"back to {REVISION} by name for the downgrade proofs\n{done.stderr[-800:]}",
+        done.returncode == 0,
+    )
     down = p2._alembic(["downgrade", BASE], migration_url)
     check(
         "downgrade to 0056 is REFUSED while a claim row exists",

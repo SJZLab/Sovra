@@ -9948,12 +9948,17 @@ FTF-0802:
     killed and verified gone on this host (LocalNvidiaProvider.terminate_now: every trainer group
     recorded in compute_lease_trainers killed by pid + start ticks and verified, this host's
     nvidia-smi listing the device with no compute process; otherwise BLOCKED and
-    RECONCILIATION_REQUIRED with the charge open) -- for reap-expired, terminate-verified, reconcile
-    and terminate alike; every trainer runs under a parent-death guard and starts only after its
-    identity is recorded; the worker's deadline is one interval before the expiry and the reaper's
-    claim one interval after it (migration 0058); a hung beat cannot hold the trainer past the
-    deadline; the fencing epoch comes only from the sequence and a release is bound to holder and
-    epoch. Proven by tests/tasks/test_ftf_0802_f1.py and tests/integration/test_ftf_0802_f1_real.py.
+    RECONCILIATION_REQUIRED with the charge open) -- for all four callers of local termination:
+    reap-expired, terminate-verified, reconcile and FTF-0809-P2's device-lease sweep (never-beaten
+    leases); every trainer runs under a parent-death guard and starts only after its identity is
+    recorded, never under a lease already claimed for reaping; the worker's deadline is one
+    interval before the expiry and the reaper's claim one interval after it (migration 0058); each
+    lease has ONE first-beat window, fixed at acquire (compute_device_leases.first_beat_seconds,
+    the acquiring worker's expiry; 1800 for older rows), by which both its first beat and a
+    never-beaten claim are judged, so a claimant configured shorter cannot claim a starting lease;
+    a hung beat cannot hold the trainer past the deadline; the fencing epoch comes only from the
+    sequence and a release is bound to holder and epoch. Proven by tests/tasks/test_ftf_0802_f1.py
+    and tests/integration/test_ftf_0802_f1_real.py.
   proof_state: L1-PROVEN
   proving_symbol: record_heartbeat
   proving_test: tests/tasks/test_ftf_0802.py
