@@ -114,6 +114,20 @@ export async function keyboardProblems(
       const native = el.matches("button, a[href], input, textarea, select");
       return native || el.tabIndex >= 0;
     });
+    // A radio group is ONE Tab stop in a browser (the checked radio, else the first); the other
+    // members are reached with the arrow keys. Same rule as ftf_h010_p6_browser.spec.ts.
+    const seen = new Set<string>();
+    const stops = list.filter((el) => {
+      if (!(el instanceof HTMLInputElement) || el.type !== "radio" || !el.name) return true;
+      const group = list.filter(
+        (o) => o instanceof HTMLInputElement && o.type === "radio" && o.name === el.name,
+      );
+      const rep = group.find((o) => (o as HTMLInputElement).checked) ?? group[0];
+      if (el !== rep || seen.has(el.name)) return false;
+      seen.add(el.name);
+      return true;
+    });
+    list.splice(0, list.length, ...stops);
     (window as unknown as { __tabList: HTMLElement[] }).__tabList = list;
     return list.length;
   });

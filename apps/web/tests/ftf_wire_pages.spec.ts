@@ -134,6 +134,28 @@ const CASES: Case[] = [
     ],
   },
   {
+    // FTF-0520-P1: the dataset report reads the dataset, quality and mapping on mount; lineage,
+    // split and review scans follow only once the dataset itself has answered.
+    slug: "dataset-report",
+    title: "Dataset report",
+    params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
+    mount: () => screen.getByTestId("dataset-report"),
+    urls: (v) => [
+      `${proj(v)}/datasets/${v.datasetId}`,
+      `${proj(v)}/datasets/${v.datasetId}/quality-report`,
+      `${proj(v)}/datasets/${v.datasetId}/mappings?limit=200`,
+    ],
+  },
+  {
+    // FTF-0520-P2: the review screen looks for the dataset's queue and reads the caller's own role
+    // (FTF-0520-P2a, render-only) on mount.
+    slug: "dataset-review",
+    title: "Dataset review (Argilla)",
+    params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
+    mount: () => screen.getByTestId("dataset-review"),
+    urls: (v) => [`${proj(v)}/reviews?limit=200`, `${proj(v)}/my-role`],
+  },
+  {
     // FTF-H011-P4: the mapping wizard lists the dataset's saved versions on mount.
     slug: "dataset-mapping",
     title: "Dataset preview, field mapping and approval",

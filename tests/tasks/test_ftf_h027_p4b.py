@@ -60,6 +60,10 @@ from app.services.storage_semantics_client import (  # noqa: E402
 )
 
 FAILURES: list[str] = []
+# `scripts/mutation_gate.py` edits the real modules in place and re-runs this file once per
+# mutant; the self-injected faults below would race that and only repeat its work, so they
+# step aside there (the FTF-0616-F1 / FTF-0617 precedent).
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 
 
 def check(cid: str, description: str, condition: bool) -> None:
@@ -394,6 +398,17 @@ def test_guarded() -> None:
             "the caller's own H006 policy still shapes the URL",
             type(e) is OutboundPolicyError and len(STATE_A.requests) == before + 1,
         )
+        https_listed = ConnectionPolicy(
+            name="t",
+            allowed_ports=frozenset({PORT_A}),
+            explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+        )
+        e = _err(lambda: guarded_fetch_in_boundary(url, https_listed, surface="registry"))
+        check(
+            "FTF-H027-P4B-G",
+            "the URL shape alone (scheme) is enough for a refusal, with the address allowed",
+            type(e) is OutboundPolicyError and len(STATE_A.requests) == before + 1,
+        )
         STATE_A.mode = "truncate"
         try:
             e = _err(lambda: guarded_fetch_in_boundary(url, policy, surface="registry"))
@@ -674,7 +689,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "oidc",
         "identity opener ignores the boundary",
-        r'    if "SOVRA_PRIVATE_BOUNDARY" not in os\.environ:',
+        r"    if _BOUNDARY_MODULE not in sys\.modules and "
+        r'"SOVRA_PRIVATE_BOUNDARY" not in os\.environ:',
         "    if True:",
     ),
     (
@@ -702,7 +718,7 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "probe",
         "probe ignores the boundary",
-        r"    if _BOUNDARY_ENV_VAR not in os\.environ:",
+        r"    if _BOUNDARY_MODULE not in sys\.modules and _BOUNDARY_ENV_VAR not in os\.environ:",
         "    if True:",
     ),
     (
@@ -722,7 +738,7 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "client",
         "plain path accepts a truncated stream",
-        r"        if declared is not None and received != int\(declared\):",
+        r"        if declared is not None and received != declared:",
         "        if False:",
     ),
     (
@@ -783,7 +799,7 @@ def main() -> int:
     test_dataset_source()
     test_plain_truncation()
     test_report()
-    if os.environ.get("FTFH027P4B_SUITE_FAULT") != "1" and not FAILURES:
+    if os.environ.get("FTFH027P4B_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:
         print("\n".join(FAILURES))
