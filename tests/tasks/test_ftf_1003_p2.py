@@ -2193,7 +2193,7 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
     case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
     with mock.patch.object(vc, "process_start_time", unreadable):
         result = case.start(key="identity-unreadable")
-    left = vc.group_members(seen[0], None) if seen else ["no launch"]
+    left = vc.group_members(seen[0], None) if seen else [-1]
     check(
         f"identity unreadable at launch: the whole group is gone before the lease is released ({result.status} {result.code} left={left})",
         (result.status, result.code) == ("FAILED", "engine_exited")
