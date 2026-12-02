@@ -923,9 +923,11 @@
       "blockers": []
     },
     "FTF-0520": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "3ccd556bb67e9432b5508767f019d29a97a7056b"
+      ],
       "independent_review": null,
       "blockers": []
     },
