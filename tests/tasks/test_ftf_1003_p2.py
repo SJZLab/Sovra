@@ -993,6 +993,11 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
     check("happy: /health/ready 200", get_status(f"{base_url}/health/ready") == 200)
     check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
+    for path in ("/HEALTH/LIVE", "/health/ready/", "/health/live ", "/Health/Ready"):
+        check(
+            f"happy: {path!r} is not a health path",
+            get_status(f"{base_url}{path.replace(' ', '%20')}") == 404,
+        )
     live, ready = case.controller.health()
     check("happy: health() live and ready", live and ready)
     status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
@@ -1352,6 +1357,16 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
         "stop with another deployment's run file: engine_state_unknown",
         case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
     )
+    run_file.write_text(json.dumps({"deployment_id": row.id.upper(), "lease_id": t803.LEASE_A}))
+    check(
+        "stop with an upper-cased deployment id in the run file: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
+    run_file.write_text(json.dumps({"deployment_id": row.id, "lease_id": t803.LEASE_A.upper()}))
+    check(
+        "stop with an upper-cased lease id in the run file: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
     run_file.write_text(json.dumps({"deployment_id": row.id, "lease_id": "other"}))
     check(
         "stop with another lease's run file: engine_state_unknown",
@@ -1595,7 +1610,10 @@ def probe_suite() -> None:
         ),
     ):
         got = vc.HttpEngineProbe(fake({**good, **change}, [])).probe("127.0.0.1:1", "m", "k")
-        check(f"probe {label}: {code} (got {got.code})", got == vc.ProbeResult(False, code))
+        check(
+            f"probe {label}: {code} (got {got.code})",
+            got == vc.ProbeResult(False, code, unsafe=code == "authentication_not_enforced"),
+        )
     # the real HTTP helper: no proxy, bounded, errors as status codes
     check(
         "http: refused connection is 0",
@@ -1635,6 +1653,17 @@ def probe_suite() -> None:
     check("json helper", vc._json(b"{") is None and vc._json(b"[1]") == [1])
     check("address v4", vc._address("10.0.0.1", 80) == "10.0.0.1:80")
     check("address v6", vc._address("::1", 80) == "[::1]:80")
+    check("address v4-mapped v6", vc._address("::ffff:10.0.0.1", 80) == "[::ffff:10.0.0.1]:80")
+    for status, ok in (
+        ("STARTED", True),
+        ("TERMINATED", True),
+        ("FAILED", False),
+        ("BLOCKED", False),
+        ("REFUSED", False),
+        ("started", False),
+        (" STARTED", False),
+    ):
+        check(f"outcome {status!r} ok is {ok}", vc.ServingOutcome(status).ok is ok)
     check("process start time of a missing pid", vc.process_start_time(2**22 + 1) is None)
     check("process start time of self", isinstance(vc.process_start_time(os.getpid()), int))
     check(

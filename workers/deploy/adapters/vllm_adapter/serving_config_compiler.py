@@ -251,6 +251,7 @@ class PinnedParserResult:
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _SECRET_REF_MAX: Final = 256
+_DOT_SEGMENT: Final = re.compile(r"(?:^|/)\.{0,2}(?:/|$)")  # an empty, `.` or `..` path segment
 
 
 def _is_secret_reference(reference: object) -> bool:
@@ -260,10 +261,7 @@ def _is_secret_reference(reference: object) -> bool:
         parsed = parse_secret_ref(reference)
     except SecretRefFormatError:
         return False
-    segments = parsed.path.split("/")
-    return len(str(reference)) <= _SECRET_REF_MAX and all(
-        s not in {"", ".", ".."} for s in segments
-    )
+    return len(str(reference)) <= _SECRET_REF_MAX and _DOT_SEGMENT.search(parsed.path) is None
 
 
 _SAFE_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,4095}")

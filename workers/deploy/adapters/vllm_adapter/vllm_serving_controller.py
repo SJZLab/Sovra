@@ -52,6 +52,7 @@ the engine's state cannot be known and the answer is `engine_state_unknown` (blo
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -184,6 +185,7 @@ class LeaseProvider(Protocol):
 class ProbeResult:
     ready: bool
     code: str
+    unsafe: bool = False  # the engine answers without authentication: stop it
 
 
 class EngineProbe(Protocol):
@@ -252,11 +254,22 @@ def _bounded(env: Mapping[str, str], name: str, default: float, low: float, high
     return value
 
 
+def _is_v6(host: str) -> bool:
+    return ipaddress.ip_address(host).version == 6
+
+
 def _address(host: str, port: int) -> str:
-    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return f"[{host}]:{port}" if _is_v6(host) else f"{host}:{port}"
 
 
 # -- results -------------------------------------------------------------------------------------
+
+_OK_STATUS: Final[Mapping[str, bool]] = {"STARTED": True, "TERMINATED": True}
+_CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
+# recorded states a status answer reports as recorded (the controller is gone by design)
+_RECORDED_FINAL: Final[Mapping[str, bool]] = {"terminated": True, "failed": True}
+# a refusal state of the compiler -> (outcome status, blocked_external)
+_REFUSAL: Final[Mapping[str, tuple[str, bool]]] = {"blocked": ("BLOCKED", True)}
 
 
 @dataclass(frozen=True)
@@ -280,7 +293,7 @@ class ServingOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status in {"STARTED", "TERMINATED"}
+        return _OK_STATUS.get(self.status, False)
 
 
 @dataclass(frozen=True)
@@ -378,8 +391,9 @@ class HttpEngineProbe:
             return ProbeResult(False, "engine_health_unavailable")
         status, _ = self._http("GET", f"{base}/v1/models")
         if status != 401:
-            return ProbeResult(False, "authentication_not_enforced" if status == 200 else
-                               "engine_api_unavailable")  # fmt: skip
+            if status == 200:
+                return ProbeResult(False, "authentication_not_enforced", unsafe=True)
+            return ProbeResult(False, "engine_api_unavailable")  # fmt: skip
         auth = {"Authorization": f"Bearer {api_key}"}
         status, body = self._http("GET", f"{base}/v1/models", headers=auth)
         models = _json(body) if status == 200 else None
@@ -455,6 +469,8 @@ class _Supervision:
     start_time: int
     lease_id: str
     last_ready_at: float | None = None
+    ready: bool = False
+    ever_ready: bool = False
     stop: threading.Event = field(default_factory=threading.Event)
 
 
@@ -511,11 +527,8 @@ class ServingController:
         try:
             self._validate(compiled)
         except VllmServingConfigError as exc:
-            return ServingOutcome(
-                "BLOCKED" if exc.state == "blocked" else "REFUSED",
-                exc.code,
-                blocked_external=exc.state == "blocked",
-            )
+            status, external = _REFUSAL.get(exc.state, ("REFUSED", False))
+            return ServingOutcome(status, exc.code, blocked_external=external)
         try:
             api_key = self._secrets.resolve(self._settings.api_key_secret_ref)
         except Exception:  # noqa: BLE001 -- every secret failure is the same typed block
@@ -671,16 +684,19 @@ class ServingController:
             if supervision.process.poll() is not None:
                 return self._terminate_and_close("engine_exited")
             result = self._probe.probe(supervision.row.endpoint, served, api_key)
-            state = supervision.row.state
-            if result.code == "authentication_not_enforced":
-                return self._terminate_and_close("authentication_not_enforced")
+            if result.unsafe:
+                return self._terminate_and_close(result.code)
             if result.ready:
                 supervision.last_ready_at = self._clock()
-                if state != "ready":
+                if not supervision.ready:
                     self._transition("ready")
-            elif state == "ready":
+                supervision.ready = supervision.ever_ready = True
+            elif supervision.ready:
                 self._transition("unknown")
-            elif state == "starting" and self._clock() - started > self._settings.startup_timeout_s:
+                supervision.ready = False
+            elif not supervision.ever_ready and (
+                self._clock() - started > self._settings.startup_timeout_s
+            ):
                 return self._terminate_and_close("startup_timeout")
             supervision.stop.wait(self._settings.probe_interval_s)
         return self._terminate_and_close(None)
@@ -720,7 +736,7 @@ class ServingController:
     def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
         """The engine is verifiably gone (or never started): release the lease, close the record.
         A failure is recorded first, so the record keeps why it ended."""
-        if failure_code is not None and row.state != "failed":
+        if failure_code is not None and row.failure_code is None:
             row = self._move(row, "failed", failure_code)
         released = self._provider.terminate_now(lease_id)
         if not isinstance(released, TerminationResult):
@@ -741,7 +757,7 @@ class ServingController:
         fresh = supervision.last_ready_at is not None and (
             self._clock() - supervision.last_ready_at <= 2 * self._settings.probe_interval_s
         )
-        return live, live and fresh and supervision.row.state == "ready"
+        return live, live and fresh and supervision.ready
 
     def _serve_health(self) -> ThreadingHTTPServer:
         controller = self
@@ -767,7 +783,7 @@ class ServingController:
                 return
 
         host = self._settings.bind_host
-        server_class = _V6Server if ":" in host else ThreadingHTTPServer
+        server_class = _V6Server if _is_v6(host) else ThreadingHTTPServer
         server = server_class((host, self._settings.health_port), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -784,7 +800,7 @@ class ServingController:
             row = self._store.get(project_id, deployment_id)
         except ServingDeploymentError as exc:
             return ServingOutcome("REFUSED", exc.code)
-        if row.state in {"terminated", "failed"}:
+        if _RECORDED_FINAL.get(row.state, False):
             return ServingStatus(row, row.state, "recorded")
         ready, _ = _http("GET", f"http://{row.health_endpoint}/health/ready")
         live, _ = _http("GET", f"http://{row.health_endpoint}/health/live")
@@ -819,14 +835,14 @@ class ServingController:
             row = self._store.get(project_id, deployment_id)
         except ServingDeploymentError as exc:
             return ServingOutcome("REFUSED", exc.code)
-        if row.state == "terminated":
+        if _CLOSED.get(row.state, False):
             return ServingOutcome("TERMINATED", row.failure_code, row)
         _, run_file = self._run_paths(row.id)
         try:
             record = json.loads(run_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
-        if record.get("deployment_id") != row.id or record.get("lease_id") != row.provider_ref:
+        if (record.get("deployment_id"), record.get("lease_id")) != (row.id, row.provider_ref):
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
         controller_pid = record.get("controller_pid")
         controller_start = record.get("controller_start_time")
@@ -835,7 +851,7 @@ class ServingController:
             deadline = self._clock() + wait_s
             while self._clock() < deadline:
                 current = self._store.get(project_id, deployment_id)
-                if current.state == "terminated":
+                if _CLOSED.get(current.state, False):
                     return ServingOutcome("TERMINATED", current.failure_code, current)
                 self._sleep(0.5)
             return ServingOutcome(
@@ -846,6 +862,4 @@ class ServingController:
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
         if not self._stop_engine(engine_pid, engine_start):
             return ServingOutcome("BLOCKED", "termination_unverified", row)
-        return self._close(
-            row, row.provider_ref, None if row.state == "failed" else "controller_lost"
-        )
+        return self._close(row, row.provider_ref, "controller_lost")
