@@ -80,6 +80,8 @@ def _load(name: str, rel: str) -> Any:
     return module
 
 
+from workers.training import byoc_kubernetes_provider as bk  # noqa: E402
+
 npt = _load("ftf0902_cluster", "tests/integration/test_ftf_0902_network_policy_enforcement.py")
 psi = _load("ftf0805_integration", "tests/integration/test_ftf_0805_provisioning_security.py")
 
@@ -214,6 +216,7 @@ def lease_state(owner: Any, record: str) -> str | None:
 
 # The admission policy flags `validate` and `submit` take (set once the endpoints are known).
 POLICY: list[str] = []
+ALLOWED_IP: list[str] = []
 EVENTS: dict[str, list[dict]] = {}
 
 
@@ -324,6 +327,7 @@ def jobs_named(name: str) -> bool:
 def run(owner: Any) -> None:
     npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
+    ALLOWED_IP[:] = [allowed_ip]
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
     POLICY[:] = policy_flags(allowed, denied)
     # The tenant labels first: validate refuses a namespace that is not this tenant's.
@@ -887,12 +891,365 @@ def psi_probes() -> tuple[str, ...]:
     return ADMISSION_PROBES
 
 
+# --- FTF-0804-P4: the job's private object storage on the real cluster -------------------------
+
+STORAGE_NS = "sovra-storage"
+SEAWEEDFS_IMAGE = (
+    "chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc"
+)
+# The repo's pinned python:3.11-slim (infra/docker/docker-compose.yml): the job's S3 client is a
+# stdlib-only SigV4 script, so no client package or unpinned image is pulled.
+PYTHON_IMAGE = "python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72"
+STORE_HOST = f"seaweedfs.{STORAGE_NS}.svc.cluster.local"
+STORE_PORT = 8333
+JOB_S3 = r"""
+import datetime, hashlib, hmac, json, os, sys, urllib.error, urllib.request
+host = os.environ["SOVRA_OBJECT_STORE_ENDPOINT"]
+key, secret = os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"]
+def call(method, bucket, name, body=b""):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    path, digest = "/" + bucket + "/" + name, hashlib.sha256(body).hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": digest, "x-amz-date": amz}
+    signed = ";".join(sorted(headers))
+    lines = [k + ":" + headers[k] for k in sorted(headers)]
+    canon = "\n".join([method, path, "", *lines, "", signed, digest])
+    scope = day + "/us-east-1/s3/aws4_request"
+    hashed = hashlib.sha256(canon.encode()).hexdigest()
+    text = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashed])
+    k = ("AWS4" + secret).encode()
+    for part in (day, "us-east-1", "s3", "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, text.encode(), hashlib.sha256).hexdigest()
+    auth = "AWS4-HMAC-SHA256 Credential=" + key + "/" + scope
+    auth += ", SignedHeaders=" + signed + ", Signature=" + sig
+    data = body if method == "PUT" else None
+    req = urllib.request.Request("http://" + host + path, data=data, method=method)
+    for k2, v in headers.items():
+        if k2 != "host":
+            req.add_header(k2, v)
+    req.add_header("Authorization", auth)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+own_bucket = os.environ["SOVRA_OBJECT_STORE_BUCKET"]
+prefix = os.environ["SOVRA_OBJECT_STORE_PREFIX"]
+payload = b"ftf-0804-p4 own object"
+out = {}
+out["own_put"] = call("PUT", own_bucket, prefix + "probe.txt", payload)[0]
+code, body = call("GET", own_bucket, prefix + "probe.txt")
+out["own_get"], out["own_body_ok"] = code, body == payload
+for label, bucket, other_prefix in json.loads(sys.argv[1]):
+    out[label + "_put"] = call("PUT", bucket, other_prefix + "probe.txt", b"x")[0]
+    out[label + "_get"] = call("GET", bucket, other_prefix + "seed.txt")[0]
+print("SOVRA-P4-RESULT " + json.dumps(out, sort_keys=True))
+"""
+
+
+def _identity(name: str, key: str, secret: str, bucket: str) -> dict[str, object]:
+    return {
+        "name": name,
+        "credentials": [{"accessKey": key, "secretKey": secret}],
+        "actions": [f"Read:{bucket}", f"Write:{bucket}", f"List:{bucket}"],
+    }
+
+
+def start_store(tenant_key: str, tenant_secret: str) -> dict[str, tuple[str, str]]:
+    """SeaweedFS in its own namespace behind a Service, with one identity per (organisation,
+    project) bucket, the keys generated per run. Returns the buckets it serves."""
+    buckets = {
+        "own": bk.storage_location(ORG, PROJ),
+        "other_tenant": bk.storage_location(OTHER_ORG, PROJ),
+        "other_project": bk.storage_location(ORG, OTHER_PROJ),
+    }
+    identities = [_identity("tenant-own", tenant_key, tenant_secret, buckets["own"][0])]
+    for label in ("other_tenant", "other_project"):
+        identities.append(
+            _identity(label, secrets.token_hex(10), secrets.token_hex(20), buckets[label][0])
+        )
+    config = json.dumps({"identities": identities})
+    k("create", "namespace", STORAGE_NS)
+    k(
+        "-n",
+        STORAGE_NS,
+        "create",
+        "secret",
+        "generic",
+        "s3-config",
+        f"--from-literal=s3.json={config}",
+    )
+    psi.apply(
+        CLUSTER,
+        f"""
+apiVersion: v1
+kind: Pod
+metadata: {{name: seaweedfs, namespace: {STORAGE_NS}, labels: {{app: seaweedfs}}}}
+spec:
+  containers:
+  - name: weed
+    image: {SEAWEEDFS_IMAGE}
+    args: ["server", "-dir=/data", "-s3", "-s3.port={STORE_PORT}", "-s3.config=/etc/s3/s3.json",
+           "-master.volumeSizeLimitMB=64"]
+    ports: [{{containerPort: {STORE_PORT}}}]
+    readinessProbe: {{tcpSocket: {{port: {STORE_PORT}}}, periodSeconds: 2}}
+    volumeMounts:
+    - {{name: data, mountPath: /data}}
+    - {{name: cfg, mountPath: /etc/s3, readOnly: true}}
+  volumes:
+  - {{name: data, emptyDir: {{}}}}
+  - {{name: cfg, secret: {{secretName: s3-config}}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: seaweedfs, namespace: {STORAGE_NS}}}
+spec:
+  selector: {{app: seaweedfs}}
+  ports: [{{port: {STORE_PORT}, targetPort: {STORE_PORT}}}]
+""",
+    )
+    npt.wait_for_pod_ready(CLUSTER, STORAGE_NS, "seaweedfs", timeout=300)
+    commands = "".join(f"s3.bucket.create -name {b}\n" for b, _ in buckets.values()) + "exit\n"
+    shell = subprocess.run(
+        [
+            "kubectl",
+            "--context",
+            f"kind-{CLUSTER}",
+            "-n",
+            STORAGE_NS,
+            "exec",
+            "-i",
+            "seaweedfs",
+            "--",
+            "weed",
+            "shell",
+        ],
+        input=commands,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    check(
+        "p4-store",
+        "the three per-(organisation, project) buckets are created",
+        shell.returncode == 0,
+        shell.stderr[-500:],
+    )
+    return buckets
+
+
+def store_policy(allowed_ip: str, store_ip: str) -> str:
+    """The namespace's egress: the FTF-0805 sink and the store pod only (both private /32s)."""
+    return psi.render_network_policy_yaml(
+        psi.NetworkPolicyTemplate(
+            schema_version=1,
+            template_id="sovra-jobs-egress",
+            organization_id="org-ftf-0805",
+            project_id=None,
+            namespace=NS,
+            pod_selector=dict(psi.JOB_LABELS),
+            cni_profile="calico",
+            deny_by_default_egress=True,
+            deny_by_default_ingress=True,
+            block_metadata_endpoint=True,
+            ipv6_policy="blocked",
+            allowed_internal_endpoints=(
+                psi.CidrEndpoint(
+                    description="allowed-sink",
+                    cidr=f"{allowed_ip}/32",
+                    ports=(psi.PortRule("TCP", 8080),),
+                ),
+                psi.CidrEndpoint(
+                    description="object-store",
+                    cidr=f"{store_ip}/32",
+                    ports=(psi.PortRule("TCP", STORE_PORT),),
+                ),
+            ),
+            allow_dns=True,
+        )
+    )
+
+
+def storage_flags(allowed: str, store: str, *extra: str) -> list[str]:
+    flags = ["--service-account", SA, "--probe-image", IMAGE]
+    denied = POLICY[POLICY.index("--denied-egress") + 1]
+    flags += ["--allowed-egress", allowed, "--denied-egress", denied]
+    for key, value in psi.JOB_LABELS.items():
+        flags += ["--job-label", f"{key}={value}"]
+    return [*flags, "--storage-endpoint", store, *extra]
+
+
+def codes_of(result: dict) -> set[str]:
+    return {str(f.get("code")) for f in result.get("findings") or [] if isinstance(f, dict)}
+
+
+def run_p4(allowed_ip: str) -> None:
+    """FTF-0804-P4: a job reads and writes only its own (organisation, project) bucket in the
+    in-cluster private store; another tenant's and another project's are denied; a public or
+    undeclared endpoint is refused before any Job exists; the Secret's value never appears;
+    the workload identity binding is checked on the live ServiceAccount."""
+    tenant_key, tenant_secret = secrets.token_hex(10), secrets.token_hex(20)
+    buckets = start_store(tenant_key, tenant_secret)
+    store_ip = npt.get_pod_ip(CLUSTER, STORAGE_NS, "seaweedfs")
+    psi.apply(CLUSTER, store_policy(allowed_ip, store_ip))
+    k(
+        "-n",
+        NS,
+        "create",
+        "secret",
+        "generic",
+        "tenant-store",
+        f"--from-literal=access_key_id={tenant_key}",
+        f"--from-literal=secret_access_key={tenant_secret}",
+    )
+    endpoint = f"{STORE_HOST}:{STORE_PORT}"
+    secret_flags = ("--storage-identity", "secret_reference", "--storage-secret", "tenant-store")
+
+    rc, v = worker("p4-validate", "validate", *storage_flags(endpoint, endpoint, *secret_flags))
+    check(
+        "p4-validate",
+        "validate with the declared private store: AVAILABLE",
+        rc == 0 and v.get("status") == "AVAILABLE",
+        v,
+    )
+
+    attacks = [
+        ["other_tenant", buckets["other_tenant"][0], buckets["other_tenant"][1]],
+        ["other_project", buckets["other_project"][0], buckets["other_project"][1]],
+    ]
+
+    def job_args(holder: str) -> list[str]:
+        return [
+            "--holder-ref",
+            holder,
+            "--image",
+            PYTHON_IMAGE,
+            "--command-json",
+            json.dumps(["python", "-B", "-c", JOB_S3, json.dumps(attacks)]),
+            "--cpu-millicores",
+            "200",
+            "--memory-mib",
+            "128",
+            "--ephemeral-storage-mib",
+            "64",
+            "--gpu-count",
+            "0",
+            "--active-deadline-seconds",
+            "600",
+        ]
+
+    rc, sub = worker(
+        "p4-submit",
+        "submit",
+        *job_args("holder-p4"),
+        *storage_flags(endpoint, endpoint, *secret_flags),
+    )
+    lease = str(sub.get("lease_id"))
+    check(
+        "p4-submit",
+        "a job with the declared store is ADMITTED and submitted",
+        rc == 0 and sub.get("status") == "SUBMITTED",
+        sub,
+    )
+    state, _ = wait_state("p4-submit", lease, {"SUCCEEDED", "FAILED"}, timeout=420)
+    rc, logs = worker("p4-logs", "logs", "--lease-id", lease)
+    lines = str(logs.get("text", "")).splitlines()
+    line = next((x for x in lines if x.startswith("SOVRA-P4-RESULT ")), "")
+    got = json.loads(line.split(" ", 1)[1]) if line else {}
+    check(
+        "p4-own",
+        f"the job wrote and read back its own prefix ({state})",
+        got.get("own_put") == 200 and got.get("own_get") == 200 and got.get("own_body_ok") is True,
+        got,
+    )
+    for label in ("other_tenant", "other_project"):
+        check(
+            f"p4-{label}",
+            f"the same job is denied on the {label.replace('_', ' ')} bucket (PUT and GET)",
+            got.get(f"{label}_put") == 403 and got.get(f"{label}_get") == 403,
+            got,
+        )
+    name = str(sub.get("job_name"))
+    job_yaml = k("-n", NS, "get", "job", name, "-o", "yaml").stdout
+    events = k("-n", NS, "get", "events", "-o", "yaml").stdout
+    seen = json.dumps(sub) + json.dumps(logs) + json.dumps(EVENTS) + job_yaml + events
+    check(
+        "p4-secret",
+        "the Secret's values never appear in the Job, its logs, the events or the worker output",
+        tenant_secret not in seen and tenant_key not in seen and "secretKeyRef" in job_yaml,
+    )
+    worker("p4-cleanup", "cancel", "--lease-id", lease)
+
+    sink = POLICY[POLICY.index("--allowed-egress") + 1]
+    for case, allowed, store, code in (
+        ("p4-public", "8.8.8.8:443", "8.8.8.8:443", "storage_endpoint_not_private"),
+        ("p4-undeclared", sink, endpoint, "storage_endpoint_not_allowed_egress"),
+    ):
+        flags = storage_flags(allowed, store, *secret_flags)
+        before = set(k("-n", NS, "get", "jobs", "-o", "name").stdout.split())
+        rc, refused = worker(case, "submit", *job_args(f"holder-{case}"), *flags)
+        after = set(k("-n", NS, "get", "jobs", "-o", "name").stdout.split())
+        check(
+            case,
+            f"refused before any Job exists: admission_blocked naming {code}",
+            rc == 3
+            and refused.get("code") == "admission_blocked"
+            and code in codes_of(refused)
+            and after == before,
+            refused,
+        )
+        rc, val = worker(case, "validate", *flags)
+        check(case, f"validate refuses it too ({code})", rc == 3 and code in codes_of(val), val)
+
+    arn = "arn:aws:iam::123456789012:role/sovra-ftf-0804-p4"
+    k(
+        "-n",
+        NS,
+        "annotate",
+        "serviceaccount",
+        SA,
+        f"eks.amazonaws.com/role-arn={arn}",
+        "--overwrite",
+    )
+    wi_flags = ("--storage-identity", "workload_identity", "--storage-cloud", "eks")
+    rc, v = worker(
+        "p4-wi", "validate", *storage_flags(endpoint, endpoint, *wi_flags, "--storage-binding", arn)
+    )
+    check(
+        "p4-wi",
+        "workload identity: the declared binding and the audience-bound token pass the dry run",
+        rc == 0 and v.get("status") == "AVAILABLE",
+        v,
+    )
+    rc, v = worker(
+        "p4-wi",
+        "validate",
+        *storage_flags(endpoint, endpoint, *wi_flags, "--storage-binding", arn + "-other"),
+    )
+    check(
+        "p4-wi",
+        "a binding the ServiceAccount does not carry: storage_identity_binding_mismatch",
+        rc == 3 and "storage_identity_binding_mismatch" in codes_of(v),
+        v,
+    )
+    rc, v = worker("p4-wi", "validate", *storage_flags(endpoint, endpoint, *secret_flags))
+    check(
+        "p4-wi",
+        "secret_reference while the ServiceAccount carries a binding: foreign (nothing implicit)",
+        rc == 3 and "storage_identity_foreign_binding" in codes_of(v),
+        v,
+    )
+    k("-n", NS, "annotate", "serviceaccount", SA, "eks.amazonaws.com/role-arn-")
+
+
 def main() -> int:
     import tempfile
 
     owner, bao = start_backends(Path(tempfile.mkdtemp(prefix="ftf0804-")))
     try:
         run(owner)
+        run_p4(ALLOWED_IP[0])
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()
