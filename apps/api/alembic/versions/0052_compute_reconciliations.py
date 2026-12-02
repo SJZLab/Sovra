@@ -20,7 +20,7 @@ and ending `CLEARED` (verified gone) or `RECONCILIATION_REQUIRED` (pending charg
   UPDATE on the mutable columns only; there is no DELETE grant.
 - ENABLE + FORCE row-level security with the `tenant_isolation` policy every prior migration uses.
 
-Revision ID: 0054_compute_reconciliations
+Revision ID: 0052_compute_reconciliations
 Revises: 0051_byoc_job_leases
 Create Date: 2026-12-02
 """
@@ -32,7 +32,7 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0054_compute_reconciliations"
+revision = "0052_compute_reconciliations"
 down_revision = "0051_byoc_job_leases"
 branch_labels = None
 depends_on = None

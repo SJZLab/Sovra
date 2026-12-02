@@ -509,7 +509,7 @@ controls:
     implementation:
       - apps/api/app/compute/reconciliation_store.py::insert_record
       - apps/api/app/compute/reconciliation_store.py::update_record
-      - apps/api/alembic/versions/0054_compute_reconciliations.py::upgrade
+      - apps/api/alembic/versions/0052_compute_reconciliations.py::upgrade
       - workers/training/reconciliation_binding.py::SqlReconciliationStore
       - workers/training/verified_termination.py::terminate_and_verify
     tests:

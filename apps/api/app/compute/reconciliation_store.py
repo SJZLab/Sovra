@@ -11,7 +11,7 @@ read the same (`None`).
   the race on `uq_compute_reconciliation_records_key` is `record_conflict`, never a second row.
 - `update_record`: ONE conditional UPDATE that matches only the key at exactly the generation the
   caller last saw, and sets the generation to that plus one. A stale writer matches nothing and is
-  `record_conflict`; the trigger in migration 0054 refuses any other generation, any change to a
+  `record_conflict`; the trigger in migration 0052 refuses any other generation, any change to a
   CLEARED record and any change to an identity column.
 
 Every refusal is a `ReconciliationRecordError` whose text is its stable code only. A database
@@ -113,7 +113,7 @@ class RecordValues:
 
 
 class ComputeReconciliationRecord(Base):
-    """One reconciliation record (`0054_compute_reconciliations.py`)."""
+    """One reconciliation record (`0052_compute_reconciliations.py`)."""
 
     __tablename__ = "compute_reconciliation_records"
     __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012

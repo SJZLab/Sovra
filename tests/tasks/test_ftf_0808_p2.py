@@ -4,7 +4,7 @@
 """FTF-0808-P2 task proof (no network, no cluster, no GPU): the durable reconciliation record and
 the live callers that make FTF-0808's verified termination real.
 
-A  migration 0054: the reviewed SQL, upgrade and downgrade, pinned exactly (Law 18: ENABLE + FORCE
+A  migration 0052: the reviewed SQL, upgrade and downgrade, pinned exactly (Law 18: ENABLE + FORCE
    row-level security, the tenant policy, column-scoped grants, no DELETE, the fenced trigger);
 B  `app.compute.reconciliation_store` on a real SQLite database (errors reported as psycopg would):
    insert, the key race, the fenced conditional update, every refusal;
@@ -88,7 +88,7 @@ EXPECTED_UP = [
     "ALTER TABLE compute_reconciliation_records ENABLE ROW LEVEL SECURITY;",
     "ALTER TABLE compute_reconciliation_records FORCE ROW LEVEL SECURITY;",
     "CREATE POLICY tenant_isolation ON compute_reconciliation_records FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
-    "UPDATE alembic_version SET version_num='0054_compute_reconciliations' WHERE alembic_version.version_num = '0051_byoc_job_leases';",
+    "UPDATE alembic_version SET version_num='0052_compute_reconciliations' WHERE alembic_version.version_num = '0051_byoc_job_leases';",
 ]
 EXPECTED_DOWN = [
     "ALTER TABLE compute_reconciliation_records NO FORCE ROW LEVEL SECURITY;",
@@ -99,7 +99,7 @@ EXPECTED_DOWN = [
     "DROP FUNCTION IF EXISTS compute_reconciliation_records_fenced();",
     "DROP INDEX ix_compute_reconciliation_records_organization_id;",
     "DROP TABLE compute_reconciliation_records;",
-    "UPDATE alembic_version SET version_num='0051_byoc_job_leases' WHERE alembic_version.version_num = '0054_compute_reconciliations';",
+    "UPDATE alembic_version SET version_num='0051_byoc_job_leases' WHERE alembic_version.version_num = '0052_compute_reconciliations';",
 ]
 
 
@@ -286,8 +286,8 @@ def rendered(action: str, revisions: str) -> list[str]:
 
 
 def section_a() -> None:
-    up = rendered("upgrade", "0051_byoc_job_leases:0054_compute_reconciliations")
-    down = rendered("downgrade", "0054_compute_reconciliations:0051_byoc_job_leases")
+    up = rendered("upgrade", "0051_byoc_job_leases:0052_compute_reconciliations")
+    down = rendered("downgrade", "0052_compute_reconciliations:0051_byoc_job_leases")
     check("A1", "the upgrade is exactly the reviewed SQL", up == EXPECTED_UP)
     check("A2", "the downgrade is exactly the reviewed SQL", down == EXPECTED_DOWN)
     joined = "\n".join(up)
@@ -317,17 +317,17 @@ def section_a() -> None:
     import importlib
 
     migration = (
-        importlib.import_module("alembic.versions.0054_compute_reconciliations") if False else None
+        importlib.import_module("alembic.versions.0052_compute_reconciliations") if False else None
     )
     del migration
-    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0054_compute_reconciliations.py"
+    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0052_compute_reconciliations.py"
     source = path.read_text(encoding="utf-8")
     check(
         "A6",
         "revision fits alembic_version (32) and the store's code set is the table's",
-        len("0054_compute_reconciliations") <= 32
+        len("0052_compute_reconciliations") <= 32
         and all(f"'{c}'" in joined for c in rs.LAST_CODES)
-        and 'revision = "0054_compute_reconciliations"' in source,
+        and 'revision = "0052_compute_reconciliations"' in source,
     )
 
 

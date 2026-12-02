@@ -2,9 +2,9 @@
 # mypy: disable-error-code="arg-type,attr-defined,return-value,assignment,method-assign,misc,func-returns-value,union-attr,index,no-untyped-def,var-annotated,call-arg"
 # ruff: noqa: E501
 """FTF-0808-P2 real proof: the durable termination reconciliation record on a live PostgreSQL 16
-(migration 0054_compute_reconciliations) and the real verified-termination CLI over it.
+(migration 0052_compute_reconciliations) and the real verified-termination CLI over it.
 
-- migrations: upgrade head, downgrade by name to 0051, upgrade head; exactly one head with 0054 on
+- migrations: upgrade head, downgrade by name to 0051, upgrade head; exactly one head with 0052 on
   its chain;
 - catalog (Law 18): row-level security ENABLED + FORCED with one `tenant_isolation` policy;
   sovra_app has SELECT and INSERT, column UPDATE on the mutable columns only, no DELETE/TRUNCATE;
@@ -74,7 +74,7 @@ from app.auth.organization_workspace_schema import Organization  # noqa: E402
 from app.compute import reconciliation_store as rs  # noqa: E402
 
 CID = "FTF-0808-P2"
-REVISION = "0054_compute_reconciliations"
+REVISION = "0052_compute_reconciliations"
 PARENT = "0051_byoc_job_leases"
 TABLE = "compute_reconciliation_records"
 LOCAL = scope_digest("local_nvidia")

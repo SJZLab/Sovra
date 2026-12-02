@@ -1,5 +1,5 @@
 """Binds FTF-0808's `ReconciliationStore` port to the durable tenant-scoped store (FTF-0808-P2;
-`app.compute.reconciliation_store`, migration 0054).
+`app.compute.reconciliation_store`, migration 0052).
 
 One `SqlReconciliationStore` serves one organization and one activity run. Every call opens its
 own `tenant_scoped_session_for` unit of work, so row-level security decides what a key can see:

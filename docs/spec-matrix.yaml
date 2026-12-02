@@ -10006,7 +10006,7 @@ FTF-0808:
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
-    reconciliation-store and alert ports). P2 wires it: migration 0054_compute_reconciliations (RLS
+    reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
     ENABLE + FORCE, column grants without DELETE, a fenced trigger keeping CLEARED final),
     app/compute/reconciliation_store.py and workers/training/reconciliation_binding.py (generation-
     fenced writes, scope digest), the live callers `device-lease terminate-verified|reconcile` and
