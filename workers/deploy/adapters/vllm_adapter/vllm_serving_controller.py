@@ -480,9 +480,12 @@ def group_members(pgid: int, leader_start: int) -> list[int]:
         except (OSError, ValueError):
             continue  # gone while scanning
         fields = stat.rsplit(")", 1)[-1].split()
-        if len(fields) < 20 or fields[0] in {"Z", "X"}:
-            continue
-        if int(fields[2]) == pgid and int(fields[19]) >= leader_start:
+        try:
+            state, group, started = fields[0], int(fields[2]), int(fields[19])
+        except (IndexError, ValueError):
+            continue  # not a whole stat line
+        # a zombie or dead process is not running
+        if state not in {"Z", "X"} and group == pgid and started >= leader_start:
             members.append(int(entry.name))
     return members
 
