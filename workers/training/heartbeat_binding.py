@@ -54,7 +54,7 @@ class SqlHeartbeatStore:
     ) -> None:
         self._session_factory = session_factory
         self._context = TenantContext(organization_id=organization_id)
-        self._settings = settings
+        self.settings = settings
         self._server_key = server_key
         self._actor = DeviceLeaseActor(
             actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=request_id
@@ -86,10 +86,6 @@ class SqlHeartbeatStore:
             request_id=request_id,
         )
 
-    @property
-    def settings(self) -> HeartbeatSettings:
-        return self._settings
-
     def _run(self, work: Callable[[Session], object]) -> object:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
@@ -103,7 +99,7 @@ class SqlHeartbeatStore:
         key = self._server_key
         accepted = self._run(
             lambda s: record_heartbeat(
-                s, self._context, token, server_key=key, settings=self._settings, actor=self._actor
+                s, self._context, token, server_key=key, settings=self.settings, actor=self._actor
             )
         )
         assert isinstance(accepted, AcceptedHeartbeat)
@@ -121,7 +117,7 @@ class SqlHeartbeatStore:
 
     def unbeaten(self, provider: str) -> list[str]:
         found = self._run(
-            lambda s: unbeaten_leases(s, self._context, provider=provider, settings=self._settings)
+            lambda s: unbeaten_leases(s, self._context, provider=provider, settings=self.settings)
         )
         assert isinstance(found, list)
         return found

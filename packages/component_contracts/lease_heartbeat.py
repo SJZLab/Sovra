@@ -6,8 +6,8 @@ the lease heartbeat store verifies it), so the two can never drift on what "sign
 stdlib-only, like `job_identity.py` next to it.
 
 Signing. A beat is never signed with the server's identity key, only with a per-lease key derived
-from it (`derive_lease_key`: HMAC-SHA256 of the server key over a fixed label plus the organization, lease
-and fencing epoch), so a key leaked from one job signs nothing for another lease, another epoch or
+from it (`derive_lease_key`: HMAC-SHA256 of the server key over a fixed label plus the
+organization, lease and fencing epoch), so a key leaked from one job signs nothing for another lease, another epoch or
 another tenant. The message is HMAC-SHA256 over its canonical bytes under that key.
 `verify_heartbeat` re-derives the key from the server key and the message's own organization,
 lease and epoch, compares in constant time, and only then trusts any field. Any change to any
@@ -219,7 +219,8 @@ def _canonical(beat: LeaseHeartbeat) -> bytes:
 
 
 def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    # Unpadded: "=" only ever appears as trailing padding.
+    return base64.urlsafe_b64encode(raw).decode("ascii").replace("=", "")
 
 
 def _unb64(text: str) -> bytes:

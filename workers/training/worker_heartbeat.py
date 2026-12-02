@@ -184,10 +184,6 @@ class Heartbeater:
         # Holding the lease was confirmed when it was granted; the first miss counts from here.
         self._confirmed = monotonic()
 
-    @property
-    def interval_seconds(self) -> int:
-        return self._interval
-
     def due(self) -> bool:
         """True when the interval has passed since the last beat (or none was sent yet)."""
         return self._sent is None or self._monotonic() - self._sent >= self._interval
