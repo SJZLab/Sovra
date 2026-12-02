@@ -259,6 +259,8 @@ _DOT_SEGMENT: Final = re.compile(r"(?:^|/)\.{0,2}(?:/|$)")  # an empty, `.` or `
 def _is_secret_reference(reference: object) -> bool:
     """An `openbao://<mount>/<path>/<field>` reference (FTF-0202's own parser), bounded, with no
     empty, `.` or `..` path segment. The endpoint key itself never enters the compiled inputs."""
+    if type(reference) is str and _K8S_SECRET_REF.fullmatch(reference):
+        return True
     try:
         parsed = parse_secret_ref(reference)
     except SecretRefFormatError:
@@ -267,6 +269,12 @@ def _is_secret_reference(reference: object) -> bool:
 
 
 _SAFE_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,4095}")
+_SOURCE_URI = re.compile(r"[A-Za-z0-9._-][A-Za-z0-9._/-]{0,1023}")
+# FTF-1003-P4: the endpoint key of a BYOC deployment is a Kubernetes Secret in the deployment's
+# own namespace, injected by `secretKeyRef`: `kubernetes-secret://<secret name>/<key>`.
+_K8S_SECRET_REF = re.compile(
+    r"kubernetes-secret://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?/[-._a-zA-Z0-9]{1,253}"
+)
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _LORA_RANKS: Final = frozenset({8, 16, 32, 64, 128, 256})
 _UNSAFE_WEIGHT_SUFFIXES: Final = (".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")
@@ -686,6 +694,44 @@ def compile_serving_inputs(
     adapters: Sequence[ApprovedAdapterRef] = (),
 ) -> CompiledServingInputs:
     """Compiles one approved serving configuration into vLLM process inputs (see module doc)."""
+    config = _checked_config(request, declaration, artifact)
+    model_path = _verified_directory(artifact, declaration)
+    _check_model_directory(model_path)
+    resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
+    return _assemble(config, declaration, artifact, model_path, resolved_adapters)
+
+
+def plan_serving_inputs(
+    request: object, *, declaration: ServingDeclaration, artifact: VerifiedArtifactRef
+) -> CompiledServingInputs:
+    """FTF-1003-P4: for a controller that cannot read the artifact (it sits on a cluster volume):
+    every check that needs no file, and the exact identity -- `serving_config_sha256` -- that the
+    pod must reproduce with `compile_serving_inputs` after verifying the files itself. A pod
+    whose verified compile differs refuses to serve. No adapters (live adapter serving is
+    FTF-1004's)."""
+    config = _checked_config(request, declaration, artifact)
+    if config.get("adapters"):
+        raise _fail("adapter_not_approved", "adapters_not_planned_for_this_provider")
+    if artifact.approved_root not in declaration.approved_roots:
+        raise _fail("path_not_approved", "root_not_declared_for_serving")
+    if not _DIGEST.fullmatch(artifact.registry_weights_digest):
+        raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
+    source = artifact.source_uri
+    if not (
+        type(source) is str
+        and _SOURCE_URI.fullmatch(source)
+        and not {"", ".", ".."} & set(source.split("/"))
+    ):
+        raise _fail("path_not_approved", "artifact_path_refused")
+    model_path = artifact.approved_root / source
+    if not _SAFE_PATH.fullmatch(str(model_path)):
+        raise _fail("path_not_approved", "artifact_is_not_a_safe_directory")
+    return _assemble(config, declaration, artifact, model_path, ())
+
+
+def _checked_config(
+    request: object, declaration: ServingDeclaration, artifact: VerifiedArtifactRef
+) -> dict[str, Any]:
     config = _check_request(request)
     _check_values(config)
     if not (
@@ -693,10 +739,16 @@ def compile_serving_inputs(
     ):
         raise _fail("artifact_not_found", "artifact_not_found")
     _check_declaration(declaration, config)
-    model_path = _verified_directory(artifact, declaration)
-    _check_model_directory(model_path)
-    resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
+    return config
 
+
+def _assemble(
+    config: dict[str, Any],
+    declaration: ServingDeclaration,
+    artifact: VerifiedArtifactRef,
+    model_path: Path,
+    resolved_adapters: Sequence[tuple[str, Path, str]],
+) -> CompiledServingInputs:
     argv = [
         "--model", str(model_path),
         "--served-model-name", config["served_model_name"],
