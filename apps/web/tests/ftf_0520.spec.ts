@@ -627,3 +627,33 @@ test("identity: within one dataset, an older reply that settles after a reload n
   expect(screen.queryByTestId("dataset-error")).toBeNull();
   expect(screen.getByTestId("dataset-name").textContent).toBe("support-conversations");
 });
+
+test("MALFORMED-200: a non-JSON 200, a {} 200 and a list with a null item are each one announced error", async () => {
+  const base = fullRoutes();
+  install(base);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = String(url).slice(API.length);
+      if (path === URLS.dataset) return new Response("<html>gateway</html>", { status: 200 });
+      if (path === URLS.quality) return new Response("{}", { status: 200 });
+      if (path === URLS.queues)
+        return new Response(JSON.stringify({ items: [null], next_after: null }), { status: 200 });
+      const hit = base[path];
+      return new Response(JSON.stringify(hit ? hit[1] : { detail: "not_found" }), {
+        status: hit ? hit[0] : 404,
+      });
+    }),
+  );
+  mount("ar");
+  await settled();
+  for (const id of ["dataset-error", "quality-error", "review-error"]) {
+    const el = screen.getByTestId(id);
+    expect(el.getAttribute("role"), id).toBe("alert");
+    expect(el.textContent, id).not.toMatch(/[A-Za-z]{3,}/);
+    expect(screen.getByTestId(`${id}-recovery`).textContent, id).toBeTruthy();
+  }
+  expect(screen.queryByTestId("quality-none")).toBeNull();
+  expect(screen.queryByTestId("review-none")).toBeNull();
+  expect(screen.getByTestId("dataset-report")).toBeTruthy();
+});
