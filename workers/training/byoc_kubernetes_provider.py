@@ -151,6 +151,14 @@ _DECISIVE_CONDITIONS = (
     "FailureTarget",
     "SuccessCriteriaMet",
 )
+# Labels the Job controller adds to every Job's pod template, and the Job metadata field each
+# one must equal (Kubernetes >= 1.27 sets both the legacy and the batch.kubernetes.io forms).
+_CONTROLLER_LABELS = {
+    "controller-uid": "uid",
+    "batch.kubernetes.io/controller-uid": "uid",
+    "job-name": "name",
+    "batch.kubernetes.io/job-name": "name",
+}
 # The Pod-spec fields compared between the admitted (dry-run) Pod and the live Job's template.
 # Pod-only admission plugins (DefaultTolerationSeconds, Priority) add tolerations / priority to a
 # Pod but never to a template, so those are compared against what was sent instead.
@@ -818,7 +826,14 @@ class BYOCKubernetesProvider:
         drift = [f for f in _TEMPLATE_FIELDS if live.get(f) != pod_spec.get(f)]
         if live.get("tolerations") != sent_spec.get("tolerations"):
             drift.append("tolerations")
-        if live_meta.get("labels") != _dict(sent.get("metadata")).get("labels"):
+        job_meta = _dict(_dict(job).get("metadata"))
+        controller = {key: job_meta.get(value_key) for key, value_key in _CONTROLLER_LABELS.items()}
+        sent_labels = _dict(_dict(sent.get("metadata")).get("labels"))
+        live_labels = _dict(live_meta.get("labels"))
+        # The API server adds exactly its own selector labels (the Job's name and uid) to the
+        # template; anything else that differs from what was sent is drift.
+        expected = {**sent_labels, **{k: v for k, v in controller.items() if k in live_labels}}
+        if live_labels != expected:
             drift.append("labels")
         return drift
 

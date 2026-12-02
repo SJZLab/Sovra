@@ -186,9 +186,15 @@ class FakeK8s:
                     1, "", f'Error from server (AlreadyExists): jobs.batch "{name}" already exists'
                 )
             self.uid += 1
+            job["metadata"]["uid"] = f"job-uid-{self.uid}"
+            # Like the real API server: the Job controller's selector labels go on the template.
+            for key, field in bk._CONTROLLER_LABELS.items():
+                job["spec"]["template"]["metadata"]["labels"][key] = job["metadata"][field]
+            job["spec"]["selector"] = {
+                "matchLabels": {"batch.kubernetes.io/controller-uid": job["metadata"]["uid"]}
+            }
             if self.create_mutate is not None:
                 self.create_mutate(job)
-            job["metadata"]["uid"] = f"job-uid-{self.uid}"
             job["metadata"]["creationTimestamp"] = "2026-12-01T12:00:00Z"
             self.jobs[name] = job
             return R(
@@ -289,6 +295,10 @@ def add_pod(
             "status": {"phase": phase},
         }
     )
+
+
+def _without_controller(labels: dict) -> dict:
+    return {k: v for k, v in labels.items() if k not in bk._CONTROLLER_LABELS}
 
 
 def is_refused(result, code: str, op: str) -> bool:
@@ -529,8 +539,8 @@ def section_b() -> None:
     check("B5", "the Job's pod template spec IS the admitted pod spec", tmpl["spec"] == pod["spec"])
     check(
         "B6",
-        "the Job's template labels are the admitted pod labels",
-        tmpl["metadata"]["labels"] == pod["metadata"]["labels"],
+        "the Job's template labels are the admitted pod labels (plus only the controller's own)",
+        _without_controller(tmpl["metadata"]["labels"]) == pod["metadata"]["labels"],
     )
     labels = pod["metadata"]["labels"]
     check(
@@ -2350,7 +2360,7 @@ def section_q() -> None:
         dict(target.job_labels)
         == full
         == pod["metadata"]["labels"]
-        == k.jobs[lease.job_name]["spec"]["template"]["metadata"]["labels"],
+        == _without_controller(k.jobs[lease.job_name]["spec"]["template"]["metadata"]["labels"]),
     )
     fc = t0805.FakeCluster()
     k = FakeK8s()
@@ -2693,6 +2703,59 @@ def section_q() -> None:
             and not k.jobs
             and any("delete" in c[0] for c in k.calls),
         )
+    for tag, desc, mutate in (
+        (
+            "Q33b",
+            "a controller label with another job's uid",
+            lambda j: tmpl(j)["metadata"]["labels"].update(
+                {"batch.kubernetes.io/controller-uid": "someone-else"}
+            ),
+        ),
+        (
+            "Q33c",
+            "a controller job-name label naming another job",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"job-name": "other"}),
+        ),
+        (
+            "Q33d",
+            "an unknown extra template label",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"team": "x"}),
+        ),
+        (
+            "Q33e",
+            "a tenant label rewritten",
+            lambda j: tmpl(j)["metadata"]["labels"].update({bk.PROJECT_LABEL: OTHER_PROJ}),
+        ),
+    ):
+        k = FakeK8s()
+        k.create_mutate = mutate
+        r = provider(k).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> job_template_mutated (labels), Job deleted",
+            is_blocked(r, "job_template_mutated", "provision")
+            and "labels" in r.detail
+            and not k.jobs,
+        )
+    k = FakeK8s()
+    k.create_mutate = lambda j: [
+        tmpl(j)["metadata"]["labels"].pop(key) for key in bk._CONTROLLER_LABELS
+    ]
+    check(
+        "Q33f",
+        "an API server that adds no controller labels (older clusters) is not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease),
+    )
+    k = FakeK8s()
+    check(
+        "Q33g",
+        "the controller's own labels, with this Job's name and uid, are not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease)
+        and all(
+            key in next(iter(k.jobs.values()))["spec"]["template"]["metadata"]["labels"]
+            for key in bk._CONTROLLER_LABELS
+        ),
+    )
     k = FakeK8s()
     k.create_mutate = lambda j: tmpl(j)["spec"].update({"hostPID": True})
     k.delete_keeps = True
