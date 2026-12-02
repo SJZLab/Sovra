@@ -103,6 +103,13 @@ def _endpoints(boundary: PrivateBoundary, surface: str) -> tuple[CidrEndpoint, .
     return tuple(rendered)
 
 
+def _disjoint(first: Mapping[str, str], second: Mapping[str, str]) -> bool:
+    """True only when no pod can match both matchLabels selectors: they share a key with
+    different values. Selectors with no such key can both match a pod carrying the union
+    of their labels (identical, nested, or unrelated keys), so they are not disjoint."""
+    return any(key in second and second[key] != value for key, value in first.items())
+
+
 def _service_account(name: str, namespace: str, digest: str) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
@@ -128,13 +135,17 @@ def render_boundary_policies(
     workload that serves it. Raises `BoundaryPolicyError`; never renders a partial set."""
     if not workloads:
         raise BoundaryPolicyError("boundary_no_workloads", "no surface workload is named")
-    selectors = [tuple(sorted(dict(labels).items())) for labels in workloads.values()]
-    if len(set(selectors)) != len(selectors):
-        # NetworkPolicies are additive: one pod set selected for two surfaces would get the
-        # union of both allowlists, so a workload serves exactly one surface.
-        raise BoundaryPolicyError(
-            "boundary_workload_shared", "two surfaces name the same workload selector"
-        )
+    selectors = [dict(labels) for labels in workloads.values()]
+    for i, first in enumerate(selectors):
+        for second in selectors[i + 1 :]:
+            if not _disjoint(first, second):
+                # NetworkPolicies are additive: a pod both selectors match would get the
+                # union of both surfaces' allowlists, so every pair must be provably
+                # unable to select the same pod.
+                raise BoundaryPolicyError(
+                    "boundary_workload_shared",
+                    "two surfaces' workload selectors can select the same pod",
+                )
     objects: list[dict[str, Any]] = []
     for surface in sorted(workloads):
         if surface not in BOUNDARY_SURFACES:

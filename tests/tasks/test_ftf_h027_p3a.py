@@ -249,6 +249,37 @@ def test_refusals() -> None:
         _code(lambda: _render(_doc(), {"training": {"app": "w"}, "data": {"app": "w"}}))
         == "boundary_workload_shared",
     )
+    # FTF-H027-P3a round 2 (certifier finding SELECTOR-OVERLAP-UNION): NetworkPolicies are
+    # additive, so any pair a single pod can match is refused, not only identical ones.
+    for label, workloads in (
+        ("nested selectors", {"data": {"app": "x"}, "telemetry": {"app": "x", "tier": "t"}}),
+        ("unrelated keys", {"data": {"app": "x"}, "telemetry": {"tier": "t"}}),
+        ("nested, either order", {"data": {"app": "x", "tier": "t"}, "telemetry": {"app": "x"}}),
+        (
+            "only the first and last of three overlap (not neighbours)",
+            {"data": {"k": "1"}, "telemetry": {"k": "2"}, "training": {"k": "1", "x": "1"}},
+        ),
+    ):
+        check(
+            "FTF-H027-P3A-R",
+            f"overlapping workload selectors are refused: {label}",
+            _code(lambda w=workloads: _render(_doc(), w)) == "boundary_workload_shared",
+        )
+    check(
+        "FTF-H027-P3A-R",
+        "selectors that share a key with different values are disjoint and render",
+        _code(
+            lambda: _render(
+                _doc(),
+                {
+                    "data": {"app": "a", "tier": "t"},
+                    "telemetry": {"app": "b", "tier": "t"},
+                    "training": {"app": "c"},
+                },
+            )
+        )
+        is None,
+    )
     import dataclasses
     import ipaddress
 
@@ -338,9 +369,24 @@ FAULTS: list[tuple[str, str, str]] = [
     ("name not validated", r"    if _NAME_RE\.fullmatch\(name\) is None:\n", "    if False:\n"),
     ("empty workloads accepted", r"    if not workloads:\n", "    if False:\n"),
     (
-        "a shared workload selector accepted",
-        r"    if len\(set\(selectors\)\) != len\(selectors\):\n",
-        "    if False:\n",
+        "overlapping workload selectors accepted",
+        r"            if not _disjoint\(first, second\):\n",
+        "            if False:\n",
+    ),
+    (
+        "only identical selectors refused",
+        r"            if not _disjoint\(first, second\):\n",
+        "            if first == second:\n",
+    ),
+    (
+        "a shared key with equal values counted as disjoint",
+        r"second\[key\] != value",
+        "second[key] == value",
+    ),
+    (
+        "only neighbouring pairs compared",
+        r"        for second in selectors\[i \+ 1 :\]:\n",
+        "        for second in selectors[i + 1 : i + 2]:\n",
     ),
 ]
 
