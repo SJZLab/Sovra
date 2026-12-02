@@ -296,7 +296,7 @@ def build_project_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.post(_UI_STATE_PATH)
     async def ui_state(

@@ -61,13 +61,3 @@ entries:
     operator: M1
     line: 516
     reason: "Reason text only, as S07: the header-larger-than-file branch keeps the same error code and outcome under the mutant (40,000 fuzzed headers, 0 differences). Reviewed equivalent S08 (FTF-H010-P3a round-4 ruling; L2 2026-10-22, PR #839)."
-  - file: apps/api/app/projects/project_crud.py
-    function: _flush_or_name_conflict
-    operator: M9
-    line: 119
-    reason: "`_UNIQUE_NAME_CONSTRAINT` is the module constant 'uq_projects_workspace_id_name', already lowercase with no whitespace, so `.strip().lower()` on it is the identity (same class as the reviewed S05 entries). FTF-1504-F2, PR #1184; the comparison itself is pinned by tests/tasks/test_ftf_1504_f2.py (a padded/upper-case constraint name is NOT mapped)."
-  - file: apps/api/app/projects/project_routes.py
-    function: build_project_router.update
-    operator: M8
-    line: 299
-    reason: "`JSONResponse(body, status_code=200)`: 200 is JSONResponse's default status, so dropping the keyword returns the identical response. FTF-1504-F2, PR #1184 (the PATCH 200 is asserted by tests/integration/test_ftf_0401_project_schema_api.py)."

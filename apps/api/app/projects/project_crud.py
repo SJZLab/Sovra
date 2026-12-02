@@ -100,9 +100,6 @@ class ProjectNameConflictError(Exception):
     Deliberately not a `ValueError`: the route answers it as a typed 409, never a 400 or 500."""
 
 
-_UNIQUE_NAME_CONSTRAINT = "uq_projects_workspace_id_name"
-
-
 def _constraint_name(exc: IntegrityError) -> str | None:
     diag = getattr(exc.orig, "diag", None)
     name = getattr(diag, "constraint_name", None)
@@ -116,7 +113,7 @@ def _flush_or_name_conflict(session: Session) -> None:
         with session.begin_nested():
             session.flush()
     except IntegrityError as exc:
-        if _constraint_name(exc) == _UNIQUE_NAME_CONSTRAINT:
+        if _constraint_name(exc) == "uq_projects_workspace_id_name":
             raise ProjectNameConflictError(
                 "a project with this name already exists in this workspace"
             ) from None

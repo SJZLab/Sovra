@@ -48,7 +48,11 @@ sys.path.insert(0, str(API_ROOT))
 
 import uvicorn  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
-from sqlalchemy import create_engine, func, select  # noqa: E402
+from packages.litellm_client.v1_models_discovery import (  # noqa: E402
+    DiscoveryState,
+    ModelDiscoveryResult,
+)
+from sqlalchemy import create_engine, func, select, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
 import app.target_connectors.github_branch_ref_crud as branch_ref_crud  # noqa: E402
@@ -62,6 +66,9 @@ from app.auth.organization_workspace_schema import (  # noqa: E402
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
 from app.evaluation.evaluation_suite_routes import build_evaluation_suite_router  # noqa: E402
 from app.evaluation.evaluation_suite_schema import EvaluationSuite  # noqa: E402
+from app.litellm.model_catalog_mapping_routes import (  # noqa: E402
+    build_model_catalog_mapping_router,
+)
 from app.projects.project_routes import build_project_router  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 from app.target_connectors.agent_manifest_routes import build_agent_manifest_router  # noqa: E402
@@ -85,6 +92,8 @@ CID = "FTF-1504-F2"
 CONNECTIONS: dict[str, uuid.UUID] = {}
 #: Calls that reached the GitHub boundary (the counted stand-ins below), by route.
 GITHUB_CALLS = {"resolve-ref": 0, "source-snapshot": 0}
+#: Calls that reached the LiteLLM gateway discovery (the counted stand-in below).
+DISCOVERY_CALLS = [0]
 FAILURES: list[str] = []
 CHECKS = [0]
 
@@ -289,6 +298,31 @@ def main() -> None:
             session, org1.id, project_b.id, "b2", locked=True, version=2
         )
         snap_g, manifest_g = _seed_project_rows(session, org2.id, project_g.id, "g", locked=True)
+        gateways: dict[str, uuid.UUID] = {}
+        artifacts: dict[str, uuid.UUID] = {}
+        for label, org_id in (("org1", org1.id), ("org2", org2.id)):
+            gateways[label], artifacts[label] = uuid.uuid4(), uuid.uuid4()
+            session.execute(
+                text(
+                    "INSERT INTO litellm_connections (id, organization_id, name, base_url, "
+                    "secret_ref) VALUES (:id, :org, :name, 'https://litellm.invalid', "
+                    "'vault://sovra/f2')"
+                ),
+                {"id": gateways[label], "org": org_id, "name": f"gw-{label}"},
+            )
+            session.execute(
+                text(
+                    "INSERT INTO trainable_artifacts (id, organization_id, display_name, "
+                    "source_type, source_uri, model_family, base_model_revision, license_id) "
+                    "VALUES (:id, :org, :name, 'huggingface', :uri, 'llama', 'r1', 'apache-2.0')"
+                ),
+                {
+                    "id": artifacts[label],
+                    "org": org_id,
+                    "name": f"art-{label}",
+                    "uri": f"hf://{label}",
+                },
+            )
         session.commit()
         org1_id, org2_id, ws1_id = org1.id, org2.id, ws1.id
         pa, pb = project_a.id, project_b.id
@@ -311,6 +345,25 @@ def main() -> None:
 
     branch_ref_crud.resolve_ref_to_commit = resolve_stand_in
     source_snapshot_crud.capture_github_source_snapshot = capture_stand_in
+
+    def discovery_stand_in(**_kwargs: Any) -> ModelDiscoveryResult:
+        DISCOVERY_CALLS[0] += 1
+        return ModelDiscoveryResult(
+            state=DiscoveryState.TIMEOUT,
+            models=(),
+            model_count=None,
+            content_hash=None,
+            detail="stand-in: gateway timed out",
+            checked_at=datetime.now(UTC),
+        )
+
+    app_mapping = build_model_catalog_mapping_router(
+        session_factory,
+        principal_resolver=fixture.principal_resolver,
+        role_lookup=fixture.role_lookup,
+        secret_manager_config_factory=lambda: None,
+        discovery_function=discovery_stand_in,
+    )
     for build in (
         build_project_router,
         build_evaluation_suite_router,
@@ -325,6 +378,7 @@ def main() -> None:
                 role_lookup=fixture.role_lookup,
             )
         )
+    app.include_router(app_mapping)
 
     def counts() -> tuple[int, int, int, int]:
         with Session(owner_engine) as session:
@@ -436,6 +490,53 @@ def main() -> None:
                 f"{label}: the own reference reaches GitHub once and answers {expected} "
                 f"(got {status} {body[:100]!r}, {GITHUB_CALLS[boundary] - calls} calls)",
                 status == expected and GITHUB_CALLS[boundary] == calls + 1,
+            )
+
+        # The training-artifact mapping resolves its body artifact before the gateway discovery.
+        mapping_path = (
+            f"/api/v1/organizations/{org1_id}/connections/litellm/{gateways['org1']}"
+            "/models/gpt-f2/training-artifact"
+        )
+        before, calls = counts(), DISCOVERY_CALLS[0]
+        missing = _request(
+            url,
+            "POST",
+            mapping_path,
+            principal="org1",
+            payload={"trainable_artifact_id": str(uuid.uuid4())},
+        )
+        foreign_artifact = _request(
+            url,
+            "POST",
+            mapping_path,
+            principal="org1",
+            payload={"trainable_artifact_id": str(artifacts["org2"])},
+        )
+        check(
+            f"training-artifact: a never-issued artifact -> 404 not_found (got {missing[0]})",
+            missing[0] == 404 and json.loads(missing[1]) == {"detail": "not_found"},
+        )
+        check(
+            "training-artifact: another organization's artifact -> the same bytes "
+            f"(got {foreign_artifact[0]} {foreign_artifact[1][:80]!r})",
+            foreign_artifact == missing,
+        )
+        check(
+            f"training-artifact: no refused artifact reached the gateway "
+            f"({DISCOVERY_CALLS[0] - calls} discovery calls)",
+            DISCOVERY_CALLS[0] == calls,
+        )
+        check("training-artifact: nothing written for the refused artifacts", counts() == before)
+        for payload, label in (
+            ({"trainable_artifact_id": str(artifacts["org1"])}, "the own artifact"),
+            ({"trainable_artifact_id": None}, "an unmap (no artifact)"),
+        ):
+            calls = DISCOVERY_CALLS[0]
+            status, body = _request(url, "POST", mapping_path, principal="org1", payload=payload)
+            check(
+                f"training-artifact: {label} reaches the gateway once -> 503 gateway_unavailable "
+                f"(got {status} {body[:80]!r}, {DISCOVERY_CALLS[0] - calls} calls)",
+                status == 503 and DISCOVERY_CALLS[0] == calls + 1,
             )
 
         # An own reference whose GitHub call fails keeps its typed outcome and denial audit.
