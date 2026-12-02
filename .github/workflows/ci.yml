@@ -1977,6 +1977,43 @@ jobs:
       - name: Prove the BYOC Kubernetes provider submit/status/logs/cancel on a real cluster
         run: uv run python3 tests/integration/test_ftf_0804_byoc_kubernetes.py
 
+  cost-binding-integration:
+    # FTF-0807-P2: the actual-cost binding and the compute-cost worker entry on real Postgres 16 as
+    # sovra_app -- the three stores it reads (leases, reconciliation records, cost profiles) have RLS
+    # ENABLED + FORCED, own tenant resolves, another organisation answers exactly like a missing row
+    # (raw SQL under the other organisation and with no tenant context sees none of it), a
+    # RECONCILIATION_REQUIRED record is not a verified termination, the real CLI settles / stays
+    # PENDING / is BLOCKED correctly and writes nothing --
+    # tests/integration/test_ftf_0807_p2_cost_binding.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' cost-binding-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0807p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0807p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0807p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the actual-cost binding and the compute-cost entry against the live database
+        run: uv run python3 tests/integration/test_ftf_0807_p2_cost_binding.py
+
   cost-profile-integration:
     # FTF-1301: real Postgres CostProfile evidence. Two real organizations,
     # a real uvicorn server proving: role gating (organization_admin-only,
@@ -5773,6 +5810,7 @@ jobs:
       - critical-behavior-requirements-integration
       - budget-policy-integration
       - byoc-kubernetes-integration
+      - cost-binding-integration
       - cost-profile-integration
       - secret-manager-integration
       - tenant-isolation-suite-integration
