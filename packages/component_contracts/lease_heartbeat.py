@@ -7,8 +7,8 @@ stdlib-only, like `job_identity.py` next to it.
 
 Signing. A beat is never signed with the server's identity key, only with a per-lease key derived
 from it (`derive_lease_key`: HMAC-SHA256 of the server key over a fixed label plus the
-organization, lease and fencing epoch), so a key leaked from one job signs nothing for another lease, another epoch or
-another tenant. The message is HMAC-SHA256 over its canonical bytes under that key.
+organization, lease and fencing epoch), so a key leaked from one job signs nothing for another
+lease, another epoch or another tenant. The message is HMAC-SHA256 over its canonical bytes under that key.
 `verify_heartbeat` re-derives the key from the server key and the message's own organization,
 lease and epoch, compares in constant time, and only then trusts any field. Any change to any
 field, a key of another lease or epoch, or a splice of two tokens fails as `bad_signature`.
@@ -47,7 +47,9 @@ __all__ = [
 
 LAST_STATES: Final = frozenset({"starting", "running", "checkpointing", "finishing", "failed"})
 PROVIDERS: Final = frozenset({"local_nvidia", "byoc_kubernetes"})
-MAX_TOKEN_CHARS: Final = 4096
+# The longest well-formed token: every bounded field at its longest (128-character holder and
+# worker, 2**63-1 epoch and seq, "byoc_kubernetes", "checkpointing", microsecond timestamps).
+MAX_TOKEN_CHARS: Final = 990
 MAX_VALIDITY_SECONDS: Final = 1800
 MAX_INT64: Final = 2**63 - 1
 MIN_KEY_BYTES: Final = 32
