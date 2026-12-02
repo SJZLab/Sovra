@@ -2046,6 +2046,29 @@ def section_g() -> None:
                 and codes == ["invalid_request"] * 4
                 and jw.rows()[0]["scope_digest"] == right,
             )
+            # G24: find_job_lease, the shared answer to "does this Job's lease still hold".
+            found = dls.find_job_lease(jw.session, jw.ctx1, res)
+            check(
+                "G24",
+                "find_job_lease: this organization's lease of the Job; another organization and an "
+                "unknown Job read None",
+                found is not None
+                and (found.id, found.resource_id, found.scope_digest) == (got.lease.id, res, right)
+                and dls.find_job_lease(jw.session, jw.ctx2, res) is None
+                and dls.find_job_lease(jw.session, jw.ctx1, str(uuid.uuid4())) is None,
+            )
+            bad_ids = []
+            for bad in (None, 7, "", "x" * 129, "a b"):
+                try:
+                    dls.find_job_lease(jw.session, jw.ctx1, bad)
+                    bad_ids.append(None)
+                except dls.DeviceLeaseError as exc:
+                    bad_ids.append(exc.code)
+            check(
+                "G25",
+                "find_job_lease: a malformed resource id is invalid_request, never a query",
+                bad_ids == ["invalid_request"] * 5,
+            )
     finally:
         for n, v in saved.items():
             setattr(worker, n, v)
