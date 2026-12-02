@@ -959,7 +959,13 @@ def live(secrets_env: dict[str, str]) -> None:
         [
             "sh",
             "-c",
-            'q(){ psql "$1" -w -Atc "select current_user" 2>&1 | tail -n 1; }; echo "own=$(q postgresql://mlflow:$MLFLOW_PW@postgres:5432/mlflow)"; echo "other=$(q postgresql://mlflow:$MLFLOW_PW@postgres:5432/argilla)"; echo "wrong=$(q postgresql://mlflow:wrong@postgres:5432/mlflow)"; echo "nopw=$(q postgresql://mlflow@postgres:5432/mlflow)"; echo "super=$(q postgresql://postgres:$SU_PW@postgres:5432/postgres)"',
+            # The password travels in PGPASSWORD, never in a connection URL.
+            'q(){ PGPASSWORD="$3" psql -h postgres -p 5432 -U "$1" -d "$2" -w -Atc "select current_user" 2>&1 | tail -n 1; }; '
+            'echo "own=$(q mlflow mlflow "$MLFLOW_PW")"; '
+            'echo "other=$(q mlflow argilla "$MLFLOW_PW")"; '
+            'echo "wrong=$(q mlflow mlflow wrong)"; '
+            'echo "nopw=$(q mlflow mlflow "")"; '
+            'echo "super=$(q postgres postgres "$SU_PW")"',
         ],
     )
     lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
