@@ -718,8 +718,11 @@ def check_static(t: Texts) -> list[str]:
     check(
         "S14",
         "VLLM_API_KEY=$(cat /run/secrets/sovra_vllm_api_key)\n" in v
-        and 'if [ -z "$VLLM_API_KEY" ]; then' in v
-        and "\nexport VLLM_API_KEY\n" in v
+        # An empty key must stop the start: vLLM installs no auth middleware for an empty
+        # VLLM_API_KEY (it would serve without authentication).
+        and 'if [ -z "$VLLM_API_KEY" ]; then\n\techo "secret sovra_vllm_api_key is empty" >&2\n\texit 1\nfi\nexport VLLM_API_KEY\n'
+        in v
+        and v.count("VLLM_API_KEY=") == 1
         and "unset" not in v
         and exec_lines == ['exec vllm serve "$SOVRA_VLLM_MODEL_PATH" --host 0.0.0.0 --port 8000'],
         "vLLM's API key is not exported from its secret, may be empty, or reaches the command line",
@@ -1256,6 +1259,16 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "--host 0.0.0.0 --port 8000",
             '--host 0.0.0.0 --port 8000 --api-key "$VLLM_API_KEY"',
         ),
+        "S14",
+    ),
+    (
+        "vLLM's empty-key refusal no longer stops the start",
+        _sub("vllm", "\texit 1\nfi\nexport VLLM_API_KEY", "\ttrue\nfi\nexport VLLM_API_KEY"),
+        "S14",
+    ),
+    (
+        "vLLM's key replaced by a constant before the export",
+        _sub("vllm", "fi\nexport VLLM_API_KEY\n", "fi\nVLLM_API_KEY=fixed\nexport VLLM_API_KEY\n"),
         "S14",
     ),
     (

@@ -345,7 +345,24 @@ def test_cors() -> None:
     try:
         from app.main import create_app
 
-        client = TestClient(create_app())
+        app = create_app()
+        # The installed configuration itself: exactly one CORS middleware, granting exactly the
+        # web front door's origin, no regex and no wildcard (a black-box probe cannot enumerate
+        # every extra origin a widened list would admit).
+        cors = [
+            m for m in app.user_middleware if getattr(m.cls, "__name__", "") == "CORSMiddleware"
+        ]
+        kwargs = dict(cors[0].kwargs) if len(cors) == 1 else {}
+        check(
+            "B5",
+            "the API installs exactly one CORS middleware whose only origin is the web front door's",
+            len(cors) == 1
+            and kwargs.get("allow_origins") == [WEB_ORIGIN]
+            and not kwargs.get("allow_origin_regex")
+            and kwargs.get("allow_credentials") is True,
+            [(getattr(m.cls, "__name__", m.cls), m.kwargs) for m in app.user_middleware],
+        )
+        client = TestClient(app)
         pre = {
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type",
