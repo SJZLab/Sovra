@@ -77,8 +77,14 @@ def _parser() -> argparse.ArgumentParser:
     groups = parser.add_subparsers(dest="group", required=True)
     serving = groups.add_parser("serving").add_subparsers(dest="command", required=True)
     start = serving.add_parser("start")
-    for command in ("status", "stop", "health"):
+    start.set_defaults(starting=True, act=None)
+    for command, act in (
+        ("status", ServingController.status),
+        ("stop", ServingController.stop),
+        ("health", ServingController.observe_health),
+    ):
         sub = serving.add_parser(command)
+        sub.set_defaults(starting=False, act=act)
         sub.add_argument("--organization-id", required=True)
         sub.add_argument("--project-id", required=True)
         sub.add_argument("--deployment-id", required=True)
@@ -142,7 +148,7 @@ def main(
             lease_store=lease_store,
         )
         serving: dict[str, object] = {}
-        if args.command == "start":
+        if args.starting:
             model_version_id = _uuid(args.model_version_id)
             loaded = json.loads(Path(args.config).read_text(encoding="utf-8"))
             if type(loaded) is not dict:
@@ -164,7 +170,7 @@ def main(
         **dict(controller_options or {}),
     )
     result: ServingOutcome | ServingStatus | ServingHealth
-    if args.command == "start":
+    if args.starting:
         previous = {}
         if threading.current_thread() is threading.main_thread():
             previous = {
@@ -181,12 +187,8 @@ def main(
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-    elif args.command == "status":
-        result = controller.status(project_id, deployment_id)
-    elif args.command == "stop":
-        result = controller.stop(project_id, deployment_id)
     else:
-        result = controller.observe_health(project_id, deployment_id)
+        result = args.act(controller, project_id, deployment_id)
     _print(result.to_dict())
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED

@@ -1730,23 +1730,6 @@ def cli_suite() -> None:
     check("usage: no arguments", cli.main([], {}) == cli.EXIT_USAGE)
     check("usage: unknown command", cli.main(["serving", "restart"], {}) == cli.EXIT_USAGE)
     check(
-        "usage: non-canonical uuid",
-        cli.main(
-            [
-                "serving",
-                "status",
-                "--organization-id",
-                org.upper(),
-                "--project-id",
-                project,
-                "--deployment-id",
-                other,
-            ],
-            {},
-        )
-        == cli.EXIT_USAGE,
-    )
-    check(
         "usage: missing settings",
         cli.main(
             [
@@ -1813,6 +1796,47 @@ def cli_suite() -> None:
                 "--config",
                 str(config),
             ]
+            for index in (3, 5, 7):
+                args = [
+                    "serving",
+                    "status",
+                    "--organization-id",
+                    org,
+                    "--project-id",
+                    project,
+                    "--deployment-id",
+                    other,
+                ]
+                args[index] = args[index].upper()
+                check(
+                    f"usage: non-canonical uuid at {args[index - 1]}",
+                    cli.main(args, env, **parts) == cli.EXIT_USAGE,
+                )
+            upper_version = [*start]
+            upper_version[7] = upper_version[7].upper()
+            upper_version[9] = "Bad"  # were the id accepted, the controller would refuse (exit 3)
+            check(
+                "usage: non-canonical model version id",
+                cli.main(upper_version, env, **parts) == cli.EXIT_USAGE,
+            )
+            check(
+                "canonical ids reach the controller",
+                cli.main(
+                    [
+                        "serving",
+                        "status",
+                        "--organization-id",
+                        org,
+                        "--project-id",
+                        project,
+                        "--deployment-id",
+                        other,
+                    ],
+                    env,
+                    **parts,
+                )
+                == cli.EXIT_BLOCKED,
+            )
             bad = fx.base / "bad.json"
             bad.write_text("[1]")
             check(
