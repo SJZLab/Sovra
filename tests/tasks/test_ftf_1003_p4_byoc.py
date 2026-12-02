@@ -932,6 +932,35 @@ def cli_suite(factory: Any) -> None:
         training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved
 
 
+def gpu_tolerations(factory: Any) -> None:
+    """On a tainted GPU pool the pod carries tolerations; they are signed with the template, so the
+    Job verifies and serves, and a Job whose tolerations then differ does not."""
+    import dataclasses
+
+    k = ServingK8s()
+    k.nodes = [t804.node("1", name="gpu-1", taints=[t804.GPU_TAINT])]
+    k.daemonsets = [t804.plugin()]
+    settings = dataclasses.replace(SETTINGS, gpu_count=1)
+    w = World(factory, k=k, settings=settings)
+    w.ready_on_first_poll()
+    result = w.start(key="gpu-tolerated")
+    template = w.k.job()["spec"]["template"]["spec"] if w.k.jobs else {}
+    check(
+        f"gpu pool: the serving pod tolerates the node's taint, the Job verifies and is ready ({result.status} {template.get('tolerations')})",
+        result.status == "STARTED"
+        and bool(template.get("tolerations"))
+        and w.controller.status(p2.PROJECT, uuid.UUID(result.deployment.id)).observed_state
+        == "ready",
+    )
+    if result.status == "STARTED":
+        template["tolerations"] = [*template["tolerations"], {"operator": "Exists"}]
+        observed = w.controller.status(p2.PROJECT, uuid.UUID(result.deployment.id))
+        check(
+            f"gpu pool: a toleration added afterwards -> the Job does not verify ({observed.observation})",
+            observed.observation == "serving_job_missing",
+        )
+
+
 def withdrawal(factory: Any) -> None:
     """A delete that answers success but leaves a Service / policy in place is never verified."""
     for kind in ("service", "networkpolicy"):
@@ -1064,6 +1093,7 @@ def main() -> None:
         lifetimes(factory)
         plan_binding(factory)
         withdrawal(factory)
+        gpu_tolerations(factory)
         refusals(factory)
         cli_suite(factory)
     failures = FAILURES + p2.FAILURES
