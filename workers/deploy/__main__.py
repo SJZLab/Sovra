@@ -264,8 +264,9 @@ def main(
         args = _parser().parse_args(argv)
     except SystemExit:
         return EXIT_USAGE
-    if args.command == "pod":
-        return _serving_pod("".join(args.plan_part), environ)
+    plan_parts = vars(args).get("plan_part")  # only the `pod` subcommand has it
+    if plan_parts is not None:
+        return _serving_pod("".join(plan_parts), environ)
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
