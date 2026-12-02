@@ -85,6 +85,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-AUTH-01 OIDC login and session cookie | certified | live | `apps/api/app/auth/oidc_login.py` :: `build_oidc_login_router` |
 | C-AUTH-02 RBAC on every `/api/v1` route | certified | live | `apps/api/app/auth/rbac_middleware.py` :: `require_role` |
 | C-AUTH-03 Live session principal and membership | certified | live | `apps/api/app/auth/session_principal.py` :: `SessionPrincipalResolver` |
+| C-AUTH-04 Own-role read for rendering (`my-role`) | merged-unreviewed | live | `apps/api/app/auth/my_role_routes.py` :: `build_my_role_router` |
 | C-CSRF-01 CSRF origin and token check | certified | library-only | `apps/api/app/auth/csrf_protection.py` :: `require_csrf_protection` |
 | C-SEC-01 Connection secret references resolved from OpenBao | certified | live | `packages/litellm_client/secret_manager_integration.py` :: `resolve_secret_ref` |
 | C-LOG-01 Log redaction at ingress and sink | certified | live | `packages/security/log_redaction.py` :: `install_redaction` |
@@ -255,6 +256,20 @@ controls:
     entry: [apps/api/app/main.py]
     proof: Every /api/v1 route resolves the principal from the real session and membership table; resolver failure denies.
     limits: None beyond C-AUTH-01.
+  - id: C-AUTH-04
+    title: Own-role read for rendering (my-role)
+    areas: [rbac]
+    status: merged-unreviewed
+    tasks: [FTF-0520]
+    implementation:
+      - apps/api/app/auth/my_role_routes.py::build_my_role_router
+    tests:
+      - tests/tasks/test_ftf_0520_p2a.py
+      - tests/integration/test_ftf_0520_p2a_my_role.py
+    wiring: live
+    entry: [apps/api/app/main.py]
+    proof: GET .../projects/{project_id}/my-role returns only the session principal's own role from the same membership lookup every role guard uses; no membership, a foreign organization and a missing or foreign project are the same 404.
+    limits: It decides what a screen renders and authorizes nothing; every effect route keeps its own require_role check (C-AUTH-02).
   - id: C-CSRF-01
     title: CSRF origin and server-issued token check
     areas: [csrf]
