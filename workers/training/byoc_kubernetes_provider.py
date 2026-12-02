@@ -1214,10 +1214,9 @@ class BYOCKubernetesProvider:
         token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
         try:
             created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
-            if created.tzinfo is None or not isinstance(token, str):
-                return False
+            # A missing or non-string token, or a naive creation time, is refused by the verifier.
             identity = verify_worker_job_identity(
-                token, signing_key=cast(bytes, self._identity_key), now=created
+                cast(str, token), signing_key=cast(bytes, self._identity_key), now=created
             )
         except (ValueError, WorkerJobIdentityError):
             return False
@@ -1747,13 +1746,18 @@ class BYOCKubernetesProvider:
                 f"namespace {self._namespace} changed between the tenant check and the create",
             )
         held = self._acquire(request.holder_ref, lease_id)
-        if isinstance(held, KubernetesJobRefused) and held.code == "holder_conflict":
+        if (getattr(held, "status", None), getattr(held, "code", None)) == (
+            "REFUSED",
+            "holder_conflict",
+        ):
             # Another submission of this holder holds the lease: if its Job exists, replay it.
             try:
                 raced = self._get_json(("-n", self._namespace, "get", "job", name))
             except _ClusterUnreadable as exc:
                 return _blocked("provision", "cluster_unreachable", str(exc))
-            return held if raced is None else self._existing(raced, request, fingerprint)
+            if raced is None:
+                return cast(KubernetesJobRefused, held)
+            return self._existing(raced, request, fingerprint)
         if not isinstance(held, JobLeaseRow):
             return held
         annotations = cast(dict, cast(dict, job["metadata"])["annotations"])
@@ -1763,7 +1767,10 @@ class BYOCKubernetesProvider:
         created = self._create_leased(
             job, request, fingerprint, name, lease_id, pod, admitted, held
         )
-        if isinstance(created, KubernetesJobLease) and created.lease_id == lease_id:
+        if (getattr(created, "status", None), getattr(created, "lease_id", None)) == (
+            "SUBMITTED",
+            lease_id,
+        ):
             return created
         # No Job of this lease runs (refused, blocked, or another submission's Job): release.
         return self._release_after(created, held)
@@ -1837,7 +1844,7 @@ class BYOCKubernetesProvider:
         try:
             row, _ = store.acquire(holder_ref, lease_id)
         except LeaseStoreRefused as exc:
-            if exc.code == "holder_conflict":
+            if (exc.code,) == ("holder_conflict",):
                 detail = "the holder already holds an active lease on another job"
                 return _refused("provision", "holder_conflict", detail)
             return _blocked("provision", "lease_store_unavailable", f"lease refused: {exc.code}")
@@ -2017,7 +2024,7 @@ class BYOCKubernetesProvider:
         try:
             record_id = uuid.UUID(str(record))
             row = self._job_leases.get(record_id)
-            if row.resource_id != lease_id:
+            if (row.resource_id,) != (lease_id,):
                 return _blocked(
                     "terminate", "lease_store_unavailable", f"{gone} record is another job's"
                 )

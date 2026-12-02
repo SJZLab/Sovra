@@ -32,12 +32,14 @@ Run: `uv run python3 tests/tasks/test_ftf_0804.py`
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -5897,6 +5899,558 @@ def section_v() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# W/X/Y/Z P3c: the job lease store (real SQLite, FTF-0803-P2's harness), its binding, the
+# migration's reviewed SQL, and the worker's lease/identity factories
+# ------------------------------------------------------------------------------------------------
+
+
+def _load_0803_p2():
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    spec = importlib.util.spec_from_file_location(
+        "t0803p2", ROOT / "tests" / "tasks" / "test_ftf_0803_p2.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    with redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+@contextlib.contextmanager
+def job_world(t2):
+    """FTF-0803-P2's SQLite world plus the BYOC exclusivity index, reported as psycopg would."""
+    original = t2.pg_name
+
+    def pg_name(message):
+        if "compute_device_leases.resource_id" in message:
+            return "uq_compute_device_leases_active_resource"
+        return original(message)
+
+    t2.pg_name = pg_name
+    try:
+        with t2.sqlite_world() as w:
+            w.session.execute(
+                t2.text(
+                    "CREATE UNIQUE INDEX uq_compute_device_leases_active_resource ON compute_device_leases "
+                    "(organization_id, provider, resource_id) WHERE state = 'active' AND resource_id IS NOT NULL"
+                )
+            )
+            w.session.commit()
+            yield w
+    finally:
+        t2.pg_name = original
+
+
+def section_w() -> None:
+    t2 = _load_0803_p2()
+    store = t2.store
+    actor = store.DeviceLeaseActor("worker", "training-worker", "req-w")
+    res = str(uuid.uuid4())
+
+    def code(fn):
+        try:
+            fn()
+        except store.DeviceLeaseError as exc:
+            return exc.code
+        return None
+
+    with job_world(t2) as w:
+        got = store.acquire_job_lease(w.session, w.ctx1, actor, holder_ref="job-w", resource_id=res)
+        rows = w.rows()
+        check(
+            "W1",
+            "a job lease: one byoc_kubernetes row, the resource id, no device columns, a sequence epoch",
+            got.replayed is False
+            and len(rows) == 1
+            and (
+                rows[0]["provider"],
+                rows[0]["resource_id"],
+                rows[0]["holder_ref"],
+                rows[0]["state"],
+            )
+            == ("byoc_kubernetes", res, "job-w", "active")
+            and all(
+                rows[0][c] is None
+                for c in (
+                    "device_uuid",
+                    "device_index",
+                    "device_name",
+                    "device_memory_total_bytes",
+                    "min_vram_bytes",
+                )
+            )
+            and rows[0]["fencing_epoch"] == got.lease.fencing_epoch > 0
+            and rows[0]["created_by"] == "training-worker",
+        )
+        ev = w.audit.events
+        check(
+            "W2",
+            "one content-free audit event: compute_job_lease.acquire with provider and epoch only",
+            len(ev) == 1
+            and ev[0]["action"] == "compute_job_lease.acquire"
+            and ev[0]["details"]
+            == {"provider": "byoc_kubernetes", "fencing_epoch": got.lease.fencing_epoch}
+            and ev[0]["resource_id"] == str(got.lease.id)
+            and ev[0]["request_id"] == "req-w",
+        )
+        again = store.acquire_job_lease(
+            w.session, w.ctx1, actor, holder_ref="job-w", resource_id=res
+        )
+        check(
+            "W3",
+            "the same holder and Job replay: same row, no second row or audit",
+            again.replayed is True
+            and again.lease.id == got.lease.id
+            and len(w.rows()) == 1
+            and len(w.audit.events) == 1,
+        )
+        check(
+            "W4",
+            "the holder on another Job -> holder_conflict",
+            code(
+                lambda: store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="job-w", resource_id=str(uuid.uuid4())
+                )
+            )
+            == "holder_conflict",
+        )
+        check(
+            "W5",
+            "another holder on this Job -> holder_conflict (the resource index)",
+            code(
+                lambda: store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="job-w2", resource_id=res
+                )
+            )
+            == "holder_conflict",
+        )
+        w.session.rollback()
+        other = store.acquire_job_lease(
+            w.session, w.ctx2, actor, holder_ref="job-w", resource_id=res
+        )
+        check(
+            "W6",
+            "another organization leases the same id in its own scope",
+            other.replayed is False and other.lease.organization_id == t2.ORG2,
+        )
+        local = store.acquire_device_lease(
+            w.session, w.ctx1, actor, holder_ref="local-w", min_vram_bytes=1, candidates=t2.ONE
+        )
+        check(
+            "W7",
+            "a holder with a local device lease cannot take a job lease -> holder_conflict",
+            code(
+                lambda: store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="local-w", resource_id=str(uuid.uuid4())
+                )
+            )
+            == "holder_conflict",
+        )
+        check(
+            "W8",
+            "each provider's reads see only its own rows",
+            code(lambda: store.get_job_lease(w.session, w.ctx1, local.lease.id))
+            == "lease_not_found"
+            and code(lambda: store.get_device_lease(w.session, w.ctx1, got.lease.id))
+            == "lease_not_found"
+            and code(lambda: store.release_device_lease(w.session, w.ctx1, actor, got.lease.id))
+            == "lease_not_found"
+            and code(lambda: store.release_job_lease(w.session, w.ctx1, actor, local.lease.id))
+            == "lease_not_found"
+            and store.get_job_lease(w.session, w.ctx1, got.lease.id).id == got.lease.id
+            and code(lambda: store.get_job_lease(w.session, w.ctx2, got.lease.id))
+            == "lease_not_found",
+        )
+        before = len(w.audit.events)
+        released = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id)
+        again_rel = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id)
+        rel_ev = w.audit.events[before:]
+        check(
+            "W9",
+            "release is one-way with one compute_job_lease.release audit; a second release is a replay",
+            released.already_released is False
+            and again_rel.already_released is True
+            and released.lease.state == "released"
+            and [e["action"] for e in rel_ev] == ["compute_job_lease.release"]
+            and rel_ev[0]["details"]
+            == {"provider": "byoc_kubernetes", "fencing_epoch": got.lease.fencing_epoch},
+        )
+        before = len(w.audit.events)
+        store.release_device_lease(w.session, w.ctx1, actor, local.lease.id)
+        check(
+            "W10",
+            "a local release audits exactly as FTF-0803-P2 did (provider, device index, epoch)",
+            w.audit.events[before]["action"] == "compute_device_lease.release"
+            and w.audit.events[before]["details"]
+            == {
+                "provider": "local_nvidia",
+                "device_index": 0,
+                "fencing_epoch": local.lease.fencing_epoch,
+            },
+        )
+        for i, (holder, resource) in enumerate(
+            (
+                ("", res),
+                ("h h", res),
+                ("h\n", res),
+                ("h" * 129, res),
+                (5, res),
+                (None, res),
+                ("ok", ""),
+                ("ok", "r r"),
+                ("ok", "r" * 129),
+                ("ok", 7),
+                ("ok", None),
+                ("ok", "r\t"),
+            )
+        ):
+            n = len(w.rows())
+            check(
+                "W11",
+                f"a malformed holder or Job id is invalid_request and writes nothing ({i})",
+                code(
+                    lambda h=holder, r=resource: store.acquire_job_lease(
+                        w.session, w.ctx1, actor, holder_ref=h, resource_id=r
+                    )
+                )
+                == "invalid_request"
+                and len(w.rows()) == n,
+            )
+        check(
+            "W12",
+            "128-character holder and Job ids are accepted",
+            store.acquire_job_lease(
+                w.session, w.ctx1, actor, holder_ref="h" * 128, resource_id="r" * 128
+            ).replayed
+            is False,
+        )
+    with job_world(t2) as w:
+        # Races: the competitor commits between the store's read and its insert.
+        r1 = str(uuid.uuid4())
+        w.session.rivals.append(
+            lambda s: (
+                s.execute(
+                    t2.text(
+                        "INSERT INTO compute_device_leases (id, organization_id, provider, holder_ref, resource_id, state, created_by) VALUES (:i, :o, 'byoc_kubernetes', 'job-r', :r, 'active', 'rival')"
+                    ),
+                    {"i": uuid.uuid4().hex, "o": t2.ORG1.hex, "r": r1},
+                ),
+                s.commit(),
+            )
+        )
+        raced = store.acquire_job_lease(
+            w.session, w.ctx1, actor, holder_ref="job-r", resource_id=r1
+        )
+        check(
+            "W13",
+            "the same holder won the race for the same Job -> a replay",
+            raced.replayed is True and len(w.rows()) == 1,
+        )
+        r2 = str(uuid.uuid4())
+        w.session.rivals.append(
+            lambda s: (
+                s.execute(
+                    t2.text(
+                        "INSERT INTO compute_device_leases (id, organization_id, provider, holder_ref, resource_id, state, created_by) VALUES (:i, :o, 'byoc_kubernetes', 'job-r2', :r, 'active', 'rival')"
+                    ),
+                    {"i": uuid.uuid4().hex, "o": t2.ORG1.hex, "r": r2},
+                ),
+                s.commit(),
+            )
+        )
+        check(
+            "W14",
+            "another holder won the race for the Job -> holder_conflict",
+            code(
+                lambda: store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="job-r3", resource_id=r2
+                )
+            )
+            == "holder_conflict",
+        )
+        w.session.rollback()
+        r4 = str(uuid.uuid4())
+        w.session.rivals.append(
+            lambda s: (
+                s.execute(
+                    t2.text(
+                        "INSERT INTO compute_device_leases (id, organization_id, provider, holder_ref, resource_id, state, created_by) VALUES (:i, :o, 'byoc_kubernetes', 'job-r4', :r, 'active', 'rival')"
+                    ),
+                    {"i": uuid.uuid4().hex, "o": t2.ORG1.hex, "r": str(uuid.uuid4())},
+                ),
+                s.commit(),
+            )
+        )
+        check(
+            "W15",
+            "the holder won a race for another Job -> holder_conflict",
+            code(
+                lambda: store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="job-r4", resource_id=r4
+                )
+            )
+            == "holder_conflict",
+        )
+        w.session.rollback()
+        saved_flush = t2.PgLikeSession.flush
+
+        def unrelated(self, objects=None):
+            raise t2.IntegrityError("INSERT", {}, t2.PgOrig("ck_compute_device_leases_shape"))
+
+        t2.PgLikeSession.flush = unrelated
+        try:
+            try:
+                store.acquire_job_lease(
+                    w.session, w.ctx1, actor, holder_ref="job-u", resource_id=str(uuid.uuid4())
+                )
+                propagated = False
+            except t2.IntegrityError:
+                propagated = True
+        finally:
+            t2.PgLikeSession.flush = saved_flush
+        check("W16", "an unrelated integrity error propagates, never a refusal", propagated)
+
+
+def section_x() -> None:
+    t2 = _load_0803_p2()
+    binding, lp2 = t2.binding, t2.lp
+    with job_world(t2) as w:
+
+        @contextlib.contextmanager
+        def scoped(factory, ctx):
+            scoped.seen.append(ctx)
+            try:
+                yield w.session
+                w.session.commit()
+            except BaseException:
+                w.session.rollback()
+                raise
+
+        scoped.seen = []
+        saved = binding.tenant_scoped_session_for
+        binding.tenant_scoped_session_for = scoped
+        try:
+            sql = binding.SqlJobLeaseStore(lambda: w.session, t2.ORG1, request_id="req-x")
+            res = str(uuid.uuid4())
+            row, replayed = sql.acquire("holder-x", res)
+            stored = w.rows()[0]
+            check(
+                "X1",
+                "acquire returns a JobLeaseRow mirroring the stored row field for field",
+                row
+                == bk.JobLeaseRow(
+                    str(uuid.UUID(stored["id"])), "holder-x", res, "active", stored["fencing_epoch"]
+                )
+                and replayed is False
+                and scoped.seen[-1].organization_id == t2.ORG1
+                and w.audit.events[-1]["request_id"] == "req-x",
+            )
+            check("X2", "a replay through the binding", sql.acquire("holder-x", res) == (row, True))
+            check("X3", "get returns the same row", sql.get(uuid.UUID(row.lease_record_id)) == row)
+            rel, already = sql.release(uuid.UUID(row.lease_record_id))
+            check(
+                "X4",
+                "release returns the released row",
+                rel == dataclasses.replace(row, state="released") and already is False,
+            )
+            check(
+                "X5",
+                "a second release is a replay",
+                sql.release(uuid.UUID(row.lease_record_id))[1] is True,
+            )
+            for tag, fn, code_ in (
+                ("X6", lambda: sql.acquire("holder-x", "bad id"), "invalid_request"),
+                ("X7", lambda: sql.get(uuid.uuid4()), "lease_not_found"),
+                ("X8", lambda: sql.release(uuid.uuid4()), "lease_not_found"),
+            ):
+                try:
+                    fn()
+                    got = None
+                except lp2.LeaseStoreRefused as exc:
+                    got = exc.code
+                check(tag, f"a store refusal becomes LeaseStoreRefused({code_})", got == code_)
+            try:
+                binding.SqlJobLeaseStore.from_environment({}, t2.ORG1, request_id="r")
+                refused = False
+            except ValueError as exc:
+                refused = "SOVRA_DATABASE_URL" in str(exc)
+            check("X9", "from_environment refuses a missing database URL", refused)
+            built = binding.SqlJobLeaseStore.from_environment(
+                {"SOVRA_DATABASE_URL": "sqlite://"}, t2.ORG2, request_id="req-env"
+            )
+            check(
+                "X10",
+                "from_environment binds the organization and request id",
+                built._context.organization_id == t2.ORG2
+                and built._actor.request_id == "req-env"
+                and built._actor.actor_id == "training-worker",
+            )
+            try:
+                binding._present(None)
+                missing = False
+            except TypeError:
+                missing = True
+            check(
+                "X11",
+                "a local row missing a device column is refused, never mapped",
+                missing and binding._present(0) == 0,
+            )
+        finally:
+            binding.tenant_scoped_session_for = saved
+
+
+EXPECTED_P3C_UP = (
+    "ALTER TABLE compute_device_leases ADD COLUMN resource_id VARCHAR(128);",
+    "ALTER TABLE compute_device_leases DROP CONSTRAINT ck_compute_device_leases_provider;",
+    "ALTER TABLE compute_device_leases ADD CONSTRAINT ck_compute_device_leases_provider CHECK (provider IN ('local_nvidia', 'byoc_kubernetes'));",
+    "ALTER TABLE compute_device_leases ADD CONSTRAINT ck_compute_device_leases_shape CHECK ((provider = 'local_nvidia' AND device_uuid IS NOT NULL AND device_index IS NOT NULL AND device_name IS NOT NULL AND device_memory_total_bytes IS NOT NULL AND min_vram_bytes IS NOT NULL AND resource_id IS NULL) OR (provider = 'byoc_kubernetes' AND device_uuid IS NULL AND device_index IS NULL AND device_name IS NULL AND device_memory_total_bytes IS NULL AND min_vram_bytes IS NULL AND resource_id IS NOT NULL AND length(resource_id) > 0));",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_uuid DROP NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_index DROP NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_name DROP NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_memory_total_bytes DROP NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN min_vram_bytes DROP NOT NULL;",
+    "CREATE UNIQUE INDEX uq_compute_device_leases_active_resource ON compute_device_leases (organization_id, provider, resource_id) WHERE state = 'active' AND resource_id IS NOT NULL;",
+    "CREATE OR REPLACE FUNCTION compute_device_leases_one_way() RETURNS trigger AS $$ BEGIN IF OLD.state <> 'active' OR NEW.state <> 'released' OR NEW.id IS DISTINCT FROM OLD.id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.provider IS DISTINCT FROM OLD.provider OR NEW.device_uuid IS DISTINCT FROM OLD.device_uuid OR NEW.device_index IS DISTINCT FROM OLD.device_index OR NEW.device_name IS DISTINCT FROM OLD.device_name OR NEW.device_memory_total_bytes IS DISTINCT FROM OLD.device_memory_total_bytes OR NEW.holder_ref IS DISTINCT FROM OLD.holder_ref OR NEW.min_vram_bytes IS DISTINCT FROM OLD.min_vram_bytes OR NEW.resource_id IS DISTINCT FROM OLD.resource_id OR NEW.fencing_epoch IS DISTINCT FROM OLD.fencing_epoch OR NEW.acquired_at IS DISTINCT FROM OLD.acquired_at OR NEW.created_by IS DISTINCT FROM OLD.created_by THEN RAISE EXCEPTION 'compute_device_lease_immutable' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+)
+EXPECTED_P3C_DOWN = (
+    "CREATE OR REPLACE FUNCTION compute_device_leases_one_way() RETURNS trigger AS $$ BEGIN IF OLD.state <> 'active' OR NEW.state <> 'released' OR NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id OR NEW.provider <> OLD.provider OR NEW.device_uuid <> OLD.device_uuid OR NEW.device_index <> OLD.device_index OR NEW.device_name <> OLD.device_name OR NEW.device_memory_total_bytes <> OLD.device_memory_total_bytes OR NEW.holder_ref <> OLD.holder_ref OR NEW.min_vram_bytes <> OLD.min_vram_bytes OR NEW.fencing_epoch <> OLD.fencing_epoch OR NEW.acquired_at <> OLD.acquired_at OR NEW.created_by <> OLD.created_by THEN RAISE EXCEPTION 'compute_device_lease_immutable' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "DROP INDEX uq_compute_device_leases_active_resource;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_uuid SET NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_index SET NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_name SET NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN device_memory_total_bytes SET NOT NULL;",
+    "ALTER TABLE compute_device_leases ALTER COLUMN min_vram_bytes SET NOT NULL;",
+    "ALTER TABLE compute_device_leases DROP CONSTRAINT ck_compute_device_leases_shape;",
+    "ALTER TABLE compute_device_leases DROP CONSTRAINT ck_compute_device_leases_provider;",
+    "ALTER TABLE compute_device_leases ADD CONSTRAINT ck_compute_device_leases_provider CHECK (provider = 'local_nvidia');",
+    "ALTER TABLE compute_device_leases DROP COLUMN resource_id;",
+)
+P3C_REVISION = "00xx_byoc_job_leases"
+
+
+def section_y() -> None:
+    t2 = _load_0803_p2()
+    up = t2.rendered("upgrade", f"0049_evaluation_case_artifacts:{P3C_REVISION}")
+    down = t2.rendered("downgrade", f"{P3C_REVISION}:0049_evaluation_case_artifacts")
+    check(
+        "Y1",
+        f"upgrade renders exactly the reviewed statements ({len(up)})",
+        tuple(up[:-1]) == EXPECTED_P3C_UP,
+    )
+    check(
+        "Y2",
+        f"downgrade renders exactly the reviewed statements ({len(down)})",
+        tuple(down[:-1]) == EXPECTED_P3C_DOWN,
+    )
+    check(
+        "Y3",
+        "the chain is 0049 -> the P3c revision",
+        f"'{P3C_REVISION}' WHERE alembic_version.version_num = '0049_evaluation_case_artifacts'"
+        in up[-1],
+    )
+    flat = " ".join(up)
+    check(
+        "Y4",
+        "row-level security, the tenant policy and every grant are untouched (no policy, grant or RLS statement)",
+        not re.search(r"\b(POLICY|GRANT|REVOKE|ROW LEVEL SECURITY)\b", flat),
+    )
+    check(
+        "Y5",
+        "the downgrade restores FTF-0803-P2's one-way trigger text exactly",
+        EXPECTED_P3C_DOWN[0].replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION")
+        in t2.EXPECTED_UP,
+    )
+    text = (ROOT / "apps" / "api" / "alembic" / "versions" / f"{P3C_REVISION}.py").read_text()
+    check("Y6", "no DATA-EXPOSURE-REVIEWED escape marker", "DATA-EXPOSURE-REVIEWED" not in text)
+
+
+def section_z() -> None:
+    import packages.litellm_client.secret_manager_integration as smi
+
+    calls = []
+    saved = smi.resolve_secret_ref
+    try:
+        smi.resolve_secret_ref = lambda ref, *, config, now=None: calls.append(ref) or "k" * 32
+        check(
+            "Z1",
+            "an empty reference never reaches the secret manager",
+            worker._resolve_identity_key({"SOVRA_JOB_IDENTITY_KEY_REF": ""}) is None
+            and calls == [],
+        )
+        env = {
+            "SOVRA_JOB_IDENTITY_KEY_REF": "openbao://secret/sovra/job-identity/key",
+            "SOVRA_OPENBAO_ADDR": "https://bao.example",
+            "SOVRA_OPENBAO_TOKEN": "t",
+        }
+        check(
+            "Z2",
+            "a 32-byte key is accepted (the bound is inclusive)",
+            worker._resolve_identity_key(env) == b"k" * 32
+            and calls == [env["SOVRA_JOB_IDENTITY_KEY_REF"]],
+        )
+        smi.resolve_secret_ref = lambda ref, *, config, now=None: "k" * 31
+        check("Z3", "a 31-byte key is refused", worker._resolve_identity_key(env) is None)
+        seen = {}
+
+        def plain(ref, *, config, now=None):
+            seen["config"] = config
+            return "k" * 40
+
+        smi.resolve_secret_ref = plain
+        worker._resolve_identity_key({**env, "SOVRA_OPENBAO_ADDR": "http://bao.example"})
+        check("Z4", "a plain-HTTP secret manager is refused (TLS required)", "config" not in seen)
+    finally:
+        smi.resolve_secret_ref = saved
+    import workers.training.device_lease_binding as binding
+
+    built = worker._sql_job_lease_store({"SOVRA_DATABASE_URL": "sqlite://"}, uuid.UUID(ORG))
+    check(
+        "Z5",
+        "with a database the worker builds SqlJobLeaseStore for its organization with a fresh request id",
+        isinstance(built, binding.SqlJobLeaseStore)
+        and built._context.organization_id == uuid.UUID(ORG)
+        and built._actor.request_id.startswith("byoc-job-lease-")
+        and len(built._actor.request_id) == len("byoc-job-lease-") + 36,
+    )
+    # Provider paths around the lease (mutation pins).
+    kw = FakeK8s()
+    wl = submitted(kw)
+    kk = FakeK8s()
+    kk.jobs[wl.job_name] = copy.deepcopy(kw.jobs[wl.job_name])
+    kk.uid = 50
+    st = JobLeases()
+    st.acquire(request().holder_ref, str(uuid.uuid4()))
+    check(
+        "Z6",
+        "a replay whose lease the store refuses -> holder_conflict, never a lease",
+        is_refused(
+            provider(kk, leases=st).provision_now(request()), "holder_conflict", "provision"
+        ),
+    )
+    kk = FakeK8s()
+    kk.race = copy.deepcopy(kw.jobs[wl.job_name])
+    r = provider(kk, leases=JobLeases(release_fails=RuntimeError("db down"))).provision_now(
+        request()
+    )
+    check(
+        "Z7",
+        "a create race whose own lease cannot be released -> BLOCKED lease_store_unavailable",
+        is_blocked(r, "lease_store_unavailable", "provision"),
+    )
+    kk = FakeK8s()
+    kk.race = copy.deepcopy(kw.jobs[wl.job_name])
+    st = JobLeases()
+    r = provider(kk, leases=st).provision_now(request())
+    check(
+        "Z8",
+        "a create race won by a Job outside any lease: ours is released, the replay leases that Job",
+        isinstance(r, bk.KubernetesJobLease)
+        and r.replayed is True
+        and r.lease_id == wl.lease_id
+        and [x.resource_id for x in st.active()] == [wl.lease_id],
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -5919,6 +6473,10 @@ def main() -> None:
         section_t,
         section_u,
         section_v,
+        section_w,
+        section_x,
+        section_y,
+        section_z,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

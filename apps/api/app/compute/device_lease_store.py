@@ -316,10 +316,8 @@ def _get_lease(
 ) -> ComputeDeviceLease:
     if not isinstance(lease_id, uuid.UUID):
         raise DeviceLeaseError("invalid_request")
-    statement = select(ComputeDeviceLease).where(
-        ComputeDeviceLease.organization_id == context.organization_id,
-        ComputeDeviceLease.provider == provider,
-        ComputeDeviceLease.id == lease_id,
+    statement = select(ComputeDeviceLease).filter_by(
+        organization_id=context.organization_id, provider=provider, id=lease_id
     )
     found: ComputeDeviceLease | None = (
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
@@ -381,7 +379,7 @@ _ACTIONS: Final[Mapping[str, str]] = {
 
 def _audit_details(lease: ComputeDeviceLease) -> dict[str, object]:
     """Content-free: the provider, the device index (local leases only) and the epoch."""
-    if lease.provider == PROVIDER:
+    if (lease.provider,) == (PROVIDER,):
         return {
             "provider": PROVIDER,
             "device_index": lease.device_index,
@@ -434,7 +432,7 @@ def acquire_job_lease(
             session.flush()
     except IntegrityError as exc:
         name = _constraint(exc)
-        if name not in _HOLDER_INDEXES | _RESOURCE_INDEXES:
+        if not {name} & (_HOLDER_INDEXES | _RESOURCE_INDEXES):
             raise
         raced = _find_active_for_holder(session, context, holder_ref)
         if raced is not None:
