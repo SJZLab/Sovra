@@ -46,6 +46,7 @@ sys.path.insert(0, str(ROOT / "tests" / "security"))
 import uvicorn  # noqa: E402
 from idor_suite import (  # noqa: E402
     ROUTE_REGISTRY,
+    UNROUTABLE_UPSTREAM,
     CellVerdict,
     IdorSuiteError,
     Observed,
@@ -54,6 +55,8 @@ from idor_suite import (  # noqa: E402
     evaluate_cell,
     evaluate_positive_control,
     evaluate_refused_role,
+    evidence_problems,
+    unroutable_upstream_problems,
 )
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import Engine  # noqa: E402
@@ -453,6 +456,7 @@ QUALITY_DETECTORS = (
 ORG_KINDS = ("trainable_artifact", "litellm_connection", "cost_profile", "component_binding")
 PROJECT_KINDS = (
     "dataset_source_connection",
+    "ingestion_source_connection",
     "dataset_source_ingestion",
     "upload_session",
     "dataset",
@@ -605,6 +609,157 @@ def seed_org_kind(conn: Any, kind: str, tenant: dict[str, Any], tag: str) -> uui
     raise IdorSuiteError(f"no organization-level seeder for kind {kind!r}")
 
 
+def seed_ingestion_source_connection(
+    conn: Any, tenant: dict[str, Any], project_id: Any, tag: str
+) -> uuid.UUID:
+    """A non-upload (`s3`) source connection granting `training`, created through the
+    connection CRUD's own `create_dataset_source_connection`. It carries no credential and no
+    connection config (nothing is written to a secret manager), so an ingestion create on it is
+    refused by the service itself (`source_config_invalid`) before any source call."""
+    from app.auth.organization_workspace_schema import set_tenant_context  # noqa: PLC0415
+    from app.datasets import dataset_source_connection_crud as crud  # noqa: PLC0415
+    from app.db.tenant_context import TenantContext  # noqa: PLC0415
+
+    context = TenantContext(uuid.UUID(str(tenant["organization_id"])))
+    with Session(bind=conn) as session:  # joins the seeding transaction, never commits it
+        set_tenant_context(session, context.organization_id)
+        try:
+            row = crud.create_dataset_source_connection(
+                session,
+                context,
+                project_id=uuid.UUID(str(project_id)),
+                source_type="s3",
+                display_name=marker(tag, "ingestsource"),
+                allowed_purposes=["training"],
+                security_classification="internal",
+                credential=None,
+                connection_config=None,
+                secret_manager_config=None,
+                actor=crud.ActorInfo(
+                    SEED_ACTOR[0], SEED_ACTOR[1], request_id=marker(tag, "ingestsourcereq")
+                ),
+            )
+            return row.id
+        finally:
+            set_tenant_context(session, None)
+
+
+#: Who the ingestion seeds act as (an `UploadActor`, the store's own actor type).
+SEED_ACTOR = ("system", "idor-suite-seed")
+
+
+def seed_ingestion(
+    conn: Any, tenant: dict[str, Any], project_id: Any, connection_id: Any, tag: str
+) -> uuid.UUID:
+    """A FAILED (final) ingestion of this project's own source connection, built ONLY through
+    the store's own public API on the seeding transaction -- `create_ingestion` (which writes
+    the real `watermark_json` shape), then `claim_step` + `record_outcome(transient=False)`,
+    exactly the path a step that hits a final source error takes -- never a hand-copied row,
+    so the seed cannot drift from what the store writes (certifier RETURN B1a: a literal
+    `watermark_json = {}` made every own read 500). Read and run then answer 200 from the row
+    alone, with no source or storage call."""
+    from app.auth.organization_workspace_schema import set_tenant_context  # noqa: PLC0415
+    from app.datasets import dataset_source_ingestion_store as store  # noqa: PLC0415
+    from app.datasets.dataset_upload_store import UploadActor  # noqa: PLC0415
+    from app.db.tenant_context import TenantContext  # noqa: PLC0415
+
+    context = TenantContext(uuid.UUID(str(tenant["organization_id"])))
+    project_id, connection_id = uuid.UUID(str(project_id)), uuid.UUID(str(connection_id))
+    actor = UploadActor(SEED_ACTOR[0], SEED_ACTOR[1], request_id=marker(tag, "ingestreqid"))
+    now = datetime.now(UTC)
+    with Session(bind=conn) as session:  # joins the seeding transaction, never commits it
+        set_tenant_context(session, context.organization_id)
+        try:
+            row = store.create_ingestion(
+                session,
+                context,
+                project_id=project_id,
+                connection_id=connection_id,
+                purpose="training",
+                dataset_name=marker(tag, "ingestname"),
+                idempotency_key=marker(tag, "ingestkey"),
+                request_sha256=marker_sha256(tag, "ingestreq"),
+                snapshot=store.SnapshotRecord(
+                    document={"objects": []},
+                    sha256=marker_sha256(tag, "ingestsnap"),
+                    object_count=1,
+                    source_bytes=10,
+                    captured_at=now,
+                    content_type="application/jsonl",
+                    encoding="utf-8",
+                    initial_position=None,
+                ),
+                part_size_bytes=5242880,
+                now=now,
+                actor=actor,
+            )
+            ids = (project_id, connection_id, row.id)
+            claimed, token = store.claim_step(
+                session,
+                context,
+                project_id=project_id,
+                connection_id=connection_id,
+                ingestion_id=row.id,
+                include_held_out=False,
+                now=now,
+                actor=actor,
+            )
+            if token is None:
+                raise IdorSuiteError(f"seeded ingestion is not runnable: {claimed.status}")
+            store.record_outcome(
+                session,
+                context,
+                row_ids=ids,
+                token=token,
+                code="source_empty",
+                transient=False,
+                now=now,
+                actor=actor,
+            )
+            return row.id
+        finally:
+            set_tenant_context(session, None)
+
+
+def legacy_seed_ingestion(
+    conn: Any, tenant: dict[str, Any], project_id: Any, connection_id: Any, tag: str
+) -> uuid.UUID:
+    """FAULT FIXTURE ONLY (`legacy-ingestion-watermark`): the pre-F3 hand-copied ingestion row,
+    kept verbatim in shape (`watermark_json = {}`), so the run shows that seed turning every own
+    ingestion cell RED. Never used by the clean run."""
+    now = datetime.now(UTC)
+    return _insert(
+        conn,
+        "dataset_source_ingestions",
+        {
+            "organization_id": tenant["organization_id"],
+            "project_id": project_id,
+            "dataset_source_connection_id": connection_id,
+            "source_type": "s3",
+            "purpose": "training",
+            "dataset_name": marker(tag, "ingestname"),
+            "idempotency_key": marker(tag, "ingestkey"),
+            "request_sha256": marker_sha256(tag, "ingestreq"),
+            "snapshot_json": "{}",
+            "snapshot_sha256": marker_sha256(tag, "ingestsnap"),
+            "snapshot_object_count": 1,
+            "snapshot_source_bytes": 10,
+            "captured_at": now,
+            "extract_content_type": "application/jsonl",
+            "extract_encoding": "utf-8",
+            "part_size_bytes": 5242880,
+            "extract_session_id": uuid.uuid4(),
+            "watermark_json": "{}",
+            "status": "failed",
+            "failure_code": "source_empty",
+            "created_by": marker(tag, "ingestby"),
+            "created_at": now,
+            "expires_at": now + timedelta(hours=1),
+            "updated_at": now,
+        },
+    )
+
+
 def seed_project_kind(
     conn: Any,
     kind: str,
@@ -633,39 +788,9 @@ def seed_project_kind(
             },
         )
     if kind == "dataset_source_ingestion":
-        # A FAILED (final) ingestion of this project's own source connection: read and run
-        # answer from the row alone, with no source or storage call.
-        now = datetime.now(UTC)
-        return _insert(
-            conn,
-            "dataset_source_ingestions",
-            {
-                "organization_id": org,
-                "project_id": project_id,
-                "dataset_source_connection_id": deps["dataset_source_connection"],
-                "source_type": "s3",
-                "purpose": "training",
-                "dataset_name": marker(tag, "ingestname"),
-                "idempotency_key": marker(tag, "ingestkey"),
-                "request_sha256": marker_sha256(tag, "ingestreq"),
-                "snapshot_json": "{}",
-                "snapshot_sha256": marker_sha256(tag, "ingestsnap"),
-                "snapshot_object_count": 1,
-                "snapshot_source_bytes": 10,
-                "captured_at": now,
-                "extract_content_type": "application/jsonl",
-                "extract_encoding": "utf-8",
-                "part_size_bytes": 5242880,
-                "extract_session_id": uuid.uuid4(),
-                "watermark_json": "{}",
-                "status": "failed",
-                "failure_code": "source_empty",
-                "created_by": marker(tag, "ingestby"),
-                "created_at": now,
-                "expires_at": now + timedelta(hours=1),
-                "updated_at": now,
-            },
-        )
+        return seed_ingestion(conn, tenant, project_id, deps["ingestion_source_connection"], tag)
+    if kind == "ingestion_source_connection":
+        return seed_ingestion_source_connection(conn, tenant, project_id, tag)
     if kind == "upload_session":
         session_id = uuid.uuid4()
         now = datetime.now(UTC)
@@ -1699,18 +1824,68 @@ def _substitute(value: Any, alpha: dict[str, Any], own_ids: dict[str, Any] | Non
 
 _LC_MODELS = _ORG + "/connections/litellm/{connection_id}/models"
 
-#: (method, template, slot) -> reason: the ONLY positive controls allowed to be NOT_EXERCISED (a
-#: real external service with no stand-in). Listed by name, printed separately, and their
-#: foreign cells still run. A vacuous control NOT on this list fails the run (Control-plane
-#: ruling 2026-12-02: no vacuous pass).
-BLOCKED_EXTERNAL: dict[tuple[str, str, str], str] = {
-    # The probe router reads the model from an in-process catalog it builds from a live
-    # LiteLLM management API and has no discovery seam, so no stand-in can make the own model
-    # name resolve; its connection_id and project_id slots ARE exercised.
-    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): (
-        "live LiteLLM management API required; the probe router has no discovery seam"
-    ),
-}
+_PROBE = ("POST", _LC_MODELS + "/{model_id}/probe")
+
+
+def enrichment_stand_in(**kwargs: Any) -> Any:
+    """The LiteLLM `GET /model/info` answer for exactly the visible ids (a completed, metadata-
+    limited enrichment), counted as an outbound call to `litellm-gateway` like discovery."""
+    from types import MappingProxyType  # noqa: PLC0415
+
+    from packages.litellm_client.v1_model_info_enrichment import (  # noqa: PLC0415
+        EnrichmentState,
+        ModelInfoEnrichmentResult,
+        ModelMetadataEntry,
+    )
+    from packages.litellm_client.v1_models_discovery import ModelMetadataStatus  # noqa: PLC0415
+
+    OUTBOUND["litellm-gateway"] = OUTBOUND.get("litellm-gateway", 0) + 1
+    return ModelInfoEnrichmentResult(
+        state=EnrichmentState.COMPLETED,
+        entries=tuple(
+            ModelMetadataEntry(
+                id=name, metadata_status=ModelMetadataStatus.LIMITED, fields=MappingProxyType({})
+            )
+            for name in kwargs["visible_model_ids"]
+        ),
+        detail="idor-suite gateway stand-in",
+        checked_at=_STAND_IN_CHECKED_AT,
+    )
+
+
+def prime_probe_catalogs(base_url: str, tenants: dict[str, dict[str, Any]]) -> None:
+    """Certifier RETURN A1: the probe reads the per-connection, in-process catalog that only
+    `GET .../catalog` fills (through `model_catalog_routes.discover_models` and
+    `enrich_visible_models`). With both standing in for the gateway (`_patched`, the technique the
+    faults use), each tenant's admin runs its own GET catalog, so each connection's catalog holds
+    exactly that tenant's model name: the probe's own / foreign (org B's name under org A's
+    connection) / missing model ids are then all real. Refuses unless each catalog lists its
+    own name."""
+    import app.litellm.model_catalog_routes as catalog_routes  # noqa: PLC0415
+
+    with _patched(
+        [
+            (catalog_routes, "discover_models", discovery_stand_in),
+            (catalog_routes, "enrich_visible_models", enrichment_stand_in),
+        ]
+    ):
+        for tenant in tenants.values():
+            observed = send(
+                base_url,
+                "GET",
+                f"/api/v1/organizations/{tenant['organization_id']}/connections/litellm/"
+                f"{tenant['ids']['litellm_connection']}/catalog",
+                subject=tenant["subjects"]["organization_admin"],
+            )
+            listed = (
+                [e.get("id") for e in json.loads(observed.body).get("entries", [])]
+                if observed.status == 200
+                else []
+            )
+            if tenant["ids"]["model_name"] not in listed:
+                raise IdorSuiteError(
+                    f"catalog priming failed ({observed.status}): the own model is not listed"
+                )
 
 
 #: Slots whose value is resolved BY the outbound service itself: a LiteLLM public model name
@@ -1724,7 +1899,6 @@ OUTBOUND_IS_RESOLUTION: dict[tuple[str, str, str], str] = {
     ("POST", _LC_MODELS + "/{model_name}/training-artifact", "model_name"): (
         "gateway catalog lookup"
     ),
-    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): "gateway catalog lookup",
 }
 
 
@@ -1890,7 +2064,6 @@ class MatrixReport:
     verdicts: list[CellVerdict]
     not_driven: list[tuple[str, str, str]]  # (method, template, reason)
     not_applicable: list[tuple[str, str, str, str]]  # (method, template, slot, reason)
-    not_exercised: list[tuple[str, str, str, str, str]] = dataclasses.field(default_factory=list)
 
 
 def run_live_matrix(
@@ -1924,6 +2097,8 @@ def run_live_matrix(
     for (method, template), spec in ordered:
         if (method, template) in skipped or (only is not None and not only(method, template)):
             continue
+        if (method, template) == _PROBE:
+            prime_probe_catalogs(base_url, tenants)
         allowed = route_roles.get((method, template))
         if not allowed:
             raise IdorSuiteError(f"{method} {template}: no require_role guard was introspected")
@@ -2073,10 +2248,6 @@ def run_live_matrix(
                             )
                         )
                 own_ids = seed_disposable(owner, alpha, leaf) if spec.destructive else None
-                bound = BLOCKED_EXTERNAL.get((method, template, slot.name))
-                if bound is not None:
-                    report.not_exercised.append((method, template, slot.name, role, bound))
-                    continue
                 report.verdicts.append(
                     evaluate_positive_control(
                         method=method,
@@ -2124,7 +2295,6 @@ def write_evidence(report: MatrixReport, path: Path | None) -> dict[str, Any]:
         "results": [r.to_dict() for r in results],
         "not_driven": report.not_driven,
         "not_applicable": report.not_applicable,
-        "not_exercised": report.not_exercised,
     }
     if path is not None:
         path.write_text(json.dumps(document, indent=1, sort_keys=True, default=str))
@@ -2547,7 +2717,68 @@ def fault_patches(name: str, tenants: dict[str, dict[str, Any]]) -> list[tuple[A
             return original(settings, foreign, *args, **kwargs)
 
         return [(upload_routes, "presign_part_urls", presign_foreign_prefix)]
+    if name == "github-upstream-answers":
+        # The cause of both UNROUTABLE_UPSTREAM entries is removed: GitHub now ANSWERS (a typed
+        # access denial, 404) instead of being unroutable, so no own cell answers 502 and each
+        # entry is hit by 0 cells -- both entries must turn RED.
+        from app.target_connectors import github_branch_ref_routes as ref_routes  # noqa: PLC0415
+        from app.target_connectors import (  # noqa: PLC0415
+            github_source_snapshot_routes as snap_routes,
+        )
+        from app.target_connectors.github_app_token_read_only_secret_integration import (  # noqa: PLC0415
+            GitHubRepositoryAccessDeniedError,
+        )
+
+        def github_answers(*_args: Any, **_kwargs: Any) -> Any:
+            raise GitHubRepositoryAccessDeniedError("repository_access_denied")
+
+        return [
+            (ref_routes, "resolve_project_github_ref", github_answers),
+            (snap_routes, "capture_and_create_github_source_snapshot", github_answers),
+        ]
+    if name == "legacy-ingestion-watermark":
+        # The pre-F3 seed (certifier RETURN B1): ingestion rows hand-written with
+        # `watermark_json = {}` instead of the store's shape, so every own read and run dies on
+        # `watermark["parts"]` with a 500 -- each of those own cells must now be RED. Rows seeded
+        # during the fault (the /run disposables) are legacy too; `fault_state` swaps the
+        # standing ids for legacy rows and back (a final ingestion row is immutable in the DB).
+        return [(sys.modules[__name__], "seed_ingestion", legacy_seed_ingestion)]
     raise IdorSuiteError(f"unknown fault {name!r}")
+
+
+@contextlib.contextmanager
+def fault_state(name: str, owner: Engine, tenants: dict[str, dict[str, Any]]) -> Iterator[None]:
+    """Stored state a fault needs besides its in-process patch, restored afterwards."""
+    if name != "legacy-ingestion-watermark":
+        yield
+        return
+    saved = []
+    with owner.begin() as conn:
+        for name_, tenant in tenants.items():
+            for key, project in (("ids", "project_id"), ("ids_project2", "project2_id")):
+                ids = tenant[key]
+                saved.append((ids, ids["dataset_source_ingestion"]))
+                ids["dataset_source_ingestion"] = legacy_seed_ingestion(
+                    conn,
+                    tenant,
+                    tenant[project],
+                    ids["ingestion_source_connection"],
+                    f"{name_}-{key}-legacy",
+                )
+    legacy = [ids["dataset_source_ingestion"] for ids, _row in saved]
+    try:
+        yield
+    finally:
+        for ids, row_id in saved:
+            ids["dataset_source_ingestion"] = row_id
+        # The legacy rows go too (only UPDATE of a final row is guarded; DELETE is not), so a
+        # later run over these connections never lists a row the store could not have written.
+        # The disposables the fault seeded live in their own throwaway projects.
+        with owner.begin() as conn:
+            conn.execute(
+                text("DELETE FROM dataset_source_ingestions WHERE id = ANY(:ids)"),
+                {"ids": legacy},
+            )
 
 
 _ORG_ROUTE = "/api/v1/organizations/{organization_id}"
@@ -2583,7 +2814,54 @@ FAULTS: dict[str, tuple[frozenset[tuple[str, str]], bool]] = {
     ),
     "upload-project-filter": (frozenset(), True),
     "object-key-prefix": (frozenset(), True),
+    "github-upstream-answers": (
+        frozenset(
+            {
+                (
+                    "POST",
+                    _ORG_ROUTE + "/projects/{project_id}/target-connections/github-resolve-ref",
+                ),
+                (
+                    "POST",
+                    _ORG_ROUTE
+                    + "/projects/{project_id}/target-connections/{connection_id}"
+                    + "/github-source-snapshot",
+                ),
+            }
+        ),
+        False,
+    ),
+    "legacy-ingestion-watermark": (
+        frozenset(
+            {
+                (
+                    "GET",
+                    _ORG_ROUTE
+                    + "/projects/{project_id}/dataset-sources/{connection_id}/ingestions",
+                ),
+                (
+                    "GET",
+                    _ORG_ROUTE
+                    + "/projects/{project_id}/dataset-sources/{connection_id}"
+                    + "/ingestions/{ingestion_id}",
+                ),
+                (
+                    "POST",
+                    _ORG_ROUTE
+                    + "/projects/{project_id}/dataset-sources/{connection_id}"
+                    + "/ingestions/{ingestion_id}/run",
+                ),
+            }
+        ),
+        False,
+    ),
 }
+
+
+#: Faults whose RED count is exact: the legacy seed reddens exactly the 33 own ingestion cells
+#: (9 GET list + 12 GET item + 12 POST run); GitHub answering reddens at least both table entries
+#: and is checked by `unroutable_upstream_problems`, so only its floor is implied by RED > 0.
+FAULT_EXACT_RED: dict[str, int] = {"legacy-ingestion-watermark": 33}
 
 
 def run_fault(
@@ -2596,13 +2874,14 @@ def run_fault(
 ) -> tuple[int, int]:
     """(cells, RED cells) of the fault's subset with that one protection broken."""
     routes, with_storage = FAULTS[name]
-    with _patched(fault_patches(name, tenants)):
+    with _patched(fault_patches(name, tenants)), fault_state(name, owner, tenants):
         verdicts: list[CellVerdict] = []
         if routes:
             report = run_live_matrix(
                 base_url, owner, tenants, roles, storage.digest, only=lambda m, t: (m, t) in routes
             )
             verdicts += report.verdicts
+            verdicts += unroutable_upstream_problems(report.verdicts, routes)
         if with_storage:
             try:
                 verdicts += run_storage_layer(base_url, owner, tenants, storage)
@@ -2658,6 +2937,11 @@ def main() -> None:
         started = time.monotonic()
         report = run_live_matrix(base_url, owner, tenants, roles, storage.digest)
         report.verdicts += run_storage_layer(base_url, owner, tenants, storage)
+        report.verdicts += unroutable_upstream_problems(report.verdicts)
+        report.verdicts += [
+            CellVerdict("-", "evidence invariant", "-", "-", "-", 0, (problem,))
+            for problem in evidence_problems(report.verdicts)
+        ]
         elapsed = time.monotonic() - started
         out_dir = os.environ.get("SOVRA_IDOR_EVIDENCE_DIR")
         path = Path(out_dir) / "ftf-1504-idor-evidence.json" if out_dir else None
@@ -2676,13 +2960,16 @@ def main() -> None:
         print("cells by class:", json.dumps(by_class, sort_keys=True))
         print(f"route-verbs driven: {len({(v.method, v.template) for v in report.verdicts})}")
         print(f"not applicable (foreign_project on a leaf project): {len(report.not_applicable)}")
-        print(
-            "NOT_EXERCISED positive controls, all on BLOCKED_EXTERNAL: "
-            f"{len(report.not_exercised)} on "
-            f"{len({(m, t, sl) for m, t, sl, _r, _c in report.not_exercised})} route slots"
-        )
-        for (method, template, slot), reason in BLOCKED_EXTERNAL.items():
-            print("BLOCKED_EXTERNAL", method, template, slot, "--", reason)
+        for (method, template), entry in UNROUTABLE_UPSTREAM.items():
+            print(
+                "UNROUTABLE_UPSTREAM",
+                method,
+                template,
+                entry.status,
+                entry.code,
+                f"x{entry.cells} --",
+                entry.reason,
+            )
         print("outbound attempts this run, by destination:", json.dumps(OUTBOUND, sort_keys=True))
         for method, template, reason in report.not_driven:
             print("NOT DRIVEN", method, template, reason)
@@ -2691,7 +2978,16 @@ def main() -> None:
         print("fault -> RED (each must be RED; the clean run above is the GREEN baseline):")
         for name, cells, red in fault_rows:
             print(f"FAULT {name}: {red}/{cells} cells RED -> {'RED' if red else 'GREEN (BAD)'}")
-        if failed or report.not_driven or any(red == 0 for _n, _c, red in fault_rows):
+        # A fault whose exact RED count is known is asserted exactly, so a partial regression
+        # (e.g. only the list cells turning RED) cannot pass as "RED".
+        inexact = [
+            (n, red, FAULT_EXACT_RED[n])
+            for n, _c, red in fault_rows
+            if n in FAULT_EXACT_RED and red != FAULT_EXACT_RED[n]
+        ]
+        for name, red, want in inexact:
+            print(f"FAULT {name}: {red} RED cells, exactly {want} required")
+        if failed or report.not_driven or inexact or any(red == 0 for _n, _c, red in fault_rows):
             sys.exit(1)
 
 

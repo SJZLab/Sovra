@@ -248,6 +248,10 @@ def gpu_run() -> int:
         and receipt.device == "cuda"
         and receipt.exit_code == 0,
     )
+    check(
+        "gpu run on exactly the GPUs FTF-0705 qualified (observed by the device probe)",
+        receipt.gpu_indices == probed.qualified_device_indices,
+    )
     check("gpu run published", receipt.publication_path.is_file() and receipt.max_logit_delta > 0)
     if FAILURES:
         print("\n".join(FAILURES))
