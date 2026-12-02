@@ -116,6 +116,16 @@ class PodPlan:
         )
 
 
+PLAN_PART_CHARS: Final = 1000  # FTF-0804 bounds each Job command argument at 1024 characters
+
+
+def plan_arguments(plan: PodPlan) -> list[str]:
+    """`--plan-part <chunk>` pairs carrying the plan's JSON inside the Job command's bounds."""
+    text = plan.to_json()
+    parts = [text[i : i + PLAN_PART_CHARS] for i in range(0, len(text), PLAN_PART_CHARS)]
+    return [arg for part in parts for arg in ("--plan-part", part)]
+
+
 def parse_plan(text: str) -> PodPlan:
     """The plan from its JSON, strictly: a closed key set and a shape for every value."""
     document = json.loads(text)

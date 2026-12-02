@@ -7,7 +7,7 @@ launcher, and no installed-engine identity check (the stand-in is not the pinned
 production `python -m workers.deploy serving pod` passes the pinned engine and the identity check;
 the kind proof also runs THAT entry on the same image and shows it refusing (no pinned engine).
 
-Usage: python ftf_1003_pod_stand_in.py --plan-json <plan> [--mode serve|exit|...]
+Usage: python ftf_1003_pod_stand_in.py --plan-part <chunk>... [--mode serve|exit|...]
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def stand_in_launcher(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--plan-json", required=True)
+    parser.add_argument("--plan-part", action="append", required=True)
     parser.add_argument("--mode", default="serve")
     parser.add_argument("--probe-interval", type=float, default=0.2)
     parser.add_argument("--startup-timeout", type=float, default=30.0)
@@ -63,7 +63,7 @@ def main() -> int:
         signal.signal(sig, lambda *_: stop.set())
     run_dir = Path(os.environ.get("TMPDIR", "/tmp")) / "serving"  # noqa: S108
     return run_pod(
-        parse_plan(args.plan_json),
+        parse_plan("".join(args.plan_part)),
         api_key=os.environ.get(API_KEY_ENV, ""),
         validate=lambda compiled: None,
         launch=stand_in_launcher(args.mode),

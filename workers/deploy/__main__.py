@@ -99,7 +99,7 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--min-free-storage-gb", type=int, default=50)
     pod = serving.add_parser("pod")  # FTF-1003-P4: inside the BYOC serving Job's container
     pod.set_defaults(starting=False, act=None)
-    pod.add_argument("--plan-json", required=True)
+    pod.add_argument("--plan-part", action="append", required=True)
     return parser
 
 
@@ -168,7 +168,7 @@ def main(
     except SystemExit:
         return EXIT_USAGE
     if args.command == "pod":
-        return _serving_pod(args.plan_json, environ)
+        return _serving_pod("".join(args.plan_part), environ)
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)

@@ -558,6 +558,14 @@ def plan_suite(fx: Any) -> None:
 
     text = pod.plan().to_json()
     parsed = sp.parse_plan(text)
+    arguments = sp.plan_arguments(pod.plan())
+    check(
+        "plan arguments: chunks within the Job's 1024-character bound that rejoin exactly",
+        len(text) > sp.PLAN_PART_CHARS
+        and arguments[0::2] == ["--plan-part"] * (len(arguments) // 2)
+        and all(len(a) <= sp.PLAN_PART_CHARS for a in arguments[1::2])
+        and "".join(arguments[1::2]) == text,
+    )
     check("plan json: round trip", parsed == pod.plan() and parsed.to_json() == text)
     document = json.loads(text)
     for label, change in (
@@ -606,7 +614,7 @@ def run_entry(
     if key is not None:
         env[bm.API_KEY_ENV] = key
     return subprocess.Popen(
-        [sys.executable, str(ENTRY), "--plan-json", plan.to_json(), "--mode", mode],
+        [sys.executable, str(ENTRY), *sp.plan_arguments(plan), "--mode", mode],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -742,7 +750,7 @@ def pod_suite(fx: Any) -> None:
 
     # the production command's own usage refusal (its identity refusal runs in the kind proof)
     with contextlib.redirect_stdout(__import__("io").StringIO()) as captured:
-        rc = cli.main(["serving", "pod", "--plan-json", "{}"], {})
+        rc = cli.main(["serving", "pod", "--plan-part", "{", "--plan-part", "}"], {})
     check(
         f"cli: serving pod with a malformed plan -> usage ({rc})",
         rc == cli.EXIT_USAGE and "USAGE_ERROR" in captured.getvalue(),
