@@ -693,6 +693,13 @@ def binding_suite() -> None:
         binding.tenant_scoped_session_for = scoped
         try:
             sql = binding.SqlServingStore(factory, ORG, request_id="req-b")
+            env_store = binding.SqlServingStore.from_environment(
+                {"SOVRA_DATABASE_URL": "sqlite://"}, ORG, request_id="req-env"
+            )
+            check(
+                "from_environment keeps the request id for the audit actor",
+                env_store._actor.request_id == "req-env" and sql._actor.request_id == "req-b",
+            )
             approved = sql.approve(PROJECT, VERSION)
             check(
                 "binding approve",
@@ -920,6 +927,7 @@ def controller_suite() -> None:
             refusals_before_launch(fx, gate, factory)
             stop_paths(fx, gate, factory)
             review_fixes(fx, gate, factory)
+            boundary_pins(fx, gate, factory)
     finally:
         fx.close()
 
@@ -1508,6 +1516,47 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
         "stop with no engine identity: engine_state_unknown",
         case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
     )
+    # the run file's identity and engine fields gate the kill: a live process stays untouched
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    bystander_start = vc.process_start_time(bystander.pid)
+    for label, document in (
+        (
+            "another deployment's run file with a live engine",
+            {"deployment_id": str(uuid.uuid4()), "engine_start_time": bystander_start},
+        ),
+        (
+            "an engine start time that is not a number",
+            {"deployment_id": row.id, "engine_start_time": "x"},
+        ),
+        (
+            "an engine pid that is not a number",
+            {
+                "deployment_id": row.id,
+                "engine_pid": str(bystander.pid),
+                "engine_start_time": bystander_start,
+            },
+        ),
+    ):
+        run_file.write_text(
+            json.dumps(
+                {
+                    "lease_id": t803.LEASE_A,
+                    "controller_pid": 1,
+                    "controller_start_time": -1,
+                    "engine_pid": bystander.pid,
+                    **document,
+                }
+            )
+        )
+        answer = case.controller.stop(PROJECT, deployment_id)
+        check(
+            f"stop with {label}: engine_state_unknown, the process untouched ({answer.code})",
+            answer.code == "engine_state_unknown" and bystander.poll() is None,
+        )
+    bystander.kill()
+    bystander.wait()
     # an orphaned engine (its controller died): stop kills the recorded group, releases, closes
     orphan = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
@@ -2007,6 +2056,74 @@ def edge_suite() -> None:
         )
     finally:
         fake.close()
+
+
+def boundary_pins(fx: Any, gate: Gate, factory: Any) -> None:
+    """Exact boundaries the uncapped mutation gate named (2026-12-02)."""
+    # the startup timeout fires only once strictly MORE than the timeout has passed
+    case = Case(fx, gate, factory, mode="never_ready", startup=1.0)
+    reads = [0]
+
+    def clock() -> float:
+        reads[0] += 1
+        return 0.0 if reads[0] == 1 else 1.0  # every later read: exactly the timeout
+
+    case.controller._clock = clock
+    thread = case.start_async("boundary-timeout")
+    time.sleep(1.0)
+    case.controller.request_stop()
+    thread.join(30)
+    check(
+        f"startup timeout: elapsed == timeout is not yet a timeout ({case.result})",
+        case.result is not None and case.result.status == "TERMINATED" and case.result.code is None,
+    )
+
+    # a stop that waits zero seconds for a live controller never polls the record
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        project_id=PROJECT,
+        model_version_id=VERSION,
+        deployment_key="live-controller",
+        serving_provider="local_nvidia",
+        serving_config_sha256=CONFIG_SHA,
+        weights_digest=gate.version.weights_digest,
+        vllm_version="0.34.0",
+        endpoint=f"127.0.0.1:{free_port()}",
+        health_endpoint=f"127.0.0.1:{free_port()}",
+        provider_ref=t803.LEASE_A,
+    )
+    dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": dummy.pid,
+                "controller_start_time": vc.process_start_time(dummy.pid),
+            }
+        )
+    )
+    polls: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        polls.append(seconds)
+        if len(polls) > 3:
+            raise AssertionError("the zero-second stop wait polled")
+
+    case.controller._clock = lambda: 5.0
+    case.controller._sleep = sleep
+    try:
+        answer = case.controller.stop(PROJECT, uuid.UUID(row.id), wait_s=0)
+    except AssertionError:
+        answer = None
+    dummy.wait(10)
+    check(
+        f"stop with a zero wait: the live controller is signalled, nothing polled, stop_unconfirmed ({answer})",
+        answer is not None
+        and answer.code == "stop_unconfirmed"
+        and polls == []
+        and dummy.returncode == -15,
+    )
 
 
 def probe_suite() -> None:
