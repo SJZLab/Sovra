@@ -1,6 +1,6 @@
 """Actual compute cost (FTF-0807; FINE_TUNING_FACTORY_RELEASE_1.md Sections 18, 19, 20, 70.2, 70.3).
 
-`reconcile_actual_cost` is the pure, deterministic body of a provider's Section 18 `get_cost`: it
+`reconcile_actual_cost` is the pure, deterministic body of the body behind a Section 18 `get_cost` (the provider methods and the 08 contract entry are the next slice): it
 reconciles the THREE things a job's real cost is made of, and never one of them alone:
 
 - the instance lifetime (the lease's own acquisition and release, FTF-0803 / FTF-0804) priced with
@@ -14,15 +14,18 @@ unbreachable remote bill"):
 
 - the amount is the LARGEST of the lifetime cost, the meter and the committed minimum, or the
   provider's FINAL invoice (authoritative) lifted to the committed minimum. Lifetime cost is rounded
-  UP; a started instance is never free;
+  UP; a started instance is never free (at least one second is billed);
 - cancellation does not erase a started instance: `cancelled` is recorded and changes nothing
   about the amount;
 - `SETTLED` needs a verified termination (FTF-0808 `CLEARED`), a known end of life, no open pending
   charge, and, for a provider that invoices, a FINAL invoice. Anything less is `PENDING`: the
   accrued amount stays visible and `outstanding` keeps the part no final invoice covers yet (a
   late or partial bill never reads as paid or as zero);
+- a final invoice below the lifetime/meter accrual is not accepted silently: it stays PENDING
+  (`invoice_below_accrual`) with the difference outstanding; while the lifetime is open or the
+  termination unverified a final invoice is only a floor, not the answer;
 - a missing rate for a started instance, a currency that disagrees, a malformed or negative amount,
-  an end before a start: BLOCKED with a stable code, never defaulted, never zero;
+  an end before a start: BLOCKED with a stable code, never defaulted;
 - the estimate (FTF-0806) is compared only when it is given in the same currency; the variance is
   `None`, never zero, when it is not.
 
@@ -32,6 +35,7 @@ the cost ledger is the durable store of the next slice, not this module.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,6 +79,7 @@ BLOCKED_CODES: Final = (
     "invoice_invalid",
 )
 PENDING_REASONS: Final = (
+    "invoice_below_accrual",
     "termination_unverified",
     "lifetime_open",
     "pending_charges_open",
@@ -320,14 +325,15 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
     if started:
         assert life.started_at is not None
         end = life.ended_at if life.ended_at is not None else as_of
-        if end < life.started_at or life.started_at > as_of:
+        if end < life.started_at or end > as_of:
             return _blocked(
                 "lifetime_invalid", "the instance ends before it starts or is in the future"
             )
         checked = _check_rate(rate, life.started_at)
         if isinstance(checked, BlockedCost):
             return checked
-        seconds = int((end - life.started_at).total_seconds())
+        # Rounded up, at least one second: a started instance is never free.
+        seconds = max(math.ceil((end - life.started_at).total_seconds()), 1)
         lifetime_cost = _money(
             Decimal(seconds) * checked.rate_amount * request.gpu_count / Decimal(3600)
         )
@@ -354,19 +360,28 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
     meter_amount = Decimal(0) if meter is None else meter.amount
     floor_amount = Decimal(0) if floor is None else floor.amount
     accrued = max(lifetime_cost, meter_amount)
-    final = invoice is not None and invoice.final
-    partial = invoice is not None and not invoice.final
-    if invoice is not None and final:
+    if life.never_started and meter_amount > 0:
+        return _blocked("lifetime_invalid", "a provider meter charge contradicts never_started")
+    # A final invoice is authoritative only for an ended, verified instance; while the lifetime
+    # is open or the termination unverified the accrual may still grow, so it is a floor like a
+    # partial invoice. Even then an invoice below the accrual is not accepted silently.
+    ended = life.never_started or (life.ended_at is not None and life.termination_verified)
+    final = invoice is not None and invoice.final and ended
+    partial = invoice is not None and not final
+    below = final and invoice is not None and started and invoice.amount < accrued
+    if invoice is not None and final and not below:
         base = invoice.amount
-    elif invoice is not None and partial:
+    elif invoice is not None and (partial or below):
         base = max(accrued, invoice.amount)
     elif started:
         base = accrued
     else:
         base = Decimal(0)
     amount = _money(max(base, floor_amount))
-    basis = _BASIS[(final, partial, started, floor_amount > base)]
+    basis = _BASIS[(final and not below, partial or below, started, floor_amount > base)]
     reasons: list[str] = []
+    if below:
+        reasons.append("invoice_below_accrual")
     if not life.termination_verified:
         reasons.append("termination_unverified")
     if started and life.ended_at is None:

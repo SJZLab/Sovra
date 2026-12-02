@@ -356,8 +356,12 @@ def part_e_late_bills() -> None:
     )
     check(
         "E",
-        "a final invoice is authoritative even below the accrual",
-        low.settled_cost == D("1.1000"),
+        "a final invoice below the accrual is NOT accepted silently (review D2)",
+        low.status == "PENDING"
+        and low.pending_reasons == ("invoice_below_accrual",)
+        and low.settled_cost is None
+        and low.accrued_cost == D("2.0000")
+        and low.outstanding == D("0.9000"),
     )
     local = ac.reconcile_actual_cost(req())
     check(
@@ -980,8 +984,8 @@ def part_m_survivors() -> None:
     now = ac.reconcile_actual_cost(req(lifetime=ac.InstanceLifetime(T0, None, True), as_of=T0))
     check(
         "M",
-        "an instance that starts exactly now has run for zero seconds",
-        isinstance(now, ac.ActualCost) and now.instance_seconds == 0,
+        "an instance that starts exactly now is billed one second, never free (review D3)",
+        isinstance(now, ac.ActualCost) and now.instance_seconds == 1 and now.accrued_cost > 0,
     )
     equal = ac.reconcile_actual_cost(req(committed_minimum=ac.CommittedMinimum(D("2"), "USD")))
     check("M", "a minimum equal to the cost is not a lift", equal.basis == "lifetime_and_meter")
@@ -1083,6 +1087,125 @@ def part_m_survivors() -> None:
     check("M", "byoc status has none", not hasattr(status, "limit_bytes"))
 
 
+def part_n_review() -> None:
+    # D1: a provider meter charge contradicts never_started
+    meter = ac.ProviderMeter(D("50"), "USD", T0)
+    check(
+        "N",
+        "never_started with a meter charge is BLOCKED, not SETTLED at zero",
+        blocked(
+            ac.reconcile_actual_cost(req(lifetime=life(never=True), meter=meter)),
+            "lifetime_invalid",
+        ),
+    )
+    zero = ac.ProviderMeter(D("0"), "USD", T0)
+    check(
+        "N",
+        "never_started with a zero meter is fine",
+        isinstance(
+            ac.reconcile_actual_cost(req(lifetime=life(never=True), meter=zero)), ac.ActualCost
+        ),
+    )
+    # D2: final invoice below the accrual / open lifetime / unverified termination
+    inv = ac.ProviderInvoice("inv-1", D("0.0001"), "USD", True)
+    tiny = ac.reconcile_actual_cost(
+        req(invoice_required=True, provider="byoc_kubernetes", invoice=inv)
+    )
+    check(
+        "N",
+        "a tiny final invoice cannot erase a started instance",
+        tiny.status == "PENDING"
+        and "invoice_below_accrual" in tiny.pending_reasons
+        and tiny.accrued_cost == D("2.0000")
+        and tiny.outstanding == D("1.9999")
+        and tiny.basis == "partial_invoice_and_accrual",
+    )
+    open_ = ac.reconcile_actual_cost(
+        req(
+            invoice_required=True,
+            provider="byoc_kubernetes",
+            lifetime=life(None),
+            invoice=ac.ProviderInvoice("inv-1", D("1"), "USD", True),
+        )
+    )
+    check(
+        "N",
+        "a final invoice with an open lifetime is a floor; the accrual stays outstanding",
+        open_.status == "PENDING"
+        and open_.accrued_cost == D("10.0000")
+        and open_.outstanding == D("9.0000")
+        and "lifetime_open" in open_.pending_reasons,
+    )
+    unver = ac.reconcile_actual_cost(
+        req(
+            invoice_required=True,
+            provider="byoc_kubernetes",
+            lifetime=life(1, verified=False),
+            invoice=ac.ProviderInvoice("inv-1", D("2"), "USD", True),
+        )
+    )
+    check(
+        "N",
+        "a final invoice with an unverified termination is not settled and not outstanding-free",
+        unver.status == "PENDING"
+        and unver.settled_cost is None
+        and unver.outstanding == D("0.0000")
+        and unver.pending_reasons == ("termination_unverified",),
+    )
+    unver2 = ac.reconcile_actual_cost(
+        req(
+            invoice_required=True,
+            provider="byoc_kubernetes",
+            lifetime=life(1, verified=False),
+            invoice=ac.ProviderInvoice("inv-1", D("1"), "USD", True),
+        )
+    )
+    check(
+        "N",
+        "an unverified termination keeps the uncovered accrual outstanding",
+        unver2.outstanding == D("1.0000"),
+    )
+    equalinv = ac.reconcile_actual_cost(
+        req(
+            invoice_required=True,
+            provider="byoc_kubernetes",
+            invoice=ac.ProviderInvoice("inv-1", D("2"), "USD", True),
+        )
+    )
+    check(
+        "N",
+        "a final invoice equal to the accrual settles",
+        equalinv.status == "SETTLED" and equalinv.basis == "final_invoice",
+    )
+    # D3: truncation and a future end
+    sub = ac.reconcile_actual_cost(
+        req(lifetime=ac.InstanceLifetime(T0, T0 + timedelta(milliseconds=900), True))
+    )
+    check(
+        "N",
+        "a sub-second lifetime rounds up to one second",
+        sub.instance_seconds == 1 and sub.accrued_cost > 0,
+    )
+    zero_len = ac.reconcile_actual_cost(req(lifetime=ac.InstanceLifetime(T0, T0, True)))
+    check("N", "an instance ended at its start is still billed", zero_len.accrued_cost > 0)
+    future = req(
+        lifetime=ac.InstanceLifetime(T0, T0 + timedelta(hours=10), True),
+        as_of=T0 + timedelta(hours=2),
+    )
+    check(
+        "N",
+        "a release after as_of is BLOCKED, not billed",
+        blocked(ac.reconcile_actual_cost(future), "lifetime_invalid"),
+    )
+    edge = ac.reconcile_actual_cost(
+        req(
+            lifetime=ac.InstanceLifetime(T0, T0 + timedelta(hours=2), True),
+            as_of=T0 + timedelta(hours=2),
+        )
+    )
+    check("N", "a release exactly at as_of is accepted", isinstance(edge, ac.ActualCost))
+
+
 def main() -> None:
     part_a_validation()
     part_b_rate()
@@ -1097,6 +1220,7 @@ def main() -> None:
     part_k_binding_and_facts()
     part_l_entry()
     part_m_survivors()
+    part_n_review()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

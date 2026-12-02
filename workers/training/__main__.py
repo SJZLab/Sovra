@@ -32,7 +32,8 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
-`compute-cost` is either provider's Section 18 `get_cost` (FTF-0807): it reads the lease's own
+`compute-cost` is the worker-entry stand-in for either provider's Section 18 `get_cost`
+(FTF-0807-P1; the provider methods come with the ledger slice): it reads the lease's own
 acquisition and release, the FTF-0808 reconciliation record of the same key (termination counts as
 verified only when it is `CLEARED`) and the dated cost profile from the database
 (`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
