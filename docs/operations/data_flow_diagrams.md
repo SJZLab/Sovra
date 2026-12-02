@@ -368,6 +368,7 @@ entry_points:
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.trainer_guard, commands: [], local: "the trainer's parent-death guard leader (FTF-0802-F1); starts the trainer locally only after its identity is recorded; no network"}
 call_sites:
   - {module: app.artifacts.base_model_revision_digest_resolver, symbol: HuggingFaceResolutionInputs, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
@@ -432,6 +433,7 @@ call_sites:
   - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.heartbeat_binding, symbol: SqlHeartbeatStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.heartbeat_binding, symbol: SqlTrainerFacts, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
   - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
 cluster_clients:
