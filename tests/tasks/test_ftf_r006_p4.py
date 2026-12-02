@@ -1438,8 +1438,22 @@ def test_i_exact_matching() -> None:
         routes.changed_reasons(item_statuses=["Pending"], responses=base, exported=exported)
         == ["review_item_drift"],
     )
+    check(
+        "I",
+        "a second response whose decision is not exactly 'accept' is not an approval",
+        routes.changed_reasons(
+            item_statuses=["pending"],
+            responses=[*base, (i1, r2, "b" * 64, "Accept", True)],
+            exported=exported,
+        )
+        == [],
+    )
     row = SimpleNamespace(
-        _mapping={"ID": uuid.UUID(int=5), "Created_At": None, "id": uuid.UUID(int=6)},
+        _mapping={
+            "ID": uuid.UUID(int=5),
+            "Created_At": datetime(2026, 1, 1),
+            "id": uuid.UUID(int=6),
+        },
         status="Completed",
         id=uuid.UUID(int=6),
     )
@@ -1447,7 +1461,9 @@ def test_i_exact_matching() -> None:
     check(
         "I",
         "only the exact id / time column names are converted",
-        body["ID"] == uuid.UUID(int=5) and body["id"] == str(uuid.UUID(int=6)),
+        body["ID"] == uuid.UUID(int=5)
+        and body["Created_At"] == datetime(2026, 1, 1)
+        and body["id"] == str(uuid.UUID(int=6)),
     )
     check(
         "I",
@@ -1500,6 +1516,14 @@ def test_i_route_edges() -> None:
                 (got.status_code, got.json()) == (404, {"detail": "not_found"}),
             )
         r.tenant_error = False
+        env.purpose = "Training"
+        got = r.post(queue.id, "p4-key-case")
+        check(
+            "I",
+            "a source purpose that is not exactly a review purpose is sealed",
+            (got.status_code, got.json()) == (409, {"detail": "sealed_purpose_refused"}),
+        )
+        env.purpose = "training"
 
         def insert(key: str, status: str, failure: str | None) -> str:
             export_id = str(uuid.uuid4())
