@@ -129,7 +129,7 @@ DEVICE_MEMORY_TOLERANCE = 0.1
 TORCH_PROBE_SCRIPT = r"""
 import json, os
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-report = {"torch_importable": False, "device_order": os.environ["CUDA_DEVICE_ORDER"]}
+report = {"torch_importable": False, "device_order": os.environ.get("CUDA_DEVICE_ORDER")}
 try:
     import torch
 except Exception as exc:
@@ -501,6 +501,8 @@ def parse_nvidia_smi(stdout: str) -> tuple[GpuDevice, ...]:
         )
     if len({d.index for d in devices}) != len(devices):
         raise _ParseError("duplicate device index")
+    if len({_bare_uuid(d.uuid) for d in devices}) != len(devices):
+        raise _ParseError("duplicate device uuid")
     return tuple(devices)
 
 
@@ -579,6 +581,11 @@ def parse_torch_report(stdout: str) -> _TorchReport:
                 uuid=device_uuid,
             )
         )
+    if len({d.index for d in devices}) != len(devices):
+        raise _ParseError("duplicate device index")
+    reported = [_bare_uuid(d.uuid) for d in devices if d.uuid is not None]
+    if len(set(reported)) != len(reported):
+        raise _ParseError("duplicate device uuid")
     order = raw.get("device_order")
     if order is not None and not isinstance(order, str):
         raise _ParseError("device_order must be a string or null")
@@ -826,18 +833,23 @@ def _probe_memory(req: EnvironmentRequirements, st: _State) -> ProbeOutcome:
     torch = st.torch
     assert torch is not None
     need = req.min_gpu_vram_gb * 1024 * MIB
+    # Memory is qualified on the smaller of torch's and nvidia-smi's figure for the same card, so a
+    # same-named card within the identity tolerance can never lend its memory to another.
+    rows = {g.index: g for g in st.gpus}
     # A bf16 job may only run on a device that proved bf16 itself: memory is qualified on the
     # same devices, never on a different card than the one that passed the bf16 test.
     pool = [d for d in torch.devices if d.bf16_ok or not req.require_bf16]
     kind = "bf16-capable device" if req.require_bf16 else "visible device"
-    big_enough = [d for d in pool if d.total_bytes >= need]
+    big_enough = [d for d in pool if min(d.total_bytes, rows[d.index].memory_total_bytes) >= need]
     if not big_enough:
         return _fail(
             "gpu_memory",
             "gpu_memory_insufficient",
             f"no {kind} has {req.min_gpu_vram_gb} GiB total memory",
         )
-    qualified = tuple(d.index for d in big_enough if d.free_bytes >= need)
+    qualified = tuple(
+        d.index for d in big_enough if min(d.free_bytes, rows[d.index].memory_free_bytes) >= need
+    )
     if not qualified:
         return _fail(
             "gpu_memory",
