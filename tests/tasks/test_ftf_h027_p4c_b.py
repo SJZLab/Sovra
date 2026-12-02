@@ -43,6 +43,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,11 +97,13 @@ _LIST_VERSIONS = (
 class _Server:
     requests = 0
     paths: list[str]
+    content_types: list[tuple[str, str | None]]
 
 
 def _stand_in() -> tuple[int, _Server]:
     state = _Server()
     state.paths = []
+    state.content_types = []
 
     class Handler(BaseHTTPRequestHandler):
         def _answer(self) -> None:
@@ -108,6 +111,7 @@ def _stand_in() -> tuple[int, _Server]:
             if length:
                 self.rfile.read(length)
             state.requests += 1
+            state.content_types.append((self.command, self.headers.get("Content-Type")))
             state.paths.append(self.path)
             if "drip" in self.path:
                 # Each header byte inside the per-read timeout, the whole header phase not.
@@ -370,6 +374,26 @@ def test_surfaces() -> None:
             )
     finally:
         pb.open_boundary_stream = real_open
+
+
+def test_module_half_of_the_gate() -> None:
+    """With the boundary module already loaded and a boundary cached for the process, a call
+    is decided by that boundary even if SOVRA_PRIVATE_BOUNDARY is no longer in the
+    environment: refused with no request (the module half of every lazy gate)."""
+    for surface, label, call, refused_by in SURFACE_CALLS:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME["boundary"] = _boundary()
+        try:
+            before = SERVER.requests
+            refused = _outcome(call)
+        finally:
+            pb._RUNTIME.clear()
+        check(
+            f"FTF-H027-P4C-B-{surface.upper()}",
+            f"{label}: boundary module loaded and a boundary cached, no variable: refused with "
+            f"no request ({refused!r})",
+            refused_by(refused) and SERVER.requests == before,
+        )
 
 
 def test_secrets_never_fall_back() -> None:
@@ -970,9 +994,28 @@ def test_env_gate() -> None:
             "loaded = 'packages.security.privacy_boundary' in sys.modules\n"
             "try:\n    call()\n    outcome = 'answered'\n"
             "except Exception as exc:  # noqa: BLE001\n    outcome = type(exc).__name__\n"
-            "print(json.dumps({'loaded': loaded, 'outcome': outcome}))\n"
+            "after = 'packages.security.privacy_boundary' in sys.modules\n"
+            "print(json.dumps({'loaded': loaded, 'after': after, 'outcome': outcome}))\n"
         )
-        env = {**os.environ, "SOVRA_PRIVATE_BOUNDARY": str(manifest)}
+        plain_env = {k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"}
+        own_import = label == "S3/MinIO preview"
+        plain = subprocess.run(
+            [sys.executable, "-c", script],
+            env=plain_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        plain_lines = [ln for ln in plain.stdout.splitlines() if ln.startswith("{")]
+        plain_result = json.loads(plain_lines[-1]) if plain_lines else {}
+        check(
+            cid,
+            f"{label}: with no SOVRA_PRIVATE_BOUNDARY the call is not refused and the boundary "
+            f"module is never imported ({plain_result or plain.stderr[-400:]})",
+            plain_result.get("outcome") not in (None, refusal)
+            and plain_result.get("after") is own_import,
+        )
+        env = {**plain_env, "SOVRA_PRIVATE_BOUNDARY": str(manifest)}
         before = SERVER.requests
         proc = subprocess.run(
             [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
@@ -1011,6 +1054,239 @@ def test_evidence_surfaces() -> None:
         f"surface and only those (missing {sorted(expected - listed)}, extra "
         f"{sorted(listed - expected)})",
         listed == expected and set(NOT_YET_ROUTED) <= set(pb.BOUNDARY_SURFACES),
+    )
+
+
+# -- the routed entry points' own contracts (mutation gate, FTF-H027-P4c-B) -------------------
+
+
+def test_bindings_and_entry_points() -> None:
+    """Every platform-engine entry point refuses a missing database URL by name, and keeps its
+    own arguments (request id, session options) when its engine is created through the
+    boundary pin; malformed boundary inputs are typed refusals, never a crash."""
+    import argparse
+    import uuid
+
+    from workers.deploy import serving_store_binding
+    from workers.training import (
+        auto_input_recording,
+        compute_estimate_binding,
+        device_lease_binding,
+        reconciliation_binding,
+    )
+
+    cid = "FTF-H027-P4C-B-DATA"
+    pg = {
+        "name": "pg",
+        "scheme": "tcp",
+        "host": "127.0.0.1",
+        "port": 5432,
+        "network": "127.0.0.1/32",
+    }
+    url = "postgresql+psycopg://app@127.0.0.1:5432/sovra"
+    org = uuid.uuid4()
+    classes: dict[str, Any] = {
+        "device lease store": device_lease_binding.SqlLeaseStore,
+        "job lease store": device_lease_binding.SqlJobLeaseStore,
+        "reconciliation store": reconciliation_binding.SqlReconciliationStore,
+        "serving store": serving_store_binding.SqlServingStore,
+    }
+    factories = {
+        "compute estimate": compute_estimate_binding.session_factory_from_environment,
+        "auto inputs": auto_input_recording.session_factory_from_environment,
+    }
+    extra: dict[str, dict[str, Any]] = {"reconciliation store": {"scope": "s-1"}}
+
+    def held(obj: object) -> list[object]:
+        values: list[object] = []
+        for value in getattr(obj, "__dict__", {}).values():
+            values.append(value)
+            values.extend(getattr(value, "__dict__", {}).values())
+        return values
+
+    for label, cls in classes.items():
+        kw = {"request_id": "r-1", **extra.get(label, {})}
+        missing = _outcome(partial(cls.from_environment, {}, org, **kw))
+        check(
+            cid,
+            f"{label}: no database URL is a ValueError naming SOVRA_DATABASE_URL ({missing!r})",
+            type(missing) is ValueError and "SOVRA_DATABASE_URL" in str(missing),
+        )
+        with _ProcessBoundary(_boundary(data=[pg])):
+            built = _outcome(partial(cls.from_environment, {"SOVRA_DATABASE_URL": url}, org, **kw))
+        values = held(built) if not isinstance(built, Exception) else []
+        check(
+            cid,
+            f"{label}: built through the pin, it keeps its organization and request id "
+            f"({built!r})",
+            "r-1" in values and org in values,
+        )
+    for label, factory in factories.items():
+        missing = _outcome(partial(factory, {}))
+        check(
+            cid,
+            f"{label}: no database URL is a ValueError naming SOVRA_DATABASE_URL ({missing!r})",
+            type(missing) is ValueError and "SOVRA_DATABASE_URL" in str(missing),
+        )
+    with _ProcessBoundary(_boundary(data=[pg])):
+        made = auto_input_recording.session_factory_from_environment({"SOVRA_DATABASE_URL": url})
+    check(
+        cid,
+        "auto inputs keep expire_on_commit=False on the pinned engine",
+        getattr(made, "kw", {}).get("expire_on_commit") is False,
+    )
+
+    from workers.evaluation import __main__ as evaluation_main
+    from workers.evaluation import case_artifact_writer, job_runner
+
+    args = argparse.Namespace(
+        max_steps=1,
+        case_seconds=1.0,
+        run_seconds=1.0,
+        allowed_tool=["search"],
+        organization_id=org,
+        project_id=uuid.uuid4(),
+        suite_id=uuid.uuid4(),
+        model_version_id=None,
+        baseline_catalog_entry_id=None,
+        adapter="a",
+        expected_source_fingerprint="f",
+        tenant_namespace="t",
+        bridge_run_id="b",
+    )
+    for env in (
+        {},
+        {"SOVRA_DATABASE_URL": url},
+        {"SOVRA_DATABASE_URL": url, "SOVRA_EVALUATION_WORKER_ID": "   "},
+    ):
+        missing = _outcome(partial(evaluation_main.run_development_suite_command, args, env))
+        check(
+            cid,
+            f"evaluation worker: a missing URL or worker id is a ValueError ({sorted(env)})",
+            type(missing) is ValueError and "SOVRA_EVALUATION_WORKER_ID" in str(missing),
+        )
+    seen: dict[str, Any] = {}
+
+    def fake_run(request: Any, **kwargs: Any) -> Any:
+        seen["actor"] = request.actor
+        return types.SimpleNamespace(status="recorded", document=lambda: {})
+
+    real_run = job_runner.run_development_suite
+    real_storage = case_artifact_writer.CaseArtifactStorage.from_env
+    job_runner.run_development_suite = fake_run
+    case_artifact_writer.CaseArtifactStorage.from_env = staticmethod(lambda _env: None)  # type: ignore[method-assign, assignment]
+    try:
+        with _ProcessBoundary(_boundary(data=[pg])):
+            code, _doc = evaluation_main.run_development_suite_command(
+                args, {"SOVRA_DATABASE_URL": url, "SOVRA_EVALUATION_WORKER_ID": "  worker-7  "}
+            )
+        with _ProcessBoundary(_boundary()):
+            refused = _outcome(
+                lambda: evaluation_main.run_development_suite_command(
+                    args, {"SOVRA_DATABASE_URL": url, "SOVRA_EVALUATION_WORKER_ID": "w"}
+                )
+            )
+    finally:
+        job_runner.run_development_suite = real_run
+        case_artifact_writer.CaseArtifactStorage.from_env = real_storage  # type: ignore[method-assign]
+    check(
+        cid,
+        f"evaluation worker: the worker id is trimmed exactly, and the engine is pinned "
+        f"({seen.get('actor')!r}, {refused!r})",
+        code == evaluation_main._EXIT_CODES["recorded"]
+        and getattr(seen.get("actor"), "actor_id", None) == "worker-7"
+        and type(refused) is boundary_database.PlatformDatabaseNotPermittedError,
+    )
+
+    with _ProcessBoundary(_boundary(data=[pg])):
+        bad_url = _outcome(lambda: boundary_database.platform_database_connect_args("::nope"))
+    with _ProcessBoundary(_boundary(source=[pg])):
+        bad_conninfo = _outcome(lambda: trace.postgres_source_pin("host='unterminated"))
+    check(
+        cid,
+        f"a malformed database URL / conninfo is a typed refusal, never a crash "
+        f"({bad_url!r}, {bad_conninfo!r})",
+        type(bad_url) is boundary_database.PlatformDatabaseNotPermittedError
+        and type(bad_conninfo) is trace.SourceUnavailableError,
+    )
+
+
+def test_boundary_request_validation() -> None:
+    """open_boundary_stream refuses a malformed request before any socket, and a TCP
+    destination must be a real port."""
+    cid = "FTF-H027-P4C-B-DEADLINE"
+    declared = _boundary(review=[EP])
+    common: dict[str, Any] = {
+        "organization_profile": "zero_egress",
+        "project_profile": "zero_egress",
+    }
+    opener: Any = pb.open_boundary_stream
+    for label, call in (
+        (
+            "a non-string method",
+            lambda: opener(declared, "review", f"{BASE}/api/v1/status", method=5, **common),
+        ),
+        (
+            "an unknown method",
+            lambda: opener(declared, "review", f"{BASE}/api/v1/status", method="TRACE", **common),
+        ),
+        (
+            "a str body",
+            lambda: opener(
+                declared, "review", f"{BASE}/api/v1/status", method="POST", body="x", **common
+            ),
+        ),
+        (
+            "a caller policy that is not a policy",
+            lambda: opener(
+                declared, "review", f"{BASE}/api/v1/status", caller_policy="x", **common
+            ),
+        ),
+        (
+            "a request path with a control character",
+            lambda: opener(declared, "review", f"{BASE}/api/v1/st\x7fatus", **common),
+        ),
+    ):
+        before = SERVER.requests
+        exc = _outcome(call)
+        check(
+            cid,
+            f"{label} is refused before any request ({exc!r})",
+            type(exc) is pb.InvalidBoundaryRequestError and SERVER.requests == before,
+        )
+    tcp = {
+        "name": "t",
+        "scheme": "tcp",
+        "host": "127.0.0.1",
+        "port": 5432,
+        "network": "127.0.0.1/32",
+    }
+    for port in (0, 65536, -1):
+        exc = _outcome(
+            partial(pb.admit_tcp_destination, _boundary(data=[tcp]), "data", "127.0.0.1", port)
+        )
+        check(
+            cid, f"TCP port {port} is refused ({exc!r})", isinstance(exc, pb.PrivacyBoundaryError)
+        )
+
+
+def test_secret_write_is_json() -> None:
+    """A secret write sends its JSON body with Content-Type application/json; a read sends
+    none (the boundary transport carries the request headers unchanged)."""
+    cid = "FTF-H027-P4C-B-SECRETS"
+    SERVER.content_types = []
+    with _ProcessBoundary(_boundary(secrets=[EP])):
+        _outcome(
+            lambda: secrets.store_secret_ref(
+                config=SECRETS, mount="secret", path="factory/org1", field="api_key", value="v"
+            )
+        )
+        _outcome(lambda: secrets.resolve_secret_ref(SECRET_REF, config=SECRETS))
+    methods = dict(SERVER.content_types)
+    check(
+        cid,
+        f"a write is JSON, a read carries no body type ({SERVER.content_types})",
+        methods.get("POST") == "application/json" and methods.get("GET") is None,
     )
 
 
@@ -1196,8 +1472,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the boundary gate skipped for secrets",
-        r"    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:"
-        r"\n        return urllib",
+        r'    if \(\n        "packages\.security\.privacy_boundary" not in sys\.modules\n'
+        r"        and _BOUNDARY_ENV_VAR not in os\.environ\n    \):\n        return urllib",
         "    if True:\n        return urllib",
     ),
     (
@@ -1233,8 +1509,9 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "argilla",
         "the boundary gate skipped for Argilla",
-        r"    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:"
-        r"\n        return guarded_stream_fetch",
+        r'    if \(\n        "packages\.security\.privacy_boundary" not in sys\.modules\n'
+        r"        and _BOUNDARY_ENV_VAR not in os\.environ\n    \):\n"
+        r"        return guarded_stream_fetch",
         "    if True:\n        return guarded_stream_fetch",
     ),
     (
@@ -1456,6 +1733,7 @@ def main() -> int:
     pb._RUNTIME.clear()
     socket.setdefaulttimeout(30)
     test_surfaces()
+    test_module_half_of_the_gate()
     test_secrets_never_fall_back()
     test_secret_startup()
     test_postgres_source()
@@ -1465,6 +1743,9 @@ def main() -> int:
     test_training_run()
     test_raw_transport_not_passed()
     test_evidence_surfaces()
+    test_bindings_and_entry_points()
+    test_boundary_request_validation()
+    test_secret_write_is_json()
     test_sweep()
     if (
         os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1"

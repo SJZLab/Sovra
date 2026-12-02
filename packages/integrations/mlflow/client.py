@@ -41,7 +41,6 @@ from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 REGISTRY_SURFACE = "registry"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _registry_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
@@ -49,7 +48,10 @@ def _registry_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
     (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
     loaded, or the variable is present); once it may, the process's cached
     `runtime_private_boundary()` decides. A refusal is H006's `OutboundPolicyError`."""
-    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+    if (
+        "packages.security.privacy_boundary" not in sys.modules
+        and _BOUNDARY_ENV_VAR not in os.environ
+    ):
         return guarded_fetch(url, policy, **kwargs)
     from packages.security.privacy_boundary import guarded_fetch_in_boundary
 

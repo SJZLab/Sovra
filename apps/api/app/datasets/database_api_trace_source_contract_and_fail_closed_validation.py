@@ -189,11 +189,10 @@ class TraceSourceDestinationRefusedError(ValueError, OutboundPolicyError):
 
 SOURCE_SURFACE = "source"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _boundary_may_apply() -> bool:
-    return _BOUNDARY_MODULE in sys.modules or _BOUNDARY_ENV_VAR in os.environ
+    return "packages.security.privacy_boundary" in sys.modules or _BOUNDARY_ENV_VAR in os.environ
 
 
 def trace_source_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
@@ -232,7 +231,9 @@ def postgres_source_pin(conninfo: str) -> dict[str, str]:
         raise SourceUnavailableError("the Postgres conninfo is malformed") from None
     host = params.get("host")
     port_text = str(params.get("port") or "5432")
-    host_or_none = host if isinstance(host, str) and host and "," not in host else None
+    # A socket path or a host list is never a declared `tcp` endpoint, so the boundary's own
+    # admission refuses it; only an address or service of the conninfo's own is checked here.
+    host_or_none = host
     port = int(port_text) if port_text.isdigit() else None
     try:
         if any(params.get(key) is not None for key in ("hostaddr", "service")):

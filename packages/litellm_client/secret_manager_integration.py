@@ -312,7 +312,6 @@ def _send_once(
 
 
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _open(request: urllib.request.Request, timeout: float) -> Any:
@@ -321,7 +320,10 @@ def _open(request: urllib.request.Request, timeout: float) -> Any:
     loaded, or the variable is present); once it may, the process's cached
     `runtime_private_boundary()` decides. A refusal is `SecretBackendRefusedError`, raised
     straight out of `_request`, so it is never retried."""
-    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+    if (
+        "packages.security.privacy_boundary" not in sys.modules
+        and _BOUNDARY_ENV_VAR not in os.environ
+    ):
         return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
     from packages.security.privacy_boundary import (
         BOUNDARY_REFUSALS,

@@ -222,7 +222,6 @@ def _error_detail_text(payload: Mapping[str, Any]) -> str:
 
 REVIEW_SURFACE = "review"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _review_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
@@ -230,7 +229,10 @@ def _review_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> A
     (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
     loaded, or the variable is present); once it may, the process's cached
     `runtime_private_boundary()` decides. A refusal is H006's `OutboundPolicyError`."""
-    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+    if (
+        "packages.security.privacy_boundary" not in sys.modules
+        and _BOUNDARY_ENV_VAR not in os.environ
+    ):
         return guarded_stream_fetch(url, policy, **kwargs)
     from packages.security.privacy_boundary import guarded_stream_fetch_in_boundary
 

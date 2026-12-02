@@ -41,7 +41,6 @@ __all__ = [
 
 DATA_SURFACE = "data"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 _POSTGRES_DEFAULT_PORT = 5432
 
 
@@ -74,7 +73,10 @@ def platform_database_connect_args(database_url: str) -> dict[str, Any]:
     no boundary (or a SQLite file), `{"hostaddr": <validated address>, "port": <declared
     port>}` with one. Raises `PlatformDatabaseNotPermittedError` before any connection when
     the boundary refuses."""
-    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+    if (
+        "packages.security.privacy_boundary" not in sys.modules
+        and _BOUNDARY_ENV_VAR not in os.environ
+    ):
         return {}
     from packages.security.privacy_boundary import (
         BOUNDARY_REFUSALS,

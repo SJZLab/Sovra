@@ -1600,6 +1600,35 @@ def test_fault_injection_is_truncated_strict_parsing_is_load_bearing() -> None:
         )
 
 
+_RAW_TRANSPORTS = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_preview_routes_through_the_private_boundary() -> None:
+    """FTF-H027-P4c-B requalification (the check names the routed transport)."""
+    import ast
+
+    tree = ast.parse(
+        (ROOT / "apps/api/app/datasets/s3_minio_source_validation_metadata_preview.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    calls: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls[node.name] = {
+                sub.func.id if isinstance(sub.func, ast.Name) else getattr(sub.func, "attr", "")
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            }
+    check(
+        "FTF-H027-P4c-B",
+        "the S3/MinIO preview's default transport goes through the boundary on preview",
+        "guarded_fetch_in_boundary" in calls.get("preview_fetch", set())
+        and not calls.get("preview_fetch", set())
+        & {"guarded_fetch", "guarded_stream_fetch", "urlopen"},
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

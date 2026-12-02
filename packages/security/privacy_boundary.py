@@ -883,9 +883,8 @@ class _Watchdog:
             if self._done:
                 return
             self._expired = True
-        event = getattr(self._conn, "_deadline_expired", None)
-        if event is not None:
-            event.set()
+        # FTF-H006's pinned connections always carry this event (`_build_connection`).
+        cast(Any, self._conn)._deadline_expired.set()
         _abort_connection(self._conn)
 
     def finish(self) -> bool:
