@@ -189,6 +189,11 @@ def section_a() -> None:
         "prefix with a leading slash": lambda: storage(prefix="/org-a/"),
         "prefix with dot-dot": lambda: storage(prefix="../org-a/"),
         "unknown mode": lambda: storage(mode="anonymous"),
+        "mode with a leading space": lambda: storage(mode=" secret_reference"),
+        "mode in upper case": lambda: storage(mode="SECRET_REFERENCE"),
+        "workload mode in upper case": lambda: storage(
+            mode="WORKLOAD_IDENTITY", cloud="eks", binding=ARN, secret_name=None
+        ),
         "endpoint not an Endpoint": lambda: storage(endpoint="10.0.0.5:8080"),
         "workload identity without a cloud": lambda: storage(
             mode="workload_identity", secret_name=None, binding=ARN
@@ -466,6 +471,14 @@ def section_c() -> None:
         "storage_secret_missing" in controls(c, target(storage())),
     )
     c = StorageCluster()
+    c.secret_keys["tenant-store"] = "access_key_id\n"
+    findings, _ = psp.validate_cluster_controls(target(storage()), c, clock=t5.Clock())
+    check(
+        "C4b",
+        "the finding names the missing key, never a value",
+        [f.detail for f in findings if f.code == "storage_secret_missing"] == ["secret_access_key"],
+    )
+    c = StorageCluster()
     c.secret_rc = 1
     findings, _ = psp.validate_cluster_controls(target(storage()), c, clock=t5.Clock())
     got = {f.code: f.outcome for f in findings}
@@ -702,6 +715,32 @@ def section_d() -> None:
         check(
             "D1", f"eks: {name}: {code}", code in controls(_eks_cluster(_set_volumes(volumes)), eks)
         )
+    findings, _ = psp.validate_cluster_controls(
+        eks, _eks_cluster(_set_volumes([_token(audience=None)])), clock=t5.Clock()
+    )
+    check(
+        "D1b",
+        "the finding shows the audience it saw (none)",
+        [f.detail for f in findings if f.code == "storage_token_audience_invalid"] == ["None"],
+    )
+    good = _token()
+    check(
+        "D1c",
+        "the token under another volume name: storage_injection_unexpected",
+        "storage_injection_unexpected"
+        in controls(_eks_cluster(_set_volumes([{**good, "name": "other-token"}])), eks),
+    )
+    check(
+        "D1d",
+        "a ConfigMap volume named like the token volume: storage_injection_unexpected",
+        "storage_injection_unexpected"
+        in controls(
+            _eks_cluster(
+                _set_volumes([good, {"name": "aws-iam-token", "configMap": {"name": "x"}}])
+            ),
+            eks,
+        ),
+    )
     check(
         "D2",
         "eks: expiry omitted (the API default, one hour) is accepted",
@@ -974,6 +1013,22 @@ def section_e() -> None:
         "E9",
         "the endpoint must be reachable (the allowed-egress control) before it is resolved",
         result.status == "BLOCKED" and not any("nslookup" in a for a, _, _ in c.calls),
+    )
+    c = StorageCluster()
+    result = admitted(c, target(None))
+    check(
+        "E11",
+        "no storage declared: ADMITTED, no lookup",
+        result.status == "ADMITTED" and not any("nslookup" in a for a, _, _ in c.calls),
+    )
+    c = with_connect(StorageCluster(), ext)
+    c.nslookup[ext.host] = answer(ext.host, "10.0.0.9")
+    result = admitted(c, target(storage(endpoint=ext)))
+    check(
+        "E12",
+        "an endpoint that is not the allowed egress is never looked up",
+        "storage_endpoint_not_allowed_egress" in storage_codes(result)
+        and not any("nslookup" in a for a, _, _ in c.calls),
     )
     lit = psp.Endpoint("10.0.0.5", 8080)
     c = StorageCluster()

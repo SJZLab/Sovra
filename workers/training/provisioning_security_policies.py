@@ -53,7 +53,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from packages.security.url_policy import (
     ConnectionPolicy,
@@ -382,7 +382,7 @@ class ObjectStorage:
             raise ValueError("storage prefix must be lowercase path segments ending in /")
         if self.mode not in STORAGE_MODES:
             raise ValueError("storage mode must be workload_identity or secret_reference")
-        if self.mode == "workload_identity":
+        if (self.mode,) == ("workload_identity",):
             identity = CLOUD_IDENTITIES.get(str(self.cloud))
             if identity is None:
                 raise ValueError("workload_identity needs a cloud kind: eks, gke or aks")
@@ -398,7 +398,9 @@ class ObjectStorage:
 
     @property
     def identity(self) -> CloudIdentity | None:
-        return CLOUD_IDENTITIES.get(str(self.cloud)) if self.mode == "workload_identity" else None
+        if (self.mode,) == ("workload_identity",):
+            return CLOUD_IDENTITIES.get(str(self.cloud))
+        return None
 
 
 def storage_pod_parts(
@@ -434,9 +436,11 @@ def storage_pod_parts(
     if identity.binding_env is not None:
         env.append({"name": identity.binding_env, "value": str(storage.binding)})
     if identity.token_volume is not None:
-        assert identity.token_dir and identity.token_file and identity.token_env
         env.append(
-            {"name": identity.token_env, "value": f"{identity.token_dir}/{identity.token_file}"}
+            {
+                "name": str(identity.token_env),
+                "value": f"{identity.token_dir}/{identity.token_file}",
+            }
         )
         volumes.append(
             {
@@ -706,18 +710,13 @@ def build_job_pod_manifest(target: ProvisioningTarget, name: str) -> dict[str, o
         target.read_only_root_filesystem,
     )
     if target.storage is not None:
-        spec = _as_dict(pod["spec"])
+        spec = cast(dict, pod["spec"])
         container = spec["containers"][0]
         container["env"] = env
         if volumes:
             spec["volumes"] = volumes
             container["volumeMounts"] = mounts
     return pod
-
-
-def _as_dict(value: object) -> dict:
-    assert isinstance(value, dict)
-    return value
 
 
 _PROBE_RESOURCES: Mapping[str, object] = {
@@ -1074,7 +1073,7 @@ def _check_storage_account(run: _Run, account: Mapping[str, object]) -> None:
     annotations = (metadata.get("annotations") if isinstance(metadata, dict) else None) or {}
     identity = storage.identity if storage is not None else None
     for key in sorted(_IDENTITY_ANNOTATIONS & set(annotations)):
-        if identity is None or key != identity.annotation:
+        if identity is None or (key,) != (identity.annotation,):
             run.find("object_storage", "storage_identity_foreign_binding", "violated", key)
     if identity is None or storage is None:
         return
@@ -1114,9 +1113,7 @@ def _check_storage_secret(run: _Run) -> None:
     keys = set(result.stdout.split())
     missing = sorted(set(SECRET_ENV.values()) - keys)
     if missing:
-        run.find(
-            "object_storage", "storage_secret_missing", "violated", ",".join(missing) or "secret"
-        )
+        run.find("object_storage", "storage_secret_missing", "violated", ",".join(missing))
 
 
 def _check_storage_endpoint(run: _Run, *, resolve_hostnames: bool) -> None:
@@ -1196,7 +1193,7 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
                     "object_storage",
                     "storage_token_audience_invalid",
                     "violated",
-                    str(token.get("audience") or "none"),
+                    str(token.get("audience")),
                 )
             expiry = token.get("expirationSeconds", TOKEN_MAX_SECONDS)
             if type(expiry) is not int or expiry > TOKEN_MAX_SECONDS:
