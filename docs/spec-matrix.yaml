@@ -12343,12 +12343,16 @@ FTF-1504:
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
-    FTF-1501. Test-only (no production change, PR #1158). Registry generated from the real
-    create_app() (gate: tests/tasks/test_ftf_1504.py); live matrix tests/security/idor_live.py on
-    PostgreSQL 16 + SeaweedFS (job idor-suite-integration): every drivable route-verb x row slot x
-    foreign_org / foreign_project / missing x every role its guard admits plus one refused role,
-    response AND DB/object-store digest compared; S3 grant/key/identity layer; five real
-    protections broken in-process, each RED. PROVISIONAL / L1-PROVEN, awaiting Control-plane L2.
+    FTF-1501. Test-only (PR #1158); the production defects the suite found are fixed in child
+    slice FTF-1504-F2 (PR #1184). Registry generated from the real create_app() (gate:
+    tests/tasks/test_ftf_1504.py; the live run also refuses on drift). Live matrix
+    tests/security/idor_live.py on PostgreSQL 16 + SeaweedFS (job idor-suite-integration): every
+    route-verb x row slot (path, project_id query, request body) x foreign_org / foreign_project /
+    never-issued, for every role its guard admits plus one refused role; response AND DB /
+    object-store / outbound digests compared; zero outbound calls before a refusal (model names:
+    the acting tenant's own gateway only, ruled 2026-12-02); S3 grant/key/identity layer; five
+    real protections broken in-process, each RED. BLOCKED_EXTERNAL: probe model_id only.
+    PROVISIONAL / L1-PROVEN, awaiting Control-plane L2.
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1504.py
