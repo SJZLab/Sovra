@@ -863,9 +863,9 @@ class LocalSweepResult:
         return bool(self.alerts) or any(r.needs_attention for _o, r in self.organizations)
 
     def to_dict(self) -> dict[str, object]:
-        blocked = not self.organizations and bool(self.alerts)
+        # No organization swept means none was configured (that pass raised its alert).
         return {
-            "status": BLOCKED if blocked else SWEPT,
+            "status": BLOCKED if not self.organizations else SWEPT,
             "provider": LOCAL,
             "organizations": [
                 {"organization_id": org, **result.to_dict()} for org, result in self.organizations

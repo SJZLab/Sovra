@@ -33,7 +33,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, cast
+from typing import Any, Final
 
 from packages.component_contracts.lease_heartbeat import (
     HeartbeatError,
@@ -163,20 +163,22 @@ class LeaseHeartbeatRow(Base):
 
     lease_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    # FTF-0809-P2 (0057): the eight beat columns are NULL on a claim row of a lease that never beat.
-    project_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
-    job_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # FTF-0809-P2 (0057): the eight beat columns are NULL only on a claim row of a lease that never
+    # beat. This module never builds one, and every path that reads a row here refuses a reaped
+    # row before reading them, so their Python types stay those of a beat row.
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=True)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     fencing_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    last_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    worker_id: Mapped[str] = mapped_column(String(128), nullable=True)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    last_state: Mapped[str] = mapped_column(String(16), nullable=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     expiry_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    beat_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    beat_sha256: Mapped[str] = mapped_column(String(64), nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -354,8 +356,7 @@ def _check_update(row: LeaseHeartbeatRow, beat: LeaseHeartbeat, now: datetime) -
         raise _fail("worker_mismatch")
     if now >= row.expires_at:
         raise _fail("lease_expired")
-    # A claim row (FTF-0809-P2, no seq) was refused above as reaped.
-    if beat.seq <= cast(int, row.seq):
+    if beat.seq <= row.seq:
         raise _fail("stale_seq")
 
 
@@ -434,7 +435,7 @@ def record_heartbeat(
         )
     return AcceptedHeartbeat(
         lease_id=str(beat.lease_id),
-        seq=cast(int, row.seq),
+        seq=row.seq,
         expires_at=row.expires_at,
         interval_seconds=row.interval_seconds,
         first=first,

@@ -2860,6 +2860,461 @@ def section_m() -> None:
             setattr(worker, name, value)
 
 
+# --- N: the claim store, its binding and the local sweep's edges (FTF-0809-P2) ----------------------
+
+
+class _Rows:
+    def __init__(self, value) -> None:
+        self.value = value
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self.value
+
+    def all(self):
+        return self.value
+
+    def scalar_one(self):
+        return self.value
+
+
+class ClaimDB:
+    """`execute_tenant_scoped` double: answers by statement, records the compiled SQL."""
+
+    def __init__(self, lease=None, claimed=()) -> None:
+        self.lease, self.claimed, self.calls = lease, list(claimed), []
+
+    def __call__(self, session, org, statement):
+        from sqlalchemy.dialects import postgresql
+
+        sql = str(statement.compile(dialect=postgresql.dialect()))
+        self.calls.append((org, sql))
+        if "JOIN compute_lease_heartbeats" in sql:
+            return _Rows(self.claimed)
+        return _Rows(self.lease)
+
+
+class ClaimSession:
+    NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+
+    def __init__(self, error=None) -> None:
+        self.added, self.expunged, self.error = [], [], error
+
+    def execute(self, statement):
+        return _Rows(self.NOW)
+
+    @contextlib.contextmanager
+    def begin_nested(self):
+        yield
+
+    def add(self, row):
+        self.added.append(row)
+
+    def flush(self):
+        if self.error is not None:
+            raise self.error
+
+    def __contains__(self, row):
+        return any(r is row for r in self.added)
+
+    def expunge(self, row):
+        self.expunged.append(row)
+        self.added = [r for r in self.added if r is not row]
+
+
+def _orig(message, constraint=None):
+    class Orig(Exception):
+        pass
+
+    orig = Orig(message)
+    orig.diag = types.SimpleNamespace(constraint_name=constraint)
+    return orig
+
+
+def section_n() -> None:
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    import workers.training.unbeaten_claim_binding as ucb
+    import workers.training.worker_heartbeat as wh
+    from sqlalchemy.exc import DBAPIError, IntegrityError
+
+    import app.compute.unbeaten_claim_store as ucs
+    from app.compute.device_lease_store import DeviceLeaseActor
+    from app.compute.lease_heartbeat_store import HeartbeatSettings
+
+    org = uuid.UUID(t4.ORG)
+    ctx = types.SimpleNamespace(organization_id=org)
+    lease_id = uuid.uuid4()
+    lease = types.SimpleNamespace(
+        id=lease_id, provider="local_nvidia", holder_ref="holder-1", fencing_epoch=7
+    )
+    actor = DeviceLeaseActor("worker", "orphan-sweeper", "req-n")
+    settings = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
+    saved = (ucs.execute_tenant_scoped, ucs.write_audit_event)
+    audits = []
+    try:
+        ucs.write_audit_event = lambda session, **kw: audits.append(kw)
+
+        def claim(db, session=None, **over):
+            ucs.execute_tenant_scoped = db
+            args = {"provider": "local_nvidia", "settings": settings, "actor": actor, **over}
+            target = over.pop("lease_id", lease_id) if "lease_id" in over else lease_id
+            args.pop("lease_id", None)
+            return ucs.claim_unbeaten(session or ClaimSession(), ctx, target, **args)
+
+        def code(fn):
+            try:
+                fn()
+            except ucs.UnbeatenClaimError as exc:
+                return exc.code
+            return None
+
+        session = ClaimSession()
+        db = ClaimDB(lease=lease)
+        got = claim(db, session)
+        row = session.added[0]
+        check(
+            "N1",
+            "a claim adds ONE claim row: the lease's identity, the server settings, the request "
+            "id, the database's time, and no beat column; one audit row; the claimed lease back",
+            len(session.added) == 1
+            and (row.lease_id, row.organization_id, row.provider, row.holder_ref, row.fencing_epoch)
+            == (lease_id, org, "local_nvidia", "holder-1", 7)
+            and (row.interval_seconds, row.expiry_seconds) == (5, 10)
+            and (row.reap_request_id, row.reaped_at) == ("req-n", ClaimSession.NOW)
+            and all(
+                getattr(row, c) is None
+                for c in (
+                    "project_id",
+                    "job_id",
+                    "worker_id",
+                    "seq",
+                    "last_state",
+                    "sent_at",
+                    "valid_until",
+                    "beat_sha256",
+                )
+            )
+            and got == ucs.ClaimedLease(str(lease_id), "local_nvidia", "holder-1", 7)
+            and got.to_dict()
+            == {"lease_id": str(lease_id), "provider": "local_nvidia", "fencing_epoch": 7}
+            and len(audits) == 1
+            and audits[0]["action"] == "compute_lease_heartbeat.claim_unbeaten"
+            and audits[0]["resource_id"] == str(lease_id)
+            and audits[0]["details"] == {"provider": "local_nvidia", "fencing_epoch": 7}
+            and audits[0]["organization_id"] == org,
+        )
+        check(
+            "N2",
+            "the lease is read in THIS organization by its id (row-level security + filter)",
+            db.calls[0][0] == org
+            and "compute_device_leases.organization_id = %(organization_id_1)s::UUID AND compute_device_leases.id = %(id_1)s::UUID"
+            in db.calls[0][1],
+        )
+        for over, why in (
+            ({"lease_id": str(lease_id)}, "a lease id that is not a UUID"),
+            ({"provider": "aws"}, "an unknown provider"),
+            (
+                {"settings": types.SimpleNamespace(interval_seconds=5, expiry_seconds=10)},
+                "settings of the wrong type",
+            ),
+            ({"actor": types.SimpleNamespace(request_id="r")}, "an actor of the wrong type"),
+            ({"actor": DeviceLeaseActor("worker", "w", "bad id")}, "a request id with a space"),
+        ):
+            check(
+                "N3",
+                f"{why}: invalid_request, nothing read",
+                code(lambda over=over: claim(ClaimDB(lease=lease), **over)) == "invalid_request",
+            )
+        check(
+            "N4",
+            "an unknown (or other tenant's) lease: lease_not_found",
+            code(lambda: claim(ClaimDB(lease=None))) == "lease_not_found",
+        )
+        check(
+            "N4b",
+            "a lease of another provider: lease_not_found",
+            code(
+                lambda: claim(
+                    ClaimDB(
+                        lease=types.SimpleNamespace(
+                            **{**vars(lease), "provider": "byoc_kubernetes"}
+                        )
+                    )
+                )
+            )
+            == "lease_not_found",
+        )
+        for trigger, expected in (
+            ("lease_heartbeat_not_expired", "not_expired"),
+            ("lease_heartbeat_lease_not_active", "lease_not_active"),
+            ("lease_heartbeat_stale_epoch", "stale_epoch"),
+            ("lease_heartbeat_lease_not_found", "lease_not_found"),
+        ):
+            for kind in (IntegrityError, DBAPIError):
+                session = ClaimSession(
+                    error=kind("INSERT", {}, _orig(f"{trigger}\nCONTEXT: trigger"))
+                )
+                got = code(lambda session=session: claim(ClaimDB(lease=lease), session))
+                check(
+                    "N5",
+                    f"the trigger's {trigger} ({kind.__name__}) is {expected}; the row is expunged",
+                    got == expected and not session.added and len(session.expunged) == 1,
+                )
+        session = ClaimSession(
+            error=IntegrityError(
+                "INSERT", {}, _orig("duplicate key", "compute_lease_heartbeats_pkey")
+            )
+        )
+        check(
+            "N6",
+            "the primary key (a first beat committed first): lease_has_heartbeat, row expunged",
+            code(lambda: claim(ClaimDB(lease=lease), session)) == "lease_has_heartbeat"
+            and len(session.expunged) == 1,
+        )
+        for error, why in (
+            (
+                IntegrityError(
+                    "INSERT", {}, _orig("violates check", "ck_compute_lease_heartbeats_kind")
+                ),
+                "another constraint",
+            ),
+            (DBAPIError("INSERT", {}, _orig("connection lost")), "a database fault"),
+            (
+                IntegrityError("INSERT", {}, _orig("lease_heartbeat_reaped")),
+                "an unmapped trigger code",
+            ),
+        ):
+            session = ClaimSession(error=error)
+            try:
+                claim(ClaimDB(lease=lease), session)
+                raised = None
+            except Exception as exc:  # noqa: BLE001
+                raised = exc
+            check(
+                "N7",
+                f"{why} propagates as itself (never 'a beat won')",
+                raised is error and len(session.expunged) == 1,
+            )
+        try:
+            ucs.UnbeatenClaimError("made_up")
+            unknown = False
+        except ValueError:
+            unknown = True
+        check(
+            "N8",
+            "an unknown claim error code is refused",
+            unknown and str(ucs.UnbeatenClaimError("not_expired")) == "not_expired",
+        )
+
+        claimed_lease = types.SimpleNamespace(
+            id=lease_id, provider="local_nvidia", holder_ref="holder-1", fencing_epoch=7
+        )
+        db = ClaimDB(claimed=[claimed_lease])
+        ucs.execute_tenant_scoped = db
+        listed = ucs.claimed_unbeaten(ClaimSession(), ctx, provider="local_nvidia")
+        check(
+            "N9",
+            "claimed_unbeaten: this organization's claim rows (no job) whose lease is active, oldest first",
+            listed == [ucs.ClaimedLease(str(lease_id), "local_nvidia", "holder-1", 7)]
+            and db.calls[0][1].endswith(
+                "FROM compute_device_leases JOIN compute_lease_heartbeats ON compute_lease_heartbeats.lease_id = compute_device_leases.id "
+                "\nWHERE compute_device_leases.organization_id = %(organization_id_1)s::UUID "
+                "AND compute_lease_heartbeats.organization_id = %(organization_id_2)s::UUID "
+                "AND compute_device_leases.provider = %(provider_1)s AND compute_device_leases.state = %(state_1)s "
+                "AND compute_lease_heartbeats.job_id IS NULL AND compute_lease_heartbeats.reaped_at IS NOT NULL "
+                "ORDER BY compute_lease_heartbeats.reaped_at, compute_lease_heartbeats.lease_id"
+            ),
+        )
+        check(
+            "N10",
+            "claimed_unbeaten refuses an unknown provider",
+            code(lambda: ucs.claimed_unbeaten(ClaimSession(), ctx, provider="aws"))
+            == "invalid_request",
+        )
+    finally:
+        ucs.execute_tenant_scoped, ucs.write_audit_event = saved
+
+    # The binding maps refusals to HeartbeatRefused.
+    binding = ucb.SqlUnbeatenClaims.__new__(ucb.SqlUnbeatenClaims)
+
+    def refusing(work):
+        raise ucs.UnbeatenClaimError("lease_has_heartbeat")
+
+    binding._run = refusing
+    for call in (
+        lambda: binding.claim_unbeaten(uuid.uuid4(), "local_nvidia"),
+        lambda: binding.claimed_unbeaten("local_nvidia"),
+    ):
+        try:
+            call()
+            mapped = None
+        except wh.HeartbeatRefused as exc:
+            mapped = exc.code
+        check(
+            "N11",
+            "the binding turns a claim refusal into HeartbeatRefused with the same code",
+            mapped == "lease_has_heartbeat",
+        )
+    binding._run = lambda work: ucs.ClaimedLease("l", "local_nvidia", "h", 1)
+    check(
+        "N12",
+        "the binding returns the claimed lease",
+        binding.claim_unbeaten(uuid.uuid4(), "local_nvidia").lease_id == "l",
+    )
+    binding._run = lambda work: [ucs.ClaimedLease("l", "local_nvidia", "h", 1)]
+    check(
+        "N12b",
+        "the binding returns the claimed list",
+        [c.lease_id for c in binding.claimed_unbeaten("local_nvidia")] == ["l"],
+    )
+
+    # The CLI's store factory.
+    check(
+        "N13", "no database: the claim store is None", worker._sql_unbeaten_claims({}, org) is None
+    )
+    built = worker._sql_unbeaten_claims({"SOVRA_DATABASE_URL": "sqlite://"}, org)
+    check(
+        "N14",
+        "with a database: FTF-0802's store plus the claims, for this organization, a sweep request id",
+        isinstance(built, ucb.SqlUnbeatenClaims)
+        and built._context.organization_id == org
+        and built._actor.request_id.startswith("sweep-")
+        and len(built._actor.request_id) > len("sweep-"),
+    )
+
+    # The local sweep's edges.
+    a = str(uuid.uuid4())
+    w = world()
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort(claims.holders)
+    alerts = Alerts(fail=True)
+    calls = []
+
+    def late_list(provider):
+        calls.append("list")
+        raise RuntimeError("db down")
+
+    claims.claimed_unbeaten = late_list
+    result = asyncio.run(
+        sw.sweep_local(
+            (t4.ORG,),
+            request_id="r",
+            claims_for=lambda o: claims,
+            port_for=lambda o: port,
+            store_for=lambda o: w.store,
+            alerts=alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+        )
+    )
+    r = result.organizations[0][1]
+    check(
+        "N15",
+        "a pass BLOCKED after a claim keeps its findings, its provider and the undelivered alert",
+        (r.status, r.code, r.provider, r.alerts_undelivered)
+        == ("BLOCKED", "lease_store_unavailable", "local_nvidia", 1)
+        and r.to_dict()["provider"] == "local_nvidia",
+    )
+    claims = Claims(unbeaten=[a], lost={a: "lease_has_heartbeat"}, holders={a: ["h", "active"]})
+    result, w, *_ = local(
+        [t4.ORG], claims=claims, port=LocalPort(claims.holders), alerts=Alerts(fail=True)
+    )
+    r = result.organizations[0][1]
+    check(
+        "N16",
+        "a SWEPT pass: code 'swept', its findings, and nothing undelivered when nothing alerted",
+        (r.status, r.code, r.alerts_undelivered, r.terminations) == ("SWEPT", "swept", 0, ())
+        and [f.classification for f in r.findings] == ["claim_lost"],
+    )
+    claims = Claims(unbeaten=[a], holders={a: ["h", "active"]})
+    result, w, *_ = local(
+        [t4.ORG], claims=claims, port=LocalPort({a: ["other", "active"]}), alerts=Alerts(fail=True)
+    )
+    r = result.organizations[0][1]
+    check(
+        "N17",
+        "a SWEPT pass whose alert could not be delivered counts it, and keeps its termination",
+        r.status == "SWEPT" and r.alerts_undelivered == 1 and len(r.terminations) == 1,
+    )
+    for name in ("unbeaten", "claimed_unbeaten"):
+        for value, blocked in (
+            ((), True),
+            ([], False),
+            ([str(uuid.uuid4())] * sw.MAX_ACTIVE_LEASES, False),
+        ):
+            claims = Claims()
+            if name == "unbeaten":
+                claims.unbeaten = lambda provider, value=value: value
+                claims.claim_unbeaten = lambda lease_id, provider: None
+            else:
+                claims.claimed_unbeaten = lambda provider, value=value: [] if value == [] else value
+            if name == "claimed_unbeaten" and value and not isinstance(value, tuple):
+                value = [types.SimpleNamespace(lease_id=x, holder_ref="h") for x in value]
+                claims.claimed_unbeaten = lambda provider, value=value: value
+                port = LocalPort({x.lease_id: ["h", "active"] for x in value})
+            else:
+                port = LocalPort({})
+            result, *_ = local([t4.ORG], claims=claims, port=port)
+            got = result.organizations[0][1].status
+            check(
+                "N18",
+                f"{name} as {type(value).__name__} of {len(value)}: {'BLOCKED' if blocked else 'read'}",
+                (got == "BLOCKED") is blocked,
+            )
+    result, *_ = local([t4.ORG], claims_for=lambda o: None, port_for=lambda o: LocalPort({}))
+    check(
+        "N19",
+        "no claim store alone (the provider and record store exist): BLOCKED lease_store_unavailable",
+        result.organizations[0][1].code == "lease_store_unavailable",
+    )
+    check(
+        "N20",
+        "a pass that swept an organization reads SWEPT",
+        local([t4.ORG])[0].to_dict()["status"] == "SWEPT",
+    )
+
+    # The CLI bounds, exactly.
+    saved_cli = {n: getattr(worker, n) for n in (*CLI_SAVED, "UNBEATEN_CLAIMS", "LEASE_STORE")}
+    try:
+        worker.UNBEATEN_CLAIMS = lambda environ, o: Claims()
+        worker.LEASE_STORE = lambda environ, o: object()
+        worker.RECONCILIATION_STORE = lambda environ, o, scope: MemStore()
+
+        async def nap(seconds):
+            return None
+
+        worker.SWEEP_SLEEP = nap
+
+        def rc_of(*argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return worker.main(
+                    ["device-lease", "sweep", "--organization-id", t4.ORG, *argv], env={}
+                )
+
+        saved_max = sw.MAX_PASSES
+        sw.MAX_PASSES = 2
+        try:
+            bounds = (rc_of("--passes", "2", "--every", "10"), rc_of("--passes", "3"))
+        finally:
+            sw.MAX_PASSES = saved_max
+        check(
+            "N21",
+            "the bounds are inclusive: 10 s, 3600 s, MAX_PASSES and one attempt run; one more pass does not",
+            (
+                rc_of("--every", "10"),
+                rc_of("--every", "3600"),
+                rc_of("--max-attempts", "1"),
+                *bounds,
+            )
+            == (0, 0, 0, 0, 2),
+        )
+    finally:
+        for name, value in saved_cli.items():
+            setattr(worker, name, value)
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -2875,6 +3330,7 @@ def main() -> None:
         section_k,
         section_l,
         section_m,
+        section_n,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
