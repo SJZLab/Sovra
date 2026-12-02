@@ -556,3 +556,109 @@ test("P4 the result dataset's version reads 'version N' (localized), not 'vN'", 
   expect(text(`export-result-${EXPORT_DONE}`)).toContain("الإصدار");
   expect(text(`export-result-${EXPORT_DONE}`)).not.toMatch(/\(v\d/);
 });
+
+// ---- P3 certifier findings, carried into FTF-0520-P4 ------------------------------------------
+test("P4-X1 a lost reply says the export may already have run, with the verify-state step; no NEW attempt until Resume or Discard", async () => {
+  install(base(), [
+    [-1, null],
+    [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: false }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resumable")).toBeTruthy());
+  const box = screen.getByTestId("export-resumable");
+  expect(box.textContent).toContain("may already have run");
+  expect(box.textContent).toContain(PHRASES.recoveryVerifyState.en);
+  const open = screen.getByTestId("export-open") as HTMLButtonElement;
+  expect(open.disabled).toBe(true);
+  expect(
+    document.getElementById(open.getAttribute("aria-describedby")!.split(" ").at(-1)!)?.textContent,
+  ).toBe("Resume or discard the unfinished export first.");
+  // Enter in the name field cannot start a new attempt either
+  fireEvent.submit(screen.getByTestId("export-form"));
+  expect(screen.queryByTestId("export-confirm")).toBeNull();
+  // Discard ends the attempt explicitly; the next confirm is a NEW key
+  fireEvent.click(screen.getByTestId("export-discard"));
+  await waitFor(() => expect(screen.queryByTestId("export-resumable")).toBeNull());
+  expect((screen.getByTestId("export-open") as HTMLButtonElement).disabled).toBe(false);
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
+  expect(posts().length).toBe(2);
+  expect(posts()[1]!.key).not.toBe(posts()[0]!.key);
+});
+
+test("P4-E7 a 2xx whose purpose is not the one sent is not success", async () => {
+  install(base(), [
+    [
+      201,
+      { ...exportRow(EXPORT_DONE, "completed", { target_purpose: "validation" }), replayed: false },
+    ],
+  ]);
+  mount();
+  await settled();
+  await startExport("support-reviewed", "training");
+  await waitFor(() => expect(screen.getByTestId("export-unbound")).toBeTruthy());
+  expect(screen.queryByTestId("export-done")).toBeNull();
+});
+
+test("P4-E17 the name boundary: 200 code points accepted, 201 refused (emoji count once)", async () => {
+  install(base());
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+  const open = () => screen.getByTestId("export-open") as HTMLButtonElement;
+  for (const [value, ok] of [
+    ["x".repeat(DATASET_NAME_MAX), true],
+    ["x".repeat(DATASET_NAME_MAX + 1), false],
+    ["😀".repeat(DATASET_NAME_MAX), true],
+    ["😀".repeat(DATASET_NAME_MAX + 1), false],
+  ] as const) {
+    fireEvent.change(screen.getByTestId("export-name"), { target: { value } });
+    expect(open().disabled, `${[...value].length} code points`).toBe(!ok);
+  }
+});
+
+test("P4-E21 a failed export (409 with its row) after a POST shows the localized reason and next step", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    install(base(), [
+      [409, { detail: "no_approved_records", export: exportRow(EXPORT_FAILED, "failed") }],
+    ]);
+    mount(locale);
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-failed")).toBeTruthy());
+    expect(text("export-failed"), locale).toContain(
+      locale === "en" ? "No record has been accepted yet." : "لم يُقبل أي سجل بعد.",
+    );
+    expect(text("export-failed-next"), locale).toContain(
+      locale === "en" ? "Accept at least one record" : "اقبل سجلًا واحدًا على الأقل",
+    );
+    cleanup();
+  }
+});
+
+test("P4 severity 1: a pending export never says 'Nothing was changed'; the name error is in a live region; Enter opens the confirm", async () => {
+  install(base(), [
+    [503, { detail: "argilla_unavailable", export: exportRow(EXPORT_DONE, "pending") }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resumable")).toBeTruthy());
+  expect(text("export-resumable")).not.toContain("Nothing was changed");
+  expect(text("export-resumable")).toContain("argilla_unavailable");
+  cleanup();
+  install(base());
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+  fireEvent.blur(screen.getByTestId("export-name"));
+  expect(screen.getByTestId("export-name-error").parentElement?.getAttribute("aria-live")).toBe(
+    "polite",
+  );
+  fireEvent.change(screen.getByTestId("export-name"), { target: { value: "via-enter" } });
+  fireEvent.submit(screen.getByTestId("export-form"));
+  await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
+  expect(posts().length).toBe(0);
+});

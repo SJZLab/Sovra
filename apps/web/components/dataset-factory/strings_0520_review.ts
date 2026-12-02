@@ -236,6 +236,15 @@ export const MR = {
     ar: "كان هذا التصدير قد اكتمل بالفعل؛ تُعرض نتيجته المخزنة.",
   },
   exportRecords: { en: "records in", ar: "سجلات في" },
+  exportLost: {
+    en: "The answer to this export was lost, so it may already have run. Resume sends the same request again: if it ran, its result is shown, and nothing is duplicated.",
+    ar: "فُقد الرد على هذا التصدير، لذا ربما يكون قد نُفّذ بالفعل. يُرسل الاستئناف الطلب نفسه مرة أخرى: إن كان قد نُفّذ تظهر نتيجته، ولا يتكرر شيء.",
+  },
+  resolveFirst: {
+    en: "Resume or discard the unfinished export first.",
+    ar: "استأنف التصدير غير المكتمل أو تجاهله أولًا.",
+  },
+  discardAttempt: { en: "Discard this attempt", ar: "تجاهل هذه المحاولة" },
   exportPending: {
     en: "The export is pending: a service did not answer. Resume continues the same export; nothing is duplicated.",
     ar: "التصدير قيد الانتظار: لم تستجب إحدى الخدمات. يُكمل الاستئناف التصدير نفسه دون تكرار.",

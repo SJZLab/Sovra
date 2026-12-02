@@ -863,6 +863,40 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 60_000);
 
+  test("P4-E14 focus is on the export outcome after Confirm and after Resume, never <body>", async () => {
+    const outcomeFocused = (page: Page) =>
+      page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-outcome",
+        null,
+        { timeout: 5_000 },
+      );
+    const failed = await openState(find("export: failed"), "en", "light");
+    try {
+      await outcomeFocused(failed);
+    } finally {
+      await failed.close();
+    }
+    const pending = await openState(find("export: pending, resumable"), "en", "light");
+    try {
+      // The Resume request stays in flight: focus must already be on the outcome region,
+      // not on <body> where the unmounted Resume button would leave it.
+      await pending.evaluate(() => {
+        const w = window as unknown as { fetch: typeof fetch };
+        const real = w.fetch;
+        w.fetch = ((u: RequestInfo, i?: RequestInit) =>
+          i?.method === "POST"
+            ? new Promise<Response>(() => undefined)
+            : real(u, i)) as typeof fetch;
+      });
+      await pending.getByTestId("export-resume").focus();
+      await pending.keyboard.press("Enter");
+      await pending.getByTestId("export-pending").waitFor({ state: "visible" });
+      await outcomeFocused(pending);
+    } finally {
+      await pending.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
