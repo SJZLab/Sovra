@@ -11,10 +11,10 @@ source byte is omitted from or duplicated in the extract.
   bucket and prefix are read from the secret manager (`resolve_secret_ref`, FTF-0202) and nothing
   else is read. Secret values exist only in this process's memory for the step; they are never
   stored, logged or returned.
-- Only connectors that exist are offered: `s3`/`minio` (`source_s3.py`) and `database`
-  (PostgreSQL, `source_postgres.py`, FTF-H012-P2). An `api` or trace connection is
-  `connector_not_available` (FTF-H012-P3), an `upload` connection is `not_an_ingestion_source` --
-  never a placeholder success.
+- Only connectors that exist are offered: `s3`/`minio` (`source_s3.py`), `database`
+  (PostgreSQL, `source_postgres.py`, FTF-H012-P2) and `api` / `agent_traces` /
+  `production_conversations` (REST JSON, `source_rest.py`, FTF-H012-P3). An `upload` connection is
+  `not_an_ingestion_source`; any other type is `connector_not_available` -- never a placeholder.
 - Every S3 source request goes through `app.datasets.source_s3.SourceTransport` (the private
   boundary's `source` surface when `SOVRA_PRIVATE_BOUNDARY` is set, FTF-H006 otherwise); a database
   connection goes only to the address `source_postgres.resolve_source_address` validated under the
@@ -37,6 +37,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import time
 import urllib.error
 import uuid
 from collections.abc import Callable, Iterator
@@ -90,6 +91,15 @@ from app.datasets.source_postgres import (
     resolve_source_address,
     snapshot_postgres_source,
 )
+from app.datasets.source_rest import (
+    REST_SOURCE_TYPES,
+    RestSourceGrant,
+    parse_rest_source_grant,
+    rest_extract_chunks,
+    rest_policy,
+    rest_snapshot_from_json,
+    snapshot_rest_source,
+)
 from app.datasets.source_s3 import (
     S3_SOURCE_TYPES,
     S3SourceGrant,
@@ -114,7 +124,7 @@ __all__ = [
 
 PRIVATE_NETWORKS_ENV = "SOVRA_DATASET_SOURCE_PRIVATE_NETWORKS"
 MAX_PARTS_PER_STEP = 16
-_INITIAL_POSITION: dict[str, object] = {"s3": [0, 0], "database": None}
+_INITIAL_POSITION: dict[str, object] = {"s3": [0, 0], "database": None, "rest": None}
 _HASH_CHUNK = 1024**2
 
 SessionFactory = Callable[[], Session]
@@ -142,6 +152,7 @@ class IngestionRuntime:
     max_parts_per_step: int = MAX_PARTS_PER_STEP
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     connect: Callable[..., Any] = psycopg.connect
+    sleep: Callable[[float], None] = time.sleep
 
     @classmethod
     def from_env(cls) -> IngestionRuntime | None:
@@ -159,6 +170,9 @@ class IngestionRuntime:
 
     def transport(self, grant: S3SourceGrant) -> SourceTransport:
         return SourceTransport(source_policy(grant, self.private_networks), self.boundary)
+
+    def rest_transport(self, grant: RestSourceGrant) -> SourceTransport:
+        return SourceTransport(rest_policy(grant, self.private_networks), self.boundary)
 
 
 def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
@@ -210,6 +224,8 @@ def _kind(source_type: str) -> str:
         return "s3"
     if source_type in POSTGRES_SOURCE_TYPES:
         return "database"
+    if source_type in REST_SOURCE_TYPES:
+        return "rest"
     if source_type == "upload":
         raise store.IngestionStoreError("not_an_ingestion_source")
     raise store.IngestionStoreError("connector_not_available")
@@ -275,7 +291,33 @@ def _pin_s3(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.Sn
     )
 
 
-_PINS = {"s3": _pin_s3, "database": _pin_database}
+def _rest(grant: _Grant, runtime: IngestionRuntime) -> RestSourceGrant:
+    config, credential = _config(grant.config_ref, grant.credential_ref, runtime)
+    return parse_rest_source_grant(config, credential, source_type=grant.source_type)
+
+
+def _pin_rest(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
+    rest = _rest(grant, runtime)
+    pinned = snapshot_rest_source(
+        rest, runtime.rest_transport(rest), sleep=runtime.sleep, clock=runtime.clock
+    )
+    # The extract is JSON written by this module: UTF-8.
+    if encoding != "utf-8":
+        raise SourceIngestionError("encoding_not_allowed")
+    return store.SnapshotRecord(
+        document=pinned.to_json(),
+        sha256=pinned.manifest_sha256,
+        # The full count is known only when the export completes (Section 67.1).
+        object_count=pinned.first_page_records,
+        source_bytes=0,
+        captured_at=datetime.fromisoformat(pinned.captured_at),
+        content_type="application/jsonl",
+        encoding=encoding,
+        initial_position=_INITIAL_POSITION["rest"],
+    )
+
+
+_PINS = {"s3": _pin_s3, "database": _pin_database, "rest": _pin_rest}
 
 
 def _pin(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
@@ -572,7 +614,17 @@ Chunks = Callable[[object], Iterator[ExtractChunk]]
 
 def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
     """How this step reads the source, and how the stored extract is checked at the end."""
-    if _kind(plan.grant.source_type) == "database":
+    kind = _kind(plan.grant.source_type)
+    if kind == "rest":
+        rest = _rest(plan.grant, runtime)
+        pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
+        rest_transport = runtime.rest_transport(rest)
+
+        def pages(position: object) -> Iterator[ExtractChunk]:
+            return rest_extract_chunks(rest, pin, rest_transport, position, sleep=runtime.sleep)
+
+        return pages, None
+    if kind == "database":
         database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
         pinned = postgres_snapshot_from_json(
             plan.snapshot_json, plan.snapshot_sha256, plan.captured_at

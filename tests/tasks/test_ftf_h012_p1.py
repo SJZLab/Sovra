@@ -3196,9 +3196,7 @@ def part_v() -> None:
         w.source.put("teams/a/x.jsonl", c)
         requests = len(w.source.requests)
         for source_type, code in (
-            ("api", "connector_not_available"),
-            ("agent_traces", "connector_not_available"),
-            ("production_conversations", "connector_not_available"),
+            ("ftp", "connector_not_available"),
             ("upload", "not_an_ingestion_source"),
         ):
             check(
@@ -3786,7 +3784,7 @@ def part_r() -> None:
         )
         check("R-SCOPE", "an organization without membership is 403", status == 403)
         for source_type, want, code in (
-            ("api", 409, "connector_not_available"),
+            ("ftp", 409, "connector_not_available"),
             ("upload", 409, "not_an_ingestion_source"),
         ):
             other = w.connect(source_type)

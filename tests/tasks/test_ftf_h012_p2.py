@@ -1333,11 +1333,11 @@ def part_v() -> None:
                 code_of(lambda cid=cid: w.start(cid, "k-var", runtime=runtime))
                 == "connector_not_available",
             )
-        for source_type in ("api", "agent_traces", "production_conversations"):
+        for source_type in ("ftp", "mysql"):
             cid = connect_db(source_type=source_type)
             check(
                 "V-TYPE",
-                f"a {source_type} connection is still connector_not_available (FTF-H012-P3)",
+                f"an unknown {source_type} connection is connector_not_available",
                 code_of(lambda cid=cid: w.start(cid, "k-p3", runtime=runtime))
                 == "connector_not_available",
             )

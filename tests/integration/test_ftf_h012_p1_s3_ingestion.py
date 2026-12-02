@@ -29,7 +29,7 @@ I3   interrupt / resume: a real TCP proxy cuts the source answers mid-body -- th
 I4   refusals that store nothing: versioning disabled, an empty prefix, a CSV in a multi-object
      prefix, an unknown suffix, a bad config, an unreachable endpoint (503), a private endpoint the
      deployment did not allowlist, a declared private boundary without the source endpoint;
-     an `api` connection is `connector_not_available` (`database` is FTF-H012-P2), `upload` is
+     every other connector type is FTF-H012-P2/P3; `upload` is
      `not_an_ingestion_source`; an ungranted purpose is 403; ml_engineer and held-out
 I5   isolation: another organization, another project and another connection see 404
 I6   a revoked grant fails the next step with `source_revoked`; a content sniff refusal fails
@@ -728,7 +728,6 @@ def _run(migration_url: str, app_password: str) -> None:
                 422,
                 "source_config_invalid",
             ),
-            ("api connection", connect("org1", p1_id, "api"), 409, "connector_not_available"),
             ("upload connection", connect("org1", p1_id, "upload"), 409, "not_an_ingestion_source"),
         ]
         client.put_object(source_bucket, "mixed/a.jsonl", c)
