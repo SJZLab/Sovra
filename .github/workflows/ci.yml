@@ -869,10 +869,10 @@ jobs:
           set -euo pipefail
           args=()
           while IFS= read -r t; do
-            args+=(--test "uv run python3 $t")
+            args+=(--test "uv run --no-sync python3 $t")
           done < "$TEST_LIST"
           mkdir -p reports
-          uv run python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
+          uv run --no-sync python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
             --timeout 300 --max-mutants 200 --json reports/mutation-gate.json
       - name: Scan mutation report for secrets
         if: always() && steps.select.outputs.skip == 'false'
