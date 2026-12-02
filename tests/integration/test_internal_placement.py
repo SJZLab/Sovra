@@ -30,7 +30,7 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
   S12 Every network service states whether its link is TLS; a plaintext link is accepted only in
       INTERNAL_COMPACT, on internal networks with no published port (Control-plane ruling).
   S13 The inventory states whether the Factory can reach MLflow, and that equals what the Factory's
-      MLflow client supports: today Bearer only, which this MLflow refuses (FTF-R008-P1b adds Basic).
+      MLflow client supports (HTTP Basic, the only mode this MLflow accepts).
   S11 No hidden external control plane: each provided dependency names the settings that declare
       it, and the gateway and identity provider settings are ones the Factory code reads.
 
@@ -415,7 +415,8 @@ def check_static(t: Texts) -> list[str]:
     check(
         "S10",
         "for part in master volume filer s3 client" in t["seaweedfs"]
-        and 'allowed_commonNames = "sovra-seaweedfs"' in t["seaweedfs"]
+        and 'allowed_commonNames = "sovra-seaweedfs-%s"' in t["seaweedfs"]
+        and '"$part" "$cert" "$pkey" "$owner"' in t["seaweedfs"]
         and "cd /tmp" in t["seaweedfs"],
         "SeaweedFS gRPC does not require the deployment's client certificate",
     )
@@ -778,16 +779,16 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S12",
     ),
     (
-        "MLflow claimed reachable by the Factory",
-        _sub("inventory", "    factory_reachable: false\n", "    factory_reachable: true\n"),
+        "MLflow claimed unreachable though the Factory client speaks HTTP Basic",
+        _sub("inventory", "    factory_reachable: true\n", "    factory_reachable: false\n"),
         "S13",
     ),
     (
-        "the Factory client gains HTTP Basic but the inventory still says unreachable",
+        "the Factory client loses HTTP Basic but the inventory still says reachable",
         _sub(
             "mlflow_client",
-            'headers["Authorization"] = f"Bearer {self._token}"',
-            'headers["Authorization"] = f"Basic {self._token}"',
+            'headers["Authorization"] = f"Basic {self._basic_value}"',
+            'headers["Authorization"] = f"Token {self._basic_value}"',
         ),
         "S13",
     ),
@@ -822,7 +823,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "SeaweedFS gRPC without client certificates",
-        _sub("seaweedfs", 'allowed_commonNames = "sovra-seaweedfs"', 'allowed_commonNames = ""'),
+        _sub("seaweedfs", 'allowed_commonNames = "sovra-seaweedfs-%s"', 'allowed_commonNames = ""'),
         "S10",
     ),
     (
@@ -1157,6 +1158,47 @@ print('stolen_absent=' + t(lambda: f.head_object(Bucket='sovra-probe', Key='stol
         out,
     )
 
+    # P02 (per-owner gRPC certificates): each instance accepts only its own certificate.
+    out = run_in(
+        "data",
+        PY,
+        {},
+        [
+            "python3",
+            "-c",
+            """
+import socket, ssl
+def hello(host, owner):
+    ctx = ssl.create_default_context(cafile='/c/%s/ca.pem' % owner); ctx.check_hostname = False
+    ctx.load_cert_chain('/c/%s/node.pem' % owner, '/c/%s/node.key' % owner); ctx.set_alpn_protocols(['h2'])
+    try:
+        t = ctx.wrap_socket(socket.create_connection((host, 18333), timeout=5), server_hostname=host)
+        t.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+        return 'answered' if t.recv(64) else 'closed'
+    except Exception as e:
+        return type(e).__name__
+for host in ('seaweedfs-mlflow', 'seaweedfs-factory'):
+    for owner in ('mlflow', 'factory'):
+        print('cert_%s_%s=%s' % (host, owner, hello(host, owner)))
+""",
+        ],
+        volumes=(
+            f"{PROJECT}_seaweedfs_tls_mlflow:/c/mlflow:ro",
+            f"{PROJECT}_seaweedfs_tls_factory:/c/factory:ro",
+        ),
+        user="0:0",
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P02",
+        "SeaweedFS: each instance's gRPC accepts its own certificate and refuses the other owner's",
+        lines.get("cert_seaweedfs-mlflow_mlflow") == "answered"
+        and lines.get("cert_seaweedfs-factory_factory") == "answered"
+        and lines.get("cert_seaweedfs-mlflow_factory") not in ("answered", None)
+        and lines.get("cert_seaweedfs-factory_mlflow") not in ("answered", None),
+        out,
+    )
+
     # P03 OpenBao
     res = compose(
         env,
@@ -1340,6 +1382,16 @@ print('none=%s' % g()); print('wrong=%s' % g('argilla.apikey.wrong')); print('ow
         "Argilla: no key and a wrong key are refused; the owner key is answered",
         (lines.get("none"), lines.get("wrong"), lines.get("owner")) == ("401", "401", "200"),
         out,
+    )
+
+    logs = compose(env, "logs", "--no-color", "argilla-server", "argilla-worker")
+    live_check(
+        "P07",
+        "Argilla: the owner API key and password never appear in the server or worker log",
+        logs.returncode == 0
+        and secrets_env["SOVRA_ARGILLA_OWNER_API_KEY"] not in logs.stdout + logs.stderr
+        and secrets_env["SOVRA_ARGILLA_OWNER_PASSWORD"] not in logs.stdout + logs.stderr,
+        "a credential is in the log",
     )
 
     # P08 Temporal
