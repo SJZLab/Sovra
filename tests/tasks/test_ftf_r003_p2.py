@@ -1852,6 +1852,7 @@ def scripted_gpu_host(
         {
             "index": i,
             "name": name,
+            "uuid": f"GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789a{i}",
             "capability": [8, 0],
             "total_bytes": gib * t5.GIB,
             "free_bytes": gib * t5.GIB,
