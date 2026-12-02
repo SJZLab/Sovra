@@ -45,6 +45,7 @@ import {
   type UiError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
+import { journeyHref } from "./journey_href";
 import { errorText, t0520, type M0520Key } from "./strings_0520";
 
 // ---------------------------------------------------------------------------------------------
@@ -617,11 +618,6 @@ interface Review {
   exportsNext: string | null;
 }
 
-function journeyHref(slug: string, params: Record<string, string>): string {
-  const q = new URLSearchParams(params).toString();
-  return `/${slug}?${q}`;
-}
-
 function ReportInner({
   apiBaseUrl,
   organizationId,
@@ -1049,7 +1045,7 @@ function ReportInner({
           {fact("residualRisk", <bdi>{q.residual_risk_disclosure}</bdi>, "quality-residual")}
         </dl>
         <p>
-          <a href={journeyHref("dataset-issues", params)} data-testid="link-issues">
+          <a href={journeyHref("dataset-issues", params, locale)} data-testid="link-issues">
             {tr("resolveIssues")}
           </a>
         </p>
@@ -1067,7 +1063,7 @@ function ReportInner({
       });
     const m = mapping.value;
     const link = (
-      <a href={journeyHref("dataset-mapping", params)} data-testid="link-mapping">
+      <a href={journeyHref("dataset-mapping", params, locale)} data-testid="link-mapping">
         {tr("openMapping")}
       </a>
     );
@@ -1289,7 +1285,7 @@ function ReportInner({
     const r = review.value;
     const reviewLink = (
       <p>
-        <a href={journeyHref("dataset-review", params)} data-testid="link-review">
+        <a href={journeyHref("dataset-review", params, locale)} data-testid="link-review">
           {tr("openReview")}
         </a>
       </p>
@@ -1417,11 +1413,11 @@ function ReportInner({
                 e.dataset_id ? (
                   <a
                     data-testid={`export-result-${e.id}`}
-                    href={journeyHref("dataset-report", {
-                      organizationId,
-                      projectId,
-                      datasetId: e.dataset_id,
-                    })}
+                    href={journeyHref(
+                      "dataset-report",
+                      { organizationId, projectId, datasetId: e.dataset_id },
+                      locale,
+                    )}
                   >
                     {tr("openReport")}
                     {e.dataset_version !== null

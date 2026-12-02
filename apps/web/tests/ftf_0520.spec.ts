@@ -1077,3 +1077,22 @@ test("P4-F4 an unknown error code reads as a localized unexpected answer; the co
     cleanup();
   }
 });
+
+// ---- FTF-H029-P0-F1 N1: a link to another journey keeps the language ---------------------------
+test("N1 under ar every link from the report to another journey carries lang=ar; under en none does", async () => {
+  const q = (dataset: string) => `organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}`;
+  for (const locale of ["ar", "en"] as const) {
+    install(fullRoutes());
+    mount(locale);
+    await settled();
+    const tail = locale === "ar" ? "&lang=ar" : "";
+    const href = (id: string) => screen.getByTestId(id).getAttribute("href");
+    expect(href("link-issues"), locale).toBe(`/dataset-issues?${q(DATASET)}${tail}`);
+    expect(href("link-mapping"), locale).toBe(`/dataset-mapping?${q(DATASET)}${tail}`);
+    expect(href("link-review"), locale).toBe(`/dataset-review?${q(DATASET)}${tail}`);
+    expect(href(`export-result-${EXPORT_DONE}`), locale).toBe(
+      `/dataset-report?${q(RESULT_DATASET)}${tail}`,
+    );
+    cleanup();
+  }
+});
