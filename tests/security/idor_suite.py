@@ -33,6 +33,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import glob
+import json
 import re
 import sys
 from collections.abc import Iterable, Mapping
@@ -443,7 +444,23 @@ _ROWS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
 )
 
 
+#: (collection, the collection that follows the param) -> kind, where the same parent
+#: collection holds two resource shapes. An ingestion hangs only off a NON-upload source
+#: connection (the store's `ck_dataset_source_ingestions_source_type`), an upload session only off
+#: an `upload` one (`dataset_upload_store`), so `{connection_id}` under `/ingestions` is its own
+#: kind, seeded as a real non-upload connection.
+CHILD_COLLECTION_KINDS: dict[tuple[str, str], str] = {
+    ("dataset-sources", "ingestions"): "ingestion_source_connection",
+}
+
+
 def _kind_for_param(param: str, collection: str, template: str) -> str:
+    segments = [s for s in template.split("/") if s]
+    at = segments.index("{" + param + "}")
+    child = segments[at + 1] if at + 1 < len(segments) else ""
+    override = CHILD_COLLECTION_KINDS.get((collection, child))
+    if override is not None:
+        return override
     kind = COLLECTION_KINDS.get(collection)
     if kind is None:
         raise IdorSuiteError(
@@ -840,6 +857,122 @@ def indistinguishability_problems(
     return problems
 
 
+@dataclasses.dataclass(frozen=True)
+class UnroutableUpstream:
+    """One exception to "a 5xx on an own request is a positive-control FAILURE": a route-verb
+    whose own request must reach an upstream that is unroutable BY DESIGN in the matrix
+    environment. Asserted exactly: the status, the typed code, and the number of own cells (one
+    per admitted role) that answer it -- a cell answering anything else, or an entry hit by more
+    or fewer cells (its cause removed), is RED."""
+
+    status: int
+    code: str  # a regex the typed `detail` must FULLY match (see `_GITHUB_DNS`)
+    cells: int
+    reason: str
+
+
+_GITHUB_REASON = (
+    "the GitHub routers' own base-URL seam points at https://github-api.invalid (idor_live "
+    "GITHUB_STAND_IN), so the own request makes its counted attempt and fails like an outage; "
+    "no run reaches api.github.com"
+)
+
+#: The GitHub routers answer `detail=str(exc)`: a fixed message naming the unroutable host, then
+#: the host resolver's own errno text (`[Errno -2] Name or service not known` here; another libc
+#: words it differently). Only that tail is a pattern; everything else is literal.
+_GITHUB_DNS = (
+    r"could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': DNS resolution failed "
+    r"for 'github-api\.invalid': \[Errno -?\d+\] [^\n]+"
+)
+
+#: The CLOSED table of own-cell 5xx answers (certifier RETURN B1b). Anything not listed here
+#: that answers 5xx to an own request fails its positive control.
+UNROUTABLE_UPSTREAM: dict[tuple[str, str], UnroutableUpstream] = {
+    ("POST", _PP + "/target-connections/github-resolve-ref"): UnroutableUpstream(
+        502, _GITHUB_DNS, 3, _GITHUB_REASON
+    ),
+    ("POST", _TC + "/github-source-snapshot"): UnroutableUpstream(
+        502, _GITHUB_DNS, 4, _GITHUB_REASON
+    ),
+}
+
+#: `id_class` of a positive control that matched its `UNROUTABLE_UPSTREAM` entry.
+UNROUTABLE_CLASS = "own:unroutable_upstream"
+
+
+def typed_code(observed: Observed) -> str:
+    """The typed refusal code of a JSON error body (`detail`), or "" when there is none."""
+    try:
+        detail = json.loads(observed.body).get("detail")
+    except (ValueError, AttributeError):
+        return ""
+    return detail if isinstance(detail, str) else ""
+
+
+def server_error_problems(
+    method: str, template: str, own: Observed
+) -> tuple[list[str], UnroutableUpstream | None]:
+    """A 5xx own answer is a FAILURE unless (method, template) is in `UNROUTABLE_UPSTREAM` and
+    the answer is exactly that entry's status and typed code."""
+    if own.status < 500:
+        return [], None
+    entry = UNROUTABLE_UPSTREAM.get((method, template))
+    if entry is None:
+        return [
+            f"own request answered {own.status}: a server error is never a positive control "
+            "(no UNROUTABLE_UPSTREAM entry for this route-verb)"
+        ], None
+    problems = []
+    if own.status != entry.status:
+        problems.append(f"own answered {own.status}, the exception entry says {entry.status}")
+    if re.fullmatch(entry.code, typed_code(own)) is None:
+        problems.append(
+            f"own typed code {typed_code(own)!r} does not match the entry's {entry.code!r}"
+        )
+    return problems, entry
+
+
+def unroutable_upstream_problems(
+    verdicts: Iterable[CellVerdict],
+    routes: Iterable[tuple[str, str]] | None = None,
+) -> list[CellVerdict]:
+    """One verdict per `UNROUTABLE_UPSTREAM` entry (restricted to `routes` when given): RED
+    unless exactly `entry.cells` own cells of its route-verb matched it. An entry whose cause is
+    gone (the upstream answers) is hit by 0 cells and so turns RED, as does a stale entry."""
+    hits: dict[tuple[str, str], int] = {}
+    for v in verdicts:
+        if v.id_class == UNROUTABLE_CLASS:
+            hits[(v.method, v.template)] = hits.get((v.method, v.template), 0) + 1
+    wanted = set(UNROUTABLE_UPSTREAM) if routes is None else set(routes) & set(UNROUTABLE_UPSTREAM)
+    out = []
+    for key in sorted(wanted):
+        entry, got = UNROUTABLE_UPSTREAM[key], hits.get(key, 0)
+        problems = (
+            ()
+            if got == entry.cells
+            else (
+                f"{got} own cells answered {entry.status} {entry.code!r}, entry says {entry.cells}",
+            )
+        )
+        out.append(CellVerdict(key[0], key[1], "-", "exception_table", "-", entry.status, problems))
+    return out
+
+
+def evidence_problems(verdicts: Iterable[CellVerdict]) -> list[str]:
+    """The evidence invariant (certifier RETURN B1d): no own cell is ever recorded as PASSED
+    with a 5xx, except one that matched its `UNROUTABLE_UPSTREAM` entry. Checked again over the
+    finished run, independently of how each verdict was produced."""
+    out = []
+    for v in verdicts:
+        if not (v.passed and v.id_class.startswith("own") and v.status >= 500):
+            continue
+        entry = UNROUTABLE_UPSTREAM.get((v.method, v.template))
+        if v.id_class == UNROUTABLE_CLASS and entry is not None and entry.status == v.status:
+            continue
+        out.append(f"{v.method} {v.template} {v.slot} {v.role}: own recorded passed on {v.status}")
+    return out
+
+
 def positive_control_problems(own: Observed, missing: Observed) -> list[str]:
     """`own` must differ from `missing`; if it does not the slot is vacuous
     (the suite would pass for any implementation, including a route that
@@ -1007,7 +1140,11 @@ def evaluate_positive_control(
     problems = positive_control_problems(own, missing)
     if problems and uniform_refusal_ok and own.status == 403:
         return CellVerdict(method, template, slot, "own:uniform_refusal", role, own.status, ())
-    return CellVerdict(method, template, slot, "own", role, own.status, tuple(problems))
+    # Differing from `missing` is not enough: a 500 differs too. B1b: a 5xx is a FAILURE unless
+    # it is exactly a listed unroutable-upstream answer.
+    errors, entry = server_error_problems(method, template, own)
+    id_class = UNROUTABLE_CLASS if entry is not None and not errors else "own"
+    return CellVerdict(method, template, slot, id_class, role, own.status, tuple(problems + errors))
 
 
 def evaluate_refused_role(

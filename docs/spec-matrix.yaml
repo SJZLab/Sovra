@@ -12361,8 +12361,12 @@ FTF-1504:
     never-issued, for every role its guard admits plus one refused role; response AND DB /
     object-store / outbound digests compared; zero outbound calls before a refusal (model names:
     the acting tenant's own gateway only, ruled 2026-12-02); S3 grant/key/identity layer; five
-    real protections broken in-process, each RED. BLOCKED_EXTERNAL: probe model_id only.
-    PROVISIONAL / L1-PROVEN, awaiting Control-plane L2.
+    real protections broken in-process, each RED. Returned fix FTF-1504-F3: an own 5xx fails
+    its positive control unless it is exactly an entry of the closed UNROUTABLE_UPSTREAM table
+    (GitHub 502: resolve-ref x3, source-snapshot x4), with faults legacy-ingestion-watermark
+    and github-upstream-answers RED; ingestions seeded through the store's own API; the probe
+    model_id slot driven (no NOT_EXERCISED cell). PROVISIONAL / L1-PROVEN, awaiting
+    Control-plane L2.
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1504.py
