@@ -51,6 +51,8 @@ from fastapi import FastAPI  # noqa: E402
 from sqlalchemy import create_engine, func, select  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
+import app.target_connectors.github_branch_ref_crud as branch_ref_crud  # noqa: E402
+import app.target_connectors.github_source_snapshot_crud as source_snapshot_crud  # noqa: E402
 from app.auth.audit_event_writer import AuditEvent  # noqa: E402
 from app.auth.organization_workspace_schema import (  # noqa: E402
     APP_ROLE_NAME,
@@ -64,12 +66,25 @@ from app.projects.project_routes import build_project_router  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 from app.target_connectors.agent_manifest_routes import build_agent_manifest_router  # noqa: E402
 from app.target_connectors.agent_manifest_schema import AgentManifest  # noqa: E402
+from app.target_connectors.github_branch_ref_resolver import (  # noqa: E402
+    GitHubRateLimitExceededError,
+    GitHubResolvedRef,
+)
+from app.target_connectors.github_branch_ref_routes import (  # noqa: E402
+    build_github_branch_ref_router,
+)
+from app.target_connectors.github_source_snapshot_routes import (  # noqa: E402
+    build_github_source_snapshot_router,
+)
 from app.target_connectors.target_application_connection_schema import (  # noqa: E402
     TargetApplicationConnection,
 )
 from app.target_connectors.target_source_snapshot_schema import TargetSourceSnapshot  # noqa: E402
 
 CID = "FTF-1504-F2"
+CONNECTIONS: dict[str, uuid.UUID] = {}
+#: Calls that reached the GitHub boundary (the counted stand-ins below), by route.
+GITHUB_CALLS = {"resolve-ref": 0, "source-snapshot": 0}
 FAILURES: list[str] = []
 CHECKS = [0]
 
@@ -192,7 +207,8 @@ def _seed_project_rows(
     locked: bool,
     version: int = 1,
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    """(snapshot id, manifest id) of one project: a connection, its snapshot, a manifest."""
+    """(snapshot id, manifest id) of one project: a connection, its snapshot, a manifest.
+    The connection id is recorded in `CONNECTIONS[name]`."""
     conn = TargetApplicationConnection(
         organization_id=org_id,
         project_id=project_id,
@@ -206,6 +222,7 @@ def _seed_project_rows(
     )
     session.add(conn)
     session.flush()
+    CONNECTIONS[name] = conn.id
     snap = TargetSourceSnapshot(
         organization_id=org_id,
         target_application_connection_id=conn.id,
@@ -279,10 +296,25 @@ def main() -> None:
     fixture = _Fixture({"org1": org1_id, "org2": org2_id})
     session_factory = sessionmaker(bind=app_engine)
     app = FastAPI()
+
+    # The GitHub boundary is replaced by counting stand-ins at the two crud call sites (no
+    # network in this job); a refused reference must never reach them.
+    def resolve_stand_in(**kwargs: Any) -> GitHubResolvedRef:
+        GITHUB_CALLS["resolve-ref"] += 1
+        return GitHubResolvedRef(ref=kwargs["ref"], resolved_commit_sha="e" * 40)
+
+    def capture_stand_in(**kwargs: Any) -> Any:
+        GITHUB_CALLS["source-snapshot"] += 1
+        raise GitHubRateLimitExceededError("stand-in: rate limited")
+
+    branch_ref_crud.resolve_ref_to_commit = resolve_stand_in
+    source_snapshot_crud.capture_github_source_snapshot = capture_stand_in
     for build in (
         build_project_router,
         build_evaluation_suite_router,
         build_agent_manifest_router,
+        build_github_branch_ref_router,
+        build_github_source_snapshot_router,
     ):
         app.include_router(
             build(
@@ -344,6 +376,65 @@ def main() -> None:
                     got == missing,
                 )
             check(f"{label}: nothing was written for the refused references", counts() == before)
+
+        # Body references that used to be resolved only AFTER the GitHub call.
+        github_cases: list[tuple[str, str, str, dict[str, Any], dict[str, Any], str]] = [
+            (
+                "POST github-resolve-ref target_application_connection_id",
+                f"{root}/{pa}/target-connections/github-resolve-ref",
+                "target_application_connection_id",
+                {"other project": CONNECTIONS["b"], "other organization": CONNECTIONS["g"]},
+                {"credential": "stand-in-token", "repository_identity": "acme/a", "ref": "main"},
+                "resolve-ref",
+            ),
+            (
+                "POST github-source-snapshot supersedes_snapshot_id",
+                f"{root}/{pa}/target-connections/{CONNECTIONS['a']}/github-source-snapshot",
+                "supersedes_snapshot_id",
+                {"other project": snap_b, "other organization": snap_g},
+                {"credential": "stand-in-token", "repository_identity": "acme/a", "ref": "main"},
+                "source-snapshot",
+            ),
+        ]
+        for label, path, field, foreign, extra, boundary in github_cases:
+            before, calls = counts(), GITHUB_CALLS[boundary]
+            missing = _request(
+                url, "POST", path, principal="org1", payload={**extra, field: str(uuid.uuid4())}
+            )
+            check(
+                f"{label}: a never-issued id -> 404 not_found (got {missing[0]} {missing[1]!r})",
+                missing[0] == 404 and json.loads(missing[1]) == {"detail": "not_found"},
+            )
+            for which, value in foreign.items():
+                got = _request(
+                    url, "POST", path, principal="org1", payload={**extra, field: str(value)}
+                )
+                check(
+                    f"{label}: {which} -> the same bytes as a never-issued id "
+                    f"(got {got[0]} {got[1][:120]!r})",
+                    got == missing,
+                )
+            check(
+                f"{label}: no refused reference reached GitHub "
+                f"({GITHUB_CALLS[boundary] - calls} calls)",
+                GITHUB_CALLS[boundary] == calls,
+            )
+            check(f"{label}: nothing was written for the refused references", counts() == before)
+        own_refs = {
+            "resolve-ref": (CONNECTIONS["a"], 200),
+            "source-snapshot": (snap_a, 429),
+        }
+        for label, path, field, _foreign, extra, boundary in github_cases:
+            value, expected = own_refs[boundary]
+            calls = GITHUB_CALLS[boundary]
+            status, body = _request(
+                url, "POST", path, principal="org1", payload={**extra, field: str(value)}
+            )
+            check(
+                f"{label}: the own reference reaches GitHub once and answers {expected} "
+                f"(got {status} {body[:100]!r}, {GITHUB_CALLS[boundary] - calls} calls)",
+                status == expected and GITHUB_CALLS[boundary] == calls + 1,
+            )
 
         # The own references still work.
         status, body = _request(
