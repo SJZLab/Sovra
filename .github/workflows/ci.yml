@@ -556,6 +556,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0613.py
       - name: FTF-0614-P1 negative-test proof (evaluation case artifact references -- reference and digest rules, tenant and case prefix, not_run cases carry none, store validation and result hash, engine-evidence view roles and final redaction, 06 contract; the real-service half is the evaluation-case-artifact-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0614_p1.py
+      - name: FTF-0614-P2 negative-test proof (evaluation job runner - limits at the protocol boundary with misbehaving adapters, typed preflight refusals, step traces and encrypted artifacts, bucket pin, worker entry, wiring; real Inspect bridge and P4 normalization, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0614_p2.py
       - name: FTF-0517 negative-test proof (Group-aware split engine, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0517.py
       - name: FTF-0518 negative-test proof (Split leakage detector, no DB required)
@@ -729,6 +731,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803_p2.py
       - name: FTF-0804 negative-test proof (byoc_kubernetes provider -- request and scope validation, namespace tenant assignment, FTF-0805 admission before any Job and the Job template equal to the admitted pod spec, replay / holder_conflict / create race, GPU capacity BLOCKED_EXTERNAL, every unreadable cluster answer BLOCKED, status condition mapping, bounded logs, verified cancel, cross-tenant job_not_found with the selector ignored, CLI exit codes, 08 contract parity, the pod admitted by FTF-0805's real admit_provisioning; the real-cluster half is the byoc-kubernetes-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0804.py
+      - name: FTF-0804-P4 negative-test proof (object storage identity and private endpoint -- declared workload_identity / secret_reference modes, the closed cloud injection table, the one audience-bound projected token, credentials only by secretKeyRef, the ServiceAccount binding, the endpoint on the allowed egress and private in every answer (no loopback, link-local, metadata or mixed answer), bucket and prefix derived from organisation and project; FTF-0805 requalified; the real-cluster half is in the byoc-kubernetes-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0804_p4.py
       - name: FTF-0805 negative-test proof (provisioning security policies -- live-object validator decisions over a scripted kubectl, probes with positive controls, cleanup, CLI exit codes, 08 contract parity; the real-cluster half is the provisioning-security-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0805.py
       - name: FTF-0806 negative-test proof (compute estimation -- memory fit by FTF-0702's rule on a selected real inventory device, duration and cost ranges priced by the dated FTF-1301 rate with its id and effective date, missing/zero/expired/not-yet-effective rates BLOCKED, unknown model/throughput/budget/currency never zero or within, budget headroom exceeded and not clipped, estimates refused at the settlement boundary, the provider and worker entry wiring, 08 contract parity, injected faults RED)
@@ -1962,6 +1966,21 @@ jobs:
           echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
       - name: Prove the byoc_kubernetes job lease in the real lease table (Postgres)
         run: uv run python3 tests/integration/test_ftf_0804_p3c_job_leases.py
+      - name: Start a separate Postgres for the FTF-0808-P2 proof (FTF-0808-P2-F1; same pinned digest)
+        # Roles are cluster-wide, so a second database in the same container cannot migrate. The
+        # P3c proof above leaves BYOC leases that carry a 0054 scope digest, and 0054 refuses a
+        # downgrade while one exists, so the 0808-P2 down/up cycle (and everything after it in
+        # this job) runs on an empty cluster.
+        run: |
+          docker run -d --name ftf0808-postgres -p 5433:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf0808p2 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf0808-postgres pg_isready -U sovra_migrate -d sovra_ftf0808p2 && break
+            sleep 2
+          done
+          docker exec ftf0808-postgres pg_isready -U sovra_migrate -d sovra_ftf0808p2
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5433/sovra_ftf0808p2" >> "$GITHUB_ENV"
       - name: Prove the FTF-0808-P2 reconciliation record and the verified-termination CLI (Postgres; simulated GPU inventory)
         run: uv run python3 tests/integration/test_ftf_0808_p2_reconciliation.py
       - name: Install kind
@@ -3580,6 +3599,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove evaluation case artifact references against real Postgres and the real S3 API
         run: uv run python3 tests/integration/test_ftf_0614_p1_case_artifacts.py
+      - name: Prove the evaluation job runner through the worker entry against PostgreSQL 16 and SeaweedFS
+        run: uv run python3 tests/integration/test_ftf_0614_p2_job_runner.py
 
   evaluation-run-integration:
     # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --

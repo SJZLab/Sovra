@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records | C-GPU-01, C-GPU-02, C-PROV-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage | C-GPU-01, C-GPU-02, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -81,7 +81,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 |---|---|---|---|
 | C-TEN-01 Postgres FORCE row-level security and tenant GUC | certified | live | `apps/api/app/auth/tenant_isolation_query_guards.py` :: `execute_tenant_scoped` |
 | C-TEN-02 Resource ownership (IDOR) guard | certified | live | `apps/api/app/auth/resource_authorization.py` :: `authorize_resource_ownership` |
-| C-TEN-03 Tenant object-key policy | certified | library-only | `packages/storage/tenant_policy.py` :: `validate_object_key_belongs_to_tenant` |
+| C-TEN-03 Tenant object-key policy | certified | operator-cli | `packages/storage/tenant_policy.py` :: `validate_object_key_belongs_to_tenant` |
 | C-AUTH-01 OIDC login and session cookie | certified | live | `apps/api/app/auth/oidc_login.py` :: `build_oidc_login_router` |
 | C-AUTH-02 RBAC on every `/api/v1` route | certified | live | `apps/api/app/auth/rbac_middleware.py` :: `require_role` |
 | C-AUTH-03 Live session principal and membership | certified | live | `apps/api/app/auth/session_principal.py` :: `SessionPrincipalResolver` |
@@ -98,12 +98,13 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-EGR-01 Canary secrets and egress verification | certified | library-only | `packages/security/egress_capture_verification.py` :: `verify_egress` |
 | C-EGR-02 Zero-egress qualification report | certified | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
 | C-PRIV-01 Declared private boundary and metadata-only workflow history | certified | live (storage path, opt-in) | `packages/security/privacy_boundary.py` :: `load_private_boundary` |
-| C-EVAL-01 Inspect runtime network guard and model-request screen | certified | library-only | `workers/evaluation/adapters/inspect_adapter/runtime_bridge.py` :: `run_suite_through_runtime` |
+| C-EVAL-01 Inspect runtime network guard and model-request screen | certified | operator-cli | `workers/evaluation/adapters/inspect_adapter/runtime_bridge.py` :: `run_suite_through_runtime` |
 | C-MOD-01 Authorized catalog and revocation | certified | live | `packages/litellm_client/access_guard.py` :: `require_model_access` |
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
 | C-GPU-02 Verified termination with a durable reconciliation record | provisional | operator-cli | `apps/api/app/compute/reconciliation_store.py` :: `update_record` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
+| C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | library-only | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
 | C-REV-02 Review queue and response integrity | certified | library-only | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
 | C-REV-03 Immutable review export | not-built | none | (FTF-R006-P3, FTF-0520) |
@@ -124,14 +125,14 @@ current behavior.
 | ID | Risk | Basis | Control | Owner task |
 |---|---|---|---|---|
 | R01 | CSRF: the CSRF check is built and tested but no `/api/v1` route uses it. The only mitigation in the running app is the `Secure`, `HttpOnly`, `SameSite=Lax` session cookie set by `build_oidc_login_router`, which stops cross-site POST from carrying the cookie on current browsers but is not a token check. | by-construction | C-CSRF-01 | FTF-1503 follow-up wiring |
-| R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen, the zero-egress judge policy and the split-leakage engine call `enforce_effect` but have no live entry point; content-free telemetry is emitted only by the BYOC Kubernetes operator commands (no HTTP route emits through it), and the workflow payload policy has no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
+| R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen (reached only through the evaluation worker command, whose suites run model-less, so it screens nothing yet), the zero-egress judge policy and the split-leakage engine call `enforce_effect` but enforce no live effect; content-free telemetry is emitted only by the BYOC Kubernetes operator commands (no HTTP route emits through it), and the workflow payload policy has no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
 | R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. Pinned by `tests/integration/test_ftf_0902_network_policy_enforcement.py` and `tests/integration/test_ftf_0805_provisioning_security.py`. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
 | R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Follow-up FTF-0909-F1 residuals: the evidence digest is a self-digest, so a writer with access to the evidence directory can rewrite evidence and digest together; a `qualified` verdict is unreachable today because five probes are hard-coded as not runnable (cloud node, GPU node, owner gateway key, Temporal history, the FTF-H027-P3 cluster tests). Pinned by `tests/tasks/test_ftf_0909.py`. | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
 | R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py`. | tested | C-GPU-01 | FTF-0802, FTF-0803 |
 | R06 | Provisioning security policies are not certified on main yet (round 2 merged in PR #1156; certification recorded by tracker PR #1160). | by-construction | C-PROV-01 | FTF-0805 |
 | R07 | Review identity and queue integrity are proven against a real Argilla server in CI, but no API route exposes review yet, and no export exists, so export integrity is unproven. | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
 | R08 | No container image scan, SBOM or artifact signing exists, so a vulnerable base image or a swapped artifact is not detected before release. | by-construction | C-SCAN-03 | FTF-1507, FTF-1508, FTF-1509 |
-| R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; but the read-side key validator has no live caller, and there is no cache or model-serving path to test yet. Pinned by `tests/security/tenant_isolation_suite.py`. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
+| R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; the read-side key validator runs only in the evaluation worker command (case artifacts, FTF-0614-P2), not on any HTTP read path, and there is no cache or model-serving path to test yet. Pinned by `tests/security/tenant_isolation_suite.py`. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
 | R10 | The in-memory session revocation and refresh-token stores are per process; a multi-instance deployment does not share revocations. | by-construction | C-AUTH-01 | FTF-1812 |
 | R11 | There is no dedicated injection suite. SQL tenant context uses a parameterized `set_config` call and SQLAlchemy bound parameters, but no test fuzzes routes for injection. | by-construction | C-INJ-01 | FTF-1502, FTF-R012 |
 | R12 | Route attestation and catalog revocation are certified, but attestation is not on a live request path; a substituted route is detected only where a caller runs `attest_route`. | by-construction | C-MOD-02 | FTF-H024 |
@@ -207,9 +208,10 @@ controls:
       - packages/storage/tenant_policy.py::build_tenant_scoped_object_key
     tests:
       - tests/tasks/test_ftf_h003.py
-    wiring: library-only
-    proof: Unit and fault-injection tests of key construction and validation.
-    limits: No live caller validates a read key against its tenant yet.
+    wiring: operator-cli
+    entry: [workers/evaluation/__main__.py]
+    proof: Unit and fault-injection tests of key construction and validation. The evaluation worker command (FTF-0614-P2) builds every case-artifact key with build_tenant_scoped_object_key and validates the read-back key against the run's organization before any storage call (read_case_artifact).
+    limits: Only the evaluation worker command reads an object by a stored key and validates it; no HTTP route does yet.
   - id: C-AUTH-01
     title: OIDC login (PKCE, nonce) and signed session cookie
     areas: [rbac]
@@ -455,9 +457,10 @@ controls:
     tests:
       - tests/tasks/test_ftf_r004_p3.py
       - tests/integration/test_inspect_target_bridge.py
-    wiring: library-only
-    proof: An audit hook refuses any connection, send or unallowlisted process during a suite run (outbound_call_blocked, network_attempts counted); all three GIT-ALLOWLIST-ESCAPE routes refused against an outside listener; the provider screen applies FTF-0901 before any model request.
-    limits: No route or worker entry point runs a suite yet; in-process guard only (OS-level denial deferred to FTF-H020); the Python 3.11 socket-walk gap is open until PR #1159 merges; see R16 and R17.
+    wiring: operator-cli
+    entry: [workers/evaluation/__main__.py]
+    proof: An audit hook refuses any connection, send or unallowlisted process during a suite run (outbound_call_blocked, network_attempts counted); all three GIT-ALLOWLIST-ESCAPE routes refused against an outside listener; the provider screen applies FTF-0901 before any model request. The evaluation worker command `python -m workers.evaluation run-development-suite` (FTF-0614-P2) runs every suite through it, with no open database connection (NullPool) and the runtime limits of the job runner.
+    limits: Suites run only from the evaluation worker command, model-less (the registered adapter calls no model, so the model-request screen screens nothing yet; real model routes are FTF-0614-P3, BLOCKED_EXTERNAL); no HTTP route starts a run; in-process guard only (OS-level denial deferred to FTF-H020); see R17.
   - id: C-MOD-01
     title: Authorized LiteLLM catalog and revocation
     areas: [private_data_path]
@@ -536,6 +539,24 @@ controls:
     entry: [workers/training/__main__.py]
     proof: On kind with Calico, admission turns red naming the control when the NetworkPolicy, Pod Security level, cluster-admin binding, ResourceQuota or token automount is wrong; on kindnet it is BLOCKED.
     limits: Local kind cluster only; see R03 and R06.
+  - id: C-STO-01
+    title: Job object storage identity and private endpoint
+    areas: [private_data_path, secret_handling]
+    status: provisional
+    tasks: [FTF-0804]
+    implementation:
+      - workers/training/provisioning_security_policies.py::storage_pod_parts
+      - workers/training/provisioning_security_policies.py::ObjectStorage
+      - workers/training/provisioning_security_policies.py::admit_provisioning
+      - workers/training/byoc_kubernetes_provider.py::storage_location
+    tests:
+      - tests/tasks/test_ftf_0804_p4.py
+      - tests/tasks/test_ftf_0805.py
+      - tests/integration/test_ftf_0804_byoc_kubernetes.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A job declares workload_identity (the ServiceAccount carries exactly the declared cloud binding; one audience-bound projected token, at most an hour; automount stays off) or secret_reference (credentials only by secretKeyRef); a closed per-cloud table is all a webhook may inject; the endpoint must be the allowed egress and resolve only to private addresses (no loopback, link-local, metadata or mixed answer) in the probe pod; bucket and prefix come from organisation and project. On kind with an in-cluster S3 store, a job reads and writes its own bucket, is denied on another tenant's and another project's, and a public or undeclared endpoint is refused before any Job exists.
+    limits: Cloud IAM enforcement (EKS, GKE, AKS workload identity) is not proven on kind; the binding and token checks are. Local kind cluster only; see R03.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
