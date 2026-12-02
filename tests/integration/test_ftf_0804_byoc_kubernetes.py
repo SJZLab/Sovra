@@ -558,6 +558,8 @@ def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
         gpu,
     )
 
+    run_gpu_estimate(name)
+
     k("taint", "nodes", name, "dedicated=ml:NoSchedule")
     try:
         rc, pool = pool_of("gpu-taint")
@@ -593,6 +595,68 @@ def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
         names == [f"job.batch/{only_job}"],
         names,
     )
+
+
+def run_gpu_estimate(name: str) -> None:
+    """FTF-0804-P3a on the real cluster: `estimate` reads the GPU node's live GPU Feature Discovery
+    labels through the real kubectl. The pool has no device plugin, so the estimate is BLOCKED
+    external exactly as a submit is; it is never made on an assumed device. The inputs (config,
+    dated rate) are FTF-0806's fixtures: this job has no database."""
+    from workers.training.byoc_kubernetes_provider import BYOCKubernetesProvider
+    from workers.training.provisioning_security_policies import SubprocessKubectl
+
+    t6 = _load("ftf0806_task", "tests/tasks/test_ftf_0806.py")
+
+    def estimate(gpus: int, project: str = PROJ) -> dict:
+        provider = BYOCKubernetesProvider(
+            kubectl=SubprocessKubectl(f"kind-{CLUSTER}"),
+            organization_id=ORG,
+            project_id=project,
+            namespace=NS,
+        )
+        result = provider.estimate_now(gpus, t6.request(device_uuid="")).to_dict()
+        print(json.dumps(result, sort_keys=True))
+        return result
+
+    labels = ("nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB", "nvidia.com/gpu.memory=81920")
+    k("label", "node", name, "--overwrite", *labels)
+    try:
+        rc, pool = pool_of("gpu-estimate")
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-estimate",
+            "validate reads the node's GPU Feature Discovery product and memory labels",
+            node.get("product") == "NVIDIA-A100-SXM4-80GB" and node.get("memory_mib") == 81920,
+            pool,
+        )
+        blocked = estimate(1)
+        check(
+            "gpu-estimate",
+            "no device plugin -> BLOCKED_EXTERNAL gpu_capacity_unavailable, never an estimate",
+            blocked.get("status") == "BLOCKED"
+            and blocked.get("kind") == "estimate"
+            and blocked.get("provider") == "byoc_kubernetes"
+            and blocked.get("code") == "gpu_capacity_unavailable"
+            and blocked.get("blocked_external") is True
+            and "device plugin" in str(blocked.get("detail")),
+            blocked,
+        )
+        cpu = estimate(0)
+        check(
+            "gpu-estimate",
+            "a CPU-only job -> cpu_estimate_unsupported",
+            cpu.get("code") == "cpu_estimate_unsupported",
+            cpu,
+        )
+        other = estimate(1, project=OTHER_PROJ)
+        check(
+            "gpu-estimate",
+            "another project's estimate -> namespace_not_assigned_to_tenant",
+            other.get("code") == "namespace_not_assigned_to_tenant",
+            other,
+        )
+    finally:
+        k("label", "node", name, "nvidia.com/gpu.product-", "nvidia.com/gpu.memory-")
 
 
 def psi_probes() -> tuple[str, ...]:
