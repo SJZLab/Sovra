@@ -38,6 +38,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -335,6 +336,177 @@ def run(owner: Any) -> None:
         and all(counts(lines, i).get("orphan_cleared") == 0 for i in (0, 1))
         and all(counts(lines, i).get("unowned") == 1 for i in (0, 1)),
         lines,
+    )
+    run_rulings(owner, allowed, denied, live)
+
+
+def class_of(lines: list[dict], lease: str, index: int = 0) -> list[str]:
+    """The classes a pass gave one lease (by id, so other scenarios' Jobs do not matter)."""
+    found = lines[index].get("findings") if len(lines) > index else None
+    return [str(f.get("classification")) for f in found or [] if f.get("lease_id") == lease]
+
+
+def owner_rewrite(owner: Any, record: str, assignments: str) -> None:
+    """A row rewrite only the migration owner can make, past the one-way trigger: it stands in for
+    a lease written in ANOTHER cluster (another kube-system UID) or acquired an hour ago."""
+    from sqlalchemy import text
+
+    with owner.begin() as conn:
+        conn.execute(text("SET LOCAL session_replication_role = replica"))
+        conn.execute(
+            text(f"UPDATE compute_device_leases SET {assignments} WHERE id = CAST(:i AS uuid)"),
+            {"i": record},
+        )
+
+
+def lease_state(owner: Any, record: str) -> str | None:
+    return b4.lease_state(owner, record)
+
+
+def run_rulings(owner: Any, allowed: str, denied: str, live: str) -> None:
+    """Control-plane rulings 4 and 9 on the real cluster and database."""
+    sleeper = ["sh", "-c", "sleep 600"]
+
+    # A signed Job whose lease says it lives in ANOTHER cluster (same org, same namespace name,
+    # another kube-system UID): never touched here, even released.
+    rc, sub = b4.submit("0809-other-scope", allowed, denied, "holder-0809-other", sleeper)
+    lease, record, name = (
+        str(sub.get("lease_id")),
+        str(sub.get("lease_record_id")),
+        str(sub.get("job_name")),
+    )
+    other = (
+        __import__("hashlib")
+        .sha256(f"byoc_kubernetes\nanother-cluster-uid\n{NS}".encode())
+        .hexdigest()
+    )
+    owner_rewrite(
+        owner, record, f"scope_digest = '{other}', state = 'released', released_at = now()"
+    )
+    rc, lines, events = sweep("other-scope")
+    check(
+        "other-scope",
+        "a signed Job whose released lease names another cluster's scope: scope_mismatch, "
+        "untouched",
+        rc == 0 and class_of(lines, lease) == ["scope_mismatch"] and job_exists(name),
+        lines,
+    )
+
+    # A pass that dies between delete and verify: a finalizer holds the deleted Job, so the run
+    # ends RECONCILIATION_REQUIRED with a durable record; once the finalizer is lifted the next
+    # pass finishes that record although the Job is no longer listed.
+    rc, sub = b4.submit("0809-finalizer", allowed, denied, "holder-0809-final", sleeper)
+    lease, record, name = (
+        str(sub.get("lease_id")),
+        str(sub.get("lease_record_id")),
+        str(sub.get("job_name")),
+    )
+    k(
+        "-n",
+        NS,
+        "patch",
+        "job",
+        name,
+        "--type",
+        "merge",
+        "-p",
+        '{"metadata":{"finalizers":["sovra.io/test-hold"]}}',
+    )
+    release_lease(owner, record)
+    rc, lines, events = sweep("held")
+    stored = record_for(owner, lease)
+    check(
+        "held",
+        "a deleted Job a finalizer holds: orphan_unresolved, record RECONCILIATION_REQUIRED "
+        "with the charge open, FTF-0808's reconciliation_alert, exit 3",
+        rc == 3
+        and class_of(lines, lease) == ["orphan_unresolved"]
+        and stored is not None
+        and stored["state"] == "RECONCILIATION_REQUIRED"
+        and stored["pending_charges_open"] is True
+        and any(e.get("event") == "reconciliation_alert" for e in events),
+        {"lines": lines, "record": stored},
+    )
+    k("-n", NS, "patch", "job", name, "--type", "merge", "-p", '{"metadata":{"finalizers":null}}')
+    deadline = time.monotonic() + 180
+    while b4.jobs_for(lease) and time.monotonic() < deadline:
+        time.sleep(3)
+    rc, lines, events = sweep("finish")
+    stored = record_for(owner, lease)
+    check(
+        "finish",
+        "the next pass works the unfinished record to CLEARED although its Job is no longer listed",
+        rc == 0
+        and class_of(lines, lease) == ["orphan_cleared"]
+        and stored is not None
+        and stored["state"] == "CLEARED",
+        {"lines": lines, "record": stored},
+    )
+
+    # An active lease whose Job was removed out of band, acquired an hour ago: reported on the
+    # first pass, released through FTF-0808 on the second (two consecutive passes, past grace).
+    rc, sub = b4.submit("0809-stale", allowed, denied, "holder-0809-stale", sleeper)
+    stale, stale_record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    rc, young_sub = b4.submit("0809-young", allowed, denied, "holder-0809-young", sleeper)
+    young, young_record = str(young_sub.get("lease_id")), str(young_sub.get("lease_record_id"))
+    for job_name in (str(sub.get("job_name")), str(young_sub.get("job_name"))):
+        k("-n", NS, "delete", "job", job_name, "--cascade=foreground", "--wait=true")
+    deadline = time.monotonic() + 180
+    while (b4.jobs_for(stale) or b4.jobs_for(young)) and time.monotonic() < deadline:
+        time.sleep(3)
+    owner_rewrite(owner, stale_record, "acquired_at = now() - interval '1 hour'")
+    rc, lines, events = sweep("stale", "--passes", "2", "--every", "10")
+    check(
+        "stale",
+        "an hour-old active lease with no Job: lease_without_resource on pass 1, "
+        "stale_lease_cleared on pass 2, the lease released in Postgres, record CLEARED",
+        rc == 0
+        and class_of(lines, stale, 0) == ["lease_without_resource"]
+        and class_of(lines, stale, 1) == ["stale_lease_cleared"]
+        and lease_state(owner, stale_record) == "released"
+        and (record_for(owner, stale) or {}).get("state") == "CLEARED",
+        lines,
+    )
+    check(
+        "provision-race",
+        "a lease seconds old with no Job yet survives both passes (reported, still active)",
+        class_of(lines, young, 0) == ["lease_without_resource"]
+        and class_of(lines, young, 1) == ["lease_without_resource"]
+        and lease_state(owner, young_record) == "active",
+        lines,
+    )
+    store_rls(live)
+
+
+def store_rls(live: str) -> None:
+    """The two read-only listings as the restricted `sovra_app` role under FORCE row-level
+    security: another organization sees none of this organization's leases or records."""
+    import uuid as uuidlib
+
+    from workers.training.device_lease_binding import SqlJobLeaseStore
+    from workers.training.reconciliation_binding import SqlReconciliationStore
+
+    env = b4.BACKEND_ENV
+    mine = SqlJobLeaseStore.from_environment(env, uuidlib.UUID(ORG), request_id="rls-a")
+    theirs = SqlJobLeaseStore.from_environment(env, uuidlib.UUID(OTHER_ORG), request_id="rls-b")
+    check(
+        "rls",
+        "list_active as sovra_app: this organization's active leases visible, none to another",
+        bool(mine.list_active()) and theirs.list_active() == [],
+    )
+    import asyncio
+
+    open_mine = SqlReconciliationStore.from_environment(
+        env, uuidlib.UUID(ORG), scope=live, request_id="rls-c"
+    )
+    open_theirs = SqlReconciliationStore.from_environment(
+        env, uuidlib.UUID(OTHER_ORG), scope=live, request_id="rls-d"
+    )
+    check(
+        "rls",
+        "list_open as sovra_app: another organization lists none of this organization's records",
+        asyncio.run(open_theirs.list_open("byoc_kubernetes")) == []
+        and isinstance(asyncio.run(open_mine.list_open("byoc_kubernetes")), list),
     )
 
 
