@@ -21,6 +21,7 @@ import {
   RATIONALE_MAX,
 } from "../components/dataset-factory/dataset_review_ui";
 import { MR, REVIEW_ERRORS } from "../components/dataset-factory/strings_0520_review";
+import { PHRASES } from "../components/ui/phrases";
 import {
   API,
   DATASET,
@@ -532,6 +533,8 @@ test("CP3 an admin role renders Reconcile and Sync; reconcile reports the drift 
   expect(screen.getByTestId("admin-reconciled").getAttribute("role")).toBe("status");
   await waitFor(() => expect(gets(ITEMS(QUEUE))).toBe(2));
   fireEvent.click(screen.getByTestId("admin-sync"));
+  await waitFor(() => expect(screen.getByTestId("sync-confirm")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("sync-confirm"));
   await waitFor(() => expect(screen.getByTestId("admin-synced")).toBeTruthy());
   expect(text("admin-synced")).toBe("Reviewers synced: members 4; removed 1; revoked 1");
   expect(postsTo(RECONCILE(QUEUE)).length).toBe(1);
@@ -593,4 +596,124 @@ test("CP3 an admin action whose answer is malformed is not shown as done", async
   fireEvent.click(screen.getByTestId("admin-reconcile"));
   await waitFor(() => expect(screen.getByTestId("admin-error")).toBeTruthy());
   expect(screen.queryByTestId("admin-reconciled")).toBeNull();
+});
+
+// ---- FTF-0520-P4 (certifier severity-2 findings and pins) --------------------------------------
+test("P4-F3 one label, one meaning: a retry that writes says so; a dismiss says Dismiss; a read says Reload", async () => {
+  // a refused create offers a retry that POSTs again, labelled as a retry
+  install(noQueue(), {
+    [REVIEWS]: [
+      [503, { detail: "argilla_unavailable" }],
+      [503, { detail: "argilla_unavailable" }],
+    ],
+  });
+  mount();
+  await settled();
+  fireEvent.click(screen.getByTestId("queue-create"));
+  await waitFor(() => expect(screen.getByTestId("create-refused")).toBeTruthy());
+  expect(text("create-refused-reload")).toBe(MR.retryCreate.en);
+  fireEvent.click(screen.getByTestId("create-refused-reload"));
+  await waitFor(() => expect(postsTo(REVIEWS).length).toBe(2));
+  cleanup();
+  // a refused admin action offers Dismiss, which sends nothing
+  install(adminRoutes({ role: "organization_admin" }), {
+    [RECONCILE(QUEUE)]: [[403, { detail: "role_not_authorized" }]],
+  });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-refused")).toBeTruthy());
+  expect(text("admin-refused-reload")).toBe(MR.dismiss.en);
+  fireEvent.click(screen.getByTestId("admin-refused-reload"));
+  await waitFor(() => expect(screen.queryByTestId("admin-refused")).toBeNull());
+  expect(postsTo(RECONCILE(QUEUE)).length).toBe(1);
+  cleanup();
+  // a failed read offers Reload, which only reads
+  install({ ...readyRoutes(), [ITEMS(QUEUE)]: [503, { detail: "argilla_unavailable" }] });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
+  expect(text("items-refused-reload")).toBe(MR.reload.en);
+  fireEvent.click(screen.getByTestId("items-refused-reload"));
+  await waitFor(() => expect(gets(ITEMS(QUEUE))).toBe(2));
+  expect(calls.filter((c) => c.method === "POST").length).toBe(0);
+});
+
+test("P4-F4 an unknown code reads as a localized unexpected answer; the code once, in its own <bdi>; a fitting recovery", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    install({ ...readyRoutes(), [ITEMS(QUEUE)]: [500, { detail: "brand_new_failure" }] });
+    mount(locale);
+    await settled();
+    await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
+    const all = text("items-refused") ?? "";
+    expect(all, locale).toContain(MR.unexpectedAnswer[locale]);
+    expect(all.split("brand_new_failure").length - 1, locale).toBe(1);
+    expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
+    expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);
+    const next = screen.getByTestId("items-refused-next");
+    expect(next.textContent, locale).toBe(`${MR.unexpectedNext[locale]} brand_new_failure`);
+    expect(next.querySelector("bdi")?.textContent).toBe("brand_new_failure");
+    cleanup();
+  }
+});
+
+test("P4-F5 a refused decision with an unknown code still names the next step; the code once, in its own <bdi>", async () => {
+  install(readyRoutes(), { [RESPONSES(QUEUE)]: [[400, { detail: "brand_new_refusal" }]] });
+  mount();
+  await settled();
+  await decide(ITEM_A, "accept");
+  await waitFor(() => expect(screen.getByTestId(`item-alert-${ITEM_A}`)).toBeTruthy());
+  const box = screen.getByTestId(`item-alert-${ITEM_A}`);
+  expect(box.textContent).toContain(MR.unexpectedAnswer.en);
+  expect(box.textContent).toContain(MR.unexpectedDecisionNext.en);
+  expect((box.textContent ?? "").split("brand_new_refusal").length - 1).toBe(1);
+  expect(screen.getByTestId(`item-ref-${ITEM_A}`).tagName).toBe("BDI");
+  expect(text(`item-ref-${ITEM_A}`)).toBe("brand_new_refusal");
+});
+
+test("P4-F6 Sync reviewers asks for confirmation first; Cancel sends nothing; Confirm sends once", async () => {
+  install(adminRoutes({ role: "organization_admin" }), {
+    [SYNC]: [[200, { members: 4, removed: 1, revocations_completed: 0, revoked: 1 }]],
+  });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-sync")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-sync"));
+  await waitFor(() => expect(screen.getByTestId("sync-confirm")).toBeTruthy());
+  expect(screen.getByRole("alertdialog")).toBeTruthy();
+  expect(postsTo(SYNC).length).toBe(0);
+  fireEvent.click(screen.getByTestId("sync-cancel"));
+  await waitFor(() => expect(screen.queryByTestId("sync-confirm")).toBeNull());
+  expect(postsTo(SYNC).length).toBe(0);
+  fireEvent.click(screen.getByTestId("admin-sync"));
+  await waitFor(() => expect(screen.getByTestId("sync-confirm")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("sync-confirm"));
+  await waitFor(() => expect(screen.getByTestId("admin-synced")).toBeTruthy());
+  expect(postsTo(SYNC).length).toBe(1);
+});
+
+test("P4-V24 a non-OK role reply hides the admin controls whatever its body says", async () => {
+  for (const status of [403, 404, 500]) {
+    install(adminRoutes({ role: "organization_admin" }, status));
+    mount();
+    await settled();
+    await waitFor(() => expect(screen.getByTestId("admin-hidden")).toBeTruthy());
+    expect(screen.queryByTestId("admin-reconcile"), String(status)).toBeNull();
+    expect(screen.queryByTestId("admin-sync"), String(status)).toBeNull();
+    cleanup();
+  }
+});
+
+test("P4-F3 a failed admin action (network) offers Dismiss, which sends nothing", async () => {
+  install(adminRoutes({ role: "organization_admin" }), { [RECONCILE(QUEUE)]: [[-1, null]] });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-error")).toBeTruthy());
+  expect(text("admin-error-reload")).toBe(MR.dismiss.en);
+  fireEvent.click(screen.getByTestId("admin-error-reload"));
+  await waitFor(() => expect(screen.queryByTestId("admin-error")).toBeNull());
+  expect(postsTo(RECONCILE(QUEUE)).length).toBe(1);
 });

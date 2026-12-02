@@ -18,6 +18,7 @@ import {
   EXPORT_SCAN_PAGES,
 } from "../components/dataset-factory/dataset_review_export_ui";
 import { DatasetReview } from "../components/dataset-factory/dataset_review_ui";
+import { PHRASES } from "../components/ui/phrases";
 import {
   API,
   DATASET,
@@ -520,4 +521,228 @@ test("R5 after Show more exports or a list Reload, focus is on the export headin
   await waitFor(() => expect(screen.getByTestId("exports-none")).toBeTruthy());
   const h2 = within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0]!;
   expect(document.activeElement).toBe(h2);
+});
+
+test("P4-F4 an unknown code on export (4xx and 5xx; refused and listed): localized, the code once in its own <bdi>, never 'check your connection'", async () => {
+  for (const status of [422, 500]) {
+    install(base(), [[status, { detail: "brand_new_export_refusal" }]]);
+    mount("ar");
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-refused")).toBeTruthy());
+    const all = text("export-refused") ?? "";
+    expect(all, String(status)).toContain("أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.");
+    expect(all.split("brand_new_export_refusal").length - 1, String(status)).toBe(1);
+    expect(all, String(status)).not.toContain(PHRASES.errorRecoveryStep.ar);
+    const next = screen.getByTestId("export-refused-next");
+    expect(next.querySelector("bdi")?.textContent).toBe("brand_new_export_refusal");
+    cleanup();
+  }
+  install({ ...base("ml_engineer"), [EXPORTS()]: [500, { detail: "brand_new_list_failure" }] });
+  mount("ar");
+  await settled();
+  const box = screen.getByTestId("exports-error");
+  expect((box.textContent ?? "").split("brand_new_list_failure").length - 1).toBe(1);
+  expect(box.textContent).not.toContain(PHRASES.errorRecoveryStep.ar);
+  expect(screen.getByTestId("exports-error-ref").querySelector("bdi")?.textContent).toBe(
+    "brand_new_list_failure",
+  );
+});
+
+test("P4 the result dataset's version reads 'version N' (localized), not 'vN'", async () => {
+  install(base("ml_engineer", [exportRow(EXPORT_DONE, "completed")]));
+  mount("ar");
+  await settled();
+  expect(text(`export-result-${EXPORT_DONE}`)).toContain("الإصدار");
+  expect(text(`export-result-${EXPORT_DONE}`)).not.toMatch(/\(v\d/);
+});
+
+// ---- P3 certifier findings, carried into FTF-0520-P4 ------------------------------------------
+test("P4-X1 a lost reply says the export may already have run, with the verify-state step; no NEW attempt until Resume or Discard", async () => {
+  install(base(), [
+    [-1, null],
+    [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: false }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resumable")).toBeTruthy());
+  const box = screen.getByTestId("export-resumable");
+  expect(box.textContent).toContain("may already have run");
+  expect(box.textContent).toContain(PHRASES.recoveryVerifyState.en);
+  const open = screen.getByTestId("export-open") as HTMLButtonElement;
+  expect(open.disabled).toBe(true);
+  expect(
+    document.getElementById(open.getAttribute("aria-describedby")!.split(" ").at(-1)!)?.textContent,
+  ).toBe("Resume or discard the unfinished export first.");
+  // Enter in the name field cannot start a new attempt either
+  fireEvent.submit(screen.getByTestId("export-form"));
+  expect(screen.queryByTestId("export-confirm")).toBeNull();
+  // Discard ends the attempt explicitly; the next confirm is a NEW key
+  fireEvent.click(screen.getByTestId("export-discard"));
+  await waitFor(() => expect(screen.queryByTestId("export-resumable")).toBeNull());
+  expect((screen.getByTestId("export-open") as HTMLButtonElement).disabled).toBe(false);
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
+  expect(posts().length).toBe(2);
+  expect(posts()[1]!.key).not.toBe(posts()[0]!.key);
+});
+
+test("P4-E7 a 2xx whose purpose is not the one sent is not success", async () => {
+  install(base(), [
+    [
+      201,
+      { ...exportRow(EXPORT_DONE, "completed", { target_purpose: "validation" }), replayed: false },
+    ],
+  ]);
+  mount();
+  await settled();
+  await startExport("support-reviewed", "training");
+  await waitFor(() => expect(screen.getByTestId("export-unbound")).toBeTruthy());
+  expect(screen.queryByTestId("export-done")).toBeNull();
+});
+
+test("P4-E17 the name boundary: 200 code points accepted, 201 refused (emoji count once)", async () => {
+  install(base());
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+  const open = () => screen.getByTestId("export-open") as HTMLButtonElement;
+  for (const [value, ok] of [
+    ["x".repeat(DATASET_NAME_MAX), true],
+    ["x".repeat(DATASET_NAME_MAX + 1), false],
+    ["😀".repeat(DATASET_NAME_MAX), true],
+    ["😀".repeat(DATASET_NAME_MAX + 1), false],
+  ] as const) {
+    fireEvent.change(screen.getByTestId("export-name"), { target: { value } });
+    expect(open().disabled, `${[...value].length} code points`).toBe(!ok);
+  }
+});
+
+test("P4-E21 a failed export (409 with its row) after a POST shows the localized reason and next step", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    install(base(), [
+      [409, { detail: "no_approved_records", export: exportRow(EXPORT_FAILED, "failed") }],
+    ]);
+    mount(locale);
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-failed")).toBeTruthy());
+    expect(text("export-failed"), locale).toContain(
+      locale === "en" ? "No record has been accepted yet." : "لم يُقبل أي سجل بعد.",
+    );
+    expect(text("export-failed-next"), locale).toContain(
+      locale === "en" ? "Accept at least one record" : "اقبل سجلًا واحدًا على الأقل",
+    );
+    cleanup();
+  }
+});
+
+test("P4 severity 1: a pending export never says 'Nothing was changed'; the name error is in a live region; Enter opens the confirm", async () => {
+  install(base(), [
+    [503, { detail: "argilla_unavailable", export: exportRow(EXPORT_DONE, "pending") }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resumable")).toBeTruthy());
+  expect(text("export-resumable")).not.toContain("Nothing was changed");
+  expect(text("export-resumable")).toContain("argilla_unavailable");
+  cleanup();
+  install(base());
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+  fireEvent.blur(screen.getByTestId("export-name"));
+  expect(screen.getByTestId("export-name-error").parentElement?.getAttribute("aria-live")).toBe(
+    "polite",
+  );
+  fireEvent.change(screen.getByTestId("export-name"), { target: { value: "via-enter" } });
+  fireEvent.submit(screen.getByTestId("export-form"));
+  await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
+  expect(posts().length).toBe(0);
+});
+
+test("P4-F4 an unknown code on a failed (409 + row) or pending (503 + row) export is shown once, in its own <bdi>", async () => {
+  for (const [status, row, box] of [
+    [409, exportRow(EXPORT_FAILED, "failed"), "export-failed"],
+    [503, exportRow(EXPORT_DONE, "pending"), "export-resumable"],
+  ] as const) {
+    install(base(), [[status, { detail: "brand_new_code_x", export: row }]]);
+    mount("ar");
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId(box)).toBeTruthy());
+    const el = screen.getByTestId(box);
+    expect((el.textContent ?? "").split("brand_new_code_x").length - 1, box).toBe(1);
+    const bdis = Array.from(el.querySelectorAll("bdi")).filter(
+      (b) => b.textContent === "brand_new_code_x",
+    );
+    expect(bdis.length, box).toBe(1);
+    expect(el.textContent, box).not.toContain("Nothing was changed");
+    cleanup();
+  }
+});
+
+test("P4-X1 an unbound reply gates new attempts too; Discard is offered; Discard (lost or unbound) moves focus to the export heading", async () => {
+  const heading = () =>
+    within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0]!;
+  for (const [label, reply] of [
+    ["lost", [-1, null]],
+    [
+      "unbound",
+      [
+        201,
+        {
+          ...exportRow(EXPORT_DONE, "completed", { target_dataset_name: "other" }),
+          replayed: false,
+        },
+      ],
+    ],
+    ["code-less 504", [504, "gateway timeout"]],
+  ] as Array<[string, [number, unknown]]>) {
+    install(base(), [reply]);
+    mount();
+    await settled();
+    await startExport();
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("export-unbound") ?? screen.queryByTestId("export-resumable"),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByTestId("export-refused"), label).toBeNull();
+    const open = screen.getByTestId("export-open") as HTMLButtonElement;
+    expect(open.disabled, label).toBe(true);
+    expect(
+      document.getElementById(open.getAttribute("aria-describedby")!.split(" ").at(-1)!)
+        ?.textContent,
+      label,
+    ).toBe("Resume or discard the unfinished export first.");
+    fireEvent.submit(screen.getByTestId("export-form"));
+    expect(screen.queryByTestId("export-confirm"), label).toBeNull();
+    const discard = screen.getByTestId("export-discard");
+    discard.focus();
+    fireEvent.click(discard);
+    await waitFor(() => expect(screen.queryByTestId("export-discard")).toBeNull());
+    expect(document.activeElement, label).toBe(heading());
+    expect((screen.getByTestId("export-open") as HTMLButtonElement).disabled, label).toBe(false);
+    expect(posts().length, label).toBe(1);
+    cleanup();
+  }
+});
+
+test("P4-G17 Resume after a code-less 5xx re-sends the SAME Idempotency-Key and body", async () => {
+  install(base(), [
+    [504, "gateway timeout"],
+    [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: true }],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resume")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("export-resume"));
+  await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy());
+  expect(posts().length).toBe(2);
+  expect(posts()[1]!.key).toBe(posts()[0]!.key);
+  expect(posts()[1]!.body).toEqual(posts()[0]!.body);
 });
