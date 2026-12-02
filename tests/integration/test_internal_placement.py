@@ -35,6 +35,11 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       runs its authentication app with no default permission, and no LiteLLM service is deployed.
   S12 Every network service states whether its link is TLS; a plaintext link is accepted only in
       INTERNAL_COMPACT, on internal networks with no published port (Control-plane ruling).
+  S14 vLLM's API key comes from its secret, an empty one is refused, and it never reaches the
+      command line.
+  S08/S09/S10 also pin (P1b round 2): exactly two front doors; the API's allowed origin is the web
+      front door's declared origin and the web calls the API's declared URL; every Factory runtime
+      service connects as sovra_app with only its secret; the Factory's MLflow user is no admin.
   S13 The inventory states whether the Factory can reach MLflow, and that equals what the Factory's
       MLflow client supports (HTTP Basic, the only mode this MLflow accepts).
   S11 No hidden external control plane: each provided dependency names the settings that declare
@@ -52,16 +57,20 @@ one with a wrong credential, and each component's identity is held to its own sc
   P03 OpenBao: starts sealed and uninitialized; once unsealed, no token and a wrong token refused.
   P04 MLflow: no credential, a wrong password and a Bearer token refused; the admin answered; the
       Factory's own client (client_from_binding, HTTP Basic, sovra-factory) creates and finds its
-      experiment, and is refused, without echo, with a wrong password or the password as Bearer.
+      experiment, and is refused, without echo, with a wrong password or the password as Bearer;
+      sovra-factory is no admin (the admin's experiment, user creation and promotion: 403).
   P05 Redis: no credential and a wrong password refused; the Argilla user cannot run admin commands.
   P06 OpenSearch: no credential, a wrong password and plain HTTP refused; the Argilla user only on
       its own `rg.*` indices and not on the security API.
   P07 Argilla: no key and a wrong key refused; the owner key answered.
   P08 Temporal: no client certificate, plaintext and a certificate from another CA refused; the
       Factory's client certificate answered.
-  P09 Only the front door publishes: factory-api 8080 and factory-web 3000 on the host loopback.
+  P09 Only the two declared front doors publish: factory-api 8080 and factory-web 3000 on the host
+      loopback; no store port answers on the host's loopback or its own address.
   P10 The front door answers from the host: the web UI at /, the API's routes, and a tenant route
-      without a session refused (401).
+      without a session refused (401); the running API's own credentials open the database as
+      sovra_app (no privilege, RLS-bound); CORS is granted to the web origin only; "/" links
+      sign-in to the API's configured URL, which sends the browser on to the identity provider.
   P11 The workers run from the Factory image: the training worker reaches its object store and is
       BLOCKED without an NVIDIA GPU (exit 3); the evaluation worker reads through Postgres as
       sovra_app and an unknown suite is not_found (exit 3).
@@ -108,6 +117,9 @@ SOURCES = {
     "mlflow_client": ROOT / "packages/integrations/mlflow/client.py",
     "migration0001": ROOT / "apps/api/alembic/versions/0001_org_workspace_schema.py",
     "factory_migrate": INTERNAL / "factory/migrate.py",
+    "factory_api": INTERNAL / "factory/api.sh",
+    "factory_worker": INTERNAL / "factory/worker.sh",
+    "vllm": INTERNAL / "vllm/start.sh",
 }
 DOCKERFILES = sorted(INTERNAL.glob("*/Dockerfile"))
 CODE_DIRS = ("apps/api/app", "packages", "workers")
@@ -133,7 +145,6 @@ SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTI
 # (configuration_system.py refuses a raw credential in a *_SECRET_REF); still only from the
 # operator's environment (`${...}`), never a literal.
 NOT_A_SECRET = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
-FRONT_DOOR_ADDRESS = "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}"
 
 Texts = dict[str, str]
 
@@ -351,12 +362,13 @@ def check_static(t: Texts) -> list[str]:
     # S08: the front door (inventory `front_door`) is the only thing that publishes a port -- its own
     # container port, on the operator-chosen host address -- and the only member of `edge`, the one
     # network that is not internal (Docker publishes only from a non-internal network).
-    front = {
-        s: e["front_door"]["port"]
-        for e in deployed
-        if e.get("front_door")
-        for s in e["compose_services"]
-    }
+    doors = {e["id"]: e for e in deployed if e.get("front_door")}
+    check(
+        "S08",
+        set(doors) == {"factory-api", "factory-web"},
+        f"the declared front doors are {sorted(doors)}, not exactly factory-api and factory-web",
+    )
+    front = {s: e["front_door"] for e in doors.values() for s in e["compose_services"]}
     for name, net in (compose.get("networks") or {}).items():
         check(
             "S08",
@@ -375,7 +387,12 @@ def check_static(t: Texts) -> list[str]:
             on_edge == (name in front),
             f"{name}: edge membership differs from the front door",
         )
-        want = [f"{FRONT_DOOR_ADDRESS}:{front[name]}:{front[name]}"] if name in front else []
+        door = front.get(name)
+        want = (
+            [f"${{{door['bind_setting']}:-{door['bind_default']}}}:{door['port']}:{door['port']}"]
+            if door
+            else []
+        )
         check("S08", (svc.get("ports") or []) == want, f"{name} publishes a port other than {want}")
         check("S08", not svc.get("expose"), f"{name} declares expose")
         check(
@@ -383,6 +400,36 @@ def check_static(t: Texts) -> list[str]:
             svc.get("network_mode") in (None, "none"),
             f"{name} uses network_mode {svc.get('network_mode')}",
         )
+
+    # S08 (ruling (A), condition 2): each front door's browser URL is one declared setting; the
+    # API's only allowed origin is the web front door's, and the web UI calls the API's.
+    for e in doors.values():
+        fd = e["front_door"]
+        source = fd.get("allowed_origin_from")
+        if source:
+            origin = (doors.get(source) or {}).get("front_door", {}).get("public_url_setting")
+            for s in e["compose_services"]:
+                value = str(
+                    ((services.get(s) or {}).get("environment") or {}).get(
+                        "SOVRA_OIDC_ALLOWED_ORIGIN"
+                    )
+                )
+                check(
+                    "S08",
+                    origin and re.fullmatch(r"\$\{" + re.escape(origin) + r"(:\?[^}]*)?\}", value),
+                    f"{e['id']}: the allowed origin is not exactly the {source} front door's origin",
+                )
+    web_build = (services.get("factory-web") or {}).get("build") or {}
+    api_url = (doors.get("factory-api") or {}).get("front_door", {}).get("public_url_setting", "")
+    check(
+        "S08",
+        isinstance(web_build, dict)
+        and re.fullmatch(
+            r"\$\{" + re.escape(api_url) + r"(:\?[^}]*)?\}",
+            str((web_build.get("args") or {}).get("NEXT_PUBLIC_API_BASE_URL")),
+        ),
+        "factory-web does not call the API at the API front door's declared URL",
+    )
 
     # S09
     roles = init_roles(t["init"])
@@ -617,13 +664,74 @@ def check_static(t: Texts) -> list[str]:
                     # address (behind the organization's TLS-terminating load balancer).
                     check(
                         "S12",
-                        all(
-                            str(p).startswith(FRONT_DOOR_ADDRESS + ":")
-                            for p in svc.get("ports") or []
-                        )
-                        and FRONT_DOOR_ADDRESS.endswith(":-127.0.0.1}"),
+                        e["front_door"]["bind_default"] == "127.0.0.1",
                         f"{e['id']}: a plaintext front door must default to the host's loopback",
                     )
+
+    # S09 (P1b): every Factory runtime service connects as the API's runtime role (the one its
+    # migration creates) with that role's secret only -- never the migration owner -- and its entry
+    # script reads exactly that secret into PGPASSWORD.
+    factory_db = next((e.get("database") or {} for e in entries if e["id"] == "factory-api"), {})
+    runtime_roles = sorted(factory_db.get("migration_roles") or {})
+    runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
+    check("S09", runtime is not None, "factory-api has no single runtime role")
+    db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
+    for name in ("factory-api", "training-worker", "evaluation-worker"):
+        svc = services.get(name) or {}
+        url = str((svc.get("environment") or {}).get("SOVRA_DATABASE_URL", ""))
+        own = {str(x) for x in svc.get("secrets") or []} & db_secrets
+        check(
+            "S09",
+            url == f"postgresql+psycopg://{runtime}@postgres:5432/factory"
+            and own == {f"sovra_db_{runtime}"},
+            f"{name} does not connect as {runtime} with only its secret (url {url!r}, {sorted(own)})",
+        )
+    for key in ("factory_api", "factory_worker"):
+        check(
+            "S09",
+            f"PGPASSWORD=$(secret sovra_db_{runtime})\n" in t[key]
+            and t[key].count("PGPASSWORD=") == 1
+            and "factory_migrate" not in t[key],
+            f"{key}: PGPASSWORD is not exactly the {runtime} secret",
+        )
+    migrate_svc = services.get("factory-migrate") or {}
+    check(
+        "S09",
+        {str(x) for x in migrate_svc.get("secrets") or []}
+        == {"sovra_db_factory_migrate", f"sovra_db_{runtime}"},
+        "factory-migrate holds a secret other than the migration owner's and the runtime role's",
+    )
+
+    # S10 (P1b): the Factory's MLflow user is never an admin, on creation and on every restart.
+    check(
+        "S10",
+        'store.create_user("sovra-factory", pw, is_admin=False)' in t["mlflow"]
+        and 'store.update_user("sovra-factory", password=pw, is_admin=False)' in t["mlflow"]
+        and "is_admin=True" not in t["mlflow"],
+        "the Factory's MLflow user (sovra-factory) may be an admin",
+    )
+
+    # S14 (P1b): vLLM serves only with its API key: read from its Docker secret, an empty one refused,
+    # exported to vLLM (which reads VLLM_API_KEY), never unset and never on the command line.
+    v = t["vllm"]
+    exec_lines = [ln for ln in v.splitlines() if ln.startswith("exec ")]
+    check(
+        "S14",
+        "VLLM_API_KEY=$(cat /run/secrets/sovra_vllm_api_key)\n" in v
+        and 'if [ -z "$VLLM_API_KEY" ]; then' in v
+        and "\nexport VLLM_API_KEY\n" in v
+        and "unset" not in v
+        and exec_lines == ['exec vllm serve "$SOVRA_VLLM_MODEL_PATH" --host 0.0.0.0 --port 8000'],
+        "vLLM's API key is not exported from its secret, may be empty, or reaches the command line",
+    )
+    vllm_svc = services.get("vllm") or {}
+    check(
+        "S14",
+        vllm_svc.get("entrypoint") == ["/bin/sh", "/etc/sovra/start.sh"]
+        and not vllm_svc.get("command")
+        and [str(x) for x in vllm_svc.get("secrets") or []] == ["sovra_vllm_api_key"],
+        "vLLM does not start through start.sh with its key secret",
+    )
 
     # S13 (Control-plane ruling a): the inventory says whether the Factory can reach MLflow, and
     # that equals what the Factory's MLflow client supports (the server takes HTTP Basic only).
@@ -991,7 +1099,11 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "a front door that is not in the inventory",
-        _sub("inventory", "    front_door: {port: 3000}\n", ""),
+        _sub(
+            "inventory",
+            "    front_door:\n      port: 3000\n      bind_setting: SOVRA_FRONT_DOOR_ADDRESS\n      bind_default: 127.0.0.1\n      public_url_setting: SOVRA_PUBLIC_WEB_ORIGIN\n",
+            "",
+        ),
         "S08",
     ),
     (
@@ -1068,6 +1180,125 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         ),
         "S06",
     ),
+    # FTF-R008-P1b round 2: the review's unpinned authorization paths and ruling (A)'s conditions.
+    (
+        "the API connects as the migration owner",
+        _sub(
+            "compose",
+            '    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/api.sh"]\n    environment:\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@',
+            '    entrypoint: ["/bin/sh", "/srv/sovra/infra/internal/factory/api.sh"]\n    environment:\n      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@',
+        ),
+        "S09",
+    ),
+    (
+        "the API holds the migration owner's secret",
+        _sub(
+            "compose",
+            "    secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]",
+            "    secrets: [sovra_db_sovra_app, sovra_db_factory_migrate, sovra_oidc_client_secret, sovra_session_signing_key]",
+        ),
+        "S09",
+    ),
+    (
+        "api.sh reads the migration owner's password",
+        _sub(
+            "factory_api",
+            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+            "PGPASSWORD=$(secret sovra_db_factory_migrate)",
+        ),
+        "S09",
+    ),
+    (
+        "a worker reads the migration owner's password",
+        _sub(
+            "factory_worker",
+            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+            "PGPASSWORD=$(secret sovra_db_factory_migrate)",
+        ),
+        "S09",
+    ),
+    (
+        "the evaluation worker connects as the migration owner",
+        _re(
+            "compose",
+            r"(evaluation\.sh|\"evaluation\"\]\n    environment:\n      SOVRA_DATABASE_URL: postgresql\+psycopg://)sovra_app@",
+            r"\1factory_migrate@",
+        ),
+        "S09",
+    ),
+    (
+        "the Factory's MLflow user created as an admin",
+        _sub(
+            "mlflow",
+            'store.create_user("sovra-factory", pw, is_admin=False)',
+            'store.create_user("sovra-factory", pw, is_admin=True)',
+        ),
+        "S10",
+    ),
+    (
+        "the Factory's MLflow user promoted on restart",
+        _sub(
+            "mlflow",
+            'store.update_user("sovra-factory", password=pw, is_admin=False)',
+            'store.update_user("sovra-factory", password=pw)',
+        ),
+        "S10",
+    ),
+    (
+        "vLLM serving without its API key",
+        _sub("vllm", "export VLLM_API_KEY\n", "unset VLLM_API_KEY\n"),
+        "S14",
+    ),
+    (
+        "vLLM's API key on the command line",
+        _sub(
+            "vllm",
+            "--host 0.0.0.0 --port 8000",
+            '--host 0.0.0.0 --port 8000 --api-key "$VLLM_API_KEY"',
+        ),
+        "S14",
+    ),
+    (
+        "vLLM accepting an empty API key",
+        _sub("vllm", 'if [ -z "$VLLM_API_KEY" ]; then', "if false; then"),
+        "S14",
+    ),
+    (
+        "the API's allowed origin is not the web front door's",
+        _sub(
+            "compose",
+            "SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}",
+            "SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_OIDC_ALLOWED_ORIGIN:?}",
+        ),
+        "S08",
+    ),
+    (
+        "a third front door",
+        _sub(
+            "inventory",
+            "    compose_services: [training-worker]\n",
+            "    compose_services: [training-worker]\n    front_door: {port: 9000, bind_setting: SOVRA_FRONT_DOOR_ADDRESS, bind_default: 127.0.0.1, public_url_setting: SOVRA_PUBLIC_API_URL}\n",
+        ),
+        "S08",
+    ),
+    (
+        "a front door bound to every interface by default",
+        _sub(
+            "compose",
+            '["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"]',
+            '["${SOVRA_FRONT_DOOR_ADDRESS:-0.0.0.0}:3000:3000"]',
+        ),
+        "S08",
+    ),
+    (
+        "a plaintext front door whose stated default is not loopback",
+        _sub(
+            "inventory",
+            "      bind_default: 127.0.0.1\n      public_url_setting: SOVRA_PUBLIC_WEB_ORIGIN",
+            "      bind_default: 0.0.0.0\n      public_url_setting: SOVRA_PUBLIC_WEB_ORIGIN",
+        ),
+        "S12",
+    ),
     (
         "a provided dependency nobody declares",
         _sub(
@@ -1097,6 +1328,12 @@ def run_static() -> int:
         return 1
     inv = yaml.safe_load(texts["inventory"])
     deferred = [e["id"] for e in inv["entries"] if e["provision"] == "deferred"]
+    plaintext = [
+        e["id"] + (" (front door)" if e.get("front_door") else "")
+        for e in inv["entries"]
+        if e["provision"] == "deployed" and (e.get("auth") or {}).get("tls") is False
+    ]
+    print(f"ok   static: plaintext links, INTERNAL_COMPACT only (S12): {', '.join(plaintext)}")
     print(
         f"ok   static: {len(inv['entries'])} inventory entries match compose; deferred (not deployed): {', '.join(deferred)}"
     )
@@ -1156,7 +1393,7 @@ SETTINGS = {
     "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.invalid/authorize",
     "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.invalid/token",
     "SOVRA_OIDC_JWKS_URI": "http://idp.invalid/jwks",
-    "SOVRA_OIDC_ALLOWED_ORIGIN": "http://127.0.0.1:3000",
+    "SOVRA_PUBLIC_WEB_ORIGIN": "http://127.0.0.1:3000",
     "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
     "SOVRA_PUBLIC_API_URL": "http://127.0.0.1:8080",
 }
@@ -1655,6 +1892,54 @@ print('bearer=%s' % attempt(os.environ['FPW']))
         out,
     )
 
+    # P04 (FTF-R008-P1b): sovra-factory is not an admin and reaches no experiment it did not
+    # create (default permission NO_PERMISSIONS): the admin's own experiment, user creation and
+    # promotion are refused (403).
+    out = run_in(
+        "control",
+        PY,
+        {
+            "P": secrets_env["SOVRA_MLFLOW_ADMIN_PASSWORD"],
+            "FPW": secrets_env["SOVRA_MLFLOW_FACTORY_PASSWORD"],
+        },
+        [
+            "python3",
+            "-c",
+            """
+import base64, json, os, urllib.request, urllib.error
+B = 'http://mlflow:5000'
+def call(method, path, body, user, pw):
+    r = urllib.request.Request(B + path, method=method, data=json.dumps(body).encode() if body is not None else None)
+    r.add_header('Authorization', 'Basic ' + base64.b64encode(('%s:%s' % (user, pw)).encode()).decode())
+    r.add_header('Content-Type', 'application/json')
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return resp.status, json.loads(resp.read() or b'{}')
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+A = ('sovra-admin', os.environ['P']); F = ('sovra-factory', os.environ['FPW'])
+st, body = call('POST', '/api/2.0/mlflow/experiments/create', {'name': 'sovra-admin-private'}, *A)
+exp = body.get('experiment_id', '')
+print('admin_exp=%s' % st)
+print('f_get_admin_exp=%s' % call('GET', '/api/2.0/mlflow/experiments/get?experiment_id=%s' % exp, None, *F)[0])
+print('f_users_create=%s' % call('POST', '/api/2.0/mlflow/users/create', {'username': 'intruder', 'password': 'Intruder-pw-123456'}, *F)[0])
+print('f_update_admin=%s' % call('PATCH', '/api/2.0/mlflow/users/update-admin', {'username': 'sovra-factory', 'is_admin': True}, *F)[0])
+print('f_get_admin_user=%s' % call('GET', '/api/2.0/mlflow/users/get?username=sovra-admin', None, *F)[0])
+""",
+        ],
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P04",
+        "MLflow: sovra-factory is not an admin -- the admin's experiment, creating a user, promoting itself and reading the admin are refused (403)",
+        lines.get("admin_exp") == "200"
+        and all(
+            lines.get(k) == "403"
+            for k in ("f_get_admin_exp", "f_users_create", "f_update_admin", "f_get_admin_user")
+        ),
+        out,
+    )
+
     # P05 Redis
     out = run_in(
         "review",
@@ -1843,6 +2128,32 @@ EOF""",
         published,
     )
 
+    # P09 (ruling (A), condition 1): no store port answers on the host -- on its loopback or on
+    # its own network address -- only the two front doors do.
+    import socket
+
+    def host_open(addr: str, port: int) -> bool:
+        try:
+            with socket.create_connection((addr, port), timeout=2):
+                return True
+        except OSError:
+            return False
+
+    try:
+        host_ip = socket.gethostbyname(socket.gethostname())
+    except OSError:
+        host_ip = ""
+    store_ports = (5432, 8333, 18333, 9333, 8888, 8200, 5000, 6379, 9200, 9300, 6900, 7233)
+    open_on_host = [
+        (a, p_) for a in ("127.0.0.1", host_ip) if a for p_ in store_ports if host_open(a, p_)
+    ]
+    live_check(
+        "P09",
+        "no store port answers on the host's loopback or address; the front doors do",
+        not open_on_host and host_open("127.0.0.1", 8080) and host_open("127.0.0.1", 3000),
+        (host_ip, open_on_host),
+    )
+
     # P10 (FTF-R008-P1b) the front door answers from the host: the web UI at / and the API, whose
     # tenant routes refuse a request without a session.
     import urllib.error
@@ -1892,6 +2203,81 @@ EOF""",
             status == 401,
             status,
         )
+
+    # P10 (review round 1): the running API's own database identity. From inside the API container,
+    # with the API process's own environment (PID 1: uvicorn started by api.sh), its configured
+    # URL and password open the factory database as sovra_app, without privilege, and see no tenant
+    # row without a tenant context (FORCE RLS).
+    probe = (
+        "import os, psycopg\n"
+        "env = dict(x.split('=', 1) for x in open('/proc/1/environ').read().split('\\0') if '=' in x)\n"
+        "url = env['SOVRA_DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://')\n"
+        "with psycopg.connect(url, password=env['PGPASSWORD']) as c:\n"
+        "    print('who=%s' % (c.execute(\"select current_user, rolsuper, rolbypassrls from pg_roles where rolname = current_user\").fetchone(),))\n"
+        "    print('orgs=%s' % c.execute('select count(*) from organizations').fetchone()[0])\n"
+    )
+    res = compose(env, "exec", "-T", "factory-api", "python", "-c", probe, timeout=120)
+    lines = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    live_check(
+        "P10",
+        "the running API's own credentials open the factory database as sovra_app, without privilege, RLS-bound",
+        lines.get("who") == "('sovra_app', False, False)" and lines.get("orgs") == "0",
+        (res.returncode, res.stdout[-400:], res.stderr[-400:]),
+    )
+
+    # P10 (ruling (A), condition 2): CORS is granted to exactly the web front door's origin.
+    def cors(origin: str, preflight: bool) -> str | None:
+        req = urllib.request.Request(
+            "http://127.0.0.1:8080/openapi.json", method="OPTIONS" if preflight else "GET"
+        )
+        req.add_header("Origin", origin)
+        if preflight:
+            req.add_header("Access-Control-Request-Method", "POST")
+            req.add_header("Access-Control-Request-Headers", "content-type")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.headers.get("Access-Control-Allow-Origin")
+        except urllib.error.HTTPError as e:
+            return e.headers.get("Access-Control-Allow-Origin")
+
+    web_origin = SETTINGS["SOVRA_PUBLIC_WEB_ORIGIN"]
+    granted = [cors(web_origin, True), cors(web_origin, False)]
+    foreign = [
+        cors(o, pf)
+        for o in ("http://evil.example", "http://127.0.0.1:3001")
+        for pf in (True, False)
+    ]
+    live_check(
+        "P10",
+        "the API grants CORS to the web front door's origin only; another origin gets no grant",
+        granted == [web_origin, web_origin] and foreign == [None, None, None, None],
+        (granted, foreign),
+    )
+
+    # P10 (ruling (A), condition 5; Law 6): "/" on the web front door links sign-in to the API's
+    # configured URL, and that link reaches the API, which sends the browser on to the identity
+    # provider's authorization endpoint.
+    login = SETTINGS["SOVRA_PUBLIC_API_URL"] + "/auth/login"
+    status, page = fetch("http://127.0.0.1:3000/")
+
+    class NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    try:
+        hop = urllib.request.build_opener(NoFollow).open(login, timeout=10)
+        hop_status, location = hop.status, hop.headers.get("Location", "")
+    except urllib.error.HTTPError as e:
+        hop_status, location = e.code, e.headers.get("Location", "")
+    live_check(
+        "P10",
+        "/ links sign-in to the API's configured URL, and the API sends the browser to the IdP",
+        status == 200
+        and f'href="{login}"' in page
+        and hop_status in (302, 303, 307)
+        and location.startswith(SETTINGS["SOVRA_OIDC_AUTHORIZATION_ENDPOINT"] + "?"),
+        (status, login in page, hop_status, location[:120]),
+    )
 
     # P11 (FTF-R008-P1b) the workers run from the Factory image as command-line jobs: the training
     # worker reaches its own object store and still reports BLOCKED without an NVIDIA GPU (exit 3,

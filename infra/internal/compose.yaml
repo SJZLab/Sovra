@@ -9,7 +9,7 @@
 #   * no credential is in this file: every secret is a Docker secret whose value comes from the
 #     operator's environment (exported from the organization's secret store, never committed);
 #   * every datastore requires authentication, and each client has its own least-privilege role;
-#   * no port is published except the declared front door (the Factory API and web UI), each on
+#   * no port is published except the declared front doors (the Factory API and web UI), each on
 #     the operator-chosen host address SOVRA_FRONT_DOOR_ADDRESS (default 127.0.0.1);
 #   * networks are `internal` (no route out of the host), one per trust zone, except `edge`, which
 #     only the front door joins (Docker publishes ports only from a non-internal network);
@@ -312,7 +312,8 @@ services:
       SOVRA_OIDC_AUTHORIZATION_ENDPOINT: ${SOVRA_OIDC_AUTHORIZATION_ENDPOINT:?}
       SOVRA_OIDC_TOKEN_ENDPOINT: ${SOVRA_OIDC_TOKEN_ENDPOINT:?}
       SOVRA_OIDC_JWKS_URI: ${SOVRA_OIDC_JWKS_URI:?}
-      SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_OIDC_ALLOWED_ORIGIN:?}
+      # The only origin the API grants CORS and accepts at login: the web front door's own.
+      SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}
       SOVRA_SESSION_SIGNING_KEY_SECRET_REF: ${SOVRA_SESSION_SIGNING_KEY_SECRET_REF:?}
     secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]
     depends_on:

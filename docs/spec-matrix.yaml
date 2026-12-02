@@ -14924,13 +14924,14 @@ FTF-R008:
     what compose runs (44 static faults RED) and, live, that each store refuses no credential and a
     wrong one and holds each identity to its scope. FTF-R008-P1b (PROVISIONAL, slice): the Factory
     image (uv.lock, frozen) runs the migration job, the API and the training and evaluation workers;
-    the web image (pnpm-lock.yaml) runs the UI; the API and the UI are the only front door (the only
-    published ports, on the operator's address, loopback by default); the API runs as sovra_app, the
+    the web image (pnpm-lock.yaml) runs the UI; the API and the UI are the two declared front doors
+    (Control-plane ruling (A): the only published ports, on the operator's address, loopback by
+    default; the API grants CORS to exactly the web origin); the API runs as sovra_app, the
     role migration 0001 creates, and only factory_migrate has CREATEROLE; the Factory's MLflow
     client gains a deployment-selected HTTP Basic mode (FTF-R005 requalified); one SeaweedFS
     gRPC certificate per instance; the Argilla owner key is kept out of the logs; vLLM v0.34.0 is in
     the `gpu` profile, by digest, with its live probe owed on real hardware (gpu-owed.md). Static:
-    60 faults RED; live: the Factory client reaches MLflow with Basic, the front door answers, and
+    74 faults RED; live: the Factory client reaches MLflow with Basic, the front door answers, and
     the workers fail closed. Not yet: Helm, availability topology, quotas, network policies,
     live-serving protection, the Temporal authorizer and the OpenSearch security-index reload
     (P2). Parent stays ABSENT until those land.

@@ -15,7 +15,11 @@ B3 redaction   a server or transport error that echoes the password, the encoded
                the token is scrubbed.
 B4 binding     `client_from_binding` selects Basic only for a secret that is exactly
                {"auth": "basic", "username", "password"}; any other plain value is a Bearer
-               token; a JSON-shaped value of any other shape is refused without echoing it.
+               token; a JSON-shaped value of any other shape (a BOM, a duplicated key included)
+               is refused without echoing it.
+B5 CORS        (front-door ruling (A), condition 2) the real API grants CORS, with credentials,
+               to exactly the web front door's origin; another port, a trailing slash, `null`
+               and a foreign origin get no grant; a wildcard stops the API at start.
 
 Live evidence against the real MLflow of infra/internal/compose.yaml (the Factory's own client,
 Basic answered, Bearer refused) is P04 of tests/integration/test_internal_placement.py.
@@ -263,6 +267,28 @@ def test_binding(stub: Stub) -> None:
             isinstance(exc, TrackingRejectedError) and PASSWORD not in str(exc) and not stub.seen,
             str(exc)[:120],
         )
+    raw_cases = {
+        "a byte-order mark before the JSON": "\ufeff"
+        + json.dumps({"auth": "basic", "username": USER, "password": PASSWORD}),
+        "a duplicated auth key": '{"auth": "bearer", "auth": "basic", "username": '
+        + json.dumps(USER)
+        + ', "password": '
+        + json.dumps(PASSWORD)
+        + "}",
+    }
+    for label, raw in raw_cases.items():
+        stub.seen.clear()
+        exc = _err(
+            lambda raw=raw: client_from_binding(
+                _binding(stub), policy=stub.policy(), resolve_secret=lambda ref: raw
+            )
+        )
+        check(
+            "B4",
+            f"a secret with {label} is refused without echo, never sent as Bearer",
+            isinstance(exc, TrackingRejectedError) and PASSWORD not in str(exc) and not stub.seen,
+            (type(exc), str(exc)[:120]),
+        )
     exc = _err(
         lambda: client_from_binding(
             _binding(stub), policy=stub.policy(), resolve_secret=lambda ref: "{not json " + PASSWORD
@@ -276,6 +302,92 @@ def test_binding(stub: Stub) -> None:
     )
 
 
+WEB_ORIGIN = "http://127.0.0.1:3000"
+
+
+def _app_env() -> dict[str, str]:
+    return {
+        "SOVRA_ENVIRONMENT": "staging",
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app@127.0.0.1:1/factory",
+        "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/factory-db",
+        "SOVRA_LITELLM_GATEWAY_URL": "http://litellm.invalid:4000",
+        "SOVRA_LITELLM_API_KEY_SECRET_REF": "openbao://sovra/litellm",
+        "SOVRA_PRIVACY_POLICY": "standard",
+        "SOVRA_TLS_VERIFY": "true",
+        "SOVRA_MAX_TRAINING_BUDGET_USD": "100",
+        "SOVRA_OIDC_ISSUER": "http://idp.invalid",
+        "SOVRA_OIDC_CLIENT_ID": "sovra-factory",
+        "SOVRA_OIDC_CLIENT_SECRET_REF": "openbao://sovra/oidc-client",
+        "SOVRA_OIDC_REDIRECT_URI": "http://127.0.0.1:8080/auth/callback",
+        "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.invalid/authorize",
+        "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.invalid/token",
+        "SOVRA_OIDC_JWKS_URI": "http://idp.invalid/jwks",
+        "SOVRA_OIDC_ALLOWED_ORIGIN": WEB_ORIGIN,
+        "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
+        "SOVRA_OIDC_CLIENT_SECRET_VALUE": "client-secret-for-test",
+        "SOVRA_SESSION_SIGNING_KEY_VALUE": "signing-key-for-test-" + "k" * 32,
+    }
+
+
+def test_cors() -> None:
+    """B5 (Control-plane ruling, front door (A), condition 2): the real API grants CORS to exactly
+    the web front door's origin, with credentials, and to no other origin."""
+    import os
+
+    from fastapi.testclient import TestClient
+
+    saved = {k: os.environ.get(k) for k in _app_env()}
+    os.environ.update(_app_env())
+    os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+    try:
+        from app.main import create_app
+
+        client = TestClient(create_app())
+        pre = {
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        }
+        ok = client.options("/openapi.json", headers={"Origin": WEB_ORIGIN, **pre})
+        check(
+            "B5",
+            "a preflight from the web front door is granted, with credentials",
+            ok.headers.get("access-control-allow-origin") == WEB_ORIGIN
+            and ok.headers.get("access-control-allow-credentials") == "true",
+            dict(ok.headers),
+        )
+        for other in ("http://evil.example", "http://127.0.0.1:3001", "null", WEB_ORIGIN + "/"):
+            bad = client.options("/openapi.json", headers={"Origin": other, **pre})
+            simple = client.get("/openapi.json", headers={"Origin": other})
+            check(
+                "B5",
+                f"origin {other!r} gets no CORS grant (preflight or simple request)",
+                "access-control-allow-origin" not in bad.headers
+                and "access-control-allow-origin" not in simple.headers,
+                (dict(bad.headers), dict(simple.headers)),
+            )
+        simple = client.get("/openapi.json", headers={"Origin": WEB_ORIGIN})
+        check(
+            "B5",
+            "a credentialed read from the web front door is granted to that origin only",
+            simple.headers.get("access-control-allow-origin") == WEB_ORIGIN,
+            dict(simple.headers),
+        )
+        os.environ["SOVRA_OIDC_ALLOWED_ORIGIN"] = "*"
+        exc = _err(create_app)
+        check(
+            "B5",
+            "a wildcard allowed origin stops the API at start",
+            exc is not None and not isinstance(exc, SystemExit),
+            exc,
+        )
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     stub = Stub()
     test_header(stub)
@@ -283,6 +395,7 @@ def main() -> int:
     test_redaction(stub)
     test_binding(stub)
     stub.server.shutdown()
+    test_cors()
     if _failures:
         print(f"\nFTF-R008-P1b MLflow client: {len(_failures)} FAILED")
         return 1

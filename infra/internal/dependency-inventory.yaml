@@ -108,7 +108,12 @@ entries:
     placement: isolated
     compose_services: [factory-api]
     image: build:infra/internal/factory
-    front_door: {port: 8080}
+    front_door:
+      port: 8080
+      bind_setting: SOVRA_FRONT_DOOR_ADDRESS
+      bind_default: 127.0.0.1
+      public_url_setting: SOVRA_PUBLIC_API_URL
+      allowed_origin_from: factory-web
     auth: {method: organization_managed, tls: false}
     database:
       databases: [factory]
@@ -118,7 +123,8 @@ entries:
     backup: Postgres database factory
     license: proprietary
     notes: >-
-      Front door (with factory-web). Runs as `sovra_app`, the non-owner role migration 0001 creates,
+      One of the two declared front doors (with factory-web; Control-plane ruling (A)). Grants CORS
+      to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
       so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
       termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
   - id: factory-web
@@ -128,7 +134,11 @@ entries:
     placement: isolated
     compose_services: [factory-web]
     image: build:infra/internal/web
-    front_door: {port: 3000}
+    front_door:
+      port: 3000
+      bind_setting: SOVRA_FRONT_DOOR_ADDRESS
+      bind_default: 127.0.0.1
+      public_url_setting: SOVRA_PUBLIC_WEB_ORIGIN
     auth: {method: organization_managed, tls: false}
     backup: none (static build; state is in the API)
     license: proprietary

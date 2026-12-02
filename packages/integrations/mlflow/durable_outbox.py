@@ -322,16 +322,24 @@ def client_from_binding(
         raise TrackingRejectedError(f"binding endpoint is not usable: {exc}") from None
 
 
-# A secret that starts as a JSON object (after any leading whitespace) is a structured credential,
-# never a Bearer token: a stray space must not send the password inside a Bearer header.
-_JSON_OBJECT_START = re.compile(r"\s*\{")
+# A secret that starts as a JSON object (after any leading whitespace or a byte-order mark) is a
+# structured credential, never a Bearer token: a stray space or BOM must not send the password
+# inside a Bearer header (a BOM then fails to parse, so it is refused).
+_JSON_OBJECT_START = re.compile(r"[\s\ufeff]*\{")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
 
 
 def _basic_credentials(value: str) -> tuple[str, str]:
     """The (username, password) a deployment stored for HTTP Basic. Refused unless the value is
     exactly {"auth": "basic", "username": str, "password": str}; the message never echoes it."""
     try:
-        parsed = json.loads(value)
+        parsed = json.loads(value, object_pairs_hook=_no_duplicate_keys)
     except ValueError:
         raise TrackingRejectedError("MLflow credential is not valid JSON") from None
     if (

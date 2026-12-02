@@ -80,10 +80,11 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   bootstrap (`app.config.docker_local_stack`), not the product API. CI runs the routed transports
   with `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
 - **Internal placement (FTF-R008-P1b).** `infra/internal/compose.yaml` runs the product API and the
-  web UI as the front door, the only two published ports, on the operator's host address (loopback
+  web UI as the two declared front doors (Control-plane ruling (A)), the only two published ports, on the operator's host address (loopback
   by default):
   - the browser loads the UI from `factory-web` (static pages, no data of its own) and calls the
-    API directly (F01);
+    API directly (F01). The API grants CORS to exactly the web front door's origin
+    (`SOVRA_OIDC_ALLOWED_ORIGIN`, set from `SOVRA_PUBLIC_WEB_ORIGIN`) and to no other origin;
   - the API's flows are the ones drawn below;
   - the workers run as command-line jobs (`docker compose run`), with their entry points as listed
     in section 6;

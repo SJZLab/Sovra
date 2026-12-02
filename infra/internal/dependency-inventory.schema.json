@@ -112,9 +112,15 @@
         "front_door": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["port"],
-          "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}},
-          "description": "A Factory process the browser reaches: the only services that may publish a port, and only this container port."
+          "required": ["port", "bind_setting", "bind_default", "public_url_setting"],
+          "properties": {
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "bind_setting": {"type": "string", "pattern": "^SOVRA_[A-Z0-9_]+$", "description": "The deployment setting naming the host address the port is published on."},
+            "bind_default": {"type": "string", "description": "That setting's default. Any value other than 127.0.0.1 is stated here."},
+            "public_url_setting": {"type": "string", "pattern": "^SOVRA_[A-Z0-9_]+$", "description": "The setting holding the URL (or origin) browsers use for this front door."},
+            "allowed_origin_from": {"type": "string", "description": "For the API: the front door whose origin is the only one granted CORS and accepted at login."}
+          },
+          "description": "A declared front door the browser reaches (Control-plane ruling (A): exactly factory-api and factory-web): the only services that may publish a port, and only this container port."
         },
         "factory_reachable": {
           "type": "boolean",
