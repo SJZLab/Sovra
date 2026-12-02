@@ -1265,6 +1265,18 @@ def part_w() -> None:
                 "source_changed",
             ),
             ("a cut body", lambda f, s: f.override.update(cut=3), "source_truncated~"),
+            (
+                "an upper-cased ETag",
+                lambda f, s: f.override.update(headers={"ETag": f'"{s.objects[0].etag.upper()}"'}),
+                "source_changed",
+            ),
+            (
+                "an upper-cased version id",
+                lambda f, s: f.override.update(
+                    headers={"x-amz-version-id": s.objects[0].version_id.upper()}
+                ),
+                "source_changed",
+            ),
         ]
         for label, breaker, code in verdicts:
             broken = FakeS3()
@@ -1291,6 +1303,16 @@ def part_w() -> None:
             "W-OK",
             "surrounding whitespace on Content-Range and ETag is tolerated",
             extract(quoted, snap_q)[0] == a,
+        )
+        shouting = FakeS3()
+        shouting.put("teams/a/1.jsonl", a)
+        entry = shouting.versions["teams/a/1.jsonl"][0]
+        entry["etag"], entry["id"] = entry["etag"].upper(), entry["id"].upper()
+        snap_u = snapshot(shouting)
+        check(
+            "W-OK",
+            "a server with upper-case ETags and version ids is pinned and read exactly as listed",
+            snap_u.objects[0].etag.isupper() and extract(shouting, snap_u)[0] == a,
         )
         noversion = FakeS3()
         noversion.put("teams/a/1.jsonl", a)
@@ -1975,6 +1997,34 @@ def part_d() -> None:
                     request_sha256="f" * 64,
                 )
                 is None,
+            )
+            check(
+                "D-KEY",
+                "the key is matched exactly (another case is another key)",
+                store.find_ingestion_by_key(
+                    session,
+                    w.ctx,
+                    project_id=PROJECT,
+                    connection_id=cid,
+                    idempotency_key="K-1",
+                    request_sha256="f" * 64,
+                )
+                is None,
+            )
+            check(
+                "D-KEY",
+                "the fingerprint is matched exactly (an upper-case copy is another request)",
+                code_of(
+                    lambda: store.find_ingestion_by_key(
+                        session,
+                        w.ctx,
+                        project_id=PROJECT,
+                        connection_id=cid,
+                        idempotency_key="k-1",
+                        request_sha256="F" * 64,
+                    )
+                )
+                == "idempotency_key_reused",
             )
             check(
                 "D-KEY",
