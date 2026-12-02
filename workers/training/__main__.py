@@ -32,6 +32,15 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
+`compute-cost` is the worker-entry stand-in for either provider's Section 18 `get_cost`
+(FTF-0807-P1; the provider methods come with the ledger slice): it reads the lease's own
+acquisition and release, the FTF-0808 reconciliation record of the same key (termination counts as
+verified only when it is `CLEARED`) and the dated cost profile from the database
+(`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
+committed minimum from `--facts` (an optional JSON file of decimal strings), and prints the typed
+`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. Nothing is written:
+persisting to the cost ledger is a later slice. Exit 0 for a cost, 3 for BLOCKED, 2 for usage.
+
 FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
 database path as the device lease; `apps/api` is put on the path for these commands only):
 
@@ -92,11 +101,12 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
 from workers.training import verified_termination as vt
+from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -105,6 +115,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
+    StorageDeclaration,
 )
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -252,6 +263,23 @@ def _parser() -> argparse.ArgumentParser:
     estimate.add_argument("--declared-facts", default=None)
     estimate.set_defaults(handler=_compute_estimate)
 
+    cost = commands.add_parser(
+        "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
+    )
+    cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--job-id",
+        "--lease-id",
+        "--cost-profile-id",
+    ):
+        cost.add_argument(flag, required=True)
+    cost.add_argument("--gpu-count", type=int, default=1)
+    cost.add_argument("--cancelled", action="store_true")
+    cost.add_argument("--facts", default=None)
+    cost.set_defaults(handler=_compute_cost)
+
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
     )
@@ -350,6 +378,14 @@ def _byoc_policy(op: argparse.ArgumentParser) -> None:
     op.add_argument("--probe-image", required=True)
     op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
     op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    # FTF-0804-P4: the job's private object storage, declared or absent (nothing implicit).
+    op.add_argument("--storage-endpoint", default=None, metavar="HOST:PORT")
+    op.add_argument(
+        "--storage-identity", default=None, choices=("workload_identity", "secret_reference")
+    )
+    op.add_argument("--storage-cloud", default=None, choices=("eks", "gke", "aks"))
+    op.add_argument("--storage-binding", default=None)
+    op.add_argument("--storage-secret", default=None, metavar="SECRET_NAME")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -392,6 +428,29 @@ def _provisioning_security(
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _storage_declaration(args: argparse.Namespace) -> StorageDeclaration | None:
+    """The declared storage, or None when no storage flag is given; a partial declaration is a
+    usage error (ValueError), never a default."""
+    given = (
+        args.storage_endpoint,
+        args.storage_identity,
+        args.storage_cloud,
+        args.storage_binding,
+        args.storage_secret,
+    )
+    if all(value is None for value in given):
+        return None
+    if args.storage_endpoint is None or args.storage_identity is None:
+        raise ValueError("--storage-endpoint and --storage-identity are declared together")
+    return StorageDeclaration(
+        endpoint=_endpoint(args.storage_endpoint),
+        mode=args.storage_identity,
+        cloud=args.storage_cloud,
+        binding=args.storage_binding,
+        secret_name=args.storage_secret,
+    )
 
 
 def _job_labels(items: Sequence[str]) -> dict[str, str]:
@@ -537,6 +596,7 @@ def _byoc_kubernetes(
                 probe_image=args.probe_image,
                 allowed_egress=_endpoint(args.allowed_egress),
                 denied_egress=_endpoint(args.denied_egress),
+                storage=_storage_declaration(args),
             )
         provider = BYOCKubernetesProvider(
             kubectl=KUBECTL_FACTORY(args.context),
@@ -762,6 +822,12 @@ def _device_lease(
     lease_store: LeaseStore | None = None,
 ) -> int:
     probes_machine = args.lease_run is _lease_provision
+    verified = args.lease_run in (_lease_terminate_verified, _lease_reconcile)
+    if verified and lease_store is None and not environ.get("SOVRA_DATABASE_URL"):
+        # No database: neither the lease nor the reconciliation record can be read, so nothing
+        # is terminated -- the same typed refusal as byoc-kubernetes (never a usage error).
+        print(json.dumps(_refused_result(STORE_NOT_CONFIGURED).to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
     try:
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
@@ -904,14 +970,12 @@ def _verified_run(
     is None and `reconcile_as` is (provider, project the command is bound to, holder)."""
 
     async def run() -> vt.TerminationResult:
-        from workers.training.reconciliation_binding import ScopeMismatchError
-
         if store is None:
             return _refused_result(STORE_NOT_CONFIGURED)
         key = reconcile_key if request is None else request.key()
         try:
             prior = await store.read(str(key))
-        except ScopeMismatchError:
+        except vt.ScopeMismatchError:
             return _refused_result(SCOPE_MISMATCH)
         except Exception:  # noqa: BLE001 -- an unreadable record terminates nothing
             return _refused_result(STORE_UNAVAILABLE)
@@ -951,15 +1015,34 @@ def _verified_run(
 
 
 def _local_scope() -> str:
-    from workers.training.reconciliation_binding import scope_digest
-
-    return scope_digest("local_nvidia")
+    return vt.scope_digest("local_nvidia")
 
 
-def _byoc_scope_digest(args: argparse.Namespace) -> str:
-    from workers.training.reconciliation_binding import scope_digest
+SCOPE_UNVERIFIED = "reconciliation_scope_unverified"
+CLUSTER_IDENTITY_UNAVAILABLE = "cluster_identity_unavailable"
+LEASE_STORE_UNAVAILABLE = "lease_store_unavailable"
+# FTF-0808-P2-F1: how the stored lease scope gates a BYOC terminate-verified run. `match`,
+# `absent` (no lease to charge) and `released_unscoped` (a pre-0054 lease already released: the
+# store is authoritative that nothing is charged) go on; everything else is refused here, before
+# any reconciliation record is written and before any delete is sent.
+_LEASE_SCOPE_REFUSALS: Final = {
+    "mismatch": "reconciliation_scope_mismatch",
+    "unverified": SCOPE_UNVERIFIED,
+    "unknown": LEASE_STORE_UNAVAILABLE,
+}
 
-    return scope_digest("byoc_kubernetes", args.context, args.namespace)
+
+def _byoc_live_scope(provider: BYOCKubernetesProvider) -> str | vt.TerminationResult:
+    """The scope of the cluster `kubectl` is actually talking to (kube-system UID + namespace),
+    never the CLI's context name: a reused context name points at another cluster's UID. With no
+    database there is no lease store either: the documented no-database refusal, before any
+    cluster call."""
+    if not provider.lease_store_configured:
+        return _refused_result(STORE_NOT_CONFIGURED)
+    live = provider.cluster_scope_now()
+    if not isinstance(live, str):
+        return _refused_result(CLUSTER_IDENTITY_UNAVAILABLE)
+    return live
 
 
 def _lease_terminate_verified(
@@ -1017,7 +1100,13 @@ def _byoc_terminate_verified(
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(args.lease_id, live))
+    if refusal is not None:
+        return _refused_result(refusal)
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(vt.adapt_byoc_provider(provider), store, request)
 
 
@@ -1027,7 +1116,12 @@ def _byoc_reconcile(
     limits = _limits(args)
     org = _canonical_uuid(args.organization_id)
     _canonical_uuid(args.project_id)
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    # The record was written with the scope its terminate run verified against the lease; a run
+    # against any other cluster or namespace reads it as a scope mismatch and is refused.
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(
         vt.adapt_byoc_provider(provider),
         store,
@@ -1099,6 +1193,71 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
 
     factory = session_factory_from_environment(environ)
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
+
+
+_COST_INVOICED = {"local_nvidia": False, "byoc_kubernetes": True}
+
+
+def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import load_cost_inputs
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
+
+
+def _compute_cost(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+) -> int:
+    del host
+    try:
+        # Only a provider that bills through an invoice settles on a final one.
+        invoice_required = _COST_INVOICED.get(args.provider)
+        if invoice_required is None:
+            raise ValueError("provider is not a shipped compute provider")
+        organization_id = _canonical_uuid(args.organization_id)
+        ids = {
+            "provider": args.provider,
+            "job_id": args.job_id,
+            "lease_id": _canonical_uuid(args.lease_id),
+            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+        }
+        _canonical_uuid(args.project_id)
+        facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+        from workers.training.actual_cost_binding import parse_declared_facts
+
+        facts = parse_declared_facts(facts_text)
+        stored = _cost_inputs_loader(environ)(organization_id, **ids)
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = reconcile_actual_cost(
+        CostRequest(
+            organization_id=str(organization_id),
+            project_id=args.project_id,
+            job_id=args.job_id,
+            lease_id=str(ids["lease_id"]),
+            provider=args.provider,
+            invoice_required=invoice_required,
+            lifetime=stored.lifetime,
+            as_of=datetime.now(UTC),
+            gpu_count=args.gpu_count,
+            rate_profile=stored.rate_profile,
+            meter=facts.meter,
+            invoice=facts.invoice,
+            committed_minimum=facts.committed_minimum,
+            pending_charges_open=stored.pending_charges_open,
+            cancelled=args.cancelled,
+            estimate=facts.estimate,
+        )
+    )
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
 
 
 def _compute_estimate(

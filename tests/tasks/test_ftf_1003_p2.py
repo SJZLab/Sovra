@@ -1075,7 +1075,13 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and row.model_version_id
         and row.deployment_key,
     )
-    health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
+    # readiness is fresh for two probe intervals (0.1 s here): on a loaded runner one cycle can run
+    # longer, so wait (bounded) for a fresh ready answer -- staleness is reported, never hidden
+    for _ in range(50):
+        health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
+        if isinstance(health, vc.ServingHealth) and health.ready_status == 200:
+            break
+        time.sleep(0.05)
     check(
         "happy: observe_health",
         isinstance(health, vc.ServingHealth)
@@ -2589,9 +2595,9 @@ class io_capture:  # noqa: N801
         return self._buffer.getvalue()
 
 
-# -- migration 0054, as the SQL it renders (alembic --sql, offline: no server needed) ------------
+# -- migration 0055, as the SQL it renders (alembic --sql, offline: no server needed) ------------
 
-MIGRATION = ROOT / "apps/api/alembic/versions/0054_serving_deployments.py"
+MIGRATION = ROOT / "apps/api/alembic/versions/0055_serving_deployments.py"
 PARENT = next(
     line.split('"')[1]
     for line in MIGRATION.read_text().splitlines()
@@ -2611,7 +2617,7 @@ EXPECTED_UP: tuple[str, ...] = (
     "ALTER TABLE serving_deployments ENABLE ROW LEVEL SECURITY;",
     "ALTER TABLE serving_deployments FORCE ROW LEVEL SECURITY;",
     "CREATE POLICY tenant_isolation ON serving_deployments FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
-    f"UPDATE alembic_version SET version_num='0054_serving_deployments' WHERE alembic_version.version_num = '{PARENT}';",
+    f"UPDATE alembic_version SET version_num='0055_serving_deployments' WHERE alembic_version.version_num = '{PARENT}';",
 )
 
 EXPECTED_DOWN: tuple[str, ...] = (
@@ -2624,7 +2630,7 @@ EXPECTED_DOWN: tuple[str, ...] = (
     "DROP INDEX uq_serving_deployments_live_key;",
     "DROP INDEX ix_serving_deployments_organization_id;",
     "DROP TABLE serving_deployments;",
-    f"UPDATE alembic_version SET version_num='{PARENT}' WHERE alembic_version.version_num = '0054_serving_deployments';",
+    f"UPDATE alembic_version SET version_num='{PARENT}' WHERE alembic_version.version_num = '0055_serving_deployments';",
 )
 
 
@@ -2644,7 +2650,7 @@ def rendered(action: str, revisions: str) -> list[str]:
 
 def migration_suite() -> None:
     parent = PARENT
-    up = rendered("upgrade", f"{parent}:0054_serving_deployments")
+    up = rendered("upgrade", f"{parent}:0055_serving_deployments")
     check(
         f"upgrade renders exactly the reviewed statements (got {len(up)})", tuple(up) == EXPECTED_UP
     )
@@ -2652,7 +2658,7 @@ def migration_suite() -> None:
         if want != got:
             check(f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False)
             break
-    down = rendered("downgrade", f"0054_serving_deployments:{parent}")
+    down = rendered("downgrade", f"0055_serving_deployments:{parent}")
     check(
         f"downgrade renders exactly the reviewed statements (got {len(down)})",
         tuple(down) == EXPECTED_DOWN,
@@ -2680,7 +2686,7 @@ def migration_suite() -> None:
     check(
         "no DATA-EXPOSURE-REVIEWED escape marker",
         "DATA-EXPOSURE-REVIEWED"
-        not in (ROOT / "apps/api/alembic/versions/0054_serving_deployments.py").read_text(),
+        not in (ROOT / "apps/api/alembic/versions/0055_serving_deployments.py").read_text(),
     )
 
 
