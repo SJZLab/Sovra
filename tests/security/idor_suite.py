@@ -120,6 +120,7 @@ COLLECTION_KINDS: dict[str, str] = {
     "evaluations": "evaluation_run",
     "reviews": "review_queue",
     "exports": "review_export",
+    "ingestions": "dataset_source_ingestion",
 }
 
 #: Request-body id properties, by leaf name. `resolves_row` is False for a
@@ -245,6 +246,7 @@ _DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset(
         "reserve",
         "release",
         "revoke",
+        "run",
         "authorize",
         "resolve-issue",
         "submit-for-review",
@@ -327,6 +329,10 @@ _ROWS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
     ("GET", _PP + "/dataset-sources/{connection_id}", (), (), ()),
     ("PATCH", _PP + "/dataset-sources/{connection_id}", (), (), ()),
     ("POST", _PP + "/dataset-sources/{connection_id}/authorize", (), (), ()),
+    ("GET", _PP + "/dataset-sources/{connection_id}/ingestions", (), (), ()),
+    ("POST", _PP + "/dataset-sources/{connection_id}/ingestions", (), (), ()),
+    ("GET", _PP + "/dataset-sources/{connection_id}/ingestions/{ingestion_id}", (), (), ()),
+    ("POST", _PP + "/dataset-sources/{connection_id}/ingestions/{ingestion_id}/run", (), (), ()),
     ("GET", _PP + "/datasets", (), ("after",), ()),
     ("GET", _DATASET, (), (), ()),
     ("GET", _DATASET + "/issue-resolutions", (), ("after",), ()),

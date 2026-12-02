@@ -231,6 +231,10 @@ def serve_real_app(app_url: str, extra_env: dict[str, str] | None = None) -> Ite
         "SOVRA_OIDC_CLIENT_SECRET_VALUE": "idor-suite-client-secret",
         "SOVRA_SESSION_SIGNING_KEY_VALUE": SIGNING_KEY,
         "SOVRA_SESSION_TTL_SECONDS": "3600",
+        # An OpenBao configuration on an unroutable host: routes that need a configured secret
+        # manager reach their own row lookups (a read would fail like an outage, never succeed).
+        "SOVRA_OPENBAO_ADDR": "https://openbao.invalid",
+        "SOVRA_OPENBAO_TOKEN": "idor-suite-not-a-real-token",
         **(extra_env or {}),
     }
     saved = {k: os.environ.get(k) for k in env}
@@ -449,6 +453,7 @@ QUALITY_DETECTORS = (
 ORG_KINDS = ("trainable_artifact", "litellm_connection", "cost_profile", "component_binding")
 PROJECT_KINDS = (
     "dataset_source_connection",
+    "dataset_source_ingestion",
     "upload_session",
     "dataset",
     "dataset_mapping",
@@ -625,6 +630,40 @@ def seed_project_kind(
                 "allowed_purposes_json": '["training"]',
                 "security_classification": "internal",
                 "created_by": "seed",
+            },
+        )
+    if kind == "dataset_source_ingestion":
+        # A FAILED (final) ingestion of this project's own source connection: read and run
+        # answer from the row alone, with no source or storage call.
+        now = datetime.now(UTC)
+        return _insert(
+            conn,
+            "dataset_source_ingestions",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "dataset_source_connection_id": deps["dataset_source_connection"],
+                "source_type": "s3",
+                "purpose": "training",
+                "dataset_name": marker(tag, "ingestname"),
+                "idempotency_key": marker(tag, "ingestkey"),
+                "request_sha256": marker_sha256(tag, "ingestreq"),
+                "snapshot_json": "{}",
+                "snapshot_sha256": marker_sha256(tag, "ingestsnap"),
+                "snapshot_object_count": 1,
+                "snapshot_source_bytes": 10,
+                "captured_at": now,
+                "extract_content_type": "application/jsonl",
+                "extract_encoding": "utf-8",
+                "part_size_bytes": 5242880,
+                "extract_session_id": uuid.uuid4(),
+                "watermark_json": "{}",
+                "status": "failed",
+                "failure_code": "source_empty",
+                "created_by": marker(tag, "ingestby"),
+                "created_at": now,
+                "expires_at": now + timedelta(hours=1),
+                "updated_at": now,
             },
         )
     if kind == "upload_session":
@@ -1329,6 +1368,10 @@ ALL_ROLES = (
 _ORG = "/api/v1/organizations/{organization_id}"
 _ZERO_SHA = "0" * 64
 WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", _ORG + "/projects/{project_id}/dataset-sources/{connection_id}/ingestions"): {
+        "purpose": "training",
+        "dataset_name": "idor-ingestion",
+    },
     ("POST", _ORG + "/projects/{project_id}/training/estimate"): {
         "experiment_id": "$own:training_experiment",
         "cost_profile_id": "$own:cost_profile",
