@@ -41,6 +41,7 @@ import ast
 import contextlib
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import uuid
@@ -743,11 +744,23 @@ def test_g_matrix() -> None:
         "FTF-R006's proving test is this proof",
         entry.get("proving_test") == "tests/tasks/test_ftf_r006_p4.py",
     )
+    # Law 4: the producer never certifies. The matrix is CERTIFIED only by the Control plane's
+    # record, which binds it to a merge commit and says who reviewed; anything else must still
+    # read as not certified. (The first form of this check refused every certification and went
+    # red on main when the independent L2 review certified the task.)
+    certified = entry.get("certification_state") == "CERTIFIED"
+    l2 = entry.get("proof_state") == "L2-CERTIFIED"
+    evidence = str(entry.get("evidence_hash") or "")
     check(
         "G",
-        "PROVISIONAL: never certified by the producer (Law 4)",
-        entry.get("certification_state") != "CERTIFIED"
-        and entry.get("proof_state") != "L2-CERTIFIED",
+        "certified only with merge-commit evidence and an independent-review note (Law 4)",
+        (not certified and not l2)
+        or (
+            certified
+            and l2
+            and re.fullmatch(r"[0-9a-f]{40}", evidence) is not None
+            and "Not self-certified (Law 4)" in str(entry.get("notes") or "")
+        ),
     )
 
 

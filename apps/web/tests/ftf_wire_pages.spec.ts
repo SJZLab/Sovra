@@ -16,7 +16,7 @@ import { createElement } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { JOURNEYS } from "../lib/journeys";
+import { JOURNEYS, LANG_PARAM, PARAM_LABELS_AR, journeyLocales } from "../lib/journeys";
 import Home from "../pages/index";
 
 type Query = Record<string, string | string[] | undefined>;
@@ -225,9 +225,16 @@ const fetchMock = () => fetch as unknown as ReturnType<typeof vi.fn>;
 const requested = () => fetchMock().mock.calls.map((call) => String((call as unknown[])[0]));
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
+// FTF-H029-P0 declared gaps (journeys.ts `locales: ["en"]`), pinned here so they cannot be
+// forgotten: the shell keeps them English and left-to-right whatever `lang` asks for.
+// - dataset-issues: DatasetIssueResolutionUI (FTF-0516) has no `locale` prop at all;
+// - dataset-upload: ResumableDatasetUploadUI (FTF-0501) takes `locale` but its form (purpose,
+//   content type, Start upload) is English-only; only its draft/resume messages are bilingual.
+const ENGLISH_ONLY = new Set(["dataset-issues", "dataset-upload"]);
+
 // Render "/" and submit one journey's form the way a browser does: fill each input by its visible
 // label, then read the query string from what the form would actually send.
-function submitFrontDoor(c: Case, values: Record<string, string>): Query {
+function submitFrontDoor(c: Case, values: Record<string, string>, lang?: "en" | "ar"): Query {
   const { container } = render(createElement(Home));
   const form = container.querySelector(`form[action="/${c.slug}"]`) as HTMLFormElement | null;
   expect(form, `front door has no form for /${c.slug}`).toBeTruthy();
@@ -240,6 +247,28 @@ function submitFrontDoor(c: Case, values: Record<string, string>): Query {
     expect(input.name, `/${c.slug}: input named for "${label}"`).toBe(name);
     expect(input.required, `/${c.slug}: "${label}" must be required`).toBe(true);
     fireEvent.change(input, { target: { value: values[name] } });
+  }
+  // FTF-H029-P0: the form's language select, found by its visible label, named `lang` -- or, for
+  // an English-only journey, no select and a bilingual "English only" notice.
+  if (ENGLISH_ONLY.has(c.slug)) {
+    expect(within(f).queryByLabelText(/Language/), `/${c.slug}: no language choice`).toBeNull();
+    const notice = within(f).getByTestId(`english-only-${c.slug}`);
+    expect(notice.textContent).toContain("This page is available in English only.");
+    expect(notice.querySelector('span[lang="ar"][dir="rtl"]')?.textContent).toBe(
+      "هذه الصفحة متاحة باللغة الإنجليزية فقط.",
+    );
+  } else {
+    const select = within(f).getByLabelText(/Language/) as HTMLSelectElement;
+    expect(select.tagName, `/${c.slug}: language control`).toBe("SELECT");
+    expect(select.name, `/${c.slug}: language control name`).toBe(LANG_PARAM);
+    expect(Array.from(select.options).map((o) => [o.value, o.lang])).toEqual([
+      ["en", "en"],
+      ["ar", "ar"],
+    ]);
+    expect(select.labels?.[0]?.querySelector('span[lang="ar"][dir="rtl"]')?.textContent).toBe(
+      "اللغة",
+    );
+    if (lang) fireEvent.change(select, { target: { value: lang } });
   }
   const query: Query = {};
   new FormData(f).forEach((value, key) => {
@@ -259,7 +288,11 @@ for (const c of CASES) {
     test(`[WIRE-PAGE] ${c.slug}: "/" form to page to exact requests (${new URL(set.host).port})`, async () => {
       vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
       router.query = submitFrontDoor(c, set.v);
-      expect(Object.keys(router.query).sort()).toEqual(c.params.map(([name]) => name).sort());
+      const bilingual = !ENGLISH_ONLY.has(c.slug);
+      expect(Object.keys(router.query).sort()).toEqual(
+        [...c.params.map(([name]) => name), ...(bilingual ? [LANG_PARAM] : [])].sort(),
+      );
+      if (bilingual) expect(router.query[LANG_PARAM], `${c.slug}: default language`).toBe("en");
 
       await openPage(c.slug);
       expect(screen.getByTestId("head").textContent, `${c.slug}: page title`).toBe(
@@ -356,4 +389,186 @@ test("[WIRE-SHELL] a repeated query key uses its first value", async () => {
   await openPage("dataset-source");
   await waitFor(() => expect(fetchMock().mock.calls.length).toBe(1));
   expect(requested()).toEqual([`${set.host}${proj(set.v)}/dataset-sources`]);
+});
+
+// ---- FTF-H029-P0: the journey's language, chosen on "/", carried by the URL ----------------------
+
+const ARABIC = /[\u0600-\u06FF]/;
+
+for (const c of CASES) {
+  test(`[WIRE-LANG] ${c.slug}: "/" with Arabic selected -> the page renders in Arabic, right to left, same requests`, async () => {
+    const set = SETS[0]!;
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
+    const englishOnly = ENGLISH_ONLY.has(c.slug);
+    // An English-only journey offers no choice on "/"; a hand-made deep link may still ask for ar.
+    router.query = englishOnly
+      ? { ...submitFrontDoor(c, set.v), [LANG_PARAM]: "ar" }
+      : submitFrontDoor(c, set.v, "ar");
+    expect(router.query[LANG_PARAM]).toBe("ar");
+    const want = englishOnly ? { lang: "en", dir: "ltr" } : { lang: "ar", dir: "rtl" };
+    const { container } = await openPage(c.slug);
+    expect(document.documentElement.lang, c.slug).toBe(want.lang);
+    expect(document.documentElement.dir, c.slug).toBe(want.dir);
+    // (found by the page's <main>: a component's own accessible name is Arabic now)
+    const main = container.querySelector("main")!;
+    expect(main.getAttribute("lang"), c.slug).toBe(want.lang);
+    expect(main.getAttribute("dir"), c.slug).toBe(want.dir);
+    // The shell itself prints nothing here: Arabic text means the component got the locale.
+    expect(ARABIC.test(main.textContent ?? ""), c.slug).toBe(!englishOnly);
+    c.trigger?.();
+    const expected = c.urls(set.v).map((path) => `${set.host}${path}`);
+    await waitFor(() =>
+      expect(fetchMock().mock.calls.length).toBeGreaterThanOrEqual(expected.length),
+    );
+    await settle();
+    expect(requested().sort(), `${c.slug}: requests`).toEqual([...expected].sort());
+  });
+}
+
+const sample = (name: string, i: number): string =>
+  name === "modelName"
+    ? "model-x"
+    : name === "securityProfile"
+      ? "strict"
+      : `0000000${i}-0000-4000-8000-00000000000${i}`.slice(-36);
+
+test("[WIRE-LANG] every journey page forwards lang=ar to its component (Arabic, rtl), except the declared gap", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  for (const j of JOURNEYS) {
+    router.query = Object.fromEntries([
+      ...j.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
+      [LANG_PARAM, "ar"],
+    ]);
+    const { container } = await openPage(j.slug);
+    const main = container.querySelector("main")!;
+    const englishOnly = ENGLISH_ONLY.has(j.slug);
+    expect(main.getAttribute("lang"), j.slug).toBe(englishOnly ? "en" : "ar");
+    expect(main.getAttribute("dir"), j.slug).toBe(englishOnly ? "ltr" : "rtl");
+    expect(document.documentElement.lang, j.slug).toBe(englishOnly ? "en" : "ar");
+    expect(document.documentElement.dir, j.slug).toBe(englishOnly ? "ltr" : "rtl");
+    expect(ARABIC.test(main.textContent ?? ""), j.slug).toBe(!englishOnly);
+    cleanup();
+  }
+});
+
+test("[WIRE-LANG] only lang=ar selects Arabic: missing, other, wrong-case values and a repeated key's first value", async () => {
+  const set = SETS[0]!;
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
+  for (const [lang, expected] of [
+    [undefined, "en"],
+    ["en", "en"],
+    ["fr", "en"],
+    ["AR", "en"],
+    [" ar", "en"],
+    ["ar-SA", "en"],
+    ["arabic", "en"],
+    ["", "en"],
+    [["ar", "en"], "ar"],
+    [["en", "ar"], "en"],
+  ] as Array<[string | string[] | undefined, string]>) {
+    router.query = { organizationId: set.v.organizationId, projectId: set.v.projectId, lang };
+    const { container } = await openPage("dataset-source");
+    expect(container.querySelector("main")!.getAttribute("lang"), String(lang)).toBe(expected);
+    expect(document.documentElement.lang, String(lang)).toBe(expected);
+    expect(document.documentElement.dir, String(lang)).toBe(expected === "ar" ? "rtl" : "ltr");
+    cleanup();
+  }
+});
+
+test("[WIRE-LANG] the shell's own messages are Arabic under lang=ar (missing values, unset API URL, loading)", async () => {
+  const set = SETS[0]!;
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
+  router.query = { organizationId: set.v.organizationId, projectId: set.v.projectId, lang: "ar" };
+  await openPage("dataset-report");
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toContain("قيم ناقصة: معرّف مجموعة البيانات.");
+  expect(within(alert).getByRole("link").textContent).toBe("ابدأ من جديد");
+  await settle();
+  expect(fetchMock()).not.toHaveBeenCalled();
+  cleanup();
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "");
+  await openPage("dataset-source");
+  const unset = screen.getByRole("alert");
+  expect(unset.textContent).toContain("لم يُضبط");
+  expect(unset.querySelector("bdi")?.textContent).toBe("NEXT_PUBLIC_API_BASE_URL");
+  cleanup();
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
+  router.isReady = false;
+  await openPage("dataset-source");
+  // before the router is ready the language is not known yet: English, and nothing requested
+  expect(screen.getByRole("status").textContent).toBe("Loading…");
+  await settle();
+  expect(fetchMock()).not.toHaveBeenCalled();
+});
+
+test("[WIRE-LANG] every journey parameter has an Arabic label for the shell", () => {
+  for (const j of JOURNEYS)
+    for (const p of j.params)
+      expect(PARAM_LABELS_AR[p.name]?.trim(), `${j.slug}: ${p.name}`).toBeTruthy();
+});
+
+test("[WIRE-LANG] the front door is English on <html>, also after an Arabic journey", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  router.query = { ...SETS[0]!.v, lang: "ar" };
+  await openPage("dataset-source");
+  expect(document.documentElement.lang).toBe("ar");
+  cleanup();
+  render(createElement(Home));
+  expect(document.documentElement.lang).toBe("en");
+  expect(document.documentElement.dir).toBe("ltr");
+});
+
+test("[WIRE-LANG] the declared English-only journeys are exactly dataset-issues and dataset-upload", () => {
+  expect(
+    JOURNEYS.filter((j) => !journeyLocales(j).includes("ar"))
+      .map((j) => j.slug)
+      .sort(),
+  ).toEqual([...ENGLISH_ONLY].sort());
+  for (const j of JOURNEYS) expect(journeyLocales(j)).toContain("en");
+});
+
+test("[WIRE-LANG] the real Next.js transition: not ready (English) then ready with lang=ar updates <html> and <main>", async () => {
+  const set = SETS[0]!;
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", set.host);
+  router.isReady = false;
+  router.query = { organizationId: set.v.organizationId, projectId: set.v.projectId, lang: "ar" };
+  const mod = await import("../pages/dataset-source");
+  const view = render(createElement(mod.default));
+  expect(document.documentElement.lang).toBe("en");
+  expect(document.documentElement.dir).toBe("ltr");
+  router.isReady = true;
+  view.rerender(createElement(mod.default));
+  await waitFor(() => expect(document.documentElement.lang).toBe("ar"));
+  expect(document.documentElement.dir).toBe("rtl");
+  expect(view.container.querySelector("main")!.getAttribute("lang")).toBe("ar");
+});
+
+test("[WIRE-LANG] several missing values are joined with the Arabic comma under lang=ar", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  router.query = { organizationId: SETS[0]!.v.organizationId, lang: "ar" };
+  await openPage("dataset-report");
+  expect(screen.getByRole("alert").textContent).toContain(
+    "قيم ناقصة: معرّف المشروع، معرّف مجموعة البيانات.",
+  );
+});
+
+test("[WIRE-LANG] the front door's own <main> says English", () => {
+  const { container } = render(createElement(Home));
+  expect(container.querySelector("main")!.getAttribute("lang")).toBe("en");
+  expect(container.querySelector("main")!.getAttribute("dir")).toBe("ltr");
+});
+
+test("[WIRE-LANG] an English-only journey asked for ar has nothing right-to-left anywhere in its page", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  for (const slug of ENGLISH_ONLY) {
+    const j = JOURNEYS.find((x) => x.slug === slug)!;
+    router.query = Object.fromEntries([
+      ...j.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
+      [LANG_PARAM, "ar"],
+    ]);
+    const { container } = await openPage(slug);
+    expect(container.querySelectorAll('[dir="rtl"]').length, slug).toBe(0);
+    expect(container.querySelectorAll('[lang="ar"]').length, slug).toBe(0);
+    cleanup();
+  }
 });
