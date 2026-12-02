@@ -77,10 +77,9 @@ export const PHRASES = {
   statusRejected: { en: "Rejected", ar: "مرفوض" },
 
   // FTF-UX02 round 2: FTF-0500A rebuilt on the UX01 components (NOT-ON-UX01 /
-  // NOT-BILINGUAL findings). Raw backend enum values (source type, purpose,
-  // security classification) are left as their literal API vocabulary, same
-  // precedent as every other FTF-05xx closed-vocabulary dropdown in this
-  // repository -- only the UI chrome around them is translated here.
+  // NOT-BILINGUAL findings). The closed vocabularies (source type, purpose,
+  // security classification) get their Arabic labels in the component itself
+  // (FTF-H029-P0-F1, `vocabLabel`); English shows the API codes as before.
   datasetSourceHeading: { en: "Dataset source connections", ar: "اتصالات مصادر البيانات" },
   datasetSourceLoading: {
     en: "Loading dataset source connections…",

@@ -78,7 +78,7 @@ export function JourneyPage({
   return (
     <main lang={locale} dir={dir}>
       <Head>
-        <title>{journey.title} · Sovra Factory</title>
+        <title>{`${locale === "ar" ? journey.titleAr : journey.title} · Sovra Factory`}</title>
       </Head>
       {body}
     </main>
