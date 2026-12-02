@@ -517,10 +517,25 @@ const detailOf = (body: unknown): string | null =>
   isRec(body) && isStr(body.detail) ? body.detail : null;
 
 /** `<lead> <reason> (<code>)`, the code kept visible; an unknown code is shown, never hidden. */
-function replyError(lead: string, reply: Reply, locale: Locale): UiError {
+/** A UiError that may carry an unknown server code, shown on its own line in <bdi>. */
+type ReportError = UiError & { reference?: string };
+
+function replyError(lead: string, reply: Reply, locale: Locale): ReportError {
   const code = detailOf(reply.body);
   const reason = code ? errorText(code, locale) : null;
-  const tail = code ? (reason ? ` ${reason} (${code})` : ` (${code})`) : ` (HTTP ${reply.status})`;
+  if (code && !reason) {
+    // A code this screen does not know: say so in the user's language, keep the code as a
+    // reference, and never advise "check your connection" -- the server did answer.
+    const kind = kindForStatus(reply.status);
+    return {
+      ...uiError(
+        `${lead} ${t0520("unexpectedAnswer", locale)}`,
+        kind === "retry" ? "verify-state" : kind,
+      ),
+      reference: code,
+    };
+  }
+  const tail = code ? ` ${reason} (${code})` : ` (HTTP ${reply.status})`;
   return uiError(`${lead}${tail}`, kindForStatus(reply.status));
 }
 
@@ -737,7 +752,14 @@ function ReportInner({
         }
         after = parsed.next;
       }
-      throw new Malformed(t0520("malformed", locale));
+      // The cap was reached without the end of the list: the newest version is unknown, so the
+      // section fails closed (never the newest-so-far).
+      throw new Malformed(
+        t0520("mappingCapped", locale).replace(
+          "{cap}",
+          new Intl.NumberFormat(locale).format(MAX_MAPPING_PAGES * MAPPING_PAGE),
+        ),
+      );
     } catch (caught) {
       if (latest()) setMapping(failure(caught, "failedMapping", locale));
     }
@@ -866,6 +888,11 @@ function ReportInner({
   const errorBlock = (error: UiError, testId: string, reload: () => void) => (
     <div>
       <AlertMessage error={error} locale={locale} testId={testId} />
+      {(error as ReportError).reference ? (
+        <p data-testid={`${testId}-ref`}>
+          {tr("referenceLine")} <bdi>{(error as ReportError).reference}</bdi>
+        </p>
+      ) : null}
       <Button data-testid={`${testId}-reload`} onClick={reload}>
         {tr("reload")}
       </Button>
@@ -919,6 +946,7 @@ function ReportInner({
     if (lineage.state === "loading") return loading("loadingLineage", "lineage-loading");
     if (lineage.state === "error")
       return errorBlock(lineage.error, "lineage-error", () => {
+        focusSection("lineage");
         if (dataset.state === "ok") void loadLineage(dataset.value);
       });
     const { upload, source } = lineage.value;
@@ -1396,7 +1424,9 @@ function ReportInner({
                     })}
                   >
                     {tr("openReport")}
-                    {e.dataset_version !== null ? ` (v${num(e.dataset_version)})` : ""}
+                    {e.dataset_version !== null
+                      ? ` (${tr("version").toLowerCase()} ${num(e.dataset_version)})`
+                      : ""}
                   </a>
                 ) : (
                   tr("notRecorded")
