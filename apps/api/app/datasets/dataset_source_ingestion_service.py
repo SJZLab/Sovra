@@ -11,13 +11,18 @@ source byte is omitted from or duplicated in the extract.
   bucket and prefix are read from the secret manager (`resolve_secret_ref`, FTF-0202) and nothing
   else is read. Secret values exist only in this process's memory for the step; they are never
   stored, logged or returned.
-- Only connectors that exist are offered: in this slice `s3`/`minio`. A `database`, `api` or trace
-  connection is `connector_not_available` (FTF-H012-P2/P3), an `upload` connection is
-  `not_an_ingestion_source` -- never a placeholder success.
-- Every source request goes through `app.datasets.source_s3.SourceTransport` (the private
-  boundary's `source` surface when `SOVRA_PRIVATE_BOUNDARY` is set, FTF-H006 otherwise). The
+- Only connectors that exist are offered: `s3`/`minio` (`source_s3.py`) and `database`
+  (PostgreSQL, `source_postgres.py`, FTF-H012-P2). An `api` or trace connection is
+  `connector_not_available` (FTF-H012-P3), an `upload` connection is `not_an_ingestion_source` --
+  never a placeholder success.
+- Every S3 source request goes through `app.datasets.source_s3.SourceTransport` (the private
+  boundary's `source` surface when `SOVRA_PRIVATE_BOUNDARY` is set, FTF-H006 otherwise); a database
+  connection goes only to the address `source_postgres.resolve_source_address` validated under the
+  same two rules. The
   Factory's own storage is the existing upload storage (`SOVRA_UPLOAD_S3_*`), whose client already
   routes through the boundary's `data` surface.
+- A database extract is checked line by line against the rows, size and fingerprint the source
+  computed when the ingestion started (`ExtractVerifier`); any difference is `source_changed`.
 - The extract's SHA-256 is computed from the bytes the Factory stored, then the FTF-0501 finalize
   check (`verify_and_complete`: size, SHA-256, content sniff, XLSX safety) runs on it; a refusal
   there deletes the object and fails the ingestion with that reason.
@@ -34,11 +39,12 @@ import json
 import os
 import urllib.error
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
+import psycopg
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretAccessDeniedError,
@@ -69,9 +75,20 @@ from app.datasets.direct_object_storage_upload import (
 )
 from app.datasets.source_ingestion import (
     EXTRACT_PART_BYTES,
+    ExtractChunk,
     ExtractProgress,
     SourceIngestionError,
     advance_extract,
+)
+from app.datasets.source_postgres import (
+    POSTGRES_SOURCE_TYPES,
+    ExtractVerifier,
+    PostgresSourceGrant,
+    parse_postgres_source_grant,
+    postgres_extract_chunks,
+    postgres_snapshot_from_json,
+    resolve_source_address,
+    snapshot_postgres_source,
 )
 from app.datasets.source_s3 import (
     S3_SOURCE_TYPES,
@@ -97,7 +114,7 @@ __all__ = [
 
 PRIVATE_NETWORKS_ENV = "SOVRA_DATASET_SOURCE_PRIVATE_NETWORKS"
 MAX_PARTS_PER_STEP = 16
-_INITIAL_POSITION = [0, 0]
+_INITIAL_POSITION: dict[str, object] = {"s3": [0, 0], "database": None}
 _HASH_CHUNK = 1024**2
 
 SessionFactory = Callable[[], Session]
@@ -124,6 +141,7 @@ class IngestionRuntime:
     part_bytes: int = EXTRACT_PART_BYTES
     max_parts_per_step: int = MAX_PARTS_PER_STEP
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
+    connect: Callable[..., Any] = psycopg.connect
 
     @classmethod
     def from_env(cls) -> IngestionRuntime | None:
@@ -186,14 +204,75 @@ def _resolve(ref: str | None, runtime: IngestionRuntime) -> str:
         raise SourceIngestionError("source_credential_unavailable") from None
 
 
-def _grant(
+def _kind(source_type: str) -> str:
+    """The connector for a connection type: `s3`, `database`, or a refusal."""
+    if source_type in S3_SOURCE_TYPES:
+        return "s3"
+    if source_type in POSTGRES_SOURCE_TYPES:
+        return "database"
+    if source_type == "upload":
+        raise store.IngestionStoreError("not_an_ingestion_source")
+    raise store.IngestionStoreError("connector_not_available")
+
+
+def _config(
     config_ref: str | None, credential_ref: str | None, runtime: IngestionRuntime
-) -> S3SourceGrant:
+) -> tuple[object, str]:
     try:
         config = json.loads(_resolve(config_ref, runtime))
     except ValueError:
         raise SourceIngestionError("source_config_invalid") from None
-    return parse_s3_source_grant(config, _resolve(credential_ref, runtime))
+    return config, _resolve(credential_ref, runtime)
+
+
+def _grant(
+    config_ref: str | None, credential_ref: str | None, runtime: IngestionRuntime
+) -> S3SourceGrant:
+    return parse_s3_source_grant(*_config(config_ref, credential_ref, runtime))
+
+
+def _database(
+    config_ref: str | None, credential_ref: str | None, runtime: IngestionRuntime
+) -> tuple[PostgresSourceGrant, str]:
+    grant = parse_postgres_source_grant(*_config(config_ref, credential_ref, runtime))
+    return grant, resolve_source_address(grant, runtime.private_networks, runtime.boundary)
+
+
+def _pin(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
+    """Pins what the grant names now; nothing is stored yet."""
+    kind = _kind(grant.source_type)
+    if kind == "database":
+        database, address = _database(grant.config_ref, grant.credential_ref, runtime)
+        pinned = snapshot_postgres_source(
+            database, address, connect=runtime.connect, clock=runtime.clock
+        )
+        # The extract is the source's own UTF-8 JSON text.
+        if encoding != "utf-8":
+            raise SourceIngestionError("encoding_not_allowed")
+        return store.SnapshotRecord(
+            document=pinned.to_json(),
+            sha256=pinned.manifest_sha256,
+            object_count=pinned.row_count,
+            source_bytes=pinned.extract_bytes,
+            captured_at=datetime.fromisoformat(pinned.captured_at),
+            content_type="application/jsonl",
+            encoding=encoding,
+            initial_position=_INITIAL_POSITION[kind],
+        )
+    s3_grant = _grant(grant.config_ref, grant.credential_ref, runtime)
+    snapshot = snapshot_s3_source(s3_grant, runtime.transport(s3_grant))
+    if encoding not in encodings_for(snapshot.content_type):
+        raise SourceIngestionError("encoding_not_allowed")
+    return store.SnapshotRecord(
+        document=snapshot.to_json(),
+        sha256=snapshot.manifest_sha256,
+        object_count=len(snapshot.objects),
+        source_bytes=snapshot.total_bytes,
+        captured_at=datetime.fromisoformat(snapshot.captured_at),
+        content_type=snapshot.content_type,
+        encoding=encoding,
+        initial_position=_INITIAL_POSITION[kind],
+    )
 
 
 def _fingerprint(purpose: str, dataset_name: str, encoding: str) -> str:
@@ -260,24 +339,7 @@ def start_ingestion(
         if earlier is not None:
             return ingestion_view(earlier), False
         grant = _connection(session, context, project_id, connection_id, purpose)
-    if grant.source_type == "upload":
-        raise store.IngestionStoreError("not_an_ingestion_source")
-    if grant.source_type not in S3_SOURCE_TYPES:
-        raise store.IngestionStoreError("connector_not_available")
-    s3_grant = _grant(grant.config_ref, grant.credential_ref, runtime)
-    snapshot = snapshot_s3_source(s3_grant, runtime.transport(s3_grant))
-    if encoding not in encodings_for(snapshot.content_type):
-        raise SourceIngestionError("encoding_not_allowed")
-    record = store.SnapshotRecord(
-        document=snapshot.to_json(),
-        sha256=snapshot.manifest_sha256,
-        object_count=len(snapshot.objects),
-        source_bytes=snapshot.total_bytes,
-        captured_at=datetime.fromisoformat(snapshot.captured_at),
-        content_type=snapshot.content_type,
-        encoding=encoding,
-        initial_position=_INITIAL_POSITION,
-    )
+    record = _pin(grant, encoding, runtime)
     try:
         with tenant_scoped_session_for(session_factory, context) as session:
             row = store.create_ingestion(
@@ -343,6 +405,12 @@ def _held_parts(stored: list[dict[str, str]]) -> set[tuple[int, int, str]]:
         raise UploadStorageUnavailableError("list_parts: malformed answer") from None
 
 
+def _initial(plan: _Plan) -> object:
+    """A fresh copy of where this connector's extract starts."""
+    start = _INITIAL_POSITION[_kind(plan.grant.source_type)]
+    return list(start) if isinstance(start, list) else start
+
+
 def _ensure_upload(
     runtime: IngestionRuntime, plan: _Plan, progress: ExtractProgress
 ) -> tuple[str, ExtractProgress]:
@@ -369,7 +437,7 @@ def _ensure_upload(
         # is the record (FTF-0501), so it is reused from part 1 rather than orphaned.
         found = find_upload_id(client, runtime.storage, _target(plan, 1, "0" * 64))
         if found is not None:
-            return found, ExtractProgress(position=list(_INITIAL_POSITION))
+            return found, ExtractProgress(position=_initial(plan))
     upload_id = str(
         _storage(
             lambda: client.create_multipart_upload(
@@ -378,10 +446,12 @@ def _ensure_upload(
             "create_multipart_upload",
         )
     )
-    return upload_id, ExtractProgress(position=list(_INITIAL_POSITION))
+    return upload_id, ExtractProgress(position=_initial(plan))
 
 
-def _stored_digest(runtime: IngestionRuntime, key: str) -> tuple[int, str]:
+def _stored_digest(
+    runtime: IngestionRuntime, key: str, verifier: ExtractVerifier | None
+) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     client = runtime.storage.client()
@@ -389,12 +459,16 @@ def _stored_digest(runtime: IngestionRuntime, key: str) -> tuple[int, str]:
         for chunk in client.stream_object(runtime.storage.bucket, key, chunk_size=_HASH_CHUNK):
             digest.update(chunk)
             size += len(chunk)
+            if verifier is not None:
+                verifier.update(chunk)
     except S3Error as exc:
         if exc.status_code == 404:
             raise SourceIngestionError("extract_lost") from None
         raise UploadStorageUnavailableError(f"get_object: {exc.status_code}") from None
     except (OSError, urllib.error.URLError, TimeoutError):
         raise UploadStorageUnavailableError("get_object: unreachable") from None
+    if verifier is not None:
+        verifier.finish()
     return size, digest.hexdigest()
 
 
@@ -410,7 +484,11 @@ def _target(plan: _Plan, size: int, sha256: str) -> UploadTarget:
 
 
 def _finalize(
-    runtime: IngestionRuntime, plan: _Plan, upload_id: str, progress: ExtractProgress
+    runtime: IngestionRuntime,
+    plan: _Plan,
+    upload_id: str,
+    progress: ExtractProgress,
+    verifier: ExtractVerifier | None,
 ) -> tuple[int, str]:
     """Completes the multipart upload (an earlier step may already have), hashes what storage
     holds and runs the FTF-0501 finalize check on it."""
@@ -423,7 +501,7 @@ def _finalize(
             raise UploadStorageUnavailableError(f"complete: {exc.status_code}") from None
     except (OSError, urllib.error.URLError, TimeoutError):
         raise UploadStorageUnavailableError("complete: unreachable") from None
-    size, sha256 = _stored_digest(runtime, plan.key)
+    size, sha256 = _stored_digest(runtime, plan.key, verifier)
     if size != progress.bytes_written:
         raise SourceIngestionError("extract_mismatch")
     try:
@@ -481,6 +559,33 @@ def _claim(
         )
 
 
+Chunks = Callable[[object], Iterator[ExtractChunk]]
+
+
+def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+    """How this step reads the source, and how the stored extract is checked at the end."""
+    if _kind(plan.grant.source_type) == "database":
+        database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
+        pinned = postgres_snapshot_from_json(
+            plan.snapshot_json, plan.snapshot_sha256, plan.captured_at
+        )
+
+        def rows(position: object) -> Iterator[ExtractChunk]:
+            return postgres_extract_chunks(
+                database, pinned, address, position, connect=runtime.connect
+            )
+
+        return rows, ExtractVerifier(pinned)
+    grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
+    snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
+    transport = runtime.transport(grant)
+
+    def objects(position: object) -> Iterator[ExtractChunk]:
+        return s3_extract_chunks(grant, snapshot, transport, position)
+
+    return objects, None
+
+
 def _advance(
     session_factory: SessionFactory,
     context: TenantContext,
@@ -488,9 +593,7 @@ def _advance(
     runtime: IngestionRuntime,
     actor: UploadActor,
 ) -> dict[str, object]:
-    grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
-    snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
-    transport = runtime.transport(grant)
+    chunks_from, verifier = _reader(plan, runtime)
     progress = ExtractProgress.from_json(plan.watermark)
     client, bucket = runtime.storage.client(), runtime.storage.bucket
     if not progress.done:
@@ -520,7 +623,7 @@ def _advance(
             )
 
     progress = advance_extract(
-        lambda position: s3_extract_chunks(grant, snapshot, transport, position),
+        chunks_from,
         progress,
         part_bytes=plan.part_size,
         max_parts=runtime.max_parts_per_step,
@@ -533,7 +636,7 @@ def _advance(
                 session, context, row_ids=plan.ids, token=plan.token, now=runtime.clock()
             )
             return ingestion_view(row)
-    size, sha256 = _finalize(runtime, plan, str(upload_id), progress)
+    size, sha256 = _finalize(runtime, plan, str(upload_id), progress, verifier)
     with tenant_scoped_session_for(session_factory, context) as session:
         row = store.complete_ingestion(
             session,

@@ -3139,7 +3139,7 @@ def part_v() -> None:
             )
         cid17, seventeenth = single(c)
         saved_digest = service._stored_digest
-        service._stored_digest = lambda runtime, key: (len(c) + 1, "0" * 64)
+        service._stored_digest = lambda runtime, key, verifier: (len(c) + 1, "0" * 64)
         try:
             mismatch = w.run(cid17, seventeenth["id"])
         finally:
@@ -3196,7 +3196,6 @@ def part_v() -> None:
         w.source.put("teams/a/x.jsonl", c)
         requests = len(w.source.requests)
         for source_type, code in (
-            ("database", "connector_not_available"),
             ("api", "connector_not_available"),
             ("agent_traces", "connector_not_available"),
             ("production_conversations", "connector_not_available"),
@@ -3212,7 +3211,7 @@ def part_v() -> None:
         check(
             "V-TYPE", "minio is an S3 connector", w.start(w.connect("minio"), "k-minio")[1] is True
         )
-        for variant in ("S3", " s3", "Upload", "upload "):
+        for variant in ("S3", " s3", "Upload", "upload ", "Database", "database "):
             check(
                 "V-TYPE",
                 f"source type {variant!r} is matched exactly (connector_not_available)",
@@ -3787,7 +3786,7 @@ def part_r() -> None:
         )
         check("R-SCOPE", "an organization without membership is 403", status == 403)
         for source_type, want, code in (
-            ("database", 409, "connector_not_available"),
+            ("api", 409, "connector_not_available"),
             ("upload", 409, "not_an_ingestion_source"),
         ):
             other = w.connect(source_type)
