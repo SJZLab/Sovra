@@ -11,12 +11,13 @@ info:
     This file declares exactly the three `training/experiments` operations
     FTF-0701-P3 implements and mounts in `apps/api/app/main.py`
     (`apps/api/app/training/training_experiment_routes.py`): create, list and
-    get. FTF-0701-P1 froze the domain contract with zero paths (the FTF-0902
-    precedent). Every other phase-07 route (`/training/estimate`,
-    `/training/runs/{id}`, `/metrics`, `/cancel`, `/engine`) belongs to its own
-    owner task (FTF-0703, FTF-0711/0717, FTF-0718, FTF-R003), which extends this
-    file under the same `contracts:07` lock. Declaring any of them now would be
-    a placeholder endpoint (Law 11).
+    get; and the one `training/estimate` operation FTF-0703-P1 implements and
+    mounts there (`apps/api/app/training/training_estimate_routes.py`).
+    FTF-0701-P1 froze the domain contract with zero paths (the FTF-0902
+    precedent). Every other phase-07 route (`/training/runs/{id}`, `/metrics`,
+    `/cancel`, `/engine`) belongs to its own owner task (FTF-0711/0717,
+    FTF-0718, FTF-R003), which extends this file under the same `contracts:07`
+    lock. Declaring any of them now would be a placeholder endpoint (Law 11).
 
     `TrainingConfigV1` and its nested shapes in `07-domain.schema.json` are the
     exact enums, bounds, allow-lists and error codes the module enforces; the
@@ -164,6 +165,56 @@ paths:
           $ref: '#/components/responses/Refused'
         '500':
           $ref: '#/components/responses/Refused'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      summary: Estimate one saved training experiment (never a settlement or a commitment)
+      operationId: estimateTraining
+      description: >-
+        Callers are `ml_engineer` and `organization_admin`. The body is
+        `{experiment_id, cost_profile_id}` plus an optional
+        `expected_inputs_sha256`, in at most 4 KiB. Nothing is written or
+        reserved. The estimate reads the stored experiment, the model facts,
+        token statistics and hardware profile the training worker recorded,
+        the project's budget policy and the named dated cost profile; an
+        unavailable input is a typed BLOCKED or `unknown` part, never a number.
+        A missing experiment, one of another project and one of another
+        organization are the same 404 `not_found`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrainingEstimateRequest'
+      responses:
+        '200':
+          description: The estimate, ESTIMATED or typed BLOCKED, with its paid-start verdict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingEstimate'
+        '400':
+          $ref: '#/components/responses/Refused'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          $ref: '#/components/responses/Refused'
+        '404':
+          $ref: '#/components/responses/Refused'
+        '500':
+          $ref: '#/components/responses/Refused'
 components:
   schemas:
     TrainingConfigV1:
@@ -182,6 +233,10 @@ components:
       $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingExperimentErrorCode'
     TrainingExperimentError:
       $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingExperimentError'
+    TrainingEstimateRequest:
+      $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingEstimateRequest'
+    TrainingEstimate:
+      $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingEstimate'
   responses:
     NotAuthenticated:
       description: No authenticated session.

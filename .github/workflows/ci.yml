@@ -703,6 +703,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702.py
       - name: FTF-0702-P2 negative-test proof (recorded AUTO inputs -- job-free FTF-0706 verification, model_facts.v1 facts from verified bytes only (real tensor shapes, max_position_embeddings, method support from the target-module weights), refusals never defaults, the exact FTF-0510 analysis tokenizer, the FTF-0705 result round-trip, worker CLI usage errors, wiring of the recorded production provider, fault-injected derivation copies RED; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702_p2.py
+      - name: FTF-0703 negative-test proof (training estimate API -- per recorded device FTF-0806's estimate_compute priced by the dated FTF-1301 rate with its id, effective date and verified flag, uncertainty named part by part, the Section 70.3 worst-case reservation; no hardware profile / BLOCKED profile (BLOCKED_EXTERNAL without an NVIDIA GPU) / missing, expired or zero rate / unknown VRAM / negative or short budget / unverified rate / unknown stop-lag headroom each block the paid start; inputs digest without time, changed inputs and changed AUTO inputs visible; the store reader, the route (roles, strict body, identical 404s), the 07 contract, main.py wiring, fault-injected module copies RED; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0703.py
       - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0705.py
       - name: FTF-0706 negative-test proof (base artifact loading -- exact approved revision and digests, manifest/file/listing consistency, remote code and pickle refusals, tokenizer/model consistency, fail-closed blocked state, datasets mounted only after the verified base; no network required)
@@ -4731,6 +4733,43 @@ jobs:
       - name: Prove the real model import fields + import-validation jobs evidence against the live database
         run: uv run python3 tests/integration/test_ftf_h010_p1_model_import.py
 
+  training-estimate-integration:
+    # FTF-0703-P1: the training estimate on the REAL create_app() over PostgreSQL 16 as sovra_app,
+    # through the live FTF-0103A auth path: no profile and the real BLOCKED profile of this
+    # GPU-less runner (BLOCKED_EXTERNAL with the FTF-0705 code), an AUTO experiment resolved from
+    # the worker-recorded inputs estimated equal to FTF-0806's estimate_compute over the stored
+    # rows, unverified / expired rates, unknown VRAM, a reservation changing the inputs digest,
+    # changed AUTO hardware, roles, identical 404s and cross-organization isolation; nothing
+    # written -- tests/integration/test_ftf_0703_estimate.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' training-estimate-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0703
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0703"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0703
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the training estimate on the live route against the live database
+        run: uv run python3 tests/integration/test_ftf_0703_estimate.py
+
   training-experiment-store-integration:
     # FTF-0701-P2: real Postgres evidence for the training_experiments persistence slice
     # (migration 0040): upgrade/downgrade/upgrade, SELECT+INSERT-only grant, ENABLE+FORCE RLS and
@@ -5520,6 +5559,7 @@ jobs:
       - device-lease-integration
       - evaluation-suite-lock-gate-integration
       - inspect-target-bridge-integration
+      - training-estimate-integration
       - training-experiment-store-integration
       - training-experiment-routes-integration
     runs-on: ubuntu-24.04
