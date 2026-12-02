@@ -5993,16 +5993,18 @@ def section_w() -> None:
             and ev[0]["resource_id"] == str(got.lease.id)
             and ev[0]["request_id"] == "req-w",
         )
+        savepoints = w.session.savepoints
         again = store.acquire_job_lease(
             w.session, w.ctx1, actor, holder_ref="job-w", resource_id=res
         )
         check(
             "W3",
-            "the same holder and Job replay: same row, no second row or audit",
+            "the same holder and Job replay: same row, no second row or audit, no write attempted",
             again.replayed is True
             and again.lease.id == got.lease.id
             and len(w.rows()) == 1
-            and len(w.audit.events) == 1,
+            and len(w.audit.events) == 1
+            and w.session.savepoints == savepoints,
         )
         check(
             "W4",
@@ -6194,8 +6196,14 @@ def section_w() -> None:
         w.session.rollback()
         saved_flush = t2.PgLikeSession.flush
 
+        once = []
+
         def unrelated(self, objects=None):
-            raise t2.IntegrityError("INSERT", {}, t2.PgOrig("ck_compute_device_leases_shape"))
+            # Only the store's insert fails; any later flush (its follow-up read) is real.
+            if not once:
+                once.append(1)
+                raise t2.IntegrityError("INSERT", {}, t2.PgOrig("ck_compute_device_leases_shape"))
+            return saved_flush(self, objects)
 
         t2.PgLikeSession.flush = unrelated
         try:
@@ -6374,7 +6382,14 @@ def section_z() -> None:
         check(
             "Z1",
             "an empty reference never reaches the secret manager",
-            worker._resolve_identity_key({"SOVRA_JOB_IDENTITY_KEY_REF": ""}) is None
+            worker._resolve_identity_key(
+                {
+                    "SOVRA_JOB_IDENTITY_KEY_REF": "",
+                    "SOVRA_OPENBAO_ADDR": "https://bao.example",
+                    "SOVRA_OPENBAO_TOKEN": "t",
+                }
+            )
+            is None
             and calls == [],
         )
         env = {
@@ -6429,13 +6444,13 @@ def section_z() -> None:
     )
     kk = FakeK8s()
     kk.race = copy.deepcopy(kw.jobs[wl.job_name])
-    r = provider(kk, leases=JobLeases(release_fails=RuntimeError("db down"))).provision_now(
-        request()
-    )
+    z7 = JobLeases(release_fails=RuntimeError("db down"))
+    r = provider(kk, leases=z7).provision_now(request())
     check(
         "Z7",
-        "a create race whose own lease cannot be released -> BLOCKED lease_store_unavailable",
-        is_blocked(r, "lease_store_unavailable", "provision"),
+        "a create race whose own lease cannot be released -> BLOCKED, no second lease attempt",
+        is_blocked(r, "lease_store_unavailable", "provision")
+        and [c[0] for c in z7.calls].count("acquire") == 1,
     )
     kk = FakeK8s()
     kk.race = copy.deepcopy(kw.jobs[wl.job_name])
