@@ -43,7 +43,10 @@ own fault injection uses -- stays byte-identical):
                           keyword from a returned constructor call
   M9 normalization bypass `a == b` -> `a.strip().lower() == b`, and
                           `a in S` -> `a.strip().lower() in S` (Name/Attribute
-                          operand), modelling a case/whitespace-tolerant match
+                          operand), modelling a case/whitespace-tolerant match;
+                          not generated for a module constant bound once to an
+                          already-normalized string literal (equivalent by
+                          construction, see normalized_constants)
   M10 normalizer swap     `.strip()` -> `.lstrip()` / `.rstrip()`, `.lstrip()` /
                           `.rstrip()` -> `.strip()`, `.casefold()` -> `.lower()`;
                           also bare `str.strip` / `str.casefold` references
@@ -477,10 +480,65 @@ def _func_lines(fn: _Scope) -> range:
     return range(first, (fn.end_lineno or fn.lineno) + 1)
 
 
+def normalized_constants(tree: ast.Module) -> frozenset[str]:
+    """Module-level names bound exactly once, to a string literal that is already normalized.
+
+    For such a name N, `N.strip().lower()` is the same string as `N`, so the M9 mutant on that
+    operand cannot change behaviour: it is equivalent by construction and is not generated. The
+    rule is deliberately narrow. The name must have one binding in the whole module (no second
+    assignment, parameter, loop target, import, `global` or `nonlocal` of the same name anywhere)
+    and that binding must be a plain top-level assignment of a `str` literal S with
+    `S.strip().lower() == S`. An imported constant, an attribute, a local or a rebound name
+    still gets the mutant.
+    """
+    bindings: dict[str, int] = {}
+
+    def bind(name: str | None) -> None:
+        if name:
+            bindings[name] = bindings.get(name, 0) + 1
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            bind(node.id)
+        elif isinstance(node, ast.arg):
+            bind(node.arg)
+        elif isinstance(node, ast.alias):
+            bind((node.asname or node.name).split(".")[0])
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bind(node.name)
+        elif isinstance(node, ast.ExceptHandler):
+            bind(node.name)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            for name in node.names:
+                bind(name)
+        elif isinstance(node, ast.MatchAs | ast.MatchStar):
+            bind(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            bind(node.rest)
+    found: set[str] = set()
+    for stmt in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.strip().lower() == value.value
+            and bindings.get(target.id) == 1
+        ):
+            found.add(target.id)
+    return frozenset(found)
+
+
 def generate_mutants(
     rel: str, source: bytes, lines: set[int] | None, operators: tuple[str, ...] = OPERATORS
 ) -> list[Mutant]:
     tree = ast.parse(source, filename=rel)
+    normalized = normalized_constants(tree)
     baseline_dump = ast.dump(tree)
     starts = _line_starts(source)
     col = _Collector(tree)
@@ -602,6 +660,8 @@ def generate_mutants(
                     operand, peer = operands[j], operands[k]
                     if not isinstance(operand, ast.Name | ast.Attribute):
                         continue
+                    if isinstance(operand, ast.Name) and operand.id in normalized:
+                        continue  # equivalent by construction, see normalized_constants
                     if isinstance(peer, ast.Constant) and not isinstance(peer.value, str):
                         continue
                     wrapped = ast.Call(

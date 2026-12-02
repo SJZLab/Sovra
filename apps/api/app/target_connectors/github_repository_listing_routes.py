@@ -51,6 +51,7 @@ from app.target_connectors.github_accessible_repository_listing import (
     DEFAULT_PER_PAGE,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryPage,
     InvalidPaginationError,
@@ -183,8 +184,11 @@ def build_github_repository_listing_router(
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         except GitHubRateLimitExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except GitHubDestinationRefusedError as exc:
+            # FTF-H027-P4c-C: a refusal by the project's security profile, never an outage.
+            raise HTTPException(status_code=403, detail=exc.code) from exc
         except GitHubConnectionError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     return router

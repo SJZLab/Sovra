@@ -1,0 +1,80 @@
+"""FTF-R008-P1b -- the factory-migrate one-shot: the Factory's schema, then its runtime role.
+
+Runs in the Factory image as the migration owner `factory_migrate` (the database's owner, with
+CREATEROLE only; infra/internal/postgres/init-databases.sh):
+
+1. `alembic upgrade head` (apps/api/alembic). Migration 0001 creates the API's runtime role
+   `sovra_app` (NOSUPERUSER NOBYPASSRLS, not the table owner, so FORCE row-level security binds it)
+   with the password from SOVRA_APP_DB_PASSWORD.
+2. Grants `sovra_app` CONNECT on the factory database (it is REVOKEd from PUBLIC), sets its
+   connection limit and re-applies its password, so a rotated secret takes effect on the next run.
+
+Passwords come from Docker secret files and reach libpq through PGPASSWORD and the migration
+through SOVRA_APP_DB_PASSWORD, never a URL, a file in the image or a log line. Any failure exits
+non-zero, so the API (which waits for this job) never starts against an unmigrated database.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import psycopg
+from psycopg import sql
+
+APP_ROLE = "sovra_app"
+APP_ROLE_CONNECTION_LIMIT = 40
+DATABASE = "factory"
+MIGRATION_OWNER = "factory_migrate"
+HOST = "postgres"
+
+
+def _secret(name: str) -> str:
+    value = Path("/run/secrets", name).read_text(encoding="utf-8").strip()
+    if not value:
+        raise SystemExit(f"secret {name} is empty")
+    return value
+
+
+def main() -> int:
+    env = dict(os.environ)
+    env["PGPASSWORD"] = _secret("sovra_db_factory_migrate")
+    env["SOVRA_APP_DB_PASSWORD"] = _secret("sovra_db_sovra_app")
+    env["SOVRA_DATABASE_URL"] = f"postgresql+psycopg://{MIGRATION_OWNER}@{HOST}:5432/{DATABASE}"
+    api = Path(__file__).resolve().parents[3] / "apps/api"
+    done = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"], cwd=api, env=env, check=False
+    )
+    if done.returncode != 0:
+        print("factory-migrate: alembic upgrade failed", file=sys.stderr)
+        return 1
+    with psycopg.connect(
+        host=HOST,
+        dbname=DATABASE,
+        user=MIGRATION_OWNER,
+        password=env["PGPASSWORD"],
+        autocommit=True,
+    ) as conn:
+        role = sql.Identifier(APP_ROLE)
+        conn.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(DATABASE), role)
+        )
+        conn.execute(
+            sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(
+                role, sql.Literal(APP_ROLE_CONNECTION_LIMIT)
+            )
+        )
+        conn.execute(
+            sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                role, sql.Literal(env["SOVRA_APP_DB_PASSWORD"])
+            )
+        )
+    limit = APP_ROLE_CONNECTION_LIMIT
+    print(f"factory-migrate: schema at head; {APP_ROLE} may connect (limit {limit})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -45,6 +45,7 @@ import {
   type UiError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
+import { journeyHref } from "./journey_href";
 import { errorText, t0520, type M0520Key } from "./strings_0520";
 
 // ---------------------------------------------------------------------------------------------
@@ -617,11 +618,6 @@ interface Review {
   exportsNext: string | null;
 }
 
-function journeyHref(slug: string, params: Record<string, string>): string {
-  const q = new URLSearchParams(params).toString();
-  return `/${slug}?${q}`;
-}
-
 function ReportInner({
   apiBaseUrl,
   organizationId,
@@ -635,6 +631,8 @@ function ReportInner({
   const base = projectUrl(apiBaseUrl, organizationId, projectId);
   const tr = (k: M0520Key) => t0520(k, locale);
   const num = (n: number) => new Intl.NumberFormat(lang).format(n);
+  // FTF-H029-P0-F1 (7): "v3" under English, exactly as certified; a word, not a Latin "v", under ar.
+  const ver = (n: number): string => (lang === "ar" ? `${tr("version")} ${num(n)}` : `v${num(n)}`);
   const when = (iso: string) => (
     <bdi>
       {`${new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(iso))} UTC`}
@@ -1049,7 +1047,7 @@ function ReportInner({
           {fact("residualRisk", <bdi>{q.residual_risk_disclosure}</bdi>, "quality-residual")}
         </dl>
         <p>
-          <a href={journeyHref("dataset-issues", params)} data-testid="link-issues">
+          <a href={journeyHref("dataset-issues", params, locale)} data-testid="link-issues">
             {tr("resolveIssues")}
           </a>
         </p>
@@ -1067,7 +1065,7 @@ function ReportInner({
       });
     const m = mapping.value;
     const link = (
-      <a href={journeyHref("dataset-mapping", params)} data-testid="link-mapping">
+      <a href={journeyHref("dataset-mapping", params, locale)} data-testid="link-mapping">
         {tr("openMapping")}
       </a>
     );
@@ -1125,10 +1123,10 @@ function ReportInner({
       <article
         key={m.id}
         data-testid={`manifest-${m.id}`}
-        aria-label={`${tr("manifest")} ${m.name} v${m.version}`}
+        aria-label={`${tr("manifest")} ${m.name} ${lang === "ar" ? ver(m.version) : `v${m.version}`}`}
       >
         <h3>
-          {tr("manifest")} <bdi>{m.name}</bdi> v{num(m.version)}{" "}
+          {tr("manifest")} <bdi>{m.name}</bdi> {ver(m.version)}{" "}
           <span data-testid={`manifest-state-${m.id}`}>
             {m.status === "locked" ? (
               <StatusBadge state="approved" locale={locale} />
@@ -1289,7 +1287,7 @@ function ReportInner({
     const r = review.value;
     const reviewLink = (
       <p>
-        <a href={journeyHref("dataset-review", params)} data-testid="link-review">
+        <a href={journeyHref("dataset-review", params, locale)} data-testid="link-review">
           {tr("openReview")}
         </a>
       </p>
@@ -1417,11 +1415,11 @@ function ReportInner({
                 e.dataset_id ? (
                   <a
                     data-testid={`export-result-${e.id}`}
-                    href={journeyHref("dataset-report", {
-                      organizationId,
-                      projectId,
-                      datasetId: e.dataset_id,
-                    })}
+                    href={journeyHref(
+                      "dataset-report",
+                      { organizationId, projectId, datasetId: e.dataset_id },
+                      locale,
+                    )}
                   >
                     {tr("openReport")}
                     {e.dataset_version !== null
@@ -1465,7 +1463,7 @@ function ReportInner({
       {dataset.state === "ok" ? (
         <p style={{ fontSize: "var(--font-title, 1.25rem)", fontWeight: 600 }}>
           <bdi data-testid="report-dataset-label">
-            {dataset.value.name} v{num(dataset.value.version)}
+            {dataset.value.name} {ver(dataset.value.version)}
           </bdi>
         </p>
       ) : null}

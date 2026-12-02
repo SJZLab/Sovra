@@ -9,8 +9,10 @@
 #   * no credential is in this file: every secret is a Docker secret whose value comes from the
 #     operator's environment (exported from the organization's secret store, never committed);
 #   * every datastore requires authentication, and each client has its own least-privilege role;
-#   * no port is published except the declared front door (FTF-R008-P1b: the Factory API);
-#   * networks are `internal` (no route out of the host), one per trust zone;
+#   * no port is published except the declared front doors (the Factory API and web UI), each on
+#     the operator-chosen host address SOVRA_FRONT_DOOR_ADDRESS (default 127.0.0.1);
+#   * networks are `internal` (no route out of the host), one per trust zone, except `edge`, which
+#     only the front door joins (Docker publishes ports only from a non-internal network);
 #   * LiteLLM and the identity provider are NOT deployed: they are the organization's existing
 #     services, declared in the inventory (Section 77.3; Control-plane ruling GAP D).
 #
@@ -30,7 +32,6 @@ services:
     secrets:
       - sovra_db_superuser
       - sovra_db_factory_migrate
-      - sovra_db_factory_app
       - sovra_db_temporal
       - sovra_db_mlflow
       - sovra_db_argilla
@@ -51,7 +52,8 @@ services:
     entrypoint: ["/bin/sh", "/etc/sovra/tls.sh"]
     volumes:
       - ./seaweedfs/tls.sh:/etc/sovra/tls.sh:ro
-      - seaweedfs_tls:/tls
+      - seaweedfs_tls_mlflow:/tls/mlflow
+      - seaweedfs_tls_factory:/tls/factory
     tmpfs: [/tmp]
     network_mode: none
     restart: "no"
@@ -64,13 +66,14 @@ services:
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
       - seaweedfs_mlflow_data:/data
-      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+      - seaweedfs_tls_mlflow:/etc/sovra/seaweedfs-tls:ro
     depends_on:
       seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: &seaweedfs-health
-      # The master listens on the container's loopback only; this probe runs inside it.
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status || exit 1"]
+      # Ready once the master answers and the S3 gateway refuses an unsigned request (403); both
+      # probes run inside the container (the master listens on its loopback only).
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/1.1 403'"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -83,7 +86,7 @@ services:
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
       - seaweedfs_factory_data:/data
-      - seaweedfs_tls:/etc/sovra/seaweedfs-tls:ro
+      - seaweedfs_tls_factory:/etc/sovra/seaweedfs-tls:ro
     depends_on:
       seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
@@ -103,15 +106,7 @@ services:
 
   mlflow-bucket:
     build: ./mlflow
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - >-
-        AWS_ACCESS_KEY_ID=$$(cat /run/secrets/sovra_s3_mlflow_access_key)
-        AWS_SECRET_ACCESS_KEY=$$(cat /run/secrets/sovra_s3_mlflow_secret_key)
-        python3 -c "import boto3, botocore;
-        s3 = boto3.client('s3', endpoint_url='http://seaweedfs-mlflow:8333', region_name='us-east-1');
-        names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])];
-        'mlflow-artifacts' in names or s3.create_bucket(Bucket='mlflow-artifacts')"
+    entrypoint: ["/bin/sh", "/opt/mlflow/entrypoint.sh", "bucket"]
     secrets:
       - sovra_s3_mlflow_access_key
       - sovra_s3_mlflow_secret_key
@@ -127,6 +122,7 @@ services:
       - sovra_s3_mlflow_access_key
       - sovra_s3_mlflow_secret_key
       - sovra_mlflow_admin_password
+      - sovra_mlflow_factory_password
       - sovra_mlflow_flask_secret_key
     depends_on:
       postgres: {condition: service_healthy}
@@ -146,7 +142,7 @@ services:
       - ./redis/start.sh:/etc/sovra/start.sh:ro
     networks: [review]
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --user argilla --pass \"$$(cat /run/secrets/sovra_redis_argilla)\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -179,7 +175,7 @@ services:
       - opensearch_data:/usr/share/opensearch/data
     networks: [review]
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf --cacert /usr/share/opensearch/config/sovra-tls/ca.pem -u \"argilla:$$(cat /run/secrets/sovra_opensearch_argilla)\" https://opensearch:9200/_cluster/health >/dev/null"]
+      test: ["CMD", "/bin/sh", "/etc/sovra/start.sh", "health"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -259,8 +255,146 @@ services:
       timeout: 10s
       retries: 30
 
+  # -- The Factory's own processes (FTF-R008-P1b) ------------------------------------------------
+  # One image (infra/internal/factory) runs the migration job, the API and the workers; the web UI
+  # has its own (infra/internal/web). The API and the web UI are the front door: the only services
+  # that publish a port, each only its own, on the operator-chosen host address (default loopback).
+  factory-migrate:
+    build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile}
+    environment:
+      SOVRA_FACTORY_ROLE: migrate
+    secrets: [sovra_db_factory_migrate, sovra_db_sovra_app]
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [data]
+    restart: "no"
+
+  factory-buckets:
+    build: *factory-build
+    environment:
+      SOVRA_FACTORY_ROLE: buckets
+    secrets: [sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
+    depends_on:
+      seaweedfs-factory: {condition: service_healthy}
+    networks: [data]
+    restart: "no"
+
+  factory-api:
+    build: *factory-build
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: api
+      SOVRA_ENVIRONMENT: ${SOVRA_ENVIRONMENT:?set the deployment environment}
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_DATABASE_PASSWORD_SECRET_REF: ${SOVRA_DATABASE_PASSWORD_SECRET_REF:?}
+      SOVRA_LITELLM_GATEWAY_URL: ${SOVRA_LITELLM_GATEWAY_URL:?}
+      SOVRA_LITELLM_API_KEY_SECRET_REF: ${SOVRA_LITELLM_API_KEY_SECRET_REF:?}
+      SOVRA_PRIVACY_POLICY: ${SOVRA_PRIVACY_POLICY:?}
+      SOVRA_TLS_VERIFY: ${SOVRA_TLS_VERIFY:?}
+      SOVRA_MAX_TRAINING_BUDGET_USD: ${SOVRA_MAX_TRAINING_BUDGET_USD:?}
+      SOVRA_OIDC_ISSUER: ${SOVRA_OIDC_ISSUER:?}
+      SOVRA_OIDC_CLIENT_ID: ${SOVRA_OIDC_CLIENT_ID:?}
+      SOVRA_OIDC_CLIENT_SECRET_REF: ${SOVRA_OIDC_CLIENT_SECRET_REF:?}
+      SOVRA_OIDC_REDIRECT_URI: ${SOVRA_OIDC_REDIRECT_URI:?}
+      SOVRA_OIDC_AUTHORIZATION_ENDPOINT: ${SOVRA_OIDC_AUTHORIZATION_ENDPOINT:?}
+      SOVRA_OIDC_TOKEN_ENDPOINT: ${SOVRA_OIDC_TOKEN_ENDPOINT:?}
+      SOVRA_OIDC_JWKS_URI: ${SOVRA_OIDC_JWKS_URI:?}
+      # The only origin the API grants CORS and accepts at login: the web front door's own.
+      SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}
+      SOVRA_SESSION_SIGNING_KEY_SECRET_REF: ${SOVRA_SESSION_SIGNING_KEY_SECRET_REF:?}
+    secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]
+    depends_on:
+      factory-migrate: {condition: service_completed_successfully}
+      factory-buckets: {condition: service_completed_successfully}
+    ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"]
+    networks: [edge, data, control]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/openapi.json', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  factory-web:
+    user: "1000:1000"
+    build:
+      context: ../..
+      dockerfile: infra/internal/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}
+    ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"]
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # The workers are command-line jobs their supervisor starts (`docker compose run --rm
+  # training-worker <command>`), so `up` does not start them (profile `jobs`).
+  training-worker:
+    build: *factory-build
+    profiles: [jobs]
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: training
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_TRAINING_WORKER_ID: ${SOVRA_TRAINING_WORKER_ID:-training-worker}
+      SOVRA_TRAINING_WORK_DIR: /tmp/work
+      SOVRA_TRAINING_OBJECT_STORE_BUCKET: sovra-training
+      SOVRA_STORAGE_S3_SCHEME: http
+      SOVRA_STORAGE_S3_HOST: seaweedfs-factory
+      SOVRA_STORAGE_S3_PORT: "8333"
+      SOVRA_STORAGE_S3_REGION: us-east-1
+    secrets: [sovra_db_sovra_app, sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
+    networks: [data, control]
+    restart: "no"
+
+  evaluation-worker:
+    build: *factory-build
+    profiles: [jobs]
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: evaluation
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_EVALUATION_WORKER_ID: ${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}
+      SOVRA_EVALUATION_S3_ENDPOINT: http://seaweedfs-factory:8333
+      SOVRA_EVALUATION_S3_BUCKET: sovra-evaluation
+      SOVRA_EVALUATION_S3_REGION: us-east-1
+    secrets:
+      - sovra_db_sovra_app
+      - sovra_s3_factory_access_key
+      - sovra_s3_factory_secret_key
+      - sovra_evaluation_sse_c_key
+    networks: [data, control]
+    restart: "no"
+
+  # vLLM serves verified artifacts on an NVIDIA GPU (profile `gpu`; not started on a CPU host). Its
+  # API key is a Docker secret; no port is published (callers reach it on the control network).
+  vllm:
+    image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484 # v0.34.0 linux/amd64
+    profiles: [gpu]
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    environment:
+      SOVRA_VLLM_MODEL_PATH: /models/served
+    secrets: [sovra_vllm_api_key]
+    volumes:
+      - ./vllm/start.sh:/etc/sovra/start.sh:ro
+      - vllm_models:/models:ro
+    networks: [control]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+
 networks:
-  # Every network is internal: no route off the host. Only the front door network (P1b) is not.
+  # Every network is internal: no route off the host. Only `edge`, which only the front door
+  # joins, is not (its egress to the organization's IdP and LiteLLM is restricted in P2).
+  edge: {}
   data: {internal: true}
   control: {internal: true}
   review: {internal: true}
@@ -270,18 +404,20 @@ volumes:
   postgres_data:
   seaweedfs_mlflow_data:
   seaweedfs_factory_data:
-  seaweedfs_tls:
+  seaweedfs_tls_mlflow:
+  seaweedfs_tls_factory:
   openbao_data:
   opensearch_tls:
   opensearch_ca:
   opensearch_data:
   temporal_tls_server:
   temporal_tls_factory:
+  vllm_models:
 
 secrets:
   sovra_db_superuser: {environment: SOVRA_DB_SUPERUSER_PASSWORD}
   sovra_db_factory_migrate: {environment: SOVRA_DB_FACTORY_MIGRATE_PASSWORD}
-  sovra_db_factory_app: {environment: SOVRA_DB_FACTORY_APP_PASSWORD}
+  sovra_db_sovra_app: {environment: SOVRA_DB_SOVRA_APP_PASSWORD}
   sovra_db_temporal: {environment: SOVRA_DB_TEMPORAL_PASSWORD}
   sovra_db_mlflow: {environment: SOVRA_DB_MLFLOW_PASSWORD}
   sovra_db_argilla: {environment: SOVRA_DB_ARGILLA_PASSWORD}
@@ -290,6 +426,7 @@ secrets:
   sovra_s3_factory_access_key: {environment: SOVRA_S3_FACTORY_ACCESS_KEY}
   sovra_s3_factory_secret_key: {environment: SOVRA_S3_FACTORY_SECRET_KEY}
   sovra_mlflow_admin_password: {environment: SOVRA_MLFLOW_ADMIN_PASSWORD}
+  sovra_mlflow_factory_password: {environment: SOVRA_MLFLOW_FACTORY_PASSWORD}
   sovra_mlflow_flask_secret_key: {environment: SOVRA_MLFLOW_FLASK_SECRET_KEY}
   sovra_redis_argilla: {environment: SOVRA_REDIS_ARGILLA_PASSWORD}
   sovra_opensearch_admin: {environment: SOVRA_OPENSEARCH_ADMIN_PASSWORD}
@@ -297,3 +434,7 @@ secrets:
   sovra_argilla_auth_secret_key: {environment: SOVRA_ARGILLA_AUTH_SECRET_KEY}
   sovra_argilla_owner_password: {environment: SOVRA_ARGILLA_OWNER_PASSWORD}
   sovra_argilla_owner_api_key: {environment: SOVRA_ARGILLA_OWNER_API_KEY}
+  sovra_oidc_client_secret: {environment: SOVRA_OIDC_CLIENT_SECRET}
+  sovra_session_signing_key: {environment: SOVRA_SESSION_SIGNING_KEY}
+  sovra_evaluation_sse_c_key: {environment: SOVRA_EVALUATION_SSE_C_KEY}
+  sovra_vllm_api_key: {environment: SOVRA_VLLM_API_KEY}

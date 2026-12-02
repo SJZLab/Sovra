@@ -280,7 +280,13 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
 # --- relay-policy ---------------------------------------------------------------------------
 
-ITEM_ID = re.compile(r"FTF-[0-9A-Z]+(?:-(?:F\d+|P\d+|UI))?", re.I)
+# A slice id may carry a letter (P2a), a named sub-slice (P4c-B, P4c-B2) and a fix suffix
+# (P2-F1). Each is its own item: "FTF-0809-P2a" must not read as "FTF-0809-P2" (2026-12-02: an
+# open P2a pull request made the P2 pull request fail as a duplicate). An id that continues with
+# characters this pattern does not know falls back to the parent id.
+ITEM_ID = re.compile(
+    r"FTF-[0-9A-Z]+(?:-(?:F\d+|P\d+[A-Z]?(?:-[A-Z]\d?)?(?:-F\d+)?|UI))?(?![0-9A-Z])", re.I
+)
 
 # Control-plane / governance files a [relay] PR must never change (CLAUDE.md "Relay is
 # execution-only", "Governance PRs", Law 4). QUEUE.md stays allowed: a relay parks an item there.

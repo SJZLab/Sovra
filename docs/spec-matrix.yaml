@@ -8927,16 +8927,49 @@ FTF-0519:
     tests/integration/test_ftf_0519_p1_split_manifests.py,
     tests/integration/test_ftf_0519_routes_postgres.py
 FTF-0520:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset report and integrated Argilla review/export UI
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-30; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515,
-    FTF-0519, FTF-R006
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 3ccd556bb67e9432b5508767f019d29a97a7056b
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-30; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515,
+    FTF-0519, FTF-R006. Five slices: P1 dataset report (DatasetReport, PR #1218, merge bab7e471),
+    P2a the caller's own role read route (PR #1221, merge ce241a18), P2 review queue (DatasetReview,
+    PR #1224, merge 83d30c97), P3 export of approved records (ExportSection, PR #1227, merge
+    e8e20353), P4 the certifier's findings (PR #1234, merge da9ac8cc). CERTIFIED 2026-12-02 as a
+    whole task by an independent L2 review. History of the verdict: CERTIFY at main da9ac8cc;
+    withdrawn the same evening by the same certifier, who found that the live application loaded
+    no stylesheet (no pages/_app.tsx), so the visual evidence had been measured in the test
+    harness only; after slice FTF-H029-P0-F1 (PR #1243, merge 3ccd556b) put the design tokens on
+    the live path, the certifier repeated the visual checks on the real build (`next build` and
+    `next start`, real Chromium, English and Arabic, light and dark): 0 accessibility violations,
+    text contrast at least 5.33, a 2 px focus ring at 6.7 or better, no overflow from 320 to 1280
+    px and at 200 % zoom, and the destructive Sync confirm visibly distinct from Keep and from the
+    primary action, with focus opening on Keep. In-app links now keep the language (N1 closed).
+    Open, severity 2, recorded as FTF-0520-F3: layout shift while the report and review sections
+    load (0.32 to 0.52 and 0.07 to 0.34). The rest of the verdict: every packet clause mapped to a proof
+    and the live journey from "/" (report: real counts, hashes, lineage, quality findings, purpose
+    grants and split statistics; review, provenance and export through the FTF-R006 routes on a
+    real Argilla server; no hardcoded ready, count or leakage badge, a capped scan reads Partial;
+    no vendor UI, iframe or Argilla URL). The reviewer's own faults: P1/P2 35 (30 RED), P3 22 (18
+    RED), P4 22 (21 RED), own-role 13 (12 RED); every GREEN one is equivalent or advisory and was
+    pinned in P4 where required. Authorization: admin controls and the export form are shown only
+    to the two admin roles and hidden when the role read fails; the live matrix (3132 cells, 0
+    failed) ran on P4's previous head, which differs from the merged head by one unit-test line;
+    a held-out purpose is never offered (Law 12). Heuristic evaluation with no severity 3 or 4
+    finding; 168 accessibility runs with 0 violations; English and Arabic from the front door
+    (through FTF-H029-P0). FTF-0103, FTF-0103A, FTF-1504, FTF-R006, FTF-1803 and FTF-1804
+    requalified. Open and not blocking: focus after Discard by Enter can land on the empty outcome
+    region (severity 1); three block links on the report are 17 px tall (severity 1); the
+    real screen-reader run belongs to FTF-H029; scenarios Q08, Q09 and Q31 belong to the release
+    gate. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: DatasetReview
+  proving_test: apps/web/tests/ftf_0520.spec.ts, apps/web/tests/ftf_0520_p2.spec.ts, apps/web/tests/ftf_0520_p3.spec.ts,
+    apps/web/tests/ftf_wire_pages.spec.ts, tests/tasks/test_ftf_0520_p1.py, tests/tasks/test_ftf_0520_p2.py,
+    tests/tasks/test_ftf_0520_p2a.py, tests/tasks/test_ftf_0520_p3.py, tests/integration/test_ftf_0520_ui_real_api.py,
+    tests/integration/test_ftf_0520_p2_ui_real_api.py
 FTF-0601:
   certification_state: CERTIFIED
   criticality: MUST
@@ -10123,9 +10156,28 @@ FTF-0809:
     Lost credentials, unreadable clusters or stores, unbound or conflicting namespaces and leases of
     an unknown scope alert (closed sweeper_alert event). Coverage limit: a lease whose namespace no
     longer exists in any configured cluster is only reported (lease_scope_unknown), never cleared.
-    Live caller: `python -m workers.training byoc-kubernetes sweep --context ...` (--every 60).
-    local_nvidia waits for FTF-0802's heartbeat (P2). Proven by tests/tasks/test_ftf_0809.py and on
-    kind + Postgres (test_ftf_0809_sweeper.py, byoc-kubernetes-integration). Not self-certified
+    Live caller: `python -m workers.training byoc-kubernetes sweep --context ... --bind
+    CONTEXT=ORG[,ORG]` (--passes N --every 60; stale-lease clearing needs a long-lived run,
+    --passes 1 is report-only). P2a (certifier advisory): the deployment binds each kube context
+    to its organizations; an unbound context is BLOCKED (context_not_bound), a namespace naming an
+    organization not bound to its context never reaches that organization's stores
+    (scope_org_not_bound); an unsigned Job claiming an active lease alerts; failed exec-plugin or
+    token-refresh credentials alert credentials_lost; a released lease is final for its Job
+    (provision never re-adopts it: lease_not_active).
+    Proven by tests/tasks/test_ftf_0809.py and on kind + Postgres (test_ftf_0809_sweeper.py,
+    byoc-kubernetes-integration).
+    P2 (local_nvidia): device leases that NEVER beat (FTF-0802 reaps
+    the ones that stopped) are claimed first by a claim row in compute_lease_heartbeats (migration
+    0057: the primary key serializes the claim with a late first beat, the first commit wins; the
+    claim releases nothing) and only claimed leases are terminated through FTF-0808 (record project
+    "unbound": a device lease has no project; project ids are UUIDs). FTF-0802's reaper never takes
+    a claim row (expired_leases filters job_id IS NOT NULL). Live caller: `device-lease sweep
+    --organization-id ...` / SOVRA_SWEEP_ORGANIZATIONS; none configured is BLOCKED + alert. Limit:
+    an organization a host does not list is not swept by that host; the local sweep is per host,
+    a lease of a device on another host is left to that host once FTF-0802-F1 lands (until then
+    the host that sweeps an organization claims its never-beaten leases on any host). Proven by the task proof and on
+    Postgres (test_ftf_0809_p2_unbeaten.py, worker-heartbeat-integration) with both race
+    interleavings forced; simulated GPU inventory (owner rule 2026-12-02). Not self-certified
     (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
@@ -14922,9 +14974,19 @@ FTF-R008:
     infra/internal/dependency-inventory.yaml (schema-checked) lists every dependency as deployed,
     provided or deferred; tests/integration/test_internal_placement.py proves the inventory equals
     what compose runs (44 static faults RED) and, live, that each store refuses no credential and a
-    wrong one and holds each identity to its scope. Not yet: the Factory API, web and workers and
-    vLLM (P1b), Helm, availability topology, quotas and live-serving protection (P2). Parent stays
-    ABSENT until those land.
+    wrong one and holds each identity to its scope. FTF-R008-P1b (PROVISIONAL, slice): the Factory
+    image (uv.lock, frozen) runs the migration job, the API and the training and evaluation workers;
+    the web image (pnpm-lock.yaml) runs the UI; the API and the UI are the two declared front doors
+    (Control-plane ruling (A): the only published ports, on the operator's address, loopback by
+    default; the API grants CORS to exactly the web origin); the API runs as sovra_app, the
+    role migration 0001 creates, and only factory_migrate has CREATEROLE; the Factory's MLflow
+    client gains a deployment-selected HTTP Basic mode (FTF-R005 requalified); one SeaweedFS
+    gRPC certificate per instance; the Argilla owner key is kept out of the logs; vLLM v0.34.0 is in
+    the `gpu` profile, by digest, with its live probe owed on real hardware (gpu-owed.md). Static:
+    74 faults RED; live: the Factory client reaches MLflow with Basic, the front door answers, and
+    the workers fail closed. Not yet: Helm, availability topology, quotas, network policies,
+    live-serving protection, the Temporal authorizer and the OpenSearch security-index reload
+    (P2). Parent stays ABSENT until those land.
   proof_state: UNPROVEN
   proving_symbol: ''
   proving_test: ''

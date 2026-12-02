@@ -614,6 +614,33 @@ def test_module_never_imports_a_db_or_web_framework() -> None:
     )
 
 
+_RAW_TRANSPORTS = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_secret_manager_routes_through_the_private_boundary() -> None:
+    """FTF-H027-P4c-B requalification (the check names the routed transport)."""
+    import ast
+
+    tree = ast.parse(
+        (ROOT / "packages/litellm_client/secret_manager_integration.py").read_text(encoding="utf-8")
+    )
+    calls: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls[node.name] = {
+                sub.func.id if isinstance(sub.func, ast.Name) else getattr(sub.func, "attr", "")
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            }
+    check(
+        "FTF-H027-P4c-B",
+        "every OpenBao request is sent through _open (the boundary's secrets surface)",
+        "_open" in calls.get("_send_once", set())
+        and not calls.get("_send_once", set())
+        & {"guarded_fetch", "guarded_stream_fetch", "urlopen"},
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
