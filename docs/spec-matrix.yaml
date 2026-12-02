@@ -10009,11 +10009,17 @@ FTF-0808:
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
-    reconciliation-store and alert ports). The durable record store adapter and the Temporal
-    activity registration are not built here (no schema change; no worker host yet).
+    reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
+    ENABLE + FORCE, column grants without DELETE, a fenced trigger keeping CLEARED final),
+    app/compute/reconciliation_store.py and workers/training/reconciliation_binding.py (generation-
+    fenced writes, scope digest), the live callers `device-lease terminate-verified|reconcile` and
+    `byoc-kubernetes terminate-verified|reconcile` over the real providers, and the closed
+    reconciliation_alert event; proven on live Postgres (test_ftf_0808_p2_reconciliation.py) and on
+    kind (byoc-kubernetes-integration). The local path ran on a simulated GPU inventory (owner rule
+    2026-12-02, docs/certifications/gpu-owed.md). The Temporal activity registration is FTF-0801.
   proof_state: L1-PROVEN
-  proving_symbol: ''
-  proving_test: tests/tasks/test_ftf_0808.py
+  proving_symbol: terminate_and_verify
+  proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
   certification_state: NONE
   criticality: MUST
