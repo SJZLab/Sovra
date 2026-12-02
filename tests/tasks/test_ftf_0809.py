@@ -2799,6 +2799,56 @@ def section_o() -> None:
         and mine.job_name in w.k.jobs
         and not deletes(w),
     )
+
+    # O15: the rest of _existing, pinned here (CI mutates the function with this proof alone).
+    def replay_after(tamper):
+        w = cluster_world()
+        mine = job(w)
+        tamper(w, job_named(w, mine))
+        before = [c for c in w.leases.calls if c[0] == "acquire"]
+        got = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
+        acquired = [c for c in w.leases.calls if c[0] == "acquire"][len(before) :]
+        return got, acquired, w
+
+    def outcome(got):
+        return (getattr(got, "status", None), getattr(got, "code", None))
+
+    def fingerprint(w, j):
+        j["metadata"]["annotations"][bk.FINGERPRINT_ANNOTATION] = "0" * 64
+
+    def unsigned(w, j):
+        j["metadata"]["annotations"].pop(bk.IDENTITY_ANNOTATION)
+
+    def store_down(w, j):
+        w.leases.fail = RuntimeError("db down")
+
+    for tamper, expected, why in (
+        (
+            fingerprint,
+            ("REFUSED", "holder_conflict"),
+            "a Job of the holder's name with another "
+            "fingerprint (owned, canonical lease) is the holder's different job",
+        ),
+        (
+            unsigned,
+            ("REFUSED", "holder_conflict"),
+            "a Job of the holder's name without a valid " "signed identity is never re-adopted",
+        ),
+        (
+            store_down,
+            ("BLOCKED", "lease_store_unavailable"),
+            "a lease store that refuses the " "re-adoption's acquire is BLOCKED, never a replay",
+        ),
+    ):
+        got, acquired, w = replay_after(tamper)
+        check(
+            "O15",
+            f"{why}: {expected[1]}",
+            outcome(got) == expected
+            and (tamper is store_down or not acquired)
+            and getattr(got, "replayed", None) is None,
+        )
+
     # Advisory A1: the two-pass memory is per (organization, scope). A hostile context bound to
     # its own organization reporting the victim's UID and namespace name cannot reset it.
     w = cluster_world()
