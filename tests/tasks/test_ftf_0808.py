@@ -148,19 +148,19 @@ class Clock:
         self.now += seconds
 
 
-OK = vt.TerminationOutcome(kind="terminated", verified=True)
-UNVERIFIED = vt.TerminationOutcome(kind="terminated", verified=False)
-ABSENT = vt.Inventory(kind="absent")
-PRESENT = vt.Inventory(kind="present")
-UNKNOWN = vt.Inventory(kind="unknown", code="cluster_unreachable")
+OK = vt.TerminationOutcome(kind=vt.OutcomeKind.TERMINATED, verified=True)
+UNVERIFIED = vt.TerminationOutcome(kind=vt.OutcomeKind.TERMINATED, verified=False)
+ABSENT = vt.Inventory(kind=vt.InventoryKind.ABSENT)
+PRESENT = vt.Inventory(kind=vt.InventoryKind.PRESENT)
+UNKNOWN = vt.Inventory(kind=vt.InventoryKind.UNKNOWN, code="cluster_unreachable")
 
 
 def blocked(code: str) -> vt.TerminationOutcome:
-    return vt.TerminationOutcome(kind="blocked", code=code)
+    return vt.TerminationOutcome(kind=vt.OutcomeKind.BLOCKED, code=code)
 
 
 def refused(code: str) -> vt.TerminationOutcome:
-    return vt.TerminationOutcome(kind="refused", code=code)
+    return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED, code=code)
 
 
 def go(
@@ -426,7 +426,7 @@ def part_e_unknown_is_not_success() -> None:
         "a malformed terminate answer never clears",
         result.status == vt.RECONCILIATION_REQUIRED,
     )
-    p = Provider([vt.TerminationOutcome(kind="blocked", code="Bad Code!")], [ABSENT])
+    p = Provider([vt.TerminationOutcome(kind=vt.OutcomeKind.BLOCKED, code="Bad Code!")], [ABSENT])
     result, *_ = go(request(), p)
     check(
         "E4",
@@ -563,7 +563,7 @@ def part_f_replay() -> None:
 
 
 def part_g_authority() -> None:
-    other = vt.Inventory(kind="present", holder_ref="holder-other")
+    other = vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref="holder-other")
     p = Provider([OK], [other])
     result, store, alerts, _ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
     check(
@@ -575,7 +575,7 @@ def part_g_authority() -> None:
         and store.written == []
         and alerts.alerts == [],
     )
-    mine = vt.Inventory(kind="present", holder_ref="holder-1")
+    mine = vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref="holder-1")
     p = Provider([OK], [mine, ABSENT])
     result, *_ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
     check(
@@ -945,7 +945,7 @@ def part_i_exactness() -> None:
     )
     # holder compare is exact
     for held in ("HOLDER-1", " holder-1", "holder-1 "):
-        p = Provider([OK], [vt.Inventory(kind="present", holder_ref=held)])
+        p = Provider([OK], [vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref=held)])
         result, *_ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
         check(
             f"I18-{held!r}", "the holder compare is exact", result.code == "cleanup_owner_mismatch"
@@ -966,13 +966,13 @@ def part_i_exactness() -> None:
         "I21",
         "an unreadable inventory is unknown/inventory_unreadable",
         run(vt._safe_inventory(Provider([OK], [RuntimeError("x")]), LEASE))
-        == vt.Inventory(kind="unknown", code="inventory_unreadable"),
+        == vt.Inventory(kind=vt.InventoryKind.UNKNOWN, code="inventory_unreadable"),
     )
     check(
         "I22",
         "a malformed inventory is unknown/inventory_unreadable",
         run(vt._safe_inventory(Provider([OK], ["x"]), LEASE))
-        == vt.Inventory(kind="unknown", code="inventory_unreadable"),
+        == vt.Inventory(kind=vt.InventoryKind.UNKNOWN, code="inventory_unreadable"),
     )
     # the adapters, field for field
     from types import SimpleNamespace as NS
@@ -997,143 +997,215 @@ def part_i_exactness() -> None:
         "J1",
         "local: TERMINATED+released is verified",
         term(local(NS(status="TERMINATED", state="released")))
-        == T(kind="terminated", verified=True),
+        == T(kind=vt.OutcomeKind.TERMINATED, verified=True),
     )
     check(
         "J2",
         "local: TERMINATED but not released is not terminated",
         term(local(NS(status="TERMINATED", state="active")))
-        == T(kind="blocked", code="provider_error"),
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J3",
         "local: released state alone is not a termination",
         term(local(NS(status="REFUSED", state="released", code="lease_not_found")))
-        == T(kind="refused", code="lease_not_found"),
+        == T(kind=vt.OutcomeKind.REFUSED, code="lease_not_found"),
     )
     check(
         "J4",
         "local: a blocked answer",
-        term(local(NS(status="BLOCKED", code="x_y"))) == T(kind="blocked", code="x_y"),
+        term(local(NS(status="BLOCKED", code="x_y"))) == T(kind=vt.OutcomeKind.BLOCKED, code="x_y"),
     )
     check(
         "J5",
         "local: a refusal without a str code",
-        term(local(NS(status="REFUSED", code=None))) == T(kind="refused", code="provider_error"),
+        term(local(NS(status="REFUSED", code=None)))
+        == T(kind=vt.OutcomeKind.REFUSED, code="provider_error"),
     )
     check(
         "J6",
         "local: an unknown status",
-        term(local(NS(status="OTHER", code="x"))) == T(kind="blocked", code="provider_error"),
+        term(local(NS(status="OTHER", code="x")))
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J7",
         "local: status REFUSED is exact",
-        term(local(NS(status=" refused", code="x"))) == T(kind="blocked", code="provider_error"),
+        term(local(NS(status=" refused", code="x")))
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J8",
         "local inventory: released",
         inv(local(s=NS(status="STATUS", state="released", holder_ref="h")))
-        == Inv(kind="absent", holder_ref="h"),
+        == Inv(kind=vt.InventoryKind.ABSENT, holder_ref="h"),
     )
     check(
         "J9",
         "local inventory: active",
         inv(local(s=NS(status="STATUS", state="active", holder_ref="h")))
-        == Inv(kind="present", holder_ref="h"),
+        == Inv(kind=vt.InventoryKind.PRESENT, holder_ref="h"),
     )
     check(
         "J10",
         "local inventory: odd state",
         inv(local(s=NS(status="STATUS", state="weird", holder_ref="h")))
-        == Inv(kind="unknown", holder_ref="h", code="inventory_unreadable"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, holder_ref="h", code="inventory_unreadable"),
     )
     check(
         "J11",
         "local inventory: odd state, no holder",
         inv(local(s=NS(status="STATUS", state="weird", holder_ref=5)))
-        == Inv(kind="unknown", holder_ref=None, code="inventory_unreadable"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, holder_ref=None, code="inventory_unreadable"),
     )
     check(
         "J12",
         "local inventory: a refusal keeps its code",
         inv(local(s=NS(status="REFUSED", code="lease_not_found")))
-        == Inv(kind="unknown", code="lease_not_found"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="lease_not_found"),
     )
     check(
         "J13",
         "local inventory: a refusal with no code",
-        inv(local(s=NS(status="REFUSED"))) == Inv(kind="unknown", code="inventory_unreadable"),
+        inv(local(s=NS(status="REFUSED")))
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="inventory_unreadable"),
     )
     check(
         "J14",
         "local inventory: a non-STATUS is never read as a state",
         inv(local(s=NS(status="OTHER", state="released", code="c")))
-        == Inv(kind="unknown", code="c"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="c"),
     )
     ok = NS(status="TERMINATED", verified=True)
-    check("J15", "byoc: TERMINATED+verified", term(byoc(ok)) == T(kind="terminated", verified=True))
+    check(
+        "J15",
+        "byoc: TERMINATED+verified",
+        term(byoc(ok)) == T(kind=vt.OutcomeKind.TERMINATED, verified=True),
+    )
     check(
         "J16",
         "byoc: TERMINATED but not verified",
         term(byoc(NS(status="TERMINATED", verified=False)))
-        == T(kind="blocked", code="provider_error"),
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J17",
         "byoc: verified without TERMINATED",
         term(byoc(NS(status="X", verified=True, code="c")))
-        == T(kind="blocked", code="provider_error"),
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J18",
         "byoc: verified must be True, not truthy",
-        term(byoc(NS(status="TERMINATED", verified=1))) == T(kind="blocked", code="provider_error"),
+        term(byoc(NS(status="TERMINATED", verified=1)))
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
     check(
         "J19",
         "byoc: BLOCKED keeps its code",
         term(byoc(NS(status="BLOCKED", code="cluster_unreachable")))
-        == T(kind="blocked", code="cluster_unreachable"),
+        == T(kind=vt.OutcomeKind.BLOCKED, code="cluster_unreachable"),
     )
     check(
         "J20",
         "byoc inventory: STATUS is present",
-        inv(byoc(s=NS(status="STATUS"))) == Inv(kind="present"),
+        inv(byoc(s=NS(status="STATUS"))) == Inv(kind=vt.InventoryKind.PRESENT),
     )
     check(
         "J21",
         "byoc inventory: only job_not_found is absent",
-        inv(byoc(s=NS(status="REFUSED", code="job_not_found"))) == Inv(kind="absent"),
+        inv(byoc(s=NS(status="REFUSED", code="job_not_found")))
+        == Inv(kind=vt.InventoryKind.ABSENT),
     )
     check(
         "J22",
         "byoc inventory: another refusal is unknown with its code",
         inv(byoc(s=NS(status="REFUSED", code="invalid_request")))
-        == Inv(kind="unknown", code="invalid_request"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="invalid_request"),
     )
     check(
         "J23",
         "byoc inventory: job_not_found under another status is unknown",
         inv(byoc(s=NS(status="BLOCKED", code="job_not_found")))
-        == Inv(kind="unknown", code="job_not_found"),
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="job_not_found"),
     )
     check(
         "J24",
         "byoc inventory: no code",
-        inv(byoc(s=NS(status="BLOCKED"))) == Inv(kind="unknown", code="inventory_unreadable"),
+        inv(byoc(s=NS(status="BLOCKED")))
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="inventory_unreadable"),
     )
     check(
         "J25",
         "byoc inventory: status is exact",
-        inv(byoc(s=NS(status=" status"))) == Inv(kind="unknown", code="inventory_unreadable"),
+        inv(byoc(s=NS(status=" status")))
+        == Inv(kind=vt.InventoryKind.UNKNOWN, code="inventory_unreadable"),
     )
     check(
         "J26",
         "byoc: status is exact",
-        term(byoc(NS(status=" blocked", code="c"))) == T(kind="blocked", code="provider_error"),
+        term(byoc(NS(status=" blocked", code="c")))
+        == T(kind=vt.OutcomeKind.BLOCKED, code="provider_error"),
     )
+
+
+def part_k_survivors() -> None:
+    mine = vt.Inventory(kind=vt.InventoryKind.PRESENT, holder_ref="Holder-A")
+    p = Provider([OK], [mine, ABSENT])
+    result, *_ = go(request(provider="local_nvidia", holder_ref="Holder-A"), p)
+    check("K1", "an upper-case holder that matches itself is accepted", result.status == vt.CLEARED)
+    cleared = vt.ReconciliationRecord(
+        key=request().key(),
+        organization_id="org-1",
+        project_id="proj-1",
+        job_id="job-1",
+        lease_id=LEASE,
+        provider="byoc_kubernetes",
+        state=vt.CLEARED,
+        attempts=2,
+        last_code="verified_absent",
+        pending_charges_open=False,
+        request_id="req-0",
+    )
+    result, *_ = go(request(), Provider([OK], [ABSENT]), Store(prior=cleared))
+    check(
+        "K2",
+        "a replay returns the stored record",
+        result.record is cleared and result.attempts == 2,
+    )
+    for state in ("ACTIVE", " active", "Released", "released "):
+        port = vt.adapt_local_nvidia_provider(
+            type(
+                "S",
+                (),
+                {
+                    "get_status": lambda self, lid, st=state: _as(
+                        type("R", (), {"status": "STATUS", "state": st, "holder_ref": "h"})()
+                    )
+                },
+            )()
+        )
+        reading = run(port.inventory(LEASE))
+        check(f"K3-{state!r}", "a lease state is exact", reading.kind is vt.InventoryKind.UNKNOWN)
+    for bad in (None, "x", 5):
+        p = Provider([OK], [vt.Inventory(kind=bad)])
+        result, *_ = go(request(), p)
+        check(
+            f"K4-{bad!r}",
+            "a non-enum inventory kind never clears",
+            result.status == vt.RECONCILIATION_REQUIRED,
+        )
+        p = Provider([vt.TerminationOutcome(kind=bad, verified=True)], [ABSENT])
+        result, *_ = go(request(), p)
+        check(
+            f"K5-{bad!r}",
+            "a non-enum outcome kind never clears",
+            result.status == vt.RECONCILIATION_REQUIRED and result.attempts == 3,
+        )
+
+
+async def _as(value):
+    return value
 
 
 def main() -> None:
@@ -1146,6 +1218,7 @@ def main() -> None:
     part_g_authority()
     part_h_real_providers()
     part_i_exactness()
+    part_k_survivors()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

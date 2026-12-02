@@ -41,6 +41,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Final, Literal, Protocol
 
 __all__ = [
@@ -52,6 +53,8 @@ __all__ = [
     "TERMINATING",
     "AlertSink",
     "Inventory",
+    "InventoryKind",
+    "OutcomeKind",
     "ProviderPort",
     "ReconciliationAlert",
     "ReconciliationRecord",
@@ -163,13 +166,25 @@ class TerminationRequest:
                 raise TerminationRequestError("invalid_request")
 
 
+class OutcomeKind(Enum):
+    TERMINATED = "terminated"
+    REFUSED = "refused"
+    BLOCKED = "blocked"
+
+
+class InventoryKind(Enum):
+    ABSENT = "absent"
+    PRESENT = "present"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class TerminationOutcome:
     """What one provider terminate call said, normalized across providers.
 
     `verified` is true only when the provider itself confirmed the resource is gone."""
 
-    kind: Literal["terminated", "refused", "blocked"]
+    kind: OutcomeKind
     code: str = ""
     verified: bool = False
 
@@ -178,7 +193,7 @@ class TerminationOutcome:
 class Inventory:
     """What an independent read of the provider's inventory showed for one lease."""
 
-    kind: Literal["absent", "present", "unknown"]
+    kind: InventoryKind
     holder_ref: str | None = None
     code: str = ""
 
@@ -287,11 +302,11 @@ class TerminationResult:
 
 
 def _discard(_event: Mapping[str, object]) -> None:
-    return None
+    """The default event sink: events are dropped."""
 
 
-def _refused(code: str, attempts: int = 0) -> TerminationResult:
-    return TerminationResult(status=REFUSED, code=code, attempts=attempts)
+def _refused(code: str) -> TerminationResult:
+    return TerminationResult(status=REFUSED, code=code, attempts=0)
 
 
 def _record(
@@ -316,9 +331,9 @@ async def _safe_inventory(port: ProviderPort, lease_id: str) -> Inventory:
     try:
         reading = await port.inventory(lease_id)
     except Exception:  # noqa: BLE001 -- an unreadable inventory is unknown, never "gone"
-        return Inventory(kind="unknown", code="inventory_unreadable")
-    if not isinstance(reading, Inventory) or reading.kind not in ("absent", "present", "unknown"):
-        return Inventory(kind="unknown", code="inventory_unreadable")
+        return Inventory(kind=InventoryKind.UNKNOWN, code="inventory_unreadable")
+    if not isinstance(reading, Inventory) or not isinstance(reading.kind, InventoryKind):
+        return Inventory(kind=InventoryKind.UNKNOWN, code="inventory_unreadable")
     return reading
 
 
@@ -416,23 +431,25 @@ async def _one_attempt(
     if not isinstance(outcome, TerminationOutcome):
         emit("terminate_unknown", attempt, "provider_error")
         return "provider_error", False
-    if outcome.kind == "terminated" and outcome.verified:
+    if outcome.kind is OutcomeKind.TERMINATED and outcome.verified:
         reading = await _safe_inventory(provider, request.lease_id)
-        if reading.kind == "absent":
+        if reading.kind is InventoryKind.ABSENT:
             emit("cleared", attempt, "verified_absent")
             return "verified_absent", True
-        code = "inventory_present" if reading.kind == "present" else "inventory_unreadable"
+        code = (
+            "inventory_present" if reading.kind is InventoryKind.PRESENT else "inventory_unreadable"
+        )
         emit("not_verified", attempt, code)
         return code, False
-    if outcome.kind == "terminated":
+    if outcome.kind is OutcomeKind.TERMINATED:
         emit("not_verified", attempt, "termination_unverified")
         return "termination_unverified", False
-    if outcome.kind not in ("refused", "blocked"):
+    if not isinstance(outcome.kind, OutcomeKind):
         emit("terminate_unknown", attempt, "provider_error")
         return "provider_error", False
-    if outcome.kind == "refused" and outcome.code in NOT_FOUND_CODES:
+    if outcome.kind is OutcomeKind.REFUSED and outcome.code in NOT_FOUND_CODES:
         reading = await _safe_inventory(provider, request.lease_id)
-        if reading.kind == "absent":
+        if reading.kind is InventoryKind.ABSENT:
             emit("cleared", attempt, "already_absent")
             return "already_absent", True
         emit("not_verified", attempt, "inventory_unreadable")
@@ -441,7 +458,7 @@ async def _one_attempt(
         emit("terminate_retry", attempt, outcome.code)
         return outcome.code, False
     # A provider code outside the classified set is never copied into an event or a record.
-    stop = "termination_blocked" if outcome.kind == "blocked" else "termination_refused"
+    stop = "termination_blocked" if outcome.kind is OutcomeKind.BLOCKED else "termination_refused"
     emit("terminate_stopped", attempt, stop)
     return stop, False
 
@@ -516,23 +533,26 @@ class _LocalNvidiaPort:
         result = await self._provider.terminate(lease_id)
         status = _attr(result, "status")
         if status == "TERMINATED" and _attr(result, "state") == "released":
-            return TerminationOutcome(kind="terminated", verified=True)
+            return TerminationOutcome(kind=OutcomeKind.TERMINATED, verified=True)
         return _unsuccessful(result)
 
     async def inventory(self, lease_id: str) -> Inventory:
         result = await self._provider.get_status(lease_id)
         if _attr(result, "status") != "STATUS":
             return Inventory(
-                kind="unknown", code=str(_attr(result, "code") or "inventory_unreadable")
+                kind=InventoryKind.UNKNOWN,
+                code=str(_attr(result, "code") or "inventory_unreadable"),
             )
         holder = _attr(result, "holder_ref")
         holder_ref = holder if isinstance(holder, str) else None
         state = _attr(result, "state")
         if state == "released":
-            return Inventory(kind="absent", holder_ref=holder_ref)
+            return Inventory(kind=InventoryKind.ABSENT, holder_ref=holder_ref)
         if state == "active":
-            return Inventory(kind="present", holder_ref=holder_ref)
-        return Inventory(kind="unknown", holder_ref=holder_ref, code="inventory_unreadable")
+            return Inventory(kind=InventoryKind.PRESENT, holder_ref=holder_ref)
+        return Inventory(
+            kind=InventoryKind.UNKNOWN, holder_ref=holder_ref, code="inventory_unreadable"
+        )
 
 
 class _ByocPort:
@@ -542,17 +562,19 @@ class _ByocPort:
     async def terminate(self, lease_id: str) -> TerminationOutcome:
         result = await self._provider.terminate(lease_id)
         if _attr(result, "status") == "TERMINATED" and _attr(result, "verified") is True:
-            return TerminationOutcome(kind="terminated", verified=True)
+            return TerminationOutcome(kind=OutcomeKind.TERMINATED, verified=True)
         return _unsuccessful(result)
 
     async def inventory(self, lease_id: str) -> Inventory:
         result = await self._provider.get_status(lease_id)
         status = _attr(result, "status")
         if status == "STATUS":
-            return Inventory(kind="present")
+            return Inventory(kind=InventoryKind.PRESENT)
         if status == "REFUSED" and _attr(result, "code") == "job_not_found":
-            return Inventory(kind="absent")
-        return Inventory(kind="unknown", code=str(_attr(result, "code") or "inventory_unreadable"))
+            return Inventory(kind=InventoryKind.ABSENT)
+        return Inventory(
+            kind=InventoryKind.UNKNOWN, code=str(_attr(result, "code") or "inventory_unreadable")
+        )
 
 
 def _unsuccessful(result: object) -> TerminationOutcome:
@@ -560,10 +582,10 @@ def _unsuccessful(result: object) -> TerminationOutcome:
     code = _attr(result, "code")
     code = code if isinstance(code, str) else "provider_error"
     if status == "REFUSED":
-        return TerminationOutcome(kind="refused", code=code)
+        return TerminationOutcome(kind=OutcomeKind.REFUSED, code=code)
     if status == "BLOCKED":
-        return TerminationOutcome(kind="blocked", code=code)
-    return TerminationOutcome(kind="blocked", code="provider_error")
+        return TerminationOutcome(kind=OutcomeKind.BLOCKED, code=code)
+    return TerminationOutcome(kind=OutcomeKind.BLOCKED, code="provider_error")
 
 
 def adapt_local_nvidia_provider(provider: _LocalProvider) -> ProviderPort:
