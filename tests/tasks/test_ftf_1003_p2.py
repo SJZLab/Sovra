@@ -1869,7 +1869,7 @@ def scripted_stop(
     calls: list[tuple[str, ...]] = []
     alive_it, clock_it = iter(alive), iter(clock)
     settings = vc.ServingSettings(
-        "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, stop_grace_s=grace
+        "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, stop_grace_s=grace
     )
     controller = vc.ServingController(
         organization_id=ORG,
@@ -1914,7 +1914,7 @@ def edge_suite() -> None:
     idle = vc.ServingController(
         organization_id=ORG,
         settings=vc.ServingSettings(
-            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+            "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
         ),
         store=None,  # type: ignore[arg-type]
         secrets_source=Secret(),
