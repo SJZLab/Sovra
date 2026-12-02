@@ -693,6 +693,17 @@ def part_r() -> None:
         )
         == gr.CODE_GATEWAY_NOT_FOUND,
     )
+    for near_active in ("Active", " active", "ACTIVE"):
+        check(
+            "ROUTE",
+            f"a connection whose status is only near 'active' ({near_active!r}) is not found",
+            resolve(
+                "https://gateway.example",
+                conn=connection("https://gateway.example", status=near_active),
+                resolver=pinned,
+            )
+            == gr.CODE_GATEWAY_NOT_FOUND,
+        )
     check(
         "ROUTE",
         "another organization's connection is not found",
@@ -759,6 +770,25 @@ def part_r() -> None:
         "ROUTE",
         "with no secret manager configured the OpenBao resolver yields nothing",
         env_resolver("openbao://secret/litellm/p3/key") is None,
+    )
+    secret = f"bao-{uuid.uuid4().hex}"
+    real_from_env, real_resolve = gr.OpenBaoConfig.from_env, gr.resolve_secret_ref
+
+    def fake_resolve(ref: str, *, config: Any) -> str:
+        seen_refs.append(ref)
+        return secret
+
+    gr.OpenBaoConfig.from_env = staticmethod(lambda env: SimpleNamespace())  # type: ignore[method-assign]
+    gr.resolve_secret_ref = fake_resolve  # type: ignore[assignment]
+    try:
+        resolved = gr.openbao_credential_resolver({})("openbao://secret/litellm/p3/key")
+    finally:
+        gr.OpenBaoConfig.from_env = real_from_env  # type: ignore[method-assign]
+        gr.resolve_secret_ref = real_resolve
+    check(
+        "ROUTE",
+        "with a secret manager the OpenBao resolver returns the secret for exactly that reference",
+        resolved == secret and seen_refs == ["openbao://secret/litellm/p3/key"],
     )
     del seen_refs
 
