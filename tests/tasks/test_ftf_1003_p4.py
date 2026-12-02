@@ -20,6 +20,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -756,6 +757,45 @@ def pod_suite(fx: Any) -> None:
     check(
         f"pod: an engine that serves without the key -> FAILED authentication_not_enforced ({rc} {out})",
         rc == sp.EXIT_FAILED and out[-1]["code"] == "authentication_not_enforced",
+    )
+
+    # the stand-in is unreachable from production: no production source names it or imports
+    # anything from tests/, and the production command has no mode / launcher selector at all
+    tracked = subprocess.run(
+        ["git", "ls-files", "workers", "apps", "packages"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    production = [
+        name
+        for name in tracked
+        if name.endswith(".py")
+        and re.search(
+            r"stand_in|ftf_1003_pod|^\s*(from|import)\s+tests\b",
+            (ROOT / name).read_text(encoding="utf-8"),
+            re.M,
+        )
+    ]
+    check(
+        f"production: no tracked source names the stand-in or imports tests/ ({production})",
+        bool(tracked) and production == [],
+    )
+    errors = __import__("io").StringIO()
+    with (
+        contextlib.redirect_stdout(__import__("io").StringIO()),
+        contextlib.redirect_stderr(errors),
+    ):
+        try:
+            rc = cli.main(
+                ["serving", "pod", *sp.plan_arguments(Pod(fx).plan()), "--mode", "serve"], {}
+            )
+        except SystemExit as exc:
+            rc = int(exc.code or 0)
+    check(
+        f"cli: the production serving pod has no --mode selector -> usage ({rc} {errors.getvalue()[-120:]!r})",
+        rc == cli.EXIT_USAGE and "unrecognized arguments: --mode serve" in errors.getvalue(),
     )
 
     # the production command's own usage refusal (its identity refusal runs in the kind proof)
