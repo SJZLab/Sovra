@@ -3849,6 +3849,17 @@ def section_r() -> None:
         and big2["unknown_reason"] == "multi_device_memory_unmodelled"
         and big2["required_bytes"] == big1["required_bytes"] > big2["usable_bytes"],
     )
+    mid = t6.model(parameter_count=30_000_000_000)
+    mid2 = estimate(gfd_cluster(), 2, model=mid).to_dict()["memory_fit"]
+    mid1 = estimate(gfd_cluster(), 1, model=mid).to_dict()["memory_fit"]
+    check(
+        "R10b",
+        "2 GPUs, a model over one device but under both together: still unknown, sharding is never assumed",
+        mid1["status"] == "does_not_fit"
+        and mid2["usable_bytes"] < mid2["required_bytes"] <= 2 * mid2["usable_bytes"]
+        and mid2["status"] == "unknown"
+        and mid2["unknown_reason"] == "multi_device_memory_unmodelled",
+    )
     check(
         "R11",
         "1 GPU, the same model: does_not_fit",
@@ -4160,8 +4171,14 @@ def section_r() -> None:
         r = ce.estimate_on_device(dataclasses.replace(good, **over), ereq())
         check(
             "R47",
-            f"a malformed descriptor is invalid_estimate_request ({i})",
-            r.code == "invalid_estimate_request",
+            f"a malformed descriptor is invalid_estimate_request, under its own provider ({i})",
+            r.code == "invalid_estimate_request"
+            and r.provider
+            == (
+                "byoc_kubernetes"
+                if over.get("provider", "byoc_kubernetes") == "byoc_kubernetes"
+                else "local_nvidia"
+            ),
         )
     check(
         "R48",

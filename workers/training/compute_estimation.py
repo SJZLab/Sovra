@@ -482,9 +482,10 @@ def estimate_on_device(
     """Estimate one job on the device(s) a provider has already selected and described (the
     FTF-0804 BYOC node pool). `request.device_uuid` is not read: the descriptor is the device.
     Pure and deterministic."""
+    named = getattr(device, "provider", None)
+    provider: EstimateProvider = "byoc_kubernetes" if named == "byoc_kubernetes" else "local_nvidia"
     if not _well_formed_device(device):
-        return _blocked("invalid_estimate_request", "the device descriptor is malformed")
-    provider = device.provider
+        return _blocked("invalid_estimate_request", "the device descriptor is malformed", provider)
     if not _well_formed(request):
         return _blocked("invalid_estimate_request", "the estimate request is malformed", provider)
     if not verify_config_sha256(request.config):
