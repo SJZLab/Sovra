@@ -815,7 +815,7 @@ def test_resolver_contract() -> None:
             f"{label} is refused before any request ({exc!r})",
             type(exc) is expected and calls == [],
         )
-    for label, fetch, expected in (
+    outcomes: tuple[tuple[str, Any, type[Exception]], ...] = (
         ("a 404", answering(404), s3_resolver.ObjectVersionUnavailableError),
         ("a 500", answering(500), s3_resolver.PrivateS3ResolutionError),
         ("a 206", answering(206), s3_resolver.PrivateS3ResolutionError),
@@ -823,9 +823,10 @@ def test_resolver_contract() -> None:
          s3_resolver.PrivateS3ResolutionError),
         ("a refused destination", raising(OutboundPolicyError("no")),
          s3_resolver.DestinationRefusedError),
-    ):  # fmt: skip
+    )  # fmt: skip
+    for label, fetch, outcome in outcomes:
         exc = _err(lambda f=fetch: resolve(good, "v1", connection=connection, fetch=f))
-        check("FTF-H027-P4C1-R", f"{label} is {expected.__name__} ({exc!r})", type(exc) is expected)
+        check("FTF-H027-P4C1-R", f"{label} is {outcome.__name__} ({exc!r})", type(exc) is outcome)
     exc = _err(
         lambda: resolve(
             good, "v1", connection=connection, expected_size_bytes=4, fetch=answering(200)
