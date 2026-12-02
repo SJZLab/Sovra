@@ -3692,12 +3692,16 @@ def test_f1_r2_scan_runs_armed_and_a_failed_start_leaves_nothing_armed() -> None
     def broken() -> int:
         raise RuntimeError("scan broke")
 
+    def interrupted() -> int:
+        raise KeyboardInterrupt
+
     os.environ["GIT_P3_R2_CALLER"] = "kept"
     try:
         for scan, expected, label in (
             (found_one, "outbound_call_blocked", "the scan finds a socket"),
             (unreadable, "outbound_call_blocked", "the scan cannot read descriptors"),
             (broken, "OTHER:RuntimeError", "the scan raises an unexpected error"),
+            (interrupted, "OTHER:KeyboardInterrupt", "the scan is interrupted"),
         ):
             for nested in (False, True):
                 outer = bridge._NetworkGuard()
