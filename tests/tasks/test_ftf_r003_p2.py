@@ -32,6 +32,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import importlib.util
 import io
 import json
 import logging
@@ -287,7 +288,7 @@ def supervisor_suite() -> None:
     recorder = interpreter(
         f'printf "%s\\n" "$@" > {record}/argv\nenv > {record}/env\npwd > {record}/cwd\n'
         f"ls -A > {record}/ls\nulimit -c > {record}/core\nulimit -n > {record}/nofile\n"
-        f"mkdir -p {out}\nexit 3\n"
+        f"readlink /proc/$$/fd/0 > {record}/stdin\nmkdir -p {out}\nexit 3\n"
     )
     os.environ.update(
         {
@@ -342,6 +343,7 @@ def supervisor_suite() -> None:
         (record / "cwd").read_text().strip() == str(job / "run" / "cwd")
         and (record / "ls").read_text() == "",
     )
+    check("child stdin is /dev/null", (record / "stdin").read_text().strip() == "/dev/null")
     check(
         "child limits: no core dumps, bounded open files",
         (record / "core").read_text().strip() == "0"
@@ -691,6 +693,11 @@ def outputs_suite() -> None:
         (
             "checkpoint step differs from its trainer state",
             lambda p: state(p, lambda d: d.__setitem__("global_step", 7)),
+            "partial_checkpoint",
+        ),
+        (
+            "checkpoint step recorded as a float",
+            lambda p: state(p, lambda d: d.__setitem__("global_step", 8.0)),
             "partial_checkpoint",
         ),
         (
@@ -1415,6 +1422,10 @@ def advisory_suite() -> None:
         ("a non-checkpoint output sub-directory", out / "checkpoint-x"),
         ("a zero-padded checkpoint name", out / "checkpoint-04"),
         ("a checkpoint of another job", case.root / "output" / "checkpoint-4"),
+        (
+            "<job>/<other>/checkpoint-4 while <job>/output/checkpoint-4 is published",
+            job / "other" / "checkpoint-4",
+        ),
     ):
         target.mkdir(parents=True, exist_ok=True)
         refusal = "resume_incompatible" if target.is_relative_to(job) else "path_not_local"
@@ -1429,6 +1440,7 @@ def advisory_suite() -> None:
         )
     for name in ("checkpoint-x", "checkpoint-04"):
         (out / name).rmdir()
+    shutil.copytree(out / "checkpoint-4", job / "other" / "checkpoint-4", dirs_exist_ok=True)
 
     def resume(step: int, name: str) -> Any:
         target = out / f"checkpoint-{step}"
@@ -1529,14 +1541,28 @@ def advisory_suite() -> None:
         publication.write_text(json.dumps(document if document else []))
         expect(
             f"trusted_resume_checkpoint: {label}",
-            functools.partial(sv.trusted_resume_checkpoint, job, step, tcs),
+            functools.partial(sv.trusted_resume_checkpoint, job, out / f"checkpoint-{step}", tcs),
             "resume_incompatible",
             reason,
         )
     reset()
+    for label, path in (
+        (
+            "an identical copy of a published checkpoint elsewhere in the job",
+            job / "other" / "checkpoint-4",
+        ),
+        ("a non-checkpoint name under <job>/output", out / "checkpoint-x"),
+        ("a checkpoint under the job root", job / "checkpoint-4"),
+    ):
+        expect(
+            f"trusted_resume_checkpoint: {label}",
+            functools.partial(sv.trusted_resume_checkpoint, job, path, tcs),
+            "resume_incompatible",
+            "checkpoint_is_not_a_published_location",
+        )
     check(
         "trusted_resume_checkpoint returns this job's own checkpoint",
-        sv.trusted_resume_checkpoint(job, 8, tcs) == out / "checkpoint-8",
+        sv.trusted_resume_checkpoint(job, out / "checkpoint-8", tcs) == out / "checkpoint-8",
     )
     check("an untrusted resume never launched the trainer", not (record / "launched").exists())
     expect(
@@ -1778,6 +1804,174 @@ def advisory_suite() -> None:
         )
 
 
+# -- the independent pre-review's blocking items ------------------------------------------------
+
+_spec0705 = importlib.util.spec_from_file_location(
+    "ftf0705_task", ROOT / "tests" / "tasks" / "test_ftf_0705.py"
+)
+assert _spec0705 is not None and _spec0705.loader is not None
+t5: Any = importlib.util.module_from_spec(_spec0705)
+sys.modules["ftf0705_task"] = t5
+_spec0705.loader.exec_module(t5)  # its scripted FTF-0705 Host only; its suites do not run
+
+
+def scripted_gpu_host(root: Path, total_gib: int = 80) -> Any:
+    """FTF-0705's scripted host facts (nvidia-smi, container runtime, torch probe) for one GPU of
+    `total_gib` GiB, with the job workspace as the storage path. No real GPU is touched."""
+    host = t5.Host()
+    host.work_dirs.add(str(root))
+    device = {
+        "index": 0,
+        "name": "NVIDIA A100-SXM4-80GB",
+        "capability": [8, 0],
+        "total_bytes": total_gib * t5.GIB,
+        "free_bytes": total_gib * t5.GIB,
+    }
+    host.commands[sys.executable] = t5.nv.CommandResult(0, t5.torch_report(devices=[device]), "")
+    return host
+
+
+def gpu_requirements(root: Path) -> EnvironmentRequirements:
+    return EnvironmentRequirements(
+        min_gpu_vram_gb=24,
+        require_bf16=False,
+        storage_path=str(root),
+        min_free_storage_bytes=1,
+        object_store=t5.Store(),
+    )
+
+
+def review_suite() -> None:
+    record = Path(tempfile.mkdtemp(prefix="ftfr003-rev-"))
+    launched = interpreter(f"touch {record}/launched\nexit 1\n")
+
+    # (1) the prepared-dataset cache: bound by the guard, empty before launch, removed after.
+    case, compiled, job = compiled_job()
+    prepared = job / "prepared"
+    base = json.loads(compiled.config_path.read_bytes())
+    for key, value in (
+        ("dataset_prepared_path", str(job / "cache")),
+        ("dataset_prepared_path", str(job / "axolotl")),
+        ("output_dir", str(job / "output2")),
+    ):
+        expect(
+            f"guard: {key} elsewhere in the job",
+            functools.partial(cc.check_axolotl_config, {**base, key: value}, job),
+            "job_path_not_bound",
+        )
+    (prepared / "0123abcd").mkdir(parents=True)
+    (prepared / "0123abcd" / "data-00000-of-00001.arrow").write_bytes(b"seeded")
+    expect(
+        "launch with a seeded prepared-dataset cache",
+        lambda: supervise(compiled, job, launched),
+        "prepared_cache_present",
+        "prepared_dataset_path_not_empty",
+    )
+    check("a seeded cache is left as evidence, not used", (prepared / "0123abcd").is_dir())
+    shutil.rmtree(prepared, ignore_errors=True)
+    prepared.write_bytes(b"x")
+    expect(
+        "launch with a file at the prepared-dataset path",
+        lambda: supervise(compiled, job, launched),
+        "prepared_cache_present",
+    )
+    prepared.unlink(missing_ok=True)
+    check("a seeded cache never launched the trainer", not (record / "launched").exists())
+    prepared.mkdir()
+    writes_cache = interpreter(
+        f"mkdir -p {prepared}/abc && echo data > {prepared}/abc/x.arrow\n"
+        f"touch {record}/launched\nexit 1\n"
+    )
+    expect(
+        "an empty prepared directory launches",
+        lambda: supervise(compiled, job, writes_cache),
+        "child_failed",
+    )
+    check("the empty prepared directory was accepted", (record / "launched").exists())
+    check("the cache a launch wrote is removed after it", not prepared.exists())
+    (record / "launched").unlink()
+
+    # A5: any exception after the launch quarantines the output and removes the TMPDIR.
+    made: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def spy(*a: Any, **k: Any) -> str:
+        made.append(real_mkdtemp(*a, **k))
+        return made[-1]
+
+    out = job / "output"
+    writes_output = interpreter(f"mkdir -p {out}/checkpoint-4\nexit 0\n")
+
+    def boom(_o: Path) -> Any:
+        raise RuntimeError("unexpected")
+
+    with (
+        unittest.mock.patch.object(sv.tempfile, "mkdtemp", spy),
+        unittest.mock.patch.object(sv, "verify_run_outputs", boom),
+    ):
+        expect(
+            "an unexpected error after the trainer exits",
+            lambda: supervise(compiled, job, writes_output),
+            "RuntimeError",
+        )
+    check("unexpected error: output quarantined", not out.exists())
+    check("unexpected error: nothing published", not (job / "publication.json").exists())
+    check(
+        "unexpected error: the run's own TMPDIR removed",
+        len(made) == 1 and not Path(made[0]).exists(),
+    )
+
+    # (3) the GPU profile on scripted FTF-0705 host facts (SUPPORTED), with a stand-in trainer.
+    gpu = fix.build()
+    gpu_out = gpu.root / gpu.config.config_sha256 / "output"
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+    report = record / "report.json"
+    report.write_text(
+        json.dumps({"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.3})
+        + "\n"
+    )
+    gpu_trainer = interpreter(
+        f'if [ "$2" = "-m" ]; then env > {record}/gpu-env; cp -r {source} {gpu_out}; exit 0; fi\n'
+        f"cat {report}\nexit 0\n"
+    )
+    host = scripted_gpu_host(gpu.root)
+    probed = validate_nvidia_environment(gpu_requirements(gpu.root), host)
+    check("the scripted host is SUPPORTED", isinstance(probed, SupportedNvidiaProfile))
+    done = run(
+        gpu,
+        "gpu",
+        environment=gpu_requirements(gpu.root),
+        host=scripted_gpu_host(gpu.root),
+        interpreter=gpu_trainer,
+    )
+    env = dict(
+        line.split("=", 1) for line in (record / "gpu-env").read_text().splitlines() if "=" in line
+    )
+    check(
+        "gpu profile on a SUPPORTED host runs on cuda",
+        done.profile == "gpu"
+        and done.environment_status == "SUPPORTED"
+        and done.environment_code == "supported"
+        and done.receipt.device == "cuda"
+        and done.receipt.status == "completed",
+    )
+    check("the gpu trainer sees exactly GPU 0", env.get("CUDA_VISIBLE_DEVICES") == "0")
+    small = fix.build()
+    exc = expect(
+        "gpu profile on a GPU below the job's memory requirement",
+        lambda: run(
+            small,
+            "gpu",
+            environment=gpu_requirements(small.root),
+            host=scripted_gpu_host(small.root, total_gib=16),
+            interpreter=launched,
+        ),
+        "gpu_unavailable",
+    )
+    check("below-requirement GPU is state blocked", getattr(exc, "state", None) == "blocked")
+    check("below-requirement GPU: nothing launched", not (record / "launched").exists())
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     preflight_suite()
@@ -1788,6 +1982,7 @@ def main() -> None:
     load_check_suite()
     stage_suite()
     advisory_suite()
+    review_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:

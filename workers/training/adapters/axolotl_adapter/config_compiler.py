@@ -45,11 +45,13 @@ a hub id), `path_not_local` (a path outside the job directory, missing, or with 
 `report_to`), `plugin_refused`, `cloud_launch_refused` (ray, cloud, deepspeed, fsdp launchers),
 `lm_eval_integration_refused` (Axolotl's lm_eval plugin, `lm_eval_*` settings or
 `do_causal_lm_eval`: evaluation is Inspect AI's, and lm-eval is excluded from the lock),
-`dataset_path_not_bound` (`datasets` is not exactly `<job>/axolotl/train.jsonl`, `test_datasets`
-not exactly `<job>/axolotl/validation.jsonl`), `resume_incompatible` (`resume_from_checkpoint` is
-not a `<job>/output/checkpoint-N` directory; that the checkpoint is this job's own published one is
-the supervisor's check before launch), `config_key_not_allowed` (anything else not on the
-allow-list) and `config_value_invalid`.
+`job_path_not_bound` (`output_dir` is not exactly `<job>/output`, `dataset_prepared_path` not
+exactly `<job>/prepared`), `dataset_path_not_bound` (`datasets` is not exactly
+`<job>/axolotl/train.jsonl`, `test_datasets` not exactly `<job>/axolotl/validation.jsonl`),
+`resume_incompatible` (`resume_from_checkpoint` is not a `<job>/output/checkpoint-N`
+directory; that the checkpoint is this job's own published one is the supervisor's check before
+launch), `config_key_not_allowed` (anything else not on the allow-list) and
+`config_value_invalid`.
 
 Plugins: importing the pinned release registers every plugin in the `axolotl.plugins` entry-point
 group of ANY installed distribution, plus its own bundled `BUILTIN_PLUGINS`
@@ -169,6 +171,7 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "final_data_refused",
     "hub_push_refused",
     "job_config_mismatch",
+    "job_path_not_bound",
     "lm_eval_integration_refused",
     "method_not_supported",
     "path_not_local",
@@ -339,6 +342,9 @@ _DATASET_LIST_KEYS: Final = tuple(_DATASET_FILES)
 _REQUIRED_KEYS: Final = frozenset(
     {"base_model", "output_dir", "dataset_prepared_path", "datasets", "test_datasets"}
 )
+# path key -> the one location under `<job>/` it may name (the supervisor publishes checkpoints
+# only from `<job>/output/` and empties `<job>/prepared/` around every launch)
+_JOB_PATHS: Final = MappingProxyType({"output_dir": "output", "dataset_prepared_path": "prepared"})
 _RESUME_CHECKPOINT = re.compile(r"checkpoint-[1-9][0-9]{0,9}")
 ALLOWED_KEYS: Final = (
     frozenset(_VALUE_CHECKS) | frozenset(_PATH_KEYS) | frozenset(_DATASET_LIST_KEYS)
@@ -398,6 +404,9 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
     for key in sorted(_PATH_KEYS.keys() & config.keys()):
         directory, inputs = _PATH_KEYS[key]
         _check_path(config[key], job_directory, directory=directory, inputs=inputs)
+    for key, name in _JOB_PATHS.items():
+        if config[key] != str(job_directory / name):
+            raise _fail("job_path_not_bound", "path_is_not_the_job_location_for_its_key")
     for key in sorted(config.keys() & set(_DATASET_LIST_KEYS)):
         entries = config[key]
         if type(entries) is not list or len(entries) != 1:

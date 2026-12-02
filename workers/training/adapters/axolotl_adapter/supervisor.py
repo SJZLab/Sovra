@@ -15,8 +15,12 @@ complete, loadable artifact. In order:
   1a. inputs, immediately before launch: each compiled dataset file still hashes to the sha256
      the compiler recorded (`dataset_file_tampered`); the plugins the release would load are still
      only its pinned built-ins (`plugin_refused`, P1 `check_installed_plugins`); a resume names a
-     checkpoint this job published, unchanged since (`resume_incompatible`,
-     `trusted_resume_checkpoint`);
+     checkpoint this job published -- the exact path the config names, at the only place this
+     supervisor publishes -- unchanged since (`resume_incompatible`,
+     `trusted_resume_checkpoint`); the prepared-dataset path (`<job>/prepared`, bound by the
+     guard) is absent or empty (`prepared_cache_present`: Axolotl keys that cache on the config
+     alone, so a seeded cache would be trained on instead of the verified token files), and it is
+     removed again after every launch, with the private TMPDIR, whatever the outcome;
   2. component lock: the installed axolotl matches its `uv.lock` entry (`component_lock_mismatch`,
      FTF-R003-P2 `component_lock.py`), and the receipt carries the lock entry's sha256;
   3. launch: an argument array, never a shell -- `<interpreter> -I -m axolotl.cli.train <config>`
@@ -88,7 +92,6 @@ from workers.training.adapters.axolotl_adapter.component_lock import (
 from workers.training.adapters.axolotl_adapter.config_compiler import (
     COMPILE_DIRECTORY,
     OFFLINE_ENVIRONMENT,
-    AxolotlConfigError,
     CompiledAxolotlInputs,
     check_axolotl_config,
     check_installed_plugins,
@@ -129,6 +132,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
+    "prepared_cache_present",
     "resume_incompatible",
     "time_limit_exceeded",
 )
@@ -317,7 +321,8 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
             if not (entry / name).is_file() or (entry / name).stat().st_size == 0:
                 raise _fail("partial_checkpoint", "checkpoint_file_missing")
         state = _trainer_state(entry)
-        if state.get("global_step") != int(match.group(1)):
+        recorded = state.get("global_step")
+        if type(recorded) is not int or recorded != int(match.group(1)):
             raise _fail("partial_checkpoint", "checkpoint_step_differs_from_trainer_state")
         checkpoints.append((int(match.group(1)), entry))
     if not checkpoints:
@@ -387,10 +392,18 @@ def _load_back(
     return delta
 
 
-def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sha256: str) -> Path:
-    """A checkpoint of this job that this supervisor published, unchanged since: its files re-hash
-    to the published manifest, and it was trained under the same resolved config. Anything else
-    is `resume_incompatible` (Section 17: never a silent restart)."""
+def trusted_resume_checkpoint(
+    job_directory: Path, checkpoint: Path, training_config_sha256: str
+) -> Path:
+    """`checkpoint` -- the exact path the resume config names -- is a checkpoint this supervisor
+    published for this job (`<job>/output/checkpoint-N`, the only place it publishes), unchanged
+    since: its files re-hash to the published manifest, and it was trained under the same
+    resolved config. Anything else is `resume_incompatible` (Section 17: never a silent
+    restart)."""
+    match = _CHECKPOINT.fullmatch(checkpoint.name)
+    if match is None or checkpoint.parent != job_directory / "output":
+        raise _fail("resume_incompatible", "checkpoint_is_not_a_published_location")
+    step = int(match.group(1))
     try:
         document = json.loads((job_directory / "publication.json").read_text("ascii"))
     except (OSError, ValueError):
@@ -404,14 +417,13 @@ def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sh
     ]
     if len(entries) != 1:
         raise _fail("resume_incompatible", "checkpoint_not_published")
-    directory = job_directory / "output" / f"checkpoint-{step}"
-    if not directory.is_dir():
+    if not checkpoint.is_dir():
         raise _fail("resume_incompatible", "published_checkpoint_missing")
-    current = _publish(directory, step)
+    current = _publish(checkpoint, step)
     # Every file's name, size and sha256 as published (the manifest hash is a function of these).
     if [list(f) for f in current.files] != entries[0].get("files"):
         raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
-    return directory
+    return checkpoint
 
 
 def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], job: Path) -> None:
@@ -429,10 +441,15 @@ def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], jo
         if not hmac.compare_digest(digest, file.sha256):
             raise _fail("dataset_file_tampered", "dataset_file_differs_from_compiled_hash")
     check_installed_plugins()
+    prepared = Path(config["dataset_prepared_path"])
+    if prepared.exists() and (not prepared.is_dir() or any(prepared.iterdir())):
+        # Axolotl keys its prepared-dataset cache on the config alone: a cache present before
+        # launch would be trained on instead of the verified token files.
+        raise _fail("prepared_cache_present", "prepared_dataset_path_not_empty")
     if "resume_from_checkpoint" in config:
-        checkpoint = Path(config["resume_from_checkpoint"])
-        step = int(checkpoint.name.removeprefix("checkpoint-"))
-        trusted_resume_checkpoint(job, step, compiled.training_config_sha256)
+        trusted_resume_checkpoint(
+            job, Path(config["resume_from_checkpoint"]), compiled.training_config_sha256
+        )
 
 
 def _quarantine(job_directory: Path, output_directory: Path) -> None:
@@ -496,6 +513,41 @@ def supervise_axolotl_run(
     )
     argv = [interpreter, "-I", "-m", ENTRY_MODULE, str(compiled.config_path)]
     try:
+        return _launch_and_publish(
+            compiled,
+            config,
+            argv=argv,
+            job_directory=job_directory,
+            run_directory=run_directory,
+            output_directory=output_directory,
+            environment=environment,
+            interpreter=interpreter,
+            device=device,
+            wall_clock_seconds=wall_clock_seconds,
+            lock_sha256=lock_sha256,
+        )
+    finally:
+        # Whatever happened: the private TMPDIR and the prepared-dataset cache never outlive
+        # the launch (the cache would be reused by the next launch of the same config).
+        shutil.rmtree(temporary, ignore_errors=True)
+        shutil.rmtree(Path(config["dataset_prepared_path"]), ignore_errors=True)
+
+
+def _launch_and_publish(
+    compiled: CompiledAxolotlInputs,
+    config: Mapping[str, Any],
+    *,
+    argv: Sequence[str],
+    job_directory: Path,
+    run_directory: Path,
+    output_directory: Path,
+    environment: Mapping[str, str],
+    interpreter: str,
+    device: str,
+    wall_clock_seconds: float,
+    lock_sha256: str,
+) -> EngineRunReceipt:
+    try:
         code, seconds = _run_child(
             argv,
             environment=environment,
@@ -519,8 +571,7 @@ def supervise_axolotl_run(
             environment=environment,
             run_directory=run_directory,
         )
-    except (AxolotlRunError, AxolotlConfigError, OSError) as exc:
-        shutil.rmtree(temporary, ignore_errors=True)
+    except BaseException as exc:
         _quarantine(job_directory, output_directory)
         if isinstance(exc, OSError):
             raise _fail("artifact_missing", "run_output_unreadable") from None
@@ -547,7 +598,6 @@ def supervise_axolotl_run(
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(staging, publication)
-    shutil.rmtree(temporary, ignore_errors=True)
     return EngineRunReceipt(
         status="completed",
         training_config_sha256=compiled.training_config_sha256,

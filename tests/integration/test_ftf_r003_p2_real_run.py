@@ -13,6 +13,10 @@ assume (tests/tasks/test_ftf_r003_p2.py).
 
 Run: uv sync --all-packages --extra axolotl && uv run --no-sync python3 \
 tests/integration/test_ftf_r003_p2_real_run.py
+
+GPU (owed, BLOCKED_EXTERNAL until an NVIDIA host exists): the same command with `--profile gpu`
+runs `run_training_job(profile="gpu")` on the real host and asserts a completed receipt on cuda;
+on a host without a SUPPORTED FTF-0705 profile it prints BLOCKED_EXTERNAL and exits 2.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unittest.mock
 from pathlib import Path
 from typing import Any
 
@@ -52,10 +57,17 @@ def acceptance_suite() -> None:
     case = fix.build()
     os.environ["HTTPS_PROXY"] = "http://proxy.invalid:3128"  # never reaches the trainer
     os.environ["HF_TOKEN"] = "hf_worker_secret"
-    temporaries = set(Path(tempfile.gettempdir()).glob("sovra-axl-*"))
+    made: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def spy(*a: Any, **k: Any) -> str:
+        made.append(real_mkdtemp(*a, **k))
+        return made[-1]
+
     started = time.monotonic()
     try:
-        result = run(case)
+        with unittest.mock.patch.object(sv.tempfile, "mkdtemp", spy):
+            result = run(case)
     finally:
         del os.environ["HTTPS_PROXY"], os.environ["HF_TOKEN"]
     receipt = result.receipt
@@ -138,9 +150,12 @@ def acceptance_suite() -> None:
             continue
     check(f"no trainer or load-check process outlives the run ({lingering})", lingering == [])
     check(
-        "private TMPDIR removed",
-        set(Path(tempfile.gettempdir()).glob("sovra-axl-*")) == temporaries,
+        "this run's own private TMPDIR removed",
+        len(made) == 1
+        and Path(made[0]).name.startswith("sovra-axl-")
+        and not Path(made[0]).exists(),
     )
+    check("the prepared-dataset cache removed after the run", not (job / "prepared").exists())
     REAL["output"] = Path(tempfile.mkdtemp(prefix="ftfr003-out-")) / "output"
     shutil.copytree(job / "output", REAL["output"])
     REAL["case"] = case
@@ -206,8 +221,48 @@ def real_output_shape_suite() -> None:
     )
 
 
+def gpu_run() -> int:
+    """`--profile gpu`: the GPU profile on THIS host -- the real FTF-0705 probe, then the pinned
+    Axolotl on CUDA. Without a SUPPORTED NVIDIA profile it reports BLOCKED_EXTERNAL and exits 2:
+    never a pass."""
+    from workers.training.nvidia_environment_validation import (
+        SupportedNvidiaProfile,
+        validate_nvidia_environment,
+    )
+
+    case = fix.build()
+    probed = validate_nvidia_environment(t2.requirements(case.root))
+    if not isinstance(probed, SupportedNvidiaProfile):
+        print(
+            "BLOCKED_EXTERNAL: --profile gpu needs a host with a supported NVIDIA profile "
+            f"(FTF-0705 SUPPORTED); this host reports {getattr(probed, 'code', 'blocked')}"
+        )
+        return 2
+    result = run(case, "gpu")
+    receipt = result.receipt
+    check(
+        "gpu run completed on cuda",
+        result.profile == "gpu"
+        and result.environment_status == "SUPPORTED"
+        and receipt.status == "completed"
+        and receipt.device == "cuda"
+        and receipt.exit_code == 0,
+    )
+    check("gpu run published", receipt.publication_path.is_file() and receipt.max_logit_delta > 0)
+    if FAILURES:
+        print("\n".join(FAILURES))
+        return 1
+    print(f"{CID} real supervised Axolotl GPU run: all checks passed")
+    return 0
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
+    if sys.argv[1:] == ["--profile", "gpu"]:
+        sys.exit(gpu_run())
+    if sys.argv[1:]:
+        print("usage: test_ftf_r003_p2_real_run.py [--profile gpu]")
+        sys.exit(64)
     acceptance_suite()
     real_load_back_suite()
     real_output_shape_suite()
