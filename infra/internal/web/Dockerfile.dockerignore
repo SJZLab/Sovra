@@ -1,0 +1,12 @@
+# FTF-R008-P1b -- the web image is built from the repository root; only its sources go in.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!apps/web
+!packages/shared
+**/node_modules
+**/.next
+**/tests
+**/*.tsbuildinfo

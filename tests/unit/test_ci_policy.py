@@ -286,6 +286,27 @@ def test_child_slice_ids_are_distinct_items():
     assert _v(title="[relay] FTF-0309-P1: child slice", number=2, prs=[other_parent]) == []
 
 
+def test_lettered_sub_and_fix_slices_are_distinct_items():
+    ids = cp.item_ids
+    assert ids("[relay] FTF-0809-P2a: context binding") == {"FTF-0809-P2A"}
+    assert ids("[relay] FTF-0809-P2: claim rows") == {"FTF-0809-P2"}
+    assert ids("[relay] FTF-H027-P4c-B: transports") == {"FTF-H027-P4C-B"}
+    assert ids("[relay] FTF-H027-P4c-B2: component health") == {"FTF-H027-P4C-B2"}
+    assert ids("[relay] FTF-H027-P4c-C: resolvers") == {"FTF-H027-P4C-C"}
+    assert ids("[relay] FTF-0614-P2-F1: limits") == {"FTF-0614-P2-F1"}
+    assert ids("[relay] FTF-0808-F1 and FTF-0520-P4") == {"FTF-0808-F1", "FTF-0520-P4"}
+    assert ids("[relay] FTF-UX02: redesign (round 7)") == {"FTF-UX02"}
+    # the real collision: an open P2a pull request does not own P2, and the reverse
+    p2a = {"number": 1225, "title": "[relay] FTF-0809-P2a: context binding"}
+    assert _v(title="[relay] FTF-0809-P2: claim rows", number=1230, prs=[p2a]) == []
+    p2 = {"number": 1230, "title": "[relay] FTF-0809-P2: claim rows"}
+    assert _v(title="[relay] FTF-0809-P2a: context binding", number=1231, prs=[p2]) == []
+    # the same slice twice is still one item
+    assert _v(title="[relay] FTF-0809-P2a: again", number=1240, prs=[p2a]) != []
+    # an unknown continuation falls back to the parent id, never to a shorter slice id
+    assert ids("[relay] FTF-0809-P2ab: x") == {"FTF-0809"}
+
+
 def test_non_relay_open_prs_do_not_own_items():
     cert = {"number": 3, "title": "[CERT] FTF-0608 CERTIFIED"}
     assert _v(title="[relay] FTF-0608: round 2", number=4, prs=[cert]) == []
