@@ -353,3 +353,36 @@ test("ar: the export section is Arabic and right-to-left", async () => {
   );
   expect(screen.getByTestId("dataset-review").getAttribute("dir")).toBe("rtl");
 });
+
+test("L17 a 'completed' export without its dataset or content hash is malformed, never listed as done", async () => {
+  for (const over of [{ dataset_id: null }, { content_sha256: null }]) {
+    install(base("ml_engineer", [exportRow(EXPORT_DONE, "completed", over)]));
+    mount();
+    await settled();
+    expect(screen.getByTestId("exports-error")).toBeTruthy();
+    expect(screen.queryByTestId(`export-status-${EXPORT_DONE}`)).toBeNull();
+    cleanup();
+  }
+});
+
+test("IDEM after a pending export, confirming a DIFFERENT export starts a new key (never reuses the pending one)", async () => {
+  install(base(), [
+    [503, { detail: "storage_unavailable", export: exportRow(EXPORT_DONE, "pending") }],
+    [
+      201,
+      {
+        ...exportRow(EXPORT_FAILED, "completed", { target_dataset_name: "other-name" }),
+        replayed: false,
+      },
+    ],
+  ]);
+  mount();
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-resumable")).toBeTruthy());
+  await settled();
+  await startExport("other-name");
+  await waitFor(() => expect(posts().length).toBe(2));
+  expect(posts()[1]!.key).not.toBe(posts()[0]!.key);
+  expect(posts()[1]!.body).toEqual({ target_purpose: "training", dataset_name: "other-name" });
+});

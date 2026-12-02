@@ -192,7 +192,9 @@ export function ExportSection({
   const attempt = useRef<Attempt | null>(null);
   const flight = useSingleFlight();
   const outcomeRef = useRef<HTMLDivElement | null>(null);
-  const openerRef = useRef<HTMLButtonElement | null>(null);
+  // Where focus goes when the dialog closes: the opener on Cancel / Escape, the outcome region
+  // after a confirm (never <body>; NN/g H3, WCAG 2.4.3).
+  const [restoreTo, setRestoreTo] = useState<HTMLElement | null>(null);
 
   const load = useCallback(async (from: { items: ExportRow[]; next: string | null } | null) => {
     const n = ++seq.current;
@@ -597,7 +599,7 @@ export function ExportSection({
               disabled={busy}
               disabledReason={!busy && nameProblem ? nameProblem : undefined}
               onClick={(e) => {
-                openerRef.current = e.currentTarget;
+                setRestoreTo(e.currentTarget);
                 setConfirming(true);
               }}
             >
@@ -617,7 +619,7 @@ export function ExportSection({
         }}
         locale={locale}
         title={tr("confirmTitle")}
-        restoreFocusTo={openerRef.current}
+        restoreFocusTo={restoreTo}
         data-testid="export-dialog"
         description={
           <>
@@ -644,6 +646,7 @@ export function ExportSection({
                 key: newExportKey(),
                 body: { target_purpose: purpose, dataset_name: name1 },
               };
+              setRestoreTo(outcomeRef.current);
               setConfirming(false);
               void run();
             }}
