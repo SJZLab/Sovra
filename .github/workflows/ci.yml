@@ -4328,6 +4328,36 @@ jobs:
       - name: Prove the real dataset report against the real read routers and PostgreSQL 16
         run: uv run python3 tests/integration/test_ftf_0520_ui_real_api.py
 
+  web-live-build-integration:
+    # FTF-H029-P0-F1 (LIVE-APP-UNSTYLED): the REAL production build of apps/web -- `next build` +
+    # `next start`, exactly as deployed -- driven in real Chromium, light and dark, on "/",
+    # dataset-report and dataset-review: body font and colours from apps/web/styles/tokens.css
+    # (imported by apps/web/pages/_app.tsx), primary and danger fills from the tokens and distinct
+    # from the secondary, the token focus ring (>= 2 px, >= 3:1), the pre-rendered <html lang>
+    # (apps/web/pages/_document.tsx), and "/" -> report (ar) -> review -> report staying Arabic.
+    # A stub API on 127.0.0.1 serves the FTF-0520 fixtures (no service container needed).
+    # Spec: apps/web/tests/live_build/styles.livebuild.ts (vitest.live-build.config.ts).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' web-live-build-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Prove the styles, focus ring, dark mode and language on the real build
+        run: pnpm exec vitest run -c vitest.live-build.config.ts
+
   my-role-integration:
     # FTF-0520-P2a: GET .../projects/{project_id}/my-role (apps/api/app/auth/my_role_routes.py) on
     # the real path -- real uvicorn, the real session principal resolver (signed sovra_session
@@ -6058,6 +6088,7 @@ jobs:
       - resumable-upload-ui-real-api-integration
       - dataset-quality-ui-real-api-integration
       - dataset-report-ui-real-api-integration
+      - web-live-build-integration
       - project-mandate-ui-real-api-integration
       - oidc-provider-integration
       - license-acceptance-workflow-integration

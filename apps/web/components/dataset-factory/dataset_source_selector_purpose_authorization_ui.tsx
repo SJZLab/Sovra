@@ -100,6 +100,34 @@ export const DATASET_SOURCE_SECURITY_CLASSIFICATIONS = [
 export type DatasetSourceSecurityClassification =
   (typeof DATASET_SOURCE_SECURITY_CLASSIFICATIONS)[number];
 
+// FTF-H029-P0-F1 (F-A): Arabic labels for the three closed vocabularies. English keeps the raw API
+// code exactly as before (certified FTF-0500 proofs); the option `value` is always the code. The
+// purpose terms are the ones the mapping wizard and the export screen already use.
+const VOCAB_AR: Readonly<Record<string, string>> = {
+  upload: "رفع ملف",
+  s3: "S3",
+  minio: "MinIO",
+  database: "قاعدة بيانات",
+  agent_traces: "سجلات تنفيذ الوكلاء",
+  production_conversations: "محادثات الإنتاج",
+  api: "واجهة برمجة التطبيقات (API)",
+  training: "التدريب",
+  validation: "التحقق",
+  held_out_evaluation: "التقييم المحجوز",
+  candidate_development: "تطوير المرشحين",
+  baseline_only: "خط الأساس فقط",
+  public: "عام",
+  internal: "داخلي",
+  confidential: "سري",
+  restricted: "مقيد",
+};
+
+/** The label of a closed-vocabulary code: the raw code in English, the Arabic term under ar. */
+export function vocabLabel(code: string, locale: Locale): string {
+  if (resolveLocale(locale) !== "ar") return code;
+  return Object.hasOwn(VOCAB_AR, code) ? VOCAB_AR[code]! : code;
+}
+
 export interface DatasetSourceConnectionSummary {
   id: string;
   organization_id: string;
@@ -536,8 +564,8 @@ function DatasetSourceSelectorInner({
                 aria-pressed={selectedConnectionId === connection.id}
                 onClick={() => handleSelectConnection(connection)}
               >
-                <bdi>{connection.display_name}</bdi> ({connection.source_type},{" "}
-                {connection.security_classification},{" "}
+                <bdi>{connection.display_name}</bdi> ({vocabLabel(connection.source_type, locale)},{" "}
+                {vocabLabel(connection.security_classification, locale)},{" "}
                 {connectionStatusLabel(connection.connection_status)})
               </Button>
             </li>
@@ -571,7 +599,7 @@ function DatasetSourceSelectorInner({
             >
               {DATASET_SOURCE_TYPES.map((type) => (
                 <option key={type} value={type}>
-                  {type}
+                  {vocabLabel(type, locale)}
                 </option>
               ))}
             </select>
@@ -608,7 +636,7 @@ function DatasetSourceSelectorInner({
                     checked={purposes.has(purpose)}
                     onChange={() => togglePurpose(purpose)}
                   />
-                  {purpose}
+                  {vocabLabel(purpose, locale)}
                 </label>
               ))}
             </fieldset>
@@ -632,7 +660,7 @@ function DatasetSourceSelectorInner({
               <option value="">{phrase("selectPlaceholder", locale)}</option>
               {DATASET_SOURCE_SECURITY_CLASSIFICATIONS.map((classification) => (
                 <option key={classification} value={classification}>
-                  {classification}
+                  {vocabLabel(classification, locale)}
                 </option>
               ))}
             </select>
@@ -652,7 +680,9 @@ function DatasetSourceSelectorInner({
             <p data-testid="dataset-source-preview-notice">{phrase("previewNotice", locale)}</p>
             <dl>
               <dt>{phrase("previewSourceTypeLabel", locale)}</dt>
-              <dd data-testid="dataset-source-preview-source-type">{sourceType}</dd>
+              <dd data-testid="dataset-source-preview-source-type">
+                {vocabLabel(sourceType, locale)}
+              </dd>
               <dt>{phrase("previewDisplayNameLabel", locale)}</dt>
               <dd data-testid="dataset-source-preview-display-name">
                 <bdi>{displayName}</bdi>
@@ -665,11 +695,13 @@ function DatasetSourceSelectorInner({
               </dd>
               <dt>{phrase("previewPurposesLabel", locale)}</dt>
               <dd data-testid="dataset-source-preview-purposes">
-                {Array.from(purposes).join(", ")}
+                {Array.from(purposes)
+                  .map((purpose) => vocabLabel(purpose, locale))
+                  .join(resolveLocale(locale) === "ar" ? "، " : ", ")}
               </dd>
               <dt>{phrase("previewPrivacyBoundaryLabel", locale)}</dt>
               <dd data-testid="dataset-source-preview-security-classification">
-                {securityClassification}
+                {vocabLabel(securityClassification, locale)}
               </dd>
             </dl>
             <Button
@@ -715,7 +747,7 @@ function DatasetSourceSelectorInner({
             <option value="">{phrase("selectPlaceholder", locale)}</option>
             {DATASET_SOURCE_PURPOSES.map((purpose) => (
               <option key={purpose} value={purpose}>
-                {purpose}
+                {vocabLabel(purpose, locale)}
               </option>
             ))}
           </select>
