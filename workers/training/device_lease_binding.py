@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TypeVar
 
 from sqlalchemy import create_engine
@@ -30,8 +32,10 @@ from app.compute.device_lease_store import (
     DeviceLeaseError,
     acquire_device_lease,
     acquire_job_lease,
+    find_job_lease,
     get_device_lease,
     get_job_lease,
+    list_active_job_leases,
     release_device_lease,
     release_job_lease,
 )
@@ -43,7 +47,13 @@ from workers.training.local_nvidia_provider import (
     LeaseStoreRefused,
 )
 
-__all__ = ["DATABASE_URL_ENV", "SqlJobLeaseStore", "SqlLeaseStore", "WORKER_ACTOR_ID"]
+__all__ = [
+    "DATABASE_URL_ENV",
+    "ActiveJobLeaseRow",
+    "SqlJobLeaseStore",
+    "SqlLeaseStore",
+    "WORKER_ACTOR_ID",
+]
 
 _T = TypeVar("_T")
 
@@ -156,6 +166,29 @@ def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
         resource_id=_present(lease.resource_id),
         state=lease.state,
         fencing_epoch=lease.fencing_epoch,
+        scope_digest=lease.scope_digest,
+    )
+
+
+@dataclass(frozen=True)
+class ActiveJobLeaseRow:
+    """FTF-0809: one active `byoc_kubernetes` lease as the sweeper reads it (plain values, with
+    the database's acquisition time for the grace period)."""
+
+    lease_record_id: str
+    resource_id: str
+    state: str
+    scope_digest: str | None
+    acquired_at: datetime
+
+
+def _active_row(lease: ComputeDeviceLease) -> ActiveJobLeaseRow:
+    return ActiveJobLeaseRow(
+        lease_record_id=str(lease.id),
+        resource_id=_present(lease.resource_id),
+        state=lease.state,
+        scope_digest=lease.scope_digest,
+        acquired_at=lease.acquired_at,
     )
 
 
@@ -187,7 +220,11 @@ class SqlJobLeaseStore:
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 
-    def acquire(self, holder_ref: str, resource_id: str) -> tuple[JobLeaseRow, bool]:
+    def acquire(
+        self, holder_ref: str, resource_id: str, scope_digest: str | None = None
+    ) -> tuple[JobLeaseRow, bool]:
+        # The provider always passes the live scope (0054); without one the row is unverified
+        # and verified termination refuses it (`reconciliation_scope_unverified`).
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
                 acquired = acquire_job_lease(
@@ -196,8 +233,22 @@ class SqlJobLeaseStore:
                     self._actor,
                     holder_ref=holder_ref,
                     resource_id=resource_id,
+                    scope_digest=scope_digest,
                 )
                 return _job_row(acquired.lease), acquired.replayed
+        except DeviceLeaseError as refused:
+            raise LeaseStoreRefused(refused.code) from None
+
+    def list_active(self) -> list[ActiveJobLeaseRow]:
+        """FTF-0809: this organization's active job leases (read-only)."""
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return [_active_row(row) for row in list_active_job_leases(session, self._context)]
+
+    def find(self, resource_id: str) -> JobLeaseRow | None:
+        try:
+            with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                found = find_job_lease(session, self._context, resource_id)
+                return None if found is None else _job_row(found)
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 

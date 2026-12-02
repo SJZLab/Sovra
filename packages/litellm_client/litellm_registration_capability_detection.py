@@ -58,7 +58,9 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from typing import Final
 
+from packages.litellm_client.gateway_transport import gateway_fetch
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretAccessDeniedError,
@@ -68,7 +70,7 @@ from packages.litellm_client.secret_manager_integration import (
     SecretRefFormatError,
     resolve_secret_ref,
 )
-from packages.security.outbound_guard import OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import OutboundGuardError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 __all__ = [
@@ -90,6 +92,24 @@ _MANAGEMENT_CAPABLE_ROLES = frozenset({"proxy_admin"})
 # Matches `connection_validation.py`'s own `_SUPPORTED_SECRET_REF_PREFIX`:
 # the only backend FTF-0202 actually resolves today.
 _SUPPORTED_SECRET_REF_PREFIX = "openbao://"
+
+
+# FTF-H027-P4c (Control-plane ruling): a refusal by the connection policy or the declared
+# private boundary is its own typed outcome inside this module. The frozen FTF-1201 contract
+# (packages/contracts/jsonschema/12-domain.schema.json) has no value for it yet, so it is
+# mapped to `unavailable` only at the contract edge, always with exactly this detail, which
+# no outage ever carries. Never retried; feeds no outage counter. Follow-up FTF-H027-F1 adds
+# `destination_denied` to the contract at its next revision.
+REFUSED_BY_POLICY_DETAIL: Final = "gateway destination is not authorized by policy"
+
+
+class _InternalOutcome(str, Enum):
+    DESTINATION_DENIED = "destination_denied"
+
+
+def _at_contract_edge(outcome: _InternalOutcome) -> RegistrationCapabilityState:
+    """The frozen contract's value for an internal outcome."""
+    return {_InternalOutcome.DESTINATION_DENIED: RegistrationCapabilityState.UNAVAILABLE}[outcome]
 
 
 class RegistrationCapabilityState(str, Enum):
@@ -221,7 +241,7 @@ def detect_registration_capability(
 
     headers = {"Authorization": f"Bearer {key}"}
     try:
-        response = guarded_fetch(
+        response = gateway_fetch(
             f"{base_url.rstrip('/')}{_USER_INFO_PATH}", policy, headers=headers, timeout=timeout
         )
     except OutboundGuardError:
@@ -238,9 +258,9 @@ def detect_registration_capability(
         )
     except OutboundPolicyError:
         return RegistrationCapabilityResult(
-            RegistrationCapabilityState.UNAVAILABLE,
+            _at_contract_edge(_InternalOutcome.DESTINATION_DENIED),
             None,
-            "gateway destination is not authorized by policy",
+            REFUSED_BY_POLICY_DETAIL,
             checked_at,
         )
 
