@@ -272,11 +272,15 @@ class Harness:
         )
 
     def categories(self) -> dict[str, str]:
+        if not self.sink:
+            return {}  # nothing recorded: every check on it fails by name, never an IndexError
         record = self.sink[-1][0]
         keys = {case.case_id: case.case_key for case in self.cs.cases}
         return {keys[str(c.case_id)]: c.category for c in record.cases}
 
     def refs(self) -> dict[str, Any]:
+        if not self.sink:
+            return {}  # nothing recorded: every check on it fails by name, never an IndexError
         record = self.sink[-1][0]
         keys = {case.case_id: case.case_key for case in self.cs.cases}
         return {keys[str(c.case_id)]: (c.raw_output, c.tool_trace) for c in record.cases}
@@ -613,7 +617,8 @@ class ThreadWritesLater(IsolatedToolBackendAdapter):
                 self.release.wait(10)
                 write()
 
-            self.thread = threading.Thread(target=later, daemon=True)
+            # named like the bridge's own worker: a name never exempts a thread
+            self.thread = threading.Thread(target=later, daemon=True, name="AnyIO worker thread")
             self.thread.start()
         return r
 
@@ -708,8 +713,6 @@ def part_l() -> None:
         and result.document()["case_outcomes"]["c-03"] == "halted_after_hung_case"
         and (result.status == "blocked" or result.run_status == "blocked"),
     )
-    if result.status == "recorded":
-        check("LIMITS", "cases that never ran have no artifact", h.refs()["c-03"] == (None, None))
 
     h = Harness()
     result = h.run(request(limits=limits(case_seconds=0.3)), adapter=build(LastCaseSneaks))
@@ -836,6 +839,17 @@ def part_l() -> None:
         before_release = list(backend.calls)
         later.release.set()
         later.thread.join(10)
+    import threading
+
+    from anyio._backends._asyncio import WorkerThread
+
+    check(
+        "LIMITS",
+        "only the bridge's own AnyIO worker class is exempt, never a thread by its name",
+        jr._is_bridge_worker(WorkerThread.__new__(WorkerThread))
+        and not jr._is_bridge_worker(threading.Thread(name="AnyIO worker thread"))
+        and not jr._is_bridge_worker(threading.Thread()),
+    )
     check(
         "LIMITS",
         f"cert F3: a thread the adapter started and left running blocks the run, nothing written or recorded ({result.code})",
@@ -923,6 +937,13 @@ def part_l() -> None:
         counting.invoked == ["c-01"]
         and result.document()["case_outcomes"]["c-02"] == "tool_policy_denied"
         and h.categories()["c-02"] == "not_run",
+    )
+    check(
+        "LIMITS",
+        "a case that never ran has no artifact; the case that ran has both (recorded run)",
+        result.status == "recorded"
+        and h.refs()["c-02"] == (None, None)
+        and all(ref is not None for ref in h.refs()["c-01"]),
     )
 
     for name in ("max_steps", "case_seconds", "run_seconds", "allowed_tools"):

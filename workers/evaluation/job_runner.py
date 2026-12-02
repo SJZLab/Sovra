@@ -59,7 +59,8 @@ code=...)`, never a run and never a partial record:
      distinguished: disclosed);
    * a thread started during the run and still alive at its end blocks the run
      (`adapter_thread_still_running`): once the observation ends, what it does is seen by
-     nothing. The check runs while the observation is still in place;
+     nothing. The check runs while the observation is still in place. The bridge's own pooled
+     AnyIO worker threads (which idle after the run) are excluded by their exact class;
 4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
    the raw output (the adapter's own result) and the step trace (each tool call with its
    arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
@@ -703,6 +704,15 @@ class LimitedRuntimeAdapter:
         return {key: trace.outcome for key, trace in self._traces.items()}
 
 
+def _is_bridge_worker(thread: threading.Thread) -> bool:
+    """The Inspect bridge's own pooled AnyIO worker thread (it runs each case's `invoke` call and
+    then idles for up to 10 s before exiting), matched on its exact class -- never on a thread
+    name an adapter could choose. An in-process adapter constructing that class itself is the
+    disclosed in-process containment limit (module docstring)."""
+    kind = type(thread)
+    return kind.__module__ == "anyio._backends._asyncio" and kind.__qualname__ == "WorkerThread"
+
+
 def _load_suite(
     request: JobRequest, open_session: SessionOpener, context: TenantContext
 ) -> SuiteCaseSet:
@@ -816,7 +826,9 @@ def run_development_suite(
             stray_threads = [
                 thread
                 for thread in threading.enumerate()
-                if thread not in threads_before and thread.is_alive()
+                if thread not in threads_before
+                and thread.is_alive()
+                and not _is_bridge_worker(thread)
             ]
     except BridgeError as exc:
         return _blocked(exc.code)
