@@ -356,6 +356,89 @@ def test_state() -> None:
             setattr(crud, name, value)
 
 
+def test_vllm_route() -> None:
+    """With the boundary enforced, validating a vLLM binding through the real validate route and
+    CRUD answers 403, makes no request, writes no audit row and leaves the binding as it was."""
+    cid = "FTF-H027-P4C-B2-UNMAPPED"
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+
+    admin = AuthenticatedPrincipal(issuer="https://issuer.example", subject="admin-1")
+    checked = datetime(2026, 1, 1, tzinfo=UTC)
+    binding = SimpleNamespace(
+        id=uuid.uuid4(),
+        component_key="vllm",
+        organization_id=uuid.uuid4(),
+        project_scope=None,
+        security_zone_scope="default",
+        network_policy_identity=None,
+        compatibility_lock_reference=None,
+        row_version=1,
+        created_at=checked,
+        deployment_mode="internal_service",
+        approved_endpoint=ENDPOINT,
+        health_result="healthy",
+        health_detail="http_200",
+        health_checked_at=checked,
+        updated_at=checked,
+    )
+    audits: list[object] = []
+
+    @contextlib.contextmanager
+    def no_session(*_a: object, **_k: object) -> Any:
+        yield None
+
+    saved_crud = {n: getattr(crud, n) for n in ("_fetch_or_raise", "write_audit_event")}
+    saved_routes = {"tenant_scoped_session_for": routes.tenant_scoped_session_for}
+    crud._fetch_or_raise = lambda *_a, **_k: binding  # type: ignore[assignment]
+    crud.write_audit_event = lambda *a, **k: audits.append((a, k))  # type: ignore[assignment]
+    routes.tenant_scoped_session_for = no_session
+    try:
+        no_factory: Any = None
+        app = FastAPI()
+        app.include_router(
+            routes.build_component_binding_router(
+                no_factory,
+                principal_resolver=lambda _r: admin,
+                role_lookup=lambda _i, _s, _o: Role.ORGANIZATION_ADMIN,
+                health_policy_factory=lambda: POLICY,
+            )
+        )
+        before = SERVER.requests
+        with _ProcessBoundary(_boundary(**{s: [EP] for s in KINDS.values()})):
+            response = TestClient(app).post(
+                f"/api/v1/organizations/{uuid.uuid4()}/component-bindings/{binding.id}/validate"
+            )
+        reached = SERVER.requests - before
+        after_refusal = (binding.health_result, binding.health_checked_at, len(audits))
+        before = SERVER.requests
+        unbounded = TestClient(app).post(
+            f"/api/v1/organizations/{uuid.uuid4()}/component-bindings/{binding.id}/validate"
+        )
+        probed = SERVER.requests - before
+    finally:
+        for name, value in saved_crud.items():
+            setattr(crud, name, value)
+        for name, value in saved_routes.items():
+            setattr(routes, name, value)
+    check(
+        cid,
+        f"vLLM under an enforced boundary: 403 with the code, no request, no audit row, the "
+        f"binding unchanged ({response.status_code}, {reached}, {after_refusal})",
+        response.status_code == 403
+        and response.json().get("detail") == "component_not_permitted_by_private_boundary"
+        and reached == 0
+        and after_refusal == ("healthy", checked, 0),
+    )
+    check(
+        cid,
+        f"vLLM with no boundary: probed and recorded as before ({unbounded.status_code}, {probed})",
+        unbounded.status_code == 200 and probed == 1 and len(audits) == 1,
+    )
+
+
 def test_route() -> None:
     cid = "FTF-H027-P4C-B2-ROUTE"
     from fastapi import FastAPI
@@ -406,6 +489,7 @@ def test_route() -> None:
 
 CRUD = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_crud.py"
 ROUTES = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_routes.py"
+HELPER = ROOT / "packages" / "security" / "boundary_refusal.py"
 
 FAULTS: list[tuple[Path, str, str, str]] = [
     (CRUD, "MLflow on the wrong surface", r'"mlflow": "registry"', '"mlflow": "data"'),
@@ -418,29 +502,37 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (CRUD, "Temporal probe on another surface", r'surface="history"', 'surface="data"'),
     (
-        CRUD,
-        "an unmapped kind probed under the boundary",
-        r"    if _boundary_enforced\(\):\n        refusal = ",
-        "    if False:\n        refusal = ",
+        HELPER,
+        "the helper hands back the probe under an enforced boundary",
+        r"    if enforced:\n",
+        "    if False:\n",
     ),
     (
         CRUD,
+        "the unmapped probe bypasses the helper",
+        r"    return unless_boundary_enforced\(ComponentBindingNotPermittedError\)"
+        r"\(url, policy, \*\*kwargs\)",
+        "    from packages.security.outbound_guard import guarded_fetch as _g\n\n"
+        "    return _g(url, policy, **kwargs)",
+    ),
+    (
+        HELPER,
+        "a helper boundary that does not load treated as none",
+        r"enforced = True  # configured but not loadable",
+        "enforced = False  # configured but not loadable",
+    ),
+    (
+        HELPER,
         "an unmapped kind's refusal not recorded",
-        r'    pb\._record_refusal\("unknown", refusal\)\n',
+        r'        pb\._record_refusal\("unknown", refusal\)\n',
         "",
     ),
     (
         CRUD,
         "a boundary refusal recorded as unhealthy",
-        r"        if _boundary_enforced\(\):\n"
+        r"        if pb\.BOUNDARY_ENV_VAR in os\.environ:\n"
         r"            raise ComponentBindingNotPermittedError\(\) from None\n",
         "",
-    ),
-    (
-        CRUD,
-        "a boundary that does not load treated as no boundary",
-        r"    except pb\.PrivacyBoundaryError:\n        return True",
-        "    except pb.PrivacyBoundaryError:\n        return False",
     ),
     (
         CRUD,
@@ -513,6 +605,7 @@ def main() -> int:
     test_surfaces()
     test_unmapped()
     test_state()
+    test_vllm_route()
     test_route()
     if (
         os.environ.get("FTFH027P4CB2_SUITE_FAULT") != "1"

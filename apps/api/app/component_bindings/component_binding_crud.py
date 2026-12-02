@@ -61,6 +61,7 @@ before FTF-0203 existed.
 
 from __future__ import annotations
 
+import os
 import socket
 import ssl
 import uuid
@@ -72,7 +73,8 @@ from typing import Any
 
 from packages.component_contracts.job_identity import ALLOWED_COMPONENT_KEYS
 from packages.security import privacy_boundary as pb
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.boundary_refusal import unless_boundary_enforced
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -143,15 +145,6 @@ class ComponentBindingNotPermittedError(PermissionError):
         super().__init__("the component endpoint is not permitted by the private boundary")
 
 
-def _boundary_enforced() -> bool:
-    """True when the process runs under a declared private boundary. A configured boundary
-    that does not load is enforcement that refuses (fail closed)."""
-    try:
-        return pb.runtime_private_boundary() is not None
-    except pb.PrivacyBoundaryError:
-        return True
-
-
 def _registry_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
     return pb.guarded_fetch_in_boundary(url, policy, surface="registry", **kwargs)
 
@@ -169,13 +162,10 @@ def _history_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> 
 
 
 def _unmapped_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
-    """A kind with no boundary surface: refused while the boundary is enforced (recorded as a
-    refusal event), the FTF-H006 guard otherwise -- unchanged from before."""
-    if _boundary_enforced():
-        refusal = ComponentBindingNotPermittedError()
-        pb._record_refusal("unknown", refusal)
-        raise refusal
-    return guarded_fetch(url, policy, **kwargs)
+    """A kind with no boundary surface (vLLM today): refused before any socket while a private
+    boundary is enforced -- its health is unavailable in a private deployment (follow-up
+    FTF-H027-F2: a `serving` surface) -- and the FTF-H006 probe otherwise, unchanged."""
+    return unless_boundary_enforced(ComponentBindingNotPermittedError)(url, policy, **kwargs)
 
 
 _HEALTH_FETCH_BY_SURFACE: Mapping[str, HealthFetch] = MappingProxyType[str, HealthFetch](
@@ -490,7 +480,8 @@ def compute_health(
         # A configured boundary that does not load: enforcement that refuses (fail closed).
         raise ComponentBindingNotPermittedError() from None
     except OutboundPolicyError:
-        if _boundary_enforced():
+        # The variable is set exactly when a boundary is enforced (or configured and broken).
+        if pb.BOUNDARY_ENV_VAR in os.environ:
             raise ComponentBindingNotPermittedError() from None
         return "unhealthy", "destination_denied"
     except OutboundGuardError as exc:
