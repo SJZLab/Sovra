@@ -132,6 +132,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.artifacts.artifact_routes import build_trainable_artifact_router
 from app.auth.membership_store import build_membership_status_lookup, build_role_lookup
+from app.auth.my_role_routes import build_my_role_router
 from app.auth.oidc_login import (
     SessionRevocationStore,
     build_oidc_login_router,
@@ -247,6 +248,12 @@ def create_app() -> FastAPI:
             signing_key=signing_key,
             membership_lookup=build_membership_status_lookup(session_factory),
             revocations=revocations,
+        )
+    )
+    # FTF-0520-P2a: the caller's own role for a project, next to the auth session routes.
+    app.include_router(
+        build_my_role_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )
     app.include_router(

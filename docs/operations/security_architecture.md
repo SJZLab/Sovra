@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage | C-GPU-01, C-GPU-02, C-PROV-01, C-STO-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -85,6 +85,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-AUTH-01 OIDC login and session cookie | certified | live | `apps/api/app/auth/oidc_login.py` :: `build_oidc_login_router` |
 | C-AUTH-02 RBAC on every `/api/v1` route | certified | live | `apps/api/app/auth/rbac_middleware.py` :: `require_role` |
 | C-AUTH-03 Live session principal and membership | certified | live | `apps/api/app/auth/session_principal.py` :: `SessionPrincipalResolver` |
+| C-AUTH-04 Own-role read for rendering (`my-role`) | merged-unreviewed | live | `apps/api/app/auth/my_role_routes.py` :: `build_my_role_router` |
 | C-CSRF-01 CSRF origin and token check | certified | library-only | `apps/api/app/auth/csrf_protection.py` :: `require_csrf_protection` |
 | C-SEC-01 Connection secret references resolved from OpenBao | certified | live | `packages/litellm_client/secret_manager_integration.py` :: `resolve_secret_ref` |
 | C-LOG-01 Log redaction at ingress and sink | certified | live | `packages/security/log_redaction.py` :: `install_redaction` |
@@ -103,6 +104,8 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
 | C-GPU-02 Verified termination with a durable reconciliation record | provisional | operator-cli | `apps/api/app/compute/reconciliation_store.py` :: `update_record` |
+| C-GPU-03 Signed worker heartbeat and reaping of stopped leases | provisional | operator-cli | `apps/api/app/compute/lease_heartbeat_store.py` :: `record_heartbeat` |
+| C-GPU-04 Orphan-resource sweeper (signed, leased, in-scope cleanup only) | provisional | operator-cli | `workers/training/orphan_resource_sweeper.py` :: `sweep_once` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | live | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
@@ -128,7 +131,7 @@ current behavior.
 | R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen (reached only through the evaluation worker command, whose suites run model-less, so it screens nothing yet), the zero-egress judge policy and the split-leakage engine call `enforce_effect` but enforce no live effect; content-free telemetry is emitted only by the BYOC Kubernetes operator commands (no HTTP route emits through it), and the workflow payload policy has no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
 | R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. Pinned by `tests/integration/test_ftf_0902_network_policy_enforcement.py` and `tests/integration/test_ftf_0805_provisioning_security.py`. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
 | R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Follow-up FTF-0909-F1 residuals: the evidence digest is a self-digest, so a writer with access to the evidence directory can rewrite evidence and digest together; a `qualified` verdict is unreachable today because five probes are hard-coded as not runnable (cloud node, GPU node, owner gateway key, Temporal history, the FTF-H027-P3 cluster tests). Pinned by `tests/tasks/test_ftf_0909.py`. | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
-| R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py`. | tested | C-GPU-01 | FTF-0802, FTF-0803 |
+| R05 | A lease now expires when its worker stops beating (FTF-0802) and is reaped only through FTF-0808 verified termination, but nothing schedules the reaper yet: until FTF-0809's sweep runs it every 60 s, an operator runs `reap-expired`, and a lease that never beat is reported, not reaped. The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802): a reap releases only through FTF-0808's holder-bound cleanup and a beat is accepted only at the lease's stored epoch, but FTF-0802 leaves the lease table unchanged, so a chosen epoch on INSERT is still possible. The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py` and `tests/integration/test_ftf_0802_heartbeat.py`. | tested | C-GPU-01, C-GPU-03 | FTF-0803, FTF-0809 |
 | R06 | Provisioning security policies are not certified on main yet (round 2 merged in PR #1156; certification recorded by tracker PR #1160). | by-construction | C-PROV-01 | FTF-0805 |
 | R07 | Review identity, queue integrity and the approved export are proven against a real Argilla server in CI and exposed through API routes (FTF-R006-P4 certified, P5a provisional); poison/PII revalidation at export time and the Argilla lifecycle record are still open (FTF-R006-P5b). | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
 | R08 | No container image scan, SBOM or artifact signing exists, so a vulnerable base image or a swapped artifact is not detected before release. | by-construction | C-SCAN-03 | FTF-1507, FTF-1508, FTF-1509 |
@@ -256,6 +259,20 @@ controls:
     entry: [apps/api/app/main.py]
     proof: Every /api/v1 route resolves the principal from the real session and membership table; resolver failure denies.
     limits: None beyond C-AUTH-01.
+  - id: C-AUTH-04
+    title: Own-role read for rendering (my-role)
+    areas: [rbac]
+    status: merged-unreviewed
+    tasks: [FTF-0520]
+    implementation:
+      - apps/api/app/auth/my_role_routes.py::build_my_role_router
+    tests:
+      - tests/tasks/test_ftf_0520_p2a.py
+      - tests/integration/test_ftf_0520_p2a_my_role.py
+    wiring: live
+    entry: [apps/api/app/main.py]
+    proof: GET .../projects/{project_id}/my-role returns only the session principal's own role from the same membership lookup every role guard uses; no membership, a foreign organization and a missing or foreign project are the same 404.
+    limits: It decides what a screen renders and authorizes nothing; every effect route keeps its own require_role check (C-AUTH-02).
   - id: C-CSRF-01
     title: CSRF origin and server-issued token check
     areas: [csrf]
@@ -396,7 +413,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: Bounded schemas refuse snippets, tracebacks and prompt text.
-    limits: Emitted by the private boundary module, by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b) and by the verified-termination commands (the closed `reconciliation_alert` kind, FTF-0808-P2); no HTTP route emits through it; see R02.
+    limits: Emitted by the private boundary module, by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b) by the verified-termination commands (the closed `reconciliation_alert` kind, FTF-0808-P2) and by the orphan sweeper (the closed `sweeper_alert` kind, FTF-0809); no HTTP route emits through it; see R02.
   - id: C-EGR-01
     title: Canary secrets and egress capture verification
     areas: [zero_egress_qualification, zero_egress_canary, secret_leakage]
@@ -505,7 +522,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: Partial unique indexes make one active lease per device and per holder; fencing epoch from one sequence; real Postgres in CI with row-level security.
-    limits: No real NVIDIA GPU (BLOCKED_EXTERNAL); no expiry or reaping (FTF-0802); see R05.
+    limits: No real NVIDIA GPU (BLOCKED_EXTERNAL); expiry and reaping are C-GPU-03, not scheduled yet (FTF-0809); see R05.
   - id: C-GPU-02
     title: Verified termination with a durable reconciliation record
     areas: [tenant_isolation_rls]
@@ -524,7 +541,44 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: A TERMINATING record is written before any provider call; CLEARED needs a verified terminate and an absent read-back; writes are fenced by generation; row-level security, column grants without DELETE and a trigger that keeps CLEARED final run on real Postgres in CI; a Job a finalizer keeps alive ends RECONCILIATION_REQUIRED with one content-free alert on a real kind cluster.
-    limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; a cleared BYOC record whose Job was removed outside the provider leaves its job lease to FTF-0802 expiry; see R05.
+    limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; the job lease of a BYOC Job removed outside the provider is released by the scope-checked read-back only when a termination runs for it (C-GPU-03's reap-expired, or terminate-verified) in the lease's own cluster and namespace; see R05.
+  - id: C-GPU-03
+    title: Signed worker heartbeat and reaping of stopped leases
+    areas: [tenant_isolation_rls]
+    status: provisional
+    tasks: [FTF-0802]
+    implementation:
+      - apps/api/app/compute/lease_heartbeat_store.py::record_heartbeat
+      - apps/api/app/compute/lease_heartbeat_store.py::claim_reap
+      - packages/component_contracts/lease_heartbeat.py::verify_heartbeat
+      - workers/training/worker_heartbeat.py::reap_expired
+      - apps/api/alembic/versions/0056_compute_lease_heartbeats.py::upgrade
+    tests:
+      - tests/tasks/test_ftf_0802.py
+      - tests/integration/test_ftf_0802_heartbeat.py
+      - tests/integration/test_ftf_0802_byoc_heartbeat.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A beat is an HMAC-signed message under a per-lease key derived from the job identity key and is accepted only for an active lease of the caller's organization at its stored holder and fencing epoch, from the worker that started beating it, with a higher sequence; the database's guard trigger enforces the same and computes the expiry itself; a beat and a reap claim serialize on one row, and a late beat cannot revive an expired lease; row-level security, column grants without DELETE and the race run on real Postgres in CI; reaping goes only through verified termination, also on a real kind cluster.
+    limits: The supervisor's wait loop beats and stops a trainer whose lease is lost, but no dispatcher yet runs a job under a lease (FTF-0801); the 60 s sweep and leases that never beat are FTF-0809; the BYOC beat proves the submitting worker is alive and sees its own Job (the pod cannot beat), so a healthy Job whose worker died is reaped by design; local leases on a simulated GPU inventory only (docs/certifications/gpu-owed.md); see R05.
+  - id: C-GPU-04
+    title: Orphan-resource sweeper (signed, leased, in-scope cleanup only)
+    areas: [tenant_isolation_rls]
+    status: provisional
+    tasks: [FTF-0809]
+    implementation:
+      - workers/training/orphan_resource_sweeper.py::sweep_once
+      - workers/training/orphan_resource_sweeper.py::sweep_clusters
+      - workers/training/byoc_kubernetes_provider.py::BYOCKubernetesProvider
+      - apps/api/app/compute/device_lease_store.py::list_active_job_leases
+      - apps/api/app/compute/reconciliation_store.py::list_open_records
+    tests:
+      - tests/tasks/test_ftf_0809.py
+      - tests/integration/test_ftf_0809_sweeper.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A Job is cleaned only when its FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, that lease's 0054 scope digest equals the live cluster scope and the lease is released; cleanup goes through FTF-0808's verified path; another organization's Job, an unsigned or foreign-key lookalike with the Factory name prefix, another scope's or an unscoped lease are never touched; an active lease with no Job is released only after two consecutive passes and a 10-minute grace; lost credentials, an unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert event; on a real kind cluster and Postgres in CI.
+    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one `sweep --every` run; local_nvidia device leases wait for FTF-0802's heartbeat (P2); see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
