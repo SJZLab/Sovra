@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call"
+# ruff: noqa: E501
+"""FTF-1003-P4 -- the BYOC serving controller against FTF-0804's scripted kubectl.
+
+The record is the REAL store module on SQLite (FTF-1003-P2's harness); the provider is the REAL
+FTF-0804 provider subclass (`ServingKubernetesProvider`) with FTF-0804's own admission, lease and
+controls doubles; kubectl is FTF-0804's `FakeK8s`, extended here with server dry runs and the
+Service / NetworkPolicy objects. The same flows run against a real kind + Calico cluster in
+tests/integration/test_ftf_1003_p4_byoc_serving.py.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
+
+
+def _load(name: str, path: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+p2 = _load("ftf1003p2_for_p4byoc", "tests/tasks/test_ftf_1003_p2.py")
+t804 = _load("ftf0804_for_1003p4", "tests/tasks/test_ftf_0804.py")
+
+from workers.deploy import byoc_serving as bs  # noqa: E402
+from workers.deploy import byoc_serving_manifests as bm  # noqa: E402
+from workers.deploy import serving_pod as sp  # noqa: E402
+from workers.training import byoc_kubernetes_provider as bk  # noqa: E402
+
+CID = "FTF-1003-P4-BYOC"
+FAILURES: list[str] = []
+ORG, PROJECT, VERSION = str(p2.ORG), str(p2.PROJECT), str(p2.VERSION)
+NS = t804.NS
+IMAGE = "registry.local/sovra/serving@sha256:" + "c" * 64
+R = t804.R
+
+
+def check(description: str, condition: object) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+        print(f"FAIL [{CID}] {description}")
+
+
+class ServingK8s(t804.FakeK8s):
+    """FakeK8s plus what serving adds: server dry runs (with an optional admission mutation per
+    kind), Services and NetworkPolicies (create, get, list by label, delete by label)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        assert self.namespace is not None
+        self.namespace["metadata"]["labels"].update(
+            {bk.ORGANIZATION_LABEL: ORG, bk.PROJECT_LABEL: PROJECT}
+        )
+        self.objects: dict[tuple[str, str], dict] = {}
+        self.dry_mutate: dict[str, Any] = {}
+        self.create_mutate_kind: dict[str, Any] = {}
+        self.dry_runs: list[str] = []
+
+    def __call__(self, args, *, stdin=None, timeout=60.0):
+        args = list(args)
+        if "create" in args and stdin is not None:
+            manifest = json.loads(stdin)
+            kind = manifest.get("kind")
+            if "--dry-run=server" in args:
+                self.calls.append((tuple(args), stdin, timeout))
+                self.dry_runs.append(kind)
+                admitted = copy.deepcopy(manifest)
+                if kind == "Service":
+                    admitted["spec"].update(
+                        {
+                            "clusterIP": "10.96.0.40",
+                            "clusterIPs": ["10.96.0.40"],
+                            "sessionAffinity": "None",
+                        }
+                    )
+                if kind in self.dry_mutate:
+                    self.dry_mutate[kind](admitted)
+                return R(0, json.dumps(admitted), "")
+            if kind in ("Service", "NetworkPolicy"):
+                self.calls.append((tuple(args), stdin, timeout))
+                stored = copy.deepcopy(manifest)
+                if kind in self.create_mutate_kind:
+                    self.create_mutate_kind[kind](stored)
+                self.objects[(kind.lower(), manifest["metadata"]["name"])] = stored
+                return R(0, json.dumps(stored), "")
+        if "get" in args:
+            what = args[args.index("get") + 1]
+            if what in ("service", "networkpolicy"):
+                self.calls.append((tuple(args), stdin, timeout))
+                name = args[args.index(what) + 1]
+                obj = self.objects.get((what, name))
+                if obj is None:
+                    return R(1, "", f'Error from server (NotFound): {what} "{name}" not found')
+                return R(0, json.dumps(obj), "")
+            if what in ("services", "networkpolicies"):
+                self.calls.append((tuple(args), stdin, timeout))
+                kind = {"services": "service", "networkpolicies": "networkpolicy"}[what]
+                selector = args[args.index("-l") + 1]
+                items = [o for (k, _n), o in self.objects.items() if k == kind]
+                return self._items(items, selector)
+        if "delete" in args and "service,networkpolicy" in args:
+            self.calls.append((tuple(args), stdin, timeout))
+            selector = args[args.index("-l") + 1]
+            gone = [
+                key
+                for key, o in self.objects.items()
+                if t804._selector_match(selector, o["metadata"].get("labels", {}))
+            ]
+            for key in gone:
+                del self.objects[key]
+            return R(0, "deleted", "")
+        return super().__call__(args, stdin=stdin, timeout=timeout)
+
+    def job(self) -> dict:
+        (job,) = self.jobs.values()
+        return job
+
+    def set_job(self, **status: Any) -> None:
+        for job in self.jobs.values():
+            job["status"] = {"conditions": [], **status}
+
+
+DECLARATION = bm.ServingPodDeclaration(
+    weights_claim="sovra-weights",
+    weights_mount="/weights",
+    api_key_secret="serving-key",
+    api_key_secret_key="api-key",
+    front_port=8100,
+    client=bm.ClientSelector({"kubernetes.io/metadata.name": "agents"}, {"app": "support-agent"}),
+)
+SETTINGS = bs.ByocServingSettings(
+    image=IMAGE,
+    engine_port=8000,
+    serving=DECLARATION,
+    cpu_millicores=1000,
+    memory_mib=1024,
+    ephemeral_storage_mib=512,
+    gpu_count=0,
+    max_serving_seconds=3600,
+    startup_timeout_s=30.0,
+    poll_interval_s=1.0,
+)
+
+
+class World:
+    def __init__(
+        self, factory: Any, k: ServingK8s | None = None, settings: bs.ByocServingSettings = SETTINGS
+    ) -> None:
+        self.k = k or ServingK8s()
+        self.leases = t804.leases_of(self.k)
+        self.admit = t804.Admit()
+        self.provider = bs.ServingKubernetesProvider(
+            serving=settings.serving,
+            kubectl=self.k,
+            organization_id=ORG,
+            project_id=PROJECT,
+            namespace=NS,
+            admission=t804.policy(),
+            clock=t804.Clock(),
+            admit=self.admit,
+            controls=t804.Controls(),
+            job_leases=self.leases,
+            identity_key=t804.IDENTITY_KEY,
+        )
+        self.store = p2.MemoryStore(factory)
+        self.now = [0.0]
+        self.on_sleep: list[Any] = []
+        self.events: list[dict] = []
+
+        def sleep(seconds: float) -> None:
+            self.now[0] += seconds
+            if self.on_sleep:
+                self.on_sleep.pop(0)()
+
+        self.controller = bs.ByocServingController(
+            organization_id=p2.ORG,
+            settings=settings,
+            store=self.store,
+            provider=self.provider,
+            namespace=NS,
+            clock=lambda: self.now[0],
+            sleep=sleep,
+            emit=self.events.append,
+        )
+
+    def start(self, key: str = "support-prod", serving: dict | None = None) -> Any:
+        return self.controller.start(
+            project_id=p2.PROJECT,
+            model_version_id=p2.VERSION,
+            deployment_key=key,
+            serving=serving if serving is not None else dict(p2.SERVING),
+        )
+
+    def ready_on_first_poll(self) -> None:
+        self.on_sleep.append(lambda: self.k.set_job(active=1, ready=1))
+
+    def active_leases(self) -> list:
+        return self.leases.active()
+
+
+def happy(factory: Any) -> None:
+    w = World(factory)
+    w.ready_on_first_poll()
+    result = w.start()
+    check(
+        f"start: STARTED once the Job reports a Ready pod ({result})",
+        result.status == "STARTED" and result.deployment.state == "ready",
+    )
+    row = result.deployment
+    job = w.k.job()
+    lease_id = job["metadata"]["labels"][bk.LEASE_LABEL]
+    name = w.provider.service_name(lease_id)
+    check(
+        "record: byoc_kubernetes, the ClusterIP address, the lease",
+        row.serving_provider == "byoc_kubernetes"
+        and row.endpoint == f"{name}.{NS}.svc:8100"
+        and row.health_endpoint == f"{name}.{NS}.svc:8100/health"
+        and row.provider_ref == lease_id,
+    )
+    spec = job["spec"]
+    pod = spec["template"]["spec"]
+    container = pod["containers"][0]
+    check(
+        "job: restartPolicy Never, backoffLimit 0, the declared maximum serving duration",
+        pod["restartPolicy"] == "Never"
+        and spec["backoffLimit"] == 0
+        and spec["activeDeadlineSeconds"] == 3600,
+    )
+    check(
+        "job pod: the front port (no hostPort), the key by secretKeyRef, the declared claim read-only",
+        container["ports"] == [{"name": "serving", "containerPort": 8100, "protocol": "TCP"}]
+        and container["env"]
+        == [
+            {
+                "name": bm.API_KEY_ENV,
+                "valueFrom": {"secretKeyRef": {"name": "serving-key", "key": "api-key"}},
+            }
+        ]
+        and {"name": "weights", "mountPath": "/weights", "readOnly": True}
+        in container["volumeMounts"]
+        and {
+            "name": "weights",
+            "persistentVolumeClaim": {"claimName": "sovra-weights", "readOnly": True},
+        }
+        in pod["volumes"]
+        and bm.pod_exposure(spec["template"], DECLARATION) == [],
+    )
+    check(
+        "job pod: readiness is the kubelet's probe of the pod's own /health/ready",
+        container["readinessProbe"]["httpGet"] == {"path": "/health/ready", "port": 8100},
+    )
+    command = container["command"]
+    check(
+        "job pod: the production serving pod entry",
+        command[:5] == ["python", "-m", "workers.deploy", "serving", "pod"],
+    )
+    plan = sp.parse_plan("".join(command[6::2]))
+    check(
+        "job pod: the plan names this record, the recorded identity and the claim",
+        plan.deployment_id == row.id
+        and plan.serving_config_sha256 == row.serving_config_sha256
+        and plan.artifact.approved_root == Path("/weights")
+        and plan.declaration.api_key_secret_ref == "kubernetes-secret://serving-key/api-key"
+        and command[5::2] == ["--plan-part"] * (len(command) // 2 - 2)
+        and all(len(a) <= 1024 for a in command),
+    )
+    check("job pod: the key value is nowhere in the Job", "sk-" not in json.dumps(job))
+    service = w.k.objects[("service", name)]
+    check(
+        "service: ClusterIP on the front port, selecting this lease's pods",
+        service["spec"]
+        == {
+            "type": "ClusterIP",
+            "selector": {bk.LEASE_LABEL: lease_id},
+            "ports": [{"name": "serving", "port": 8100, "targetPort": 8100, "protocol": "TCP"}],
+        },
+    )
+    isolation = w.k.objects[("networkpolicy", f"{name}-isolation")]
+    ingress = w.k.objects[("networkpolicy", f"{name}-ingress")]
+    check(
+        "policies: isolation denies everything; ingress admits only the declared client on 8100",
+        isolation["spec"]["ingress"] == []
+        and isolation["spec"]["egress"] == []
+        and ingress["spec"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 8100}]
+        and bm.ingress_exposure(ingress, DECLARATION) == [],
+    )
+    check(
+        "every serving object carries the tenant and lease labels",
+        all(
+            o["metadata"]["labels"].get(bk.LEASE_LABEL) == lease_id
+            and o["metadata"]["labels"].get(bk.ORGANIZATION_LABEL) == ORG
+            for o in w.k.objects.values()
+        ),
+    )
+    check(
+        "the serving pod was dry-run on the server before anything was created",
+        w.k.dry_runs[0] == "Pod",
+    )
+
+    # readiness follows the pod's own probe; unknown stays unknown
+    w.k.set_job(active=1, ready=0)
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: a Ready pod lost -> unknown ({status})",
+        status.observed_state == "unknown" and status.deployment.state == "unknown",
+    )
+    w.k.set_job(active=1, ready=1)
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        "status: ready again",
+        status.observed_state == "ready" and status.deployment.state == "ready",
+    )
+    w.k.set_job(active=1, ready=1, conditions=[{"type": "Complete", "status": "Unknown"}])
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: an unknown Job condition is unknown, never ready ({status})",
+        status.observed_state == "unknown" and status.deployment.state == "ready",
+    )
+
+    # scoping
+    other = w.controller.status(uuid.uuid4(), uuid.UUID(row.id))
+    check("status: another project = deployment_not_found", other.code == "deployment_not_found")
+    stopped_other = w.controller.stop(uuid.uuid4(), uuid.UUID(row.id))
+    check(
+        "stop: another project = deployment_not_found, nothing deleted",
+        stopped_other.code == "deployment_not_found" and len(w.k.objects) == 3 and w.k.jobs,
+    )
+
+    # a second start with the same key never touches the live one
+    again = w.start()
+    check(
+        f"start: the same key while live -> REFUSED deployment_key_in_use ({again})",
+        again.status == "REFUSED" and again.code == "deployment_key_in_use",
+    )
+    check(
+        "start: the live Job, Service, policies and lease are untouched",
+        len(w.k.jobs) == 1 and len(w.k.objects) == 3 and len(w.active_leases()) == 1,
+    )
+
+    # a replayed submission (the provider found this holder's Job) is refused and never terminated
+    import dataclasses
+
+    replayed = dataclasses.replace(
+        bk.KubernetesJobLease(
+            "byoc_kubernetes",
+            "SUBMITTED",
+            lease_id,
+            "serving:x",
+            ORG,
+            PROJECT,
+            NS,
+            job["metadata"]["name"],
+            "u",
+            IMAGE,
+            0,
+            "f" * 64,
+            "d" * 64,
+            "t",
+            False,
+        ),
+        replayed=True,
+    )
+    real_provision, real_terminate, terminated = (
+        w.provider.provision_now,
+        w.provider.terminate_now,
+        [],
+    )
+    w.provider.provision_now = lambda request: replayed
+    w.provider.terminate_now = lambda lease: terminated.append(lease) or real_terminate(lease)
+    again = w.start(key="replayed-key")
+    w.provider.provision_now, w.provider.terminate_now = real_provision, real_terminate
+    check(
+        f"start: a replayed Job -> REFUSED deployment_key_in_use, nothing terminated ({again})",
+        again.status == "REFUSED"
+        and again.code == "deployment_key_in_use"
+        and terminated == []
+        and len(w.k.jobs) == 1,
+    )
+
+    stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"stop: TERMINATED ({stopped})",
+        stopped.status == "TERMINATED"
+        and stopped.deployment.state == "terminated"
+        and stopped.code is None,
+    )
+    check(
+        "stop: Job, pods, Service and policies verified gone; lease released",
+        not w.k.jobs and not w.k.objects and not w.active_leases(),
+    )
+    again = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    check("stop: a closed record answers from the record", again.status == "TERMINATED")
+
+
+def lifetimes(factory: Any) -> None:
+    for label, status, code in (
+        (
+            "the declared maximum serving duration elapsed",
+            {
+                "failed": 1,
+                "conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}],
+            },
+            "serving_duration_elapsed",
+        ),
+        (
+            "the engine failed the pod",
+            {
+                "failed": 1,
+                "conditions": [
+                    {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
+                ],
+            },
+            "engine_exited",
+        ),
+        (
+            "the pod completed (a serving pod never should)",
+            {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]},
+            "engine_exited",
+        ),
+    ):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"life-{code[:6]}-{len(label)}").deployment
+        w.k.set_job(**status)
+        observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"{label}: never ready on a dead pod; failed {code}, then terminated ({observed} {final})",
+            observed.observed_state == "terminated"
+            and observed.observation == code
+            and final.state == "terminated"
+            and final.failure_code == code,
+        )
+        check(
+            f"{label}: Job, Service and policies gone, lease released",
+            not w.k.jobs and not w.k.objects and not w.active_leases(),
+        )
+
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="vanishes").deployment
+    w.k.jobs.clear()
+    observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"a Job deleted outside the controller: failed serving_job_missing, NOT terminated (the lease waits for reconciliation) ({observed})",
+        final.state == "failed"
+        and final.failure_code == "serving_job_missing"
+        and len(w.active_leases()) == 1,
+    )
+
+    w = World(factory)  # never ready
+    result = w.start(key="never-ready")
+    check(
+        f"startup timeout: FAILED startup_timeout, everything removed ({result})",
+        result.status == "TERMINATED"
+        and result.code == "startup_timeout"
+        and result.deployment.state == "terminated"
+        and not w.k.jobs
+        and not w.k.objects
+        and not w.active_leases(),
+    )
+
+
+def refusals(factory: Any) -> None:
+    w = World(factory)
+    w.k.dry_mutate["Pod"] = lambda pod: pod["spec"]["containers"][0]["ports"][0].__setitem__(
+        "hostPort", 8100
+    )
+    result = w.start(key="host-port")
+    check(
+        f"preflight: an admitted pod with a hostPort -> REFUSED serving_pod_exposed ({result})",
+        result.status == "REFUSED" and result.code == "serving_pod_exposed",
+    )
+    check(
+        "preflight: nothing created, no lease taken",
+        not w.k.jobs and not w.k.objects and not w.leases.calls,
+    )
+
+    w = World(factory)
+    w.k.dry_mutate["Pod"] = lambda pod: pod["spec"].__setitem__("hostNetwork", True)
+    check(
+        "preflight: hostNetwork -> REFUSED serving_pod_exposed",
+        w.start(key="host-net").code == "serving_pod_exposed",
+    )
+
+    for kind, mutate, label in (
+        ("Service", lambda s: s["spec"].__setitem__("type", "NodePort"), "a NodePort Service"),
+        (
+            "Service",
+            lambda s: s["spec"].__setitem__("externalIPs", ["203.0.113.9"]),
+            "an externalIP",
+        ),
+        ("Service", lambda s: s["spec"]["ports"][0].__setitem__("nodePort", 30100), "a nodePort"),
+        (
+            "Service",
+            lambda s: s["spec"].__setitem__("loadBalancerIP", "203.0.113.10"),
+            "a loadBalancerIP",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["spec"].get("ingress")
+            and p["spec"]["ingress"][0]["from"].__setitem__(0, {}),
+            "an open ingress peer",
+        ),
+    ):
+        for stage in ("dry", "create"):
+            w = World(factory)
+            w.ready_on_first_poll()
+            (w.k.dry_mutate if stage == "dry" else w.k.create_mutate_kind)[kind] = mutate
+            result = w.start(key=f"x-{stage}-{abs(hash(label)) % 10000}")
+            check(
+                f"{label} at {stage}: BLOCKED serving_exposure_refused, Job and objects removed, lease released, no record ({result})",
+                result.status == "BLOCKED"
+                and result.code == "serving_exposure_refused"
+                and not w.k.jobs
+                and not w.k.objects
+                and not w.active_leases(),
+            )
+
+    w = World(factory)
+    check(
+        "serving config: identity keys are the controller's",
+        w.start(serving={**p2.SERVING, "port": 9}).code == "serving_flag_not_allowed",
+    )
+    check(
+        "serving config: refused by the plan (output cap)",
+        w.start(serving={**p2.SERVING, "max_output_tokens": 999999}).code
+        == "serving_value_invalid",
+    )
+    check("key: invalid", w.start(key="Bad Key").code == "invalid_request")
+    check("refusals: nothing reached the cluster", not w.k.jobs and not w.leases.calls)
+
+    w = World(factory)
+    w.provider._admission = None
+    result = w.start(key="no-admission")
+    check(
+        f"no admission policy: BLOCKED, external ({result})",
+        result.status == "BLOCKED" and result.blocked_external is True and not w.k.jobs,
+    )
+
+    for label, kwargs in (
+        ("image by tag", {"image": "registry.local/sovra/serving:latest"}),
+        ("engine port = front port", {"engine_port": 8100}),
+        ("engine port low", {"engine_port": 80}),
+        ("duration too short", {"max_serving_seconds": 59}),
+        ("duration too long", {"max_serving_seconds": 7 * 24 * 3600 + 1}),
+    ):
+        try:
+            bs.ByocServingSettings(**{**SETTINGS.__dict__, **kwargs})
+            check(f"settings: {label} refused", False)
+        except ValueError:
+            pass
+    env = {
+        "SOVRA_SERVING_BYOC_IMAGE": IMAGE,
+        "SOVRA_SERVING_ENGINE_PORT": "8000",
+        "SOVRA_SERVING_PORT": "8100",
+        "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM": "sovra-weights",
+        "SOVRA_SERVING_BYOC_KEY_SECRET": "serving-key",
+        "SOVRA_SERVING_BYOC_KEY_SECRET_KEY": "api-key",
+        "SOVRA_SERVING_BYOC_CLIENT_NAMESPACE_LABELS": "kubernetes.io/metadata.name=agents",
+        "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "app=support-agent",
+        "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS": "3600",
+    }
+    parsed = bs.ByocServingSettings.from_environment(env)
+    check(
+        "settings from the environment",
+        parsed.serving == DECLARATION
+        and parsed.image == IMAGE
+        and parsed.max_serving_seconds == 3600
+        and parsed.key_reference == "kubernetes-secret://serving-key/api-key",
+    )
+    for name in (
+        "SOVRA_SERVING_BYOC_IMAGE",
+        "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM",
+        "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS",
+    ):
+        try:
+            bs.ByocServingSettings.from_environment({k: v for k, v in env.items() if k != name})
+            check(f"settings: {name} required", False)
+        except ValueError:
+            pass
+    try:
+        bs.ByocServingSettings.from_environment(
+            {**env, "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "nolabel"}
+        )
+        check("settings: a label without = refused", False)
+    except ValueError:
+        pass
+
+
+def main() -> None:
+    with p2.sqlite_world() as (factory, _audit, gate):
+        gate.artifact.source_uri = "models/support-agent-v7"
+        happy(factory)
+        lifetimes(factory)
+        refusals(factory)
+    failures = FAILURES + p2.FAILURES
+    if failures:
+        print("\n".join(failures))
+        print(f"{len(failures)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID}: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
