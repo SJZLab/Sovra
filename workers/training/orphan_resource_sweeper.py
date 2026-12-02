@@ -130,6 +130,9 @@ ALERT_CODES: Final = (
     "unbound_factory_jobs",
     "namespace_binding_conflict",
     "lease_scope_unknown",
+    "context_not_bound",
+    "scope_org_not_bound",
+    "unsigned_job_claims_lease",
 )
 
 # A signed Job's class that also raises an alert (and which alert).
@@ -363,6 +366,9 @@ async def sweep_once(
     findings: list[SweepFinding] = []
     # Every lease id a listed Job carries, signed or not: such a lease is never "without its Job".
     present = {job.lease_id for job in jobs if job.lease_id is not None}
+    # Lease ids an UNSIGNED Job carries: the lease is still skipped below (never released while
+    # a Job claims it), but never silently -- `unsigned_job_claims_lease` alerts it.
+    unsigned = {job.lease_id for job in jobs if job.lease_id is not None and not job.signed}
     for job in jobs:
         if not job.signed or job.lease_id is None or job.lease_record_id is None:
             findings.append(SweepFinding(job.lease_id, "unowned"))
@@ -400,6 +406,8 @@ async def sweep_once(
             return await blocked("lease_store_unavailable", tuple(findings))
         _record_id, resource, _state, digest = fields
         lease_id = str(resource)
+        if unsigned.issuperset((lease_id,)):
+            await alert("unsigned_job_claims_lease", lease_id)
         if present.issuperset((lease_id,)):
             continue  # its Job is listed: judged above
         if digest is None:
@@ -602,9 +610,13 @@ def _cleanup_authority(leases: SweepLeases, lease_id: str, record_id: str, live:
     if newest is None:
         return "unknown"
     row_record, resource, state, digest = newest
-    if (row_record, resource) != (record_id, lease_id):
+    if (resource,) != (lease_id,):
+        return "unknown"  # the store answered for another Job: never authority
+    if (row_record,) != (record_id,) and (state,) != ("released",):
         # A newer lease holds the Job (a holder replayed onto it): the signed one is history.
         return "lease_superseded"
+    # The signed lease is the newest, or every lease of this Job is released (a re-adoption that
+    # lost the race to a release gave its new lease back, FTF-0809-P2a): judged by the newest.
     if digest is None:
         return "scope_unverified"
     if (digest,) != (live,):
@@ -647,7 +659,10 @@ class ClusterSweepResult:
     # Active leases of a visited organization whose scope matches no live scope of any configured
     # cluster: reported and alerted (reconciliation required), never cleared here.
     unknown_scope_leases: tuple[str, ...]
-    # Leases absent on this pass per scope digest: the next pass's memory.
+    # Namespaces whose organization label names an organization the deployment did not bind to
+    # that kube context: never passed to that organization's stores (Control-plane ruling).
+    unbound_org_scopes: int = 0
+    # Leases absent on this pass per (organization, scope digest): the next pass's memory.
     absent: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     @property
@@ -656,6 +671,7 @@ class ClusterSweepResult:
             bool(self.blocked_clusters)
             or bool(self.alerts)
             or bool(self.unknown_scope_leases)
+            or bool(self.unbound_org_scopes)
             or any(s.result.needs_attention for s in self.scopes)
         )
 
@@ -668,11 +684,16 @@ class ClusterSweepResult:
             "alerts": list(self.alerts),
             "alerts_undelivered": self.alerts_undelivered,
             "unknown_scope_leases": list(self.unknown_scope_leases),
+            "unbound_org_scopes": self.unbound_org_scopes,
         }
 
 
 class ClusterTarget(Protocol):
-    """One configured cluster: its scopes, and a provider bound to one scope of it."""
+    """One configured cluster: the organizations the deployment bound to it, its scopes, and a
+    provider bound to one scope of it."""
+
+    @property
+    def organizations(self) -> frozenset[str]: ...
 
     def discover(self) -> object: ...
 
@@ -697,8 +718,14 @@ async def sweep_clusters(
 ) -> ClusterSweepResult:
     """One pass over every configured cluster. Each cluster's scopes come from its own live
     namespaces (organization AND project binding labels); each scope gets `sweep_once` with that
-    organization's tenant-scoped lease store and reconciliation store. No organization is named
-    by a human, and no database row is read across organizations."""
+    organization's tenant-scoped lease store and reconciliation store. No database row is read
+    across organizations.
+
+    A cluster's labels and kube-system UID are customer-controlled data, not an authenticator: a
+    scope is visited only when the deployment bound its organization to that cluster's context
+    (`organizations`). A context bound to none is BLOCKED (`context_not_bound`); a namespace
+    naming an organization not bound to its context is counted and alerted
+    (`scope_org_not_bound`) and nothing of that organization is read, cleared or released."""
     raised: list[str] = []
     undelivered = 0
 
@@ -729,7 +756,13 @@ async def sweep_clusters(
     live_scopes: set[tuple[str, str]] = set()
     stores: dict[str, SweepLeases | None] = {}
     absent: dict[str, frozenset[str]] = {}
+    unbound_scopes = 0
     for index, cluster in enumerate(clusters):
+        allowed = getattr(cluster, "organizations", None)
+        if not isinstance(allowed, frozenset) or not allowed:
+            blocked += 1
+            await alert("context_not_bound")
+            continue
         try:
             found = await asyncio.to_thread(cluster.discover)
         except Exception:  # noqa: BLE001 -- an undiscoverable cluster is never "no scopes"
@@ -749,6 +782,10 @@ async def sweep_clusters(
         for binding in found.bindings:  # type: ignore[union-attr]
             digest = found.scope_digest(binding)  # type: ignore[union-attr]
             org = binding.organization_id
+            if not allowed.issuperset((org,)):
+                unbound_scopes += 1
+                await alert("scope_org_not_bound")
+                continue
             live_scopes.add((org, digest))
             if stores.get(org, _UNSET) is _UNSET:
                 try:
@@ -772,10 +809,10 @@ async def sweep_clusters(
                 sleep=sleep,
                 monotonic=monotonic,
                 on_event=on_event,
-                previously_absent=memory.get(digest, frozenset()),
+                previously_absent=memory.get(_memory_key(org, digest), frozenset()),
                 now=now,
             )
-            absent[digest] = result.absent_leases
+            absent[_memory_key(org, digest)] = result.absent_leases
             outcomes.append(ScopeOutcome(index, org, binding.project_id, digest, result))
     unknown: list[str] = []
     if not blocked:
@@ -806,8 +843,15 @@ async def sweep_clusters(
         alerts=tuple(raised),
         alerts_undelivered=undelivered,
         unknown_scope_leases=tuple(unknown),
+        unbound_org_scopes=unbound_scopes,
         absent=absent,
     )
+
+
+def _memory_key(org: str, digest: str) -> str:
+    """The two-pass memory of one scope of one organization: another organization's scope with
+    the same digest (a hostile cluster reporting this one's identity) never shares it."""
+    return f"{org}\n{digest}"
 
 
 def _is_discovery(value: object) -> bool:
