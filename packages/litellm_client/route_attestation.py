@@ -61,6 +61,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from time import monotonic
 
+from packages.litellm_client.gateway_transport import gateway_fetch
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretAccessDeniedError,
@@ -70,7 +71,7 @@ from packages.litellm_client.secret_manager_integration import (
     SecretRefFormatError,
     resolve_secret_ref,
 )
-from packages.security.outbound_guard import OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import OutboundGuardError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 __all__ = [
@@ -322,7 +323,7 @@ def attest_route(
 
     started = monotonic()
     try:
-        response = guarded_fetch(
+        response = gateway_fetch(
             f"{base_url.rstrip('/')}{_CHAT_COMPLETIONS_PATH}",
             policy,
             method="POST",

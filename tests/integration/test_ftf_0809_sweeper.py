@@ -10,8 +10,9 @@ admitted namespace, Postgres (migrated to head as the owner, used by the worker 
 and the OpenBao dev server holding the job identity key are FTF-0804's integration helpers
 (tests/integration/test_ftf_0804_byoc_kubernetes.py, imported).
 
-The sweep is cluster-level (Control-plane ruling, option C): only `--context` is given; the scopes
-are the cluster's namespaces bound by the organization and project labels.
+The sweep is cluster-level (Control-plane ruling, option C): `--context` and its `--bind` (the
+organizations the deployment lets that context serve) are given; the scopes are the cluster's
+namespaces bound by the organization and project labels whose organization is bound to it.
 
   in-use       a running Job whose lease is active: the sweep leaves it, exit 0
   foreign      a namespace labelled with ANOTHER organization holding a copy of this
@@ -31,6 +32,9 @@ are the cluster's namespaces bound by the organization and project labels.
                the finalizer is lifted the next pass works the record to CLEARED
   stale        an hour-old active lease with no Job: reported, then released on the second pass
   provision-race  a seconds-old lease with no Job yet survives both passes
+  hostile      a second context (same kube-system UID, ORG's labelled namespace, no Job) bound
+               only to OTHER_ORG: ORG's hour-old lease survives two passes, no record, alerted
+               scope_org_not_bound; bound to ORG too (the check removed) the lease is released
   rls          the two new read-only listings as `sovra_app`: another organization sees nothing
 
 Requires Docker, kind, kubectl and an OpenBao binary on PATH (CI job byoc-kubernetes-integration).
@@ -87,17 +91,25 @@ def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
 
 
 def sweep(
-    case: str, *extra: str, context: str = "", env: dict[str, str] | None = None
+    case: str,
+    *extra: str,
+    context: str = "",
+    env: dict[str, str] | None = None,
+    binds: dict[str, str] | None = None,
 ) -> tuple[int, list[dict], list[dict]]:
-    """One `byoc-kubernetes sweep` run: (exit code, stdout JSON lines, stderr JSON events)."""
+    """One `byoc-kubernetes sweep` run: (exit code, stdout JSON lines, stderr JSON events).
+    `binds` (context -> organization ids) replaces the default: the one context bound to both
+    test organizations."""
+    if binds is None:
+        binds = {context or f"kind-{CLUSTER}": f"{ORG},{OTHER_ORG}"}
+    flags = [a for c, orgs in binds.items() for a in ("--context", c, "--bind", f"{c}={orgs}")]
     argv = [
         sys.executable,
         "-m",
         "workers.training",
         "byoc-kubernetes",
         "sweep",
-        "--context",
-        context or f"kind-{CLUSTER}",
+        *flags,
         *extra,
     ]
     print("+", " ".join(argv), flush=True)
@@ -512,7 +524,76 @@ def run_rulings(owner: Any, allowed: str, denied: str, live: str) -> None:
         and lease_state(owner, young_record) == "active",
         lines,
     )
+    hostile_context(owner, allowed, denied)
     store_rls(live)
+
+
+def hostile_context(owner: Any, allowed: str, denied: str) -> None:
+    """The certifier's attack (Control-plane ruling on P2a): a second kube context that reports
+    the SAME kube-system UID and a namespace labelled with ORG -- here literally the same cluster
+    under another context name, the strongest form of "claims the first one's UID" -- bound by
+    the deployment only to OTHER_ORG. ORG's hour-old lease has no Job in that view. The pass
+    through the hostile context must not release it or write any record; bound to ORG as well
+    (the check removed), the same pass releases it."""
+    sleeper = ["sh", "-c", "sleep 600"]
+    rc, sub = b4.submit("0809-hostile", allowed, denied, "holder-0809-hostile", sleeper)
+    lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    k("-n", NS, "delete", "job", str(sub.get("job_name")), "--cascade=foreground", "--wait=true")
+    deadline = time.monotonic() + 180
+    while b4.jobs_for(lease) and time.monotonic() < deadline:
+        time.sleep(3)
+    owner_rewrite(owner, record, "acquired_at = now() - interval '1 hour'")
+    hostile = "sovra-hostile"
+    subprocess.run(
+        [
+            "kubectl",
+            "config",
+            "set-context",
+            hostile,
+            f"--cluster=kind-{CLUSTER}",
+            f"--user=kind-{CLUSTER}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    rc, lines, events = sweep(
+        "hostile", "--passes", "2", "--every", "10", binds={hostile: OTHER_ORG}
+    )
+    check(
+        "hostile",
+        "a context bound only to another organization, reporting this cluster's UID and ORG's "
+        "namespace: ORG's lease stays active over two passes, no record is written, every pass "
+        "counts and alerts scope_org_not_bound, exit 3",
+        rc == 3
+        and lease_state(owner, record) == "active"
+        and record_for(owner, lease) is None
+        and [line.get("unbound_org_scopes") for line in lines[:2]] == [1, 1]
+        and alerts(events).count("scope_org_not_bound") == 2
+        and not [s for line in lines[:2] for s in line.get("scopes", [])],
+        {"lines": lines, "events": events},
+    )
+    rc, lines, events = sweep(
+        "hostile-unchecked",
+        "--passes",
+        "2",
+        "--every",
+        "10",
+        binds={hostile: f"{OTHER_ORG},{ORG}"},
+    )
+    check(
+        "hostile-unchecked",
+        "positive control: the same context bound to ORG releases the lease (the attack is "
+        "real; the binding is what stops it)",
+        class_of(lines, lease, 1) == ["stale_lease_cleared"]
+        and lease_state(owner, record) == "released",
+        lines,
+    )
+    rc, lines, events = sweep("unbound-context", binds={hostile: ""})
+    check(
+        "unbound-context",
+        "a context with an empty binding is a usage error (exit 2), nothing swept",
+        rc == 2 and not lines,
+    )
 
 
 def store_rls(live: str) -> None:

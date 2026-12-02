@@ -416,9 +416,15 @@ def _parser() -> argparse.ArgumentParser:
     byoc_sweep = byoc_ops.add_parser(
         "sweep",
         help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope) "
-        "in every bound namespace of the configured clusters",
+        "in every namespace of the configured clusters whose organization is bound to its "
+        "context. A stale lease (active, no Job) is released only when absent on two "
+        "consecutive passes of one run: run long-lived (--passes N --every SECONDS); with "
+        "--passes 1 stale leases are report-only",
     )
     byoc_sweep.add_argument("--context", action="append", default=None, metavar="KUBE_CONTEXT")
+    byoc_sweep.add_argument(
+        "--bind", action="append", default=None, metavar="KUBE_CONTEXT=ORG_ID[,ORG_ID]"
+    )
     byoc_sweep.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
     byoc_sweep.add_argument("--every", type=float, default=sweeper.DEFAULT_EVERY_SECONDS)
     byoc_sweep.add_argument("--passes", type=int, default=1)
@@ -1235,6 +1241,8 @@ class _SweepRun:
         return {
             "status": "SWEEP_RUN",
             "passes": len(self.passes),
+            # A stale lease is released only when absent on two consecutive passes of one run.
+            "stale_leases": "report_only" if len(self.passes) < 2 else "cleared_when_absent_twice",
             "passes_needing_attention": sum(p.needs_attention for p in self.passes),
             "last": self.passes[-1].to_dict(),
         }
@@ -1261,6 +1269,7 @@ def _sweep_events(
 
 
 SWEEP_CONTEXTS_ENV = "SOVRA_SWEEP_CONTEXTS"
+SWEEP_BINDINGS_ENV = "SOVRA_SWEEP_BINDINGS"
 _KUBE_CONTEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/-]{0,252}")
 
 
@@ -1268,9 +1277,13 @@ class _SweepCluster:
     """One configured kube context as the sweeper's `ClusterTarget`: its scopes come from the
     live cluster; each scope gets a provider bound to that organization, project and namespace."""
 
-    def __init__(self, context: str, identity_key: bytes | None) -> None:
+    def __init__(
+        self, context: str, identity_key: bytes | None, organizations: frozenset[str]
+    ) -> None:
         self._context = context
         self._identity_key = identity_key
+        # The organizations the deployment bound to this context (empty: BLOCKED, alerted).
+        self.organizations = organizations
 
     def discover(self) -> object:
         return discover_sweep_scopes(KUBECTL_FACTORY(self._context))
@@ -1302,6 +1315,32 @@ def _sweep_contexts(args: argparse.Namespace, environ: Mapping[str, str]) -> tup
     return tuple(given)
 
 
+def _sweep_bindings(
+    args: argparse.Namespace, environ: Mapping[str, str], contexts: tuple[str, ...]
+) -> dict[str, frozenset[str]]:
+    """Which organizations each kube context may serve: `--bind CONTEXT=ORG[,ORG...]`
+    (repeatable) or SOVRA_SWEEP_BINDINGS (the same entries, `;`-separated), in the deployment
+    configuration that lists the contexts. A cluster's own labels never bind an organization to
+    it. A context left unbound is not an error here: its pass is BLOCKED with an alert."""
+    given = list(args.bind or [])
+    if not given:
+        given = [p.strip() for p in environ.get(SWEEP_BINDINGS_ENV, "").split(";") if p.strip()]
+    out: dict[str, frozenset[str]] = {}
+    for entry in given:
+        context, sep, orgs = entry.partition("=")
+        if not sep or contexts.count(context) != 1:
+            raise ValueError("a binding names no configured kube context")
+        if context in out:
+            raise ValueError("a kube context is bound twice")
+        ids = [part.strip() for part in orgs.split(",")]
+        for org in ids:
+            _canonical_uuid(org)
+        if len(set(ids)) != len(ids):
+            raise ValueError("an organization is bound twice to one kube context")
+        out[context] = frozenset(ids)
+    return out
+
+
 # The pause between passes; the task test swaps it for a recorder.
 SWEEP_SLEEP: Callable[[float], Any] = asyncio.sleep
 
@@ -1320,11 +1359,14 @@ def _byoc_sweep(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         if isinstance(attempts, bool) or not 1 <= attempts <= vt.DEFAULT_MAX_ATTEMPTS:
             raise ValueError(f"--max-attempts must be 1-{vt.DEFAULT_MAX_ATTEMPTS}")
         contexts = _sweep_contexts(args, environ)
+        bindings = _sweep_bindings(args, environ, contexts)
     except (ValueError, TypeError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     key = BYOC_IDENTITY_KEY(environ) if contexts else None
-    clusters = tuple(_SweepCluster(context, key) for context in contexts)
+    clusters = tuple(
+        _SweepCluster(context, key, bindings.get(context, frozenset())) for context in contexts
+    )
 
     def leases_for(org: str) -> sweeper.SweepLeases | None:
         # A store that cannot be built (no or a malformed database URL) is none: alerted.

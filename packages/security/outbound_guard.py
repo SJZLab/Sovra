@@ -27,8 +27,9 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, IncompleteRead
 from urllib.parse import urljoin
 
 from packages.security.url_policy import (
@@ -42,6 +43,8 @@ from packages.security.url_policy import (
 
 __all__ = [
     "OutboundGuardError",
+    "ResponseTooLargeError",
+    "StreamCutError",
     "GuardedResponse",
     "GuardedStreamResponse",
     "resolve_and_validate",
@@ -57,6 +60,51 @@ class OutboundGuardError(Exception):
     denial. `OutboundPolicyError` (from `url_policy`) is let propagate
     unwrapped for policy denials, so callers can tell "not authorized"
     apart from "authorized but unreachable" without string matching."""
+
+
+class StreamCutError(OutboundGuardError, ConnectionError):
+    """A streamed response that ended, or failed mid-read, while its declared bytes were
+    still owed (FTF-H027-P4c): a failed fetch, never a complete stream. Also a
+    `ConnectionError`, so a caller that classifies a mid-stream socket failure (an `OSError`)
+    still classifies it instead of letting it escape."""
+
+
+class ResponseTooLargeError(OutboundGuardError):
+    """The response body exceeded the caller's `max_bytes` (FTF-H027-P4c). Raised after
+    reading at most `max_bytes + 1` bytes, so an oversized or endless body never fills
+    memory. A subclass of `OutboundGuardError`, so existing handlers still see a failed
+    fetch; a caller that knows the expected size catches it first and names the
+    mismatch instead of reporting an unreachable endpoint."""
+
+
+def check_max_bytes(max_bytes: object) -> None:
+    """`max_bytes` is None or a non-negative int. Checked before any socket opens."""
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("max_bytes must be a non-negative int")
+
+
+def read_capped(
+    read: Callable[..., bytes],
+    max_bytes: int | None,
+    owed: Callable[[], int | None] | None = None,
+) -> bytes:
+    """`read()` the whole body, or at most `max_bytes + 1` bytes and refuse a body that
+    is larger. `owed` reports the bytes the response still owes of its declared length:
+    a capped read that comes back short while bytes are owed is a connection cut off
+    mid-body (`OutboundGuardError`), never a complete body (http.client's `read(amt)`
+    returns the short read quietly). The error is http.client's own `IncompleteRead`,
+    exactly what an uncapped `read()` raises for the same cut, so a caller sees one
+    behaviour whatever `max_bytes` it passed."""
+    check_max_bytes(max_bytes)
+    if max_bytes is None:
+        return bytes(read())
+    data = bytes(read(max_bytes + 1))
+    if len(data) > max_bytes:
+        raise ResponseTooLargeError("response body exceeds the caller's size limit")
+    remaining = owed() if owed is not None else None
+    if remaining:
+        raise IncompleteRead(data, remaining)
+    return data
 
 
 @dataclass(frozen=True)
@@ -377,6 +425,7 @@ def guarded_fetch(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    max_bytes: int | None = None,
     _redirect_count: int = 0,
 ) -> GuardedResponse:
     """Validates `url` against `policy`, resolves and validates its real
@@ -384,8 +433,10 @@ def guarded_fetch(
     issues `method`. A 3xx response is returned as-is unless
     `policy.allow_redirects` -- in which case the redirect target is
     revalidated and redialed from scratch (never trusted from the
-    original connection), bounded by `policy.max_redirects`.
+    original connection), bounded by `policy.max_redirects`. With `max_bytes`, at most
+    that many body bytes are accepted (`ResponseTooLargeError` otherwise).
     """
+    check_max_bytes(max_bytes)
     conn, path, hostname = _prepare_pinned_connection(url, policy, timeout)
     request_headers = dict(headers or {})
     request_headers.setdefault("Connection", "close")
@@ -396,7 +447,7 @@ def guarded_fetch(
         status = response.status
         response_headers = dict(response.getheaders())
         location = response.getheader("Location")
-        raw_body = response.read()
+        raw_body = read_capped(response.read, max_bytes, lambda: response.length)
     except OSError as exc:
         raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
     finally:
@@ -420,6 +471,7 @@ def guarded_fetch(
             headers=headers,
             body=body,
             timeout=timeout,
+            max_bytes=max_bytes,
             _redirect_count=_redirect_count + 1,
         )
 
