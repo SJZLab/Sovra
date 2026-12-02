@@ -1213,6 +1213,12 @@ def part_e() -> None:
             "the cases still ran their tool call and passed",
             h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "pass"),
         )
+        clean = {"reason": "unattributed", "during_run": 0, "after_run": 0, "after_run_tools": []}
+        check(
+            "RUNNER",
+            "A5: every recorded trace states the refused calls outside any case (none here)",
+            all(h.trace(c).get("refused_outside_cases") == clean for c in ("c-01", "c-02", "c-03")),
+        )
         result, h, built = run(
             p2.request(expected_source_fingerprint=model_fp), build_model_turn_adapter
         )
@@ -1224,6 +1230,41 @@ def part_e() -> None:
             and [t for _, t in turns] == ["model_route_not_admitted"] * 3
             and len(log.read_text().splitlines()) == 3,
         )
+
+    # A5: a call that reaches the backend after the run ended (a thread that existed before it)
+    # is refused; the recorded artifact states its count, reason and tool -- never silently
+    real_write = jr._write_artifacts
+    late: list[str] = []
+
+    def write_after_late_call(*args: Any) -> Any:
+        try:
+            args[4]._inner.tool_environment.dispatch("late_tool", arguments={})
+        except jr.ToolCallRefused as exc:
+            late.append(str(exc))
+        return real_write(*args)
+
+    jr._write_artifacts = write_after_late_call
+    try:
+        result, h, built = run(
+            p2.request(expected_source_fingerprint=model_fp), build_model_turn_adapter
+        )
+    finally:
+        jr._write_artifacts = real_write
+    stated = {
+        "reason": "unattributed",
+        "during_run": 0,
+        "after_run": 1,
+        "after_run_tools": ["late_tool"],
+    }
+    check(
+        "RUNNER",
+        f"A5: a call after the run is refused and every case's recorded trace states it ({result.status}, {late})",
+        result.status == "recorded"
+        and late == ["unattributed"]
+        and all(
+            h.trace(c).get("refused_outside_cases") == stated for c in ("c-01", "c-02", "c-03")
+        ),
+    )
 
 
 def build_model_turn_adapter() -> Any:

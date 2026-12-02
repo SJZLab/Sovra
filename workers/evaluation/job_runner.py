@@ -751,8 +751,22 @@ class LimitedRuntimeAdapter:
 
     # -- what the run leaves for its artifacts --------------------------------------------------
 
-    def case_documents(self, case_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """(raw output, step trace) of a case that reached `invoke`; None for one that did not."""
+    def refused_outside_cases(self) -> dict[str, Any]:
+        """Real tool calls no case made, all refused before the backend ran (`unattributed`):
+        during the run (any one blocks the run) and after it ended, up to now."""
+        after_run = list(self.after_run_calls)
+        return {
+            "reason": "unattributed",
+            "during_run": self.unattributed_calls,
+            "after_run": len(after_run),
+            "after_run_tools": after_run,
+        }
+
+    def case_documents(
+        self, case_key: str, *, refused_outside_cases: Mapping[str, Any] | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(raw output, step trace) of a case that reached `invoke`; None for one that did not.
+        The trace carries the run's refused calls outside any case (one snapshot per run)."""
         trace = self._traces.get(case_key)
         if trace is None or trace.started is None:
             return None
@@ -790,6 +804,11 @@ class LimitedRuntimeAdapter:
             "declared": {"tool": trace.declared_tool, "arguments": trace.declared_arguments},
             "steps": steps,
             "observed_tool_calls": trace.observed,
+            "refused_outside_cases": dict(
+                self.refused_outside_cases()
+                if refused_outside_cases is None
+                else refused_outside_cases
+            ),
             "elapsed_ms": trace.elapsed_ms,
             "model_turns": dict(_MODEL_TURNS_BLOCKED),
             "token_usage": None,
@@ -852,8 +871,10 @@ def _write_artifacts(
     run_key = artifact_run_key(request.project_id, f"{bridge.run_id}\0{bridge.log_sha256}")
     case_ids = {case.case_key: case.case_id for case in case_set.cases}
     written: dict[str, dict[str, ArtifactReference]] = {}
+    # one snapshot for the whole run, so every case's trace states the same counts (A5)
+    outside = limited.refused_outside_cases()
     for record in bridge.cases:
-        documents = limited.case_documents(record.case_key)
+        documents = limited.case_documents(record.case_key, refused_outside_cases=outside)
         if documents is None:
             continue  # never reached the runtime: no output, no trace (the store refuses one)
         case_id = uuid.UUID(case_ids[record.case_key])
