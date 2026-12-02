@@ -14137,16 +14137,28 @@ FTF-H011:
   proving_symbol: DatasetMappingWizard
   proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Concrete S3, PostgreSQL and REST/trace source ingestion
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C, FTF-0501,
-    FTF-H006, FTF-H011
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C,
+    FTF-0501, FTF-H006, FTF-H011. Built in three slices on one shared contract
+    (apps/api/app/datasets/source_ingestion.py: resumable watermark of position plus byte skip,
+    fixed multipart parts, a commit after every part): P1 S3-compatible (PR #1165, merged; pinned
+    versionId/ETag manifest, If-Match range reads), P2 PostgreSQL (PR #1194; read-only, generated
+    parameterized keyset SELECT, a source-computed fingerprint checked against the stored extract),
+    P3 REST JSON and agent traces (bounded cursor pages, 429 backoff, the source's declared
+    snapshot id pinned on every page, approved fields only for traces). Each ingestion becomes a
+    Dataset version through the FTF-0501 path; the routes are build_dataset_source_ingestion_router
+    in apps/api/app/main.py. Interrupt/resume without omission or duplication and drift refusal are
+    proven per connector on real services (SeaweedFS, PostgreSQL 16, a real HTTP API). Scenario Q09
+    and the exact-revision release evidence belong to the release gate. Not self-certified (Law 4):
+    PROVISIONAL / L1-PROVEN until the Control plane's L2 certification.
+  proof_state: L1-PROVEN
+  proving_symbol: build_dataset_source_ingestion_router
+  proving_test: tests/tasks/test_ftf_h012_p1.py, tests/tasks/test_ftf_h012_p2.py, tests/tasks/test_ftf_h012_p3.py, tests/integration/test_ftf_h012_p1_s3_ingestion.py, tests/integration/test_ftf_h012_p2_postgres_ingestion.py, tests/integration/test_ftf_h012_p3_rest_ingestion.py
 FTF-H013:
   certification_state: NONE
   criticality: MUST

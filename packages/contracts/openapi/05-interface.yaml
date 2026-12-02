@@ -65,8 +65,10 @@ info:
     path). Only shipped connectors are offered: `s3`/`minio`, and `database` (PostgreSQL, FTF-H012-P2:
     a read-only, column-allowlisted keyset extract of one table or view, checked against the row
     count, size and fingerprint pinned at create, so a source that changed while it was read is
-    `source_changed`); any other source type is 409 `connector_not_available` and an `upload`
-    connection is 409 `not_an_ingestion_source`. Responses carry identifiers, digests, counts,
+    `source_changed`), and `api` / `agent_traces` / `production_conversations` (REST JSON,
+    FTF-H012-P3: bounded cursor pages with 429 backoff, the source's declared snapshot id pinned on
+    every page, a trace export carries only its approved fields); any other source type is 409
+    `connector_not_available` and an `upload` connection is 409 `not_an_ingestion_source`. Responses carry identifiers, digests, counts,
     stable codes and times; never a bucket, a prefix, a source key, an endpoint, a host, a
     database, a table, a storage key or a credential.
 paths:
