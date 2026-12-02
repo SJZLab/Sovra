@@ -24,6 +24,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c1.py
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import subprocess
@@ -100,6 +101,12 @@ def _server() -> tuple[int, _State]:
             self.send_response(200)
             if state.mode == "badlen":
                 self.send_header("Content-Length", "64x")
+            elif state.mode == "truncate":
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(BODY[:50])
+                self.close_connection = True
+                return
             else:
                 self.send_header("Content-Length", str(len(BODY)))
             self.end_headers()
@@ -302,6 +309,88 @@ def test_max_bytes() -> None:
         )
         whole = guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry")
         check("FTF-H027-P4C1-M", "boundary path: no limit reads the whole body", whole.body == BODY)
+
+
+def test_truncation_with_max_bytes() -> None:
+    """Review B1: a body cut off mid-way is a transport failure on every read path,
+    whatever max_bytes the caller passed -- never a complete body, never "too large"."""
+    STATE.mode = "truncate"
+    try:
+        for limit in (None, 100, 1000):
+            exc = _err(lambda m=limit: guarded_fetch(URL, LOOPBACK, max_bytes=m))
+            check(
+                "FTF-H027-P4C1-T",
+                f"plain path, max_bytes={limit}: a cut-off body is http.client's own "
+                "IncompleteRead, the same with or without a limit (FTF-0303's contract)",
+                type(exc) is http.client.IncompleteRead,
+            )
+        with _ProcessBoundary(_boundary(registry=[_ep(PORT)])):
+            for limit in (None, 100, 1000):
+                exc = _err(
+                    lambda m=limit: guarded_fetch_in_boundary(
+                        URL, LOOPBACK, surface="registry", max_bytes=m
+                    )
+                )
+                check(
+                    "FTF-H027-P4C1-T",
+                    f"boundary path, max_bytes={limit}: a cut-off body is OutboundGuardError",
+                    type(exc) is OutboundGuardError,
+                )
+        connection = s3_resolver.PrivateS3ConnectionConfig(
+            endpoint=S3Endpoint("http", "127.0.0.1", PORT),
+            credentials=t6.CONNECTION.credentials,
+            expected_bucket=t6.BUCKET,
+            tenant_key_prefix=t6.CONNECTION.tenant_key_prefix,
+        )
+        uri = f"s3://{t6.BUCKET}/{t6.PREFIX}model.safetensors"
+        with _ProcessBoundary(_boundary(registry=[_ep(PORT)], training=[_ep(PORT)])):
+            exc = _err(
+                lambda: s3_resolver.resolve_private_s3_object(
+                    uri,
+                    "v1",
+                    connection=connection,
+                    expected_size_bytes=100,
+                    policy=LOOPBACK,
+                )
+            )
+            check(
+                "FTF-H027-P4C1-T",
+                "through the boundary, the resolver reports a cut-off object as unreachable, "
+                "never a size mismatch",
+                type(exc) is s3_resolver.PrivateS3ResolutionError,
+            )
+            exc = _err(
+                lambda: bal._fetch_object(
+                    uri,
+                    "v1",
+                    connection=connection,
+                    expected_size=100,
+                    policy=LOOPBACK,
+                    fetch=bal._fetch_in_boundary,
+                    missing_code="artifact_file_missing",
+                )
+            )
+        check(
+            "FTF-H027-P4C1-T",
+            "base artifact loading: a cut-off file is blocked/object_store_unavailable, "
+            "never artifact_file_size_mismatch",
+            isinstance(exc, bal.BaseArtifactLoadError)
+            and exc.code == "object_store_unavailable"
+            and exc.state == bal.STATE_BLOCKED,
+        )
+    finally:
+        STATE.mode = "ok"
+    before = STATE.requests
+    plain = _err(lambda: guarded_fetch(URL, LOOPBACK, max_bytes=-1))
+    with _ProcessBoundary(_boundary(registry=[_ep(PORT)])):
+        inside = _err(
+            lambda: guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry", max_bytes=-1)
+        )
+    check(
+        "FTF-H027-P4C1-T",
+        "an invalid max_bytes is refused before any request, on both paths",
+        type(plain) is ValueError and type(inside) is ValueError and STATE.requests == before,
+    )
 
 
 def test_caller_allowlist() -> None:
@@ -510,7 +599,7 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "guard",
         "the plain path ignores max_bytes",
-        r"        raw_body = read_capped\(response\.read, max_bytes\)",
+        r"        raw_body = read_capped\(response\.read, max_bytes, lambda: response\.length\)",
         "        raw_body = response.read()",
     ),
     (
@@ -522,8 +611,38 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "guard",
         "an invalid max_bytes accepted",
-        r"    if type\(max_bytes\) is not int or max_bytes < 0:\n",
+        r"    if max_bytes is not None and \(type\(max_bytes\) is not int or max_bytes < 0\):\n",
         "    if False:\n",
+    ),
+    (
+        "guard",
+        "a cut-off capped body passes as complete (plain path)",
+        r"    if remaining:\n",
+        "    if False:\n",
+    ),
+    (
+        "guard",
+        "the plain path never asks how many bytes are owed",
+        r"read_capped\(response\.read, max_bytes, lambda: response\.length\)",
+        "read_capped(response.read, max_bytes)",
+    ),
+    (
+        "guard",
+        "max_bytes checked only after the request",
+        r"    check_max_bytes\(max_bytes\)\n    conn, path, hostname",
+        "    conn, path, hostname",
+    ),
+    (
+        "boundary",
+        "a cut-off sized read passes as complete (boundary path)",
+        r" or \(amt is not None and len\(data\) < amt\)",
+        "",
+    ),
+    (
+        "boundary",
+        "the boundary path checks max_bytes only after the request",
+        r"    check_max_bytes\(max_bytes\)\n    boundary = runtime_private_boundary\(\)",
+        "    boundary = runtime_private_boundary()",
     ),
     (
         "boundary",
@@ -635,6 +754,7 @@ def main() -> int:
     pb._RUNTIME.clear()
     test_identity_startup()
     test_max_bytes()
+    test_truncation_with_max_bytes()
     test_caller_allowlist()
     test_resolver_size()
     test_registry_digest_routing()

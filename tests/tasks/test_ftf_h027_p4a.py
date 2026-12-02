@@ -848,8 +848,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "a truncated stream passes as complete",
-        r"        if not data and amt != 0 and \(self\._response\.length or 0\) > 0:\n",
-        "        if False:\n",
+        r"        if \(\n            \(self\._response\.length or 0\) > 0\n",
+        "        if False and (\n            (self._response.length or 0) > 0\n",
     ),
     (
         BOUNDARY_MODULE,

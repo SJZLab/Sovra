@@ -84,6 +84,7 @@ from packages.security.outbound_guard import (
     GuardedResponse,
     OutboundGuardError,
     _build_connection,
+    check_max_bytes,
     guarded_fetch,
     read_capped,
     resolve_and_validate,
@@ -1000,7 +1001,13 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.
-        if not data and amt != 0 and (self._response.length or 0) > 0:
+        # A read that comes back empty, or short of a sized request (FTF-H027-P4c), while
+        # declared bytes are still owed is a cut-off connection, not the end of the data.
+        if (
+            (self._response.length or 0) > 0
+            and amt != 0
+            and (not data or (amt is not None and len(data) < amt))
+        ):
             raise BoundaryTransportError("in-boundary response ended early") from None
         return data
 
@@ -1170,6 +1177,7 @@ def guarded_fetch_in_boundary(
     caller's policy must also admit the address the boundary pinned. A refusal
     maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
     transport failure to `OutboundGuardError`, so callers keep their handling."""
+    check_max_bytes(max_bytes)
     boundary = runtime_private_boundary()
     if boundary is None:
         return guarded_fetch(

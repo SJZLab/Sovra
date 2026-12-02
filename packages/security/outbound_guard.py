@@ -29,7 +29,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, IncompleteRead
 from urllib.parse import urljoin
 
 from packages.security.url_policy import (
@@ -69,16 +69,33 @@ class ResponseTooLargeError(OutboundGuardError):
     mismatch instead of reporting an unreachable endpoint."""
 
 
-def read_capped(read: Callable[..., bytes], max_bytes: int | None) -> bytes:
+def check_max_bytes(max_bytes: object) -> None:
+    """`max_bytes` is None or a non-negative int. Checked before any socket opens."""
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("max_bytes must be a non-negative int")
+
+
+def read_capped(
+    read: Callable[..., bytes],
+    max_bytes: int | None,
+    owed: Callable[[], int | None] | None = None,
+) -> bytes:
     """`read()` the whole body, or at most `max_bytes + 1` bytes and refuse a body that
-    is larger. `max_bytes` must be a non-negative int when given."""
+    is larger. `owed` reports the bytes the response still owes of its declared length:
+    a capped read that comes back short while bytes are owed is a connection cut off
+    mid-body (`OutboundGuardError`), never a complete body (http.client's `read(amt)`
+    returns the short read quietly). The error is http.client's own `IncompleteRead`,
+    exactly what an uncapped `read()` raises for the same cut, so a caller sees one
+    behaviour whatever `max_bytes` it passed."""
+    check_max_bytes(max_bytes)
     if max_bytes is None:
         return bytes(read())
-    if type(max_bytes) is not int or max_bytes < 0:
-        raise ValueError("max_bytes must be a non-negative int")
     data = bytes(read(max_bytes + 1))
     if len(data) > max_bytes:
         raise ResponseTooLargeError("response body exceeds the caller's size limit")
+    remaining = owed() if owed is not None else None
+    if remaining:
+        raise IncompleteRead(data, remaining)
     return data
 
 
@@ -411,6 +428,7 @@ def guarded_fetch(
     original connection), bounded by `policy.max_redirects`. With `max_bytes`, at most
     that many body bytes are accepted (`ResponseTooLargeError` otherwise).
     """
+    check_max_bytes(max_bytes)
     conn, path, hostname = _prepare_pinned_connection(url, policy, timeout)
     request_headers = dict(headers or {})
     request_headers.setdefault("Connection", "close")
@@ -421,7 +439,7 @@ def guarded_fetch(
         status = response.status
         response_headers = dict(response.getheaders())
         location = response.getheader("Location")
-        raw_body = read_capped(response.read, max_bytes)
+        raw_body = read_capped(response.read, max_bytes, lambda: response.length)
     except OSError as exc:
         raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
     finally:
