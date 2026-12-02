@@ -69,6 +69,10 @@ from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 
 FAILURES: list[str] = []
+# `scripts/mutation_gate.py` edits the real modules in place and re-runs this file once per
+# mutant; the on-disk self-attack faults would race that and only repeat its work, so they
+# step aside there (the FTF-0616-F1 / FTF-0617 precedent).
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 CID = "FTF-0616"
 MODULE_PATH = ROOT / "workers" / "evaluation" / "llm_judge_grader.py"
 
@@ -405,6 +409,35 @@ def test_self_judging_is_refused_before_any_network_call() -> None:
     check("S1", "the refusal is the self-judging one", "self-judging" in message)
     check("S1", "no network call was made for a self-judging attempt", _GATEWAY.request_count == 0)
     check("S1", "no secret was fetched for a self-judging attempt", _SECRET_REQUESTS[0] == 0)
+
+
+def test_self_judging_match_is_exact() -> None:
+    """A candidate id that differs from the judge only by case or whitespace is a different
+    model: the call goes ahead to the gateway, never refused as self-judging
+    (FTF-H027-P4c-A mutation gate)."""
+    if _PORT == 0:
+        return
+    for candidate in ("SAME-MODEL", " same-model"):
+        _reset_gateway()
+        try:
+            _grade(
+                _PORT,
+                judge_model_id="same-model",
+                candidate_model_id=candidate,
+                approved_judge_model_ids=frozenset({"same-model"}),
+                calibration=_calibration(judge_model_id="same-model"),
+            )
+            outcome = "graded"
+        except judge.LlmJudgeNotAuthorizedError as exc:
+            outcome = f"refused: {exc}"
+        except judge.LlmJudgeGraderError as exc:
+            outcome = f"error: {exc}"
+        check(
+            "S1",
+            f"candidate {candidate!r} is not the judge 'same-model': the gateway is called "
+            f"({outcome}, {_GATEWAY.request_count} request(s))",
+            not outcome.startswith("refused") and _GATEWAY.request_count >= 1,
+        )
 
 
 def test_unapproved_judge_model_is_refused_before_any_network_call() -> None:
@@ -2808,10 +2841,36 @@ def test_self_attack_unapproved_model_guard_is_load_bearing() -> None:
     )
 
 
+def test_judge_calls_go_through_the_judge_surface() -> None:
+    """FTF-H027-P4c requalification: the judge's one network call is `_judge_fetch` (the
+    boundary's `judge` surface when one is configured), never the FTF-H006 guard directly."""
+    import ast
+
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    callers = {
+        fn.name: {
+            node.func.id
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.FunctionDef)
+    }
+    check(
+        "FTF-H027-P4c",
+        "grade_llm_judge calls _judge_fetch, and only _judge_fetch calls guarded_fetch",
+        "_judge_fetch" in callers.get("grade_llm_judge", set())
+        and {name for name, calls in callers.items() if "guarded_fetch" in calls}
+        == {"_judge_fetch"},
+    )
+
+
 def main() -> None:
     try:
         for name, fn in sorted(globals().items()):
             if name.startswith("test_") and callable(fn):
+                if UNDER_MUTATION_GATE and name.startswith("test_self_attack_"):
+                    continue
                 try:
                     fn()
                 except Exception as exc:  # noqa: BLE001 - a crash is a failed test, reported by name

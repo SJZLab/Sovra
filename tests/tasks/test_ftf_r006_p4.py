@@ -41,6 +41,7 @@ import ast
 import contextlib
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import uuid
@@ -64,7 +65,8 @@ from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     SecretAccessDeniedError,
     SecretNotFoundError,
 )
-from packages.security.url_policy import ConnectionPolicy  # noqa: E402
+from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 import app.reviews.review_export_routes as routes  # noqa: E402
 import app.reviews.review_export_store as xstore  # noqa: E402
@@ -368,10 +370,26 @@ class FakeSession:
         self.statements: list[str] = []
 
 
+BINDING_ID = uuid.UUID(int=99)
+
+
 def _resolve(
-    row: Any, *, openbao: Any = "cfg", secret: Any = "argilla-owner-key-XYZ", policy: Any = None
+    row: Any,
+    *,
+    openbao: Any = "cfg",
+    secret: Any = "argilla-owner-key-XYZ",
+    policy: Any = None,
+    dns: Any = "ok",
 ):
     seen: dict[str, Any] = {}
+    if row is not None:
+        row = (BINDING_ID, *row)
+
+    def fake_dns(host: str, port: int, pol: Any) -> Any:
+        seen["resolved"] = (host, port, pol)
+        if isinstance(dns, Exception):
+            raise dns
+        return [(2, "10.0.0.5")]
 
     def fake_execute(session, org, statement, params):
         session.statements.append(str(statement))
@@ -384,8 +402,9 @@ def _resolve(
             raise secret
         return secret
 
-    saved = (routes.execute_tenant_scoped, routes.resolve_secret_ref)
+    saved = (routes.execute_tenant_scoped, routes.resolve_secret_ref, routes.resolve_and_validate)
     routes.execute_tenant_scoped, routes.resolve_secret_ref = fake_execute, fake_secret
+    routes.resolve_and_validate = fake_dns
     session = FakeSession(row)
     try:
         api = routes.resolve_owner_api(
@@ -399,7 +418,7 @@ def _resolve(
     except routes.OwnerApiError as exc:
         return None, exc, seen, session
     finally:
-        routes.execute_tenant_scoped, routes.resolve_secret_ref = saved
+        routes.execute_tenant_scoped, routes.resolve_secret_ref, routes.resolve_and_validate = saved
 
 
 def test_d_owner_client() -> None:
@@ -410,6 +429,30 @@ def test_d_owner_client() -> None:
         "D", "a complete internal_service binding gives a client", api is not None and err is None
     )
     check("D", "the secret is the binding's own reference", seen.get("ref") == ref)
+    check(
+        "D",
+        "every address of the endpoint's host is resolved and checked under the same policy",
+        seen.get("resolved", (None,))[:2] == ("argilla.internal", 6900)
+        and seen["resolved"][2].allowed_schemes == frozenset({"https"}),
+    )
+    for label, dns, code in (
+        (
+            "a host resolving to a refused address",
+            OutboundPolicyError("169.254.169.254 is metadata"),
+            "argilla_not_configured",
+        ),
+        ("a host that does not resolve", OutboundGuardError("NXDOMAIN"), "argilla_unavailable"),
+    ):
+        api_x, err_x, seen_x, _sx = _resolve(ok_row, dns=dns)
+        check(
+            "D",
+            f"{label} -> {code} before any secret is read ({err_x and err_x.code})",
+            api_x is None
+            and err_x is not None
+            and err_x.code == code
+            and "ref" not in seen_x
+            and routes.ERROR_STATUS[code] == 503,
+        )
     check(
         "D",
         "the binding is read through the queue's scope, Argilla only",
@@ -701,11 +744,23 @@ def test_g_matrix() -> None:
         "FTF-R006's proving test is this proof",
         entry.get("proving_test") == "tests/tasks/test_ftf_r006_p4.py",
     )
+    # Law 4: the producer never certifies. The matrix is CERTIFIED only by the Control plane's
+    # record, which binds it to a merge commit and says who reviewed; anything else must still
+    # read as not certified. (The first form of this check refused every certification and went
+    # red on main when the independent L2 review certified the task.)
+    certified = entry.get("certification_state") == "CERTIFIED"
+    l2 = entry.get("proof_state") == "L2-CERTIFIED"
+    evidence = str(entry.get("evidence_hash") or "")
     check(
         "G",
-        "PROVISIONAL: never certified by the producer (Law 4)",
-        entry.get("certification_state") != "CERTIFIED"
-        and entry.get("proof_state") != "L2-CERTIFIED",
+        "certified only with merge-commit evidence and an independent-review note (Law 4)",
+        (not certified and not l2)
+        or (
+            certified
+            and l2
+            and re.fullmatch(r"[0-9a-f]{40}", evidence) is not None
+            and "Not self-certified (Law 4)" in str(entry.get("notes") or "")
+        ),
     )
 
 

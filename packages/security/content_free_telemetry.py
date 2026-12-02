@@ -63,6 +63,9 @@ __all__ = [
     "WORKFLOW_STATES",
     "LOG_LEVELS",
     "SPAN_STATUSES",
+    "COMPUTE_PROVIDERS",
+    "RECONCILIATION_ALERT_CODES",
+    "SWEEPER_ALERT_CODES",
     "ContentFreeTelemetryError",
     "InvalidEventError",
     "DisallowedFieldError",
@@ -73,7 +76,46 @@ __all__ = [
     "emit_event",
 ]
 
-EVENT_KINDS: tuple[str, ...] = ("workflow", "log", "span")
+EVENT_KINDS: tuple[str, ...] = (
+    "workflow",
+    "log",
+    "span",
+    "reconciliation_alert",
+    "sweeper_alert",
+)
+
+# FTF-0808-P2: the alert a verified termination raises when a resource could not be shown gone
+# (the resource's pending charge is open by definition). Closed sets only: the provider and
+# FTF-0808's reconciliation codes (no provider text).
+COMPUTE_PROVIDERS: tuple[str, ...] = ("local_nvidia", "byoc_kubernetes")
+RECONCILIATION_ALERT_CODES: tuple[str, ...] = (
+    "attempts_exhausted",
+    "deadline_exceeded",
+    "termination_refused",
+    "termination_blocked",
+    "reconciliation_record_unwritten",
+)
+
+# FTF-0809: the alert the orphan-resource sweeper raises when a pass cannot be completed (lost
+# credentials, an unreadable cluster or store) or when it meets a Factory-signed resource it has
+# no authority to clean. Closed set (workers/training/orphan_resource_sweeper.ALERT_CODES).
+SWEEPER_ALERT_CODES: tuple[str, ...] = (
+    "credentials_lost",
+    "cluster_unreachable",
+    "identity_key_not_configured",
+    "inventory_unreadable",
+    "lease_store_unavailable",
+    "reconciliation_store_unavailable",
+    "lease_record_missing",
+    "cleared_resource_present",
+    "orphan_termination_refused",
+    "lease_scope_unverified",
+    "cluster_contexts_not_configured",
+    "namespace_binding_invalid",
+    "unbound_factory_jobs",
+    "namespace_binding_conflict",
+    "lease_scope_unknown",
+)
 
 WORKFLOW_STATES: tuple[str, ...] = (
     "queued",
@@ -269,11 +311,38 @@ _SPAN_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
     }
 )
 
+_RECONCILIATION_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
+    {
+        "organization_id": _FieldSpec("id", required=True),
+        "project_id": _FieldSpec("id", required=True),
+        "job_id": _FieldSpec("id", required=True),
+        "lease_id": _FieldSpec("id", required=True),
+        "request_id": _FieldSpec("id", required=True),
+        "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
+        "code": _FieldSpec("enum", required=True, enum=RECONCILIATION_ALERT_CODES),
+        "attempts": _FieldSpec("count"),
+    }
+)
+
+_SWEEPER_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
+    {
+        # Absent on a cluster-level alert (lost credentials, an unbound namespace).
+        "organization_id": _FieldSpec("id"),
+        "project_id": _FieldSpec("id"),
+        "request_id": _FieldSpec("id", required=True),
+        "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
+        "code": _FieldSpec("enum", required=True, enum=SWEEPER_ALERT_CODES),
+        "lease_id": _FieldSpec("id"),
+    }
+)
+
 EVENT_SCHEMAS: Mapping[str, Mapping[str, _FieldSpec]] = MappingProxyType(
     {
         "workflow": _WORKFLOW_SCHEMA,
         "log": _LOG_SCHEMA,
         "span": _SPAN_SCHEMA,
+        "reconciliation_alert": _RECONCILIATION_ALERT_SCHEMA,
+        "sweeper_alert": _SWEEPER_ALERT_SCHEMA,
     }
 )
 

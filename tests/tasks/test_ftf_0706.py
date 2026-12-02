@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
+from packages.security.url_policy import OutboundPolicyError  # noqa: E402
 from tokenizers import Tokenizer, models, pre_tokenizers  # noqa: E402
 from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_config_schema as tcs  # noqa: E402
@@ -1444,6 +1445,22 @@ def routing_suite() -> None:
     check("routing: job preparation keeps that default", default is bal._fetch_in_boundary)
     default = inspect.signature(bal.verify_base_artifact).parameters["fetch"].default
     check("routing: job-free verification uses the same default", default is bal._fetch_in_boundary)
+
+    # FTF-H027-P4c: a destination the policy or the boundary refuses is a coded failure,
+    # `artifact_location_denied`, never an unreachable store and never a partial job.
+    case = build_case()
+
+    def refusing(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+        raise OutboundPolicyError("destination refused")
+
+    case.store.fetch = refusing  # type: ignore[method-assign]
+    outcome = run(case)
+    check(
+        "routing: a refused destination fails as artifact_location_denied, leaving no job",
+        outcome.error is not None
+        and outcome.error.code == "artifact_location_denied"
+        and not outcome.job_dir_exists_after,
+    )
 
 
 def main() -> None:

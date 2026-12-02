@@ -32,6 +32,15 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
+`compute-cost` is the worker-entry stand-in for either provider's Section 18 `get_cost`
+(FTF-0807-P1; the provider methods come with the ledger slice): it reads the lease's own
+acquisition and release, the FTF-0808 reconciliation record of the same key (termination counts as
+verified only when it is `CLEARED`) and the dated cost profile from the database
+(`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
+committed minimum from `--facts` (an optional JSON file of decimal strings), and prints the typed
+`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. Nothing is written:
+persisting to the cost ledger is a later slice. Exit 0 for a cost, 3 for BLOCKED, 2 for usage.
+
 FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
 database path as the device lease; `apps/api` is put on the path for these commands only):
 
@@ -44,6 +53,10 @@ database path as the device lease; `apps/api` is put on the path for these comma
   frozen manifest). Object store: the `SOVRA_STORAGE_S3_*` variables plus `--artifact-bucket` and
   `--tenant-key-prefix`. Exit 0 when recorded, 3 when refused (`{"status": "REFUSED", "code"}`),
   2 for a usage error.
+- `preflight-calibration` (FTF-0703-P2) validates this machine, verifies the experiment's base
+  artifact, runs one real timed preflight of the stored config on `--device-index` and records the
+  measured tokens per second (`preflight_calibration_recording`). Exit 0 when recorded, 3 for a
+  typed refusal (BLOCKED_EXTERNAL when there is no NVIDIA GPU), 2 for a usage error.
 
 `provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
 Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
@@ -62,23 +75,54 @@ tenant only. `validate` reports the cluster, the namespace and the GPU node pool
 `--gpu-toleration-key` (repeatable, default `nvidia.com/gpu`) names the taint keys a GPU job may
 tolerate. Each prints the typed result as one JSON object and exits 0 when the operation succeeded,
 3 when it was blocked or refused and 2 for a usage error.
+
+`device-lease terminate-verified|reconcile` and `byoc-kubernetes terminate-verified|reconcile` are
+FTF-0808's verified termination (FTF-0808-P2, Section 70.2), driving the real provider through
+`verified_termination.terminate_and_verify` with the durable reconciliation record
+(`reconciliation_binding`, app-role `SOVRA_DATABASE_URL`). A `TERMINATING` record is stored before
+any provider call; `CLEARED` needs the provider's verified termination AND an absent read-back.
+`reconcile --key` re-drives a stored `TERMINATING` / `RECONCILIATION_REQUIRED` record; a `CLEARED`
+key replays with no provider call; an unknown key and another organization's key answer the same
+`reconciliation_record_not_found`. A record written from another scope (provider, cluster context,
+namespace) is `reconciliation_scope_mismatch`. A `RECONCILIATION_REQUIRED` result raises one
+content-free `reconciliation_alert` event on stderr. `--deadline-seconds` may only lower the
+900 s cap (0 or less, or above 900, is a usage error) and `--max-attempts` is 1-5. Exit 0 for
+CLEARED, 3 for RECONCILIATION_REQUIRED or REFUSED, 2 for a usage error.
+
+`device-lease heartbeat|reap-expired` and `byoc-kubernetes heartbeat|reap-expired` are FTF-0802's
+worker heartbeat (`worker_heartbeat`, store `heartbeat_binding`, app-role `SOVRA_DATABASE_URL`).
+`heartbeat` sends ONE signed beat for a stored lease at its stored holder and fencing epoch, under
+the per-lease key derived from the job identity key (`SOVRA_JOB_IDENTITY_KEY_REF`); the BYOC form
+beats only after a verified read-back of the tenant's own Job (a finished, foreign or invisible
+Job is not beaten). The server's interval and expiry come from `SOVRA_HEARTBEAT_INTERVAL_SECONDS`
+and `SOVRA_HEARTBEAT_EXPIRY_SECONDS` (30 s / 90 s; out of bounds is a usage error). Exit 0 for
+ACCEPTED, 3 for a missed beat or a refusal (`LEASE_LOST` means the lease is no longer this
+worker's). `reap-expired` claims every lease of that provider (and, for BYOC, of that project) that
+stopped beating and hands each to the verified termination above; it never releases a lease
+itself. Exit 0 when every claimed lease is CLEARED (or none stopped), 3 otherwise.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
+import re
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, cast
 
-from packages.security.content_free_telemetry import TelemetryEvent
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
+from workers.training import orphan_resource_sweeper as sweeper
+from workers.training import verified_termination as vt
+from workers.training import worker_heartbeat as wh
+from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -87,6 +131,10 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
+    KubernetesJobStatus,
+    StorageDeclaration,
+    SweepBinding,
+    discover_sweep_scopes,
 )
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -157,6 +205,24 @@ def _parser() -> argparse.ArgumentParser:
         record.add_argument(flag, required=True)
     record.add_argument("--work-dir", default=None)
     record.set_defaults(handler=_record_auto_inputs)
+    calibrate = commands.add_parser(
+        "preflight-calibration",
+        help="measure and record a real preflight of one stored experiment on one GPU",
+    )
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--experiment-id",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        calibrate.add_argument(flag, required=True)
+    calibrate.add_argument("--device-index", type=int, required=True)
+    calibrate.add_argument("--min-gpu-vram-gb", type=int, required=True)
+    calibrate.add_argument("--min-free-storage-gb", type=int, required=True)
+    calibrate.add_argument("--work-dir", default=None)
+    calibrate.add_argument("--allow-development-host", action="store_true")
+    calibrate.set_defaults(handler=_preflight_calibration)
     inventory = commands.add_parser(
         "compute-inventory", help="the local_nvidia provider's real GPU inventory"
     )
@@ -184,6 +250,36 @@ def _parser() -> argparse.ArgumentParser:
         op.add_argument("--organization-id", required=True)
         op.add_argument("--lease-id", required=True)
         op.set_defaults(lease_run=run)
+    verified = lease_ops.add_parser(
+        "terminate-verified", help="release a lease, verify it gone, keep a durable record"
+    )
+    verified.add_argument("--organization-id", required=True)
+    verified.add_argument("--project-id", required=True)
+    verified.add_argument("--job-id", required=True)
+    verified.add_argument("--lease-id", required=True)
+    verified.add_argument("--holder-ref", required=True)
+    _verified_limits(verified)
+    verified.set_defaults(lease_run=_lease_terminate_verified)
+    lease_reconcile = lease_ops.add_parser(
+        "reconcile", help="re-drive a stored termination record until it is verified"
+    )
+    lease_reconcile.add_argument("--organization-id", required=True)
+    lease_reconcile.add_argument("--key", required=True)
+    lease_reconcile.add_argument("--holder-ref", required=True)
+    _verified_limits(lease_reconcile)
+    lease_reconcile.set_defaults(lease_run=_lease_reconcile)
+    lease_beat = lease_ops.add_parser("heartbeat", help="send one signed heartbeat for a lease")
+    _beat_args(lease_beat)
+    lease_beat.add_argument("--organization-id", required=True)
+    lease_beat.add_argument("--project-id", required=True)
+    lease_beat.add_argument("--state", required=True, choices=sorted(wh.LAST_STATES))
+    lease_beat.set_defaults(handler=_heartbeat_command, lease_run=_lease_heartbeat)
+    lease_reap = lease_ops.add_parser(
+        "reap-expired", help="terminate (verified) every lease that stopped beating"
+    )
+    lease_reap.add_argument("--organization-id", required=True)
+    _verified_limits(lease_reap)
+    lease_reap.set_defaults(handler=_heartbeat_command, lease_run=_lease_reap)
     lease.set_defaults(handler=_device_lease)
 
     estimate = commands.add_parser(
@@ -197,6 +293,23 @@ def _parser() -> argparse.ArgumentParser:
     estimate.add_argument("--allow-development-host", action="store_true")
     estimate.add_argument("--declared-facts", default=None)
     estimate.set_defaults(handler=_compute_estimate)
+
+    cost = commands.add_parser(
+        "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
+    )
+    cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--job-id",
+        "--lease-id",
+        "--cost-profile-id",
+    ):
+        cost.add_argument(flag, required=True)
+    cost.add_argument("--gpu-count", type=int, default=1)
+    cost.add_argument("--cancelled", action="store_true")
+    cost.add_argument("--facts", default=None)
+    cost.set_defaults(handler=_compute_cost)
 
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
@@ -259,8 +372,57 @@ def _parser() -> argparse.ArgumentParser:
         if byoc_run is _byoc_logs:
             byoc_op.add_argument("--limit-bytes", type=int, default=65536)
         byoc_op.set_defaults(byoc_run=byoc_run)
+    byoc_verified = byoc_ops.add_parser(
+        "terminate-verified", help="delete a job, verify it gone, keep a durable record"
+    )
+    _byoc_scope(byoc_verified)
+    byoc_verified.add_argument("--job-id", required=True)
+    byoc_verified.add_argument("--lease-id", required=True)
+    _verified_limits(byoc_verified)
+    byoc_verified.set_defaults(byoc_run=_byoc_terminate_verified)
+    byoc_reconcile = byoc_ops.add_parser(
+        "reconcile", help="re-drive a stored termination record until it is verified"
+    )
+    _byoc_scope(byoc_reconcile)
+    byoc_reconcile.add_argument("--key", required=True)
+    _verified_limits(byoc_reconcile)
+    byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
+    byoc_beat = byoc_ops.add_parser(
+        "heartbeat", help="read the tenant's own Job back, then send one signed heartbeat"
+    )
+    _byoc_scope(byoc_beat)
+    _beat_args(byoc_beat)
+    byoc_beat.add_argument("--lease-record-id", required=True)
+    byoc_beat.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_heartbeat)
+    byoc_reap = byoc_ops.add_parser(
+        "reap-expired", help="terminate (verified) every job lease that stopped beating"
+    )
+    _byoc_scope(byoc_reap)
+    _verified_limits(byoc_reap)
+    byoc_reap.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_reap)
+    byoc_sweep = byoc_ops.add_parser(
+        "sweep",
+        help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope) "
+        "in every bound namespace of the configured clusters",
+    )
+    byoc_sweep.add_argument("--context", action="append", default=None, metavar="KUBE_CONTEXT")
+    byoc_sweep.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
+    byoc_sweep.add_argument("--every", type=float, default=sweeper.DEFAULT_EVERY_SECONDS)
+    byoc_sweep.add_argument("--passes", type=int, default=1)
+    byoc_sweep.add_argument("--evidence-out", default=None)
+    byoc_sweep.set_defaults(byoc_run=_byoc_sweep)
     byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _beat_args(op: argparse.ArgumentParser) -> None:
+    for flag in ("--job-id", "--lease-id", "--worker-id"):
+        op.add_argument(flag, required=True)
+
+
+def _verified_limits(op: argparse.ArgumentParser) -> None:
+    op.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
+    op.add_argument("--deadline-seconds", type=float, default=vt.DEFAULT_DEADLINE_SECONDS)
 
 
 def _byoc_scope(op: argparse.ArgumentParser) -> None:
@@ -276,6 +438,14 @@ def _byoc_policy(op: argparse.ArgumentParser) -> None:
     op.add_argument("--probe-image", required=True)
     op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
     op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    # FTF-0804-P4: the job's private object storage, declared or absent (nothing implicit).
+    op.add_argument("--storage-endpoint", default=None, metavar="HOST:PORT")
+    op.add_argument(
+        "--storage-identity", default=None, choices=("workload_identity", "secret_reference")
+    )
+    op.add_argument("--storage-cloud", default=None, choices=("eks", "gke", "aks"))
+    op.add_argument("--storage-binding", default=None)
+    op.add_argument("--storage-secret", default=None, metavar="SECRET_NAME")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -318,6 +488,29 @@ def _provisioning_security(
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _storage_declaration(args: argparse.Namespace) -> StorageDeclaration | None:
+    """The declared storage, or None when no storage flag is given; a partial declaration is a
+    usage error (ValueError), never a default."""
+    given = (
+        args.storage_endpoint,
+        args.storage_identity,
+        args.storage_cloud,
+        args.storage_binding,
+        args.storage_secret,
+    )
+    if all(value is None for value in given):
+        return None
+    if args.storage_endpoint is None or args.storage_identity is None:
+        raise ValueError("--storage-endpoint and --storage-identity are declared together")
+    return StorageDeclaration(
+        endpoint=_endpoint(args.storage_endpoint),
+        mode=args.storage_identity,
+        cloud=args.storage_cloud,
+        binding=args.storage_binding,
+        secret_name=args.storage_secret,
+    )
 
 
 def _job_labels(items: Sequence[str]) -> dict[str, str]:
@@ -454,6 +647,8 @@ def _event_to_stderr(event: TelemetryEvent) -> None:
 def _byoc_kubernetes(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
+    if args.byoc_run is _byoc_sweep:
+        return _byoc_sweep(args, environ)
     try:
         admission = None
         if args.byoc_run in (_byoc_submit, _byoc_validate):
@@ -463,6 +658,7 @@ def _byoc_kubernetes(
                 probe_image=args.probe_image,
                 allowed_egress=_endpoint(args.allowed_egress),
                 denied_egress=_endpoint(args.denied_egress),
+                storage=_storage_declaration(args),
             )
         provider = BYOCKubernetesProvider(
             kubectl=KUBECTL_FACTORY(args.context),
@@ -475,7 +671,8 @@ def _byoc_kubernetes(
             events=_event_to_stderr,
             job_leases=(
                 BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
-                if args.byoc_run in (_byoc_submit, _byoc_cancel)
+                if args.byoc_run
+                in (_byoc_submit, _byoc_cancel, _byoc_terminate_verified, _byoc_reconcile)
                 else None
             ),
             identity_key=(
@@ -493,7 +690,7 @@ def _byoc_kubernetes(
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
-    return EXIT_BLOCKED if failed else EXIT_SUPPORTED
+    return EXIT_BLOCKED if failed or _unverified(result) else EXIT_SUPPORTED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
@@ -610,6 +807,63 @@ def _record_auto_inputs(
     return EXIT_SUPPORTED
 
 
+def _preflight_calibration(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """FTF-0703-P2: exit 0 when a measurement was recorded, 3 for a typed refusal (BLOCKED, with
+    BLOCKED_EXTERNAL when this machine has no NVIDIA GPU), 2 for a usage error."""
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.preflight_calibration import MeasuredCalibration
+    from workers.training.preflight_calibration_recording import run_preflight_calibration
+
+    try:
+        organization_id = _canonical_id(args.organization_id, "organization id")
+        ids = {
+            name: _canonical_id(getattr(args, name), name)
+            for name in ("project_id", "experiment_id")
+        }
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must exist")
+        worker_id = environ.get(recording.WORKER_ID_ENV, "")
+        if not worker_id:
+            raise ValueError(f"{recording.WORKER_ID_ENV} is required to record a calibration")
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        factory = recording.session_factory_from_environment(environ)
+        store = probe_from_environment(environ)
+
+        def requirements_for(compute_dtype: str) -> EnvironmentRequirements:
+            return EnvironmentRequirements(
+                min_gpu_vram_gb=args.min_gpu_vram_gb,
+                require_bf16=_REQUIRES_BF16[compute_dtype],
+                storage_path=work_dir,
+                min_free_storage_bytes=args.min_free_storage_gb * GIB,
+                object_store=store,
+                allow_development_host=args.allow_development_host,
+            )
+
+        requirements_for(next(iter(_REQUIRES_BF16)))  # every argument checked before any work
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    run = run_preflight_calibration(
+        factory,
+        organization_id,
+        project_id=ids["project_id"],
+        experiment_id=ids["experiment_id"],
+        device_index=args.device_index,
+        requirements_for=requirements_for,
+        connection=connection,
+        work_dir=Path(work_dir),
+        worker_id=worker_id,
+        request_id=f"preflight-calibration-{uuid.uuid4()}",
+        host=host,
+    )
+    print(json.dumps(run.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(run.result, MeasuredCalibration) else EXIT_BLOCKED
+
+
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
     request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
     return asyncio.run(provider.provision(request))
@@ -630,6 +884,12 @@ def _device_lease(
     lease_store: LeaseStore | None = None,
 ) -> int:
     probes_machine = args.lease_run is _lease_provision
+    verified = args.lease_run in (_lease_terminate_verified, _lease_reconcile)
+    if verified and lease_store is None and not environ.get("SOVRA_DATABASE_URL"):
+        # No database: neither the lease nor the reconciliation record can be read, so nothing
+        # is terminated -- the same typed refusal as byoc-kubernetes (never a usage error).
+        print(json.dumps(_refused_result(STORE_NOT_CONFIGURED).to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
     try:
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
@@ -648,10 +908,451 @@ def _device_lease(
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    result = args.lease_run(provider, args)
+    if args.lease_run in (_lease_terminate_verified, _lease_reconcile):
+        try:
+            result = args.lease_run(provider, args, environ)
+        except ValueError as exc:
+            print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+            return EXIT_USAGE
+    else:
+        result = args.lease_run(provider, args)
     print(json.dumps(result.to_dict(), sort_keys=True))
-    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
-    return EXIT_SUPPORTED if ok else EXIT_BLOCKED
+    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult | vt.TerminationResult)
+    return EXIT_SUPPORTED if ok and not _unverified(result) else EXIT_BLOCKED
+
+
+# --- FTF-0808-P2: verified termination through the durable reconciliation record ------------
+
+SCOPE_MISMATCH = "reconciliation_scope_mismatch"
+RECORD_NOT_FOUND = "reconciliation_record_not_found"
+STORE_UNAVAILABLE = "reconciliation_store_unavailable"
+STORE_NOT_CONFIGURED = "reconciliation_store_not_configured"
+
+
+def _sql_reconciliation_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID, scope: str
+) -> vt.ReconciliationStore | None:
+    """The durable record when the worker has a database; without one the command is REFUSED
+    `reconciliation_store_not_configured` and nothing is terminated (never an unrecorded
+    cleanup)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.reconciliation_binding import SqlReconciliationStore
+
+    return SqlReconciliationStore.from_environment(
+        environ, organization_id, scope=scope, request_id=f"reconcile-{uuid.uuid4()}"
+    )
+
+
+# The record store, the back-off sleep and the event sink; the task test swaps them for doubles.
+RECONCILIATION_STORE: Callable[
+    [Mapping[str, str], uuid.UUID, str], vt.ReconciliationStore | None
+] = _sql_reconciliation_store
+VERIFIED_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+class _AlertEvents:
+    """FTF-0808's `AlertSink` on the FTF-0903 content-free sink: one `reconciliation_alert` event.
+    An alert the closed schema refuses, or a sink that fails, is undelivered (reported by the
+    activity as `alert_delivered: false`); it never changes the stored state."""
+
+    def __init__(self, sink: Callable[[TelemetryEvent], None]) -> None:
+        self._sink = sink
+
+    async def raise_alert(self, alert: vt.ReconciliationAlert) -> None:
+        self._sink(
+            emit_event(
+                "reconciliation_alert",
+                {
+                    "organization_id": alert.organization_id,
+                    "project_id": alert.project_id,
+                    "job_id": alert.job_id,
+                    "lease_id": alert.lease_id,
+                    "request_id": alert.request_id,
+                    "provider": alert.provider,
+                    "code": alert.code,
+                    "attempts": alert.attempts,
+                },
+            )
+        )
+
+
+def _activity_events(
+    sink: Callable[[TelemetryEvent], None],
+) -> Callable[[Mapping[str, object]], None]:
+    """The activity's progress events as content-free `log` events (name, job and request)."""
+
+    def emit(event: Mapping[str, object]) -> None:
+        sink(
+            emit_event(
+                "log",
+                {
+                    "level": "info",
+                    "message_code": f"reconciliation_{event['event']}",
+                    "job_id": event["job_id"],
+                    "request_id": event["request_id"],
+                },
+            )
+        )
+
+    return emit
+
+
+def _limits(args: argparse.Namespace) -> tuple[int, float]:
+    attempts, deadline = args.max_attempts, args.deadline_seconds
+    if not 1 <= attempts <= vt.MAX_ATTEMPTS_CAP:
+        raise ValueError(f"--max-attempts must be 1-{vt.MAX_ATTEMPTS_CAP}")
+    # The deadline may only be lowered: zero, negative or above the cap is refused.
+    if not 0 < deadline <= vt.DEADLINE_CAP_SECONDS:
+        raise ValueError(
+            f"--deadline-seconds must be above 0 and at most {vt.DEADLINE_CAP_SECONDS}"
+        )
+    return attempts, deadline
+
+
+def _refused_result(code: str) -> vt.TerminationResult:
+    return vt.TerminationResult(status="REFUSED", code=code, attempts=0)
+
+
+def _unverified(result: object) -> bool:
+    return isinstance(result, vt.TerminationResult) and result.status != vt.CLEARED
+
+
+def _verified_run(
+    port: vt.ProviderPort,
+    store: vt.ReconciliationStore | None,
+    request: vt.TerminationRequest | None,
+    *,
+    reconcile_key: str | None = None,
+    reconcile_as: tuple[str, str | None, str | None] = ("", None, None),
+    limits: tuple[int, float] = (vt.DEFAULT_MAX_ATTEMPTS, vt.DEFAULT_DEADLINE_SECONDS),
+) -> vt.TerminationResult:
+    """One verified termination. For `reconcile`, the stored record names the resource: `request`
+    is None and `reconcile_as` is (provider, project the command is bound to, holder)."""
+
+    async def run() -> vt.TerminationResult:
+        if store is None:
+            return _refused_result(STORE_NOT_CONFIGURED)
+        key = reconcile_key if request is None else request.key()
+        try:
+            prior = await store.read(str(key))
+        except vt.ScopeMismatchError:
+            return _refused_result(SCOPE_MISMATCH)
+        except Exception:  # noqa: BLE001 -- an unreadable record terminates nothing
+            return _refused_result(STORE_UNAVAILABLE)
+        todo = request
+        if todo is None:
+            provider, project, holder = reconcile_as
+            # An unknown key, another tenant's key (row-level security) and a record of another
+            # provider or project read the same: nothing to reconcile here.
+            if prior is None or (prior.provider, project or prior.project_id) != (
+                provider,
+                prior.project_id,
+            ):
+                return _refused_result(RECORD_NOT_FOUND)
+            # A CLEARED record is replayed by the activity itself, before any provider call.
+            attempts, deadline = limits
+            todo = vt.TerminationRequest(
+                organization_id=prior.organization_id,
+                project_id=prior.project_id,
+                job_id=prior.job_id,
+                lease_id=prior.lease_id,
+                provider=provider,
+                request_id=f"reconcile-{uuid.uuid4()}",
+                holder_ref=holder,
+                max_attempts=attempts,
+                deadline_seconds=deadline,
+            )
+        return await vt.terminate_and_verify(
+            todo,
+            provider=port,
+            store=store,
+            alerts=_AlertEvents(_event_to_stderr),
+            sleep=VERIFIED_SLEEP,
+            on_event=_activity_events(_event_to_stderr),
+        )
+
+    return asyncio.run(run())
+
+
+def _local_scope() -> str:
+    return vt.scope_digest("local_nvidia")
+
+
+SCOPE_UNVERIFIED = "reconciliation_scope_unverified"
+CLUSTER_IDENTITY_UNAVAILABLE = "cluster_identity_unavailable"
+LEASE_STORE_UNAVAILABLE = "lease_store_unavailable"
+# FTF-0808-P2-F1: how the stored lease scope gates a BYOC terminate-verified run. `match`,
+# `absent` (no lease to charge) and `released_unscoped` (a pre-0054 lease already released: the
+# store is authoritative that nothing is charged) go on; everything else is refused here, before
+# any reconciliation record is written and before any delete is sent.
+_LEASE_SCOPE_REFUSALS: Final = {
+    "mismatch": "reconciliation_scope_mismatch",
+    "unverified": SCOPE_UNVERIFIED,
+    "unknown": LEASE_STORE_UNAVAILABLE,
+}
+
+
+def _byoc_live_scope(provider: BYOCKubernetesProvider) -> str | vt.TerminationResult:
+    """The scope of the cluster `kubectl` is actually talking to (kube-system UID + namespace),
+    never the CLI's context name: a reused context name points at another cluster's UID. With no
+    database there is no lease store either: the documented no-database refusal, before any
+    cluster call."""
+    if not provider.lease_store_configured:
+        return _refused_result(STORE_NOT_CONFIGURED)
+    live = provider.cluster_scope_now()
+    if not isinstance(live, str):
+        return _refused_result(CLUSTER_IDENTITY_UNAVAILABLE)
+    return live
+
+
+def _lease_terminate_verified(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    request = vt.TerminationRequest(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=args.lease_id,
+        provider="local_nvidia",
+        request_id=f"terminate-{uuid.uuid4()}",
+        holder_ref=args.holder_ref,
+        max_attempts=attempts,
+        deadline_seconds=deadline,
+    )
+    store = RECONCILIATION_STORE(environ, org, _local_scope())
+    return _verified_run(vt.adapt_local_nvidia_provider(provider), store, request)
+
+
+def _lease_reconcile(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    limits = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    store = RECONCILIATION_STORE(environ, org, _local_scope())
+    return _verified_run(
+        vt.adapt_local_nvidia_provider(provider),
+        store,
+        None,
+        reconcile_key=args.key,
+        reconcile_as=("local_nvidia", None, args.holder_ref),
+        limits=limits,
+    )
+
+
+def _byoc_terminate_verified(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    request = vt.TerminationRequest(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=args.lease_id,
+        provider="byoc_kubernetes",
+        request_id=f"terminate-{uuid.uuid4()}",
+        max_attempts=attempts,
+        deadline_seconds=deadline,
+    )
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(args.lease_id, live))
+    if refusal is not None:
+        return _refused_result(refusal)
+    store = RECONCILIATION_STORE(environ, org, live)
+    return _verified_run(vt.adapt_byoc_provider(provider), store, request)
+
+
+def _byoc_reconcile(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    limits = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    _canonical_uuid(args.project_id)
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    # The record was written with the scope its terminate run verified against the lease; a run
+    # against any other cluster or namespace reads it as a scope mismatch and is refused.
+    store = RECONCILIATION_STORE(environ, org, live)
+    return _verified_run(
+        vt.adapt_byoc_provider(provider),
+        store,
+        None,
+        reconcile_key=args.key,
+        reconcile_as=("byoc_kubernetes", args.project_id, None),
+        limits=limits,
+    )
+
+
+# --- FTF-0809: the orphan-resource sweeper's live caller ----------------------------------------
+
+
+class _SweepAlertEvents:
+    """The sweeper's `SweepAlertSink` on the FTF-0903 content-free sink: one `sweeper_alert`
+    event. A refused or failing emit is undelivered (counted in the pass result)."""
+
+    def __init__(self, sink: Callable[[TelemetryEvent], None]) -> None:
+        self._sink = sink
+
+    async def raise_alert(self, alert: sweeper.SweepAlert) -> None:
+        self._sink(emit_event("sweeper_alert", alert.to_dict()))
+
+
+@dataclasses.dataclass(frozen=True)
+class _SweepRun:
+    """Every pass of one `sweep` invocation (each also printed as its own JSON line)."""
+
+    passes: tuple[sweeper.ClusterSweepResult, ...]
+
+    @property
+    def needs_attention(self) -> bool:
+        return any(p.needs_attention for p in self.passes)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": "SWEEP_RUN",
+            "passes": len(self.passes),
+            "passes_needing_attention": sum(p.needs_attention for p in self.passes),
+            "last": self.passes[-1].to_dict(),
+        }
+
+
+def _sweep_events(
+    sink: Callable[[TelemetryEvent], None],
+) -> Callable[[Mapping[str, object]], None]:
+    """The pass's (and its terminations') progress as content-free `log` events: the event name,
+    the request and, when there is one, the job (lease) id. Nothing from the cluster."""
+
+    def emit(event: Mapping[str, object]) -> None:
+        fields: dict[str, object] = {
+            "level": "info",
+            "message_code": f"sweeper_{event['event']}",
+            "request_id": event["request_id"],
+        }
+        job = event.get("job_id", event.get("lease_id"))
+        if job is not None:
+            fields["job_id"] = job
+        sink(emit_event("log", fields))
+
+    return emit
+
+
+SWEEP_CONTEXTS_ENV = "SOVRA_SWEEP_CONTEXTS"
+_KUBE_CONTEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/-]{0,252}")
+
+
+class _SweepCluster:
+    """One configured kube context as the sweeper's `ClusterTarget`: its scopes come from the
+    live cluster; each scope gets a provider bound to that organization, project and namespace."""
+
+    def __init__(self, context: str, identity_key: bytes | None) -> None:
+        self._context = context
+        self._identity_key = identity_key
+
+    def discover(self) -> object:
+        return discover_sweep_scopes(KUBECTL_FACTORY(self._context))
+
+    def provider_for(self, binding: object, leases: object) -> BYOCKubernetesProvider:
+        return BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(self._context),
+            organization_id=cast(SweepBinding, binding).organization_id,
+            project_id=cast(SweepBinding, binding).project_id,
+            namespace=cast(SweepBinding, binding).namespace,
+            events=_event_to_stderr,
+            job_leases=cast("JobLeaseStore | None", leases),
+            identity_key=self._identity_key,
+        )
+
+
+def _sweep_contexts(args: argparse.Namespace, environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The deployment-owned kube contexts: `--context` (repeatable) or SOVRA_SWEEP_CONTEXTS
+    (comma-separated). None configured is not an error here: the pass is BLOCKED with an alert."""
+    given = list(args.context or [])
+    if not given:
+        parts = [part.strip() for part in environ.get(SWEEP_CONTEXTS_ENV, "").split(",")]
+        given = [part for part in parts if part]
+    for context in given:
+        if _KUBE_CONTEXT.fullmatch(context) is None:
+            raise ValueError("a kube context name is malformed")
+    if len(set(given)) != len(given):
+        raise ValueError("a kube context is listed twice")
+    return tuple(given)
+
+
+# The pause between passes; the task test swaps it for a recorder.
+SWEEP_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+def _byoc_sweep(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    try:
+        every, passes, attempts = float(args.every), args.passes, args.max_attempts
+        if not sweeper.MIN_EVERY_SECONDS <= every <= sweeper.MAX_EVERY_SECONDS:
+            raise ValueError(
+                f"--every must be {sweeper.MIN_EVERY_SECONDS:g}-"
+                f"{sweeper.MAX_EVERY_SECONDS:g} seconds"
+            )
+        if isinstance(passes, bool) or not 1 <= passes <= sweeper.MAX_PASSES:
+            raise ValueError(f"--passes must be 1-{sweeper.MAX_PASSES}")
+        # The attempts may only be lowered (FTF-0808's default is the ceiling here).
+        if isinstance(attempts, bool) or not 1 <= attempts <= vt.DEFAULT_MAX_ATTEMPTS:
+            raise ValueError(f"--max-attempts must be 1-{vt.DEFAULT_MAX_ATTEMPTS}")
+        contexts = _sweep_contexts(args, environ)
+    except (ValueError, TypeError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    key = BYOC_IDENTITY_KEY(environ) if contexts else None
+    clusters = tuple(_SweepCluster(context, key) for context in contexts)
+
+    def leases_for(org: str) -> sweeper.SweepLeases | None:
+        # A store that cannot be built (no or a malformed database URL) is none: alerted.
+        return cast("sweeper.SweepLeases | None", BYOC_JOB_LEASES(environ, _canonical_uuid(org)))
+
+    def store_for(org: str, live: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, _canonical_uuid(org), live)
+
+    async def run() -> _SweepRun:
+        done: list[sweeper.ClusterSweepResult] = []
+        # Leases seen without their Job on the previous pass, per scope (two consecutive passes).
+        absent: Mapping[str, frozenset[str]] = {}
+        for number in range(passes):
+            if number:
+                await SWEEP_SLEEP(every)
+            result = await sweeper.sweep_clusters(
+                cast("tuple[sweeper.ClusterTarget, ...]", clusters),
+                request_id=f"sweep-{uuid.uuid4()}",
+                leases_for=leases_for,
+                store_for=store_for,
+                adapt=lambda provider: vt.adapt_byoc_provider(
+                    cast(BYOCKubernetesProvider, provider)
+                ),
+                alerts=_SweepAlertEvents(_event_to_stderr),
+                termination_alerts=_AlertEvents(_event_to_stderr),
+                sleep=VERIFIED_SLEEP,
+                on_event=_sweep_events(_event_to_stderr),
+                previously_absent=absent,
+                max_attempts=attempts,
+            )
+            absent = result.absent
+            print(json.dumps(result.to_dict(), sort_keys=True))
+            done.append(result)
+        return _SweepRun(passes=tuple(done))
+
+    summary = asyncio.run(run())
+    text = json.dumps(summary.to_dict(), sort_keys=True)
+    print(text)
+    if args.evidence_out:
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    return EXIT_BLOCKED if summary.needs_attention else EXIT_SUPPORTED
 
 
 def _canonical_uuid(value: str) -> uuid.UUID:
@@ -659,6 +1360,269 @@ def _canonical_uuid(value: str) -> uuid.UUID:
     if str(parsed) != value:
         raise ValueError("ids must be canonical lowercase UUIDs")
     return parsed
+
+
+# --- FTF-0802: worker heartbeat and the reaping of leases that stopped beating ---------------
+
+HEARTBEAT_STORE_NOT_CONFIGURED = "heartbeat_store_not_configured"
+
+
+class HeartbeatRefusal:
+    """A heartbeat command that sent no accepted beat: refused before or by the store, or
+    `LEASE_LOST` (the lease is no longer this worker's)."""
+
+    ok = False
+
+    def __init__(self, status: str, code: str) -> None:
+        self.status, self.code = status, code
+
+    def to_dict(self) -> dict[str, object]:
+        return {"status": self.status, "code": self.code}
+
+
+def _sql_heartbeat_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID, server_key: bytes | None
+) -> Any:
+    """The durable heartbeat store when the worker has a database, else None (REFUSED)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.heartbeat_binding import SqlHeartbeatStore
+
+    return SqlHeartbeatStore.from_environment(
+        environ, organization_id, server_key=server_key, request_id=f"heartbeat-{uuid.uuid4()}"
+    )
+
+
+# The heartbeat store; the task test swaps it for a double.
+HEARTBEAT_STORE: Callable[[Mapping[str, str], uuid.UUID, bytes | None], Any] = _sql_heartbeat_store
+
+
+def _beat_once(
+    store: Any, binding: wh.LeaseBinding, server_key: bytes, state: str
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    from packages.component_contracts.lease_heartbeat import derive_lease_key
+
+    key = derive_lease_key(
+        server_key,
+        uuid.UUID(binding.organization_id),
+        uuid.UUID(binding.lease_id),
+        binding.fencing_epoch,
+    )
+    beater = wh.Heartbeater(
+        binding,
+        key,
+        store,
+        interval_seconds=store.settings.interval_seconds,
+        expiry_seconds=store.settings.expiry_seconds,
+    )
+    try:
+        return beater.beat(state)
+    except wh.LeaseLost as lost:
+        return HeartbeatRefusal("LEASE_LOST", lost.code)
+
+
+def _beat_setup(
+    args: argparse.Namespace, environ: Mapping[str, str]
+) -> tuple[uuid.UUID, Any, bytes] | HeartbeatRefusal:
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    server_key = BYOC_IDENTITY_KEY(environ)
+    if server_key is None:
+        return HeartbeatRefusal("REFUSED", "key_not_configured")
+    store = HEARTBEAT_STORE(environ, org, server_key)
+    if store is None:
+        return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
+    return org, store, server_key
+
+
+def _stored_binding(
+    store: Any,
+    args: argparse.Namespace,
+    org: uuid.UUID,
+    record_id: str,
+    provider: str,
+    resource_id: str | None,
+) -> wh.LeaseBinding | HeartbeatRefusal:
+    """The lease exactly as stored; another provider's, another resource's, another tenant's and
+    an unknown lease all read `lease_not_found`."""
+    try:
+        facts = store.lease(_canonical_uuid(record_id))
+    except wh.HeartbeatRefused as refused:
+        return HeartbeatRefusal("REFUSED", refused.code)
+    if (facts.provider, facts.resource_id) != (provider, resource_id):
+        return HeartbeatRefusal("REFUSED", "lease_not_found")
+    return wh.LeaseBinding(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=record_id,
+        provider=provider,
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        worker_id=args.worker_id,
+    )
+
+
+def _lease_heartbeat(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    setup = _beat_setup(args, environ)
+    if isinstance(setup, HeartbeatRefusal):
+        return setup
+    org, store, server_key = setup
+    binding = _stored_binding(store, args, org, args.lease_id, "local_nvidia", None)
+    if isinstance(binding, HeartbeatRefusal):
+        return binding
+    return _beat_once(store, binding, server_key, args.state)
+
+
+def _byoc_heartbeat(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    setup = _beat_setup(args, environ)
+    if isinstance(setup, HeartbeatRefusal):
+        return setup
+    org, store, server_key = setup
+    # Beat only for the tenant's own Job, read back now with its signed identity verified: a Job
+    # that is gone, foreign, unreadable or finished is not beaten.
+    status = provider.get_status_now(args.lease_id)
+    if not isinstance(status, KubernetesJobStatus):
+        return HeartbeatRefusal("REFUSED", str(getattr(status, "code", "job_not_found")))
+    state = wh.byoc_beat_state(status.state)
+    if state is None:
+        return HeartbeatRefusal("REFUSED", "job_finished")
+    binding = _stored_binding(
+        store, args, org, args.lease_record_id, "byoc_kubernetes", args.lease_id
+    )
+    if isinstance(binding, HeartbeatRefusal):
+        return binding
+    return _beat_once(store, binding, server_key, state)
+
+
+def _reap(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    provider_name: str,
+    port: vt.ProviderPort,
+    scope: str,
+    project_id: str | None,
+    *,
+    local: bool,
+    precheck: Callable[[Any], vt.TerminationResult | None] | None = None,
+) -> wh.ReapReport | HeartbeatRefusal:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    store = HEARTBEAT_STORE(environ, org, None)
+    if store is None:
+        return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
+    records = RECONCILIATION_STORE(environ, org, scope)
+
+    def terminate(stopped: Any) -> vt.TerminationResult:
+        refused = None if precheck is None else precheck(stopped)
+        if refused is not None:
+            return refused
+        request = vt.TerminationRequest(
+            organization_id=str(org),
+            project_id=stopped.project_id,
+            job_id=stopped.job_id,
+            # The provider's own id: the device lease itself, or the BYOC Job's lease id.
+            lease_id=stopped.lease_id if local else stopped.resource_id,
+            provider=provider_name,
+            request_id=f"reap-{uuid.uuid4()}",
+            holder_ref=stopped.holder_ref if local else None,
+            max_attempts=attempts,
+            deadline_seconds=deadline,
+        )
+        # A BYOC Job removed outside the provider clears only when FTF-0808-P2-F1's read-back
+        # finds its lease released (scope-checked); that read-back releases it, not this reap.
+        return _verified_run(port, records, request)
+
+    return wh.reap_expired(store, provider_name, terminate, project_id=project_id)
+
+
+def _lease_reap(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.ReapReport | HeartbeatRefusal:
+    port = vt.adapt_local_nvidia_provider(provider)
+    return _reap(args, environ, "local_nvidia", port, _local_scope(), None, local=True)
+
+
+def _byoc_reap(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.ReapReport | HeartbeatRefusal:
+    """The BYOC reap under FTF-0808-P2-F1's scope rules: the live cluster scope (never the context
+    name), each stopped lease's stored scope checked before its termination (another cluster's or
+    namespace's lease, an unscoped one or an unreadable store is refused, never cleared), and the
+    records under that live scope."""
+    _canonical_uuid(args.project_id)
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return HeartbeatRefusal("REFUSED", live.code)
+
+    def scope_check(stopped: Any) -> vt.TerminationResult | None:
+        refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(stopped.resource_id, live))
+        return None if refusal is None else _refused_result(refusal)
+
+    port = vt.adapt_byoc_provider(provider)
+    return _reap(
+        args,
+        environ,
+        "byoc_kubernetes",
+        port,
+        live,
+        args.project_id,
+        local=False,
+        precheck=scope_check,
+    )
+
+
+def _heartbeat_command(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`device-lease heartbeat|reap-expired` and `byoc-kubernetes heartbeat|reap-expired`: build
+    the provider the verb needs (no machine probe; BYOC job leases only for the reap, which
+    releases them), run it, print the typed result and exit 0 only for ACCEPTED / REAPED."""
+    try:
+        org = _canonical_uuid(args.organization_id)
+        provider: LocalNvidiaProvider | BYOCKubernetesProvider
+        run: Callable[..., Any] | None = getattr(args, "lease_run", None)
+        if run is not None:
+            provider = LocalNvidiaProvider(
+                approved_paths=ApprovedLocalPaths.from_environment(environ),
+                work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+                min_free_storage_bytes=1,
+                object_store=None,
+                allow_development_host=False,
+                host=host,
+                lease_store=LEASE_STORE(environ, org),
+            )
+        else:
+            run = args.byoc_run
+            assert run is not None
+            provider = BYOCKubernetesProvider(
+                kubectl=KUBECTL_FACTORY(args.context),
+                organization_id=args.organization_id,
+                project_id=args.project_id,
+                namespace=args.namespace,
+                admission=None,
+                gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
+                controls=BYOC_CONTROLS,
+                events=_event_to_stderr,
+                job_leases=BYOC_JOB_LEASES(environ, org) if run is _byoc_reap else None,
+                identity_key=BYOC_IDENTITY_KEY(environ),
+            )
+        result = run(provider, args, environ)
+    except (ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if result.ok else EXIT_BLOCKED
+
+
+# The local lease store for the heartbeat command's provider; the task test swaps it for a double.
+LEASE_STORE: Callable[[Mapping[str, str], uuid.UUID], LeaseStore] = _sql_lease_store
 
 
 def _exact(value: object, keys: tuple[str, ...], name: str) -> dict[str, Any]:
@@ -715,6 +1679,71 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
 
     factory = session_factory_from_environment(environ)
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
+
+
+_COST_INVOICED = {"local_nvidia": False, "byoc_kubernetes": True}
+
+
+def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import load_cost_inputs
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
+
+
+def _compute_cost(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+) -> int:
+    del host
+    try:
+        # Only a provider that bills through an invoice settles on a final one.
+        invoice_required = _COST_INVOICED.get(args.provider)
+        if invoice_required is None:
+            raise ValueError("provider is not a shipped compute provider")
+        organization_id = _canonical_uuid(args.organization_id)
+        ids = {
+            "provider": args.provider,
+            "job_id": args.job_id,
+            "lease_id": _canonical_uuid(args.lease_id),
+            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+        }
+        _canonical_uuid(args.project_id)
+        facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+        from workers.training.actual_cost_binding import parse_declared_facts
+
+        facts = parse_declared_facts(facts_text)
+        stored = _cost_inputs_loader(environ)(organization_id, **ids)
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = reconcile_actual_cost(
+        CostRequest(
+            organization_id=str(organization_id),
+            project_id=args.project_id,
+            job_id=args.job_id,
+            lease_id=str(ids["lease_id"]),
+            provider=args.provider,
+            invoice_required=invoice_required,
+            lifetime=stored.lifetime,
+            as_of=datetime.now(UTC),
+            gpu_count=args.gpu_count,
+            rate_profile=stored.rate_profile,
+            meter=facts.meter,
+            invoice=facts.invoice,
+            committed_minimum=facts.committed_minimum,
+            pending_charges_open=stored.pending_charges_open,
+            cancelled=args.cancelled,
+            estimate=facts.estimate,
+        )
+    )
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
 
 
 def _compute_estimate(

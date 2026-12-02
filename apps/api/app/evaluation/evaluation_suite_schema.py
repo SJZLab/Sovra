@@ -83,7 +83,8 @@ three real, distinct, independently-enforced conditions:
    cross-parent-check discipline `agent_manifest_crud.py`'s own
    `SnapshotProjectMismatchError` already established for a structurally
    identical reason -- no single `CHECK` constraint can express "same
-   project" across a foreign table); (b) the manifest is not currently
+   project" across a foreign table; the route answers it as the same 404
+   `not_found` as a never-issued id, FTF-1504-F2); (b) the manifest is not currently
    `status == 'locked'` (`EvaluationSuiteManifestNotLockedError`) -- a
    `draft`/`review_required` manifest has no real, frozen
    `manifest_sha256`/content yet, so binding a suite's own "versioned"
