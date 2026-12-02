@@ -164,6 +164,9 @@ def discovery_stand_in(**kwargs: Any) -> Any:
     )
 
 
+GITHUB_STAND_IN = "https://github-api.invalid"
+
+
 def _with_discovery_stand_in(main_module: Any) -> list[tuple[Any, str, Any]]:
     """Route the two discovery-gated routers of the REAL create_app() through the stand-in."""
     import functools  # noqa: PLC0415
@@ -175,6 +178,22 @@ def _with_discovery_stand_in(main_module: Any) -> list[tuple[Any, str, Any]]:
             functools.partial(getattr(main_module, name), discovery_function=discovery_stand_in),
         )
         for name in ("build_model_capability_router", "build_model_catalog_mapping_router")
+    ] + [
+        # GitHub: the routers' own base-URL seam points at an unroutable host, so an own
+        # positive control still makes its (counted) attempt through the outbound guard and
+        # fails like an outage, and no run ever reaches the real api.github.com.
+        (
+            main_module,
+            name,
+            functools.partial(
+                getattr(main_module, name), github_api_base_url_factory=lambda: GITHUB_STAND_IN
+            ),
+        )
+        for name in (
+            "build_github_repository_listing_router",
+            "build_github_branch_ref_router",
+            "build_github_source_snapshot_router",
+        )
     ]
 
 
