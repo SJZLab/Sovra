@@ -101,6 +101,8 @@ _CONFIG_KEYS = frozenset(
 )
 _CREDENTIAL_KEYS = frozenset({"value"})
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}")
+# A record, records or cursor field is one top-level JSON key: no dots, so it never reads as a path.
+_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{0,63}")
 _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,63}")
 _PORTS = {"http": 80, "https": 443}
 # Hop-by-hop or transport headers a grant may not set or read as its version.
@@ -138,6 +140,12 @@ class RestSourceGrant:
 
 def _name(value: object) -> str:
     if not isinstance(value, str) or _NAME.fullmatch(value) is None:
+        raise SourceIngestionError("source_config_invalid")
+    return value
+
+
+def _field(value: object) -> str:
+    if not isinstance(value, str) or _FIELD.fullmatch(value) is None:
         raise SourceIngestionError("source_config_invalid")
     return value
 
@@ -224,7 +232,7 @@ def parse_rest_source_grant(
     else:
         if not isinstance(fields, list) or not 1 <= len(fields) <= MAX_FIELDS:
             raise SourceIngestionError("source_config_invalid")
-        chosen = tuple(_name(f) for f in fields)
+        chosen = tuple(_field(f) for f in fields)
         if len(set(chosen)) != len(chosen):
             raise SourceIngestionError("source_config_invalid")
     version_header = _header(config["version_header"])
@@ -237,8 +245,8 @@ def parse_rest_source_grant(
         port=port,
         endpoint=endpoint,
         params=fixed,
-        records_field=_name(config["records_field"]),
-        cursor_field=_name(config["cursor_field"]),
+        records_field=_field(config["records_field"]),
+        cursor_field=_field(config["cursor_field"]),
         cursor_param=cursor_param,
         page_size_param=page_size_param,
         page_size=page_size,
