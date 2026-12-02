@@ -861,7 +861,9 @@ class LocalNvidiaProvider:
 
         `started` is for an in-process caller that itself started (and stopped) the lease's
         workload, e.g. the serving controller's engine: those groups are verified gone too and
-        stand in for step 3's expiry rule; it is never taken from a CLI or a stored record.
+        stand in for step 3's expiry rule. It is never taken from a CLI. The serving controller
+        may rebuild it from its own run file (pid and start ticks) after losing its process;
+        that identity is still killed and verified gone here, and the device check applies.
 
         Anything that cannot be verified is a typed `TerminationBlocked`: the lease stays held and
         verified termination keeps its charge open (RECONCILIATION_REQUIRED)."""
