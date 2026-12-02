@@ -312,6 +312,76 @@ def part_g() -> None:
                 ok_bad = True
             check("GUARD", f"AdmittedRoute refuses {bad}", ok_bad)
 
+        for bad in (
+            ("localhost ", port, "127.0.0.1"),
+            ("localhost", 65536, "127.0.0.1"),
+            ("localhost", port, b"127.0.0.1"),
+        ):
+            try:
+                rb.AdmittedRoute(*bad)
+                ok_bad = False
+            except rb.BridgeError:
+                ok_bad = True
+            check("GUARD", f"AdmittedRoute refuses {bad!r}", ok_bad)
+        check(
+            "GUARD",
+            "AdmittedRoute accepts ports 1 and 65535 (the bounds are exact)",
+            rb.AdmittedRoute("h", 1, "10.0.0.1").port == 1
+            and rb.AdmittedRoute("h", 65535, "::1").ip.version == 6,
+        )
+
+        called: list[int] = []
+        _, code, attempts = run_in_guard(
+            route,
+            route,
+            lambda: hook(route, lambda r, b: called.append(1)).model_request(
+                ["not", "a", "mapping"]
+            ),
+        )
+        check(
+            "GUARD",
+            f"a request body that is not a mapping is refused before the transport ({code})",
+            code == rb.CODE_INVALID_REQUEST and called == [],
+        )
+
+        for label, lookup in (
+            (
+                "a lookup of the admitted host on another port (no connect)",
+                lambda r: socket.getaddrinfo(r.host, r.port + 1),
+            ),
+            (
+                "a lookup of the admitted host in another letter case",
+                lambda r: socket.getaddrinfo(r.host.upper(), r.port),
+            ),
+            (
+                "a lookup of the pinned address on another port",
+                lambda r: socket.getaddrinfo(r.address, r.port + 1),
+            ),
+        ):
+            _, code, attempts = run_in_guard(
+                route,
+                route,
+                lambda lookup=lookup: hook(route, lambda r, b: lookup(r)).model_request(BODY),
+            )
+            check("GUARD", f"{label} is refused ({code}, {attempts})", attempts > 0)
+        _, code, attempts = run_in_guard(
+            route,
+            route,
+            lambda: hook(
+                route,
+                lambda r, b: (
+                    socket.getaddrinfo(r.address, r.port),
+                    socket.getaddrinfo(r.address, r.port),
+                    {},
+                )[2],
+            ).model_request(BODY),
+        )
+        check(
+            "GUARD",
+            f"lookups of the pinned numeric address on the admitted port are admitted (no DNS is asked) ({code}, {attempts})",
+            attempts == 0,
+        )
+
         part_g_direct(route, port, log)
 
 

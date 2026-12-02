@@ -228,10 +228,24 @@ class AdmittedRoute:
             raise BridgeError(CODE_INVALID_REQUEST, "route host")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise BridgeError(CODE_INVALID_REQUEST, "route port")
-        try:
-            ipaddress.ip_address(self.address)
-        except (TypeError, ValueError):
-            raise BridgeError(CODE_INVALID_REQUEST, "route address") from None
+        if _as_ip(self.address) is None:
+            raise BridgeError(CODE_INVALID_REQUEST, "route address")
+
+    @property
+    def ip(self) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        parsed = _as_ip(self.address)
+        assert parsed is not None  # validated at construction
+        return parsed
+
+
+def _as_ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """`value` as an IP address, or None for anything else (a name, bytes, None)."""
+    if type(value) is not str:
+        return None
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -594,8 +608,8 @@ def _admit_lookup(request: _InFlight, args: tuple[object, ...]) -> bool:
         return False
     if port_number != request.route.port:
         return False
-    if host == request.route.address:
-        return True
+    if _as_ip(host) == request.route.ip:
+        return True  # the pinned address itself: no DNS server is asked
     if host == request.route.host and request.lookups == 0:
         request.lookups += 1
         return True
@@ -628,6 +642,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         if (
             request is not None
             and args[1] in (socket.AF_INET, socket.AF_INET6)
+            and isinstance(args[2], int)
             and args[2] & _SOCK_TYPE_MASK == socket.SOCK_STREAM
             and args[3] in (0, socket.IPPROTO_TCP)
         ):
