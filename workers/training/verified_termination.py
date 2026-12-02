@@ -107,7 +107,6 @@ RECONCILIATION_CODES: Final = (
 )
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class TerminationRequestError(ValueError):
@@ -395,15 +394,11 @@ async def terminate_and_verify(
                 status=CLEARED, code="cleared", attempts=attempts, record=record
             )
         if code not in TRANSIENT_CODES:
-            final = _stop_code(code)
+            final = code
             break
         if attempts < request.max_attempts:
             await sleep(min(request.backoff_seconds * 2 ** (attempts - 1), BACKOFF_CAP_SECONDS))
     return await _unresolved(request, store, alerts, attempts, final, emit)
-
-
-def _stop_code(code: str) -> str:
-    return "termination_blocked" if code.startswith("blocked:") else "termination_refused"
 
 
 async def _one_attempt(
@@ -432,18 +427,23 @@ async def _one_attempt(
     if outcome.kind == "terminated":
         emit("not_verified", attempt, "termination_unverified")
         return "termination_unverified", False
-    code = outcome.code if _CODE.fullmatch(outcome.code or "") else "provider_error"
-    if outcome.kind == "refused" and code in NOT_FOUND_CODES:
+    if outcome.kind not in ("refused", "blocked"):
+        emit("terminate_unknown", attempt, "provider_error")
+        return "provider_error", False
+    if outcome.kind == "refused" and outcome.code in NOT_FOUND_CODES:
         reading = await _safe_inventory(provider, request.lease_id)
         if reading.kind == "absent":
             emit("cleared", attempt, "already_absent")
             return "already_absent", True
         emit("not_verified", attempt, "inventory_unreadable")
         return "inventory_unreadable", False
-    emit("terminate_stopped" if code not in TRANSIENT_CODES else "terminate_retry", attempt, code)
-    if code in TRANSIENT_CODES:
-        return code, False
-    return ("blocked:" if outcome.kind == "blocked" else "refused:") + code, False
+    if outcome.code in TRANSIENT_CODES:
+        emit("terminate_retry", attempt, outcome.code)
+        return outcome.code, False
+    # A provider code outside the classified set is never copied into an event or a record.
+    stop = "termination_blocked" if outcome.kind == "blocked" else "termination_refused"
+    emit("terminate_stopped", attempt, stop)
+    return stop, False
 
 
 async def _unresolved(

@@ -428,7 +428,11 @@ def part_e_unknown_is_not_success() -> None:
     )
     p = Provider([vt.TerminationOutcome(kind="blocked", code="Bad Code!")], [ABSENT])
     result, *_ = go(request(), p)
-    check("E4", "a malformed code is a provider_error, retried", p.terminate_calls == 3)
+    check(
+        "E4",
+        "an unclassified code stops as termination_blocked, one attempt",
+        p.terminate_calls == 1 and result.code == "termination_blocked",
+    )
     p = Provider([blocked("cluster_unreachable")], [ABSENT])
     result, store, alerts, _ = go(request(), p, alerts=Alerts(fail=True))
     check(
@@ -783,6 +787,355 @@ def part_h_real_providers() -> None:
     )
 
 
+def part_i_exactness() -> None:
+    # exact records, results and alerts
+    p = Provider([blocked("cluster_unreachable")], [ABSENT])
+    result, store, alerts, _ = go(request(max_attempts=2), p)
+    rec = {
+        "key": "org-1/job-1/" + LEASE,
+        "organization_id": "org-1",
+        "project_id": "proj-1",
+        "job_id": "job-1",
+        "lease_id": LEASE,
+        "provider": "byoc_kubernetes",
+        "state": vt.RECONCILIATION_REQUIRED,
+        "attempts": 2,
+        "last_code": "attempts_exhausted",
+        "pending_charges_open": True,
+        "request_id": "req-1",
+    }
+    check("I1", "the stored record is exactly this", store.written[-1].to_dict() == rec)
+    check(
+        "I2",
+        "the result is exactly this",
+        result.to_dict()
+        == {
+            "status": vt.RECONCILIATION_REQUIRED,
+            "code": "attempts_exhausted",
+            "attempts": 2,
+            "replayed": False,
+            "pending_charges_open": True,
+            "alert_raised": True,
+            "alert_delivered": True,
+            "record": rec,
+        },
+    )
+    check(
+        "I3",
+        "the alert is exactly this",
+        alerts.alerts[0].to_dict()
+        == {
+            "organization_id": "org-1",
+            "project_id": "proj-1",
+            "job_id": "job-1",
+            "lease_id": LEASE,
+            "provider": "byoc_kubernetes",
+            "code": "attempts_exhausted",
+            "attempts": 2,
+            "request_id": "req-1",
+        },
+    )
+    result, store, *_ = go(request(), Provider([OK], [ABSENT]))
+    check(
+        "I4",
+        "a cleared result is exactly this",
+        result.to_dict()["code"] == "cleared"
+        and result.to_dict()["record"]["last_code"] == "verified_absent"
+        and result.code == "cleared"
+        and store.written[-1].last_code == "verified_absent",
+    )
+    result, store, *_ = go(request(), Provider([refused("job_not_found")], [ABSENT]))
+    check(
+        "I5",
+        "an already-absent clear records its basis",
+        store.written[-1].last_code == "already_absent" and result.code == "cleared",
+    )
+    result, *_ = go(request(max_attempts=0), Provider([OK], [ABSENT]))
+    check(
+        "I6",
+        "a refusal carries its attempt count",
+        result.attempts == 0 and result.to_dict()["record"] is None,
+    )
+    result, store, *_ = go(request(), Provider([blocked("job_create_failed")], [ABSENT]))
+    check(
+        "I7",
+        "a stop records the stop code",
+        store.written[-1].last_code == "termination_blocked"
+        and result.code == "termination_blocked",
+    )
+    result, store, *_ = go(request(), Provider([refused("holder_conflict")], [ABSENT]))
+    check(
+        "I8",
+        "a refusal stop records termination_refused",
+        store.written[-1].last_code == "termination_refused",
+    )
+    result, store, *_ = go(request(), Provider([OK], [PRESENT]))
+    check(
+        "I9",
+        "a present read-back is recorded as such on the way",
+        store.written[-1].last_code == "attempts_exhausted",
+    )
+    # the key
+    check("I10", "the key is org/job/lease", request().key() == "org-1/job-1/" + LEASE)
+    # exact matching: no case or whitespace tolerance
+    for bad in ("BYOC_KUBERNETES", " byoc_kubernetes", "byoc_kubernetes "):
+        check(
+            f"I11-{bad!r}",
+            "the provider name is exact",
+            go(request(provider=bad), Provider([OK], [ABSENT]))[0].code == "invalid_request",
+        )
+    for kind in (" absent", "ABSENT", "absent "):
+        result, *_ = go(request(), Provider([OK], [vt.Inventory(kind=kind)]))
+        check(
+            f"I12-{kind!r}",
+            "an inventory kind is exact",
+            result.status == vt.RECONCILIATION_REQUIRED,
+        )
+        result, *_ = go(
+            request(),
+            Provider(
+                [OK],
+                [vt.Inventory(kind=kind.replace("absent", "present").replace("ABSENT", "PRESENT"))],
+            ),
+        )
+        check(
+            f"I12p-{kind!r}",
+            "a malformed present kind is unreadable, not present",
+            result.status == vt.RECONCILIATION_REQUIRED,
+        )
+    for kind in (" terminated", "TERMINATED", "terminated "):
+        result, *_ = go(
+            request(), Provider([vt.TerminationOutcome(kind=kind, verified=True)], [ABSENT])
+        )
+        check(
+            f"I13-{kind!r}",
+            "an outcome kind is exact",
+            result.status == vt.RECONCILIATION_REQUIRED and result.attempts == 3,
+        )
+    for kind in (" refused", "REFUSED", "blocked "):
+        p = Provider([vt.TerminationOutcome(kind=kind, code="job_not_found")], [ABSENT])
+        result, *_ = go(request(), p)
+        check(
+            f"I14-{kind!r}",
+            "a refused/blocked kind is exact",
+            result.status == vt.RECONCILIATION_REQUIRED,
+        )
+    for code in (" cluster_unreachable", "CLUSTER_UNREACHABLE"):
+        p = Provider([blocked(code)], [ABSENT])
+        result, *_ = go(request(), p)
+        check(
+            f"I15-{code!r}",
+            "a transient code is exact (anything else stops)",
+            p.terminate_calls == 1 and result.code == "termination_blocked",
+        )
+    for code in (" job_not_found", "JOB_NOT_FOUND"):
+        p = Provider([refused(code)], [ABSENT])
+        result, *_ = go(request(), p)
+        check(
+            f"I16-{code!r}",
+            "a not-found code is exact",
+            result.status == vt.RECONCILIATION_REQUIRED and result.code == "termination_refused",
+        )
+    p = Provider([blocked("job_not_found")], [ABSENT])
+    result, *_ = go(request(), p)
+    check(
+        "I17",
+        "only a REFUSED not-found clears; a BLOCKED one does not",
+        result.status == vt.RECONCILIATION_REQUIRED,
+    )
+    # holder compare is exact
+    for held in ("HOLDER-1", " holder-1", "holder-1 "):
+        p = Provider([OK], [vt.Inventory(kind="present", holder_ref=held)])
+        result, *_ = go(request(provider="local_nvidia", holder_ref="holder-1"), p)
+        check(
+            f"I18-{held!r}", "the holder compare is exact", result.code == "cleanup_owner_mismatch"
+        )
+    # the deadline is inclusive of its edge
+    p = Provider([blocked("cluster_unreachable")], [ABSENT])
+    result, *_ = go(request(max_attempts=5, backoff_seconds=10, deadline_seconds=10), p)
+    check(
+        "I19",
+        "an elapsed time equal to the deadline stops",
+        result.code == "deadline_exceeded" and p.terminate_calls == 1,
+    )
+    p = Provider([blocked("cluster_unreachable")], [ABSENT])
+    result, *_ = go(request(max_attempts=5, backoff_seconds=10, deadline_seconds=10.5), p)
+    check("I20", "a deadline not yet reached allows another attempt", p.terminate_calls == 2)
+    # inventory read-back falls back to unknown with its code
+    check(
+        "I21",
+        "an unreadable inventory is unknown/inventory_unreadable",
+        run(vt._safe_inventory(Provider([OK], [RuntimeError("x")]), LEASE))
+        == vt.Inventory(kind="unknown", code="inventory_unreadable"),
+    )
+    check(
+        "I22",
+        "a malformed inventory is unknown/inventory_unreadable",
+        run(vt._safe_inventory(Provider([OK], ["x"]), LEASE))
+        == vt.Inventory(kind="unknown", code="inventory_unreadable"),
+    )
+    # the adapters, field for field
+    from types import SimpleNamespace as NS
+
+    class Scripted:
+        def __init__(self, t: Any = None, s: Any = None) -> None:
+            self.t, self.s = t, s
+
+        async def terminate(self, lease_id: str) -> Any:
+            return self.t
+
+        async def get_status(self, lease_id: str) -> Any:
+            return self.s
+
+    local = lambda t=None, s=None: vt.adapt_local_nvidia_provider(Scripted(t, s))  # noqa: E731
+    byoc = lambda t=None, s=None: vt.adapt_byoc_provider(Scripted(t, s))  # noqa: E731
+    term = lambda port: run(port.terminate(LEASE))  # noqa: E731
+    inv = lambda port: run(port.inventory(LEASE))  # noqa: E731
+    T = vt.TerminationOutcome
+    Inv = vt.Inventory
+    check(
+        "J1",
+        "local: TERMINATED+released is verified",
+        term(local(NS(status="TERMINATED", state="released")))
+        == T(kind="terminated", verified=True),
+    )
+    check(
+        "J2",
+        "local: TERMINATED but not released is not terminated",
+        term(local(NS(status="TERMINATED", state="active")))
+        == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J3",
+        "local: released state alone is not a termination",
+        term(local(NS(status="REFUSED", state="released", code="lease_not_found")))
+        == T(kind="refused", code="lease_not_found"),
+    )
+    check(
+        "J4",
+        "local: a blocked answer",
+        term(local(NS(status="BLOCKED", code="x_y"))) == T(kind="blocked", code="x_y"),
+    )
+    check(
+        "J5",
+        "local: a refusal without a str code",
+        term(local(NS(status="REFUSED", code=None))) == T(kind="refused", code="provider_error"),
+    )
+    check(
+        "J6",
+        "local: an unknown status",
+        term(local(NS(status="OTHER", code="x"))) == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J7",
+        "local: status REFUSED is exact",
+        term(local(NS(status=" refused", code="x"))) == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J8",
+        "local inventory: released",
+        inv(local(s=NS(status="STATUS", state="released", holder_ref="h")))
+        == Inv(kind="absent", holder_ref="h"),
+    )
+    check(
+        "J9",
+        "local inventory: active",
+        inv(local(s=NS(status="STATUS", state="active", holder_ref="h")))
+        == Inv(kind="present", holder_ref="h"),
+    )
+    check(
+        "J10",
+        "local inventory: odd state",
+        inv(local(s=NS(status="STATUS", state="weird", holder_ref="h")))
+        == Inv(kind="unknown", holder_ref="h", code="inventory_unreadable"),
+    )
+    check(
+        "J11",
+        "local inventory: odd state, no holder",
+        inv(local(s=NS(status="STATUS", state="weird", holder_ref=5)))
+        == Inv(kind="unknown", holder_ref=None, code="inventory_unreadable"),
+    )
+    check(
+        "J12",
+        "local inventory: a refusal keeps its code",
+        inv(local(s=NS(status="REFUSED", code="lease_not_found")))
+        == Inv(kind="unknown", code="lease_not_found"),
+    )
+    check(
+        "J13",
+        "local inventory: a refusal with no code",
+        inv(local(s=NS(status="REFUSED"))) == Inv(kind="unknown", code="inventory_unreadable"),
+    )
+    check(
+        "J14",
+        "local inventory: a non-STATUS is never read as a state",
+        inv(local(s=NS(status="OTHER", state="released", code="c")))
+        == Inv(kind="unknown", code="c"),
+    )
+    ok = NS(status="TERMINATED", verified=True)
+    check("J15", "byoc: TERMINATED+verified", term(byoc(ok)) == T(kind="terminated", verified=True))
+    check(
+        "J16",
+        "byoc: TERMINATED but not verified",
+        term(byoc(NS(status="TERMINATED", verified=False)))
+        == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J17",
+        "byoc: verified without TERMINATED",
+        term(byoc(NS(status="X", verified=True, code="c")))
+        == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J18",
+        "byoc: verified must be True, not truthy",
+        term(byoc(NS(status="TERMINATED", verified=1))) == T(kind="blocked", code="provider_error"),
+    )
+    check(
+        "J19",
+        "byoc: BLOCKED keeps its code",
+        term(byoc(NS(status="BLOCKED", code="cluster_unreachable")))
+        == T(kind="blocked", code="cluster_unreachable"),
+    )
+    check(
+        "J20",
+        "byoc inventory: STATUS is present",
+        inv(byoc(s=NS(status="STATUS"))) == Inv(kind="present"),
+    )
+    check(
+        "J21",
+        "byoc inventory: only job_not_found is absent",
+        inv(byoc(s=NS(status="REFUSED", code="job_not_found"))) == Inv(kind="absent"),
+    )
+    check(
+        "J22",
+        "byoc inventory: another refusal is unknown with its code",
+        inv(byoc(s=NS(status="REFUSED", code="invalid_request")))
+        == Inv(kind="unknown", code="invalid_request"),
+    )
+    check(
+        "J23",
+        "byoc inventory: job_not_found under another status is unknown",
+        inv(byoc(s=NS(status="BLOCKED", code="job_not_found")))
+        == Inv(kind="unknown", code="job_not_found"),
+    )
+    check(
+        "J24",
+        "byoc inventory: no code",
+        inv(byoc(s=NS(status="BLOCKED"))) == Inv(kind="unknown", code="inventory_unreadable"),
+    )
+    check(
+        "J25",
+        "byoc inventory: status is exact",
+        inv(byoc(s=NS(status=" status"))) == Inv(kind="unknown", code="inventory_unreadable"),
+    )
+    check(
+        "J26",
+        "byoc: status is exact",
+        term(byoc(NS(status=" blocked", code="c"))) == T(kind="blocked", code="provider_error"),
+    )
+
+
 def main() -> None:
     part_a_validation()
     part_b_write_ahead()
@@ -792,6 +1145,7 @@ def main() -> None:
     part_f_replay()
     part_g_authority()
     part_h_real_providers()
+    part_i_exactness()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
