@@ -41,6 +41,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from workers.training.auto_config_rule_engine import ModelFacts, _peak_bytes
 from workers.training.auto_config_rule_table import RULE_TABLE
+from workers.training.nvidia_environment_validation import (
+    BlockedEnvironment,
+    SupportedNvidiaProfile,
+    blocked_by_gpu_absence,
+)
 from workers.training.training_config_schema import (
     BudgetFacts,
     ResolvedTrainingConfig,
@@ -65,6 +70,8 @@ __all__ = [
     "RateProfile",
     "ThroughputObservation",
     "estimate_compute",
+    "recorded_inventory",
+    "recorded_profile_blocked",
     "estimate_on_device",
 ]
 
@@ -578,3 +585,38 @@ def _estimate(
         inputs_sha256=_digest(inputs),
         as_of=request.as_of,
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# A RECORDED FTF-0705 profile (FTF-0703: the API estimates on what the worker recorded; it never
+# probes the machine itself)
+# ---------------------------------------------------------------------------------------------
+
+
+def recorded_profile_blocked(
+    profile: SupportedNvidiaProfile | BlockedEnvironment,
+) -> BlockedEstimate | None:
+    """The typed BLOCKED estimate of a recorded BLOCKED profile: its own FTF-0705 code and
+    detail, BLOCKED_EXTERNAL exactly when the machine has no NVIDIA GPU (the rule
+    `LocalNvidiaProvider.estimate_now` applies to a live probe). None for a SUPPORTED profile."""
+    if type(profile) is BlockedEnvironment:
+        return BlockedEstimate(
+            provider="local_nvidia",
+            code=profile.code,
+            detail=profile.detail,
+            blocked_external=blocked_by_gpu_absence(profile),
+        )
+    return None
+
+
+def recorded_inventory(
+    profile: SupportedNvidiaProfile | BlockedEnvironment,
+) -> tuple[InventoryDevice, ...]:
+    """The inventory of a recorded SUPPORTED profile, built by the provider's own mapping
+    (qualified = in `qualified_device_indices`). Anything else is a `ValueError`."""
+    if type(profile) is not SupportedNvidiaProfile:
+        raise ValueError("only a SUPPORTED profile has an inventory")
+    # Imported here: the provider module imports this one.
+    from workers.training.local_nvidia_provider import _inventory
+
+    return _inventory(profile).devices

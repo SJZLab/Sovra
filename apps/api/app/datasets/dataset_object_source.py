@@ -35,6 +35,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Protocol
 
+from packages.security.privacy_boundary import PrivacyBoundaryError
+from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
 from sqlalchemy.orm import Session
 
 from app.datasets.dataset_upload_store import (
@@ -53,6 +55,7 @@ __all__ = [
     "DatasetObjectStorage",
     "DatasetSourceChangedError",
     "DatasetSourceInconsistentError",
+    "DatasetStorageOutsideBoundaryError",
     "open_dataset_source",
 ]
 
@@ -61,6 +64,14 @@ __all__ = [
 SOURCE_TYPE = "upload"
 _CHUNK_SIZE = 1024 * 1024
 _WINDOW_BYTES = 8 * 1024 * 1024
+
+
+class DatasetStorageOutsideBoundaryError(RuntimeError):
+    """The declared private boundary refused the dataset's object store before any
+    request (FTF-H027-P4b). A refusal, never an outage: it is not an
+    `UploadStorageUnavailableError` and must not be retried as one. Content-free."""
+
+    code = "storage_outside_boundary"
 
 
 class _StreamingClient(Protocol):
@@ -115,6 +126,10 @@ def _stream(storage: DatasetObjectStorage, key: str, expected_size: int) -> Iter
     except S3Error as exc:
         raise UploadStorageUnavailableError(
             f"stream_object_windows: storage answered {exc.status_code} {exc.code}"
+        ) from None
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise DatasetStorageOutsideBoundaryError(
+            "stream_object_windows: the object store is outside the declared private boundary"
         ) from None
     except (UploadStorageUnavailableError, DatasetSourceChangedError):
         raise

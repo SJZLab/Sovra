@@ -24,11 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import io
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -36,12 +34,9 @@ from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from packages.security.privacy_boundary import (
-    BoundaryStream,
-    BoundaryTransportError,
     PrivateBoundary,
-    boundary_profiles,
-    open_boundary_stream,
     runtime_private_boundary,
+    urlopen_in_boundary,
 )
 
 _ALGORITHM = "AWS4-HMAC-SHA256"
@@ -328,29 +323,6 @@ def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
 _FROM_ENVIRONMENT = object()
 
 
-class _BoundaryResponse(AbstractContextManager["_BoundaryResponse"]):
-    """The slice of `http.client.HTTPResponse` this client reads, over a
-    `BoundaryStream`; a transport failure mid-read surfaces as `OSError` exactly
-    as the urllib path's would."""
-
-    def __init__(self, stream: BoundaryStream) -> None:
-        self._stream = stream
-        self.status = stream.status
-        self.headers = stream.headers
-
-    def read(self, amt: int | None = None) -> bytes:
-        try:
-            return self._stream.read(amt)
-        except BoundaryTransportError:
-            raise OSError("in-boundary read failed") from None
-
-    def close(self) -> None:
-        self._stream.close()
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-
 class S3Client:
     """Minimal, real SigV4-signed S3-compatible client -- exactly the
     operations FTF-R017's storage-semantics evidence needs, not a general
@@ -392,38 +364,13 @@ class S3Client:
         self._debug = debug
 
     def _open(self, request: urllib.request.Request) -> Any:
-        """urllib without a boundary; through the declared boundary with one.
-        Both raise `urllib.error.HTTPError` for a non-2xx answer and
-        `urllib.error.URLError` when the connection fails, so every caller's
-        handling is unchanged. A boundary refusal (undeclared endpoint, profile)
-        is never an outage: it propagates as its own coded error."""
-        if self._boundary is None:
-            return urllib.request.urlopen(request, timeout=self._timeout)  # noqa: S310
-        headers = {k: v for k, v in request.header_items() if k.lower() != "host"}
-        try:
-            stream = open_boundary_stream(
-                self._boundary,
-                self._surface,
-                request.full_url,
-                method=request.get_method(),
-                headers=headers,
-                body=cast("bytes | None", request.data),
-                timeout=self._timeout,
-                **boundary_profiles(self._boundary),
-            )
-        except BoundaryTransportError:
-            raise urllib.error.URLError("in-boundary connection failed") from None
-        if stream.status >= 300:  # no redirect is followed off the declared endpoint
-            try:
-                body = stream.read()
-            except BoundaryTransportError:
-                body = b""
-            finally:
-                stream.close()
-            raise urllib.error.HTTPError(
-                request.full_url, stream.status, stream.reason, stream.headers, io.BytesIO(body)
-            )
-        return _BoundaryResponse(stream)
+        """urllib without a boundary; through the declared boundary with one
+        (`urlopen_in_boundary`): a non-2xx answer is `urllib.error.HTTPError`, a failed
+        connection `urllib.error.URLError`, so every caller's handling is unchanged.
+        A boundary refusal is never an outage: it raises its own coded error."""
+        return urlopen_in_boundary(
+            request, boundary=self._boundary, surface=self._surface, timeout=self._timeout
+        )
 
     def _request(
         self,
@@ -676,13 +623,21 @@ class S3Client:
         )
         try:
             with self._open(request) as resp:
+                declared = resp.headers.get("Content-Length")
+                received = 0
                 while True:
                     chunk = resp.read(chunk_size)
                     if not chunk:
-                        return
+                        break
+                    received += len(chunk)
                     yield chunk
         except urllib.error.HTTPError as exc:
             raise S3Error(exc.code, "Unknown", exc.reason or "", "") from exc
+        # urllib's read(amt) ends quietly when the server closes early, so an object
+        # cut short would pass as complete (FTF-H027-P4b): the bytes received must be
+        # the Content-Length the server declared.
+        if declared is not None and received != int(declared):
+            raise S3Error(200, "ShortRead", "object stream ended before its declared length", "")
 
     def stream_object_windows(
         self,
