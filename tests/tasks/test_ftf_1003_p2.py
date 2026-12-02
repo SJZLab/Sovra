@@ -1906,6 +1906,29 @@ def edge_suite() -> None:
         )
     check("stat: own process has a start time", vc.process_start_time(os.getpid()) is not None)
 
+    idle = vc.ServingController(
+        organization_id=ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+    )
+    check("health before any launch: neither live nor ready", idle.health() == (False, False))
+    check("serving id before any launch: none", idle.serving_id() is None)
+    zombie = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    started = vc.process_start_time(zombie.pid)
+    deadline = time.monotonic() + 5
+    while vc.process_start_time(zombie.pid) is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    check(
+        "an exited, unreaped child reads as gone (zombie)",
+        started is not None
+        and vc.process_start_time(zombie.pid) is None
+        and zombie.returncode is None,
+    )
+    zombie.wait()
     verdict, calls = scripted_stop([False], [], 5.0)
     check(f"stop: already gone -> True, no signal ({calls})", verdict and calls == [("alive",)])
     verdict, calls = scripted_stop([True, False], [0.0, 1.0], 5.0)

@@ -789,16 +789,11 @@ class ServingController:
                 return True
             deadline = self._clock() + wait
             while self._clock() < deadline:
-                if self._reaped(pid) or not _alive(pid, start_time):
+                # an exited child is a zombie until reaped, and a zombie is not alive
+                if not _alive(pid, start_time):
                     return True
                 self._sleep(0.2)
         return not _alive(pid, start_time)
-
-    def _reaped(self, pid: int) -> bool:
-        supervision = self._supervision
-        if supervision is not None and supervision.process.pid == pid:
-            return supervision.process.poll() is not None
-        return False
 
     def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
         """The engine is verifiably gone (or never started): release the lease, close the record.
