@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="attr-defined,index,misc,union-attr"
+# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment"
 # ruff: noqa: E501
 """FTF-1003-P4 -- BYOC serving, the parts that need no cluster.
 

@@ -19,7 +19,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,7 +34,9 @@ from workers.deploy.serving_pod import parse_plan, run_pod  # noqa: E402
 STAND_IN = Path(__file__).resolve().parent / "ftf_1003_stand_in_engine.py"
 
 
-def stand_in_launcher(mode: str):  # type: ignore[no-untyped-def]
+def stand_in_launcher(
+    mode: str,
+) -> Callable[[Sequence[str], Mapping[str, str], Path], subprocess.Popen[bytes]]:
     def launch(argv: Sequence[str], env: Mapping[str, str], cwd: Path) -> subprocess.Popen[bytes]:
         return subprocess.Popen(
             [sys.executable, str(STAND_IN), mode, *argv],
