@@ -142,6 +142,11 @@ def section_g() -> None:
         "the Dataplane V2 rule in one policy and the 988 rule in another: still open",
         is_open(cluster(DATAPLANE, extra_policy=[SERVER]), gke()),
     )
+    check(
+        "G5b",
+        "the same split with the 988 rule's policy listed first: still open (each policy alone)",
+        is_open(cluster(SERVER, extra_policy=[DATAPLANE]), gke()),
+    )
     codes, _ = findings(cluster(extra_policy=[SERVER, DATAPLANE]), gke())
     check(
         "G6",
@@ -176,6 +181,8 @@ def section_g() -> None:
         ),
         "no ports (every port)": near(ports=None),
         "an empty ports list": near(ports=[]),
+        "a float port": near(ports=[{"protocol": "TCP", "port": 988.0}]),
+        "an extra rule key": {**SERVER, "extra": True},
         "a second peer": near(
             to=[{"ipBlock": {"cidr": "169.254.169.252/32"}}, {"ipBlock": {"cidr": "8.8.8.8/32"}}]
         ),
