@@ -1897,7 +1897,6 @@ OUTBOUND_IS_RESOLUTION: dict[tuple[str, str, str], str] = {
     ("POST", _LC_MODELS + "/{model_name}/training-artifact", "model_name"): (
         "gateway catalog lookup"
     ),
-    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): "gateway catalog lookup",
 }
 
 
@@ -2764,11 +2763,20 @@ def fault_state(name: str, owner: Engine, tenants: dict[str, dict[str, Any]]) ->
                     ids["ingestion_source_connection"],
                     f"{name_}-{key}-legacy",
                 )
+    legacy = [ids["dataset_source_ingestion"] for ids, _row in saved]
     try:
         yield
     finally:
         for ids, row_id in saved:
             ids["dataset_source_ingestion"] = row_id
+        # The legacy rows go too (only UPDATE of a final row is guarded; DELETE is not), so a
+        # later run over these connections never lists a row the store could not have written.
+        # The disposables the fault seeded live in their own throwaway projects.
+        with owner.begin() as conn:
+            conn.execute(
+                text("DELETE FROM dataset_source_ingestions WHERE id = ANY(:ids)"),
+                {"ids": legacy},
+            )
 
 
 _ORG_ROUTE = "/api/v1/organizations/{organization_id}"
@@ -2846,6 +2854,12 @@ FAULTS: dict[str, tuple[frozenset[tuple[str, str]], bool]] = {
         False,
     ),
 }
+
+
+#: Faults whose RED count is exact: the legacy seed reddens exactly the 33 own ingestion cells
+#: (9 GET list + 12 GET item + 12 POST run); GitHub answering reddens at least both table entries
+#: and is checked by `unroutable_upstream_problems`, so only its floor is implied by RED > 0.
+FAULT_EXACT_RED: dict[str, int] = {"legacy-ingestion-watermark": 33}
 
 
 def run_fault(
@@ -2962,7 +2976,16 @@ def main() -> None:
         print("fault -> RED (each must be RED; the clean run above is the GREEN baseline):")
         for name, cells, red in fault_rows:
             print(f"FAULT {name}: {red}/{cells} cells RED -> {'RED' if red else 'GREEN (BAD)'}")
-        if failed or report.not_driven or any(red == 0 for _n, _c, red in fault_rows):
+        # A fault whose exact RED count is known is asserted exactly, so a partial regression
+        # (e.g. only the list cells turning RED) cannot pass as "RED".
+        inexact = [
+            (n, red, FAULT_EXACT_RED[n])
+            for n, _c, red in fault_rows
+            if n in FAULT_EXACT_RED and red != FAULT_EXACT_RED[n]
+        ]
+        for name, red, want in inexact:
+            print(f"FAULT {name}: {red} RED cells, exactly {want} required")
+        if failed or report.not_driven or inexact or any(red == 0 for _n, _c, red in fault_rows):
             sys.exit(1)
 
 

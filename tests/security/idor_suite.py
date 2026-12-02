@@ -861,9 +861,9 @@ def indistinguishability_problems(
 class UnroutableUpstream:
     """One exception to "a 5xx on an own request is a positive-control FAILURE": a route-verb
     whose own request must reach an upstream that is unroutable BY DESIGN in the matrix
-    environment. Asserted exactly: the status, the typed code, and the number of own cells (one
-    per admitted role) that answer it -- a cell answering anything else, or an entry hit by more
-    or fewer cells (its cause removed), is RED."""
+    environment. Asserted exactly: the status, the typed code, and the number of own cells that
+    answer it (one per row slot of the route-verb, for each admitted role) -- a cell answering
+    anything else, or an entry hit by more or fewer cells (its cause removed), is RED."""
 
     status: int
     code: str  # a regex the typed `detail` must FULLY match (see `_GITHUB_DNS`)
