@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -452,18 +453,25 @@ def estimate_compute(
     return _estimate(DeviceDescriptor.from_inventory(device), request)
 
 
+_TRIMMED_TEXT = re.compile(r"\S(?:.*\S)?")
+
+
+def _trimmed_text(value: object) -> bool:
+    """A non-empty one-line string with no surrounding whitespace."""
+    return type(value) is str and _TRIMMED_TEXT.fullmatch(value) is not None
+
+
 def _well_formed_device(device: object) -> bool:
     if type(device) is not DeviceDescriptor:
         return False
     sizes = (device.memory_total_bytes, device.memory_free_bytes)
     return (
         device.provider in ESTIMATE_PROVIDERS
-        and (device.name is None or (type(device.name) is str and device.name != ""))
+        and (device.name is None or _trimmed_text(device.name))
         and all(size is None or (type(size) is int and size > 0) for size in sizes)
         and type(device.count) is int
         and device.count > 0
-        and type(device.source) is str
-        and device.source != ""
+        and _trimmed_text(device.source)
         and type(device.block) is dict
     )
 

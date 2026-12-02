@@ -4147,6 +4147,12 @@ def section_r() -> None:
             {"count": True},
             {"count": "1"},
             {"source": ""},
+            {"source": " " + GFD_SOURCE},
+            {"source": "a\nb"},
+            {"name": " " + A100},
+            {"name": A100 + "\n"},
+            {"provider": " byoc_kubernetes"},
+            {"provider": "BYOC_KUBERNETES"},
             {"source": None},
             {"block": []},
         )
@@ -4173,7 +4179,8 @@ def section_r() -> None:
         "the local descriptor reproduces the local device block and digest input",
         ce.DeviceDescriptor.from_inventory(t6.device()).block == local["device"]
         and ce.DeviceDescriptor.from_inventory(t6.device()).facts == t6.device().to_dict()
-        and ce.DeviceDescriptor.from_inventory(t6.device()).count == 1,
+        and ce.DeviceDescriptor.from_inventory(t6.device()).count == 1
+        and ce.DeviceDescriptor.from_inventory(t6.device()).source == "nvidia-smi",
     )
     check(
         "R51",
