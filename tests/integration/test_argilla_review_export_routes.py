@@ -707,6 +707,19 @@ def section_routes(live: Live) -> dict[str, Any]:
             "Y6/V3: the flag clears when the queue is back to exactly what was exported",
             back.get("source_changed_since_export") is False,
         )
+        # Another queue of the same project moving (an accept, then a drifted item) never touches
+        # this export's flag.
+        world.respond(second_queue, 0, second_data, bob, "accept")
+        env.execute(
+            "UPDATE review_items SET status = 'drift', drift_reason = 'record_edited' "
+            "WHERE queue_id = :q AND batch_position = 1",
+            q=second_queue.id,
+        )
+        isolated = c.call("GET", path(org, project, queue.id, first["id"]), "admin").json
+        check(
+            f"Y6/V3: another queue's accept and drifted item do not touch this flag ({isolated.get('source_change_reasons')})",
+            isolated.get("source_changed_since_export") is False,
+        )
         prov_before = P3.provenance(env, first["id"])
         identity_store.revoke_reviewer_identity(
             env.factory,
@@ -759,6 +772,11 @@ def section_routes(live: Live) -> dict[str, Any]:
             and later.get("record_count") == 1
             and set(prov_later) == {f"{data.id}:1"}
             and str(alice.identity.id) not in set().union(*prov_later.values()),
+        )
+        own = c.call("GET", path(org, project, queue.id, later.get("id")), "admin").json
+        check(
+            f"Y6/V3: the later export's flag reads its own provenance only ({own.get('source_change_reasons')})",
+            own.get("source_changed_since_export") is False,
         )
 
     return {"data": data, "queue": queue, "bob": bob}

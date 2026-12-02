@@ -416,7 +416,12 @@ def test_d_owner_client() -> None:
         "argilla_review_scopes" in session.statements[0]
         and "component_key = 'argilla'" in session.statements[0]
         and "b.organization_id = s.organization_id" in session.statements[0]
-        and seen["params"] == {"scope": uuid.UUID(int=7)},
+        and seen["params"] == {"scope": uuid.UUID(int=7)}
+        and " ".join(session.statements[0].split()).endswith(
+            "FROM argilla_review_scopes s JOIN component_bindings b ON b.organization_id = "
+            "s.organization_id AND b.id = s.component_binding_id WHERE s.id = :scope AND "
+            "b.component_key = 'argilla'"
+        ),
     )
     if api is not None:
         transport = api._transport if hasattr(api, "_transport") else api.transport
@@ -1248,10 +1253,77 @@ def test_h_v3_at_read_time() -> None:
             i=alice.identity_id,
         )
         check("H", "restored: unchanged again", flag() == (False, []))
+        # Rows of ANOTHER queue never enter this export's flag: a drifted item, an eligible
+        # accept on it, and a membership row of another organization in this very scope.
+        other_queue, other_item = uuid.uuid4(), uuid.uuid4()
+        env.sql(
+            "INSERT INTO review_items (id, organization_id, queue_id, record_id, batch_position, "
+            "group_id, record_sha256, fields_sha256, status) VALUES (:i, :o, :q, 'other:0', 0, 'g', "
+            ":h, :h, 'drift')",
+            i=other_item,
+            o=env.org,
+            q=other_queue,
+            h="0" * 64,
+        )
+        env.sql(
+            "INSERT INTO review_responses (organization_id, queue_id, item_id, identity_id, "
+            "decision, response_sha256, argilla_response_id) VALUES (:o, :q, :i, :a, 'accept', :h, :u)",
+            o=env.org,
+            q=other_queue,
+            i=other_item,
+            a=bob.identity_id,
+            h="1" * 64,
+            u=str(uuid.uuid4()),
+        )
+        check(
+            "H",
+            "another queue's drifted item and accept do not touch this export's flag",
+            flag() == (False, []),
+        )
+        env.sql(
+            "UPDATE argilla_workspace_members SET status = 'revoked' WHERE identity_id = :i",
+            i=alice.identity_id,
+        )
+        env.sql(
+            "INSERT INTO argilla_workspace_members (organization_id, scope_id, identity_id, status) "
+            "VALUES (:o, :s, :i, 'active')",
+            o=uuid.uuid4(),
+            s=queue.scope_id,
+            i=alice.identity_id,
+        )
+        check(
+            "H",
+            "a membership row of another organization never makes a reviewer eligible here",
+            flag() == (True, ["approvals_changed"]),
+        )
+        env.sql(
+            "UPDATE argilla_workspace_members SET status = 'active' WHERE identity_id = :i "
+            "AND organization_id = :o",
+            i=alice.identity_id,
+            o=env.org,
+        )
+        # A second completed export of the same queue: each flag reads its OWN provenance.
+        env.sql(
+            "UPDATE review_responses SET decision = 'reject' WHERE identity_id = :i AND queue_id = :q",
+            i=bob.identity_id,
+            q=queue.id,
+        )
+        second = r.post(queue.id, "p4-key-v3-second", purpose="validation").json()
+        check(
+            "H",
+            f"a second export reads its own provenance only ({second.get('status')} {second.get('source_change_reasons')})",
+            second.get("status") == "completed"
+            and second["source_changed_since_export"] is False
+            and flag() == (True, ["approvals_changed"]),
+        )
         env.sql(
             "UPDATE review_items SET status = 'drift' WHERE record_id = :r", r=f"{env.dataset_id}:2"
         )
-        check("H", "an item in drift is reported", flag() == (True, ["review_item_drift"]))
+        check(
+            "H",
+            "an item in drift is reported",
+            flag() == (True, ["review_item_drift", "approvals_changed"]),
+        )
         check(
             "H",
             "the reads wrote nothing to the export row",
@@ -1265,8 +1337,14 @@ def test_h_v3_at_read_time() -> None:
         check(
             "H",
             "the list reports the same flag",
-            [(i["source_changed_since_export"], i["source_change_reasons"]) for i in listed]
-            == [(True, ["review_item_drift"])],
+            {
+                i["id"]: (i["source_changed_since_export"], i["source_change_reasons"])
+                for i in listed
+            }
+            == {
+                made["id"]: (True, ["review_item_drift", "approvals_changed"]),
+                second["id"]: (True, ["review_item_drift"]),
+            },
         )
 
 
@@ -1724,6 +1802,30 @@ def test_i_route_edges() -> None:
             )
             return export_id
 
+        # Defence in depth on the project predicates (PostgreSQL's composite FK makes such a row
+        # impossible; SQLite has no FK, so the predicate itself is what is tested here).
+        stray = str(uuid.uuid4())
+        env.sql(
+            "INSERT INTO review_exports (id, organization_id, project_id, queue_id, idempotency_key, "
+            "target_purpose, target_dataset_name, export_mapping_sha256, status, failure_code, "
+            "created_by) VALUES (:i, :o, :p, :q, 'stray-key-1', 'training', 'x', :m, 'failed', "
+            "'no_approved_records', 'seed')",
+            i=stray,
+            o=env.org,
+            p=uuid.uuid4(),
+            q=queue.id,
+            m="0" * 64,
+        )
+        check(
+            "I",
+            "an export of this queue recorded under another project is never read",
+            r.get(queue.id, stray).status_code == 404,
+        )
+        check(
+            "I",
+            "... nor listed",
+            stray not in [i["id"] for i in r.get(queue.id).json()["items"]],
+        )
         insert("p4-key-odd-pending", "PENDING", None)
         got = r.post(queue.id, "p4-key-odd-pending")
         check(
