@@ -186,6 +186,7 @@ x-byoc-kubernetes:
     - holder_conflict
     - job_not_found
     - logs_not_available
+    - lease_not_active
   blocked_codes:
     - admission_not_configured
     - admission_blocked

@@ -5499,6 +5499,16 @@ def section_u() -> None:
         is_blocked(r, "lease_store_unavailable", "provision") and not creates(kk),
     )
     kk = FakeK8s()
+    st = leases_of(kk)
+    r = provider(kk).provision_now(request())
+    order = [c[0] for c in st.calls if c[0] in ("acquire", "get")]
+    check(
+        "U7b",
+        "FTF-0808-F1: provision re-reads its lease before the create and after the read-back "
+        f"(acquire, then two fence reads) ({order})",
+        isinstance(r, bk.KubernetesJobLease) and order == ["acquire", "get", "get"],
+    )
+    kk = FakeK8s()
     kk.fail["create"] = R(1, "", "Error from server (Forbidden): jobs.batch is forbidden")
     st = leases_of(kk)
     r = provider(kk).provision_now(request())
