@@ -22,7 +22,7 @@ organization's lease are the same `lease_not_found`.
   replay (`already_released`), never a second release time; an id that is not this organization's
   is `lease_not_found`.
 
-FTF-0804-P3c (migration 00xx_byoc_job_leases) adds the `byoc_kubernetes` provider's JOB leases to
+FTF-0804-P3c (migration 0051_byoc_job_leases) adds the `byoc_kubernetes` provider's JOB leases to
 the same table (one set of fencing rules): `acquire_job_lease`, `get_job_lease` and
 `release_job_lease` record one active lease per Kubernetes Job (its resource id), replay-safe per
 holder, with the epoch from the same sequence (never from the caller). The local functions above

@@ -23,7 +23,7 @@ holder-bound release and the fencing epoch fixes both in one place):
 Downgrade restores the old shape. It fails (NOT NULL / CHECK violation) while any BYOC row exists,
 so it can never silently drop a lease.
 
-Revision ID: 00xx_byoc_job_leases
+Revision ID: 0051_byoc_job_leases
 Revises: 0049_evaluation_case_artifacts
 Create Date: 2026-12-02
 """
@@ -34,7 +34,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "00xx_byoc_job_leases"
+revision = "0051_byoc_job_leases"
 down_revision = "0049_evaluation_case_artifacts"
 branch_labels = None
 depends_on = None

@@ -2,7 +2,7 @@
 # mypy: disable-error-code="arg-type,attr-defined,return-value,assignment,method-assign,misc,func-returns-value,union-attr,index,no-untyped-def,var-annotated,call-arg"
 # ruff: noqa: E501
 """FTF-0804-P3c real proof: byoc_kubernetes JOB leases in the FTF-0803-P2 lease table on a live
-PostgreSQL 16 (migration 00xx_byoc_job_leases).
+PostgreSQL 16 (migration 0051_byoc_job_leases).
 
 - migrations: upgrade head, downgrade by name to 0049, upgrade head; exactly one head with the new
   revision on its chain; a downgrade while a BYOC row exists is refused (no lease silently dropped);
@@ -69,7 +69,7 @@ from app.compute import device_lease_store as store  # noqa: E402
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 
 CID = "FTF-0804-P3c"
-REVISION = "00xx_byoc_job_leases"
+REVISION = "0051_byoc_job_leases"
 TABLE = "compute_device_leases"
 ACTOR = store.DeviceLeaseActor("worker", "training-worker", "req-p3c")
 FAILURES: list[str] = []

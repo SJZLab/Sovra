@@ -6334,7 +6334,7 @@ EXPECTED_P3C_DOWN = (
     "ALTER TABLE compute_device_leases ADD CONSTRAINT ck_compute_device_leases_provider CHECK (provider = 'local_nvidia');",
     "ALTER TABLE compute_device_leases DROP COLUMN resource_id;",
 )
-P3C_REVISION = "00xx_byoc_job_leases"
+P3C_REVISION = "0051_byoc_job_leases"
 
 
 def section_y() -> None:

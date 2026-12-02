@@ -1020,7 +1020,7 @@ class _ClusterForbidden(_ClusterUnreadable):
 
 @dataclass(frozen=True)
 class JobLeaseRow:
-    """One stored `byoc_kubernetes` lease (FTF-0803-P2 table, migration 00xx) as plain values."""
+    """One stored `byoc_kubernetes` lease (FTF-0803-P2 table, migration 0051) as plain values."""
 
     lease_record_id: str
     holder_ref: str
