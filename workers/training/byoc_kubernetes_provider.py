@@ -991,6 +991,8 @@ class BYOCKubernetesProvider:
         except _ClusterUnreadable:
             live = None
         drift = self._template_drift(live or {}, admitted.job_manifest, pod)
+        if _dict(_dict(live).get("metadata")).get("uid") != _dict(obj.get("metadata")).get("uid"):
+            drift.append("uid")  # not the Job that was just created (deleted and recreated)
         if drift:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:

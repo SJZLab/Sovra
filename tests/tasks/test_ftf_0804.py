@@ -2602,6 +2602,24 @@ def section_q() -> None:
             is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
         )
     k = FakeK8s()
+
+    def replaced_before_admission_read():
+        k.namespace["metadata"]["uid"] = "ns-uid-2"  # same tenant labels, new object
+
+    r = provider(
+        k,
+        Admit(
+            during=replaced_before_admission_read,
+            evidence={"job_pod_admitted_digest": "d" * 64, "namespace": {"uid": "ns-uid-2"}},
+        ),
+    ).provision_now(request())
+    check(
+        "Q21b",
+        "namespace replaced after the first check (admission and re-check both see the new uid)"
+        " -> namespace_changed_during_admission, no Job",
+        is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+    )
+    k = FakeK8s()
     k.namespace["metadata"]["uid"] = ""
     r = provider(k).provision_now(request())
     check(
@@ -2793,6 +2811,38 @@ def section_q() -> None:
         "no drift -> the lease, and the live Job was read back",
         isinstance(r, bk.KubernetesJobLease)
         and sum(1 for c in k.calls if c[0][:4] == ("-n", NS, "get", "job")) == 2,
+    )
+    check(
+        "Q36b",
+        "the controller labels map to the Job's own uid and name (as the API server sets them)",
+        bk._CONTROLLER_LABELS
+        == {
+            "controller-uid": "uid",
+            "batch.kubernetes.io/controller-uid": "uid",
+            "job-name": "name",
+            "batch.kubernetes.io/job-name": "name",
+        },
+    )
+    k = FakeK8s()
+    orig_r = k.__call__
+    seen_create = {"done": False}
+
+    def recreated(args, *, stdin=None, timeout=60.0):
+        out = orig_r(args, stdin=stdin, timeout=timeout)
+        if "create" in args:
+            seen_create["done"] = True
+        elif seen_create["done"] and "get" in args and "job" in args and out.returncode == 0:
+            job = json.loads(out.stdout)
+            job["metadata"]["uid"] = "recreated-uid"
+            seen_create["done"] = False
+            return R(0, json.dumps(job), "")
+        return out
+
+    r = provider(recreated).provision_now(request())
+    check(
+        "Q36c",
+        "a Job deleted and recreated under the same name before the read-back -> drift (uid)",
+        is_blocked(r, "job_template_mutated", "provision") and "uid" in r.detail and not k.jobs,
     )
     check(
         "Q37",
