@@ -1112,6 +1112,9 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
         self.close()
 
 
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
 def urlopen_in_boundary(
     request: urllib.request.Request,
     *,
@@ -1146,7 +1149,9 @@ def urlopen_in_boundary(
         raise urllib.error.URLError("in-boundary connection failed") from None
     if stream.status >= 300:
         try:
-            body = stream.read()
+            # FTF-H027-P4c: an error answer is read only up to a small bound -- a declared
+            # endpoint cannot make the caller hold an unbounded error body in memory.
+            body = stream.read(_MAX_ERROR_BODY_BYTES)
         except BoundaryTransportError:
             body = b""
         finally:

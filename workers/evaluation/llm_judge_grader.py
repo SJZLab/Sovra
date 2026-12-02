@@ -93,9 +93,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import socket
 import ssl
+import sys
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -237,6 +239,23 @@ class LlmJudgeCriticalNotAllowedError(LlmJudgeGraderError):
     """A `critical=True` case was submitted to the judge -- Sections 27/69.5
     refuse a critical decision resting on an LLM judge, so this is refused
     structurally, before any network call."""
+
+
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def _judge_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
+    """The judge call's transport (FTF-H027-P4c): FTF-H006 `guarded_fetch` with no private
+    boundary, through the declared boundary on the `judge` surface with one. A boundary
+    refusal is H006's `OutboundPolicyError` (DESTINATION_DENIED, never an outage). The
+    boundary module is imported only when it may apply (already loaded, or the variable is
+    present); once it may, the process's cached `runtime_private_boundary()` decides."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
+        return guarded_fetch(url, policy, **kwargs)
+    from packages.security.privacy_boundary import guarded_fetch_in_boundary
+
+    return guarded_fetch_in_boundary(url, policy, surface="judge", **kwargs)
 
 
 @dataclass(frozen=True)
@@ -786,7 +805,7 @@ def grade_llm_judge(
 
     started = monotonic()
     try:
-        response = guarded_fetch(
+        response = _judge_fetch(
             f"{base_url.rstrip('/')}{_CHAT_COMPLETIONS_PATH}",
             policy,
             method="POST",

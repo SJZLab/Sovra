@@ -130,7 +130,7 @@ from packages.security.outbound_guard import (
     ResponseTooLargeError,
 )
 from packages.security.privacy_boundary import guarded_fetch_in_boundary
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 from app.artifacts.artifact_schema import TrainableArtifact, validate_source_uri
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint, sign_request
@@ -139,6 +139,7 @@ __all__ = [
     "BucketMismatchError",
     "CrossTenantPrefixError",
     "ObjectVersionUnavailableError",
+    "DestinationRefusedError",
     "PartialUploadError",
     "PrivateS3ConnectionConfig",
     "PrivateS3ResolutionError",
@@ -180,6 +181,14 @@ class CrossTenantPrefixError(PrivateS3ResolutionError):
 class ObjectVersionUnavailableError(PrivateS3ResolutionError):
     """`base_model_revision` is blank, or the real endpoint reports that
     the exact requested object version does not exist (HTTP 404)."""
+
+
+class DestinationRefusedError(PrivateS3ResolutionError, OutboundPolicyError):
+    """The connection policy or the declared private boundary refused the endpoint before
+    any request (FTF-H027-P4c): a refusal, never an outage. It is this module's own error
+    and still an FTF-H006 `OutboundPolicyError`, so existing policy handling is unchanged."""
+
+    code = "destination_refused"
 
 
 class PartialUploadError(PrivateS3ResolutionError):
@@ -317,6 +326,11 @@ def resolve_private_s3_object(
             timeout=timeout,
             **size_limit,
         )
+    except OutboundPolicyError:
+        raise DestinationRefusedError(
+            f"the private S3 endpoint for {bucket}/{key} is not permitted by the connection "
+            "policy or the private boundary"
+        ) from None
     except ResponseTooLargeError:
         raise PartialUploadError(
             f"{bucket}/{key}@{version_id} was expected to be {expected_size_bytes} bytes but "

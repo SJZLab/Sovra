@@ -98,6 +98,14 @@ def _server() -> tuple[int, _State]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             state.requests += 1
+            if state.mode == "bigerr":
+                big = b"e" * (200 * 1024)
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(big)))
+                self.end_headers()
+                self.wfile.write(big)
+                self.close_connection = True
+                return
             self.send_response(200)
             if state.mode == "badlen":
                 self.send_header("Content-Length", "64x")
@@ -393,6 +401,212 @@ def test_truncation_with_max_bytes() -> None:
     )
 
 
+def test_gateway_family() -> None:
+    """P4c-A: the judge call goes through the boundary on `judge`; a refusal is H006's
+    OutboundPolicyError, which the grader labels DESTINATION_DENIED (never an outage)."""
+    import ast
+    import urllib.request
+
+    from workers.evaluation import llm_judge_grader as judge
+    from workers.training import object_store_probe as probe
+
+    STATE.mode = "ok"
+    with _ProcessBoundary(_boundary(judge=[_ep(PORT)])):
+        before = STATE.requests
+        routed = judge._judge_fetch(URL, LOOPBACK)
+        check(
+            "FTF-H027-P4C1-J",
+            "a declared judge endpoint is reached through the boundary",
+            routed.status == 200 and STATE.requests == before + 1,
+        )
+    with _ProcessBoundary(_boundary(data=[_ep(PORT)])):
+        before = STATE.requests
+        refused = _err(lambda: judge._judge_fetch(URL, LOOPBACK))
+        check(
+            "FTF-H027-P4C1-J",
+            "an endpoint declared only on data is refused for the judge, before any request",
+            type(refused) is OutboundPolicyError and STATE.requests == before,
+        )
+    check(
+        "FTF-H027-P4C1-J",
+        "no boundary: the judge transport is plain FTF-H006 guarded_fetch",
+        judge._judge_fetch(URL, LOOPBACK).status == 200,
+    )
+    source = (ROOT / "workers" / "evaluation" / "llm_judge_grader.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    called = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    check(
+        "FTF-H027-P4C1-J",
+        "the grader's only network call is the boundary-aware judge transport",
+        "_judge_fetch" in called and source.count("guarded_fetch(") == 1,
+    )
+    check(
+        "FTF-H027-P4C1-J",
+        "the grader labels an H006/boundary refusal DESTINATION_DENIED",
+        "except OutboundPolicyError:\n        return make(\n"
+        "            LlmJudgeState.DESTINATION_DENIED" in source,
+    )
+
+    # Control-plane advisory: enforcement is decided by runtime_private_boundary() alone.
+    # A boundary the process already loaded stays in force even if the variable is gone.
+    boundary = _boundary()
+    pb._RUNTIME["boundary"] = boundary
+    os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+    try:
+        before = STATE.requests
+        opener = _err(lambda: oidc_login.identity_provider_opener(urllib.request.Request(URL)))
+        probe_exc = _err(lambda: probe._open(urllib.request.Request(URL), 5))
+        judge_exc = _err(lambda: judge._judge_fetch(URL, LOOPBACK))
+        check(
+            "FTF-H027-P4C1-G",
+            "with the boundary loaded, a missing variable does not switch the transports off "
+            "(opener, probe and judge all refuse an undeclared endpoint, no request)",
+            isinstance(opener, pb.PrivacyBoundaryError | pb.SecurityProfileEnforcementError)
+            and type(probe_exc) is probe.S3ProbeRefused
+            and type(judge_exc) is OutboundPolicyError
+            and STATE.requests == before,
+        )
+    finally:
+        pb._RUNTIME.clear()
+    os.environ["SOVRA_PRIVATE_BOUNDARY"] = "set-later"
+    pb._RUNTIME["boundary"] = None
+    try:
+        check(
+            "FTF-H027-P4C1-G",
+            "a process that loaded no boundary keeps the plain path when the variable appears "
+            "later (one cached decision for every transport)",
+            judge._judge_fetch(URL, LOOPBACK).status == 200,
+        )
+    finally:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
+def test_error_body_bound() -> None:
+    import urllib.error
+    import urllib.request
+
+    STATE.mode = "bigerr"
+    try:
+        exc = _err(
+            lambda: pb.urlopen_in_boundary(
+                urllib.request.Request(URL),
+                boundary=_boundary(data=[_ep(PORT)]),
+                surface="data",
+                timeout=5,
+            )
+        )
+    finally:
+        STATE.mode = "ok"
+    body = exc.read() if isinstance(exc, urllib.error.HTTPError) else None
+    check(
+        "FTF-H027-P4C1-M",
+        "a non-2xx answer through the boundary keeps at most 64 KiB of its body",
+        body is not None and 0 < len(body) <= 64 * 1024,
+    )
+
+
+def test_resolver_refusal_coded() -> None:
+    connection = s3_resolver.PrivateS3ConnectionConfig(
+        endpoint=S3Endpoint("http", "127.0.0.1", PORT),
+        credentials=t6.CONNECTION.credentials,
+        expected_bucket=t6.BUCKET,
+        tenant_key_prefix=t6.CONNECTION.tenant_key_prefix,
+    )
+    uri = f"s3://{t6.BUCKET}/{t6.PREFIX}model.safetensors"
+    with _ProcessBoundary(_boundary(data=[_ep(PORT)])):
+        exc = _err(
+            lambda: s3_resolver.resolve_private_s3_object(
+                uri, "v1", connection=connection, policy=LOOPBACK
+            )
+        )
+    check(
+        "FTF-H027-P4C1-R",
+        "a boundary refusal is the resolver's own coded DestinationRefusedError, still an "
+        "FTF-H006 OutboundPolicyError, raised without its cause",
+        type(exc) is s3_resolver.DestinationRefusedError
+        and isinstance(exc, OutboundPolicyError)
+        and isinstance(exc, s3_resolver.PrivateS3ResolutionError)
+        and getattr(exc, "code", None) == "destination_refused"
+        and exc.__cause__ is None,
+    )
+
+
+def test_acquisition_stage() -> None:
+    """Control-plane ruling: the GitHub, Hugging Face and base-model digest resolvers are
+    acquisition-stage calls outside the boundary, on condition that (a) they fetch by
+    reference and never send tenant data outbound, and (b) they stay behind the FTF-H006
+    guard. (c), refusal under a zero-egress profile, does not hold today and is reported
+    for a new ruling (PR body)."""
+    import ast
+    import dataclasses
+    import importlib
+    import inspect
+
+    modules = (
+        "app.artifacts.hugging_face_artifact_resolver",
+        "app.target_connectors.github_source_snapshot_resolver",
+        "app.target_connectors.github_branch_ref_resolver",
+        "app.target_connectors.github_accessible_repository_listing",
+        "app.target_connectors.github_app_token_read_only_secret_integration",
+    )
+    for name in modules:
+        module = importlib.import_module(name)
+        path = Path(module.__file__ or "")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "fetch"
+        ]
+        bodyless = all(
+            not any(k.arg in ("body", "data") for k in call.keywords) and len(call.args) <= 2
+            for call in calls
+        )
+        methods_ok = all(
+            all(
+                k.arg != "method"
+                or (isinstance(k.value, ast.Name) and k.value.id == "_HTTP_METHOD")
+                for k in call.keywords
+            )
+            for call in calls
+        )
+        check(
+            "FTF-H027-P4C1-Q",
+            f"(a) {name}: every request is a body-less read by reference",
+            bool(calls)
+            and bodyless
+            and methods_ok
+            and getattr(module, "_HTTP_METHOD", "GET") == "GET",
+        )
+        defaults = [
+            p.default
+            for fn in vars(module).values()
+            if inspect.isfunction(fn) and fn.__module__ == module.__name__
+            for p in inspect.signature(fn).parameters.values()
+            if p.name == "fetch" and p.default is not inspect.Parameter.empty
+        ]
+        check(
+            "FTF-H027-P4C1-Q",
+            f"(b) {name}: the default transport is the FTF-H006 guard",
+            bool(defaults) and all(d is guarded_fetch for d in defaults),
+        )
+    from app.artifacts import base_model_revision_digest_resolver as digest
+
+    hf_default = {f.name: f.default for f in dataclasses.fields(digest.HuggingFaceResolutionInputs)}
+    check(
+        "FTF-H027-P4C1-Q",
+        "(b) the base-model digest resolver's Hugging Face inputs default to the H006 guard",
+        hf_default["fetch"] is guarded_fetch,
+    )
+
+
 def test_caller_allowlist() -> None:
     STATE.mode = "ok"
     elsewhere = ConnectionPolicy(
@@ -569,9 +783,50 @@ TARGETS = {
     / "app"
     / "artifacts"
     / "base_model_revision_digest_resolver.py",
+    "judge": ROOT / "workers" / "evaluation" / "llm_judge_grader.py",
+    "probe": ROOT / "workers" / "training" / "object_store_probe.py",
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "judge",
+        "the judge call bypasses the boundary",
+        r"        response = _judge_fetch\(",
+        "        response = guarded_fetch(",
+    ),
+    ("judge", "the judge call on the data surface", r'surface="judge"', 'surface="data"'),
+    (
+        "judge",
+        "the judge transport decides by the variable alone",
+        r"    if _BOUNDARY_MODULE not in sys\.modules and _BOUNDARY_ENV_VAR not in os\.environ:\n"
+        r"        return guarded_fetch",
+        "    if _BOUNDARY_ENV_VAR not in os.environ:\n        return guarded_fetch",
+    ),
+    (
+        "oidc",
+        "the identity opener decides by the variable alone",
+        r"    if _BOUNDARY_MODULE not in sys\.modules and "
+        r'"SOVRA_PRIVATE_BOUNDARY" not in os\.environ:',
+        '    if "SOVRA_PRIVATE_BOUNDARY" not in os.environ:',
+    ),
+    (
+        "probe",
+        "the probe decides by the variable alone",
+        r"    if _BOUNDARY_MODULE not in sys\.modules and _BOUNDARY_ENV_VAR not in os\.environ:",
+        "    if _BOUNDARY_ENV_VAR not in os.environ:",
+    ),
+    (
+        "boundary",
+        "an error body read unbounded",
+        r"            body = stream\.read\(_MAX_ERROR_BODY_BYTES\)",
+        "            body = stream.read()",
+    ),
+    (
+        "resolver",
+        "a boundary refusal escapes uncoded from the resolver",
+        r"    except OutboundPolicyError:\n        raise DestinationRefusedError\(",
+        "    except KeyError:\n        raise DestinationRefusedError(",
+    ),
     (
         "oidc",
         "an undeclared provider is accepted",
@@ -680,13 +935,13 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "bal",
         "a manifest refusal escapes raw",
         r"    except OutboundPolicyError:\n        # FTF-H027-P4c",
-        "    except ValueError:\n        # FTF-H027-P4c",
+        "    except KeyError:\n        # FTF-H027-P4c",
     ),
     (
         "bal",
         "a file refusal escapes raw",
         r'"size_differs_from_manifest"\) from None\n    except OutboundPolicyError:',
-        '"size_differs_from_manifest") from None\n    except ValueError:',
+        '"size_differs_from_manifest") from None\n    except KeyError:',
     ),
     (
         "bal",
@@ -756,6 +1011,10 @@ def main() -> int:
     test_max_bytes()
     test_truncation_with_max_bytes()
     test_caller_allowlist()
+    test_gateway_family()
+    test_error_body_bound()
+    test_resolver_refusal_coded()
+    test_acquisition_stage()
     test_resolver_size()
     test_registry_digest_routing()
     test_loader_refusals()

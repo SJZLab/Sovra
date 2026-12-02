@@ -685,7 +685,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "oidc",
         "identity opener ignores the boundary",
-        r'    if "SOVRA_PRIVATE_BOUNDARY" not in os\.environ:',
+        r"    if _BOUNDARY_MODULE not in sys\.modules and "
+        r'"SOVRA_PRIVATE_BOUNDARY" not in os\.environ:',
         "    if True:",
     ),
     (
@@ -713,7 +714,7 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "probe",
         "probe ignores the boundary",
-        r"    if _BOUNDARY_ENV_VAR not in os\.environ:",
+        r"    if _BOUNDARY_MODULE not in sys\.modules and _BOUNDARY_ENV_VAR not in os\.environ:",
         "    if True:",
     ),
     (

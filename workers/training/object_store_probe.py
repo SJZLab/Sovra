@@ -30,6 +30,7 @@ import hashlib
 import hmac
 import http.client
 import os
+import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -166,14 +167,16 @@ class S3ProbeRefused(Exception):
 
 
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _open(req: urllib.request.Request, timeout: float) -> object:
     """urllib with no private boundary configured; through it on the `training`
     surface when `SOVRA_PRIVATE_BOUNDARY` is present (set, even empty, which fails
     closed). The boundary module is imported only then, so the worker keeps working
-    without the API package when no boundary is configured."""
-    if _BOUNDARY_ENV_VAR not in os.environ:
+    without the API package when no boundary is configured. Once it may apply, the
+    process's cached `runtime_private_boundary()` decides alone (FTF-H027-P4c)."""
+    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
         return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
     from packages.security.privacy_boundary import (
         PrivacyBoundaryError,
