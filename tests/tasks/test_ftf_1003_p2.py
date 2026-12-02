@@ -2044,6 +2044,46 @@ def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
         and [c[0] for c in case.leases.calls] == ["release"],
     )
     reap([worker])
+    # a reused pid as it really happens: the recorded engine started BEFORE the process that now
+    # holds its pid (and leads its own group) -- that group is not the engine's, never signalled
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="reused-older",
+        )
+    )
+    newcomer = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    older = (vc.process_start_time(newcomer.pid) or 1) - 1
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": newcomer.pid,
+                "engine_start_time": older,
+            }
+        )
+    )
+    check(
+        "a pid reused by a newer group leader: no member of the engine's group",
+        vc.group_members(newcomer.pid, older) == [],
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    check(
+        f"... stop never signals it ({result.status} {result.code} alive={newcomer.poll() is None})",
+        newcomer.poll() is None and result.code == "controller_lost",
+    )
+    newcomer.kill()
+    newcomer.wait()
 
 
 def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
