@@ -32,6 +32,14 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
+`compute-cost` is either provider's Section 18 `get_cost` (FTF-0807): it reads the lease's own
+acquisition and release, the FTF-0808 reconciliation record of the same key (termination counts as
+verified only when it is `CLEARED`) and the dated cost profile from the database
+(`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
+committed minimum from `--facts` (an optional JSON file of decimal strings), and prints the typed
+`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. Nothing is written:
+persisting to the cost ledger is a later slice. Exit 0 for a cost, 3 for BLOCKED, 2 for usage.
+
 FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
 database path as the device lease; `apps/api` is put on the path for these commands only):
 
@@ -93,6 +101,7 @@ from typing import Any
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
 from workers.training import verified_termination as vt
+from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -229,6 +238,23 @@ def _parser() -> argparse.ArgumentParser:
     estimate.add_argument("--allow-development-host", action="store_true")
     estimate.add_argument("--declared-facts", default=None)
     estimate.set_defaults(handler=_compute_estimate)
+
+    cost = commands.add_parser(
+        "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
+    )
+    cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--job-id",
+        "--lease-id",
+        "--cost-profile-id",
+    ):
+        cost.add_argument(flag, required=True)
+    cost.add_argument("--gpu-count", type=int, default=1)
+    cost.add_argument("--cancelled", action="store_true")
+    cost.add_argument("--facts", default=None)
+    cost.set_defaults(handler=_compute_cost)
 
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
@@ -1020,6 +1046,66 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
 
     factory = session_factory_from_environment(environ)
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
+
+
+def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import load_cost_inputs
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
+
+
+def _compute_cost(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+) -> int:
+    del host
+    try:
+        organization_id = _canonical_uuid(args.organization_id)
+        ids = {
+            "provider": args.provider,
+            "job_id": args.job_id,
+            "lease_id": _canonical_uuid(args.lease_id),
+            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+        }
+        _canonical_uuid(args.project_id)
+        facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+        from workers.training.actual_cost_binding import parse_declared_facts
+
+        facts = parse_declared_facts(facts_text)
+        stored = _cost_inputs_loader(environ)(organization_id, **ids)
+    except (ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = reconcile_actual_cost(
+        CostRequest(
+            organization_id=str(organization_id),
+            project_id=args.project_id,
+            job_id=args.job_id,
+            lease_id=str(ids["lease_id"]),
+            provider=args.provider,
+            settlement_basis=(
+                "rate_profile" if args.provider == "local_nvidia" else "provider_invoice"
+            ),
+            lifetime=stored.lifetime,
+            as_of=datetime.now(UTC),
+            gpu_count=args.gpu_count,
+            rate_profile=stored.rate_profile,
+            meter=facts.meter,
+            invoice=facts.invoice,
+            committed_minimum=facts.committed_minimum,
+            pending_charges_open=stored.pending_charges_open,
+            cancelled=args.cancelled,
+            estimate=facts.estimate,
+        )
+    )
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
 
 
 def _compute_estimate(
