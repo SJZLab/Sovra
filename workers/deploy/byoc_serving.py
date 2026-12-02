@@ -1,0 +1,593 @@
+"""FTF-1003-P4 -- vLLM serving on a customer Kubernetes cluster (BYOC), Control-plane rulings
+2026-12-02.
+
+The serving engine runs as one FTF-0804 Job (restartPolicy Never, backoffLimit 0,
+activeDeadlineSeconds = the declared maximum serving duration) whose single container runs
+`python -m workers.deploy serving pod` (serving_pod.py: the verified compile that must reproduce
+this controller's plan, the installed-engine identity, the bounded front, the supervised engine).
+Everything around it is reused, not rebuilt:
+
+  * `ServingKubernetesProvider` is the FTF-0804 `BYOCKubernetesProvider` (admission through
+    FTF-0805 `admit_provisioning`, the namespace/tenant checks, the GPU pool, the durable job lease,
+    the signed Job identity, the template-drift check, verified deletion) with the serving
+    container's additions: its port (no hostPort), the endpoint key by `secretKeyRef` to the
+    declared Secret, the declared weights claim mounted read-only, and a kubelet readinessProbe on
+    the pod's own `/health/ready`. Before anything is created the serving pod is dry-run on the
+    server and re-checked (`pod_exposure`); afterwards a ClusterIP Service and the isolation +
+    declared-client ingress NetworkPolicies are dry-run, re-checked (`service_exposure`,
+    `ingress_exposure`), created and read back. A finding at any step removes what was created
+    and releases the lease. Deletion removes the Service and policies before the Job.
+  * `ByocServingController` keeps the same `serving_deployments` record as the local controller
+    (provider `byoc_kubernetes`). Its lifecycle comes from the Job's verified state and the pod's
+    readiness, never from a guess: ready only while the Job reports a Ready pod (the kubelet's
+    probe of the pod's own `/health/ready`, which is the engine's health plus the authenticated,
+    uncached inference probe). A failed Job ends the record `failed` with a typed code --
+    `serving_duration_elapsed` when Kubernetes ended it at the declared maximum duration -- then the
+    objects are deleted, verified gone, the lease released and the record `terminated`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, cast
+
+from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
+    VLLM_PINNED_VERSION,
+    VerifiedArtifactRef,
+    VllmServingConfigError,
+    plan_serving_inputs,
+)
+from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+    _CONTROLLER_KEYS,
+    ENGINE_HOST,
+    ServingOutcome,
+    ServingStatus,
+    ServingStore,
+)
+from workers.deploy.byoc_serving_manifests import (
+    ClientSelector,
+    ServingPodDeclaration,
+    build_network_policies,
+    build_service,
+    ingress_exposure,
+    pod_exposure,
+    service_exposure,
+    serving_container_additions,
+)
+from workers.deploy.serving_pod import PodPlan, plan_arguments, pod_declaration
+from workers.training.byoc_kubernetes_provider import (
+    DELETE_TIMEOUT_SECONDS,
+    KUBECTL_TIMEOUT_SECONDS,
+    LEASE_LABEL,
+    BYOCKubernetesProvider,
+    KubernetesJobLease,
+    KubernetesJobRequest,
+    KubernetesJobStatus,
+    _api_error,
+    _ClusterUnreadable,
+    _dict,
+    _first_line,
+)
+
+PROVIDER: Final = "byoc_kubernetes"
+_KEY: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_DIGEST_IMAGE: Final = re.compile(r"[a-z0-9./_:-]{1,255}@sha256:[0-9a-f]{64}")
+# what each Job reading means for a live record
+_LIVE: Final = frozenset({"starting", "ready", "unknown"})
+_CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
+READINESS_PERIOD_S: Final = 5
+
+
+class ServingKubernetesProvider(BYOCKubernetesProvider):
+    """FTF-0804's provider with the serving container's additions (see the module docstring)."""
+
+    def __init__(self, *, serving: ServingPodDeclaration, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._serving = serving
+
+    def _pod_manifest(self, policy: Any, request: Any, name: str, lease_id: str, pool: Any) -> Any:
+        target, pod = super()._pod_manifest(policy, request, name, lease_id, pool)
+        additions = serving_container_additions(self._serving)
+        spec = cast(dict, pod["spec"])
+        container = spec["containers"][0]
+        container["ports"] = additions["ports"]
+        container["env"] = additions["env"]
+        container["volumeMounts"] = [*container["volumeMounts"], additions["volumeMount"]]
+        container["readinessProbe"] = {
+            "httpGet": {"path": "/health/ready", "port": self._serving.front_port},
+            "periodSeconds": READINESS_PERIOD_S,
+            "timeoutSeconds": 3,
+            "failureThreshold": 1,
+        }
+        spec["volumes"] = [*spec["volumes"], additions["volume"]]
+        return target, pod
+
+    # -- before anything exists ----------------------------------------------------------------
+
+    def preflight(self, request: KubernetesJobRequest) -> list[str] | str:
+        """The serving pod as the API server would admit it (server dry run), re-checked for any
+        exposure. A list of findings (empty = clean), or what could not be checked."""
+        if self._admission is None:
+            return "admission_not_configured"
+        try:
+            _target, pod = self._pod_manifest(
+                self._admission, request, "sovra-serving-preflight", str(uuid.uuid4()), None
+            )
+        except ValueError:
+            return "invalid_request"
+        admitted = self._dry_run(pod)
+        if not isinstance(admitted, dict):
+            return admitted
+        return pod_exposure(admitted, self._serving)
+
+    def _dry_run(self, manifest: Mapping[str, object]) -> dict | str:
+        result = self._kubectl(
+            ("create", "--dry-run=server", "-o", "json", "-f", "-"),
+            stdin=_json(manifest),
+            timeout=KUBECTL_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0:
+            return "dry_run_refused"
+        try:
+            document = json.loads(result.stdout)
+        except ValueError:
+            return "dry_run_unreadable"
+        return document if isinstance(document, dict) else "dry_run_unreadable"
+
+    # -- around the Job ------------------------------------------------------------------------
+
+    def service_name(self, lease_id: str) -> str:
+        return f"sovra-serve-{uuid.UUID(lease_id).hex[:20]}"
+
+    def expose(self, lease_id: str) -> str | None:
+        """Create the ClusterIP Service and the two NetworkPolicies for the lease's pods, each dry
+        run, re-checked, created and read back. None when exposed exactly as built; otherwise what
+        failed (the caller terminates the lease, which deletes whatever was created)."""
+        name = self.service_name(lease_id)
+        labels = {**self._tenant_labels(), LEASE_LABEL: lease_id}
+        selector = {LEASE_LABEL: lease_id}
+        service = build_service(
+            name=name,
+            namespace=self._namespace,
+            labels=labels,
+            selector=selector,
+            port=self._serving.front_port,
+        )
+        policies = build_network_policies(
+            name=name,
+            namespace=self._namespace,
+            organization_id=self._org,
+            project_id=self._project,
+            selector=selector,
+            declaration=self._serving,
+        )
+        for policy in policies:
+            _dict(policy["metadata"])["labels"] = {
+                **_dict(_dict(policy["metadata"]).get("labels")),
+                **labels,
+            }
+        for manifest in (*policies, service):
+            for stage in ("dry_run", "created"):
+                live = self._dry_run(manifest) if stage == "dry_run" else self._create(manifest)
+                if not isinstance(live, dict):
+                    return live
+                findings = self._exposure(manifest, live)
+                if findings:
+                    return f"{stage}_exposed:{','.join(findings)}"
+        return None
+
+    def _create(self, manifest: Mapping[str, object]) -> dict | str:
+        result = self._kubectl(
+            ("create", "-o", "json", "-f", "-"),
+            stdin=_json(manifest),
+            timeout=KUBECTL_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0:
+            return "create_refused"
+        metadata = _dict(manifest.get("metadata"))
+        kind = str(manifest.get("kind")).lower()
+        try:
+            live = self._get_json(("-n", self._namespace, "get", kind, str(metadata.get("name"))))
+        except _ClusterUnreadable:
+            return "readback_failed"
+        return live if isinstance(live, dict) else "readback_failed"
+
+    def _exposure(self, built: Mapping[str, object], live: Mapping[str, object]) -> list[str]:
+        kind = built.get("kind")
+        if not self._owned(
+            live, _dict(_dict(built.get("metadata")).get("labels")).get(LEASE_LABEL)
+        ):
+            return ["labels"]
+        if kind == "Service":
+            findings = service_exposure(live)
+            if _dict(live.get("spec")).get("selector") != _dict(built.get("spec")).get("selector"):
+                findings.append("selector")
+            return findings
+        spec, expected = _dict(live.get("spec")), _dict(built.get("spec"))
+        if expected.get("policyTypes") == ["Ingress"]:
+            findings = ingress_exposure(live, self._serving)
+        else:
+            # the isolation policy: deny everything, exactly as built
+            findings = [
+                key
+                for key in ("podSelector", "policyTypes", "ingress", "egress")
+                if spec.get(key, []) != expected.get(key)
+            ]
+        if spec.get("podSelector") != expected.get("podSelector"):
+            findings.append("podSelector")
+        return findings
+
+    def _delete_and_verify(self, name: str, lease_id: str) -> str | None:
+        """The Service and policies first (the endpoint disappears before the engine stops),
+        then FTF-0804's verified Job deletion."""
+        deleted = self._kubectl(
+            (
+                "-n",
+                self._namespace,
+                "delete",
+                "service,networkpolicy",
+                "-l",
+                self._selector(lease_id),
+                "--wait=true",
+                f"--timeout={DELETE_TIMEOUT_SECONDS}s",
+            ),
+            timeout=DELETE_TIMEOUT_SECONDS + 30,
+        )
+        if deleted.returncode != 0 and not _api_error(deleted, "NotFound"):
+            return _first_line(deleted)
+        try:
+            left = len(self._list("services", lease_id)) + len(
+                self._list("networkpolicies", lease_id)
+            )
+        except _ClusterUnreadable as exc:
+            return str(exc)
+        if left:
+            return f"{left} serving object(s) of the job remain"
+        return super()._delete_and_verify(name, lease_id)
+
+    def deadline_elapsed(self, lease_id: str) -> bool:
+        """True when Kubernetes failed the Job at its activeDeadlineSeconds."""
+        job = self._job_for("get_status", lease_id)
+        if not isinstance(job, dict):
+            return False
+        for condition in _dict(job.get("status")).get("conditions") or []:
+            if (
+                isinstance(condition, dict)
+                and condition.get("type") in ("Failed", "FailureTarget")
+                and condition.get("status") == "True"
+                and condition.get("reason") == "DeadlineExceeded"
+            ):
+                return True
+        return False
+
+
+def _json(manifest: Mapping[str, object]) -> str:
+    return json.dumps(manifest)
+
+
+# -- the controller ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ByocServingSettings:
+    """The operator's serving declaration for one namespace (env `SOVRA_SERVING_BYOC_*`)."""
+
+    image: str
+    engine_port: int
+    serving: ServingPodDeclaration
+    cpu_millicores: int
+    memory_mib: int
+    ephemeral_storage_mib: int
+    gpu_count: int
+    max_serving_seconds: int
+    startup_timeout_s: float = 900.0
+    poll_interval_s: float = 5.0
+
+    def __post_init__(self) -> None:
+        if not _DIGEST_IMAGE.fullmatch(self.image):
+            raise ValueError("the serving image must be pinned by sha256 digest")
+        if type(self.engine_port) is not int or not 1024 <= self.engine_port <= 65535:
+            raise ValueError("the engine port must lie in [1024, 65535]")
+        if self.engine_port == self.serving.front_port:
+            raise ValueError("the engine and front ports must differ")
+        if (
+            type(self.max_serving_seconds) is not int
+            or not 60 <= self.max_serving_seconds <= 7 * 24 * 3600
+        ):
+            raise ValueError("the maximum serving duration must lie in [60 s, 7 days]")
+
+    @classmethod
+    def from_environment(cls, env: Mapping[str, str]) -> ByocServingSettings:
+        def required(name: str) -> str:
+            value = env.get(name, "")
+            if not value:
+                raise ValueError(f"{name} is not set")
+            return value
+
+        def labels(name: str) -> dict[str, str]:
+            raw = env.get(name, "")
+            pairs = [p for p in raw.split(",") if p]
+            if not all("=" in p for p in pairs):
+                raise ValueError(f"{name} must be key=value pairs")
+            return dict(p.split("=", 1) for p in pairs)
+
+        return cls(
+            image=required("SOVRA_SERVING_BYOC_IMAGE"),
+            engine_port=int(required("SOVRA_SERVING_ENGINE_PORT")),
+            serving=ServingPodDeclaration(
+                weights_claim=required("SOVRA_SERVING_BYOC_WEIGHTS_CLAIM"),
+                weights_mount=env.get("SOVRA_SERVING_BYOC_WEIGHTS_MOUNT", "/weights"),
+                api_key_secret=required("SOVRA_SERVING_BYOC_KEY_SECRET"),
+                api_key_secret_key=required("SOVRA_SERVING_BYOC_KEY_SECRET_KEY"),
+                front_port=int(required("SOVRA_SERVING_PORT")),
+                client=ClientSelector(
+                    labels("SOVRA_SERVING_BYOC_CLIENT_NAMESPACE_LABELS"),
+                    labels("SOVRA_SERVING_BYOC_CLIENT_POD_LABELS"),
+                ),
+            ),
+            cpu_millicores=int(env.get("SOVRA_SERVING_BYOC_CPU_MILLICORES", "4000")),
+            memory_mib=int(env.get("SOVRA_SERVING_BYOC_MEMORY_MIB", "32768")),
+            ephemeral_storage_mib=int(env.get("SOVRA_SERVING_BYOC_EPHEMERAL_MIB", "20480")),
+            gpu_count=int(env.get("SOVRA_SERVING_BYOC_GPU_COUNT", "1")),
+            max_serving_seconds=int(required("SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS")),
+            startup_timeout_s=float(env.get("SOVRA_SERVING_STARTUP_TIMEOUT_S", "900")),
+            poll_interval_s=float(env.get("SOVRA_SERVING_PROBE_INTERVAL_S", "5")),
+        )
+
+    @property
+    def key_reference(self) -> str:
+        return (
+            f"kubernetes-secret://{self.serving.api_key_secret}/{self.serving.api_key_secret_key}"
+        )
+
+
+class ByocServingController:
+    def __init__(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        settings: ByocServingSettings,
+        store: ServingStore,
+        provider: ServingKubernetesProvider,
+        namespace: str,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        emit: Callable[[dict[str, object]], None] = lambda _event: None,
+    ) -> None:
+        self._organization_id = organization_id
+        self._settings = settings
+        self._store = store
+        self._provider = provider
+        self._namespace = namespace
+        self._clock = clock
+        self._sleep = sleep
+        self._emit = emit
+
+    # -- start ---------------------------------------------------------------------------------
+
+    def start(
+        self,
+        *,
+        project_id: uuid.UUID,
+        model_version_id: uuid.UUID,
+        deployment_key: str,
+        serving: Mapping[str, object],
+    ) -> ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        if not isinstance(deployment_key, str) or _KEY.fullmatch(deployment_key) is None:
+            return ServingOutcome("REFUSED", "invalid_request")
+        if set(serving) & _CONTROLLER_KEYS:
+            return ServingOutcome("REFUSED", "serving_flag_not_allowed")
+        try:
+            approved = self._store.approve(project_id, model_version_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        deployment_id = uuid.uuid4()
+        mount = Path(self._settings.serving.weights_mount)
+        artifact = VerifiedArtifactRef(
+            organization_id=approved.organization_id,
+            project_id=approved.project_id,
+            model_version_id=approved.model_version_id,
+            approved_root=mount,
+            source_uri=approved.source_uri,
+            registry_weights_digest=approved.weights_digest,
+        )
+        declaration = pod_declaration(
+            self._settings.key_reference, self._settings.engine_port, mount
+        )
+        request = {
+            **dict(serving),
+            "organization_id": approved.organization_id,
+            "project_id": approved.project_id,
+            "model_version_id": approved.model_version_id,
+            "deployment_id": deployment_key,
+            "host": ENGINE_HOST,
+            "port": self._settings.engine_port,
+        }
+        try:
+            planned = plan_serving_inputs(request, declaration=declaration, artifact=artifact)
+        except VllmServingConfigError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        plan = PodPlan(
+            request=request,
+            artifact=artifact,
+            declaration=declaration,
+            serving_config_sha256=planned.serving_config_sha256,
+            front_port=self._settings.serving.front_port,
+            engine_port=self._settings.engine_port,
+            deployment_id=str(deployment_id),
+        )
+        job = KubernetesJobRequest(
+            holder_ref=f"serving:{project_id}:{deployment_key}",
+            image=self._settings.image,
+            command=("python", "-m", "workers.deploy", "serving", "pod", *plan_arguments(plan)),
+            cpu_millicores=self._settings.cpu_millicores,
+            memory_mib=self._settings.memory_mib,
+            ephemeral_storage_mib=self._settings.ephemeral_storage_mib,
+            gpu_count=self._settings.gpu_count,
+            active_deadline_seconds=self._settings.max_serving_seconds,
+        )
+        findings = self._provider.preflight(job)
+        if isinstance(findings, str):
+            return ServingOutcome("BLOCKED", "serving_preflight_failed", blocked_external=True)
+        if findings:
+            return ServingOutcome("REFUSED", "serving_pod_exposed")
+        lease = self._provider.provision_now(job)
+        if not isinstance(lease, KubernetesJobLease):
+            code = getattr(lease, "code", "job_state_unknown")
+            if code == "holder_conflict":
+                return ServingOutcome("REFUSED", "deployment_key_in_use")
+            return ServingOutcome(
+                str(getattr(lease, "status", "BLOCKED")),
+                code,
+                blocked_external=bool(getattr(lease, "blocked_external", False)),
+            )
+        if lease.replayed:
+            # this key's Job already runs: never touch a deployment this call did not create
+            return ServingOutcome("REFUSED", "deployment_key_in_use")
+        problem = self._provider.expose(lease.lease_id)
+        if problem is not None:
+            self._provider.terminate_now(lease.lease_id)
+            return ServingOutcome("BLOCKED", "serving_exposure_refused")
+        name = self._provider.service_name(lease.lease_id)
+        address = f"{name}.{self._namespace}.svc:{self._settings.serving.front_port}"
+        try:
+            row = self._store.create(
+                deployment_id=deployment_id,
+                project_id=project_id,
+                model_version_id=model_version_id,
+                deployment_key=deployment_key,
+                serving_provider=PROVIDER,
+                serving_config_sha256=planned.serving_config_sha256,
+                weights_digest=approved.weights_digest,
+                vllm_version=VLLM_PINNED_VERSION,
+                endpoint=address,
+                health_endpoint=f"{address}/health",
+                provider_ref=lease.lease_id,
+            )
+        except ServingDeploymentError as exc:
+            self._provider.terminate_now(lease.lease_id)
+            return ServingOutcome("REFUSED", exc.code)
+        self._emit({"event": "starting", "deployment": {"id": row.id, "state": row.state}})
+        return self._await_ready(project_id, uuid.UUID(row.id))
+
+    def _await_ready(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> ServingOutcome:
+        started = self._clock()
+        while True:
+            observed = self.status(project_id, deployment_id)
+            if isinstance(observed, ServingOutcome):
+                return observed
+            if observed.observed_state == "ready":
+                return ServingOutcome("STARTED", None, observed.deployment)
+            if (
+                _CLOSED.get(observed.deployment.state, False)
+                or observed.deployment.state == "failed"
+            ):
+                return ServingOutcome(
+                    "FAILED", observed.deployment.failure_code, observed.deployment
+                )
+            if self._clock() - started > self._settings.startup_timeout_s:
+                return self._end(observed.deployment, "startup_timeout")
+            self._sleep(self._settings.poll_interval_s)
+
+    # -- status / stop -------------------------------------------------------------------------
+
+    def status(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingStatus | ServingOutcome:
+        """The Job's verified state, reconciled into the record (see the module docstring)."""
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        try:
+            row = self._store.get(project_id, deployment_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        if row.serving_provider != PROVIDER:
+            return ServingOutcome("REFUSED", "deployment_not_found")
+        if row.state not in _LIVE:
+            return ServingStatus(row, row.state, "recorded")
+        job = self._provider.get_status_now(row.provider_ref)
+        if not isinstance(job, KubernetesJobStatus):
+            if getattr(job, "code", None) == "job_not_found":
+                ended = self._end(row, "serving_job_missing")
+                closed = ended.deployment or row
+                return ServingStatus(closed, closed.state, "serving_job_missing")
+            return ServingStatus(row, "unknown", str(getattr(job, "code", "job_state_unknown")))
+        if job.state in ("failed", "failing", "succeeded", "succeeding"):
+            code = (
+                "serving_duration_elapsed"
+                if self._provider.deadline_elapsed(row.provider_ref)
+                else "engine_exited"
+            )
+            ended = self._end(row, code)
+            closed = ended.deployment or row
+            return ServingStatus(closed, closed.state, code)
+        ready = job.state == "running" and job.ready >= 1
+        target = "ready" if ready else ("starting" if row.state == "starting" else "unknown")
+        if target != row.state:
+            row = self._store.transition(
+                project_id, deployment_id, observed=row.state, state=target
+            )
+            self._emit({"event": target, "deployment": {"id": row.id, "state": row.state}})
+        return ServingStatus(row, target, f"job_{job.state}_ready_{job.ready}")
+
+    def stop(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        try:
+            row = self._store.get(project_id, deployment_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        if row.serving_provider != PROVIDER:
+            return ServingOutcome("REFUSED", "deployment_not_found")
+        if _CLOSED.get(row.state, False):
+            return ServingOutcome("TERMINATED", row.failure_code, row)
+        return self._end(row, None)
+
+    def _end(self, row: Any, failure_code: str | None) -> ServingOutcome:
+        """Delete the Job, Service and policies (verified), release the lease, close the record.
+        A failure is recorded first, so the record keeps why it ended."""
+        project, deployment = uuid.UUID(row.project_id), uuid.UUID(row.id)
+        if failure_code is not None and row.failure_code is None and row.state != "failed":
+            row = self._store.transition(
+                project, deployment, observed=row.state, state="failed", failure_code=failure_code
+            )
+        result = self._provider.terminate_now(row.provider_ref)
+        status, code = getattr(result, "status", None), getattr(result, "code", None)
+        if code == "job_not_found":
+            # the Job is gone, but its lease could not be released through it: the record stays
+            # failed (never terminated) until FTF-0808 reconciliation releases the lease
+            if row.state != "failed":
+                row = self._store.transition(
+                    project,
+                    deployment,
+                    observed=row.state,
+                    state="failed",
+                    failure_code="serving_job_missing",
+                )
+            return ServingOutcome("BLOCKED", "serving_job_missing", row)
+        if status != "TERMINATED":
+            if row.state != "failed":
+                row = self._store.transition(
+                    project,
+                    deployment,
+                    observed=row.state,
+                    state="failed",
+                    failure_code="termination_unverified",
+                )
+            return ServingOutcome("BLOCKED", "termination_unverified", row)
+        row = self._store.transition(project, deployment, observed=row.state, state="terminated")
+        self._emit({"event": "terminated", "deployment": {"id": row.id, "state": row.state}})
+        return ServingOutcome("TERMINATED", row.failure_code, row)
+
+
+def settings_from_environment(env: Mapping[str, str] | None = None) -> ByocServingSettings:
+    return ByocServingSettings.from_environment(os.environ if env is None else env)
