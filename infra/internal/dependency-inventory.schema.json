@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sovra.internal/schemas/dependency-inventory.schema.json",
+  "title": "Sovra internal placement dependency inventory (FTF-R008)",
+  "description": "Every dependency a placement needs (FINE_TUNING_FACTORY_RELEASE_1.md Section 79.1): the seven reused components, the Factory's own processes, and every supporting store, search engine, queue, secret store, identity provider, DNS, time, certificate authority, observability and mirror. Each entry records whether it is deployed by this placement, provided by the organization, or deferred to a named task; whether it is shared or isolated; how a client authenticates to it; its database role where it uses the shared PostgreSQL cluster; and its backup and licence. tests/integration/test_internal_placement.py checks this file against what infra/internal/compose.yaml actually deploys.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "placement_profile", "host_count", "entries"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "placement_profile": {"enum": ["INTERNAL_COMPACT", "INTERNAL_PRODUCTION"]},
+    "host_count": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Physical or virtual hosts the placement uses. INTERNAL_COMPACT is one host: seven components are not seven servers (Section 79.1)."
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/entry"}
+    }
+  },
+  "$defs": {
+    "componentKey": {"enum": ["axolotl", "inspect_ai", "mlflow", "vllm", "temporal", "litellm", "argilla"]},
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "owner", "provision", "placement", "auth", "backup", "license"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$"},
+        "kind": {
+          "enum": [
+            "component_service",
+            "component_package",
+            "factory_process",
+            "relational_store",
+            "object_store",
+            "search_engine",
+            "job_queue",
+            "secret_store",
+            "identity_provider",
+            "model_gateway",
+            "certificate_authority",
+            "dns",
+            "time",
+            "observability",
+            "mirror",
+            "one_shot_job"
+          ]
+        },
+        "owner": {
+          "description": "The component or Factory part this dependency serves. A search engine or job queue serves its owning component only (Section 79.1).",
+          "anyOf": [{"$ref": "#/$defs/componentKey"}, {"enum": ["factory", "platform"]}]
+        },
+        "provision": {"enum": ["deployed", "provided", "deferred"]},
+        "deferred_to": {"type": "string", "pattern": "^FTF-[A-Z0-9]+(-[A-Za-z0-9]+)*$"},
+        "declared_by": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^SOVRA_[A-Z0-9_]+$"},
+          "description": "For a provided dependency: the settings through which the deployment names it. A provided dependency that nothing declares would be a hidden external control plane."
+        },
+        "placement": {"enum": ["shared", "isolated", "not_applicable"]},
+        "compose_services": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "image": {"type": "string", "pattern": "^([a-z0-9./_-]+@sha256:[0-9a-f]{64}|build:infra/internal/[a-z0-9_/-]+)$"},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method"],
+          "properties": {
+            "method": {
+              "enum": [
+                "scram_password",
+                "s3_signature",
+                "vault_token",
+                "http_basic",
+                "api_key",
+                "acl_password",
+                "mutual_tls",
+                "organization_managed",
+                "not_a_network_service"
+              ]
+            },
+            "principals": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+            "tls": {"type": "boolean"}
+          }
+        },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["databases", "roles"],
+          "properties": {
+            "databases": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+            "roles": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Each login role this dependency uses, with its connection limit.",
+              "additionalProperties": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "factory_reachable": {
+          "type": "boolean",
+          "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
+        },
+        "backup": {"type": "string", "minLength": 3},
+        "license": {"type": "string", "minLength": 2},
+        "notes": {"type": "string"}
+      },
+      "allOf": [
+        {"if": {"properties": {"provision": {"const": "deferred"}}}, "then": {"required": ["deferred_to"]}},
+        {"if": {"properties": {"provision": {"const": "provided"}}}, "then": {"required": ["declared_by"]}},
+        {"if": {"properties": {"provision": {"const": "deployed"}}}, "then": {"required": ["compose_services", "image"]}}
+      ]
+    }
+  }
+}
