@@ -587,8 +587,17 @@ class Harness:
         return "/".join([base, *[str(r) for r in rest]])
 
     def post(self, who: str, path: str, body: Any) -> Any:
+        # Every write also claims another identity in headers; only the session counts.
         self.client.cookies.set("sovra_session", who)
-        return self.client.post(path, json=body)
+        return self.client.post(
+            path,
+            json=body,
+            headers={
+                "X-Sovra-Subject": "spoofed",
+                "X-Forwarded-User": "spoofed",
+                "X-Actor-Id": "spoofed",
+            },
+        )
 
     def get(self, who: str, path: str) -> Any:
         self.client.cookies.set("sovra_session", who)

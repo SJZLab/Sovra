@@ -233,6 +233,32 @@ def section_queue_and_responses(live: Any) -> None:
                 for i, t in zip(ml_items, texts, strict=True)
             ),
         )
+        # A confidential source: the ml_engineer sees lengths only, the admin still sees values.
+        conn = env.scalar(
+            "SELECT s.dataset_source_connection_id FROM datasets d JOIN dataset_upload_sessions s ON s.id = d.upload_session_id WHERE d.id = :d",
+            d=data.id,
+        )
+        was = env.scalar(
+            "SELECT security_classification FROM dataset_source_connections WHERE id = :c", c=conn
+        )
+        env.execute(
+            "UPDATE dataset_source_connections SET security_classification = 'confidential' WHERE id = :c",
+            c=conn,
+        )
+        try:
+            hidden = c.call("GET", qpath(org, project, qid, "items"), "ml").json["items"]
+            shown = c.call("GET", qpath(org, project, qid, "items"), "admin").json["items"]
+        finally:
+            env.execute(
+                "UPDATE dataset_source_connections SET security_classification = :w WHERE id = :c",
+                w=was,
+                c=conn,
+            )
+        check(
+            "Z2: on a confidential source the ml_engineer sees only each text's length",
+            [i["text"] for i in hidden] == [{"masked": True, "chars": len(t)} for t in texts],
+        )
+        check("Z2: ... while the admin still reads the values", [i["text"] for i in shown] == texts)
         page = c.call("GET", qpath(org, project, qid, "items") + "?limit=2", "ml").json
         nxt = c.call(
             "GET",
