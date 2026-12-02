@@ -1275,6 +1275,42 @@ def part_u() -> None:
         observable is False and w.case_documents("k8")[1]["observed_tool_calls"] is None,
     )
 
+    class NoDispatch(Hidden):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tool_environment = SimpleNamespace(dispatch="not callable")
+
+    nd = NoDispatch()
+    w = jr.LimitedRuntimeAdapter(nd, limits())
+    with w.observing() as observable:
+        pass
+    check(
+        "UNITS",
+        "a backend whose dispatch is not callable is not observed and not touched",
+        observable is False and nd.tool_environment.dispatch == "not callable",
+    )
+
+    class Lowered(IsolatedToolBackendAdapter):
+        def invoke(self, request: Any) -> Any:
+            inputs = dict(request.declared_inputs)
+            inputs["tool_name"] = inputs["tool_name"].lower()
+            return super().invoke(
+                type(request)(**{**request.__dict__, "declared_inputs": tuple(inputs.items())})
+            )
+
+    w = jr.LimitedRuntimeAdapter(
+        build(Lowered), limits(allowed_tools=frozenset({"Search_Records", "search_records"}))
+    )
+    w.attest()
+    w.preflight(req("k9", tool="Search_Records"))
+    w.invoke(req("k9", tool="Search_Records"))
+    check(
+        "UNITS",
+        "declared arguments attach only to a step whose tool is exactly the declared one",
+        w.case_documents("k9")[1]["steps"][0]["tool"] == "search_records"
+        and w.case_documents("k9")[1]["steps"][0]["arguments"] is None,
+    )
+
     adapter = build_isolated_tool_backend_adapter()
     w = jr.LimitedRuntimeAdapter(adapter, limits())
     env = adapter.tool_environment
