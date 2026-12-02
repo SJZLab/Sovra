@@ -9920,9 +9920,10 @@ FTF-0802:
     (workers/training/worker_heartbeat.py, heartbeat_binding.py) and the device-lease /
     byoc-kubernetes heartbeat and reap-expired verbs of python -m workers.training. A lease that
     stops beating is claimed and terminated only through FTF-0808 verified termination (for BYOC
-    under FTF-0808-P2-F1's live-scope and stored-scope checks). The beat inside
-    the Axolotl supervisor's wait loop lands after FTF-R003-P2-F1; the 60 s sweep schedule and
-    leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
+    under FTF-0808-P2-F1's live-scope and stored-scope checks). Inside a supervised Axolotl run the
+    beat runs in the supervisor's wait loop (worker_heartbeat.beating): a lost lease kills the
+    trainer's process group and fails the run lease_lost; the dispatcher that holds a lease while
+    it runs a job is FTF-0801. The 60 s sweep schedule and leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
     (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).
   proof_state: L1-PROVEN
   proving_symbol: record_heartbeat

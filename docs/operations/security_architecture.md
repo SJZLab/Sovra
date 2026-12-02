@@ -540,7 +540,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: A beat is an HMAC-signed message under a per-lease key derived from the job identity key and is accepted only for an active lease of the caller's organization at its stored holder and fencing epoch, from the worker that started beating it, with a higher sequence; the database's guard trigger enforces the same and computes the expiry itself; a beat and a reap claim serialize on one row, and a late beat cannot revive an expired lease; row-level security, column grants without DELETE and the race run on real Postgres in CI; reaping goes only through verified termination, also on a real kind cluster.
-    limits: The beat inside the Axolotl supervisor lands after FTF-R003-P2-F1; the 60 s sweep and leases that never beat are FTF-0809; the BYOC beat proves the submitting worker is alive and sees its own Job (the pod cannot beat), so a healthy Job whose worker died is reaped by design; local leases on a simulated GPU inventory only (docs/certifications/gpu-owed.md); see R05.
+    limits: The supervisor's wait loop beats and stops a trainer whose lease is lost, but no dispatcher yet runs a job under a lease (FTF-0801); the 60 s sweep and leases that never beat are FTF-0809; the BYOC beat proves the submitting worker is alive and sees its own Job (the pod cannot beat), so a healthy Job whose worker died is reaped by design; local leases on a simulated GPU inventory only (docs/certifications/gpu-owed.md); see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
