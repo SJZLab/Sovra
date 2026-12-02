@@ -267,6 +267,18 @@ def test_refusals() -> None:
         )
     check(
         "FTF-H027-P3A-R",
+        "label keys are case-sensitive: App and app are different keys, so the pair overlaps",
+        _code(lambda: _render(_doc(), {"data": {"App": "x"}, "telemetry": {"app": "y"}}))
+        == "boundary_workload_shared",
+    )
+    check(
+        "FTF-H027-P3A-R",
+        "label values are case-sensitive: app=X and app=x are disjoint and render",
+        _code(lambda: _render(_doc(), {"data": {"app": "X"}, "telemetry": {"app": "x"}}))
+        is None,
+    )
+    check(
+        "FTF-H027-P3A-R",
         "selectors that share a key with different values are disjoint and render",
         _code(
             lambda: _render(
