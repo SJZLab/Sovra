@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,no-redef,operator"
+# mypy: disable-error-code="func-returns-value,arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,no-redef,operator"
 # ruff: noqa: E501
 """FTF-0809 task proof (no network, no cluster, no GPU): the orphan-resource sweeper
 `workers/training/orphan_resource_sweeper.py`, its provider surface
