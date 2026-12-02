@@ -180,9 +180,14 @@ through the boundary. They fall into three groups:
   allows them outside the boundary because they read by reference and stay behind the FTF-H006
   guard. They are still outbound, and they are not refused under `zero_egress`; that refusal is
   still open as ruling (c) of FTF-H027-P4c-1.
-- **Two local probes.** These are the local-stack readiness check, which opens raw TCP connections
-  to the stack's own services, and the serving controller's probes of the vLLM engine it
-  supervises, which use `urllib.request` directly.
+- **Two local probes, not proven loopback.** A raw call site does not block the claim when the
+  test proves, statically, that it is loopback to a process this caller started: every destination
+  is a loopback literal constant (never configuration), no proxy is used and no redirect is
+  followed (Control-plane ruling, 2026-12-02). Each raw site's `loopback_proof` shows the result.
+  Neither local probe passes today, so both stay blockers with follow-up FTF-1804-F1:
+  - the local-stack readiness check opens raw TCP connections to hosts set by `SOVRA_STACK_*`;
+  - the serving controller's engine probe uses no proxy, but follows redirects, and its host is
+    `SOVRA_SERVING_BIND_HOST`.
 
 Two of the blockers are `library-only` today: the MLflow client and the REST trace source. They
 are counted anyway, so neither can become live unnoticed.
@@ -255,6 +260,8 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
   entry point with no flow says why in `local`.
 - `call_sites` is exactly the derived inventory, with transports, route, surface and wiring as
   computed.
+- A raw call site carries `loopback_proof`, exactly as the test computes it: `proven`, or `not proven:`
+  with each missing condition. Only a proven site is left out of the strict-privacy blockers.
 - A flow on a surface takes that surface's `crosses` and `trust_boundary`. Only the telemetry
   surface carries `telemetry_only`. A surface-less flow is TB5 exactly when a call site feeding it
   defaults to a public host.
@@ -369,7 +376,7 @@ call_sites:
   - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
   - {module: app.component_bindings.component_binding_crud, symbol: compute_health, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B (component bindings)}
   - {module: app.component_bindings.component_binding_crud, symbol: validate_component_binding, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B (component bindings)}
-  - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, follow_up: none assigned (local stack readiness check; for a Control-plane ruling)}
+  - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_rest_trace_source, transports: [guarded_fetch], route: guard, surface: null, flow: F06, wiring: library-only, follow_up: FTF-H027-P4c-B (database and trace sources)}
   - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: validate_and_preview_s3_minio_source, transports: [guarded_fetch], route: guard, surface: null, flow: F06, wiring: live, follow_up: FTF-H027-P4c-B (S3 source preview)}
   - {module: app.datasets.source_s3, symbol: SourceTransport, transports: [boundary_fetch, guarded_fetch, guarded_stream_fetch, open_boundary_stream], route: boundary_or_guard, surface: source, flow: F05, wiring: live}
@@ -397,7 +404,7 @@ call_sites:
   - {module: packages.litellm_client.real_structured_output_probe, symbol: probe_structured_output, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.real_tool_call_probe, symbol: probe_tool_call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.route_attestation, symbol: attest_route, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: library-only}
-  - {module: packages.litellm_client.secret_manager_integration, symbol: _send_once, transports: [urlopen], route: raw, surface: null, flow: F10, wiring: live, follow_up: FTF-H027-P4c-B (secret manager)}
+  - {module: packages.litellm_client.secret_manager_integration, symbol: _send_once, transports: [urlopen], route: raw, surface: null, flow: F10, wiring: live, loopback_proof: "not proven: a proxy from the environment may be used; redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H027-P4c-B (secret manager)}
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
@@ -414,7 +421,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
-  - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, follow_up: "none assigned (probes of the supervised local vLLM engine; for a Control-plane ruling)"}
+  - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}

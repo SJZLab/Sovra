@@ -253,6 +253,107 @@ def _import_maps(tree: ast.Module) -> tuple[dict[str, str], dict[str, str]]:
 class CallSite:
     transports: set[str] = field(default_factory=set)
     surfaces: set[str] = field(default_factory=set)
+    # Raw sites only: why the site is NOT provably loopback to a process this caller started
+    # (Control-plane ruling, 2026-12-02); an empty list means it is proven, and then it does not
+    # block the strict claim.
+    loopback_gaps: list[str] = field(default_factory=list)
+
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_URL = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)")
+GAP_HOST = "the destination is not a loopback literal in this definition (it can be configured)"
+GAP_PROXY = "a proxy from the environment may be used"
+GAP_REDIRECT = "redirects are followed"
+
+
+def _is_loopback_literal(node: ast.AST | None, constants: Mapping[str, object]) -> bool:
+    value: object = None
+    if isinstance(node, ast.Constant):
+        value = node.value
+    elif isinstance(node, ast.Name):
+        value = constants.get(node.id)
+    return isinstance(value, str) and (value in LOOPBACK_HOSTS or bool(LOOPBACK_URL.match(value)))
+
+
+def _no_redirect_handlers(tree: ast.Module) -> set[str]:
+    """Module classes that subclass HTTPRedirectHandler and whose redirect_request only
+    returns None (so no redirect is followed)."""
+    out: set[str] = set()
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        if not any(
+            (isinstance(b, ast.Attribute) and b.attr == "HTTPRedirectHandler")
+            or (isinstance(b, ast.Name) and b.id == "HTTPRedirectHandler")
+            for b in cls.bases
+        ):
+            continue
+        for fn in cls.body:
+            if (
+                isinstance(fn, ast.FunctionDef)
+                and fn.name == "redirect_request"
+                and all(
+                    isinstance(st, ast.Return)
+                    and (
+                        st.value is None
+                        or (isinstance(st.value, ast.Constant) and st.value.value is None)
+                    )
+                    for st in fn.body
+                    if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))
+                )
+            ):
+                out.add(cls.name)
+    return out
+
+
+def loopback_gaps(
+    tree: ast.Module,
+    top: ast.AST,
+    transport_of: Callable[[ast.AST], str | None],
+    constants: Mapping[str, object],
+) -> list[str]:
+    """Shown statically, or not: every raw call in this definition reaches a loopback literal
+    host, uses no proxy and follows no redirect."""
+    gaps: set[str] = set()
+    no_redirect = _no_redirect_handlers(tree)
+    for call in (n for n in ast.walk(top) if isinstance(n, ast.Call)):
+        kind = transport_of(call.func)
+        if kind == "create_connection":
+            first = call.args[0] if call.args else None
+            host = first.elts[0] if isinstance(first, ast.Tuple) and first.elts else None
+            if not _is_loopback_literal(host, constants):
+                gaps.add(GAP_HOST)
+        elif kind in ("HTTPConnection", "HTTPSConnection"):
+            if not _is_loopback_literal(call.args[0] if call.args else None, constants):
+                gaps.add(GAP_HOST)
+        elif kind == "urlopen":
+            gaps |= {GAP_PROXY, GAP_REDIRECT}
+            if not _is_loopback_literal(call.args[0] if call.args else None, constants):
+                gaps.add(GAP_HOST)
+        elif kind == "build_opener":
+            handlers = list(call.args)
+            if not any(
+                isinstance(h, ast.Call)
+                and getattr(h.func, "attr", getattr(h.func, "id", "")) == "ProxyHandler"
+                and len(h.args) == 1
+                and isinstance(h.args[0], ast.Dict)
+                and not h.args[0].keys
+                for h in handlers
+            ):
+                gaps.add(GAP_PROXY)
+            if not any(
+                (isinstance(h, ast.Name) and h.id in no_redirect)
+                or (
+                    isinstance(h, ast.Call)
+                    and isinstance(h.func, ast.Name)
+                    and h.func.id in no_redirect
+                )
+                for h in handlers
+            ):
+                gaps.add(GAP_REDIRECT)
+            # An opener carries no destination: the URL comes from its callers.
+            gaps.add(GAP_HOST)
+    return sorted(gaps)
 
 
 def _surface_literal(call: ast.Call, constants: Mapping[str, object]) -> str | None:
@@ -347,7 +448,14 @@ def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
                             sites[(me, symbol)].surfaces.add(literal)
                     if callee in GATEWAY_TRANSPORTS:
                         sites[(me, symbol)].surfaces.add("gateway")
+            site = sites[(me, symbol)]
+            if derive_route(me, site.transports) == "raw":
+                site.loopback_gaps = loopback_gaps(tree, top, transport_of, constants)
     return sites
+
+
+def loopback_statement(gaps: list[str]) -> str:
+    return "proven" if not gaps else "not proven: " + "; ".join(gaps)
 
 
 def derive_route(module: str, transports: set[str]) -> str:
@@ -611,7 +719,8 @@ def strict_privacy_blockers(
     for key, site in inventory.call_sites.items():
         if key not in documented_sites:
             blockers.add(f"undocumented_call_site:{key[0]}::{key[1]}")
-        if derive_route(key[0], site.transports) in UNBOUNDED_ROUTES:
+        route = derive_route(key[0], site.transports)
+        if route in UNBOUNDED_ROUTES and not (route == "raw" and not site.loopback_gaps):
             blockers.add(f"outside_boundary:{key[0]}::{key[1]}")
     if not env.get(pb.BOUNDARY_ENV_VAR):
         # Without it every boundary_or_guard site runs on the guard alone (risk R15).
@@ -913,7 +1022,18 @@ def check_document(
             )
         else:
             check("M08", c.get("surface") is None, f"{label}: an unbounded site names no surface")
-        if route in UNBOUNDED_ROUTES:
+        if route == "raw":
+            want = loopback_statement(real.loopback_gaps)
+            check(
+                "M08",
+                c.get("loopback_proof") == want,
+                f"{label}: loopback_proof must be {want!r}",
+            )
+        else:
+            check(
+                "M08", "loopback_proof" not in c, f"{label}: only a raw site has a loopback proof"
+            )
+        if route in UNBOUNDED_ROUTES and (route != "raw" or real.loopback_gaps):
             check(
                 "M08",
                 isinstance(c.get("follow_up"), str) and bool(c.get("follow_up")),
@@ -1575,6 +1695,46 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
         "SOVRA_DATABASE_URL": "postgresql+psycopg://u@127.0.0.1:5432/x",
         "SOVRA_UPLOAD_S3_ENDPOINT": "http://127.0.0.1:8333",
     }
+    for name, source, holds in (
+        (
+            "a socket to a loopback literal",
+            "import socket\nLOOP = '127.0.0.1'\n\n\ndef probe(port):\n    with socket.create_connection((LOOP, port), timeout=1):\n        return True\n",
+            True,
+        ),
+        (
+            "an opener with no proxy and no redirect, but a configured destination",
+            "import urllib.request\n\n\nclass _NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *args):\n        return None\n\n\ndef opener():\n    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)\n",
+            False,
+        ),
+        (
+            "a socket to a configured host",
+            "import socket\n\n\ndef probe(host, port):\n    with socket.create_connection((host, port), timeout=1):\n        return True\n",
+            False,
+        ),
+        (
+            "urlopen of a loopback literal (environment proxy, redirects)",
+            "import urllib.request\n\n\ndef probe():\n    return urllib.request.urlopen('http://127.0.0.1:8080/health')\n",
+            False,
+        ),
+    ):
+        probe_sites = derive_call_sites({"workers/data/probe_local.py": source})
+        merged = Inventory({**inv.call_sites, **probe_sites})
+        documented = dict(clean_doc)
+        documented["call_sites"] = [
+            *clean_doc["call_sites"],
+            *({"module": k[0], "symbol": k[1]} for k in probe_sites),
+        ]
+        got = strict_privacy_blockers(documented, manifest, merged, DEPLOYED_ENV)
+        ok = (
+            (not got)
+            if holds
+            else any(g.startswith("outside_boundary:workers.data.probe_local::") for g in got)
+        )
+        print(
+            f"{'ok  ' if ok else 'FAIL'} loopback class: {name} -> {'holds' if holds else 'blocked'} ({got[:1]})"
+        )
+        if not ok:
+            out.append(f"loopback class: {name}: got {got[:2]}")
     unenforced = strict_privacy_blockers(clean_doc, manifest, inv, {})
     hit = unenforced == ["boundary_not_enforced"]
     print(
