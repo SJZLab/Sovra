@@ -1151,16 +1151,17 @@ def _check_workload_identity_network(run: _Run) -> None:
     storage = run.target.storage
     if storage is None or (storage.mode,) != ("workload_identity",):
         return
-    cloud = str(storage.cloud)
-    if cloud in PUBLIC_TOKEN_EXCHANGE:
-        run.find(
-            "object_storage",
-            "workload_identity_unavailable_private_egress",
-            "violated",
-            f"{cloud}: the token exchange is public; use secret_reference",
-        )
-        return
-    run.evidence["workload_identity_network"] = {"cloud": cloud, **WORKLOAD_IDENTITY_NETWORK[cloud]}
+    for cloud in sorted(PUBLIC_TOKEN_EXCHANGE):
+        if (cloud,) == (storage.cloud,):
+            run.find(
+                "object_storage",
+                "workload_identity_unavailable_private_egress",
+                "violated",
+                f"{cloud}: the token exchange is public; use secret_reference",
+            )
+    for cloud, need in WORKLOAD_IDENTITY_NETWORK.items():
+        if (cloud,) == (storage.cloud,):
+            run.evidence["workload_identity_network"] = {"cloud": cloud, **need}
 
 
 def _check_storage_account(run: _Run, account: Mapping[str, object]) -> None:
