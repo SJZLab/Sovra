@@ -564,6 +564,9 @@ describe("[H010P6-BROWSER] focus, dialogs, wrap and bilingual behaviour in a rea
         await page.keyboard.press("Enter");
         await closedOnOpener();
         expect(await outcome()).toBe(before);
+        expect(
+          await page.evaluate(() => (window as unknown as { __writes: string[] }).__writes),
+        ).toEqual([]);
       } finally {
         await page.close();
       }
