@@ -744,6 +744,15 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
         "light",
       );
       try {
+        await page.evaluate(() => {
+          const w = window as unknown as { __posts: number; fetch: typeof fetch };
+          const real = w.fetch;
+          w.__posts = 0;
+          w.fetch = ((u: RequestInfo, i?: RequestInit) => {
+            if (i?.method === "POST") w.__posts++;
+            return real(u, i);
+          }) as typeof fetch;
+        });
         await page.getByTestId(`item-submit-${ITEM_C}`).focus();
         await page.keyboard.press("Enter");
         await page.getByTestId(`item-busy-${ITEM_C}`).waitFor({ state: "visible" });
@@ -764,9 +773,14 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
         });
         const busy = page.getByTestId(`item-busy-${ITEM_C}`);
         expect(await busy.getAttribute("role")).toBe("status");
-        // pressing again while in flight sends nothing more
+        // pressing again (Enter and Space) while in flight sends nothing more
         await page.keyboard.press("Enter");
-        expect(await page.locator('[data-testid^="item-recorded-"]').count()).toBe(0);
+        await page.keyboard.press("Space");
+        await page.waitForTimeout(50);
+        expect(
+          await page.evaluate(() => (window as unknown as { __posts: number }).__posts),
+          locale,
+        ).toBe(1);
       } finally {
         await page.close();
       }
@@ -789,6 +803,17 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
         "light",
       );
       try {
+        // A double Enter on Sync never revokes: the dialog opens on Cancel (least destructive).
+        await page.getByTestId("admin-sync").focus();
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "visible" });
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "sync-cancel",
+        );
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "detached" });
+        await page.waitForTimeout(100);
+        expect(await page.getByTestId("admin-synced").count(), locale).toBe(0);
         await page.getByTestId("admin-sync").focus();
         await page.keyboard.press("Enter");
         await page.getByRole("alertdialog").waitFor({ state: "visible" });
@@ -822,6 +847,22 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 60_000);
 
+  test("P4 the export confirm dialog opens on Cancel: a double Enter never starts the export", async () => {
+    const page = await openState(find("export: confirm dialog"), "en", "light");
+    try {
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-cancel",
+      );
+      await page.keyboard.press("Enter");
+      await page.getByTestId("export-confirm").waitFor({ state: "detached" });
+      await page.waitForTimeout(100);
+      expect(await page.getByTestId("export-pending").count()).toBe(0);
+      expect(await page.getByTestId("export-done").count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
@@ -844,7 +885,17 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
             .querySelector(`[data-testid="${root}"]`)!
             .cloneNode(true) as HTMLElement;
           clone.querySelectorAll("bdi, style").forEach((b) => b.remove());
-          return clone.innerText;
+          // A dialog renders in a portal outside the root: read it too.
+          const dialogs = Array.from(
+            document.querySelectorAll('[role="alertdialog"], [role="dialog"]'),
+          )
+            .map((d) => {
+              const c = d.cloneNode(true) as HTMLElement;
+              c.querySelectorAll("bdi, style").forEach((b) => b.remove());
+              return c.textContent ?? "";
+            })
+            .join(" ");
+          return `${clone.innerText} ${dialogs}`;
         }, ROOT);
         const words = (text.match(/[A-Za-z]{3,}/g) ?? []).filter((w) => w !== "Argilla");
         expect(words, id).toEqual([]);

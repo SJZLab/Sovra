@@ -312,7 +312,13 @@ interface Draft {
 }
 type Outcome =
   | { kind: "recorded"; decision: "accept" | "reject" }
-  | { kind: "alert"; message: string; next: string; testKind: "conflict" | "refused" | "unknown" };
+  | {
+      kind: "alert";
+      message: string;
+      next: string;
+      testKind: "conflict" | "refused" | "unknown";
+      reference?: string | null;
+    };
 
 function ReviewInner({
   apiBaseUrl,
@@ -578,8 +584,16 @@ function ReviewInner({
       return rest;
     });
     const outcomeId = `${uid}-${item.id}-outcome`;
-    const alert = (message: string, next: string, testKind: "conflict" | "refused" | "unknown") => {
-      setOutcomes((o) => ({ ...o, [item.id]: { kind: "alert", message, next, testKind } }));
+    const alert = (
+      message: string,
+      next: string,
+      testKind: "conflict" | "refused" | "unknown",
+      reference: string | null = null,
+    ) => {
+      setOutcomes((o) => ({
+        ...o,
+        [item.id]: { kind: "alert", message, next, testKind, reference },
+      }));
       setFocusTo(outcomeId);
     };
     try {
@@ -613,12 +627,13 @@ function ReviewInner({
               text
                 ? `${text.reason} (${code})`
                 : code
-                  ? unknownCode(code)
+                  ? tr("unexpectedAnswer")
                   : `(HTTP ${reply.status})`,
             ].join(" "),
             // Every refusal names a next step, a code this screen does not know included (P4-F5).
-            text?.next ?? tr("unexpectedNext"),
+            text?.next ?? tr("unexpectedDecisionNext"),
             "refused",
+            text ? null : code,
           );
         }
       }
@@ -644,7 +659,12 @@ function ReviewInner({
   type Action = "reload" | "retryCreate" | "dismiss";
   // A code this screen does not know: a localized "unexpected answer" with the code as a
   // reference, and a next step that fits (the server answered; never "check your connection").
-  const unknownCode = (code: string) => `${tr("unexpectedAnswer")} (${tr("reference")}: ${code})`;
+  // The code is shown once, on its own line, in its own <bdi>.
+  const refLine = (testId: string, lead: MRKey, code: string) => (
+    <p data-testid={testId}>
+      {tr(lead)} <bdi>{code}</bdi>
+    </p>
+  );
   const blockedOrError = (
     r: Refusal,
     lead: MRKey,
@@ -653,8 +673,7 @@ function ReviewInner({
     action: Action = "reload",
   ) => {
     const text = r.code ? reviewError(r.code, locale) : null;
-    const reason = text?.reason ?? (r.code ? unknownCode(r.code) : `HTTP ${r.status}`);
-    const next = text?.next ?? (r.code ? tr("unexpectedNext") : null);
+    const reason = text?.reason ?? (r.code ? tr("unexpectedAnswer") : `HTTP ${r.status}`);
     const kind = kindForStatus(r.status);
     return (
       <div data-testid={testId} data-kind={r.blocking ? "blocked" : "error"}>
@@ -677,7 +696,11 @@ function ReviewInner({
             locale={locale}
           />
         )}
-        {next ? <p data-testid={`${testId}-next`}>{next}</p> : null}
+        {text ? (
+          <p data-testid={`${testId}-next`}>{text.next}</p>
+        ) : r.code ? (
+          refLine(`${testId}-next`, "unexpectedNext", r.code)
+        ) : null}
         <Button data-testid={`${testId}-reload`} onClick={retry}>
           {tr(action)}
         </Button>
@@ -854,7 +877,17 @@ function ReviewInner({
               <p role="alert">
                 <bdi>{outcome.message}</bdi>
               </p>
-              {outcome.next ? <p>{outcome.next}</p> : null}
+              {outcome.next ? (
+                <p>
+                  {outcome.next}
+                  {outcome.reference ? (
+                    <>
+                      {" "}
+                      <bdi data-testid={`item-ref-${item.id}`}>{outcome.reference}</bdi>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1031,6 +1064,11 @@ function ReviewInner({
         description={tr("syncConfirmBody")}
       >
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+          {/* The least destructive control comes first, so it takes the initial focus: a
+              double Enter on "Sync reviewers" can never revoke access (H5). */}
+          <Button data-testid="sync-cancel" onClick={() => setSyncConfirming(false)}>
+            {tr("keep")}
+          </Button>
           <Button
             variant="danger"
             data-testid="sync-confirm"
@@ -1042,9 +1080,6 @@ function ReviewInner({
             }}
           >
             {tr("syncConfirm")}
-          </Button>
-          <Button data-testid="sync-cancel" onClick={() => setSyncConfirming(false)}>
-            {tr("keep")}
           </Button>
         </div>
       </Dialog>

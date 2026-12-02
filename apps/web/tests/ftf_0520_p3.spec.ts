@@ -18,6 +18,7 @@ import {
   EXPORT_SCAN_PAGES,
 } from "../components/dataset-factory/dataset_review_export_ui";
 import { DatasetReview } from "../components/dataset-factory/dataset_review_ui";
+import { PHRASES } from "../components/ui/phrases";
 import {
   API,
   DATASET,
@@ -522,14 +523,36 @@ test("R5 after Show more exports or a list Reload, focus is on the export headin
   expect(document.activeElement).toBe(h2);
 });
 
-test("P4-F4 an unknown refusal code on export is a localized unexpected answer with a next step", async () => {
-  install(base(), [[422, { detail: "brand_new_export_refusal" }]]);
+test("P4-F4 an unknown code on export (4xx and 5xx; refused and listed): localized, the code once in its own <bdi>, never 'check your connection'", async () => {
+  for (const status of [422, 500]) {
+    install(base(), [[status, { detail: "brand_new_export_refusal" }]]);
+    mount("ar");
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-refused")).toBeTruthy());
+    const all = text("export-refused") ?? "";
+    expect(all, String(status)).toContain("أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.");
+    expect(all.split("brand_new_export_refusal").length - 1, String(status)).toBe(1);
+    expect(all, String(status)).not.toContain(PHRASES.errorRecoveryStep.ar);
+    const next = screen.getByTestId("export-refused-next");
+    expect(next.querySelector("bdi")?.textContent).toBe("brand_new_export_refusal");
+    cleanup();
+  }
+  install({ ...base("ml_engineer"), [EXPORTS()]: [500, { detail: "brand_new_list_failure" }] });
   mount("ar");
   await settled();
-  await startExport();
-  await waitFor(() => expect(screen.getByTestId("export-refused")).toBeTruthy());
-  const all = text("export-refused") ?? "";
-  expect(all).toContain("أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.");
-  expect(all).toContain("brand_new_export_refusal");
-  expect(text("export-refused-next")).toContain("أعد التحميل للتحقق من الحالة الحالية");
+  const box = screen.getByTestId("exports-error");
+  expect((box.textContent ?? "").split("brand_new_list_failure").length - 1).toBe(1);
+  expect(box.textContent).not.toContain(PHRASES.errorRecoveryStep.ar);
+  expect(screen.getByTestId("exports-error-ref").querySelector("bdi")?.textContent).toBe(
+    "brand_new_list_failure",
+  );
+});
+
+test("P4 the result dataset's version reads 'version N' (localized), not 'vN'", async () => {
+  install(base("ml_engineer", [exportRow(EXPORT_DONE, "completed")]));
+  mount("ar");
+  await settled();
+  expect(text(`export-result-${EXPORT_DONE}`)).toContain("الإصدار");
+  expect(text(`export-result-${EXPORT_DONE}`)).not.toMatch(/\(v\d/);
 });

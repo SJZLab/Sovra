@@ -640,7 +640,7 @@ test("P4-F3 one label, one meaning: a retry that writes says so; a dismiss says 
   expect(calls.filter((c) => c.method === "POST").length).toBe(0);
 });
 
-test("P4-F4 an unknown code reads as a localized unexpected answer with the code as a reference and a fitting recovery", async () => {
+test("P4-F4 an unknown code reads as a localized unexpected answer; the code once, in its own <bdi>; a fitting recovery", async () => {
   for (const locale of ["en", "ar"] as const) {
     install({ ...readyRoutes(), [ITEMS(QUEUE)]: [500, { detail: "brand_new_failure" }] });
     mount(locale);
@@ -648,14 +648,17 @@ test("P4-F4 an unknown code reads as a localized unexpected answer with the code
     await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
     const all = text("items-refused") ?? "";
     expect(all, locale).toContain(MR.unexpectedAnswer[locale]);
-    expect(all, locale).toContain("brand_new_failure");
+    expect(all.split("brand_new_failure").length - 1, locale).toBe(1);
     expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
-    expect(text("items-refused-next"), locale).toBe(MR.unexpectedNext[locale]);
+    expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);
+    const next = screen.getByTestId("items-refused-next");
+    expect(next.textContent, locale).toBe(`${MR.unexpectedNext[locale]} brand_new_failure`);
+    expect(next.querySelector("bdi")?.textContent).toBe("brand_new_failure");
     cleanup();
   }
 });
 
-test("P4-F5 a refused decision with an unknown code still names the next step", async () => {
+test("P4-F5 a refused decision with an unknown code still names the next step; the code once, in its own <bdi>", async () => {
   install(readyRoutes(), { [RESPONSES(QUEUE)]: [[400, { detail: "brand_new_refusal" }]] });
   mount();
   await settled();
@@ -663,8 +666,10 @@ test("P4-F5 a refused decision with an unknown code still names the next step", 
   await waitFor(() => expect(screen.getByTestId(`item-alert-${ITEM_A}`)).toBeTruthy());
   const box = screen.getByTestId(`item-alert-${ITEM_A}`);
   expect(box.textContent).toContain(MR.unexpectedAnswer.en);
-  expect(box.textContent).toContain("brand_new_refusal");
-  expect(box.textContent).toContain(MR.unexpectedNext.en);
+  expect(box.textContent).toContain(MR.unexpectedDecisionNext.en);
+  expect((box.textContent ?? "").split("brand_new_refusal").length - 1).toBe(1);
+  expect(screen.getByTestId(`item-ref-${ITEM_A}`).tagName).toBe("BDI");
+  expect(text(`item-ref-${ITEM_A}`)).toBe("brand_new_refusal");
 });
 
 test("P4-F6 Sync reviewers asks for confirmation first; Cancel sends nothing; Confirm sends once", async () => {
@@ -698,4 +703,17 @@ test("P4-V24 a non-OK role reply hides the admin controls whatever its body says
     expect(screen.queryByTestId("admin-sync"), String(status)).toBeNull();
     cleanup();
   }
+});
+
+test("P4-F3 a failed admin action (network) offers Dismiss, which sends nothing", async () => {
+  install(adminRoutes({ role: "organization_admin" }), { [RECONCILE(QUEUE)]: [[-1, null]] });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-error")).toBeTruthy());
+  expect(text("admin-error-reload")).toBe(MR.dismiss.en);
+  fireEvent.click(screen.getByTestId("admin-error-reload"));
+  await waitFor(() => expect(screen.queryByTestId("admin-error")).toBeNull());
+  expect(postsTo(RECONCILE(QUEUE)).length).toBe(1);
 });

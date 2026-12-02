@@ -447,7 +447,10 @@ test("STATES error: a network failure and an unknown code are shown, never an em
   expect(screen.getByTestId("splits-error").textContent).toMatch(/network/i);
   expect(screen.queryByTestId("splits-none")).toBeNull();
   expect(screen.getByTestId("review-error").textContent).toBe(
-    "Could not load the review queue. The server gave an answer this screen does not recognise. (reference: brand_new_code)",
+    "Could not load the review queue. The server gave an answer this screen does not recognise.",
+  );
+  expect(screen.getByTestId("review-error-ref").querySelector("bdi")?.textContent).toBe(
+    "brand_new_code",
   );
   expect(screen.queryByTestId("review-none")).toBeNull();
 });
@@ -1056,15 +1059,18 @@ test("P4-R10 the mapping scan that reaches its page cap is an error, never the n
   expect(text("mapping-error")).toContain("more mapping versions than this report reads");
 });
 
-test("P4-F4 an unknown error code reads as a localized unexpected answer with the code as a reference and a fitting recovery", async () => {
+test("P4-F4 an unknown error code reads as a localized unexpected answer; the code once, in its own <bdi>; a fitting recovery", async () => {
   for (const locale of ["en", "ar"] as const) {
     install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "brand_new_failure" }] });
     mount(locale);
     await settled();
     const box = screen.getByTestId("quality-error");
     const all = box.parentElement?.textContent ?? "";
-    expect(all, locale).toContain(M0520.unexpectedAnswer[locale]);
-    expect(all, locale).toContain("brand_new_failure");
+    expect(box.textContent, locale).toContain(M0520.unexpectedAnswer[locale]);
+    expect(all.split("brand_new_failure").length - 1, locale).toBe(1);
+    expect(screen.getByTestId("quality-error-ref").querySelector("bdi")?.textContent).toBe(
+      "brand_new_failure",
+    );
     // the server did answer: never the "check your connection" recovery
     expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
     expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);

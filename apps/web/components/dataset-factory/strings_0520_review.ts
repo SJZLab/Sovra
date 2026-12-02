@@ -158,10 +158,13 @@ export const MR = {
     en: "The server gave an answer this screen does not recognise.",
     ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",
   },
-  reference: { en: "reference", ar: "المرجع" },
   unexpectedNext: {
-    en: "Reload to check the current state. If it happens again, give the reference to an administrator.",
-    ar: "أعد التحميل للتحقق من الحالة الحالية. إذا تكرر ذلك، أعطِ المرجع للمسؤول.",
+    en: "If this happens again, give this reference to an administrator:",
+    ar: "إذا تكرر ذلك، أعطِ هذا المرجع للمسؤول:",
+  },
+  unexpectedDecisionNext: {
+    en: "The record below shows its current state. If this happens again, give this reference to an administrator:",
+    ar: "يعرض السجل أدناه حالته الحالية. إذا تكرر ذلك، أعطِ هذا المرجع للمسؤول:",
   },
   reconciling: { en: "Reconciling with Argilla…", ar: "جارٍ المطابقة مع Argilla…" },
   syncing: { en: "Syncing reviewers…", ar: "جارٍ مزامنة المراجعين…" },
