@@ -2315,6 +2315,7 @@ def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
     check(
         f"store lost while supervising: the engine is stopped (no unwatched engine), BLOCKED store_unavailable ({result.to_dict()})",
         (result.status, result.code) == ("BLOCKED", "store_unavailable")
+        and result.blocked_external is True
         and any(e["event"] == "store_unavailable" for e in case.events)
         and not thread.is_alive(),
     )
