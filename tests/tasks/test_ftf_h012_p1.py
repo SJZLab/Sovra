@@ -60,6 +60,8 @@ from packages.security.security_profile_enforcement import (  # noqa: E402
 )
 from packages.security.url_policy import OutboundPolicyError  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID  # noqa: E402
+from sqlalchemy.ext.compiler import compiles  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.datasets import dataset_source_connection_crud as crud  # noqa: E402
@@ -1806,6 +1808,14 @@ class World:
             if views[-1]["status"] != "capturing":
                 break
         return views
+
+
+@compiles(PG_UUID, "sqlite")
+def _uuid_as_text(_type: Any, _compiler: Any, **_kw: Any) -> str:
+    """SQLite gives a column declared `UUID` NUMERIC affinity, so a random hex id made only of
+    digits and one `e` would be stored as a REAL and read back as a float (a flaky harness, not a
+    product path: PostgreSQL stores a real `uuid`). Declared as CHAR(32), it keeps TEXT affinity."""
+    return "CHAR(32)"
 
 
 @contextlib.contextmanager
