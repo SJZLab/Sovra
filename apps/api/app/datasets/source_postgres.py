@@ -60,7 +60,7 @@ from packages.security.url_policy import (
 )
 from psycopg import sql
 
-from app.datasets.source_ingestion import ExtractChunk, SourceIngestionError
+from app.datasets.source_ingestion import MAX_EXTRACT_BYTES, ExtractChunk, SourceIngestionError
 
 __all__ = [
     "PAGE_ROWS",
@@ -456,6 +456,9 @@ def snapshot_postgres_source(
         conn.close()
     if rows == 0:
         raise SourceIngestionError("source_empty")
+    if size > MAX_EXTRACT_BYTES:
+        # Refused before anything is uploaded (Section 67.3's 10 GiB source limit).
+        raise SourceIngestionError("source_too_large")
     if keyed != rows:
         raise SourceIngestionError("null_stable_key")
     if distinct != rows:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-# mypy: disable-error-code="union-attr,arg-type,return-value,func-returns-value"
+# mypy: disable-error-code="union-attr,arg-type,return-value,func-returns-value,misc,attr-defined"
 """FTF-H012-P2 negative-test proof -- the PostgreSQL source connector on the shared ingestion
 contract (FINE_TUNING_FACTORY_RELEASE_1.md Section 67.1 "PostgreSQL" row), without services.
 
@@ -392,6 +392,7 @@ def part_g() -> None:
         "port 1": {"port": 1},
         "port 65535": {"port": 65535},
         "no filters": {"filters": []},
+        "a single column": {"columns": ["id"], "filters": []},
         "16 filters": {"filters": [CONFIG["filters"][0]] * 16},
         "256 columns": {
             "columns": [f"c{i}" for i in range(256)],
@@ -925,6 +926,25 @@ def part_p() -> None:
     one = FakePG(rows=1)
     single = pg.snapshot_postgres_source(grant(filters=[]), "10.20.0.5", connect=one.connect)
     check("P-ONE", "a single row is a valid pin", single.row_count == 1)
+    size_db = FakePG()
+    exact = len(size_db.expected())
+    saved_limit = pg.MAX_EXTRACT_BYTES
+    try:
+        pg.MAX_EXTRACT_BYTES = exact
+        at_limit = code_of(
+            lambda: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=size_db.connect)
+        )
+        pg.MAX_EXTRACT_BYTES = exact - 1
+        over = code_of(
+            lambda: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=size_db.connect)
+        )
+    finally:
+        pg.MAX_EXTRACT_BYTES = saved_limit
+    check(
+        "P-SIZE",
+        f"an extract of exactly the limit pins; one byte over is source_too_large before any upload ({at_limit}, {over})",
+        at_limit is None and over == "source_too_large" and pg.MAX_EXTRACT_BYTES == 10 * 1024**3,
+    )
     tiny = {**single.to_json(), "row_count": 1, "extract_bytes": 1}
     check(
         "P-ONE",
