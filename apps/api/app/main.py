@@ -145,6 +145,7 @@ from app.datasets.dataset_routes import build_dataset_router
 from app.datasets.dataset_source_connection_routes import (
     build_dataset_source_connection_router,
 )
+from app.datasets.dataset_source_ingestion_routes import build_dataset_source_ingestion_router
 from app.datasets.dataset_split_manifest_routes import build_dataset_split_manifest_router
 from app.datasets.direct_object_storage_upload_routes import build_direct_upload_router
 from app.evaluation.evaluation_case_routes import build_evaluation_case_router
@@ -329,6 +330,11 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         build_direct_upload_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
+        )
+    )
+    app.include_router(
+        build_dataset_source_ingestion_router(
             session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )
