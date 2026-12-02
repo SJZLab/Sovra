@@ -87,8 +87,8 @@ CID = "FTF-0614-P1"
 FAILURES: list[str] = []
 CHECKS = [0]
 # the one place the chain position lives (rechained when main gains a migration first)
-REVISION = "0047_evaluation_case_artifacts"
-DOWN_REVISION = "0046_review_exports"
+REVISION = "0049_evaluation_case_artifacts"
+DOWN_REVISION = "0048_review_export_binding"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-0614-p1")
 KEYS = {f"{k}_{p}" for k in ("raw_output", "tool_trace") for p in ("uri", "sha256")}
 

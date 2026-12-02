@@ -55,8 +55,8 @@ CID = "FTF-0614-P1"
 FAILURES: list[str] = []
 CHECKS = [0]
 # the one place the chain position lives (rechained when main gains a migration first)
-REVISION = "0047_evaluation_case_artifacts"
-DOWN_REVISION = "0046_review_exports"
+REVISION = "0049_evaluation_case_artifacts"
+DOWN_REVISION = "0048_review_export_binding"
 MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / f"{REVISION}.py"
 
 

@@ -22,8 +22,8 @@ Purely additive (nullable columns, CHECK constraints): existing rows stay valid,
 security (ENABLE + FORCE, `tenant_isolation`) and the `sovra_app` grants (SELECT, INSERT) on the
 table are unchanged.
 
-Revision ID: 0047_evaluation_case_artifacts
-Revises: 0046_review_exports
+Revision ID: 0049_evaluation_case_artifacts
+Revises: 0048_review_export_binding
 Create Date: 2026-12-01
 """
 
@@ -33,8 +33,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0047_evaluation_case_artifacts"
-down_revision = "0046_review_exports"
+revision = "0049_evaluation_case_artifacts"
+down_revision = "0048_review_export_binding"
 branch_labels = None
 depends_on = None
 
