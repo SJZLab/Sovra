@@ -294,6 +294,90 @@ def main() -> None:
         shapeless is not None and m57.KIND in shapeless and hb_row(fresh.lease_id) is None,
     )
 
+    # --- the kind CHECK in both directions: as the app role (trigger + CHECK) and as the owner with
+    # triggers off (the CHECK alone) ---
+    half = acquire(leases_a, "holder-half", 5)  # inside its window: the trigger lets a beat through
+    columns = (
+        "lease_id, organization_id, project_id, job_id, provider, holder_ref, fencing_epoch, "
+        "worker_id, seq, last_state, sent_at, valid_until, interval_seconds, expiry_seconds, "
+        "beat_sha256, reaped_at, reap_request_id"
+    )
+
+    def row_values(**over: Any) -> dict[str, Any]:
+        base = {
+            "l": half.lease_id,
+            "o": str(org_a),
+            "p": str(uuid.uuid4()),
+            "j": str(uuid.uuid4()),
+            "h": half.holder_ref,
+            "e": half.fencing_epoch,
+            "w": "worker-1",
+            "q": 1,
+            "st": "running",
+            "d": "a" * 64,
+            "ra": None,
+            "rr": None,
+        }
+        base.update(over)
+        return base
+
+    insert = (
+        f"INSERT INTO {TABLE} ({columns}) VALUES (CAST(:l AS uuid), CAST(:o AS uuid), "
+        "CAST(:p AS uuid), CAST(:j AS uuid), 'local_nvidia', :h, :e, :w, CAST(:q AS bigint), :st, "
+        "CASE WHEN CAST(:q AS bigint) IS NULL THEN NULL ELSE now() END, "
+        "CASE WHEN CAST(:q AS bigint) IS NULL THEN NULL ELSE now() + interval '60 seconds' END, "
+        "5, 10, :d, "
+        "CAST(:ra AS timestamptz), :rr)"
+    )
+
+    def as_app(**over: Any) -> str | None:
+        with app_session(org_a) as s:
+            try:
+                s.execute(text(insert), row_values(**over))
+                s.commit()
+            except IntegrityError as exc:
+                return str(exc.orig)
+        return None
+
+    def as_owner(**over: Any) -> str | None:
+        try:
+            with owner.begin() as conn:
+                conn.execute(text("SET LOCAL session_replication_role = replica"))
+                conn.execute(text(insert), row_values(**over))
+                conn.rollback()
+        except IntegrityError as exc:
+            return str(exc.orig)
+        return None
+
+    for who, attempt in (("sovra_app", as_app), ("the owner, triggers off", as_owner)):
+        beat_missing = attempt(q=None)  # a beat row with seq (and its times) left NULL
+        claim_with_job = attempt(
+            p=None, w=None, q=None, st=None, d=None, ra="2026-12-02T00:00:00Z", rr="r"
+        )
+        check(
+            f"{who}: a beat row missing a beat column is refused by the kind CHECK",
+            beat_missing is not None
+            and (m57.KIND in beat_missing or "not_expired" in beat_missing),
+        )
+        check(
+            f"{who}: a claim row carrying a beat column (job_id) is refused",
+            claim_with_job is not None
+            and (m57.KIND in claim_with_job or "lease_heartbeat_immutable" in claim_with_job),
+        )
+    check(
+        "...as the owner the refusal is the CHECK itself (no trigger ran)",
+        m57.KIND in str(as_owner(q=None))
+        and m57.KIND
+        in str(
+            as_owner(p=None, w=None, q=None, st=None, d=None, ra="2026-12-02T00:00:00Z", rr="r")
+        ),
+    )
+    check("...and nothing was written", hb_row(half.lease_id) is None)
+    check(
+        "a complete beat row (0056's rules, byte for byte) is still accepted for a fresh lease",
+        as_app() is None and hb_row(half.lease_id)["seq"] == 1,
+    )
+
     # --- the race, beat first: the claim waits, then loses; the lease is untouched ---
     racer_lease = acquire(leases_a, "holder-race-1", 1)
     age(racer_lease.lease_id, FAST.expiry_seconds - 2)
