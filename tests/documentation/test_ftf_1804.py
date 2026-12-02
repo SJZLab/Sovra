@@ -115,6 +115,9 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "HTTPSConnection": "http.client",
     "create_connection": "socket",
     "create_engine": "sqlalchemy",
+    # FTF-H027-P4c-B: the platform engine factory -- refused before connecting unless its
+    # host:port is declared on `data`, then pinned to the validated address.
+    "create_platform_engine": "packages.security.boundary_database",
 }
 BOUNDARY_TRANSPORTS = frozenset(
     {
@@ -132,7 +135,11 @@ RAW_TRANSPORTS = frozenset(
     {"urlopen", "build_opener", "HTTPConnection", "HTTPSConnection", "create_connection"}
 )
 TRANSPORT_MODULES = frozenset(
-    {"packages.security.outbound_guard", "packages.security.privacy_boundary"}
+    {
+        "packages.security.outbound_guard",
+        "packages.security.privacy_boundary",
+        "packages.security.boundary_database",
+    }
 )
 UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
 ROUTES = frozenset({"boundary", "boundary_or_guard", "guard", "raw", "database", "transport"})
@@ -461,7 +468,7 @@ def loopback_statement(gaps: list[str]) -> str:
 def derive_route(module: str, transports: set[str]) -> str:
     if module in TRANSPORT_MODULES:
         return "transport"
-    if transports <= {"create_engine"}:
+    if transports <= {"create_engine", "create_platform_engine"}:
         return "database"
     bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
     if bounded:
@@ -1372,8 +1379,8 @@ FAULTS: list[Fault] = [
         "a content flow relabelled telemetry",
         lambda t: _mutate(
             t,
-            "to: argilla, surface: null, trust_boundary: TB8, crosses: content",
-            "to: argilla, surface: null, trust_boundary: TB8, crosses: telemetry_only",
+            "from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content",
+            "from: api, to: pg, surface: null, trust_boundary: TB2, crosses: telemetry_only",
         ),
         None,
         None,
@@ -1418,8 +1425,8 @@ FAULTS: list[Fault] = [
         "an internal flow claimed to leave the deployment",
         lambda t: _mutate(
             t,
-            "to: argilla, surface: null, trust_boundary: TB8",
-            "to: argilla, surface: null, trust_boundary: TB5",
+            "from: api, to: pg, surface: null, trust_boundary: TB2",
+            "from: api, to: pg, surface: null, trust_boundary: TB5",
         ),
         None,
         None,
@@ -1431,8 +1438,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: MlflowClient, transports: [guarded_fetch], route: guard",
-            "symbol: MlflowClient, transports: [guarded_fetch], route: boundary",
+            "symbol: compute_health, transports: [guarded_fetch], route: guard",
+            "symbol: compute_health, transports: [guarded_fetch], route: boundary",
         ),
         None,
         None,
@@ -1478,7 +1485,7 @@ FAULTS: list[Fault] = [
     ),
     (
         "an unbounded site with no follow-up",
-        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B (MLflow)", "follow_up: ''"),
+        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B2 (component bindings)", "follow_up: ''"),
         None,
         None,
         None,
@@ -1511,7 +1518,9 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:packages\.integrations\.mlflow\.client::MlflowClient\n", "", t
+            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::compute_health\n",
+            "",
+            t,
         ),
         None,
         None,

@@ -153,8 +153,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from xml.etree import ElementTree as ET
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.privacy_boundary import guarded_fetch_in_boundary
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint, sign_request
 
@@ -193,6 +194,17 @@ DEFAULT_MAX_PAGE_FETCHES = 10_000
 
 GuardedFetchFn = Callable[..., GuardedResponse]
 
+PREVIEW_SURFACE = "preview"
+
+
+def preview_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
+    """The preview's default transport (FTF-H027-P4c-B): through the declared private
+    boundary on `preview`. This module already loads the boundary module (through the
+    storage client), so there is no lazy gate here: the process's cached
+    `runtime_private_boundary()` decides, and with no boundary configured this is FTF-H006
+    `guarded_fetch` itself. A refusal is `OutboundPolicyError`."""
+    return guarded_fetch_in_boundary(url, policy, surface=PREVIEW_SURFACE, **kwargs)  # type: ignore[arg-type]
+
 
 class S3MinioSourceValidationError(ValueError):
     """Base class for every real defect this module raises validating/
@@ -219,6 +231,17 @@ class SourceChangedDuringListingError(S3MinioSourceValidationError):
 class SourceUnavailableError(S3MinioSourceValidationError):
     """The real endpoint could not be reached, or returned an unexpected
     (non-200) status or an unparsable response body."""
+
+
+class PreviewDestinationRefusedError(OutboundPolicyError):
+    """The connection policy or the declared private boundary refused the endpoint before
+    any request (FTF-H027-P4c-B): a refusal, never `SourceUnavailableError` and never
+    retried. It is an FTF-H006 `OutboundPolicyError` and deliberately NOT an
+    `S3MinioSourceValidationError`: a caller that handles validation defects first (S3
+    ingestion's `snapshot_s3_source`) still reports it as a policy refusal, exactly as it
+    did before this wrapper existed."""
+
+    code = "destination_refused"
 
 
 class VersioningDisabledError(S3MinioSourceValidationError):
@@ -414,7 +437,7 @@ def validate_and_preview_s3_minio_source(
     config: S3MinioSourceConfig,
     *,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = preview_fetch,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> S3MinioSourceValidationResult:
     """Validates and previews exactly one real, versioned S3/MinIO source
@@ -425,7 +448,7 @@ def validate_and_preview_s3_minio_source(
         raise S3MinioSourceValidationError("bucket must be a non-empty string")
 
     prefix = config.tenant_key_prefix
-    if not isinstance(prefix, str) or not prefix.strip("/"):
+    if not isinstance(prefix, str) or not prefix.replace("/", ""):
         raise OverlyBroadGrantError(
             f"tenant_key_prefix {prefix!r} must be a real, non-empty, non-root scoped "
             "prefix -- an empty or root prefix would grant this connection access to the "
@@ -483,6 +506,12 @@ def validate_and_preview_s3_minio_source(
             response: GuardedResponse = fetch(
                 signed.url, active_policy, method="GET", headers=signed.headers, timeout=timeout
             )
+        except OutboundPolicyError:
+            # Content-free: neither the bucket, the prefix nor the endpoint is named.
+            raise PreviewDestinationRefusedError(
+                "the S3/MinIO endpoint is not permitted by the connection policy or the "
+                "private boundary"
+            ) from None
         except OutboundGuardError as exc:
             raise SourceUnavailableError(
                 f"could not reach the S3/MinIO endpoint for bucket {config.bucket!r}: {exc}"

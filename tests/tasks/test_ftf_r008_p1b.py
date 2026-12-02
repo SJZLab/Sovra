@@ -21,6 +21,9 @@ B5 CORS        (front-door ruling (A), condition 2) the real API grants CORS, wi
                to exactly the web front door's origin; another port, a trailing slash, `null`
                and a foreign origin get no grant; a wildcard stops the API at start.
 
+B7 boundary    (FTF-H027-P4c-B) through an enforced boundary that declares MLflow on `registry`,
+               Basic reaches the server; one that does not declare it refuses before any request;
+               no credential in the refusal or any log record; no boundary: Basic directly.
 B6 requalify   the certified FTF-R005 MLflow proofs (test_ftf_r005.py, test_ftf_r005_r2.py) are
                re-run on this tree (Law 15).
 
@@ -438,6 +441,106 @@ def test_cors() -> None:
                 os.environ[k] = v
 
 
+def test_boundary(stub: Stub) -> None:
+    """B7 (FTF-H027-P4c-B, merged first): the client's one transport is the private boundary's
+    `registry` surface when a boundary is enforced. HTTP Basic travels through it unchanged; a
+    boundary that does not declare MLflow refuses before any request; and neither the refusal nor
+    any log record carries the password or the encoded header value."""
+    import logging
+    import os
+
+    import packages.security.privacy_boundary as pb
+
+    def boundary(registry: list[dict[str, Any]]) -> Any:
+        surfaces: dict[str, list[dict[str, Any]]] = {name: [] for name in pb.BOUNDARY_SURFACES}
+        surfaces["registry"] = registry
+        return pb.parse_private_boundary(
+            {
+                "schema_version": 1,
+                "boundary_id": "r008-p1b",
+                "profile": "zero_egress",
+                "deployment": {
+                    "account": "a",
+                    "cluster": "none",
+                    "network": "lo",
+                    "storage": "s",
+                    "region": "r",
+                    "operator_identities": ["op"],
+                },
+                "threat_model_exclusions": [
+                    "authorized_operator_access",
+                    "model_memorization",
+                    "privileged_host_compromise",
+                    "ciphertext_only_capture",
+                ],
+                "surfaces": surfaces,
+            }
+        )
+
+    records: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage() + " " + str(record.args or ""))
+
+    handler = Capture(level=logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    declared = {
+        "name": "mlflow",
+        "scheme": "http",
+        "host": "127.0.0.1",
+        "port": stub.port,
+        "network": "127.0.0.1/32",
+    }
+    try:
+        for label, registry in (("declared", [declared]), ("undeclared", [])):
+            os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed-by-test"
+            pb._RUNTIME["boundary"] = boundary(registry)
+            stub.seen.clear()
+            exc = _err(
+                lambda: MlflowClient(
+                    stub.url, stub.policy(), basic=(USER, PASSWORD)
+                ).get_or_create_experiment("e")
+            )
+            text = str(exc) + repr(exc) + " ".join(records)
+            if label == "declared":
+                check(
+                    "B7",
+                    "under an enforced boundary that declares MLflow, HTTP Basic reaches the server through it",
+                    exc is None and stub.seen == [f"Basic {ENCODED}"],
+                    (exc, stub.seen),
+                )
+            else:
+                check(
+                    "B7",
+                    "a boundary that does not declare MLflow refuses before any request (TrackingRejectedError)",
+                    isinstance(exc, TrackingRejectedError) and not stub.seen,
+                    (type(exc), stub.seen),
+                )
+            check(
+                "B7",
+                f"no credential in the refusal or any log record ({label})",
+                PASSWORD not in text and ENCODED not in text,
+                text[:200],
+            )
+    finally:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    stub.seen.clear()
+    MlflowClient(stub.url, stub.policy(), basic=(USER, PASSWORD)).get_or_create_experiment("e")
+    check(
+        "B7",
+        "with no boundary the same client still sends HTTP Basic directly",
+        stub.seen == [f"Basic {ENCODED}"],
+        stub.seen,
+    )
+
+
 def test_requalification() -> None:
     """B6 (Law 15): the client and binding changed, so the certified FTF-R005 MLflow proofs are
     re-run here, on this tree, as part of this task's proof."""
@@ -465,6 +568,7 @@ def main() -> int:
     test_refusals(stub)
     test_redaction(stub)
     test_binding(stub)
+    test_boundary(stub)
     stub.server.shutdown()
     test_cors()
     test_requalification()
