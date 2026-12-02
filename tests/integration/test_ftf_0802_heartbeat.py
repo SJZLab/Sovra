@@ -696,9 +696,11 @@ def main() -> None:
         rc3 == 0 and beat_new.get("status") == "ACCEPTED",
     )
     check(
-        "the old worker's beat of its old lease is refused",
-        refusal(lambda: hb1.beat("running"))
-        in ("LOST:lease_reaped", "LOST:lease_not_active", "LOST:lease_expired"),
+        "the old worker stops on its own deadline (F1), and a signed beat of its old lease is "
+        "refused by the store",
+        refusal(lambda: hb1.beat("running")) == "LOST:heartbeat_unconfirmed"
+        and refusal(lambda: a_store.beat(token(l1, 2**49)))
+        in ("lease_reaped", "lease_not_active", "lease_expired"),
     )
     old_on_new = token(l1b, 2**48, epoch=l1.fencing_epoch)
     check(
@@ -730,6 +732,58 @@ def main() -> None:
     )
 
     # --- the expiry boundary: hammered beats and claims never both take effect ---
+    # --- A1 (F1): every guard rule refused through raw SQL as sovra_app, not only via the store ---
+    def raw_insert(held: Any, *, lease_id: str | None = None, epoch: int | None = None) -> str:
+        return (
+            env.app_fails(
+                org_a,
+                f"INSERT INTO {TABLE} (lease_id, organization_id, project_id, job_id, provider, "
+                "holder_ref, fencing_epoch, worker_id, seq, last_state, sent_at, valid_until, "
+                "interval_seconds, expiry_seconds, beat_sha256) VALUES (CAST(:l AS uuid), "
+                "CAST(:o AS uuid), CAST(:p AS uuid), CAST(:j AS uuid), 'local_nvidia', :h, :e, "
+                "'worker-raw', 1, 'running', now(), now() + interval '10 seconds', 5, 10, :sha)",
+                l=lease_id or held.lease_id,
+                o=str(org_a),
+                p=project,
+                j=job,
+                h=held.holder_ref,
+                e=held.fencing_epoch if epoch is None else epoch,
+                sha="0" * 64,
+            )
+            or ""
+        )
+
+    def raw_update(lease_id: str, assignment: str) -> str:
+        return (
+            env.app_fails(
+                org_a, f"UPDATE {TABLE} SET {assignment} WHERE lease_id = CAST(:l AS uuid)", l=lease_id
+            )
+            or ""
+        )
+
+    l9, l10 = acquire("holder-l9", 8), acquire("holder-l10", 9)
+    beater(l9, a_store).beat("running")
+    raw_rules = {
+        "lease_not_found": raw_insert(l10, lease_id=str(uuid.uuid4())),
+        "stale_epoch": raw_insert(l10, epoch=l10.fencing_epoch + 1),
+        "stale_seq": raw_update(l9.lease_id, "seq = seq"),
+        "immutable": raw_update(l9.lease_id, "reap_request_id = 'raw-reap'"),
+        "reaped": raw_update(lid, "seq = seq + 1"),
+    }
+    leases.release(
+        uuid.UUID(l9.lease_id), holder_ref=l9.holder_ref, fencing_epoch=l9.fencing_epoch
+    )
+    raw_rules["lease_not_active"] = raw_update(l9.lease_id, "seq = seq + 1")
+    for rule, error in raw_rules.items():
+        check(
+            f"A1: raw SQL as sovra_app is refused lease_heartbeat_{rule} by the guard ({error[:60]})",
+            f"lease_heartbeat_{rule}" in error,
+        )
+    check(
+        "A1: no refused raw write left a row for the never-beaten lease",
+        row(l10.lease_id) is None,
+    )
+
     def boundary(
         holder: str, n: int, offset: float
     ) -> tuple[int, int, dict[str, Any], list[tuple[str, Any]]]:
@@ -778,7 +832,8 @@ def main() -> None:
 
     for label, holder, n, offset in (
         ("starting 0.3 s before expiry", "holder-l6", 5, -0.3),
-        ("starting just after expiry", "holder-l7", 6, 0.05),
+        ("starting just after expiry, inside the reap grace", "holder-l8", 7, 0.05),
+        ("starting just after expiry + the grace", "holder-l7", 6, 5.05),
     ):
         n_claims, n_beats, final, won = boundary(holder, n, offset)
         reaped = final["reaped_at"]
@@ -786,6 +841,13 @@ def main() -> None:
             f"boundary {label}: at most one claim ({n_claims} claims, {n_beats} beats)",
             n_claims <= 1 and (n_claims == 1) == (reaped is not None),
         )
+        if 0 < offset < 5:
+            check(
+                f"boundary {label}: F1 -- neither wins: beats are expired, the claim waits for "
+                f"the grace ({n_claims} claims, {n_beats} beats)",
+                reaped is None and n_claims == 0 and n_beats == 0,
+            )
+            continue
         check(
             f"boundary {label}: never both -- "
             + (
