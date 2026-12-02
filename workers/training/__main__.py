@@ -101,7 +101,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
@@ -822,6 +822,12 @@ def _device_lease(
     lease_store: LeaseStore | None = None,
 ) -> int:
     probes_machine = args.lease_run is _lease_provision
+    verified = args.lease_run in (_lease_terminate_verified, _lease_reconcile)
+    if verified and lease_store is None and not environ.get("SOVRA_DATABASE_URL"):
+        # No database: neither the lease nor the reconciliation record can be read, so nothing
+        # is terminated -- the same typed refusal as byoc-kubernetes (never a usage error).
+        print(json.dumps(_refused_result(STORE_NOT_CONFIGURED).to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
     try:
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
@@ -964,14 +970,12 @@ def _verified_run(
     is None and `reconcile_as` is (provider, project the command is bound to, holder)."""
 
     async def run() -> vt.TerminationResult:
-        from workers.training.reconciliation_binding import ScopeMismatchError
-
         if store is None:
             return _refused_result(STORE_NOT_CONFIGURED)
         key = reconcile_key if request is None else request.key()
         try:
             prior = await store.read(str(key))
-        except ScopeMismatchError:
+        except vt.ScopeMismatchError:
             return _refused_result(SCOPE_MISMATCH)
         except Exception:  # noqa: BLE001 -- an unreadable record terminates nothing
             return _refused_result(STORE_UNAVAILABLE)
@@ -1011,15 +1015,34 @@ def _verified_run(
 
 
 def _local_scope() -> str:
-    from workers.training.reconciliation_binding import scope_digest
-
-    return scope_digest("local_nvidia")
+    return vt.scope_digest("local_nvidia")
 
 
-def _byoc_scope_digest(args: argparse.Namespace) -> str:
-    from workers.training.reconciliation_binding import scope_digest
+SCOPE_UNVERIFIED = "reconciliation_scope_unverified"
+CLUSTER_IDENTITY_UNAVAILABLE = "cluster_identity_unavailable"
+LEASE_STORE_UNAVAILABLE = "lease_store_unavailable"
+# FTF-0808-P2-F1: how the stored lease scope gates a BYOC terminate-verified run. `match`,
+# `absent` (no lease to charge) and `released_unscoped` (a pre-0054 lease already released: the
+# store is authoritative that nothing is charged) go on; everything else is refused here, before
+# any reconciliation record is written and before any delete is sent.
+_LEASE_SCOPE_REFUSALS: Final = {
+    "mismatch": "reconciliation_scope_mismatch",
+    "unverified": SCOPE_UNVERIFIED,
+    "unknown": LEASE_STORE_UNAVAILABLE,
+}
 
-    return scope_digest("byoc_kubernetes", args.context, args.namespace)
+
+def _byoc_live_scope(provider: BYOCKubernetesProvider) -> str | vt.TerminationResult:
+    """The scope of the cluster `kubectl` is actually talking to (kube-system UID + namespace),
+    never the CLI's context name: a reused context name points at another cluster's UID. With no
+    database there is no lease store either: the documented no-database refusal, before any
+    cluster call."""
+    if not provider.lease_store_configured:
+        return _refused_result(STORE_NOT_CONFIGURED)
+    live = provider.cluster_scope_now()
+    if not isinstance(live, str):
+        return _refused_result(CLUSTER_IDENTITY_UNAVAILABLE)
+    return live
 
 
 def _lease_terminate_verified(
@@ -1077,7 +1100,13 @@ def _byoc_terminate_verified(
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(args.lease_id, live))
+    if refusal is not None:
+        return _refused_result(refusal)
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(vt.adapt_byoc_provider(provider), store, request)
 
 
@@ -1087,7 +1116,12 @@ def _byoc_reconcile(
     limits = _limits(args)
     org = _canonical_uuid(args.organization_id)
     _canonical_uuid(args.project_id)
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    # The record was written with the scope its terminate run verified against the lease; a run
+    # against any other cluster or namespace reads it as a scope mismatch and is refused.
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(
         vt.adapt_byoc_provider(provider),
         store,

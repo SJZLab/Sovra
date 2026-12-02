@@ -39,6 +39,7 @@ resources nobody asked about is FTF-0809, not this module.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -51,6 +52,8 @@ __all__ = [
     "ERROR_CODES",
     "MAX_ATTEMPTS_CAP",
     "RECONCILIATION_REQUIRED",
+    "ScopeMismatchError",
+    "scope_digest",
     "REFUSED",
     "TERMINATING",
     "AlertSink",
@@ -113,6 +116,23 @@ RECONCILIATION_CODES: Final = (
 )
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+class ScopeMismatchError(RuntimeError):
+    """A stored record (or lease) belongs to another scope than this run's; the text is the
+    stable code `reconciliation_scope_mismatch` (FTF-0808-P2)."""
+
+    def __init__(self) -> None:
+        super().__init__("reconciliation_scope_mismatch")
+
+
+def scope_digest(provider: str, *parts: str) -> str:
+    """Where a resource lives, as a content-free digest: the provider, then (BYOC) the cluster's
+    identity and namespace. Newline-joined; no part may contain a newline. Kept here, free of any
+    database import, so the worker entry can compute it before `apps/api` is on the path."""
+    if any("\n" in part for part in (provider, *parts)):
+        raise ValueError("a scope part cannot contain a newline")
+    return hashlib.sha256("\n".join((provider, *parts)).encode("utf-8")).hexdigest()
 
 
 class TerminationRequestError(ValueError):
@@ -531,6 +551,8 @@ class _ByocProvider(Protocol):
 
     async def get_status(self, lease_id: str) -> object: ...
 
+    async def job_lease_state(self, lease_id: str) -> str: ...
+
 
 def _attr(obj: object, name: str) -> object:
     return getattr(obj, name, None)
@@ -582,7 +604,13 @@ class _ByocPort:
         if status == "STATUS":
             return Inventory(kind=InventoryKind.PRESENT)
         if status == "REFUSED" and _attr(result, "code") == "job_not_found":
-            return Inventory(kind=InventoryKind.ABSENT)
+            # "Not found" here only means not found in THIS cluster and namespace. It is
+            # believed only when the shared lease store, which every scope sees alike, shows the
+            # Job's lease released; a live lease means the Job may run somewhere else.
+            lease = await self._provider.job_lease_state(lease_id)
+            if (lease,) == ("released",):
+                return Inventory(kind=InventoryKind.ABSENT)
+            return Inventory(kind=InventoryKind.UNKNOWN, code=f"job_lease_{lease}")
         return Inventory(
             kind=InventoryKind.UNKNOWN, code=str(_attr(result, "code") or "inventory_unreadable")
         )

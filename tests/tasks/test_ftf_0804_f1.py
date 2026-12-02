@@ -333,6 +333,39 @@ def section_e() -> None:
         "STS" in evidence["workload_identity_network"]["requirement"]
         and "interface endpoint" in evidence["workload_identity_network"]["requirement"],
     )
+    t4 = _load("t0804_for_f1e", "tests/tasks/test_ftf_0804.py")
+    for cloud, binding, rules, owed in (
+        ("eks", p4.ARN, (), "C1"),
+        ("gke", p4.GSA, (SERVER,), "C2"),
+    ):
+        decl = bk.StorageDeclaration(
+            endpoint=psp.Endpoint("10.0.0.5", 8080),
+            mode="workload_identity",
+            cloud=cloud,
+            binding=binding,
+        )
+        provider = t4.provider(t4.FakeK8s(), adm=t4.policy(storage=decl))
+
+        def controls(
+            target: Any, kubectl: Any, cloud: str = cloud, rules: tuple = rules, **_: Any
+        ) -> Any:
+            return psp.validate_cluster_controls(
+                target, cluster(*rules, cloud=cloud), clock=t5.Clock()
+            )
+
+        provider._controls = controls
+        out = provider.validate_now()
+        shown = getattr(out, "admission_controls", {}) or {}
+        need = shown.get("workload_identity_network") or {}
+        check(
+            f"E4 {cloud}",
+            f"byoc-kubernetes validate (AVAILABLE) shows the {cloud} requirement, not verified "
+            f"(owed {owed}) ({getattr(out, 'status', None)})",
+            getattr(out, "status", None) == "AVAILABLE"
+            and need.get("owed") == owed
+            and need.get("verified_on_real_cluster") is False
+            and (("cloud_metadata_egress" in shown) == (cloud == "gke")),
+        )
     _, evidence = findings(cluster(cloud=None), p4.target(p4.storage()))
     check(
         "E3",
