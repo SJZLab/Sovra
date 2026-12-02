@@ -59,15 +59,16 @@ route pinning) are BLOCKED_EXTERNAL; a customer target beyond the reference back
 
 from __future__ import annotations
 
-import _socket
 import ctypes
-import gc
+import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -407,18 +408,102 @@ def _allowed_process(event: str, args: tuple[object, ...]) -> bool:
     return all(guard.workspace == cwd for guard in _ACTIVE_GUARDS)
 
 
-def _connected_non_local_sockets() -> int:
-    """Open, connected, non-AF_UNIX Python socket objects in this process (any subclass of the
-    raw `_socket` type, so TLS sockets too)."""
-    found = 0
-    for obj in gc.get_objects():
-        if not isinstance(obj, _socket.socket) or _is_unix_socket(obj):
-            continue
+# Where this process's open descriptors are listed, in order of preference. Read only through
+# `_open_descriptors`; a test points it at missing directories to prove the scan fails closed.
+_DESCRIPTOR_DIRS: tuple[str, ...] = ("/proc/self/fd", "/dev/fd")
+# Set on the thread running the pre-run descriptor scan, while it scans (cleared however the scan
+# ends): the scan's own `socket(fileno=dup)` wrappers (family -1) are not an attempt by its own
+# run (armed before it scans) or by a concurrent guarded run. Per thread, so another thread's
+# guarded run is never exempted; only a `fileno=` wrap made directly by the scan's frame (see
+# `_is_scan_wrap`), so no new socket, no `accept()` and no wrap by any other code is exempted.
+_SCAN_STATE = threading.local()
+
+
+def _open_descriptors() -> list[int]:
+    """Every descriptor open in this process, read from the OS (not from Python objects).
+    Refuses with the guard's error when no listing is available: an unenumerable process is
+    never read as "no sockets"."""
+    for directory in _DESCRIPTOR_DIRS:
         try:
-            obj.getpeername()
+            names = os.listdir(directory)
         except OSError:
-            continue  # closed, a listener or unconnected: it cannot send without an audited call
-        found += 1
+            continue
+        found = sorted(int(name) for name in names if name.isdigit())
+        if found:  # the listing's own descriptor is open while it is read: empty means unusable
+            return found
+    raise BridgeError(CODE_OUTBOUND, "open descriptors cannot be enumerated")
+
+
+def _is_connected_non_local(dup: int) -> bool:
+    """Whether the socket on `dup` (a private duplicate, always closed here) has a non-AF_UNIX
+    peer. Only the duplicate is ever closed, never the descriptor it was copied from."""
+    try:
+        if not stat.S_ISSOCK(os.fstat(dup).st_mode):
+            os.close(dup)
+            return False
+        sock = socket.socket(fileno=dup)
+    except OSError as exc:
+        os.close(dup)
+        raise BridgeError(CODE_OUTBOUND, "an open socket cannot be inspected") from exc
+    with sock:
+        if _is_unix_socket(sock):
+            return False
+        try:
+            sock.getpeername()
+        except OSError:
+            # unconnected: it cannot send without an audited call -- unless it is a listener a
+            # remote peer can reach, whose `_accept()` yields a connected descriptor unaudited
+            return _is_reachable_listener(sock)
+        return True
+
+
+def _is_reachable_listener(sock: socket.socket) -> bool:
+    """A listening socket not bound to a loopback address (an unreadable state or address counts
+    as reachable: fail closed)."""
+    try:
+        if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            return False
+        host = sock.getsockname()[0]
+        return not ipaddress.ip_address(host).is_loopback
+    except (OSError, ValueError, TypeError, IndexError):
+        return True
+
+
+# The code object of the scan's own wrapping frame, captured once at import: the exemption is
+# honoured only for a wrap made directly by that frame, so a caller in the run that sets
+# `_SCAN_STATE.active` itself still has its `fileno=` wraps refused.
+_SCAN_WRAP_CODE = _is_connected_non_local.__code__
+
+
+def _is_scan_wrap() -> bool:
+    """Whether the `socket.__new__` event being audited comes from `socket.socket(fileno=...)`
+    called directly by the scan's own frame (frames: this, `_audit`, `socket.socket.__init__`,
+    then its caller)."""
+    try:
+        return sys._getframe(3).f_code is _SCAN_WRAP_CODE
+    except ValueError:
+        return False
+
+
+def _connected_non_local_sockets() -> int:
+    """Open, connected, non-AF_UNIX sockets in this process, found from the OS descriptor table
+    -- so a socket no Python object holds (a detached descriptor, one a C extension opened, or
+    an object the garbage collector does not track) is counted too. Plain, raw and TLS sockets
+    are all just socket descriptors here."""
+    found = 0
+    _SCAN_STATE.active = True
+    try:
+        for fd in _open_descriptors():
+            try:
+                dup = os.dup(fd)
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    continue  # closed since the listing (including the listing's own descriptor)
+                raise BridgeError(CODE_OUTBOUND, "an open descriptor cannot be inspected") from exc
+            if _is_connected_non_local(dup):
+                found += 1
+    finally:
+        _SCAN_STATE.active = False
     return found
 
 
@@ -426,6 +511,8 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     if not _ACTIVE_GUARDS:
         return
     if event == "socket.__new__":
+        if args[1] == -1 and getattr(_SCAN_STATE, "active", False) and _is_scan_wrap():
+            return  # the pre-run scan's own `fileno=` wrap of a duplicate it made (see above)
         # (sock, family, type, proto): a socket made during the run is local or refused; a
         # socket wrapping an existing descriptor (`fileno=`, family -1) is refused too
         if args[1] == getattr(socket, "AF_UNIX", None):
@@ -467,17 +554,24 @@ class _NetworkGuard:
       implementation, so it sees the raw `_socket` type, `os.system`, `os.posix_spawn` and
       `ctypes` too. The caller's GIT_* variables are replaced by that environment from the first
       concurrent run in to the last run out;
-    * a run refuses to START while the process holds any connected non-AF_UNIX Python socket
-      (plain, raw `_socket` or TLS): a socket opened before the run, such as a keep-alive HTTPS
-      pool, could otherwise carry data out through `_socket`/`ssl` sends no Python patch sees.
+    * a run refuses to START while the process holds any connected non-AF_UNIX socket, or any
+      listening one not bound to a loopback address, as a descriptor (plain, raw `_socket`,
+      TLS, detached, or opened by a C extension -- found from the OS descriptor table, never
+      from Python objects, and refused if that table cannot be read): a socket opened before
+      the run, such as a keep-alive HTTPS pool, could otherwise carry data out through sends
+      on an already-connected socket, which raise no audit event. The scan runs after the hook
+      is armed, so a socket another thread connects after the scan is an audited attempt.
       Creating a non-AF_UNIX socket during the run (including wrapping an existing descriptor
-      with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook.
+      with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook. A
+      pre-opened listener's private `_accept()` returns a raw connected descriptor without that
+      event, so a listener a remote peer can reach (not bound to loopback) refuses the run at
+      start; a loopback listener stays allowed (only a process on this host can connect to it:
+      the residual, with libc-level calls, belongs to the FTF-H020 OS-level denial).
 
     Every attempt is counted, and a run with any attempt is refused even if the adapter caught
-    the error. Native code that calls libc directly, `os.write` on a descriptor that is not a
-    Python socket (for example a C client library's connection), and a thread started during
-    the run that connects after it ends are below or outside the interpreter guard: the
-    worker's OS network boundary covers them."""
+    the error. Native code that calls libc directly to open a connection during the run, and a
+    thread started during the run that connects after it ends, are below or outside the
+    interpreter guard: the worker's OS network boundary covers them."""
 
     def __init__(self) -> None:
         self.attempts = 0
@@ -491,8 +585,10 @@ class _NetworkGuard:
             self.events.append(event)
 
     def __enter__(self) -> _NetworkGuard:
-        if _connected_non_local_sockets():
-            raise BridgeError(CODE_OUTBOUND, "socket open before the run")
+        # Arm first, then scan: a socket connected by another thread after the scan but before
+        # arming would be neither scanned nor audited (sends on a connected socket raise no
+        # audit event). Armed, any later connect is an audited attempt that refuses the run; the
+        # scan's own `fileno=` wraps are exempt (see `_audit`).
         _install_audit_hook()
         # GIT_* variables (GIT_DIR, GIT_CONFIG_*) can redirect Inspect's own read-only git
         # lookups to a repository or configuration that runs a command: the first guard in saves
@@ -508,6 +604,12 @@ class _NetworkGuard:
                     del os.environ[name]
                 os.environ.update(_GIT_RUN_ENVIRONMENT)
             _ACTIVE_GUARDS.append(self)
+        try:
+            if _connected_non_local_sockets():
+                raise BridgeError(CODE_OUTBOUND, "socket open before the run")
+        except BaseException:
+            self.__exit__(None, None, None)  # exactly the normal teardown: no guard is left armed
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -847,7 +949,14 @@ def run_suite_through_runtime(
     workspace_parent: Path | None = None,
 ) -> BridgeRunResult:
     """Runs every case of one locked development suite through `adapter` under Inspect, or
-    raises `BridgeError`. See the module docstring for the refusals."""
+    raises `BridgeError`. See the module docstring for the refusals.
+
+    Caller contract: the process must hold no connected non-local socket (and no listener
+    reachable off-host) when the run starts, or it is refused with `outbound_call_blocked`. A
+    live caller therefore runs the bridge -- and the FTF-R004-P4 re-check, which runs under the
+    same guard -- on a database engine with no open connections (`NullPool`, or
+    `engine.dispose()` first), before it opens any tenant session; see
+    `evaluation_run_recorder.record_bridge_run`."""
     if not isinstance(hook, BridgeHook):
         raise BridgeError(CODE_INVALID_REQUEST, "hook")
     if not isinstance(case_set, SuiteCaseSet) or not case_set.cases:

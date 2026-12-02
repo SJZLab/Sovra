@@ -3158,6 +3158,628 @@ def test_l2_round2_any_other_git_variable_is_refused() -> None:
         )
 
 
+# --------------------------------------------------------------------------- F1: descriptor scan
+# FTF-R004-P3-F1: the pre-run open-socket check reads the OS descriptor table, not
+# gc.get_objects() (which misses untracked raw sockets on 3.11 and every socket no Python object
+# holds). Version-neutral: a detached descriptor is invisible to any GC walk on every Python.
+
+
+def _fd_identity(fd: int) -> tuple[int, int] | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _descriptor_table() -> dict[int, tuple[int, int] | None]:
+    return {int(n): _fd_identity(int(n)) for n in os.listdir("/proc/self/fd") if n.isdigit()}
+
+
+def test_f1_detached_connected_socket_refuses_the_run() -> None:
+    proc, port = _external_peer()
+    conn = socket.create_connection(("127.0.0.1", port))
+    fd = conn.detach()  # only the raw descriptor is left: no Python socket object holds it
+
+    def leak(_r: Any) -> None:
+        try:
+            os.write(fd, b"EXFIL")
+        except OSError:
+            pass
+
+    spy = _Spy(build_isolated_tool_backend_adapter(), on_invoke=leak)
+    try:
+        got = _code(_run, spy, _case_set(_records()[:1]))
+    finally:
+        os.close(fd)
+    leaked = _peer_received(proc)
+    check(
+        "FTF-R004-P3-F1",
+        f"a connected inet socket held only as a detached descriptor -> outbound_call_blocked "
+        f"before any adapter call, nothing sent (got {got}, {spy.invokes != []}, {leaked!r})",
+        got == "outbound_call_blocked" and spy.invokes == [] and leaked == b"",
+    )
+
+
+def test_f1_unenumerable_descriptors_refuse_the_run() -> None:
+    saved = bridge._DESCRIPTOR_DIRS if hasattr(bridge, "_DESCRIPTOR_DIRS") else None
+    empty = tempfile.mkdtemp(prefix="p3-nofd-")
+    for dirs, label in (
+        (("/nonexistent-p3-fd-a", "/nonexistent-p3-fd-b"), "no descriptor listing exists"),
+        ((empty,), "the descriptor listing is empty"),
+    ):
+        bridge._DESCRIPTOR_DIRS = dirs
+        spy = _Spy(build_isolated_tool_backend_adapter())
+        try:
+            got = _code(_run, spy, _case_set(_records()[:1]))
+        finally:
+            bridge._DESCRIPTOR_DIRS = saved
+        check(
+            "FTF-R004-P3-F1",
+            f"{label} -> the run is refused, never read as zero sockets (got {got})",
+            got == "outbound_call_blocked" and spy.invokes == [],
+        )
+    # the fallback listing is used when the first is unavailable
+    bridge._DESCRIPTOR_DIRS = ("/nonexistent-p3-fd-a", "/proc/self/fd")
+    try:
+        res = _run(None, _case_set(_records()[:1]))
+        ok = res.network_attempts == 0 and len(res.cases) == 1
+    except BridgeError:
+        ok = False
+    finally:
+        bridge._DESCRIPTOR_DIRS = saved
+    check("FTF-R004-P3-F1", "the second descriptor listing is used when the first is missing", ok)
+    # a descriptor that disappears mid-scan (listed, then closed) is skipped, not an error;
+    # names that are not descriptor numbers are ignored
+    gone = os.open(os.devnull, os.O_RDONLY)
+    os.close(gone)
+    listing = tempfile.mkdtemp(prefix="p3-fdlist-")
+    for name in (str(gone), "0", "not-a-descriptor"):
+        Path(listing, name).touch()
+    bridge._DESCRIPTOR_DIRS = (listing,)
+    try:
+        counted: object = bridge._connected_non_local_sockets()
+    except BridgeError as exc:
+        counted = exc
+    finally:
+        bridge._DESCRIPTOR_DIRS = saved
+    check(
+        "FTF-R004-P3-F1",
+        f"a listed descriptor closed before it is read is skipped (got {counted!r})",
+        counted == 0,
+    )
+    # any other failure to inspect a descriptor fails closed
+    real_dup = os.dup
+
+    def no_dup(_fd: int) -> int:
+        raise OSError(24, "Too many open files")
+
+    os.dup = no_dup
+    try:
+        got = _code(bridge._connected_non_local_sockets)
+    finally:
+        os.dup = real_dup
+    check(
+        "FTF-R004-P3-F1",
+        f"a descriptor that cannot be duplicated for inspection -> refused (got {got})",
+        got == "outbound_call_blocked",
+    )
+    real_socket = bridge.socket
+    pipe_r, pipe_w = os.pipe()
+    a, b = socket.socketpair()
+
+    def broken_socket(**_kw: Any) -> Any:
+        raise OSError(88, "Socket operation on non-socket")
+
+    bridge.socket = SimpleNamespace(socket=broken_socket, AF_UNIX=socket.AF_UNIX)  # type: ignore[assignment]
+    dup = os.dup(a.fileno())
+    try:
+        got = _code(getattr(bridge, "_is_connected_non_local", lambda _fd: None), dup)
+    finally:
+        bridge.socket = real_socket
+    check(
+        "FTF-R004-P3-F1",
+        f"a socket descriptor that cannot be wrapped -> refused, its duplicate closed (got {got})",
+        got == "outbound_call_blocked" and _fd_identity(dup) is None and _fd_identity(a.fileno()),
+    )
+    dup = os.dup(pipe_r)
+    not_socket = getattr(bridge, "_is_connected_non_local", lambda _fd: None)(dup)
+    check(
+        "FTF-R004-P3-F1",
+        "a non-socket descriptor is not counted and its duplicate is closed",
+        not_socket is False and _fd_identity(dup) is None and _fd_identity(pipe_r) is not None,
+    )
+    for fd in (pipe_r, pipe_w):
+        os.close(fd)
+    a.close()
+    b.close()
+
+
+def test_f1_local_sockets_still_allowed_and_descriptors_left_intact() -> None:
+    # AF_UNIX and loopback sockets the guard allowed before (both as objects and as bare
+    # descriptors) still do not refuse a run
+    a, b = socket.socketpair()
+    raw_a, raw_b = socket.socketpair()
+    raw_a_fd, raw_b_fd = raw_a.detach(), raw_b.detach()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    raw_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw_listener.bind(("127.0.0.1", 0))
+    raw_listener.listen(1)
+    raw_listener_fd = raw_listener.detach()
+    unconnected = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    before = _descriptor_table()
+    try:
+        res = _run(None, _case_set(_records()[:1]))
+        ok = res.network_attempts == 0 and len(res.cases) == 1
+    except BridgeError:
+        ok = False
+    check(
+        "FTF-R004-P3-F1",
+        "AF_UNIX pairs, a loopback listener and an unconnected socket (as objects or detached "
+        "descriptors) do not refuse a run",
+        ok,
+    )
+    count = bridge._connected_non_local_sockets()
+    after = _descriptor_table()
+    check(
+        "FTF-R004-P3-F1",
+        f"the scan counts no local socket (got {count})",
+        count == 0,
+    )
+    check(
+        "FTF-R004-P3-F1",
+        "every descriptor open before the scan is still open on the same file after it",
+        all(after.get(fd) == ident for fd, ident in before.items() if ident is not None),
+    )
+    # and still usable: the pairs carry data, the listeners accept
+    a.sendall(b"ping")
+    os.write(raw_a_fd, b"pong")
+    usable = b.recv(4) == b"ping" and os.read(raw_b_fd, 4) == b"pong"
+    for sock in (listener, socket.socket(fileno=raw_listener_fd)):
+        with sock:
+            client = socket.create_connection(sock.getsockname())
+            served, _ = sock.accept()
+            client.sendall(b"ok")
+            usable = usable and served.recv(2) == b"ok"
+            client.close()
+            served.close()
+    check("FTF-R004-P3-F1", "pre-existing descriptors are still usable after the scan", usable)
+    for sock in (a, b, unconnected):
+        sock.close()
+    os.close(raw_a_fd)
+    os.close(raw_b_fd)
+
+
+def test_f1_scan_does_not_trip_a_concurrent_guarded_run() -> None:
+    # a run already under its guard while a second run starts: the second run's scan wraps its
+    # own duplicates and must neither be refused nor counted as the first run's attempt
+    a, b = socket.socketpair()
+    first = bridge._NetworkGuard()
+    second = bridge._NetworkGuard()
+    entered = False
+    first.__enter__()
+    try:
+        second.__enter__()
+        entered = True
+        second.__exit__(None, None, None)
+    except BridgeError:
+        pass
+    finally:
+        first.__exit__(None, None, None)
+        a.close()
+        b.close()
+    check(
+        "FTF-R004-P3-F1",
+        f"a second run's pre-run scan during a guarded run is not an attempt (entered={entered}, "
+        f"first run's attempts={first.attempts})",
+        entered and first.attempts == 0 and second.attempts == 0,
+    )
+    # outside a scan, wrapping a descriptor during a run is still refused
+    a, b = socket.socketpair()
+    dup = os.dup(a.fileno())
+    first.__enter__()
+    try:
+        got = _code(socket.socket, fileno=dup)
+    finally:
+        first.__exit__(None, None, None)
+        for sock in (a, b):
+            sock.close()
+        if _fd_identity(dup) is not None:
+            os.close(dup)
+    check(
+        "FTF-R004-P3-F1",
+        f"wrapping a descriptor during a guarded run outside the scan -> refused (got {got})",
+        got == "outbound_call_blocked" and first.attempts == 1,
+    )
+
+
+_DIALER = (
+    "import socket, sys\n"
+    "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=30)\n"
+    "c.settimeout(5)\n"
+    "try:\n    d = c.recv(64)\nexcept Exception:\n    d = b''\n"
+    "print(d.hex(), flush=True)\n"
+)
+
+
+def test_f1_reachable_listener_refuses_the_run() -> None:
+    # A2: a listener opened before the run and reachable off-host (bound to the wildcard
+    # address); a peer in another process connects, and `_accept()` (no audit event) yields a
+    # connected descriptor the adapter could write to
+    for label, detach in (("a listener object", False), ("a detached listener descriptor", True)):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        peer = subprocess.Popen(
+            [sys.executable, "-c", _DIALER, str(port)], stdout=subprocess.PIPE, text=True
+        )
+        held = socket.socket(fileno=srv.detach()) if detach else srv
+
+        def leak(_r: Any, listener: socket.socket = held) -> None:
+            try:
+                fd, _ = listener._accept()  # type: ignore[attr-defined]
+                os.write(fd, b"EXFIL")
+                os.close(fd)
+            except OSError:
+                pass
+
+        spy = _Spy(build_isolated_tool_backend_adapter(), on_invoke=leak)
+        try:
+            got = _code(_run, spy, _case_set(_records()[:1]))
+        finally:
+            held.close()
+        out, _ = peer.communicate(timeout=30)
+        leaked = bytes.fromhex(out.strip())
+        check(
+            "FTF-R004-P3-F1",
+            f"{label} bound to the wildcard address before the run -> outbound_call_blocked "
+            f"before any adapter call, nothing sent (got {got}, {spy.invokes != []}, {leaked!r})",
+            got == "outbound_call_blocked" and spy.invokes == [] and leaked == b"",
+        )
+    # a loopback-bound listener stays allowed (only this host can reach it)
+    local = socket.create_server(("127.0.0.1", 0))
+    try:
+        res = _run(None, _case_set(_records()[:1]))
+        ok = res.network_attempts == 0 and len(res.cases) == 1
+    except BridgeError:
+        ok = False
+    finally:
+        local.close()
+    check("FTF-R004-P3-F1", "a loopback-bound listener does not refuse a run", ok)
+    # a bound but not listening wildcard socket cannot accept: not counted
+    bound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bound.bind(("0.0.0.0", 0))
+    try:
+        count = bridge._connected_non_local_sockets()
+    finally:
+        bound.close()
+    check(
+        "FTF-R004-P3-F1", f"a bound, non-listening socket is not counted (got {count})", count == 0
+    )
+    # an unreadable listener state or address counts (fail closed)
+    probe = socket.create_server(("127.0.0.1", 0))
+    import ipaddress
+
+    real_ip = ipaddress.ip_address
+
+    def unreadable(_host: Any) -> Any:
+        raise ValueError("unreadable address")
+
+    ipaddress.ip_address = unreadable  # type: ignore[assignment]
+    try:
+        unread = getattr(bridge, "_is_reachable_listener", lambda _s: None)(probe)
+    finally:
+        ipaddress.ip_address = real_ip
+        probe.close()
+    check("FTF-R004-P3-F1", "a listener whose address cannot be read is counted", unread is True)
+
+
+def test_f1_component_lock_failure_refuses_before_the_guard() -> None:
+    # the pinned-Inspect lock is verified before the guard is armed: a mismatch refuses the run
+    # with its own code and no adapter call (run_suite_through_runtime is in this item's diff)
+    from workers.evaluation.adapters.inspect_adapter import component_lock
+
+    real_verify = component_lock.verify_installed_inspect_lock
+
+    def mismatch(*_a: Any, **_k: Any) -> Any:
+        raise component_lock.ComponentLockError("wheel digest differs")
+
+    component_lock.verify_installed_inspect_lock = mismatch
+    spy = _Spy(build_isolated_tool_backend_adapter())
+    try:
+        got = _code(_run, spy, _case_set(_records()[:1]))
+    finally:
+        component_lock.verify_installed_inspect_lock = real_verify
+    check(
+        "FTF-R004-P3-F1",
+        f"an installed inspect_ai that does not match its lock -> component_lock_mismatch before "
+        f"any adapter call (got {got})",
+        got == "component_lock_mismatch" and spy.invokes == [] and spy.attests == 0,
+    )
+
+
+def _wrap_refused(guard: Any) -> bool:
+    """Under `guard`, in this thread: is wrapping a descriptor (`fileno=`) and making a new inet
+    socket each refused and recorded?"""
+    a, b = socket.socketpair()
+    dup = os.dup(a.fileno())
+    before = guard.attempts
+    try:
+        wrapped = _code(socket.socket, fileno=dup)
+        fresh = _code(socket.socket, socket.AF_INET, socket.SOCK_STREAM)
+    finally:
+        for sock in (a, b):
+            sock.close()
+        if _fd_identity(dup) is not None:
+            os.close(dup)
+    return (
+        wrapped == "outbound_call_blocked"
+        and fresh == "outbound_call_blocked"
+        and guard.attempts == before + 2
+    )
+
+
+def test_f1_scan_exemption_is_cleared_and_per_thread() -> None:
+    if not hasattr(bridge, "_is_connected_non_local"):
+        check(
+            "FTF-R004-P3-F1", "the guard has a descriptor scan with a per-thread exemption", False
+        )
+        return
+    # a scan that fails part-way leaves no exemption behind in its thread
+    real_dup = os.dup
+
+    def no_dup(_fd: int) -> int:
+        raise OSError(24, "Too many open files")
+
+    os.dup = no_dup
+    try:
+        failed = _code(bridge._connected_non_local_sockets)
+    finally:
+        os.dup = real_dup
+    # the guard is armed from another thread, so no later successful scan in THIS thread can
+    # clear a flag the failed scan left behind
+    guard = bridge._NetworkGuard()
+    arm = threading.Thread(target=guard.__enter__)
+    arm.start()
+    arm.join(10)
+    try:
+        refused = _wrap_refused(guard)
+    finally:
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        f"after a scan that failed in this thread ({failed}), code in this thread under a guarded "
+        f"run still has fileno= wraps and new inet sockets refused",
+        failed == "outbound_call_blocked" and refused,
+    )
+    # while another thread is mid-scan, this thread's guarded run gets no exemption
+    scanning = threading.Event()
+    release = threading.Event()
+    real_inspect = bridge._is_connected_non_local
+
+    def paused_inspect(dup: int) -> bool:
+        scanning.set()
+        release.wait(10)
+        return bool(real_inspect(dup))
+
+    bridge._is_connected_non_local = paused_inspect
+    scanner = threading.Thread(target=lambda: _swallow(bridge._connected_non_local_sockets))
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    try:
+        scanner.start()
+        mid_scan = scanning.wait(10)
+        refused = _wrap_refused(guard)
+    finally:
+        release.set()
+        scanner.join(10)
+        guard.__exit__(None, None, None)
+        bridge._is_connected_non_local = real_inspect
+    check(
+        "FTF-R004-P3-F1",
+        f"while another thread scans (mid-scan={mid_scan}), a guarded run in this thread still "
+        f"refuses fileno= wraps and new inet sockets",
+        mid_scan and refused,
+    )
+    # inside the scan's own thread, only its fileno= wraps are exempt: a new inet socket is not
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    bridge._SCAN_STATE.active = True
+    try:
+        fresh = _code(socket.socket, socket.AF_INET, socket.SOCK_STREAM)
+    finally:
+        bridge._SCAN_STATE.active = False
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        f"during a scan, a new inet socket in the scanning thread is still refused (got {fresh})",
+        fresh == "outbound_call_blocked" and guard.attempts == 1,
+    )
+
+
+# --------------------------------------------------------------------------- F1 round 2: arm, scan
+# FTF-R004-P3-F1 (L2 return): the guard arms its audit hook BEFORE the descriptor scan, so a
+# socket another thread connects after the scan is an audited attempt, not an unseen channel.
+
+
+def _git_environment() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+
+
+def test_f1_r2_connect_after_the_scan_refuses_the_run() -> None:
+    proc, port = _external_peer()
+    late = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # a pool's idle, unconnected socket
+    real_scan = bridge._connected_non_local_sockets
+    scanned: list[int] = []
+
+    def scan_then_connect() -> int:
+        found = real_scan()
+        scanned.append(found)
+
+        def reconnect() -> None:  # a host thread (pool reconnect) right after the scan
+            try:
+                late.connect(("127.0.0.1", port))
+            except Exception:  # noqa: BLE001
+                pass
+
+        worker = threading.Thread(target=reconnect)
+        worker.start()
+        worker.join(10)
+        return int(found)
+
+    def send_late(_r: Any) -> None:
+        try:
+            late.send(b"LATE")
+        except Exception:  # noqa: BLE001
+            pass
+
+    spy = _Spy(build_isolated_tool_backend_adapter(), on_invoke=send_late)
+    bridge._connected_non_local_sockets = scan_then_connect
+    try:
+        got = _code(_run, spy, _case_set(_records()[:1]))
+    finally:
+        bridge._connected_non_local_sockets = real_scan
+        try:
+            late.getpeername()
+            connected = True
+        except OSError:
+            connected = False
+        late.close()
+    if connected:
+        leaked = _peer_received(proc)
+    else:
+        proc.kill()
+        proc.wait(10)
+        leaked = b""
+    check(
+        "FTF-R004-P3-F1",
+        f"a socket another thread connects after the pre-run scan -> outbound_call_blocked, "
+        f"nothing sent (got {got}, scanned={scanned}, connected={connected}, {leaked!r})",
+        got == "outbound_call_blocked" and scanned == [0] and not connected and leaked == b"",
+    )
+
+
+def test_f1_r2_scan_runs_armed_and_a_failed_start_leaves_nothing_armed() -> None:
+    real_scan = bridge._connected_non_local_sockets
+    guard = bridge._NetworkGuard()
+    armed_during_scan: list[bool] = []
+
+    def observing_scan() -> int:
+        armed_during_scan.append(guard in bridge._ACTIVE_GUARDS)
+        return int(real_scan())
+
+    bridge._connected_non_local_sockets = observing_scan
+    try:
+        guard.__enter__()
+        guard.__exit__(None, None, None)
+    finally:
+        bridge._connected_non_local_sockets = real_scan
+    check(
+        "FTF-R004-P3-F1",
+        f"the pre-run scan runs with the run's guard already armed (got {armed_during_scan})",
+        armed_during_scan == [True],
+    )
+
+    def found_one() -> int:
+        return 1
+
+    def unreadable() -> int:
+        raise BridgeError("outbound_call_blocked", "open descriptors cannot be enumerated")
+
+    def broken() -> int:
+        raise RuntimeError("scan broke")
+
+    def interrupted() -> int:
+        raise KeyboardInterrupt
+
+    os.environ["GIT_P3_R2_CALLER"] = "kept"
+    try:
+        for scan, expected, label in (
+            (found_one, "outbound_call_blocked", "the scan finds a socket"),
+            (unreadable, "outbound_call_blocked", "the scan cannot read descriptors"),
+            (broken, "OTHER:RuntimeError", "the scan raises an unexpected error"),
+            (interrupted, "OTHER:KeyboardInterrupt", "the scan is interrupted"),
+        ):
+            for nested in (False, True):
+                outer = bridge._NetworkGuard()
+                if nested:
+                    outer.__enter__()
+                before_guards = list(bridge._ACTIVE_GUARDS)
+                before_git = _git_environment()
+                before_hook = list(bridge._AUDIT_HOOK_INSTALLED)
+                inner = bridge._NetworkGuard()
+                bridge._connected_non_local_sockets = scan
+                try:
+                    got = _code(inner.__enter__)
+                finally:
+                    bridge._connected_non_local_sockets = real_scan
+                after_guards = list(bridge._ACTIVE_GUARDS)
+                after_git = _git_environment()
+                after_hook = list(bridge._AUDIT_HOOK_INSTALLED)
+                if nested:
+                    outer.__exit__(None, None, None)
+                restored = _git_environment()
+                check(
+                    "FTF-R004-P3-F1",
+                    f"{label} ({'inside another run' if nested else 'alone'}) -> refused, and "
+                    f"the guards, git environment and hook state are exactly as before (got "
+                    f"{got}, guards {len(before_guards)}->{len(after_guards)}, git same="
+                    f"{after_git == before_git}, hook same={after_hook == before_hook})",
+                    got == expected
+                    and after_guards == before_guards
+                    and inner not in after_guards
+                    and after_git == before_git
+                    and after_hook == before_hook
+                    and restored.get("GIT_P3_R2_CALLER") == "kept"
+                    and bridge._ACTIVE_GUARDS == [],
+                )
+    finally:
+        os.environ.pop("GIT_P3_R2_CALLER", None)
+
+    # nested and repeated guards behave as before
+    first = bridge._NetworkGuard()
+    second = bridge._NetworkGuard()
+    entered: list[str] = []
+    for _ in range(2):
+        first.__enter__()
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+        second.__enter__()
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+        second.__exit__(None, None, None)
+        first.__exit__(None, None, None)
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+    check(
+        "FTF-R004-P3-F1",
+        f"nested and repeated guards arm and disarm as before, with no attempt (got {entered})",
+        entered == ["1", "2", "0"] * 2 and first.attempts == 0 and second.attempts == 0,
+    )
+
+
+def test_f1_r2_run_code_cannot_claim_the_scan_exemption() -> None:
+    # code running under the guard that sets the scan flag itself still has its wraps refused:
+    # the exemption is honoured only for the scan's own wrapping frame
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    state = getattr(bridge, "_SCAN_STATE", None)
+    if state is not None:
+        state.active = True
+    try:
+        refused = _wrap_refused(guard)
+    finally:
+        if state is not None:
+            state.active = False
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        "code under a guarded run that sets the scan flag itself -> its fileno= wraps and new "
+        "inet sockets are still refused",
+        refused,
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

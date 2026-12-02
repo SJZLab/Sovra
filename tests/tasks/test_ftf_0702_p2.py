@@ -2427,6 +2427,27 @@ def _wires_recorded(store_text: str) -> bool:
     )
 
 
+def boundary_routing_suite() -> None:
+    """FTF-H027-P4b requalification: the AUTO-input path verifies the base artifact through
+    the boundary-aware fetch by default (the declared `training` surface when a private
+    boundary is configured), never a bare `guarded_fetch`."""
+    import inspect
+
+    from workers.training import auto_input_recording as air
+
+    defaults = [
+        p.default
+        for fn in (air.record_artifact_inputs, bal.verify_base_artifact)
+        for p in inspect.signature(fn).parameters.values()
+        if p.name == "fetch"
+    ]
+    check(
+        "W",
+        "AUTO-input recording and verification default to the boundary-aware fetch",
+        defaults == [bal._fetch_in_boundary] * 2,
+    )
+
+
 def main() -> int:
     verify_suite()
     facts_suite()
@@ -2445,6 +2466,7 @@ def main() -> int:
     migration_suite()
     wiring_suite()
     fault_suite()
+    boundary_routing_suite()
     if FAILURES:
         for failure in FAILURES:
             print(failure)

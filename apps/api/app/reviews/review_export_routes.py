@@ -35,9 +35,11 @@ Live dependencies, all resolved server-side, never from the request:
 - object storage is `UploadStorageSettings.from_env()`.
 A missing dependency is 503 with its code; nothing is written.
 
-Outcomes (Law 17: an outage is never success). 201: a new completed export. 200 `replayed: true`:
-the same Idempotency-Key and body again -- the stored outcome, nothing called. A refusal before the
-export row is claimed writes nothing. After the claim the row stays visible: a verdict ends it
+Outcomes (Law 17: an outage is never success). 201: a new completed export, completed by this
+request. 200 `replayed: true`: the same Idempotency-Key and body again -- the stored outcome,
+nothing called -- or a concurrent request with the same key that found it completed by another.
+A refusal before the export row is claimed writes nothing. After the claim the row stays
+visible: a verdict ends it
 `failed` (409 with `detail` = its `failure_code` and the export), an outage leaves it `pending`
 (503 with `detail` = its `last_error` and the export), resumable with the same key. The status of
 every code is `ERROR_STATUS`, which `packages/contracts/openapi/05-interface.yaml` states too.
@@ -79,7 +81,11 @@ from packages.litellm_client.secret_manager_integration import (
     SecretManagerError,
     resolve_secret_ref,
 )
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.url_policy import (
+    ConnectionPolicy,
+    OutboundPolicyError,
+    validate_url_shape,
+)
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from workers.data.import_common import StrictJsonError, strict_loads
@@ -261,6 +267,12 @@ def resolve_owner_api(
     ).first()
     if row is None or row[0] != "internal_service" or not row[1] or not row[2]:
         raise OwnerApiError("argilla_not_configured")
+    try:
+        # An endpoint the dial policy would refuse is a configuration fault, reported before
+        # anything is claimed (never a terminal `argilla_rejected` that spends the key).
+        validate_url_shape(row[1], policy)
+    except OutboundPolicyError:
+        raise OwnerApiError("argilla_not_configured") from None
     if openbao_config is None:
         raise OwnerApiError("argilla_not_configured")
     try:
@@ -440,6 +452,27 @@ def _read_by_key(session: Session, context: TenantContext, queue: _Queue, key: s
         ),
         {"queue": queue.id, "key": key},
     ).first()
+
+
+def _completed_by(
+    session: Session, context: TenantContext, export_id: uuid.UUID, request_id: str
+) -> bool:
+    """True when THIS request completed the export: the store writes its completion audit row
+    with the request id. A concurrent request that found the export already completed (it lost
+    the race for the same key) did not, and reports a replay."""
+    return (
+        execute_tenant_scoped(
+            session,
+            context.organization_id,
+            text(
+                "SELECT 1 FROM audit_events WHERE action = 'review_export.completed' "
+                "AND resource_type = 'review_export' AND resource_id = :export "
+                "AND request_id = :request"
+            ),
+            {"export": str(export_id), "request": request_id},
+        ).first()
+        is not None
+    )
 
 
 # ---------------------------------------------------------------------------------- request
@@ -635,6 +668,7 @@ def build_review_export_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
 
         failure: str | None = None
+        request_id = uuid.uuid4().hex
         try:
             record = create_review_export(
                 session_factory,
@@ -649,7 +683,7 @@ def build_review_export_router(
                 owner_api=owner_api,
                 actor_type="user",
                 actor_id=actor_id,
-                request_id=uuid.uuid4().hex,
+                request_id=request_id,
             )
             export_id = record.id
         except ReviewExportError as exc:
@@ -662,6 +696,7 @@ def build_review_export_router(
                 else _read_by_key(session, context, queue, key)
             )
             outcome = None if row is None else _export_view(session, context, queue, row)
+            ours = export_id is not None and _completed_by(session, context, export_id, request_id)
         if failure is not None:
             if failure == "queue_not_found":
                 failure = "not_found"
@@ -676,6 +711,9 @@ def build_review_export_router(
         assert outcome is not None
         if outcome["status"] == "failed":
             return _error(outcome["failure_code"], outcome, replayed=True)
+        if not ours:
+            # Another request with the same key completed it first: the stored outcome.
+            return JSONResponse(dict(outcome, replayed=True))
         return JSONResponse(dict(outcome, replayed=False), status_code=201)
 
     return router

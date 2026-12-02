@@ -1433,6 +1433,19 @@ def hardening_suite() -> None:
         bal._write_private = original
 
 
+def routing_suite() -> None:
+    """FTF-H027-P4b requalification: the loader's default transport is the
+    boundary-aware fetch on the `training` surface, never a bare `guarded_fetch`."""
+    import inspect
+
+    default = inspect.signature(bal.load_base_artifact).parameters["fetch"].default
+    check("routing: the default fetch is the boundary-aware one", default is bal._fetch_in_boundary)
+    default = inspect.signature(prepare_training_job).parameters["fetch"].default
+    check("routing: job preparation keeps that default", default is bal._fetch_in_boundary)
+    default = inspect.signature(bal.verify_base_artifact).parameters["fetch"].default
+    check("routing: job-free verification uses the same default", default is bal._fetch_in_boundary)
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     acceptance_suite()
@@ -1442,6 +1455,7 @@ def main() -> None:
     consistency_suite()
     fail_closed_suite()
     workspace_suite()
+    routing_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0706 check(s) failed")

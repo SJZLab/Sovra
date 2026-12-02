@@ -1704,6 +1704,449 @@
       ],
       "additionalProperties": false,
       "description": "FTF-0702: what AUTO chose and why. One entry per resolved setting (value, rule id, the inputs it read), the rule-set version, the inputs and their sha256, and the complete out-of-memory retry ladder (only micro batch, gradient accumulation and gradient checkpointing ever change; never the sequence length or the data). Present exactly when mode is auto; hashed into config_sha256."
+    },
+    "TrainingEstimateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "experiment_id",
+        "cost_profile_id"
+      ],
+      "properties": {
+        "experiment_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "cost_profile_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expected_inputs_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "FTF-0703: estimate one saved experiment with the named dated cost profile (FTF-1301). expected_inputs_sha256 is the inputs_sha256 of an estimate the caller saw; when the stored inputs changed since, matches_expected is false and the paid start is blocked (estimate_inputs_changed). At most 4 KiB; any other key or shape is 400 invalid_body."
+    },
+    "PaidStartReason": {
+      "description": "FTF-0703: every reason a paid start is refused with, besides the BLOCKED code of an estimate (an EstimateBlockedCode, an FTF-0705 hardware code or hardware_profile_unavailable).",
+      "type": "string",
+      "enum": [
+        "estimate_inputs_changed",
+        "config_inputs_changed",
+        "rate_profile_unverified",
+        "memory_fit_unknown",
+        "memory_does_not_fit",
+        "budget_headroom_unknown",
+        "budget_headroom_exceeded",
+        "job_max_cost_unknown",
+        "job_max_cost_exceeded",
+        "stop_lag_headroom_unknown"
+      ]
+    },
+    "PaidStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowed",
+        "reasons"
+      ],
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "description": "Allowed only when reasons is empty (Section 70.3: an unknown VRAM, rate, budget or stop-lag headroom, or a negative remaining budget, never admits a paid start)."
+    },
+    "TrainingEstimateDevice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "estimate",
+        "paid_start"
+      ],
+      "properties": {
+        "estimate": {
+          "$ref": "../phase-08/domain.schema.json#/$defs/EstimateResult"
+        },
+        "paid_start": {
+          "$ref": "#/$defs/PaidStart"
+        },
+        "unknowns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "part",
+              "reason"
+            ],
+            "properties": {
+              "part": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "reservation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "worst_case_committed_cost",
+            "rule",
+            "stop_lag_headroom"
+          ],
+          "properties": {
+            "worst_case_committed_cost": {
+              "$ref": "../phase-08/domain.schema.json#/$defs/EstimatedMoney"
+            },
+            "rule": {
+              "type": "string",
+              "const": "rate x budget.max_wall_clock_seconds"
+            },
+            "stop_lag_headroom": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "const": "unknown"
+                },
+                "unknown_reason": {
+                  "type": "string",
+                  "const": "stop_lag_controls_unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "description": "One device of the recorded inventory: FTF-0806's estimate (or its typed BLOCKED answer), this device's paid-start verdict, and, for an estimate, every part that is not a number with its reason and the Section 70.3 reservation it would need."
+    },
+    "TrainingEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "estimator_version",
+        "status",
+        "blocked",
+        "as_of",
+        "inputs",
+        "inputs_sha256",
+        "matches_expected",
+        "auto_inputs",
+        "rate_verified",
+        "calibration",
+        "devices",
+        "paid_start"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "estimate"
+        },
+        "estimator_version": {
+          "type": "string",
+          "const": "training_estimate.v1"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ESTIMATED",
+            "BLOCKED"
+          ]
+        },
+        "blocked": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "detail",
+                "blocked_external"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "blocked_external": {
+                  "type": "boolean"
+                }
+              }
+            }
+          ]
+        },
+        "as_of": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "experiment_id",
+            "experiment_version",
+            "config_sha256",
+            "auto_rule_version",
+            "model_facts",
+            "token_statistics",
+            "hardware_profile_sha256",
+            "rate_profile",
+            "budget_policy",
+            "throughput"
+          ],
+          "properties": {
+            "experiment_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "experiment_version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "config_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "auto_rule_version": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "model_facts": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object"
+                }
+              ]
+            },
+            "token_statistics": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object"
+                }
+              ]
+            },
+            "hardware_profile_sha256": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              ]
+            },
+            "rate_profile": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "profile_id",
+                    "rate_amount",
+                    "currency",
+                    "effective_at",
+                    "verified",
+                    "row_version"
+                  ]
+                }
+              ]
+            },
+            "budget_policy": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "policy_id",
+                    "row_version",
+                    "currency",
+                    "total",
+                    "reserved",
+                    "remaining"
+                  ],
+                  "properties": {
+                    "policy_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "row_version": {
+                      "type": "integer"
+                    },
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "total": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+                    },
+                    "reserved": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+                    },
+                    "remaining": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+                    }
+                  }
+                }
+              ]
+            },
+            "throughput": {
+              "type": "null"
+            }
+          }
+        },
+        "inputs_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "matches_expected": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "auto_inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "changed"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "not_applicable",
+                "current",
+                "changed"
+              ]
+            },
+            "changed": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "model",
+                  "hardware",
+                  "tokens"
+                ]
+              }
+            }
+          }
+        },
+        "rate_verified": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "calibration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "unknown_reason"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "unknown"
+            },
+            "unknown_reason": {
+              "type": "string",
+              "const": "measured_preflight_calibration_unavailable"
+            }
+          }
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrainingEstimateDevice"
+          }
+        },
+        "paid_start": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allowed",
+            "allowed_device_uuids",
+            "reasons"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "allowed_device_uuids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      },
+      "description": "FTF-0703: an estimate, never a settlement or a commitment. inputs is what it was computed from (no time); inputs_sha256 is their digest, so the same stored inputs give the same digest and a changed one another. BLOCKED carries the typed code (blocked_external true when the recorded machine has no NVIDIA GPU)."
     }
   }
 }

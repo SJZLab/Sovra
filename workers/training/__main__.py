@@ -53,13 +53,15 @@ typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only g
 optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
 usage error.
 
-`byoc-kubernetes submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider (FTF-0804,
-Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and `--project-id` to
-one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission first (the same
-flags as `provisioning-security admit`) and creates the Kubernetes Job only when the namespace is
-ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that tenant only. Each
-prints the typed result as one JSON object and exits 0 when the operation succeeded, 3 when it was
-blocked or refused and 2 for a usage error.
+`byoc-kubernetes validate|submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider
+(FTF-0804, Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and
+`--project-id` to one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission
+first (the same flags as `provisioning-security admit`) and creates the Kubernetes Job only when
+the namespace is ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that
+tenant only. `validate` reports the cluster, the namespace and the GPU node pool (FTF-0804-P2);
+`--gpu-toleration-key` (repeatable, default `nvidia.com/gpu`) names the taint keys a GPU job may
+tolerate. Each prints the typed result as one JSON object and exits 0 when the operation succeeded,
+3 when it was blocked or refused and 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -75,6 +77,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from packages.security.content_free_telemetry import TelemetryEvent
+
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -84,6 +88,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobRequest,
 )
 from workers.training.compute_estimation import (
+    BlockedEstimate,
     ComputeEstimate,
     EstimateRequest,
     ThroughputObservation,
@@ -112,6 +117,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningTarget,
     SubprocessKubectl,
     admit_provisioning,
+    validate_cluster_controls,
 )
 
 __all__ = ["EXIT_BLOCKED", "EXIT_SUPPORTED", "EXIT_USAGE", "main"]
@@ -213,13 +219,24 @@ def _parser() -> argparse.ArgumentParser:
         "byoc-kubernetes", help="the byoc_kubernetes provider: one tenant's Kubernetes jobs"
     )
     byoc_ops = byoc.add_subparsers(dest="byoc_command", required=True)
+    byoc_validate = byoc_ops.add_parser(
+        "validate", help="the cluster, the tenant's namespace and the GPU node pool, live"
+    )
+    _byoc_scope(byoc_validate)
+    _byoc_policy(byoc_validate)
+    byoc_validate.set_defaults(byoc_run=_byoc_validate)
+    byoc_estimate = byoc_ops.add_parser(
+        "estimate", help="FTF-0806's estimate for one experiment on the live GPU node pool"
+    )
+    _byoc_scope(byoc_estimate)
+    for flag in ("--experiment-id", "--cost-profile-id"):
+        byoc_estimate.add_argument(flag, required=True)
+    byoc_estimate.add_argument("--gpu-count", type=int, required=True)
+    byoc_estimate.add_argument("--declared-facts", default=None)
+    byoc_estimate.set_defaults(byoc_run=_byoc_estimate)
     submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
     _byoc_scope(submit)
-    submit.add_argument("--service-account", required=True)
-    submit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
-    submit.add_argument("--probe-image", required=True)
-    submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
-    submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    _byoc_policy(submit)
     submit.add_argument("--holder-ref", required=True)
     submit.add_argument("--image", required=True)
     submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
@@ -248,6 +265,16 @@ def _parser() -> argparse.ArgumentParser:
 def _byoc_scope(op: argparse.ArgumentParser) -> None:
     for flag in ("--context", "--namespace", "--organization-id", "--project-id"):
         op.add_argument(flag, required=True)
+    op.add_argument("--gpu-toleration-key", action="append", default=None, metavar="TAINT_KEY")
+
+
+def _byoc_policy(op: argparse.ArgumentParser) -> None:
+    """The admission policy: `submit` admits with it, `validate` checks its controls read-only."""
+    op.add_argument("--service-account", required=True)
+    op.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    op.add_argument("--probe-image", required=True)
+    op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -259,6 +286,8 @@ def _endpoint(text: str) -> Endpoint:
 
 # The Kubernetes access the admission stage uses; the task test swaps it for a scripted double.
 KUBECTL_FACTORY: Callable[[str], Kubectl] = SubprocessKubectl
+# FTF-0805's read-only control check `byoc-kubernetes validate` runs; the task test swaps it too.
+BYOC_CONTROLS: Callable[..., object] = validate_cluster_controls
 
 
 def _provisioning_security(
@@ -297,7 +326,9 @@ def _job_labels(items: Sequence[str]) -> dict[str, str]:
     return labels
 
 
-def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_submit(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     command = json.loads(args.command_json)
     if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
         raise ValueError("--command-json must be a JSON array of strings")
@@ -314,16 +345,58 @@ def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> 
     return asyncio.run(provider.provision(request))
 
 
-def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_validate(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
+    return asyncio.run(provider.validate())
+
+
+def _byoc_estimate(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
+    """The experiment's config, the project's budget policy and the dated cost profile are read
+    under the provider's own organization (row-level security), never another tenant's."""
+    model, count, throughput = _declared_facts(args.declared_facts)
+    stored = _stored_inputs_loader(environ)(
+        _canonical_uuid(args.organization_id),
+        project_id=_canonical_uuid(args.project_id),
+        experiment_id=_canonical_uuid(args.experiment_id),
+        cost_profile_id=_canonical_uuid(args.cost_profile_id),
+    )
+    request = EstimateRequest(
+        device_uuid="",
+        config=stored.config,
+        rate_profile=stored.rate_profile,
+        budget=stored.budget,
+        as_of=datetime.now(UTC),
+        model=model,
+        train_record_count=count,
+        throughput=throughput,
+    )
+    return asyncio.run(provider.estimate(args.gpu_count, request))
+
+
+def _byoc_status(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.get_status(args.lease_id))
 
 
-def _byoc_logs(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_logs(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.get_logs(args.lease_id, args.limit_bytes))
 
 
-def _byoc_cancel(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_cancel(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.terminate(args.lease_id))
+
+
+def _event_to_stderr(event: TelemetryEvent) -> None:
+    """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
+    print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
 
 
 def _byoc_kubernetes(
@@ -331,7 +404,7 @@ def _byoc_kubernetes(
 ) -> int:
     try:
         admission = None
-        if args.byoc_run is _byoc_submit:
+        if args.byoc_run in (_byoc_submit, _byoc_validate):
             admission = AdmissionPolicy(
                 service_account=args.service_account,
                 job_labels=_job_labels(args.job_label),
@@ -345,16 +418,19 @@ def _byoc_kubernetes(
             project_id=args.project_id,
             namespace=args.namespace,
             admission=admission,
+            gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
+            controls=BYOC_CONTROLS,
+            events=_event_to_stderr,
         )
-        result = args.byoc_run(provider, args)
-    except ValueError as exc:
+        result = args.byoc_run(provider, args, environ)
+    except (ValueError, TypeError, OSError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     text = json.dumps(result.to_dict(), sort_keys=True)
     print(text)
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
-    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused)
+    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
     return EXIT_BLOCKED if failed else EXIT_SUPPORTED
 
 
