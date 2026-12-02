@@ -1070,6 +1070,10 @@ def main() -> int:
     try:
         run(owner)
         run_0808(owner)
+        # FTF-0802 on the same cluster (heartbeat after a verified read-back; reap-expired).
+        _load("ftf0802_byoc", "tests/integration/test_ftf_0802_byoc_heartbeat.py").run_0802(
+            sys.modules[__name__], owner
+        )
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()

@@ -9905,15 +9905,28 @@ FTF-0801:
   proving_symbol: ''
   proving_test: ''
 FTF-0802:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Worker heartbeat
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803,
+    FTF-0804. The signed heartbeat (packages/component_contracts/lease_heartbeat.py: per-lease key
+    derived from the job identity key, canonical HMAC) of a lease at its fencing epoch, recorded by
+    app.compute.lease_heartbeat_store.record_heartbeat in compute_lease_heartbeats (its migration is
+    a separately numbered prerequisite in the same PR; expiry computed by the database from the
+    server setting, 30 s / 90 s by default, recorded per row), called by the worker
+    (workers/training/worker_heartbeat.py, heartbeat_binding.py) and the device-lease /
+    byoc-kubernetes heartbeat and reap-expired verbs of python -m workers.training. A lease that
+    stops beating is claimed and terminated only through FTF-0808 verified termination; a BYOC Job
+    deleted out of band has its own lease record released after a verified clear. The beat inside
+    the Axolotl supervisor's wait loop lands after FTF-R003-P2-F1; the 60 s sweep schedule and
+    leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
+    (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
+  proving_symbol: record_heartbeat
+  proving_test: tests/tasks/test_ftf_0802.py
 FTF-0803:
   certification_state: CERTIFIED
   criticality: MUST
