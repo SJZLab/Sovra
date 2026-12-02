@@ -21,6 +21,9 @@ B5 CORS        (front-door ruling (A), condition 2) the real API grants CORS, wi
                to exactly the web front door's origin; another port, a trailing slash, `null`
                and a foreign origin get no grant; a wildcard stops the API at start.
 
+B6 requalify   the certified FTF-R005 MLflow proofs (test_ftf_r005.py, test_ftf_r005_r2.py) are
+               re-run on this tree (Law 15).
+
 Live evidence against the real MLflow of infra/internal/compose.yaml (the Factory's own client,
 Basic answered, Bearer refused) is P04 of tests/integration/test_internal_placement.py.
 
@@ -418,6 +421,27 @@ def test_cors() -> None:
                 os.environ[k] = v
 
 
+def test_requalification() -> None:
+    """B6 (Law 15): the client and binding changed, so the certified FTF-R005 MLflow proofs are
+    re-run here, on this tree, as part of this task's proof."""
+    import subprocess
+
+    for name in ("test_ftf_r005.py", "test_ftf_r005_r2.py"):
+        run = subprocess.run(
+            [sys.executable, str(ROOT / "tests/tasks" / name)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        check(
+            "B6",
+            f"FTF-R005 requalification: {name} passes on this tree",
+            run.returncode == 0,
+            (run.stdout[-300:], run.stderr[-300:]),
+        )
+
+
 def main() -> int:
     stub = Stub()
     test_header(stub)
@@ -426,6 +450,7 @@ def main() -> int:
     test_binding(stub)
     stub.server.shutdown()
     test_cors()
+    test_requalification()
     if _failures:
         print(f"\nFTF-R008-P1b MLflow client: {len(_failures)} FAILED")
         return 1
