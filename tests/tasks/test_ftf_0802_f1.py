@@ -2745,6 +2745,38 @@ def wh_settings_default_expiry() -> int:
     return HeartbeatSettings().expiry_seconds
 
 
+def part_k4() -> None:
+    """The host and boot comparisons are exact: an id differing only in case or padding is
+    another host (never touched) or another boot (died with it), never this one."""
+    pim: Any = pi
+    saved = (pim.signal_members, pim.members)
+    signalled: list[int] = []
+    pim.signal_members = lambda identity, sig, proc="": note(signalled, sig, True)
+    pim.members = lambda identity, proc="": []
+    try:
+        for label, host, boot, want in (
+            ("this host's id in upper case", HOST.upper(), BOOT, pi.ANOTHER_HOST),
+            ("this host's id padded", f" {HOST} ", BOOT, pi.ANOTHER_HOST),
+            ("this boot's id in upper case", HOST, BOOT.upper(), pi.GONE),
+            ("this boot's id padded", HOST, f" {BOOT} ", pi.GONE),
+        ):
+            signalled.clear()
+            verdict = pi.kill_group_and_verify(
+                ident(), grace_seconds=0, host_id=constant(host), boot_id=constant(boot)
+            )
+            check(
+                "K22",
+                f"{label}: {want}, nothing signalled",
+                verdict == want and signalled == [],
+            )
+    finally:
+        pim.signal_members, pim.members = saved
+
+
+def constant(value: str) -> Any:
+    return lambda: value
+
+
 def note(into: list[Any], item: Any, result: Any) -> Any:
     into.append(item)
     return result
@@ -2775,6 +2807,7 @@ def main() -> int:
     part_k2()
     part_k3()
     part_w()
+    part_k4()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:
