@@ -2970,10 +2970,31 @@ def section_q() -> None:
     r = provider(read_back_fails).provision_now(request())
     check(
         "Q35",
-        "the live Job cannot be read back -> treated as drift, Job deleted",
-        is_blocked(r, "job_template_mutated", "provision")
-        and "template" in r.detail
+        "the live Job cannot be read back -> cluster_unreachable (not a template finding), Job deleted",
+        is_blocked(r, "cluster_unreachable", "provision")
+        and "could not be read back and was deleted" in r.detail
+        and "refused" in r.detail
         and not k.jobs,
+    )
+    k = FakeK8s()
+    k.delete_keeps = True
+    orig_k2 = k.__call__
+    state2 = {"creates": 0}
+
+    def read_back_fails_and_stays(args, *, stdin=None, timeout=60.0):
+        if "create" in args:
+            state2["creates"] += 1
+        if "get" in args and "job" in args and state2["creates"]:
+            return R(1, "", "The connection to the server was refused")
+        return orig_k2(args, stdin=stdin, timeout=timeout)
+
+    r = provider(read_back_fails_and_stays).provision_now(request())
+    check(
+        "Q35b",
+        "an unreadable read-back whose cleanup is not verified -> termination_unverified",
+        is_blocked(r, "termination_unverified", "provision")
+        and "could not be read back" in r.detail
+        and "remain" in r.detail,
     )
     k, aa = FakeK8s(), Admit()
     r = provider(k, aa).provision_now(request())
@@ -4832,6 +4853,53 @@ def section_s() -> None:
         "validate reports each node's own plugin readiness and each plugin's ready nodes",
         v["nodes"][0]["device_plugin_ready"] is True
         and v["device_plugins"][0]["ready_nodes"] == ["gpu-1"],
+    )
+    # P1 round-2 leftovers (P2 L2 advisory 4).
+    k = FakeK8s()
+    lease = submitted(k)
+    add_pod(k, lease, "p", "2026-12-01T12:00:01Z")
+    k.logs["p"] = "secret-free line\n"
+    saved = bk.redact_text
+    for i, exc in enumerate(
+        (RuntimeError("x"), ValueError("y"), UnicodeError("z"), RecursionError())
+    ):
+
+        def raises(text, exc=exc):
+            raise exc
+
+        bk.redact_text = raises
+        try:
+            r = provider(k).get_logs_now(lease.lease_id)
+        finally:
+            bk.redact_text = saved
+        check(
+            "S39",
+            f"a redactor raising {type(exc).__name__} -> BLOCKED log_redaction_failed, no text ({i})",
+            is_blocked(r, "log_redaction_failed", "get_logs")
+            and type(exc).__name__ in r.detail
+            and "secret-free" not in json.dumps(r.to_dict()),
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp) / "kubectl"
+        fake.write_bytes(
+            b"#!/bin/sh\nprintf 'ok \\377\\376 bytes\\n'\nprintf 'err \\377\\n' >&2\nexit 0\n"
+        )
+        fake.chmod(0o755)
+        out = psp.SubprocessKubectl("ctx", binary=str(fake))(("logs", "x"))
+        check(
+            "S40",
+            "SubprocessKubectl: invalid UTF-8 output is a typed result with U+FFFD, the rest kept",
+            out.returncode == 0 and out.stdout == "ok �� bytes\n" and out.stderr == "err �\n",
+        )
+    k = FakeK8s()
+    lease = submitted(k)
+    add_pod(k, lease, "p", "2026-12-01T12:00:01Z")
+    k.logs["p"] = "a � line password=hunter2secret\n"
+    r = provider(k).get_logs_now(lease.lease_id)
+    check(
+        "S41",
+        "a log with replacement characters is still redacted and returned",
+        isinstance(r, bk.KubernetesJobLogs) and "�" in r.text and "hunter2secret" not in r.text,
     )
     rc, out, err = run_cli(["byoc-kubernetes", "validate", *scope()], FakeK8s())
     check("S13", "CLI validate without the admission policy is a usage error (exit 2)", rc == 2)

@@ -1562,8 +1562,14 @@ class BYOCKubernetesProvider:
         # The live Job, read back: a Job-level mutating webhook may have changed its template.
         try:
             live = self._get_json(("-n", self._namespace, "get", "job", name))
-        except _ClusterUnreadable:
-            live = None
+        except _ClusterUnreadable as exc:
+            # Not a template finding: the created Job could not be verified, so it is removed.
+            cleanup = self._delete_and_verify(name, lease_id)
+            if cleanup is not None:
+                detail = f"the created job could not be read back ({exc}); cleanup: {cleanup}"
+                return _blocked("provision", "termination_unverified", detail)
+            detail = f"the created job could not be read back and was deleted: {exc}"
+            return _blocked("provision", "cluster_unreachable", detail)
         drift = self._template_drift(live or {}, admitted.job_manifest, pod)
         if _dict(_dict(live).get("metadata")).get("uid") != _dict(obj.get("metadata")).get("uid"):
             drift.append("uid")  # not the Job that was just created (deleted and recreated)
@@ -1672,8 +1678,10 @@ class BYOCKubernetesProvider:
         fetched = fetched_bytes.decode("utf-8", errors="ignore")
         try:
             redacted = redact_text(fetched).encode("utf-8")
-        except LogRedactionError:
-            return _blocked("get_logs", "log_redaction_failed", "the log could not be redacted")
+        except Exception as exc:  # noqa: BLE001 -- any redactor failure withholds the log
+            kind = "" if isinstance(exc, LogRedactionError) else f" ({type(exc).__name__})"
+            detail = f"the log could not be redacted{kind}"
+            return _blocked("get_logs", "log_redaction_failed", detail)
         text = redacted[:limit_bytes].decode("utf-8", errors="ignore")
         return KubernetesJobLogs(
             provider="byoc_kubernetes",
