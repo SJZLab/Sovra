@@ -99,7 +99,9 @@ def _finish() -> None:
     sys.exit(0)
 
 
-def record(org: uuid.UUID, job: str, lease: str, state: str = "TERMINATING", **over: Any) -> vt.ReconciliationRecord:
+def record(
+    org: uuid.UUID, job: str, lease: str, state: str = "TERMINATING", **over: Any
+) -> vt.ReconciliationRecord:
     values: dict[str, Any] = {
         "key": f"{org}/{job}/{lease}",
         "organization_id": str(org),
@@ -109,7 +111,9 @@ def record(org: uuid.UUID, job: str, lease: str, state: str = "TERMINATING", **o
         "provider": "local_nvidia",
         "state": state,
         "attempts": 0 if state == "TERMINATING" else 1,
-        "last_code": {"TERMINATING": "intent", "CLEARED": "verified_absent"}.get(state, "attempts_exhausted"),
+        "last_code": {"TERMINATING": "intent", "CLEARED": "verified_absent"}.get(
+            state, "attempts_exhausted"
+        ),
         "pending_charges_open": state != "CLEARED",
         "request_id": "req-live",
     }
@@ -133,10 +137,13 @@ def main() -> None:
         check(f"alembic {' '.join(args)}\n{done.stdout}\n{done.stderr}", done.returncode == 0)
     heads = p2._alembic(["heads"], migration_url).stdout.split()
     check(f"exactly one head ({heads})", len(heads) == 2 and heads[1] == "(head)")
-    chain = p2._alembic(["history", "-r", f"{REVISION}:{heads[0] if heads else 'heads'}"], migration_url)
+    chain = p2._alembic(
+        ["history", "-r", f"{REVISION}:{heads[0] if heads else 'heads'}"], migration_url
+    )
     check(
         f"{REVISION} is on the head's chain\n{chain.stdout}",
-        chain.returncode == 0 and (f"-> {REVISION}," in chain.stdout or f"-> {REVISION} (head)," in chain.stdout),
+        chain.returncode == 0
+        and (f"-> {REVISION}," in chain.stdout or f"-> {REVISION} (head)," in chain.stdout),
     )
     if FAILURES:
         _finish()
@@ -148,9 +155,16 @@ def main() -> None:
     env = p2.Env(owner, factory)
 
     # --- catalog (Law 18) ---
-    flags = env.rows("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = :t", t=TABLE)[0]
-    check(f"{TABLE}: row-level security ENABLED and FORCED", flags["relrowsecurity"] is True and flags["relforcerowsecurity"] is True)
-    policies = env.rows("SELECT policyname, cmd, qual, with_check FROM pg_policies WHERE tablename = :t", t=TABLE)
+    flags = env.rows(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = :t", t=TABLE
+    )[0]
+    check(
+        f"{TABLE}: row-level security ENABLED and FORCED",
+        flags["relrowsecurity"] is True and flags["relforcerowsecurity"] is True,
+    )
+    policies = env.rows(
+        "SELECT policyname, cmd, qual, with_check FROM pg_policies WHERE tablename = :t", t=TABLE
+    )
     check(
         f"{TABLE}: exactly one tenant_isolation policy, USING and WITH CHECK on the organization ({policies})",
         len(policies) == 1
@@ -159,21 +173,62 @@ def main() -> None:
         and "app.current_organization_id" in policies[0]["qual"]
         and "app.current_organization_id" in policies[0]["with_check"],
     )
-    for privilege, expected in (("SELECT", True), ("INSERT", True), ("UPDATE", False), ("DELETE", False), ("TRUNCATE", False), ("REFERENCES", False), ("TRIGGER", False)):
-        got = env.rows("SELECT has_table_privilege('sovra_app', :t, :p) AS ok", t=TABLE, p=privilege)[0]["ok"]
+    for privilege, expected in (
+        ("SELECT", True),
+        ("INSERT", True),
+        ("UPDATE", False),
+        ("DELETE", False),
+        ("TRUNCATE", False),
+        ("REFERENCES", False),
+        ("TRIGGER", False),
+    ):
+        got = env.rows(
+            "SELECT has_table_privilege('sovra_app', :t, :p) AS ok", t=TABLE, p=privilege
+        )[0]["ok"]
         check(f"{TABLE}: sovra_app table-level {privilege} is {expected}", got is expected)
-    for column in ("state", "attempts", "last_code", "pending_charges_open", "request_id", "generation"):
-        got = env.rows("SELECT has_column_privilege('sovra_app', :t, :c, 'UPDATE') AS ok", t=TABLE, c=column)[0]["ok"]
+    for column in (
+        "state",
+        "attempts",
+        "last_code",
+        "pending_charges_open",
+        "request_id",
+        "generation",
+    ):
+        got = env.rows(
+            "SELECT has_column_privilege('sovra_app', :t, :c, 'UPDATE') AS ok", t=TABLE, c=column
+        )[0]["ok"]
         check(f"{TABLE}.{column}: sovra_app may UPDATE", got is True)
-    for column in ("id", "organization_id", "record_key", "project_id", "job_id", "lease_id", "provider", "scope_digest", "created_at", "updated_at"):
-        got = env.rows("SELECT has_column_privilege('sovra_app', :t, :c, 'UPDATE') AS ok", t=TABLE, c=column)[0]["ok"]
+    for column in (
+        "id",
+        "organization_id",
+        "record_key",
+        "project_id",
+        "job_id",
+        "lease_id",
+        "provider",
+        "scope_digest",
+        "created_at",
+        "updated_at",
+    ):
+        got = env.rows(
+            "SELECT has_column_privilege('sovra_app', :t, :c, 'UPDATE') AS ok", t=TABLE, c=column
+        )[0]["ok"]
         check(f"{TABLE}.{column}: sovra_app may NOT update", got is False)
-    trig = env.rows("SELECT tgname FROM pg_trigger WHERE tgrelid = CAST(:t AS regclass) AND NOT tgisinternal", t=TABLE)
-    check(f"the fenced trigger is installed ({trig})", [r["tgname"] for r in trig] == ["compute_reconciliation_records_fenced"])
+    trig = env.rows(
+        "SELECT tgname FROM pg_trigger WHERE tgrelid = CAST(:t AS regclass) AND NOT tgisinternal",
+        t=TABLE,
+    )
+    check(
+        f"the fenced trigger is installed ({trig})",
+        [r["tgname"] for r in trig] == ["compute_reconciliation_records_fenced"],
+    )
 
     suffix = uuid.uuid4().hex[:8]
     with Session(owner) as session:
-        orgs = [Organization(name=f"Acme 0808 {suffix}", slug=f"acme-0808-{suffix}"), Organization(name=f"Globex 0808 {suffix}", slug=f"globex-0808-{suffix}")]
+        orgs = [
+            Organization(name=f"Acme 0808 {suffix}", slug=f"acme-0808-{suffix}"),
+            Organization(name=f"Globex 0808 {suffix}", slug=f"globex-0808-{suffix}"),
+        ]
         session.add_all(orgs)
         session.commit()
         org_a, org_b = orgs[0].id, orgs[1].id
@@ -192,36 +247,72 @@ def main() -> None:
     check(
         "write-ahead insert then a fenced update: generation 2, the charge open, this scope",
         len(row) == 1
-        and (row[0]["state"], row[0]["generation"], row[0]["pending_charges_open"], row[0]["scope_digest"], row[0]["organization_id"])
+        and (
+            row[0]["state"],
+            row[0]["generation"],
+            row[0]["pending_charges_open"],
+            row[0]["scope_digest"],
+            row[0]["organization_id"],
+        )
         == ("RECONCILIATION_REQUIRED", 2, True, LOCAL, org_a)
         and row[0]["updated_at"] >= row[0]["created_at"],
     )
-    check("a read maps the stored record field for field", run(store(org_a).read(key)) == record(org_a, job, lease, "RECONCILIATION_REQUIRED", attempts=3))
+    check(
+        "a read maps the stored record field for field",
+        run(store(org_a).read(key))
+        == record(org_a, job, lease, "RECONCILIATION_REQUIRED", attempts=3),
+    )
     check("another organization reads the key as absent (RLS)", run(store(org_b).read(key)) is None)
     check(
         "another organization sees no row at all",
         env.app_rows(org_b, f"SELECT count(*) AS n FROM {TABLE}")[0]["n"] == 0
         and env.app_rows(None, f"SELECT count(*) AS n FROM {TABLE}")[0]["n"] == 0,
     )
-    env.app_fails(org_b, f"UPDATE {TABLE} SET state = 'CLEARED', pending_charges_open = false, last_code = 'verified_absent', generation = generation + 1 WHERE record_key = :k", k=key)
-    check("another organization's UPDATE changes nothing", env.rows(f"SELECT state, generation FROM {TABLE} WHERE record_key = :k", k=key)[0] == {"state": "RECONCILIATION_REQUIRED", "generation": 2})
+    env.app_fails(
+        org_b,
+        f"UPDATE {TABLE} SET state = 'CLEARED', pending_charges_open = false, last_code = 'verified_absent', generation = generation + 1 WHERE record_key = :k",
+        k=key,
+    )
+    check(
+        "another organization's UPDATE changes nothing",
+        env.rows(f"SELECT state, generation FROM {TABLE} WHERE record_key = :k", k=key)[0]
+        == {"state": "RECONCILIATION_REQUIRED", "generation": 2},
+    )
     forged = env.app_fails(
         org_b,
         f"INSERT INTO {TABLE} (organization_id, record_key, project_id, job_id, lease_id, provider, scope_digest, state, attempts, last_code, pending_charges_open, request_id, generation) "
         "VALUES (:o, :k, 'p', 'j', 'l', 'local_nvidia', :d, 'CLEARED', 0, 'verified_absent', false, 'r', 1)",
-        o=str(org_a), k=f"{org_a}/j/l", d=LOCAL,
+        o=str(org_a),
+        k=f"{org_a}/j/l",
+        d=LOCAL,
     )
-    check(f"another organization cannot insert a record for this one (WITH CHECK) ({str(forged)[:80]})", forged is not None and "row-level security" in forged)
+    check(
+        f"another organization cannot insert a record for this one (WITH CHECK) ({str(forged)[:80]})",
+        forged is not None and "row-level security" in forged,
+    )
     deleted = env.app_fails(org_a, f"DELETE FROM {TABLE} WHERE record_key = :k", k=key)
-    check(f"sovra_app cannot DELETE a record ({str(deleted)[:60]})", deleted is not None and "permission denied" in deleted)
+    check(
+        f"sovra_app cannot DELETE a record ({str(deleted)[:60]})",
+        deleted is not None and "permission denied" in deleted,
+    )
     stale = store(org_a)
     run(stale.read(key))
     run(a.write(record(org_a, job, lease)))
     err = raised(lambda: run(stale.write(record(org_a, job, lease, "CLEARED"))))
-    check(f"a stale writer is refused ({err!r})", isinstance(err, rs.ReconciliationRecordError) and err.code == "record_conflict")
-    check("...and the stored record is the newer one", env.rows(f"SELECT state, generation FROM {TABLE} WHERE record_key = :k", k=key)[0] == {"state": "TERMINATING", "generation": 3})
+    check(
+        f"a stale writer is refused ({err!r})",
+        isinstance(err, rs.ReconciliationRecordError) and err.code == "record_conflict",
+    )
+    check(
+        "...and the stored record is the newer one",
+        env.rows(f"SELECT state, generation FROM {TABLE} WHERE record_key = :k", k=key)[0]
+        == {"state": "TERMINATING", "generation": 3},
+    )
     other_scope = store(org_a, scope_digest("byoc_kubernetes", "kind-x", "ns"))
-    check("a store of another scope reads reconciliation_scope_mismatch", isinstance(raised(lambda: run(other_scope.read(key))), ScopeMismatchError))
+    check(
+        "a store of another scope reads reconciliation_scope_mismatch",
+        isinstance(raised(lambda: run(other_scope.read(key))), ScopeMismatchError),
+    )
 
     # --- the trigger and the CHECKs ---
     for name, sql in {
@@ -237,25 +328,62 @@ def main() -> None:
         "a rewritten creation time": "UPDATE {t} SET created_at = now() - interval '1 day', generation = generation + 1 WHERE record_key = :k",
     }.items():
         msg = env.owner_fails(sql.format(t=TABLE), k=key)
-        check(f"the trigger refuses {name}, even as the owner", msg is not None and "compute_reconciliation_record_fenced" in msg)
-    ok = env.owner_fails(f"UPDATE {TABLE} SET attempts = 1, generation = generation + 1 WHERE record_key = :k", k=key)
+        check(
+            f"the trigger refuses {name}, even as the owner",
+            msg is not None and "compute_reconciliation_record_fenced" in msg,
+        )
+    ok = env.owner_fails(
+        f"UPDATE {TABLE} SET attempts = 1, generation = generation + 1 WHERE record_key = :k", k=key
+    )
     check(f"exactly the next generation is accepted ({ok})", ok is None)
     run(store(org_a).read(key))
     cleared = store(org_a)
     run(cleared.read(key))
     run(cleared.write(record(org_a, job, lease, "CLEARED")))
-    final = env.owner_fails(f"UPDATE {TABLE} SET state = 'TERMINATING', pending_charges_open = true, last_code = 'intent', generation = generation + 1 WHERE record_key = :k", k=key)
-    check("a CLEARED record is final, even for the owner", final is not None and "compute_reconciliation_record_fenced" in final)
+    final = env.owner_fails(
+        f"UPDATE {TABLE} SET state = 'TERMINATING', pending_charges_open = true, last_code = 'intent', generation = generation + 1 WHERE record_key = :k",
+        k=key,
+    )
+    check(
+        "a CLEARED record is final, even for the owner",
+        final is not None and "compute_reconciliation_record_fenced" in final,
+    )
     insert = (
         f"INSERT INTO {TABLE} (organization_id, record_key, project_id, job_id, lease_id, provider, scope_digest, state, attempts, last_code, pending_charges_open, request_id, generation) "
         "VALUES (:o, :k, 'p', 'j', 'l', :prov, :d, :s, :n, :c, :open, 'r', :g)"
     )
-    good = {"o": str(org_a), "k": f"{org_a}/j/l", "prov": "local_nvidia", "d": LOCAL, "s": "TERMINATING", "n": 0, "c": "intent", "open": True, "g": 1}
+    good = {
+        "o": str(org_a),
+        "k": f"{org_a}/j/l",
+        "prov": "local_nvidia",
+        "d": LOCAL,
+        "s": "TERMINATING",
+        "n": 0,
+        "c": "intent",
+        "open": True,
+        "g": 1,
+    }
     for name, over, constraint in (
-        ("a cleared record with an open charge", {"s": "CLEARED", "c": "verified_absent"}, "ck_compute_reconciliation_records_charge"),
-        ("an unresolved record without a charge", {"s": "RECONCILIATION_REQUIRED", "open": False, "c": "attempts_exhausted"}, "ck_compute_reconciliation_records_charge"),
-        ("a key that is not organization/job/lease", {"k": f"{org_b}/j/l"}, "ck_compute_reconciliation_records_key"),
-        ("a code outside the closed set", {"c": "Job stuck in namespace x"}, "ck_compute_reconciliation_records_code"),
+        (
+            "a cleared record with an open charge",
+            {"s": "CLEARED", "c": "verified_absent"},
+            "ck_compute_reconciliation_records_charge",
+        ),
+        (
+            "an unresolved record without a charge",
+            {"s": "RECONCILIATION_REQUIRED", "open": False, "c": "attempts_exhausted"},
+            "ck_compute_reconciliation_records_charge",
+        ),
+        (
+            "a key that is not organization/job/lease",
+            {"k": f"{org_b}/j/l"},
+            "ck_compute_reconciliation_records_key",
+        ),
+        (
+            "a code outside the closed set",
+            {"c": "Job stuck in namespace x"},
+            "ck_compute_reconciliation_records_code",
+        ),
         ("a malformed scope digest", {"d": "XYZ"}, "ck_compute_reconciliation_records_scope"),
         ("an unknown provider", {"prov": "aws"}, "ck_compute_reconciliation_records_provider"),
         ("an unknown state", {"s": "DONE"}, "ck_compute_reconciliation_records_state"),
@@ -293,53 +421,169 @@ def main() -> None:
     check(
         f"8 concurrent first writers of one key: exactly one row ({[type(o).__name__ for o in outcomes]})",
         outcomes.count(None) == 1
-        and all(isinstance(o, rs.ReconciliationRecordError) and o.code == "record_conflict" for o in outcomes if o is not None)
-        and env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE record_key = :k", k=key2)[0]["n"] == 1,
+        and all(
+            isinstance(o, rs.ReconciliationRecordError) and o.code == "record_conflict"
+            for o in outcomes
+            if o is not None
+        )
+        and env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE record_key = :k", k=key2)[0]["n"]
+        == 1,
     )
     writers = [store(org_a) for _ in range(8)]
     for s in writers:
         run(s.read(key2))
-    outcomes = race(8, lambda i: run(writers[i].write(record(org_a, job2, lease2, "RECONCILIATION_REQUIRED", attempts=i % 5 + 1))))
+    outcomes = race(
+        8,
+        lambda i: run(
+            writers[i].write(
+                record(org_a, job2, lease2, "RECONCILIATION_REQUIRED", attempts=i % 5 + 1)
+            )
+        ),
+    )
     check(
         f"8 concurrent writers at one generation: exactly one wins ({[type(o).__name__ for o in outcomes]})",
-        outcomes.count(None) == 1 and env.rows(f"SELECT generation FROM {TABLE} WHERE record_key = :k", k=key2)[0]["generation"] == 2,
+        outcomes.count(None) == 1
+        and env.rows(f"SELECT generation FROM {TABLE} WHERE record_key = :k", k=key2)[0][
+            "generation"
+        ]
+        == 2,
     )
 
     # --- the real CLI over the real provider (simulated GPU inventory) ---
     leases = SqlLeaseStore(factory, org_a, request_id="req-sim")
-    device = lp.InventoryDevice(0, "SIMULATED GPU (FTF-0808-P2)", "GPU-sim-0808-" + suffix, "535", 80 << 30, 79 << 30, (8, 0), True)
+    device = lp.InventoryDevice(
+        0,
+        "SIMULATED GPU (FTF-0808-P2)",
+        "GPU-sim-0808-" + suffix,
+        "535",
+        80 << 30,
+        79 << 30,
+        (8, 0),
+        True,
+    )
     held, _ = leases.acquire("holder-0808", 10 << 30, (device,))
     project, job3 = str(uuid.uuid4()), str(uuid.uuid4())
     cli_env = {**os.environ, "SOVRA_DATABASE_URL": app_url, "PYTHONPATH": str(ROOT)}
 
     def cli(*argv: str) -> tuple[int, dict[str, Any], str]:
-        done = subprocess.run([sys.executable, "-m", "workers.training", "device-lease", *argv], env=cli_env, capture_output=True, text=True, cwd=str(ROOT))
+        done = subprocess.run(
+            [sys.executable, "-m", "workers.training", "device-lease", *argv],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
         try:
             payload = json.loads(done.stdout)
         except ValueError:
             payload = {}
         return done.returncode, payload, done.stderr
 
-    mismatch = cli("terminate-verified", "--organization-id", str(org_a), "--project-id", project, "--job-id", job3, "--lease-id", held.lease_id, "--holder-ref", "someone-else")
-    check(f"CLI: another holder is refused before any write ({mismatch[1].get('code')})", mismatch[0] == 3 and mismatch[1].get("code") == "cleanup_owner_mismatch" and env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE job_id = :j", j=job3)[0]["n"] == 0)
-    rc, out, err = cli("terminate-verified", "--organization-id", str(org_a), "--project-id", project, "--job-id", job3, "--lease-id", held.lease_id, "--holder-ref", "holder-0808")
-    check(f"CLI terminate-verified on the real lease: CLEARED, exit 0 ({rc} {out.get('code')} {err[-300:]})", rc == 0 and out.get("status") == "CLEARED" and out.get("attempts") == 1)
-    lease_row = env.rows("SELECT state, released_at FROM compute_device_leases WHERE id = CAST(:i AS uuid)", i=held.lease_id)
-    check("...the device lease is released in the database", lease_row and lease_row[0]["state"] == "released" and lease_row[0]["released_at"] is not None)
+    mismatch = cli(
+        "terminate-verified",
+        "--organization-id",
+        str(org_a),
+        "--project-id",
+        project,
+        "--job-id",
+        job3,
+        "--lease-id",
+        held.lease_id,
+        "--holder-ref",
+        "someone-else",
+    )
+    check(
+        f"CLI: another holder is refused before any write ({mismatch[1].get('code')})",
+        mismatch[0] == 3
+        and mismatch[1].get("code") == "cleanup_owner_mismatch"
+        and env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE job_id = :j", j=job3)[0]["n"] == 0,
+    )
+    rc, out, err = cli(
+        "terminate-verified",
+        "--organization-id",
+        str(org_a),
+        "--project-id",
+        project,
+        "--job-id",
+        job3,
+        "--lease-id",
+        held.lease_id,
+        "--holder-ref",
+        "holder-0808",
+    )
+    check(
+        f"CLI terminate-verified on the real lease: CLEARED, exit 0 ({rc} {out.get('code')} {err[-300:]})",
+        rc == 0 and out.get("status") == "CLEARED" and out.get("attempts") == 1,
+    )
+    lease_row = env.rows(
+        "SELECT state, released_at FROM compute_device_leases WHERE id = CAST(:i AS uuid)",
+        i=held.lease_id,
+    )
+    check(
+        "...the device lease is released in the database",
+        lease_row
+        and lease_row[0]["state"] == "released"
+        and lease_row[0]["released_at"] is not None,
+    )
     key3 = f"{org_a}/{job3}/{held.lease_id}"
-    stored = env.rows(f"SELECT state, generation, pending_charges_open, last_code FROM {TABLE} WHERE record_key = :k", k=key3)
-    check(f"...and the record went TERMINATING -> CLEARED ({stored})", stored == [{"state": "CLEARED", "generation": 2, "pending_charges_open": False, "last_code": "verified_absent"}])
-    rc, out, _ = cli("reconcile", "--organization-id", str(org_a), "--key", key3, "--holder-ref", "holder-0808")
-    check("CLI reconcile of the CLEARED key: replay, exit 0, record untouched", rc == 0 and out.get("replayed") is True and env.rows(f"SELECT generation FROM {TABLE} WHERE record_key = :k", k=key3)[0]["generation"] == 2)
-    unknown = cli("reconcile", "--organization-id", str(org_b), "--key", f"{org_b}/{job3}/{uuid.uuid4()}", "--holder-ref", "holder-0808")
-    foreign = cli("reconcile", "--organization-id", str(org_b), "--key", key3, "--holder-ref", "holder-0808")
-    check(f"CLI: another organization's key answers exactly like an unknown key ({foreign[1].get('code')})", unknown[:2] == foreign[:2] and foreign[0] == 3 and foreign[1].get("code") == "reconciliation_record_not_found")
+    stored = env.rows(
+        f"SELECT state, generation, pending_charges_open, last_code FROM {TABLE} WHERE record_key = :k",
+        k=key3,
+    )
+    check(
+        f"...and the record went TERMINATING -> CLEARED ({stored})",
+        stored
+        == [
+            {
+                "state": "CLEARED",
+                "generation": 2,
+                "pending_charges_open": False,
+                "last_code": "verified_absent",
+            }
+        ],
+    )
+    rc, out, _ = cli(
+        "reconcile", "--organization-id", str(org_a), "--key", key3, "--holder-ref", "holder-0808"
+    )
+    check(
+        "CLI reconcile of the CLEARED key: replay, exit 0, record untouched",
+        rc == 0
+        and out.get("replayed") is True
+        and env.rows(f"SELECT generation FROM {TABLE} WHERE record_key = :k", k=key3)[0][
+            "generation"
+        ]
+        == 2,
+    )
+    unknown = cli(
+        "reconcile",
+        "--organization-id",
+        str(org_b),
+        "--key",
+        f"{org_b}/{job3}/{uuid.uuid4()}",
+        "--holder-ref",
+        "holder-0808",
+    )
+    foreign = cli(
+        "reconcile", "--organization-id", str(org_b), "--key", key3, "--holder-ref", "holder-0808"
+    )
+    check(
+        f"CLI: another organization's key answers exactly like an unknown key ({foreign[1].get('code')})",
+        unknown[:2] == foreign[:2]
+        and foreign[0] == 3
+        and foreign[1].get("code") == "reconciliation_record_not_found",
+    )
 
     # --- the downgrade is refused while a record exists ---
     down = p2._alembic(["downgrade", PARENT], migration_url)
-    check(f"a downgrade while records exist is refused\n{down.stderr[-300:]}", down.returncode != 0 and "compute_reconciliation_records_not_empty" in down.stderr)
+    check(
+        f"a downgrade while records exist is refused\n{down.stderr[-300:]}",
+        down.returncode != 0 and "compute_reconciliation_records_not_empty" in down.stderr,
+    )
     flags = env.rows("SELECT relforcerowsecurity FROM pg_class WHERE relname = :t", t=TABLE)[0]
-    check("...and FORCE row-level security is still on after the refused downgrade", flags["relforcerowsecurity"] is True)
+    check(
+        "...and FORCE row-level security is still on after the refused downgrade",
+        flags["relforcerowsecurity"] is True,
+    )
     current = p2._alembic(["current"], migration_url).stdout
     check(f"...and the database is still at {REVISION}", REVISION in current)
     _finish()
