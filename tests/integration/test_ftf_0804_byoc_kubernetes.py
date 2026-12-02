@@ -1747,21 +1747,28 @@ def run_0808_f2(owner: Any) -> None:
 
         def get(self, record_id: Any) -> Any:
             lease = ran.get("lease")
-            if lease and not ran.get("held") and jobs_for(str(lease)):
-                ran["held"] = True
-                name = next(n for n in jobs_for(str(lease)) if n.startswith("job"))
-                ran["job"] = name.split("/", 1)[1]
-                k(
-                    "-n",
-                    NS,
-                    "patch",
-                    "job",
-                    ran["job"],
-                    "--type",
-                    "merge",
-                    "-p",
-                    '{"metadata":{"finalizers":["sovra.io/ftf-0808-f2-hold"]}}',
-                )
+            if not lease or ran.get("held"):
+                return self._store.get(record_id)
+            # The kubectl helper echoes its command line; keep it out of provision's captured
+            # stdout, which must hold only provision's own JSON result (as in run_0808_f1).
+            with contextlib.redirect_stdout(sys.__stdout__):
+                listed = jobs_for(str(lease))
+                if listed:
+                    ran["held"] = True
+                    name = next(n for n in listed if n.startswith("job"))
+                    ran["job"] = name.split("/", 1)[1]
+                    k(
+                        "-n",
+                        NS,
+                        "patch",
+                        "job",
+                        ran["job"],
+                        "--type",
+                        "merge",
+                        "-p",
+                        '{"metadata":{"finalizers":["sovra.io/ftf-0808-f2-hold"]}}',
+                    )
+            if ran.get("held"):
                 self._store.release(uuidlib.UUID(str(record_id)))
             return self._store.get(record_id)
 
