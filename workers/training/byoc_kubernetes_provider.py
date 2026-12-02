@@ -1508,9 +1508,25 @@ class BYOCKubernetesProvider:
             return _refused(
                 "provision", "holder_conflict", "the holder's job carries no valid identity"
             )
+        # FTF-0809-P2a (FTF-0808-F1 certification, ruling (i)): a released lease is final for
+        # its Job. A Job whose newest lease is released is being (or was) terminated: re-adopting
+        # it under a new lease would race the verified delete and leave a live lease on a gone
+        # Job. Store faults are BLOCKED, never a re-adoption.
+        try:
+            newest = cast(JobLeaseStore, self._job_leases).find(str(lease))
+        except Exception as exc:  # noqa: BLE001 -- an unreadable lease never re-adopts
+            detail = f"the job's lease could not be read: {type(exc).__name__}"
+            return _blocked("provision", "lease_store_unavailable", detail)
+        if newest is not None and (newest.state,) != ("active",):
+            return _refused("provision", "lease_not_active", "the job's lease was released")
         held = self._acquire(request.holder_ref, str(lease))
         if not isinstance(held, JobLeaseRow):
             return held
+        if newest is not None and (held.lease_record_id,) != (newest.lease_record_id,):
+            # Released between the read and the acquire: the new lease is given back.
+            return self._release_after(
+                _refused("provision", "lease_not_active", "the job's lease was released"), held
+            )
         return self._lease_from_job(job, request, fingerprint, True, {}, held)
 
     def _cluster_scope(self, operation: str) -> str | KubernetesJobBlocked:

@@ -202,6 +202,26 @@ def job_named(w: World, lease) -> dict:
     return w.k.jobs[lease.job_name]
 
 
+def superseded_after_first_read(find):
+    """The store's newest lease of a Job: the real one on the first read, then a newer ACTIVE
+    lease of the same Job (another record, same holder) on every later read."""
+    reads = []
+
+    def newest(resource_id):
+        row = find(resource_id)
+        reads.append(resource_id)
+        if len(reads) == 1 or row is None:
+            return row
+        return dataclasses.replace(
+            row,
+            lease_record_id=str(uuid.uuid5(uuid.NAMESPACE_OID, resource_id)),
+            state="active",
+            fencing_epoch=row.fencing_epoch + 1,
+        )
+
+    return newest
+
+
 def classes(result) -> list[str]:
     return [f.classification for f in result.findings]
 
@@ -400,8 +420,9 @@ def section_a() -> None:
     )
     w.leases.find = original_find
 
-    # Pre-review round 1, B1: the holder re-adopts the orphan (provision replay -> a newer ACTIVE
-    # lease) right after the pass read "released". Every terminate attempt re-reads the authority.
+    # Pre-review round 1, B1, then the FTF-0808-F1 certification's ruling (i): the holder tries to
+    # re-adopt the orphan (provision replay) right after the pass read "released". A released lease
+    # is final for its Job: the re-adoption is refused, the sweep finishes, nothing half-owned.
     w = world()
     mine = job(w)
     release(w, mine)
@@ -411,7 +432,8 @@ def section_a() -> None:
     def find_then_readopt(resource_id):
         row = original_find(resource_id)
         if not raced:
-            raced.append(t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1")))
+            raced.append(None)  # once: the provider's own read below goes to the store
+            raced[0] = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
         return row
 
     w.leases.find = find_then_readopt
@@ -420,13 +442,30 @@ def section_a() -> None:
     actives = [r for r in w.leases.rows.values() if r.state == "active"]
     check(
         "A16",
-        "a holder re-adopting the Job between the read and the delete keeps it: no delete, its new "
-        "lease stays active, the pass reports it unresolved with FTF-0808's alert",
-        getattr(raced[0], "replayed", None) is True
-        and mine.job_name in w.k.jobs
+        "a re-adoption between the sweep's read and its delete is refused (lease_not_active), no "
+        "new lease is written, the sweep deletes the Job and records CLEARED: nothing half-owned",
+        (getattr(raced[0], "status", None), getattr(raced[0], "code", None))
+        == ("REFUSED", "lease_not_active")
+        and mine.job_name not in w.k.jobs
+        and not actives
+        and len(w.leases.rows) == 1
+        and classes(result) == ["orphan_cleared"]
+        and [r.state for r in w.store.rows.values()] == ["CLEARED"],
+    )
+
+    # A newer ACTIVE lease of the Job appears between the pass's read and the delete (any path
+    # that writes one): every terminate attempt re-reads the authority, so the Job is kept.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    w.leases.find = superseded_after_first_read(w.leases.find)
+    result = sweep(w)
+    check(
+        "A16b",
+        "a lease superseding the orphan's after the pass's read keeps the Job: no delete, the pass "
+        "reports it unresolved with FTF-0808's termination_refused",
+        mine.job_name in w.k.jobs
         and not deletes(w)
-        and len(actives) == 1
-        and actives[0].resource_id == mine.lease_id
         and classes(result) == ["orphan_unresolved"]
         and result.findings[0].code == "termination_refused",
     )
@@ -1401,25 +1440,17 @@ def section_f() -> None:
         "fault: the two-consecutive-passes rule removed -> released on first sight (G1 turns red)",
         w.leases.rows[mine.lease_record_id].state == "released",
     )
-    # 7. The per-attempt authority guard removed: the re-adopted Job is deleted (A16 red).
+    # 7. The per-attempt authority guard removed: a lease superseding the orphan's between the
+    # pass's read and the delete no longer stops the delete (A16b red).
     m = _mutant("guard = _AuthorityGuard(port, leases, job.lease_record_id, live)", "guard = port")
     w = world()
     mine = job(w)
     release(w, mine)
-    original_find = w.leases.find
-    raced = []
-
-    def find_then_readopt(resource_id):
-        row = original_find(resource_id)
-        if not raced:
-            raced.append(t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1")))
-        return row
-
-    w.leases.find = find_then_readopt
+    w.leases.find = superseded_after_first_read(w.leases.find)
     sweep(w, sweeper=m)
     check(
         "F7",
-        "fault: the authority guard removed -> the re-adopted Job is deleted (A16 turns red)",
+        "fault: the authority guard removed -> the Job of a superseding lease is deleted (A16b red)",
         mine.job_name not in w.k.jobs,
     )
     # 8. The no-delete guard made to delete: J1 turns red.
@@ -2666,6 +2697,63 @@ def section_o() -> None:
         "O10b",
         "a signed Job of the lease alone raises no unsigned_job_claims_lease",
         "unsigned_job_claims_lease" not in [a.code for a in w.alerts.raised],
+    )
+
+    # O13: ruling (i) at the provider: a released lease is final for its Job.
+    w = cluster_world()
+    mine = job(w)
+    release(w, mine)
+    again = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
+    check(
+        "O13",
+        "provision replaying a Job whose newest lease is released is refused lease_not_active; "
+        "no lease is acquired and the Job is left to the sweep",
+        (getattr(again, "status", None), getattr(again, "code", None))
+        == ("REFUSED", "lease_not_active")
+        and len(w.leases.rows) == 1
+        and not [c for c in w.leases.calls if c[0] == "acquire"][1:]
+        and mine.job_name in w.k.jobs,
+    )
+    w = cluster_world()
+    mine = job(w)
+    replay = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
+    check(
+        "O13b",
+        "a replay of a Job whose lease is still active is unchanged: the same lease, replayed",
+        getattr(replay, "replayed", None) is True
+        and getattr(replay, "lease_record_id", None) == mine.lease_record_id,
+    )
+    # Released between the provider's read and its acquire: the new lease is given back.
+    w = cluster_world()
+    mine = job(w)
+    original_acquire = w.leases.acquire
+
+    def release_then_acquire(holder_ref, resource_id, scope_digest=None):
+        release(w, mine)
+        return original_acquire(holder_ref, resource_id, scope_digest)
+
+    w.leases.acquire = release_then_acquire
+    raced = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
+    check(
+        "O13c",
+        "released between the read and the acquire: the newly written lease is released again "
+        "and the replay is refused lease_not_active (no active lease on the Job)",
+        (getattr(raced, "status", None), getattr(raced, "code", None))
+        == ("REFUSED", "lease_not_active")
+        and len(w.leases.rows) == 2
+        and all(r.state == "released" for r in w.leases.rows.values()),
+    )
+    w = cluster_world()
+    job(w)
+    w.leases.find = lambda resource_id: (_ for _ in ()).throw(RuntimeError("db down"))
+    calls_before = len(w.leases.calls)
+    blocked = t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1"))
+    check(
+        "O13d",
+        "an unreadable lease never re-adopts: BLOCKED lease_store_unavailable, nothing acquired",
+        (getattr(blocked, "status", None), getattr(blocked, "code", None))
+        == ("BLOCKED", "lease_store_unavailable")
+        and not [c for c in w.leases.calls[calls_before:] if c[0] == "acquire"],
     )
 
     # O11: a credential plugin or token refresh that failed is lost credentials, not reachability.
