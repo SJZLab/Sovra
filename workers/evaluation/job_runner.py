@@ -94,6 +94,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from packages.security.url_policy import ConnectionPolicy
+
 from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
 from app.evaluation.evaluation_run_store import (
@@ -138,6 +140,17 @@ from workers.evaluation.case_artifact_writer import (
     artifact_run_key,
     write_case_artifact,
 )
+from workers.evaluation.gateway_route import (
+    CODE_GATEWAY_KEY_NOT_CONFIGURED,
+    CODE_GATEWAY_ROUTE_INVALID,
+    CODE_GATEWAY_UNRESOLVED,
+    DEFAULT_ROUTE_POLICY,
+    CredentialResolver,
+    GatewayRoute,
+    GatewayRouteBlocked,
+    chat_transport,
+    resolve_gateway_route,
+)
 
 __all__ = [
     "ADAPTERS",
@@ -178,6 +191,8 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "halted_after_policy_violation": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
+# a route refusal caused by something outside the factory (the gateway's key, its DNS)
+_EXTERNAL_ROUTE_CODES: Final = frozenset({CODE_GATEWAY_KEY_NOT_CONFIGURED, CODE_GATEWAY_UNRESOLVED})
 # total time the bridge's own AnyIO pool workers get to finish shutting down after the run
 _POOL_WORKER_GRACE_SECONDS: Final = 2.0
 _MAX_SECONDS_CEILING: Final = 24 * 3600.0
@@ -246,11 +261,14 @@ class JobRequest:
     bridge_run_id: str
     limits: RunLimits
     actor: EvaluationRunActor
+    # FTF-0614-P3: the organization's LiteLLM model route the run may reach (both or neither)
+    model_route: str | None = None
+    gateway_connection_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
 class JobResult:
-    status: str  # "recorded" | "blocked"
+    status: str  # "recorded" | "blocked" | "blocked_external"
     code: str | None
     evaluation_run_id: uuid.UUID | None = None
     run_status: str | None = None
@@ -272,6 +290,37 @@ class JobResult:
 
 def _blocked(code: str) -> JobResult:
     return JobResult(status="blocked", code=code)
+
+
+def _resolve_route(
+    request: JobRequest,
+    open_session: SessionOpener,
+    context: TenantContext,
+    credential_resolver: CredentialResolver | None,
+    route_policy: ConnectionPolicy,
+) -> GatewayRoute | JobResult | None:
+    """P3 ruling (a): the route, resolved BEFORE the run's guard is armed; None for a
+    model-less run; a typed refusal otherwise. No credential -> `blocked_external`: nothing
+    runs and nothing answers in the gateway's place."""
+    if request.model_route is None and request.gateway_connection_id is None:
+        return None
+    if request.model_route is None or request.gateway_connection_id is None:
+        return _blocked(CODE_GATEWAY_ROUTE_INVALID)
+    if credential_resolver is None:
+        return JobResult(status="blocked_external", code=CODE_GATEWAY_KEY_NOT_CONFIGURED)
+    try:
+        with open_session() as session:
+            return resolve_gateway_route(
+                session,
+                context,
+                connection_id=request.gateway_connection_id,
+                alias=request.model_route,
+                credential_resolver=credential_resolver,
+                policy=route_policy,
+            )
+    except GatewayRouteBlocked as exc:
+        status = "blocked_external" if exc.code in _EXTERNAL_ROUTE_CODES else "blocked"
+        return JobResult(status=status, code=exc.code)
 
 
 def _jsonable(value: object) -> Any:
@@ -384,6 +433,11 @@ class LimitedRuntimeAdapter:
         self._fingerprint: str | None = None
         self._observer: _Observer | None = None
         self._hung: list[threading.Thread] = []
+        bind = getattr(inner, "bind_bridge_hook", None)
+        if callable(bind):
+            # P3: an adapter that talks to a model receives the hook (and through it the one
+            # admitted route); one that cannot is refused a model binding by the bridge
+            self.bind_bridge_hook = bind
         self._unobserved_violation = False
         # tools called through the backend's instance attribute after the run ended (all refused)
         self.after_run_calls: list[str] = []
@@ -811,6 +865,8 @@ def run_development_suite(
     storage: CaseArtifactStorage | None,
     adapters: Mapping[str, RegisteredAdapter] = ADAPTERS,
     workspace_parent: Path | None = None,
+    credential_resolver: CredentialResolver | None = None,
+    route_policy: ConnectionPolicy = DEFAULT_ROUTE_POLICY,
 ) -> JobResult:
     """Runs one locked development suite end to end, or returns the typed refusal."""
     targets = [t for t in (request.model_version_id, request.baseline_catalog_entry_id) if t]
@@ -832,6 +888,9 @@ def run_development_suite(
         return _blocked(exc.code)
     except EvaluationSuiteNotFoundError:
         return _blocked("not_found")
+    route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    if isinstance(route, JobResult):
+        return route
     adapter = registered.build()
     if adapter.attest().source_fingerprint != request.expected_source_fingerprint:
         return _blocked("target_identity_mismatch")
@@ -842,7 +901,12 @@ def run_development_suite(
             "standard", "standard", None, frozenset(request.limits.allowed_tools)
         ),
         approved_settings={},
+        route=None if route is None else route.admitted(),
+        transport=None if route is None else chat_transport(route),
     )
+    # a run with a route names its model; the bridge refuses one an adapter cannot receive
+    # (`bridge_hook_unbindable`: the registered reference backend runs no model)
+    binding = _MODEL_LESS if route is None else ModelBinding(route.alias, "litellm")
     release_connections()
     # every thread alive before the run: one the run starts and leaves running is checked below
     threads_before = set(threading.enumerate())
@@ -854,7 +918,7 @@ def run_development_suite(
                 hook=hook,
                 entry_kind=registered.entry_kind,
                 is_reconstructed_adapter=False,
-                model_binding=_MODEL_LESS,
+                model_binding=binding,
                 tenant_namespace=request.tenant_namespace,
                 deadline_seconds=float(request.limits.case_seconds),
                 run_id=request.bridge_run_id,

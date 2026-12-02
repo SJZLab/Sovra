@@ -258,6 +258,10 @@ class BridgeHook:
     declared_change: DeclaredGenerationChange | None = None
     # FTF-0614-P3: the one model route this run may reach; None = model-less (nothing admitted)
     route: AdmittedRoute | None = None
+    # ... and the one transport that reaches it, chosen by the runner, never by the adapter
+    transport: Callable[[AdmittedRoute, dict[str, object]], object] | None = field(
+        default=None, repr=False
+    )
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
@@ -327,17 +331,13 @@ class BridgeHook:
         with self._lock:
             return tuple(self._evidence)
 
-    def model_request(
-        self,
-        body: Mapping[str, object],
-        transport: Callable[[AdmittedRoute, dict[str, object]], object],
-    ) -> FilterOutcome:
+    def model_request(self, body: Mapping[str, object]) -> FilterOutcome:
         """FTF-0614-P3: the only way a bridged adapter reaches its model. The request is screened
         (P2) first; only then, and only for the duration of `transport`, does the run's guard
         admit one DNS lookup of the route's host and one connection to the address resolved
         before the run. The response's attempted calls are captured and filtered (P2)."""
-        route = self.route
-        if route is None:
+        route, transport = self.route, self.transport
+        if route is None or transport is None:
             raise BridgeError(CODE_ROUTE_NOT_ADMITTED)
         if not isinstance(body, Mapping):
             raise BridgeError(CODE_INVALID_REQUEST, "model request body")

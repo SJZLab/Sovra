@@ -1500,8 +1500,17 @@ def part_e() -> None:
     seen: dict[str, Any] = {}
     saved = jr.run_development_suite
 
-    def fake(req: Any, *, open_session: Any, release_connections: Any, storage: Any) -> Any:
-        seen.update(req=req, storage=storage, release=release_connections)
+    def fake(
+        req: Any,
+        *,
+        open_session: Any,
+        release_connections: Any,
+        storage: Any,
+        credential_resolver: Any = None,
+    ) -> Any:
+        seen.update(
+            req=req, storage=storage, release=release_connections, resolver=credential_resolver
+        )
         return jr.JobResult(status=seen.get("status", "recorded"), code=None)
 
     jr.run_development_suite = fake

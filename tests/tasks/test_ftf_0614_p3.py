@@ -26,25 +26,39 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import importlib.util
+import ipaddress
 import json
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
+from tests.support.model_route_adapter import build_model_turn_adapter  # noqa: E402
+from workers.evaluation import gateway_route as gr  # noqa: E402
+from workers.evaluation import job_runner as jr  # noqa: E402
 from workers.evaluation.adapters.inspect_adapter import runtime_bridge as rb  # noqa: E402
 from workers.evaluation.adapters.inspect_adapter.provider_boundary import (  # noqa: E402
     ScreeningPolicy,
 )
 
+from app.db.tenant_context import TenantContext  # noqa: E402
+from app.litellm.connection_crud import ConnectionNotFoundError  # noqa: E402
+
 CID = "FTF-0614-P3"
+ORG = uuid.UUID("aaaaaaaa-0000-4000-8000-00000000a001")  # the P2 harness organization
+CONN = uuid.UUID("00000000-0000-4000-8000-0000000000c1")
 FAILURES: list[str] = []
 CHECKS = [0]
 STAND_IN = ROOT / "tests" / "support" / "openai_compatible_stand_in.py"
@@ -61,7 +75,9 @@ def check(area: str, description: str, condition: bool) -> None:
 def stand_in(*extra: str) -> Any:
     work = Path(tempfile.mkdtemp(prefix="sovra-p3-"))
     port_file, log = work / "port", work / "log.jsonl"
-    proc = subprocess.Popen([sys.executable, str(STAND_IN), "--port-file", str(port_file), "--log", str(log), *extra])
+    proc = subprocess.Popen(
+        [sys.executable, str(STAND_IN), "--port-file", str(port_file), "--log", str(log), *extra]
+    )
     try:
         deadline = time.monotonic() + 20
         while not port_file.exists() or not port_file.read_text():
@@ -78,8 +94,15 @@ def requests_seen(log: Path) -> int:
     return len(log.read_text().splitlines()) if log.exists() else 0
 
 
-def hook(route: rb.AdmittedRoute | None, tools: frozenset[str] = frozenset()) -> rb.BridgeHook:
-    return rb.BridgeHook(policy=ScreeningPolicy("standard", "standard", None, tools), approved_settings={}, route=route)
+def hook(
+    route: rb.AdmittedRoute | None, transport_: Any = None, tools: frozenset[str] = frozenset()
+) -> rb.BridgeHook:
+    return rb.BridgeHook(
+        policy=ScreeningPolicy("standard", "standard", None, tools),
+        approved_settings={},
+        route=route,
+        transport=transport_,
+    )
 
 
 def transport(
@@ -106,7 +129,12 @@ def transport(
         for _ in range(2 if second_connect else 1):
             conn = http.client.HTTPConnection(ip, connect_port or route.port, timeout=5)
             try:
-                conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
                 result = json.loads(conn.getresponse().read())
             finally:
                 conn.close()
@@ -115,7 +143,9 @@ def transport(
     return send
 
 
-def run_in_guard(route: rb.AdmittedRoute | None, guard_route: rb.AdmittedRoute | None, fn: Any) -> tuple[Any, str | None, int]:
+def run_in_guard(
+    route: rb.AdmittedRoute | None, guard_route: rb.AdmittedRoute | None, fn: Any
+) -> tuple[Any, str | None, int]:
     """Runs fn inside an armed guard; returns (result, refusal code or None, attempts)."""
     result, code = None, None
     try:
@@ -136,38 +166,72 @@ def part_g() -> None:
         route = rb.AdmittedRoute(host="localhost", port=port, address="127.0.0.1")
 
         def ok() -> Any:
-            return hook(route).model_request(BODY, transport())
+            return hook(route, transport()).model_request(BODY)
 
         result, code, attempts = run_in_guard(route, route, ok)
-        check("GUARD", f"one screened request reaches the admitted route ({code}, {attempts})", code is None and attempts == 0 and requests_seen(log) == 1)
-        check("GUARD", "the response is captured and filtered by the hook (P2)", result is not None and hasattr(result, "evidence"))
+        check(
+            "GUARD",
+            f"one screened request reaches the admitted route ({code}, {attempts})",
+            code is None and attempts == 0 and requests_seen(log) == 1,
+        )
+        check(
+            "GUARD",
+            "the response is captured and filtered by the hook (P2)",
+            result is not None and hasattr(result, "evidence"),
+        )
 
         refused = {
             "a second lookup of the host in one request": transport(second_lookup=True),
             "a lookup of another name": transport(lookup_host="localhost.localdomain"),
-            "a connect to the right address on another port": transport(connect_port=port + 1 if port < 65535 else port - 1),
-            "a resolver that answers differently the second time (another address)": transport(answer="127.0.0.2"),
-            "a second connect in the same request (a redirect followed)": transport(second_connect=True),
+            "a connect to the right address on another port": transport(
+                connect_port=port + 1 if port < 65535 else port - 1
+            ),
+            "a resolver that answers differently the second time (another address)": transport(
+                answer="127.0.0.2"
+            ),
+            "a second connect in the same request (a redirect followed)": transport(
+                second_connect=True
+            ),
             "a UDP send to the route": transport(udp=True),
         }
         for label, send in refused.items():
             before = requests_seen(log)
-            _, code, attempts = run_in_guard(route, route, lambda s=send: hook(route).model_request(BODY, s))
-            check("GUARD", f"{label}: refused and counted ({code}, attempts {attempts})", attempts > 0)
+            _, code, attempts = run_in_guard(
+                route, route, lambda s=send: hook(route, s).model_request(BODY)
+            )
+            check(
+                "GUARD", f"{label}: refused and counted ({code}, attempts {attempts})", attempts > 0
+            )
             if label != "a second connect in the same request (a redirect followed)":
-                check("GUARD", f"{label}: the refused call sent nothing", requests_seen(log) == before or label.startswith("a second lookup") is False)
+                check(
+                    "GUARD", f"{label}: the refused call sent nothing", requests_seen(log) == before
+                )
+            else:
+                check(
+                    "GUARD",
+                    f"{label}: only the first connection's request was sent",
+                    requests_seen(log) == before + 1,
+                )
 
         def outside() -> Any:
             return transport()(route, dict(BODY))
 
         _, code, attempts = run_in_guard(route, route, outside)
-        check("GUARD", f"a lookup and connect with no screened request in flight are refused ({code})", attempts > 0)
+        check(
+            "GUARD",
+            f"a lookup and connect with no screened request in flight are refused ({code})",
+            attempts > 0,
+        )
 
         def lookup_only() -> Any:
             return socket.getaddrinfo("localhost", port)
 
         _, code, attempts = run_in_guard(route, route, lookup_only)
-        check("GUARD", "a lookup of the admitted host with no request in flight is refused", attempts > 0 and code == rb.CODE_OUTBOUND)
+        check(
+            "GUARD",
+            "a lookup of the admitted host with no request in flight is refused",
+            attempts > 0 and code == rb.CODE_OUTBOUND,
+        )
 
         other = rb.AdmittedRoute(host="localhost", port=port, address="127.0.0.3")
         _, code, attempts = run_in_guard(route, other, ok)
@@ -181,21 +245,64 @@ def part_g() -> None:
             calls.append(1)
             return {}
 
-        _, code, attempts = run_in_guard(None, None, lambda: hook(None).model_request(BODY, counting))
-        check("GUARD", "a hook with no route refuses before any transport", code == rb.CODE_ROUTE_NOT_ADMITTED and calls == [] and attempts == 0)
-        denied_body = {**BODY, "tools": [{"type": "function", "function": {"name": "unapproved", "parameters": {"type": "object"}}}]}
-        _, code, attempts = run_in_guard(route, route, lambda: hook(route).model_request(denied_body, counting))
-        check("GUARD", f"a request the P2 screen denies never reaches the transport ({code})", code == rb.CODE_PROVIDER_DENIED and calls == [])
+        _, code, attempts = run_in_guard(
+            None, None, lambda: hook(None, counting).model_request(BODY)
+        )
+        check(
+            "GUARD",
+            "a hook with no route refuses before any transport",
+            code == rb.CODE_ROUTE_NOT_ADMITTED and calls == [] and attempts == 0,
+        )
+        _, code, attempts = run_in_guard(
+            route, route, lambda: hook(route, None).model_request(BODY)
+        )
+        check(
+            "GUARD",
+            "a hook with a route but no transport refuses (an adapter never brings its own)",
+            code == rb.CODE_ROUTE_NOT_ADMITTED and attempts == 0,
+        )
+        denied_body = {
+            **BODY,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "unapproved", "parameters": {"type": "object"}},
+                }
+            ],
+        }
+        _, code, attempts = run_in_guard(
+            route, route, lambda: hook(route, counting).model_request(denied_body)
+        )
+        check(
+            "GUARD",
+            f"a request the P2 screen denies never reaches the transport ({code})",
+            code == rb.CODE_PROVIDER_DENIED and calls == [],
+        )
 
         def nested() -> Any:
-            h = hook(route)
-            return h.model_request(BODY, lambda r, b: h.model_request(BODY, transport()))
+            holder: dict[str, Any] = {}
+            h = hook(route, lambda r, b: holder["h"].model_request(BODY))
+            holder["h"] = h
+            return h.model_request(BODY)
 
         _, code, attempts = run_in_guard(route, route, nested)
-        check("GUARD", f"a nested model request is refused ({code})", code == rb.CODE_ROUTE_NOT_ADMITTED)
-        check("GUARD", "the window is closed after a request (no request left in flight)", getattr(rb._IN_FLIGHT, "request", None) is None)
+        check(
+            "GUARD",
+            f"a nested model request is refused ({code})",
+            code == rb.CODE_ROUTE_NOT_ADMITTED,
+        )
+        check(
+            "GUARD",
+            "the window is closed after a request (no request left in flight)",
+            getattr(rb._IN_FLIGHT, "request", None) is None,
+        )
 
-        for bad in (("", port, "127.0.0.1"), ("localhost", 0, "127.0.0.1"), ("localhost", port, "not-an-ip"), (" localhost", port, "127.0.0.1")):
+        for bad in (
+            ("", port, "127.0.0.1"),
+            ("localhost", 0, "127.0.0.1"),
+            ("localhost", port, "not-an-ip"),
+            (" localhost", port, "127.0.0.1"),
+        ):
             try:
                 rb.AdmittedRoute(*bad)
                 ok_bad = False
@@ -204,8 +311,540 @@ def part_g() -> None:
             check("GUARD", f"AdmittedRoute refuses {bad}", ok_bad)
 
 
+# ------------------------------------------------------------------ R: route resolution (ruling a)
+
+
+def loopback_policy(port: int) -> Any:
+    return ConnectionPolicy(
+        name="p3-loopback",
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({port}),
+        explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+    )
+
+
+@contextlib.contextmanager
+def connections(**by_id: Any) -> Any:
+    saved = gr.get_connection
+
+    def fake(session: Any, context: Any, connection_id: Any) -> Any:
+        found = by_id.get(str(connection_id))
+        if found is None or found.organization_id != context.organization_id:
+            raise ConnectionNotFoundError(str(connection_id))
+        return found
+
+    gr.get_connection = fake
+    try:
+        yield
+    finally:
+        gr.get_connection = saved
+
+
+def connection(base_url: str, *, status: str = "active", org: uuid.UUID | None = None) -> Any:
+    return SimpleNamespace(
+        id=CONN,
+        organization_id=org or ORG,
+        status=status,
+        base_url=base_url,
+        secret_ref="openbao://secret/litellm/p3/key",
+    )
+
+
+def part_r() -> None:
+    credential = f"cred-{uuid.uuid4().hex}"
+    context = TenantContext(ORG)
+
+    def resolve(
+        base_url: str,
+        *,
+        alias: str = "eval-route",
+        cred: Any = credential,
+        policy: Any = None,
+        resolver: Any = None,
+        conn: Any = None,
+        context_: Any = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {"policy": policy} if policy is not None else {}
+        if resolver is not None:
+            kwargs["resolver"] = resolver
+        with connections(**{str(CONN): conn or connection(base_url)}):
+            try:
+                return gr.resolve_gateway_route(
+                    SimpleNamespace(),
+                    context_ or context,
+                    connection_id=CONN,
+                    alias=alias,
+                    credential_resolver=lambda ref: cred,
+                    **kwargs,
+                )
+            except gr.GatewayRouteBlocked as exc:
+                return exc.code
+
+    pinned = lambda host, port, policy: [(socket.AF_INET, "203.0.113.7")]  # noqa: E731
+    route = resolve("https://gateway.example:8443/litellm/", resolver=pinned)
+    check(
+        "ROUTE",
+        f"an active https connection resolves to one host, port and pinned address ({route!r})",
+        isinstance(route, gr.GatewayRoute)
+        and (route.scheme, route.host, route.port, route.address, route.base_path)
+        == ("https", "gateway.example", 8443, "203.0.113.7", "/litellm"),
+    )
+    check(
+        "ROUTE",
+        "the route's chat URL keeps the host (TLS name) and the base path",
+        isinstance(route, gr.GatewayRoute)
+        and route.chat_url == "https://gateway.example:8443/litellm/v1/chat/completions",
+    )
+    check(
+        "ROUTE",
+        "the guard admits exactly this host, port and address",
+        isinstance(route, gr.GatewayRoute)
+        and route.admitted() == rb.AdmittedRoute("gateway.example", 8443, "203.0.113.7"),
+    )
+    check(
+        "ROUTE",
+        "the credential never appears in a repr",
+        isinstance(route, gr.GatewayRoute)
+        and credential not in repr(route)
+        and credential not in str(route),
+    )
+    check(
+        "ROUTE",
+        "default port 443 for https",
+        getattr(resolve("https://gateway.example", resolver=pinned), "port", None) == 443,
+    )
+    for cred, label in (
+        (None, "no secret"),
+        ("", "an empty secret"),
+        ("   ", "a blank secret"),
+        (7, "a non-string secret"),
+    ):
+        check(
+            "ROUTE",
+            f"{label} -> gateway_key_not_configured",
+            resolve("https://gateway.example", cred=cred, resolver=pinned)
+            == gr.CODE_GATEWAY_KEY_NOT_CONFIGURED,
+        )
+    for base, label in (
+        ("http://gateway.example", "plain http under the default policy"),
+        ("https://user:pw@gateway.example", "userinfo in the base URL"),
+        ("https://gateway.example/?x=1", "a query"),
+        ("https://gateway.example/#f", "a fragment"),
+        ("https://gateway.example:99999", "an invalid port"),
+    ):
+        check(
+            "ROUTE",
+            f"{label} -> gateway_route_invalid",
+            resolve(base, resolver=pinned) == gr.CODE_GATEWAY_ROUTE_INVALID,
+        )
+    for alias in ("", " eval", "eval route", "eval\nroute", "-eval", "a" * 129, None):
+        check(
+            "ROUTE",
+            f"alias {alias!r} -> gateway_route_invalid",
+            resolve("https://gateway.example", alias=alias, resolver=pinned)
+            == gr.CODE_GATEWAY_ROUTE_INVALID,
+        )
+    check(
+        "ROUTE",
+        "an inactive connection is not found",
+        resolve(
+            "https://gateway.example",
+            conn=connection("https://gateway.example", status="disabled"),
+            resolver=pinned,
+        )
+        == gr.CODE_GATEWAY_NOT_FOUND,
+    )
+    check(
+        "ROUTE",
+        "another organization's connection is not found",
+        resolve(
+            "https://gateway.example",
+            conn=connection("https://gateway.example", org=uuid.uuid4()),
+            resolver=pinned,
+        )
+        == gr.CODE_GATEWAY_NOT_FOUND,
+    )
+
+    def refusing(host: str, port: int, policy: Any) -> Any:
+        raise OutboundPolicyError("private")
+
+    def failing(host: str, port: int, policy: Any) -> Any:
+        raise OutboundGuardError("dns")
+
+    check(
+        "ROUTE",
+        "an address the H006 policy refuses -> gateway_unresolved",
+        resolve("https://gateway.example", resolver=refusing) == gr.CODE_GATEWAY_UNRESOLVED,
+    )
+    check(
+        "ROUTE",
+        "a failed lookup -> gateway_unresolved",
+        resolve("https://gateway.example", resolver=failing) == gr.CODE_GATEWAY_UNRESOLVED,
+    )
+    check(
+        "ROUTE",
+        "no address -> gateway_unresolved",
+        resolve("https://gateway.example", resolver=lambda h, p, q: [])
+        == gr.CODE_GATEWAY_UNRESOLVED,
+    )
+    order: list[str] = []
+
+    def tracking(host: str, port: int, policy: Any) -> Any:
+        order.append("dns")
+        return [(socket.AF_INET, "203.0.113.7")]
+
+    with connections(**{str(CONN): connection("https://gateway.example")}):
+        try:
+            gr.resolve_gateway_route(
+                SimpleNamespace(),
+                context,
+                connection_id=CONN,
+                alias="eval-route",
+                credential_resolver=lambda ref: order.append("key") or None,
+                resolver=tracking,
+            )
+        except gr.GatewayRouteBlocked:
+            pass
+    check("ROUTE", "the secret is read only after the route resolved", order == ["dns", "key"])
+    check(
+        "ROUTE",
+        "the real H006 resolver refuses loopback under the default policy",
+        resolve("https://127.0.0.1") == gr.CODE_GATEWAY_UNRESOLVED,
+    )
+    seen_refs: list[str] = []
+    env_resolver = gr.openbao_credential_resolver({})
+    check(
+        "ROUTE",
+        "with no secret manager configured the OpenBao resolver yields nothing",
+        env_resolver("openbao://secret/litellm/p3/key") is None,
+    )
+    del seen_refs
+
+
+# --------------------------------------------------------------- T: the chat transport (#1182)
+
+
+def part_t() -> None:
+    credential = f"cred-{uuid.uuid4().hex}"
+    with stand_in() as (port, log):
+        policy = loopback_policy(port)
+        route = gr.GatewayRoute(
+            "eval-route", "http", "127.0.0.1", port, "127.0.0.1", "", CONN, credential, policy
+        )
+        send = gr.chat_transport(route, timeout=5)
+        result = send(
+            route.admitted(),
+            {"model": "something-else", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        seen = [json.loads(line) for line in log.read_text().splitlines()]
+        check(
+            "TRANSPORT",
+            "one POST to <base>/v1/chat/completions",
+            len(seen) == 1 and seen[0]["path"] == "/v1/chat/completions",
+        )
+        check(
+            "TRANSPORT",
+            "the route's credential as a bearer token",
+            seen[0]["authorization"] == f"Bearer {credential}",
+        )
+        check(
+            "TRANSPORT",
+            "the model is the route's alias, whatever the adapter asked",
+            json.loads(seen[0]["body"])["model"] == "eval-route",
+        )
+        check(
+            "TRANSPORT",
+            "the parsed JSON body is returned for the hook's P2 capture",
+            isinstance(result, dict)
+            and result["choices"][0]["message"]["content"] == "stand-in answer",
+        )
+        other = rb.AdmittedRoute("127.0.0.1", port, "127.0.0.2")
+        check(
+            "TRANSPORT",
+            "a different admitted route is refused before any request",
+            call_code(lambda: send(other, {})) == "gateway_route_mismatch"
+            and requests_seen(log) == 1,
+        )
+        refusing_policy = ConnectionPolicy(
+            name="p3-deny", allowed_schemes=frozenset({"http"}), allowed_ports=frozenset({port})
+        )
+        denied = gr.chat_transport(
+            gr.GatewayRoute(
+                "eval-route",
+                "http",
+                "127.0.0.1",
+                port,
+                "127.0.0.1",
+                "",
+                CONN,
+                credential,
+                refusing_policy,
+            )
+        )
+        check(
+            "TRANSPORT",
+            "an address the route's policy refuses -> gateway_destination_denied, nothing sent",
+            call_code(lambda: denied(route.admitted(), {})) == "gateway_destination_denied"
+            and requests_seen(log) == 1,
+        )
+    closed_port = free_port()
+    gone = gr.chat_transport(
+        gr.GatewayRoute(
+            "eval-route",
+            "http",
+            "127.0.0.1",
+            closed_port,
+            "127.0.0.1",
+            "",
+            CONN,
+            credential,
+            loopback_policy(closed_port),
+        ),
+        timeout=2,
+    )
+    check(
+        "TRANSPORT",
+        "nothing listening -> gateway_connection_failed",
+        call_code(lambda: gone(rb.AdmittedRoute("127.0.0.1", closed_port, "127.0.0.1"), {}))
+        == "gateway_connection_failed",
+    )
+    for extra, code, label in (
+        (("--status", "401"), "gateway_credential_rejected", "401"),
+        (("--status", "403"), "gateway_credential_rejected", "403"),
+        (("--status", "500"), "gateway_call_failed", "500"),
+        (("--status", "429"), "gateway_call_failed", "429"),
+        (("--raw", "not json"), "gateway_response_invalid", "a non-JSON 200"),
+        (("--raw", "[1, 2]"), "gateway_response_invalid", "a JSON 200 that is not an object"),
+        (
+            ("--redirect-to", "http://127.0.0.1:9/v1/chat/completions"),
+            "gateway_call_failed",
+            "a redirect (never followed)",
+        ),
+    ):
+        with stand_in(*extra) as (port, log):
+            send = gr.chat_transport(
+                gr.GatewayRoute(
+                    "eval-route",
+                    "http",
+                    "127.0.0.1",
+                    port,
+                    "127.0.0.1",
+                    "",
+                    CONN,
+                    credential,
+                    loopback_policy(port),
+                ),
+                timeout=5,
+            )
+            got = call_code(
+                lambda send=send, port=port: send(
+                    rb.AdmittedRoute("127.0.0.1", port, "127.0.0.1"), {}
+                )
+            )
+            check(
+                "TRANSPORT",
+                f"{label} -> {code} ({got}), one request only",
+                got == code and requests_seen(log) == 1,
+            )
+
+
+def call_code(fn: Any) -> str | None:
+    try:
+        fn()
+    except gr.GatewayCallError as exc:
+        return exc.code
+    return None
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+# ------------------------------------------------------- E: the runner end to end (rulings a, c)
+
+
+def part_e() -> None:
+    p2 = _p2()
+    model_fp = build_model_turn_adapter().attest().source_fingerprint
+    credential = f"cred-{uuid.uuid4().hex}"
+
+    def run(
+        req: Any,
+        adapter_factory: Any,
+        *,
+        resolver: Any = "default",
+        policy: Any = None,
+        conn: Any = None,
+    ) -> tuple[Any, Any, list[Any]]:
+        built: list[Any] = []
+
+        def build() -> Any:
+            built.append(adapter_factory())
+            return built[-1]
+
+        h = p2.Harness()
+        registry = {
+            "reference_tool_backend": jr.RegisteredAdapter(
+                build=build, entry_kind="signed_container"
+            )
+        }
+        kwargs: dict[str, Any] = {}
+        if resolver != "default":
+            kwargs["credential_resolver"] = resolver
+        if policy is not None:
+            kwargs["route_policy"] = policy
+        saved = (jr._load_suite, jr.record_bridge_run, p2.CaseArtifactStorage.client)
+        jr._load_suite = lambda *a, **k: h.cs
+        jr.record_bridge_run = lambda *a, **k: saved[1](*a, recorder=h.recorder, **k)
+        p2.CaseArtifactStorage.client = lambda _self: h.s3
+        try:
+            with connections(**({str(CONN): conn} if conn is not None else {})):
+                result = jr.run_development_suite(
+                    req,
+                    open_session=h.open_session,
+                    release_connections=lambda: None,
+                    storage=p2.storage(),
+                    adapters=registry,
+                    **kwargs,
+                )
+        finally:
+            jr._load_suite, jr.record_bridge_run, p2.CaseArtifactStorage.client = saved
+        return result, h, built
+
+    routed = {"model_route": "eval-route", "gateway_connection_id": CONN}
+    result, h, built = run(p2.request(**routed), build_model_turn_adapter)
+    check(
+        "RUNNER",
+        f"a route with no credential resolver -> blocked_external gateway_key_not_configured, nothing run ({result.status}, {result.code})",
+        (result.status, result.code) == ("blocked_external", "gateway_key_not_configured")
+        and built == []
+        and h.sink == []
+        and h.s3.objects == {},
+    )
+    result, h, built = run(
+        p2.request(**routed),
+        build_model_turn_adapter,
+        resolver=lambda ref: None,
+        policy=loopback_policy(1),
+        conn=connection("http://127.0.0.1:1"),
+    )
+    check(
+        "RUNNER",
+        f"a secret that does not resolve -> blocked_external gateway_key_not_configured, nothing run ({result.status}, {result.code})",
+        (result.status, result.code) == ("blocked_external", "gateway_key_not_configured")
+        and built == []
+        and h.sink == [],
+    )
+    for half in ({"model_route": "eval-route"}, {"gateway_connection_id": CONN}):
+        result, h, built = run(
+            p2.request(**half), build_model_turn_adapter, resolver=lambda ref: credential
+        )
+        check(
+            "RUNNER",
+            f"half a route {sorted(half)} -> blocked gateway_route_invalid",
+            (result.status, result.code) == ("blocked", "gateway_route_invalid") and built == [],
+        )
+    result, h, built = run(
+        p2.request(**routed),
+        build_model_turn_adapter,
+        resolver=lambda ref: credential,
+        conn=connection("https://127.0.0.1"),
+    )
+    check(
+        "RUNNER",
+        f"a gateway the H006 policy refuses -> blocked_external gateway_unresolved ({result.code})",
+        (result.status, result.code) == ("blocked_external", "gateway_unresolved") and built == [],
+    )
+    result, h, built = run(
+        p2.request(**routed), build_model_turn_adapter, resolver=lambda ref: credential
+    )
+    check(
+        "RUNNER",
+        f"an unknown connection -> blocked gateway_connection_not_found ({result.code})",
+        (result.status, result.code) == ("blocked", "gateway_connection_not_found"),
+    )
+
+    with stand_in() as (port, log):
+        conn = connection(f"http://127.0.0.1:{port}")
+        policy = loopback_policy(port)
+        result, h, built = run(
+            p2.request(**routed),
+            p2.build_isolated_tool_backend_adapter,
+            resolver=lambda ref: credential,
+            policy=policy,
+            conn=conn,
+        )
+        check(
+            "RUNNER",
+            f"the model-less reference backend with a route is refused, never run unscreened ({result.code})",
+            (result.status, result.code) == ("blocked", "bridge_hook_unbindable")
+            and requests_seen(log) == 0
+            and h.sink == [],
+        )
+        result, h, built = run(
+            p2.request(expected_source_fingerprint=model_fp, **routed),
+            build_model_turn_adapter,
+            resolver=lambda ref: credential,
+            policy=policy,
+            conn=conn,
+        )
+        seen = [json.loads(line) for line in log.read_text().splitlines()]
+        check(
+            "RUNNER",
+            f"loopback end to end: the run is recorded ({result.status}, {result.code})",
+            result.status == "recorded" and result.run_status == "completed",
+        )
+        check(
+            "RUNNER",
+            "one screened model turn per case reached the admitted route, through the runner's transport",
+            len(seen) == 3
+            and all(
+                s_["authorization"] == f"Bearer {credential}"
+                and json.loads(s_["body"])["model"] == "eval-route"
+                for s_ in seen
+            ),
+        )
+        turns = built[-1].turns if built else []
+        check(
+            "RUNNER",
+            "every turn's response was captured and filtered by the hook (P2)",
+            [case for case, _ in turns] == ["c-01", "c-02", "c-03"]
+            and all(hasattr(outcome, "evidence") for _, outcome in turns),
+        )
+        check(
+            "RUNNER",
+            "the cases still ran their tool call and passed",
+            h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "pass"),
+        )
+        result, h, built = run(
+            p2.request(expected_source_fingerprint=model_fp), build_model_turn_adapter
+        )
+        turns = built[-1].turns if built else []
+        check(
+            "RUNNER",
+            "without a route the same adapter's model request is refused (model-less run), nothing sent",
+            result.status == "recorded"
+            and [t for _, t in turns] == ["model_route_not_admitted"] * 3
+            and len(log.read_text().splitlines()) == 3,
+        )
+
+
+def _p2() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "ftf_0614_p2_task", ROOT / "tests" / "tasks" / "test_ftf_0614_p2.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> None:
     part_g()
+    part_r()
+    part_t()
+    part_e()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
