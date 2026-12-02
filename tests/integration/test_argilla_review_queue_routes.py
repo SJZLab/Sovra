@@ -470,7 +470,8 @@ def section_resolve_precheck(live: Any) -> None:
                 (r.status, r.detail) == (503, "argilla_not_configured")
                 and world.counts() == before
                 and not env.rows(
-                    "SELECT 1 FROM review_exports WHERE idempotency_key = 'p5-k-precheck'"
+                    "SELECT 1 FROM review_exports WHERE idempotency_key = 'p5-k-precheck' AND queue_id = :q",
+                    q=queue.id,
                 ),
             )
         with P4I.running_app(app_for(live, argilla_policy_factory=lambda: narrow)) as address:

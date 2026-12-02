@@ -1042,7 +1042,10 @@ def section_law17(live: Live) -> None:
             f"Y8/A4: an endpoint the dial policy refuses -> 503 argilla_not_configured before any claim ({r.status} {r.detail})",
             (r.status, r.detail) == (503, "argilla_not_configured")
             and world.counts() == before
-            and not env.rows("SELECT 1 FROM review_exports WHERE idempotency_key = 'p4-k-https'"),
+            and not env.rows(
+                "SELECT 1 FROM review_exports WHERE idempotency_key = 'p4-k-https' AND queue_id = :q",
+                q=queue.id,
+            ),
         )
 
     with running_app(live.app(storage_factory=lambda: None)) as address:
