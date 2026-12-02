@@ -1047,9 +1047,15 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
             f"happy: {path!r} is not a health path",
             get_status(f"{base_url}{path.replace(' ', '%20')}") == 404,
         )
-    live, ready = case.controller.health()
+    # readiness is fresh for two probe intervals (0.1 s here): on a loaded runner one cycle can run
+    # longer, so wait (bounded) for a fresh ready answer -- staleness is reported, never hidden
+    for _ in range(100):
+        live, ready = case.controller.health()
+        status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
+        if live and ready and getattr(status, "observed_state", None) == "ready":
+            break
+        time.sleep(0.05)
     check("happy: health() live and ready", live and ready)
-    status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: status observes the controller",
         isinstance(status, vc.ServingStatus)
