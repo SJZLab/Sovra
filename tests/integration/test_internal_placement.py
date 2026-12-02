@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501 -- fault tables keep one fault per line
+"""
+FTF-R008-P1a -- internal compact placement: the dependency inventory against what compose deploys,
+and every store's authentication proven on the running stack.
+
+Static part (no Docker; `--static-only`), each check shown able to fail on a mutated copy:
+  S01 infra/internal/dependency-inventory.yaml is valid against its JSON Schema.
+  S02 The services infra/internal/compose.yaml runs are exactly the inventory's deployed services:
+      a service missing from the inventory, or a deployed entry compose does not run, is RED.
+  S03 The inventory is not a seven-container list: every supporting kind Section 79.1 names is
+      there (relational store, object store, search, queue, secrets, identity, gateway, CA, DNS,
+      time, observability, mirrors, the Factory's processes) and all seven components are owned.
+  S04 Seven components are not seven servers: INTERNAL_COMPACT is one host, and no service pins
+      a placement of its own.
+  S05 A search engine or job queue serves its owning component only.
+  S06 Every image is pinned by digest (a tag is refused), built images start from digests, and an
+      inventory image equals the image compose runs.
+  S07 No credential is in the compose file: every secret comes from the operator's environment,
+      and no environment value of a secret-named variable is a literal.
+  S08 Private networks only: every network is internal, no port is published (the front door is
+      FTF-R008-P1b) and no service uses the host network.
+  S09 No unqualified database sharing: each component's roles and databases are its own in the
+      init script, the client-authentication file and the inventory (with the same connection
+      limits); every database is REVOKEd from PUBLIC; the authentication file trusts nobody and
+      ends in reject.
+  S10 No development or insecure mode: no auto-setup image, no OpenBao dev mode, OpenSearch keeps
+      its security plugin without demo configuration, Redis switches its default user off, MLflow
+      runs its authentication app with no default permission, and no LiteLLM service is deployed.
+  S12 Every network service states whether its link is TLS; a plaintext link is accepted only in
+      INTERNAL_COMPACT, on internal networks with no published port (Control-plane ruling).
+  S13 The inventory states whether the Factory can reach MLflow, and that equals what the Factory's
+      MLflow client supports: today Bearer only, which this MLflow refuses (FTF-R008-P1b adds Basic).
+  S11 No hidden external control plane: each provided dependency names the settings that declare
+      it, and the gateway and identity provider settings are ones the Factory code reads.
+
+Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
+separate container on each private network, every store refuses a client with no credential and
+one with a wrong credential, and each component's identity is held to its own scope:
+  P01 Postgres: own database yes; another component's database, a wrong or missing password, and
+      the superuser over TCP refused; a role's connection limit enforced (factory_app, unused by the
+      running services, so its count is exact).
+  P02 SeaweedFS: unsigned and wrong-secret requests refused; each identity only its own buckets.
+  P03 OpenBao: starts sealed and uninitialized; once unsealed, no token and a wrong token refused.
+  P04 MLflow: no credential, a wrong password and a Bearer token refused; the admin answered.
+  P05 Redis: no credential and a wrong password refused; the Argilla user cannot run admin commands.
+  P06 OpenSearch: no credential, a wrong password and plain HTTP refused; the Argilla user only on
+      its own `rg.*` indices and not on the security API.
+  P07 Argilla: no key and a wrong key refused; the owner key answered.
+  P08 Temporal: no client certificate, plaintext and a certificate from another CA refused; the
+      Factory's client certificate answered.
+  P09 No container publishes a port on the host.
+
+Run: python3 tests/integration/test_internal_placement.py [--static-only]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+INTERNAL = ROOT / "infra/internal"
+COMPOSE = INTERNAL / "compose.yaml"
+INVENTORY = INTERNAL / "dependency-inventory.yaml"
+SCHEMA = INTERNAL / "dependency-inventory.schema.json"
+INIT_DB = INTERNAL / "postgres/init-databases.sh"
+PG_HBA = INTERNAL / "postgres/pg_hba.conf"
+SOURCES = {
+    "compose": COMPOSE,
+    "inventory": INVENTORY,
+    "init": INIT_DB,
+    "hba": PG_HBA,
+    "redis": INTERNAL / "redis/start.sh",
+    "seaweedfs": INTERNAL / "seaweedfs/start.sh",
+    "opensearch": INTERNAL / "opensearch/start.sh",
+    "mlflow": INTERNAL / "mlflow/entrypoint.sh",
+    "openbao": INTERNAL / "openbao/config.hcl",
+    "temporal": INTERNAL / "temporal/start.sh",
+    "mlflow_client": ROOT / "packages/integrations/mlflow/client.py",
+}
+DOCKERFILES = sorted(INTERNAL.glob("*/Dockerfile"))
+CODE_DIRS = ("apps/api/app", "packages", "workers")
+COMPONENTS = {"axolotl", "inspect_ai", "mlflow", "vllm", "temporal", "litellm", "argilla"}
+REQUIRED_KINDS = {
+    "relational_store",
+    "object_store",
+    "search_engine",
+    "job_queue",
+    "secret_store",
+    "identity_provider",
+    "model_gateway",
+    "certificate_authority",
+    "dns",
+    "time",
+    "observability",
+    "mirror",
+    "factory_process",
+}
+DIGEST = re.compile(r"^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$")
+SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
+
+Texts = dict[str, str]
+
+
+def read_sources() -> Texts:
+    texts = {k: p.read_text(encoding="utf-8") for k, p in SOURCES.items()}
+    for path in DOCKERFILES:
+        texts[f"dockerfile:{path.parent.name}"] = path.read_text(encoding="utf-8")
+    return texts
+
+
+# -- static checks -------------------------------------------------------------------------------
+
+
+def init_roles(init: str) -> dict[str, int]:
+    return {
+        m.group(1): int(m.group(3)) for m in re.finditer(r"^role (\w+) (\w+) (\d+)$", init, re.M)
+    }
+
+
+def init_databases(init: str) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for m in re.finditer(r"^database (\w+) (\w+)(?: (\w+))?$", init, re.M):
+        out[m.group(1)] = {m.group(2), *(m.group(3) and [m.group(3)] or [])}
+    return out
+
+
+def hba_rules(hba: str) -> list[list[str]]:
+    return [line.split() for line in hba.splitlines() if line.strip() and not line.startswith("#")]
+
+
+def code_reads(setting: str) -> bool:
+    needle = f'"{setting}"'
+    for d in CODE_DIRS:
+        for p in (ROOT / d).rglob("*.py"):
+            if "/tests/" in p.as_posix():
+                continue
+            if needle in p.read_text(encoding="utf-8", errors="replace"):
+                return True
+    return False
+
+
+def check_static(t: Texts) -> list[str]:
+    errors: list[str] = []
+
+    def check(tag: str, ok: object, detail: str) -> None:
+        if not ok:
+            errors.append(f"{tag}: {detail}")
+
+    try:
+        compose = yaml.safe_load(t["compose"])
+        inv = yaml.safe_load(t["inventory"])
+    except yaml.YAMLError as exc:
+        return [f"S00: YAML does not parse ({type(exc).__name__})"]
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    problems = [e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(inv)]
+    check("S01", not problems, f"inventory invalid: {problems[:2]}")
+    if problems:
+        return errors
+    services: dict[str, Any] = compose.get("services") or {}
+    entries: list[dict[str, Any]] = inv["entries"]
+    deployed = [e for e in entries if e["provision"] == "deployed"]
+
+    # S02
+    inventoried = [s for e in deployed for s in e["compose_services"]]
+    check("S02", len(inventoried) == len(set(inventoried)), "a service is inventoried twice")
+    check(
+        "S02",
+        not set(services) - set(inventoried),
+        f"compose runs services the inventory does not list: {sorted(set(services) - set(inventoried))}",
+    )
+    check(
+        "S02",
+        not set(inventoried) - set(services),
+        f"deployed entries compose does not run: {sorted(set(inventoried) - set(services))}",
+    )
+
+    # S03
+    kinds = {e["kind"] for e in entries}
+    check(
+        "S03",
+        REQUIRED_KINDS <= kinds,
+        f"supporting kinds missing: {sorted(REQUIRED_KINDS - kinds)}",
+    )
+    owned = {
+        e["owner"]
+        for e in entries
+        if e["kind"] in ("component_service", "component_package", "model_gateway")
+    }
+    check("S03", COMPONENTS <= owned, f"components missing: {sorted(COMPONENTS - owned)}")
+    processes = {e["id"] for e in entries if e["kind"] == "factory_process"}
+    check(
+        "S03",
+        {"factory-api", "factory-web", "training-worker", "evaluation-worker"} <= processes,
+        "a Factory process is missing",
+    )
+    check(
+        "S03",
+        len(entries) > len(COMPONENTS),
+        "the inventory is no larger than the seven components",
+    )
+
+    # S04
+    if inv["placement_profile"] == "INTERNAL_COMPACT":
+        check(
+            "S04",
+            inv["host_count"] == 1,
+            "INTERNAL_COMPACT is one host, not one server per component",
+        )
+    for name, svc in services.items():
+        placed = (svc.get("deploy") or {}).get("placement")
+        check("S04", not placed, f"{name} pins a placement")
+
+    # S05
+    for e in entries:
+        if e["kind"] in ("search_engine", "job_queue"):
+            check(
+                "S05", e["owner"] in COMPONENTS, f"{e['id']} must serve its owning component only"
+            )
+
+    # S06
+    dockerfiles = {k.split(":", 1)[1]: v for k, v in t.items() if k.startswith("dockerfile:")}
+    for name, svc in services.items():
+        build = svc.get("build")
+        if build is not None:
+            context = build if isinstance(build, str) else build.get("context", "")
+            df = dockerfiles.get(Path(str(context)).name)
+            check("S06", df is not None, f"{name}: no Dockerfile for its build context")
+            if df is not None:
+                bases = re.findall(r"^FROM\s+(\S+)", df, re.M)
+                check(
+                    "S06",
+                    bases and all(DIGEST.match(b) for b in bases),
+                    f"{name}: a base image is not pinned by digest",
+                )
+            check(
+                "S06",
+                "image" not in svc,
+                f"{name}: a built service must not also name a tagged image",
+            )
+        else:
+            check(
+                "S06",
+                isinstance(svc.get("image"), str) and DIGEST.match(svc["image"]),
+                f"{name}: image not pinned by digest",
+            )
+    for e in deployed:
+        for s in e["compose_services"]:
+            svc = services.get(s) or {}
+            if e["image"].startswith("build:"):
+                ctx = svc.get("build")
+                ctx = ctx if isinstance(ctx, str) else (ctx or {}).get("context", "")
+                check(
+                    "S06",
+                    ctx and e["image"].endswith(Path(str(ctx)).name),
+                    f"{e['id']}: inventory build path differs from compose",
+                )
+            else:
+                check(
+                    "S06",
+                    svc.get("image") == e["image"],
+                    f"{e['id']}: inventory image differs from compose",
+                )
+
+    # S07
+    for name, spec in (compose.get("secrets") or {}).items():
+        check(
+            "S07",
+            set(spec) == {"environment"},
+            f"secret {name} must come from the operator's environment only",
+        )
+    for name, svc in services.items():
+        env = svc.get("environment") or {}
+        items = env.items() if isinstance(env, dict) else (x.split("=", 1) + [""] for x in env)
+        for key, value in items:
+            if SECRET_NAME.search(str(key)) and not str(key).endswith("_FILE"):
+                check("S07", False, f"{name}: {key} is set in the compose file")
+            if isinstance(value, str) and re.search(r"://[^/\s:@]+:[^@\s/]+@", value):
+                check("S07", False, f"{name}: {key} embeds a credential in a URL")
+
+    # S08
+    for name, net in (compose.get("networks") or {}).items():
+        check("S08", (net or {}).get("internal") is True, f"network {name} is not internal")
+    for name, svc in services.items():
+        check("S08", not svc.get("ports"), f"{name} publishes a port")
+        check(
+            "S08",
+            svc.get("network_mode") in (None, "none"),
+            f"{name} uses network_mode {svc.get('network_mode')}",
+        )
+
+    # S09
+    roles = init_roles(t["init"])
+    dbs = init_databases(t["init"])
+    rules = hba_rules(t["hba"])
+    check("S09", all(r[-1] != "trust" for r in rules), "pg_hba trusts a client")
+    check(
+        "S09",
+        bool(rules)
+        and rules[-2:]
+        == [["host", "all", "all", "all", "reject"], ["local", "all", "all", "reject"]],
+        "pg_hba does not end in reject",
+    )
+    host_rules = [(r[1], r[2]) for r in rules if r[0] == "host" and r[-1] == "scram-sha-256"]
+    check(
+        "S09",
+        all(r[-1] in ("scram-sha-256", "reject", "peer") for r in rules),
+        "pg_hba uses a method other than scram-sha-256, peer or reject",
+    )
+    check(
+        "S09",
+        [r for r in rules if r[0] == "local" and r[-1] == "peer"]
+        == [["local", "all", "postgres", "peer"]],
+        "only the superuser may use the local socket",
+    )
+    check(
+        "S09",
+        'REVOKE ALL ON DATABASE :"db" FROM PUBLIC;' in t["init"],
+        "databases are not REVOKEd from PUBLIC",
+    )
+    check(
+        "S09",
+        all(
+            f" {flag}" in t["init"]
+            for flag in ("NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOINHERIT", "NOBYPASSRLS")
+        ),
+        "a role attribute is missing",
+    )
+    seen_roles: set[str] = set()
+    seen_dbs: set[str] = set()
+    for e in entries:
+        db = e.get("database")
+        if not db:
+            continue
+        own_roles, own_dbs = set(db["roles"]), set(db["databases"])
+        check("S09", not own_roles & seen_roles, f"{e['id']} shares a role with another entry")
+        check("S09", not own_dbs & seen_dbs, f"{e['id']} shares a database with another entry")
+        seen_roles |= own_roles
+        seen_dbs |= own_dbs
+        for role, limit in db["roles"].items():
+            check(
+                "S09",
+                roles.get(role) == limit,
+                f"{e['id']}: role {role} limit {limit} differs from the init script ({roles.get(role)})",
+            )
+        for d in own_dbs:
+            check(
+                "S09",
+                dbs.get(d, set()) <= own_roles and d in dbs,
+                f"{e['id']}: database {d} is not owned by its own roles in the init script",
+            )
+            allowed = {u for (dd, u) in host_rules if dd == d}
+            check(
+                "S09",
+                allowed and allowed <= own_roles,
+                f"{e['id']}: pg_hba lets {sorted(allowed - own_roles)} into {d}",
+            )
+    check(
+        "S09",
+        set(roles) == seen_roles,
+        f"roles in the init script without an inventory owner: {sorted(set(roles) ^ seen_roles)}",
+    )
+    check(
+        "S09",
+        set(dbs) == seen_dbs,
+        f"databases in the init script without an inventory owner: {sorted(set(dbs) ^ seen_dbs)}",
+    )
+    check(
+        "S09", {d for (d, _u) in host_rules} <= seen_dbs, "pg_hba admits a database no entry owns"
+    )
+
+    # S10
+    images = " ".join(str((s or {}).get("image", "")) for s in services.values())
+    check(
+        "S10",
+        "auto-setup" not in images and "autosetup" not in t["compose"],
+        "the development-only Temporal auto-setup is used",
+    )
+    check(
+        "S10",
+        not re.search(r"(^|\s|\")-dev(\s|\"|$)|dev_root|-dev-", t["compose"] + t["openbao"]),
+        "OpenBao dev mode",
+    )
+    os_env = (services.get("opensearch") or {}).get("environment") or {}
+    check(
+        "S10",
+        "DISABLE_SECURITY_PLUGIN" not in json.dumps(os_env)
+        and str(os_env.get("DISABLE_INSTALL_DEMO_CONFIG")) == "true",
+        "OpenSearch security disabled or demo configuration installed",
+    )
+    check(
+        "S10",
+        "plugins.security.ssl.http.enabled: true" in t["opensearch"]
+        and "anonymous_auth_enabled: false" in t["opensearch"],
+        "OpenSearch HTTP TLS or anonymous access",
+    )
+    check("S10", "user default off" in t["redis"], "Redis default user is on")
+    check(
+        "S10",
+        "-ip=127.0.0.1 -ip.bind=127.0.0.1" in t["seaweedfs"]
+        and "-s3.ip.bind=0.0.0.0" in t["seaweedfs"],
+        "SeaweedFS master, volume or filer listens beyond loopback",
+    )
+    check(
+        "S10",
+        "for part in master volume filer s3 client" in t["seaweedfs"]
+        and 'allowed_commonNames = "sovra-seaweedfs"' in t["seaweedfs"]
+        and "cd /tmp" in t["seaweedfs"],
+        "SeaweedFS gRPC does not require the deployment's client certificate",
+    )
+    owners = sorted(
+        (svc.get("command") or [""])[0]
+        for n, svc in services.items()
+        if n.startswith("seaweedfs") and svc.get("command")
+    )
+    check(
+        "S10",
+        owners == sorted(set(owners)) and set(owners) == {"mlflow", "factory"},
+        f"each storage owner needs its own SeaweedFS instance: {owners}",
+    )
+    acl = re.findall(r"^user argilla .*$", t["redis"], re.M)
+    check(
+        "S10",
+        acl
+        == [
+            "user argilla on >${pw} ~* &* +@all -@admin -@dangerous +client|list +client|setname +client|getname +client|id +info"
+        ],
+        f"Redis argilla ACL is not exactly the reviewed one: {acl}",
+    )
+    role = re.search(r"^sovra_argilla:\n(.*?)^YML$", t["opensearch"], re.M | re.S)
+    check(
+        "S10",
+        role is not None
+        and role.group(1)
+        == '  reserved: true\n  cluster_permissions: [cluster_monitor, cluster_composite_ops, "indices:data/read/scroll*"]\n  index_permissions:\n    - index_patterns: ["rg.*"]\n      allowed_actions: [indices_all]\n',
+        "OpenSearch sovra_argilla role is not exactly the reviewed one",
+    )
+    check(
+        "S10",
+        "--app-name basic-auth" in t["mlflow"]
+        and "default_permission = NO_PERMISSIONS" in t["mlflow"],
+        "MLflow authentication off",
+    )
+    check(
+        "S10",
+        "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true" in t["temporal"],
+        "Temporal frontend does not require a client certificate",
+    )
+    check(
+        "S10",
+        not any(
+            "litellm" in n or "litellm" in str((s or {}).get("image", ""))
+            for n, s in services.items()
+        ),
+        "a LiteLLM service is deployed",
+    )
+
+    # S12 (Control-plane ruling d): every network service states whether its link is TLS; a
+    # plaintext link is accepted in INTERNAL_COMPACT only on internal networks with no published port.
+    for e in deployed:
+        if e["auth"]["method"] == "not_a_network_service":
+            continue
+        check("S12", "tls" in e["auth"], f"{e['id']}: auth.tls is not stated")
+        if e["auth"].get("tls") is False:
+            check(
+                "S12",
+                inv["placement_profile"] == "INTERNAL_COMPACT",
+                f"{e['id']}: a plaintext link outside INTERNAL_COMPACT",
+            )
+            nets = compose.get("networks") or {}
+            for svc_name in e["compose_services"]:
+                svc = services.get(svc_name) or {}
+                svc_nets = svc.get("networks") or []
+                check(
+                    "S12",
+                    bool(svc_nets)
+                    and all((nets.get(n) or {}).get("internal") is True for n in svc_nets)
+                    and not svc.get("ports"),
+                    f"{e['id']}: plaintext service {svc_name} on a non-internal network or published",
+                )
+
+    # S13 (Control-plane ruling a): the inventory says whether the Factory can reach MLflow, and
+    # that equals what the Factory's MLflow client supports (the server takes HTTP Basic only).
+    client_basic = bool(re.search(r"[\"']Basic ", t["mlflow_client"]))
+    for e in entries:
+        if e["id"] == "mlflow" and e["provision"] == "deployed":
+            check(
+                "S13",
+                e.get("factory_reachable") is client_basic,
+                f"mlflow: factory_reachable must be {client_basic} (the client {'sends' if client_basic else 'does not send'} HTTP Basic)",
+            )
+
+    # S11
+    for e in entries:
+        if e["provision"] == "provided":
+            check(
+                "S11", bool(e.get("declared_by")), f"{e['id']} is provided but nothing declares it"
+            )
+            if e["kind"] in ("model_gateway", "identity_provider"):
+                for s in e["declared_by"]:
+                    check("S11", code_reads(s), f"{e['id']}: {s} is not read by the Factory code")
+    return errors
+
+
+# -- faults --------------------------------------------------------------------------------------
+
+
+def _sub(key: str, old: str, new: str, count: int = 1) -> Callable[[Texts], Texts]:
+    def apply(t: Texts) -> Texts:
+        if old not in t[key]:
+            raise AssertionError(f"fault anchor not found in {key}: {old!r}")
+        return {**t, key: t[key].replace(old, new, count)}
+
+    return apply
+
+
+def _re(key: str, pattern: str, new: str) -> Callable[[Texts], Texts]:
+    def apply(t: Texts) -> Texts:
+        out, n = re.subn(pattern, new, t[key], count=1, flags=re.M | re.S)
+        if not n:
+            raise AssertionError(f"fault pattern not found in {key}: {pattern!r}")
+        return {**t, key: out}
+
+    return apply
+
+
+EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [data]\n"
+
+FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
+    (
+        "inventory loses a required field",
+        _sub("inventory", "    license: BSD-3-Clause\n", ""),
+        "S01",
+    ),
+    (
+        "a compose service the inventory does not list",
+        _sub("compose", "\nnetworks:", EXTRA_SERVICE + "\nnetworks:"),
+        "S02",
+    ),
+    (
+        "a deployed entry compose does not run",
+        _sub("inventory", "compose_services: [redis]", "compose_services: [redis, redis-replica]"),
+        "S02",
+    ),
+    (
+        "a seven-container inventory (supporting dependencies dropped)",
+        _re("inventory", r"  # -- Supporting dependencies.*", ""),
+        "S03",
+    ),
+    (
+        "the search engine dropped from the inventory",
+        _re(
+            "inventory",
+            r"  - id: opensearch\n    kind: search_engine.*?(?=  - id: opensearch-tls-volume)",
+            "",
+        ),
+        "S02",
+    ),
+    (
+        "seven servers for seven components",
+        _sub("inventory", "host_count: 1", "host_count: 7"),
+        "S04",
+    ),
+    (
+        "a service pinned to its own node",
+        _sub(
+            "compose",
+            "  redis:\n    image:",
+            "  redis:\n    deploy: {placement: {constraints: [node.labels.redis==true]}}\n    image:",
+        ),
+        "S04",
+    ),
+    (
+        "the job queue serving the Factory",
+        _sub(
+            "inventory",
+            "kind: job_queue\n    owner: argilla",
+            "kind: job_queue\n    owner: factory",
+        ),
+        "S05",
+    ),
+    (
+        "an image by tag",
+        _sub(
+            "compose",
+            "redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38",
+            "redis:7.2.13-alpine",
+        ),
+        "S06",
+    ),
+    (
+        "a built image from a tag",
+        _sub(
+            "dockerfile:mlflow",
+            "FROM python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72",
+            "FROM python:3.11-slim",
+        ),
+        "S06",
+    ),
+    (
+        "inventory image differs from compose",
+        _sub(
+            "inventory",
+            "image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9",
+            "image: temporalio/server@sha256:" + "0" * 64,
+        ),
+        "S06",
+    ),
+    (
+        "a literal password in compose",
+        _sub(
+            "compose",
+            "      POSTGRES_PASSWORD_FILE: /run/secrets/sovra_db_superuser",
+            "      POSTGRES_PASSWORD_FILE: /run/secrets/sovra_db_superuser\n      POSTGRES_PASSWORD: example-literal",
+        ),
+        "S07",
+    ),
+    (
+        "a secret read from a repository file",
+        _sub(
+            "compose",
+            "sovra_db_mlflow: {environment: SOVRA_DB_MLFLOW_PASSWORD}",
+            "sovra_db_mlflow: {file: ./mlflow.pw}",
+        ),
+        "S07",
+    ),
+    (
+        "a credential embedded in a URL",
+        _sub(
+            "compose",
+            '      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"',
+            '      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"\n      UPSTREAM: "https://user:pw@search.example"',
+        ),
+        "S07",
+    ),
+    (
+        "a published port",
+        _sub("compose", "  redis:\n    image:", '  redis:\n    ports: ["6379:6379"]\n    image:'),
+        "S08",
+    ),
+    (
+        "a network with a route out",
+        _sub("compose", "  review: {internal: true}", "  review: {}"),
+        "S08",
+    ),
+    (
+        "host networking",
+        _sub(
+            "compose",
+            '    network_mode: none\n    restart: "no"\n\n  temporal-schema:',
+            '    network_mode: host\n    restart: "no"\n\n  temporal-schema:',
+        ),
+        "S08",
+    ),
+    (
+        "pg_hba trusts a client",
+        _sub(
+            "hba",
+            "host    argilla              argilla           all       scram-sha-256",
+            "host    argilla              argilla           all       trust",
+        ),
+        "S09",
+    ),
+    (
+        "pg_hba lets one component into another's database",
+        _sub(
+            "hba",
+            "host    argilla              argilla           all       scram-sha-256",
+            "host    argilla              argilla           all       scram-sha-256\nhost    argilla              mlflow            all       scram-sha-256",
+        ),
+        "S09",
+    ),
+    (
+        "pg_hba without the final reject",
+        _sub("hba", "host    all                  all               all       reject\n", ""),
+        "S09",
+    ),
+    (
+        "databases left open to PUBLIC",
+        _sub("init", 'REVOKE ALL ON DATABASE :"db" FROM PUBLIC;\n', ""),
+        "S09",
+    ),
+    ("a role that may create databases", _sub("init", "NOCREATEDB ", ""), "S09"),
+    (
+        "two components on one role",
+        _sub("init", "database argilla argilla", "database argilla mlflow"),
+        "S09",
+    ),
+    (
+        "a connection limit that differs from the inventory",
+        _sub("init", "role argilla sovra_db_argilla 20", "role argilla sovra_db_argilla 200"),
+        "S09",
+    ),
+    (
+        "a database nobody owns",
+        _sub(
+            "init",
+            "database argilla argilla\n",
+            "database argilla argilla\ndatabase scratch argilla\n",
+        ),
+        "S09",
+    ),
+    (
+        "Temporal auto-setup",
+        _sub(
+            "compose",
+            "image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9",
+            "image: temporalio/auto-setup@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9",
+        ),
+        "S10",
+    ),
+    (
+        "OpenBao dev mode",
+        _sub("openbao", "ui           = false", "ui           = false\n# started with -dev"),
+        "S10",
+    ),
+    (
+        "OpenSearch security plugin off",
+        _sub(
+            "compose",
+            '      DISABLE_INSTALL_DEMO_CONFIG: "true"',
+            '      DISABLE_INSTALL_DEMO_CONFIG: "true"\n      DISABLE_SECURITY_PLUGIN: "true"',
+        ),
+        "S10",
+    ),
+    (
+        "OpenSearch anonymous access",
+        _sub("opensearch", "anonymous_auth_enabled: false", "anonymous_auth_enabled: true"),
+        "S10",
+    ),
+    (
+        "Redis default user on",
+        _sub("redis", "user default off", "user default on nopass ~* +@all"),
+        "S10",
+    ),
+    ("MLflow without authentication", _sub("mlflow", "\t--app-name basic-auth \\\n", ""), "S10"),
+    (
+        "Temporal without client certificates",
+        _sub(
+            "temporal",
+            "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true",
+            "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=false",
+        ),
+        "S10",
+    ),
+    (
+        "a LiteLLM service deployed",
+        _sub(
+            "compose",
+            "\nnetworks:",
+            "\n  litellm:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [control]\n\nnetworks:",
+        ),
+        "S10",
+    ),
+    (
+        "a network service that does not state TLS",
+        _sub(
+            "inventory",
+            "auth: {method: acl_password, principals: [argilla], tls: false}",
+            "auth: {method: acl_password, principals: [argilla]}",
+        ),
+        "S12",
+    ),
+    (
+        "a plaintext service on a network with a route out",
+        _sub("compose", "  review: {internal: true}", "  review: {}"),
+        "S12",
+    ),
+    (
+        "MLflow claimed reachable by the Factory",
+        _sub("inventory", "    factory_reachable: false\n", "    factory_reachable: true\n"),
+        "S13",
+    ),
+    (
+        "the Factory client gains HTTP Basic but the inventory still says unreachable",
+        _sub(
+            "mlflow_client",
+            'headers["Authorization"] = f"Bearer {self._token}"',
+            'headers["Authorization"] = f"Basic {self._token}"',
+        ),
+        "S13",
+    ),
+    (
+        "Redis argilla ACL without -@dangerous",
+        _sub("redis", " -@admin -@dangerous +client", " -@admin +client"),
+        "S10",
+    ),
+    (
+        "OpenSearch argilla role with cluster_all",
+        _sub(
+            "opensearch",
+            "cluster_permissions: [cluster_monitor, cluster_composite_ops,",
+            "cluster_permissions: [cluster_all, cluster_monitor, cluster_composite_ops,",
+        ),
+        "S10",
+    ),
+    (
+        "OpenSearch argilla role on every index",
+        _sub("opensearch", '- index_patterns: ["rg.*"]', '- index_patterns: ["*"]'),
+        "S10",
+    ),
+    (
+        "SeaweedFS master bound to every interface",
+        _sub("seaweedfs", "-ip=127.0.0.1 -ip.bind=127.0.0.1", "-ip=0.0.0.0 -ip.bind=0.0.0.0"),
+        "S10",
+    ),
+    (
+        "two storage owners on one SeaweedFS instance",
+        _sub("compose", '    command: ["factory"]', '    command: ["mlflow"]'),
+        "S10",
+    ),
+    (
+        "SeaweedFS gRPC without client certificates",
+        _sub("seaweedfs", 'allowed_commonNames = "sovra-seaweedfs"', 'allowed_commonNames = ""'),
+        "S10",
+    ),
+    (
+        "a provided dependency nobody declares",
+        _sub(
+            "inventory", "    declared_by: [SOVRA_INTERNAL_NTP_SERVERS]\n", "    declared_by: []\n"
+        ),
+        "S11",
+    ),
+    (
+        "a gateway setting the code never reads",
+        _sub(
+            "inventory",
+            "declared_by: [SOVRA_LITELLM_GATEWAY_URL, SOVRA_LITELLM_API_KEY_SECRET_REF]",
+            "declared_by: [SOVRA_LITELLM_GATEWAY_URL, SOVRA_LITELLM_CONTROL_PLANE_URL]",
+        ),
+        "S11",
+    ),
+]
+
+
+def run_static() -> int:
+    texts = read_sources()
+    errors = check_static(texts)
+    if errors:
+        print("FAIL static checks:")
+        for e in errors:
+            print(f"  {e}")
+        return 1
+    inv = yaml.safe_load(texts["inventory"])
+    deferred = [e["id"] for e in inv["entries"] if e["provision"] == "deferred"]
+    print(
+        f"ok   static: {len(inv['entries'])} inventory entries match compose; deferred (not deployed): {', '.join(deferred)}"
+    )
+    missed = 0
+    for name, mutate, tag in FAULTS:
+        try:
+            got = check_static(mutate(texts))
+        except AssertionError as exc:
+            print(f"FAIL fault '{name}': {exc}")
+            missed += 1
+            continue
+        hit = any(g.startswith(f"{tag}:") for g in got)
+        print(
+            f"ok   fault '{name}' -> RED ({tag})"
+            if hit
+            else f"FAIL fault '{name}' not detected; got {got[:2]}"
+        )
+        missed += 0 if hit else 1
+    if check_static(texts):
+        print("FAIL clean sources no longer pass after the faults")
+        return 1
+    if missed:
+        print(f"FTF-R008 placement static: {missed} fault(s) not detected")
+        return 1
+    print(f"ok   static: {len(FAULTS)} faults RED")
+    return 0
+
+
+# -- live ----------------------------------------------------------------------------------------
+
+PROJECT = "sovra-internal"
+PY = "python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72"
+PG = "postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571"
+REDIS = "redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38"
+OPENSEARCH = "opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4"
+ADMIN_TOOLS = (
+    "temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820"
+)
+SECRET_VARS = sorted(
+    set(re.findall(r"environment: (SOVRA_[A-Z0-9_]+)\}", COMPOSE.read_text(encoding="utf-8")))
+)
+_live_failures: list[str] = []
+
+
+def live_check(tag: str, label: str, ok: object, detail: object = "") -> None:
+    print(
+        f"[{'PASS' if ok else 'FAIL'}] {tag}: {label}" + ("" if ok else f" -- {detail}"), flush=True
+    )
+    if not ok:
+        _live_failures.append(f"{tag}: {label}")
+
+
+def sh(
+    args: list[str], env: dict[str, str] | None = None, timeout: int = 900, inp: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args, capture_output=True, text=True, env=env, timeout=timeout, input=inp, check=False
+    )
+
+
+def compose(
+    env: dict[str, str], *args: str, timeout: int = 1800
+) -> subprocess.CompletedProcess[str]:
+    return sh(
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *args], env=env, timeout=timeout
+    )
+
+
+def run_in(
+    network: str,
+    image: str,
+    env: dict[str, str],
+    script: list[str],
+    volumes: tuple[str, ...] = (),
+    user: str | None = None,
+    entrypoint: str | None = None,
+) -> str:
+    args = ["docker", "run", "--rm", "--network", f"{PROJECT}_{network}"]
+    for k, v in env.items():
+        args += ["-e", f"{k}={v}"]
+    for vol in volumes:
+        args += ["-v", vol]
+    if user:
+        args += ["--user", user]
+    if entrypoint is not None:
+        args += ["--entrypoint", entrypoint]
+    out = sh([*args, image, *script], timeout=300)
+    return (out.stdout + out.stderr).strip()
+
+
+def live(secrets_env: dict[str, str]) -> None:
+    env = {**os.environ, **secrets_env}
+
+    # P01 Postgres
+    pg = {
+        "MLFLOW_PW": secrets_env["SOVRA_DB_MLFLOW_PASSWORD"],
+        "SU_PW": secrets_env["SOVRA_DB_SUPERUSER_PASSWORD"],
+    }
+    out = run_in(
+        "data",
+        PG,
+        pg,
+        [
+            "sh",
+            "-c",
+            # The password travels in PGPASSWORD, never in a connection URL.
+            'q(){ PGPASSWORD="$3" psql -h postgres -p 5432 -U "$1" -d "$2" -w -Atc "select current_user" 2>&1 | tail -n 1; }; '
+            'echo "own=$(q mlflow mlflow "$MLFLOW_PW")"; '
+            'echo "other=$(q mlflow argilla "$MLFLOW_PW")"; '
+            'echo "wrong=$(q mlflow mlflow wrong)"; '
+            'echo "nopw=$(q mlflow mlflow "")"; '
+            'echo "super=$(q postgres postgres "$SU_PW")"',
+        ],
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P01",
+        "Postgres: a component role opens its own database",
+        lines.get("own") == "mlflow",
+        out,
+    )
+    live_check(
+        "P01",
+        "Postgres: another component's database is refused",
+        "rejects connection" in lines.get("other", ""),
+        lines.get("other"),
+    )
+    live_check(
+        "P01",
+        "Postgres: a wrong password is refused",
+        "password authentication failed" in lines.get("wrong", ""),
+        lines.get("wrong"),
+    )
+    live_check(
+        "P01",
+        "Postgres: a missing password is refused",
+        "no password supplied" in lines.get("nopw", ""),
+        lines.get("nopw"),
+    )
+    live_check(
+        "P01",
+        "Postgres: the superuser cannot log in over TCP",
+        "rejects connection" in lines.get("super", ""),
+        lines.get("super"),
+    )
+    limit = run_in(
+        "data",
+        f"{PROJECT}-mlflow",
+        {"PW": secrets_env["SOVRA_DB_FACTORY_APP_PASSWORD"]},
+        [
+            "-c",
+            """
+import os, psycopg2
+cons = []
+try:
+    for _ in range(41):
+        cons.append(psycopg2.connect(host='postgres', dbname='factory', user='factory_app', password=os.environ['PW']))
+    print('opened', len(cons))
+except Exception as e:
+    print('refused-at', len(cons), str(e).strip().splitlines()[0])
+""",
+        ],
+        entrypoint="python3",
+    )
+    live_check(
+        "P01",
+        "Postgres: the role's connection limit (40) refuses the 41st connection",
+        "refused-at 40" in limit and "too many connections for role" in limit,
+        limit,
+    )
+
+    # P02 SeaweedFS: one instance per owner (boto3 is in the MLflow image)
+    s3 = {
+        k: secrets_env[k]
+        for k in (
+            "SOVRA_S3_MLFLOW_ACCESS_KEY",
+            "SOVRA_S3_MLFLOW_SECRET_KEY",
+            "SOVRA_S3_FACTORY_ACCESS_KEY",
+            "SOVRA_S3_FACTORY_SECRET_KEY",
+        )
+    }
+    out = run_in(
+        "data",
+        f"{PROJECT}-mlflow",
+        s3,
+        [
+            "-c",
+            """
+import os, socket, ssl, concurrent.futures, boto3, botocore, urllib.request, urllib.error
+def c(host, k, s): return boto3.client('s3', endpoint_url='http://%s:8333' % host, region_name='us-east-1', aws_access_key_id=k, aws_secret_access_key=s)
+def t(f):
+    try:
+        f(); return 'ok'
+    except botocore.exceptions.ClientError as e:
+        return e.response['Error']['Code']
+for host in ('seaweedfs-mlflow', 'seaweedfs-factory'):
+    try:
+        urllib.request.urlopen('http://%s:8333/' % host, timeout=5); print('unsigned_%s=ok' % host)
+    except urllib.error.HTTPError as e:
+        print('unsigned_%s=%d' % (host, e.code))
+    ip = socket.gethostbyname(host)
+    def is_open(port):
+        s_ = socket.socket(); s_.settimeout(1)
+        try:
+            return s_.connect_ex((ip, port)) == 0
+        finally:
+            s_.close()
+    with concurrent.futures.ThreadPoolExecutor(256) as pool:
+        open_ports = sorted(p for p, ok in zip(range(1, 65536), pool.map(is_open, range(1, 65536))) if ok)
+    print('open_%s=%s' % (host, ','.join(map(str, open_ports))))
+    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE; ctx.set_alpn_protocols(['h2'])
+    try:
+        t_ = ctx.wrap_socket(socket.create_connection((ip, 18333), timeout=5)); t_.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+        print('grpc_nocert_%s=answered %d' % (host, len(t_.recv(64))))
+    except Exception as e:
+        print('grpc_nocert_%s=%s' % (host, 'certificate required' if 'CERTIFICATE_REQUIRED' in str(e) else type(e).__name__))
+    try:
+        p_ = socket.create_connection((ip, 18333), timeout=5); p_.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+        print('grpc_plain_%s=answered %d' % (host, len(p_.recv(64))))
+    except Exception as e:
+        print('grpc_plain_%s=%s' % (host, type(e).__name__))
+MK, MS = os.environ['SOVRA_S3_MLFLOW_ACCESS_KEY'], os.environ['SOVRA_S3_MLFLOW_SECRET_KEY']
+FK, FS = os.environ['SOVRA_S3_FACTORY_ACCESS_KEY'], os.environ['SOVRA_S3_FACTORY_SECRET_KEY']
+m = c('seaweedfs-mlflow', MK, MS); f = c('seaweedfs-factory', FK, FS)
+print('own=' + t(lambda: m.put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'mlflowdata')))
+print('wrong=' + t(lambda: c('seaweedfs-mlflow', MK, 'wrong').put_object(Bucket='mlflow-artifacts', Key='probe', Body=b'x')))
+print('factory_own=' + t(lambda: f.create_bucket(Bucket='sovra-probe')))
+print('factory_put=' + t(lambda: f.put_object(Bucket='sovra-probe', Key='probe', Body=b'factorydata')))
+print('factory_other_bucket=' + t(lambda: f.create_bucket(Bucket='other-probe')))
+print('mlflow_other_bucket=' + t(lambda: m.create_bucket(Bucket='sovra-other')))
+print('factory_key_on_mlflow_store=' + t(lambda: c('seaweedfs-mlflow', FK, FS).get_object(Bucket='mlflow-artifacts', Key='probe')))
+print('mlflow_key_on_factory_store=' + t(lambda: c('seaweedfs-factory', MK, MS).get_object(Bucket='sovra-probe', Key='probe')))
+print('copy_from_mlflow=' + t(lambda: f.copy_object(Bucket='sovra-probe', Key='stolen', CopySource={'Bucket': 'mlflow-artifacts', 'Key': 'probe'})))
+up = f.create_multipart_upload(Bucket='sovra-probe', Key='stolen-part')
+print('upload_part_copy_from_mlflow=' + t(lambda: f.upload_part_copy(Bucket='sovra-probe', Key='stolen-part', UploadId=up['UploadId'], PartNumber=1, CopySource={'Bucket': 'mlflow-artifacts', 'Key': 'probe'})))
+print('stolen_absent=' + t(lambda: f.head_object(Bucket='sovra-probe', Key='stolen')))
+""",
+        ],
+        entrypoint="python3",
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P02",
+        "SeaweedFS: unsigned requests are refused on both instances",
+        (lines.get("unsigned_seaweedfs-mlflow"), lines.get("unsigned_seaweedfs-factory"))
+        == ("403", "403"),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: of all 65535 ports only the S3 gateway (8333) and its gRPC (18333) are reachable",
+        all(
+            lines.get(f"open_{h}") == "8333,18333"
+            for h in ("seaweedfs-mlflow", "seaweedfs-factory")
+        ),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: the S3 gRPC service refuses a client without the deployment's certificate, and plaintext",
+        all(
+            lines.get(f"grpc_nocert_{h}") == "certificate required"
+            and lines.get(f"grpc_plain_{h}") in ("answered 0", "ConnectionResetError")
+            for h in ("seaweedfs-mlflow", "seaweedfs-factory")
+        ),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: a wrong secret is refused",
+        lines.get("wrong") == "SignatureDoesNotMatch",
+        lines.get("wrong"),
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: each identity writes its own buckets",
+        (lines.get("own"), lines.get("factory_own"), lines.get("factory_put"))
+        == ("ok", "ok", "ok"),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: no identity creates a bucket outside its own",
+        (lines.get("factory_other_bucket"), lines.get("mlflow_other_bucket"))
+        == ("AccessDenied", "AccessDenied"),
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: an identity's key is refused on the other owner's instance",
+        lines.get("factory_key_on_mlflow_store") == "InvalidAccessKeyId"
+        and lines.get("mlflow_key_on_factory_store") == "InvalidAccessKeyId",
+        out,
+    )
+    live_check(
+        "P02",
+        "SeaweedFS: CopyObject and UploadPartCopy cannot read the other owner's objects",
+        lines.get("copy_from_mlflow") not in ("ok", None)
+        and lines.get("upload_part_copy_from_mlflow") not in ("ok", None)
+        and lines.get("stolen_absent") in ("404", "NoSuchKey"),
+        out,
+    )
+
+    # P03 OpenBao
+    res = compose(
+        env,
+        "exec",
+        "-T",
+        "openbao",
+        "sh",
+        "-c",
+        """
+export BAO_ADDR=http://127.0.0.1:8200
+bao status -format=json | python3 -c "import sys,json;d=json.load(sys.stdin);print('initialized=%s' % d['initialized']);print('sealed=%s' % d['sealed'])"
+bao operator init -key-shares=1 -key-threshold=1 -format=json > /tmp/init.json
+K=$(python3 -c "import json;print(json.load(open('/tmp/init.json'))['unseal_keys_b64'][0])")
+T=$(python3 -c "import json;print(json.load(open('/tmp/init.json'))['root_token'])")
+: > /tmp/init.json
+bao operator unseal "$K" >/dev/null
+sleep 3
+BAO_TOKEN=$T bao secrets enable -path=secret kv-v2 >/dev/null
+BAO_TOKEN=$T bao kv put secret/probe v=1 >/dev/null
+python3 - "$T" <<'EOF'
+import sys, urllib.request, urllib.error
+def g(tok=None):
+    r = urllib.request.Request("http://127.0.0.1:8200/v1/secret/data/probe")
+    if tok:
+        r.add_header("X-Vault-Token", tok)
+    try:
+        return urllib.request.urlopen(r, timeout=5).status
+    except urllib.error.HTTPError as e:
+        return e.code
+print("none=%s" % g()); print("wrong=%s" % g("s.wrong")); print("root=%s" % g(sys.argv[1]))
+EOF
+""",
+    )
+    text = res.stdout + res.stderr
+    lines = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    live_check(
+        "P03",
+        "OpenBao: starts uninitialized and sealed (no dev mode)",
+        lines.get("initialized") == "False" and lines.get("sealed") == "True",
+        text[-300:],
+    )
+    live_check(
+        "P03",
+        "OpenBao: no token and a wrong token are refused once unsealed",
+        lines.get("none") == "403" and lines.get("wrong") == "403" and lines.get("root") == "200",
+        text[-300:],
+    )
+
+    # P04 MLflow
+    out = run_in(
+        "control",
+        PY,
+        {"P": secrets_env["SOVRA_MLFLOW_ADMIN_PASSWORD"]},
+        [
+            "python3",
+            "-c",
+            """
+import base64, os, urllib.request, urllib.error
+def get(header=None):
+    r = urllib.request.Request('http://mlflow:5000/api/2.0/mlflow/experiments/search?max_results=1')
+    if header:
+        r.add_header('Authorization', header)
+    try:
+        return urllib.request.urlopen(r, timeout=5).status
+    except urllib.error.HTTPError as e:
+        return e.code
+b = lambda s: 'Basic ' + base64.b64encode(s.encode()).decode()
+print('none=%s' % get()); print('wrong=%s' % get(b('sovra-admin:wrong'))); print('bearer=%s' % get('Bearer ' + os.environ['P'])); print('admin=%s' % get(b('sovra-admin:' + os.environ['P'])))
+""",
+        ],
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P04",
+        "MLflow: no credential, a wrong password and a Bearer token are refused",
+        (lines.get("none"), lines.get("wrong"), lines.get("bearer")) == ("401", "401", "401"),
+        out,
+    )
+    live_check("P04", "MLflow: the admin is answered", lines.get("admin") == "200", out)
+
+    # P05 Redis
+    out = run_in(
+        "review",
+        REDIS,
+        {"PW": secrets_env["SOVRA_REDIS_ARGILLA_PASSWORD"]},
+        [
+            "sh",
+            "-c",
+            'echo "none=$(redis-cli -h redis ping 2>&1 | head -n 1)"; echo "wrong=$(redis-cli -h redis --user argilla --pass wrong --no-auth-warning ping 2>&1 | grep -v "^$" | head -n 1)"; echo "own=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning ping)"; echo "admin=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning config get dir 2>&1 | head -n 1)"; for c in "KEYS *" FLUSHALL "MIGRATE 127.0.0.1 6380 k 0 1000" "SLAVEOF 127.0.0.1 6380" "DEBUG SLEEP 0" "ACL LIST"; do echo "cmd_$(echo $c | cut -d" " -f1)=$(redis-cli -h redis --user argilla --pass "$PW" --no-auth-warning $c 2>&1 | head -n 1)"; done',
+        ],
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P05",
+        "Redis: no credential and a wrong password are refused",
+        "NOAUTH" in lines.get("none", "") and "WRONGPASS" in lines.get("wrong", ""),
+        out,
+    )
+    live_check(
+        "P05",
+        "Redis: the Argilla user is answered but cannot run admin commands",
+        lines.get("own") == "PONG" and "NOPERM" in lines.get("admin", ""),
+        out,
+    )
+    live_check(
+        "P05",
+        "Redis: KEYS, FLUSHALL, MIGRATE, SLAVEOF, DEBUG and ACL are refused to the Argilla user",
+        all(
+            "NOPERM" in lines.get(f"cmd_{c}", "")
+            for c in ("KEYS", "FLUSHALL", "MIGRATE", "SLAVEOF", "ACL")
+        )
+        # DEBUG is refused for every client by the server's own default (enable-debug-command no).
+        and (
+            "NOPERM" in lines.get("cmd_DEBUG", "")
+            or "DEBUG command not allowed" in lines.get("cmd_DEBUG", "")
+        ),
+        out,
+    )
+    # P06 OpenSearch
+    out = run_in(
+        "review",
+        OPENSEARCH,
+        {
+            "AP": secrets_env["SOVRA_OPENSEARCH_ARGILLA_PASSWORD"],
+            "SETTINGS": json.dumps({"persistent": {"cluster.routing.allocation.enable": "all"}}),
+            "SNAPSHOT": json.dumps({"type": "fs", "settings": {"location": "/tmp/x"}}),
+        },
+        [
+            "-c",
+            'C="curl -s -o /dev/null -w %{http_code} --cacert /ca/ca.pem"; echo "none=$($C https://opensearch:9200/)"; echo "wrong=$($C -u argilla:wrong https://opensearch:9200/)"; echo "plain=$(curl -s -o /dev/null -w %{http_code} http://opensearch:9200/ || true)"; echo "own=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/rg.probe)"; echo "other=$($C -u "argilla:$AP" -X PUT https://opensearch:9200/other-probe)"; echo "security=$($C -u "argilla:$AP" https://opensearch:9200/_plugins/_security/api/internalusers)"; echo "settings=$($C -u "argilla:$AP" -X PUT -H content-type:application/json -d "$SETTINGS" https://opensearch:9200/_cluster/settings)"; echo "snapshot=$($C -u "argilla:$AP" -X PUT -H content-type:application/json -d "$SNAPSHOT" https://opensearch:9200/_snapshot/probe)"; echo "allindices=$($C -u "argilla:$AP" https://opensearch:9200/_all/_search)"',
+        ],
+        volumes=(f"{PROJECT}_opensearch_ca:/ca:ro",),
+        entrypoint="sh",
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P06",
+        "OpenSearch: no credential and a wrong password are refused over TLS",
+        (lines.get("none"), lines.get("wrong")) == ("401", "401"),
+        out,
+    )
+    live_check("P06", "OpenSearch: plain HTTP is refused", lines.get("plain") in ("000", ""), out)
+    live_check(
+        "P06",
+        "OpenSearch: the Argilla user writes rg.* only, and not the security API",
+        (lines.get("own"), lines.get("other"), lines.get("security")) == ("200", "403", "403"),
+        out,
+    )
+    live_check(
+        "P06",
+        "OpenSearch: the Argilla user cannot change cluster settings, register a snapshot repository or search every index",
+        (lines.get("settings"), lines.get("snapshot"), lines.get("allindices"))
+        == ("403", "403", "403"),
+        out,
+    )
+    # P07 Argilla
+    out = run_in(
+        "control",
+        PY,
+        {"K": secrets_env["SOVRA_ARGILLA_OWNER_API_KEY"]},
+        [
+            "python3",
+            "-c",
+            """
+import os, urllib.request, urllib.error
+def g(k=None):
+    r = urllib.request.Request('http://argilla-server:6900/api/v1/me')
+    if k:
+        r.add_header('X-Argilla-Api-Key', k)
+    try:
+        return urllib.request.urlopen(r, timeout=5).status
+    except urllib.error.HTTPError as e:
+        return e.code
+print('none=%s' % g()); print('wrong=%s' % g('argilla.apikey.wrong')); print('owner=%s' % g(os.environ['K']))
+""",
+        ],
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P07",
+        "Argilla: no key and a wrong key are refused; the owner key is answered",
+        (lines.get("none"), lines.get("wrong"), lines.get("owner")) == ("401", "401", "200"),
+        out,
+    )
+
+    # P08 Temporal
+    out = run_in(
+        "control",
+        ADMIN_TOOLS,
+        {},
+        [
+            "sh",
+            "-c",
+            'H="temporal operator cluster health --address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.pem"; echo "cert=$($H --tls-cert-path /f/client.pem --tls-key-path /f/client.key 2>&1 | tail -n 1)"; echo "nocert=$($H 2>&1 | tail -n 1)"; echo "plain=$(temporal operator cluster health --address temporal:7233 2>&1 | tail -n 1)"',
+        ],
+        volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
+        user="65534:65534",
+        entrypoint="",
+    )
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    live_check(
+        "P08",
+        "Temporal: the Factory's client certificate is answered",
+        lines.get("cert", "").strip() == "SERVING",
+        out,
+    )
+    live_check(
+        "P08",
+        "Temporal: no client certificate and plaintext are refused",
+        "failed reaching server" in lines.get("nocert", "")
+        and "failed reaching server" in lines.get("plain", ""),
+        out,
+    )
+    out = run_in(
+        "control",
+        PY,
+        {},
+        [
+            "sh",
+            "-c",
+            """cd /tmp && openssl req -x509 -newkey rsa:2048 -nodes -keyout r.key -out r.pem -days 1 -subj /CN=rogue -addext extendedKeyUsage=clientAuth >/dev/null 2>&1 && python3 - <<'EOF'
+import socket, ssl
+ctx = ssl.create_default_context(cafile="/f/ca.pem"); ctx.load_cert_chain("r.pem", "r.key"); ctx.set_alpn_protocols(["h2"])
+try:
+    s = ctx.wrap_socket(socket.create_connection(("temporal", 7233), timeout=5), server_hostname="temporal")
+    s.sendall(b"PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n"); print("rogue=read %d" % len(s.recv(64)))
+except Exception as e:
+    print("rogue=%s %s" % (type(e).__name__, e))
+EOF""",
+        ],
+        volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
+    )
+    live_check(
+        "P08",
+        "Temporal: a client certificate from another CA is refused",
+        "UNKNOWN_CA" in out.upper() or "rogue=read 0" in out,
+        out,
+    )
+
+    # P09 no published port
+    ps = compose(env, "ps", "--format", "json")
+    published = []
+    for line in ps.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        rows = row if isinstance(row, list) else [row]
+        for r in rows:
+            published += [p for p in (r.get("Publishers") or []) if p.get("PublishedPort")]
+    live_check(
+        "P09",
+        "no container publishes a port on the host",
+        ps.returncode == 0 and not published,
+        published,
+    )
+
+
+def run_live() -> int:
+    secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
+    env = {**os.environ, **secrets_env}
+    build_args = []
+    ca = os.environ.get("SOVRA_BUILD_CA")
+    if ca:
+        build_args = ["--secret", f"id=build_ca,src={ca}"]
+    try:
+        for name in ("mlflow", "openbao"):
+            print(f"+ docker build {name}", flush=True)
+            b = sh(
+                [
+                    "docker",
+                    "build",
+                    "-q",
+                    *build_args,
+                    "-t",
+                    f"{PROJECT}-{name}",
+                    str(INTERNAL / name),
+                ],
+                env=env,
+                timeout=2400,
+            )
+            if b.returncode != 0:
+                print(b.stdout[-2000:], b.stderr[-2000:])
+                return 1
+        sh(["docker", "tag", f"{PROJECT}-mlflow", f"{PROJECT}-mlflow-bucket"])
+        print("+ docker compose up --wait", flush=True)
+        up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "900")
+        if up.returncode != 0:
+            print(up.stdout[-3000:], up.stderr[-3000:])
+            print(compose(env, "logs", "--tail", "40").stdout[-6000:])
+            return 1
+        live(secrets_env)
+    finally:
+        compose(env, "down", "-v", "--remove-orphans", timeout=600)
+    if _live_failures:
+        print(f"\nFTF-R008 placement live: {len(_live_failures)} FAILED")
+        for f in _live_failures:
+            print("  -", f)
+        return 1
+    print("\nFTF-R008 placement live: all checks passed")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    rc = run_static()
+    if rc or "--static-only" in argv:
+        return rc
+    return run_live()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
