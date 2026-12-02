@@ -1038,6 +1038,35 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and status.observation == "controller_ready"
         and status.to_dict()["status"] == "STATUS",
     )
+    row = status.deployment
+    check(
+        "happy: status dict carries the whole record and the observation",
+        status.to_dict()
+        == {
+            "provider": "local_nvidia",
+            "status": "STATUS",
+            "deployment": {
+                "id": row.id,
+                "project_id": str(PROJECT),
+                "model_version_id": row.model_version_id,
+                "deployment_key": row.deployment_key,
+                "serving_provider": "local_nvidia",
+                "serving_config_sha256": row.serving_config_sha256,
+                "weights_digest": row.weights_digest,
+                "vllm_version": "0.34.0",
+                "endpoint": row.endpoint,
+                "health_endpoint": row.health_endpoint,
+                "provider_ref": row.provider_ref,
+                "state": "ready",
+                "failure_code": None,
+            },
+            "observed_state": "ready",
+            "observation": "controller_ready",
+        }
+        and row.id == deployment_id
+        and row.model_version_id
+        and row.deployment_key,
+    )
     health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: observe_health",
