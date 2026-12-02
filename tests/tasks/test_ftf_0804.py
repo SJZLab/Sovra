@@ -4912,6 +4912,207 @@ def section_s() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# T P3b: content-free FTF-0903 events per operation
+# ------------------------------------------------------------------------------------------------
+
+
+class Timer:
+    def __init__(self, *values: float) -> None:
+        self.values = list(values)
+
+    def __call__(self) -> float:
+        return self.values.pop(0)
+
+
+def observed(k: FakeK8s, timer=None, **kw):
+    seen: list = []
+    p = bk.BYOCKubernetesProvider(
+        kubectl=k,
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        admit=kw.get("admit") or Admit(),
+        controls=Controls(),
+        events=seen.append,
+        timer=timer or Timer(*[float(i) for i in range(100)]),
+    )
+    return p, seen
+
+
+def section_t() -> None:
+    from packages.security import content_free_telemetry as cft
+
+    k = FakeK8s()
+    p, seen = observed(k, Timer(10.0, 10.25))
+    lease = p.provision_now(request())
+    span, log = seen
+    check(
+        "T1",
+        "a submit -> one span (name, ok, measured duration) and one log (info, submitted, job id)",
+        len(seen) == 2
+        and span.kind == "span"
+        and dict(span.fields)
+        == {
+            "span_id": span.fields["span_id"],
+            "name": "byoc_kubernetes_provision",
+            "duration_ms": 250.0,
+            "status": "ok",
+        }
+        and log.kind == "log"
+        and dict(log.fields)
+        == {
+            "request_id": span.fields["span_id"],
+            "job_id": lease.lease_id,
+            "level": "info",
+            "message_code": "submitted",
+        },
+    )
+    check("T2", "the span and log share one fresh request id", len(span.fields["span_id"]) == 36)
+    p, seen = observed(k)
+    r = p.get_status_now(lease.lease_id)
+    check(
+        "T3",
+        "status -> the job's real state is the message code, the job id from the request",
+        seen[1].fields["message_code"] == r.state == "pending"
+        and seen[1].fields["job_id"] == lease.lease_id
+        and seen[0].fields["name"] == "byoc_kubernetes_get_status",
+    )
+    kk = FakeK8s()
+    kk.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    p, seen = observed(kk)
+    p.provision_now(request())
+    check(
+        "T4",
+        "a refusal -> span error with the code, log warning with the code, no job id",
+        dict(seen[0].fields)["status"] == "error"
+        and seen[0].fields["error_code"] == "namespace_not_assigned_to_tenant"
+        and seen[1].fields["level"] == "warning"
+        and seen[1].fields["message_code"] == "namespace_not_assigned_to_tenant"
+        and "job_id" not in seen[1].fields,
+    )
+    p, seen = observed(FakeK8s(), adm=None)
+    p._admission = None
+    p.provision_now(request())
+    check(
+        "T5",
+        "a BLOCKED result -> log level error with the typed code",
+        seen[1].fields["level"] == "error"
+        and seen[1].fields["message_code"] == "admission_not_configured"
+        and seen[0].fields["error_code"] == "admission_not_configured",
+    )
+    p, seen = observed(FakeK8s())
+    p.get_logs_now("not-a-uuid")
+    check("T6", "a malformed lease id is never echoed as a job id", "job_id" not in seen[1].fields)
+    p, seen = observed(FakeK8s())
+    other = "33333333-3333-4333-8333-333333333334"
+    p.terminate_now(other)
+    check(
+        "T7",
+        "a well-formed id the tenant cannot see is the job id of the refused request",
+        seen[1].fields["job_id"] == other and seen[1].fields["message_code"] == "job_not_found",
+    )
+    t6 = _load_0806()
+    for tag, call, name in (
+        ("T8", lambda p: p.validate_now(), "byoc_kubernetes_validate"),
+        ("T9", lambda p: p.estimate_now(1, t6.request(device_uuid="")), "byoc_kubernetes_estimate"),
+        (
+            "T10",
+            lambda p: p.get_logs_now(lease.lease_id, limit_bytes=10),
+            "byoc_kubernetes_get_logs",
+        ),
+        ("T11", lambda p: p.terminate_now(lease.lease_id), "byoc_kubernetes_terminate"),
+        ("T12", lambda p: asyncio.run(p.get_status(lease.lease_id)), "byoc_kubernetes_get_status"),
+    ):
+        p, seen = observed(gfd_cluster() if tag == "T9" else k)
+        call(p)
+        check(
+            tag,
+            f"{name} emits exactly one span and one log",
+            [e.kind for e in seen] == ["span", "log"] and seen[0].fields["name"] == name,
+        )
+    p, seen = observed(gfd_cluster())
+    p.estimate_now(1, t6.request(device_uuid=""))
+    p.estimate_now(0, t6.request(device_uuid=""))
+    check(
+        "T14",
+        "estimate events: estimated, then cpu_estimate_unsupported as an error",
+        seen[1].fields["message_code"] == "estimated"
+        and seen[3].fields["message_code"] == "cpu_estimate_unsupported"
+        and seen[2].fields["status"] == "error",
+    )
+    kk = FakeK8s()
+    secret_ns_label = "TOPSECRET-hunter2"
+    kk.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = secret_ns_label
+    lk = FakeK8s()
+    ll = submitted(lk)
+    add_pod(lk, ll, "p", "2026-12-01T12:00:01Z")
+    lk.logs["p"] = "password=hunter2secret and more text\n"
+    every = []
+    for prov_k, call in (
+        (kk, lambda p: p.provision_now(request(holder_ref="holder-with-secret-ish-name"))),
+        (lk, lambda p: p.get_logs_now(ll.lease_id)),
+        (kk, lambda p: p.validate_now()),
+    ):
+        p, seen = observed(prov_k)
+        call(p)
+        every += seen
+    text = json.dumps([dict(e.fields) for e in every], default=str)
+    check(
+        "T15",
+        "events never carry details, log text, holder refs, namespaces or cluster labels",
+        all(
+            x not in text
+            for x in ("hunter2", "TOPSECRET", "holder-with", NS, "password", "admission policy")
+        ),
+    )
+    check(
+        "T16",
+        "every event re-validates against FTF-0903's closed schemas",
+        all(cft.emit_event(e.kind, dict(e.fields)) == e for e in every),
+    )
+    p, seen = observed(FakeK8s())
+    p.validate_now()
+    p.validate_now()
+    check(
+        "T17",
+        "each call has its own request id",
+        seen[0].fields["span_id"] != seen[2].fields["span_id"],
+    )
+    p = provider(FakeK8s())
+    check(
+        "T18",
+        "no sink -> no events and the same result",
+        p.validate_now().to_dict() == observed(FakeK8s())[0].validate_now().to_dict(),
+    )
+    p, seen = observed(FakeK8s(), Timer(5.0, 4.0))
+    p.validate_now()
+    check(
+        "T19",
+        "a clock that steps back gives duration 0, never negative",
+        seen[0].fields["duration_ms"] == 0.0,
+    )
+    rc, out, err = run_cli(["byoc-kubernetes", "validate", *scope(), *policy_args()], FakeK8s())
+    lines = [json.loads(x) for x in err.splitlines() if x.startswith("{")]
+    check(
+        "T20",
+        "CLI: the result on stdout, its two content-free events as JSON lines on stderr",
+        rc == 0
+        and out["status"] == "AVAILABLE"
+        and [x["event"] for x in lines] == ["span", "log"]
+        and lines[0]["name"] == "byoc_kubernetes_validate"
+        and lines[1]["message_code"] == "available",
+    )
+    check(
+        "T21",
+        "the provider's default sink is none (events are opt-in by the caller)",
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["events"] is None
+        and worker._event_to_stderr is not None,
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -4931,6 +5132,7 @@ def main() -> None:
         section_q,
         section_r,
         section_s,
+        section_t,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

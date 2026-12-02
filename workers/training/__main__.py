@@ -77,6 +77,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from packages.security.content_free_telemetry import TelemetryEvent
+
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -392,6 +394,11 @@ def _byoc_cancel(
     return asyncio.run(provider.terminate(args.lease_id))
 
 
+def _event_to_stderr(event: TelemetryEvent) -> None:
+    """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
+    print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
+
+
 def _byoc_kubernetes(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
@@ -413,6 +420,7 @@ def _byoc_kubernetes(
             admission=admission,
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
             controls=BYOC_CONTROLS,
+            events=_event_to_stderr,
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:

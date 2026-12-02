@@ -61,15 +61,18 @@ heartbeat and reconciliation records (FTF-0802 / FTF-0808).
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from packages.security.log_redaction import LogRedactionError, redact_text
 
 from workers.training.compute_estimation import (
@@ -549,6 +552,25 @@ LogsResult = KubernetesJobLogs | Unsuccessful
 TerminateResult = KubernetesJobCancelled | Unsuccessful
 
 
+_Op = TypeVar("_Op", bound=Callable[..., object])
+
+
+def _observed(operation: str) -> Callable[[_Op], _Op]:
+    """Times one Section 18 operation and hands its content-free events to the provider's sink."""
+
+    def wrap(method: _Op) -> _Op:
+        @functools.wraps(method)
+        def run(self: BYOCKubernetesProvider, *args: object, **kwargs: object) -> object:
+            started = self._timer()
+            result = method(self, *args, **kwargs)
+            self._emit(operation, result, self._timer() - started, args)
+            return result
+
+        return cast(_Op, run)
+
+    return wrap
+
+
 def _estimate_blocked(code: str, detail: str, external: bool = False) -> BlockedEstimate:
     return BlockedEstimate(
         provider="byoc_kubernetes",
@@ -965,6 +987,8 @@ class BYOCKubernetesProvider:
         admit: Callable[..., object] = admit_provisioning,
         gpu_toleration_keys: tuple[str, ...] = (GPU_RESOURCE,),
         controls: Callable[..., object] = validate_cluster_controls,
+        events: Callable[[TelemetryEvent], None] | None = None,
+        timer: Callable[[], float] = time.monotonic,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -987,9 +1011,37 @@ class BYOCKubernetesProvider:
         self._clock = clock
         self._admit = admit
         self._controls = controls
+        self._events = events
+        self._timer = timer
         self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
+
+    def _emit(self, operation: str, result: object, seconds: float, args: tuple) -> None:
+        """One FTF-0903 `span` (timing, ok/error, the typed code) and one `log` (request and job
+        identity, the state or typed code) per operation: content-free by construction, never a
+        detail, a log line, a name from the cluster or a count that was not measured."""
+        if self._events is None:
+            return
+        request_id = str(uuid.uuid4())
+        code = getattr(result, "code", None)
+        status = getattr(result, "status", None)
+        span: dict[str, object] = {
+            "span_id": request_id,
+            "name": f"{PROVIDER_KIND}_{operation}",
+            "duration_ms": round(max(seconds, 0.0) * 1000, 3),
+            "status": "ok" if code is None else "error",
+        }
+        level = {"REFUSED": "warning", "BLOCKED": "error"}.get(str(status), "info")
+        message = code if code is not None else getattr(result, "state", str(status).lower())
+        log: dict[str, object] = {"request_id": request_id, "level": level, "message_code": message}
+        if code is not None:
+            span["error_code"] = code
+        lease = getattr(result, "lease_id", None) or (args[0] if args else None)
+        if _canonical_uuid(lease) is not None:
+            log["job_id"] = lease
+        self._events(emit_event("span", span))
+        self._events(emit_event("log", log))
 
     def _now(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
@@ -1300,6 +1352,7 @@ class BYOCKubernetesProvider:
         """Section 18 `validate`: the cluster, the tenant's namespace and the GPU pool, live."""
         return await asyncio.to_thread(self.validate_now)
 
+    @_observed("validate")
     def validate_now(self) -> ValidateResult:
         version = self._kubectl(("version", "-o", "json"), timeout=KUBECTL_TIMEOUT_SECONDS)
         try:
@@ -1387,6 +1440,7 @@ class BYOCKubernetesProvider:
         """Section 18 `estimate` (FTF-0806's estimator on this cluster's live GPU node pool)."""
         return await asyncio.to_thread(self.estimate_now, gpu_count, request)
 
+    @_observed("estimate")
     def estimate_now(
         self, gpu_count: int, request: EstimateRequest
     ) -> ComputeEstimate | BlockedEstimate:
@@ -1447,6 +1501,7 @@ class BYOCKubernetesProvider:
         """Section 18 `provision`: admit the namespace, then submit one Job, or a typed result."""
         return await asyncio.to_thread(self.provision_now, request)
 
+    @_observed("provision")
     def provision_now(self, request: KubernetesJobRequest) -> ProvisionResult:
         if not _request_valid(request):
             return _refused("provision", "invalid_request", "the request is malformed")
@@ -1586,6 +1641,7 @@ class BYOCKubernetesProvider:
         """Section 18 `get_status`: the Job's real state, read from the API server."""
         return await asyncio.to_thread(self.get_status_now, lease_id)
 
+    @_observed("get_status")
     def get_status_now(self, lease_id: str) -> StatusResult:
         job = self._job_for("get_status", lease_id)
         if not isinstance(job, dict):
@@ -1638,6 +1694,7 @@ class BYOCKubernetesProvider:
         """The bounded log of the Job's newest pod."""
         return await asyncio.to_thread(self.get_logs_now, lease_id, limit_bytes)
 
+    @_observed("get_logs")
     def get_logs_now(self, lease_id: str, limit_bytes: int = DEFAULT_LOG_BYTES) -> LogsResult:
         if not _int_in(limit_bytes, 1, MAX_LOG_BYTES):
             detail = f"limit_bytes must be 1..{MAX_LOG_BYTES}"
@@ -1699,6 +1756,7 @@ class BYOCKubernetesProvider:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""
         return await asyncio.to_thread(self.terminate_now, lease_id)
 
+    @_observed("terminate")
     def terminate_now(self, lease_id: str) -> TerminateResult:
         job = self._job_for("terminate", lease_id)
         if not isinstance(job, dict):
