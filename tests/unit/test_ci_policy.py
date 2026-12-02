@@ -828,3 +828,63 @@ def test_training_experiment_routes_job_is_wired_into_the_verdict():
     assert "image: postgres@sha256:" in block
     assert "      - training-experiment-routes-integration\n" in _jobs_block(text, "ci-verdict")
     assert "tests/tasks/test_ftf_0701.py" in text
+
+
+def _workflow(*jobs: str) -> str:
+    body = "name: CI\non: [pull_request]\njobs:\n"
+    for name in jobs:
+        body += f"  {name}:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo {name}\n"
+    return body
+
+
+def _stale_merge_repo(tmp_path, pr_workflow: str):
+    """A base branch that gained a job after the PR forked, and the PR checked out as it is on
+    a stale test merge (made before that job landed), as in PR #1143 on 2026-12-02."""
+
+    def g(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "t@example.invalid")
+    g("config", "user.name", "t")
+    wf.write_text(_workflow("gate"))
+    g("add", "-A")
+    g("commit", "-q", "-m", "base")
+    g("checkout", "-q", "-b", "pr")
+    wf.write_text(pr_workflow)
+    g("commit", "-q", "-am", "pr change")
+    g("checkout", "-q", "main")
+    wf.write_text(_workflow("gate", "other-integration"))
+    g("commit", "-q", "-am", "another PR adds a job on the base branch")
+    g("checkout", "-q", "pr")
+    return wf
+
+
+def test_job_added_on_the_base_after_the_fork_is_not_read_as_removed(tmp_path, monkeypatch):
+    added_step = _workflow("gate") + "      - run: echo new proof\n"
+    wf = _stale_merge_repo(tmp_path, added_step)
+    monkeypatch.chdir(tmp_path)
+    base_text = cp.ci_yml_base_text("main")
+    assert "other-integration" not in base_text  # the merge base, not the tip of main
+    assert cp.ci_yml_violations(base_text, wf.read_text()) == []
+    # Fault: comparing with the tip of the base branch reports the other PR's job as removed.
+    tip = subprocess.run(
+        ["git", "show", "main:.github/workflows/ci.yml"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert any("was removed" in p for p in cp.ci_yml_violations(tip, wf.read_text()))
+
+
+def test_an_edit_of_an_existing_line_is_still_rejected_against_the_merge_base(
+    tmp_path, monkeypatch
+):
+    edited = _workflow("gate").replace("echo gate", "true")
+    wf = _stale_merge_repo(tmp_path, edited)
+    monkeypatch.chdir(tmp_path)
+    problems = cp.ci_yml_violations(cp.ci_yml_base_text("main"), wf.read_text())
+    assert any("modified, not only extended" in p for p in problems)

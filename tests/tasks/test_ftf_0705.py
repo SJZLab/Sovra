@@ -1834,6 +1834,32 @@ GOOD_ENV = {
 }
 
 
+def part_s_boundary() -> None:
+    """FTF-H027-P4b requalification: with a private boundary configured, an object
+    store that is not a declared `training` endpoint is refused before any connection,
+    as its own code -- never `object_store_unreachable`."""
+    import packages.security.privacy_boundary as pb
+
+    manifest = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+    os.environ["SOVRA_PRIVATE_BOUNDARY"] = str(manifest)
+    pb._RUNTIME.clear()
+    try:
+        client = osp.S3ProbeClient("http", "localhost", 8333, "us-east-1", "AK", "SK", 5)
+        code = None
+        try:
+            osp.S3RoundTripProbe(client=client, bucket="b").round_trip("k", b"x")
+        except nv.ObjectStoreFailure as exc:
+            code = exc.code
+        check(
+            CID,
+            "an undeclared training endpoint is object_store_outside_boundary",
+            code == "object_store_outside_boundary",
+        )
+    finally:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
 def part_s_env() -> None:
     p = osp.probe_from_environment(GOOD_ENV, timeout_seconds=4.5)
     check("E1", "built", p is not None)
@@ -2262,6 +2288,7 @@ def main() -> None:
     part_s_probe()
     part_s_client()
     part_s_env()
+    part_s_boundary()
     part_r_real_host()
     part_r_real_validation()
     part_r_entry()

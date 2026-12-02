@@ -29,6 +29,7 @@ No network access, no new dependency, no schema change: the report is a JSON fil
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -230,6 +231,20 @@ PROBES: dict[str, ProbeSpec] = {
         (),
         False,
         "the training/serving worker images need a GPU node, which CI does not have",
+    ),
+    # FTF-H027-P4b: whether the declared private boundary routed this deployment's real
+    # outbound calls. Never runnable inside the report itself: its reason says whether
+    # SOVRA_PRIVATE_BOUNDARY was set where the report was built, so an unenforced
+    # deployment is visibly `not_run` (verdict `not_qualified`), never qualified. The
+    # identity provider is listed as its own surface, apart from dataset sources.
+    "private_boundary_enforced": ProbeSpec(
+        "FTF-H027-P4",
+        "process",
+        ("ipv4", "ipv6"),
+        ("source", "data", "training", "registry", "history", "telemetry", "identity"),
+        ("packages/security/privacy_boundary.py",),
+        False,
+        "private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset",
     ),
     "live_gateway_upstream": ProbeSpec(
         "FTF-0617",
@@ -564,6 +579,23 @@ def _load_probe(
     return probe_id, {**entry, "status": status, "reasons": reasons}
 
 
+def _probes_for_this_build() -> dict[str, ProbeSpec]:
+    """`PROBES`, with the private-boundary probe's not-run reason set for where the
+    report is being built: unset, the deployment did not enforce the boundary at all;
+    set, the boundary routed the calls but this report has no per-deployment
+    routed-against-refused evidence for it yet (FTF-H027-P3). Both stay `not_run`."""
+    probes = dict(PROBES)
+    if "SOVRA_PRIVATE_BOUNDARY" in os.environ:
+        probes["private_boundary_enforced"] = dataclasses.replace(
+            PROBES["private_boundary_enforced"],
+            not_run_reason=(
+                "private boundary configured (SOVRA_PRIVATE_BOUNDARY set); per-deployment "
+                "routed-against-refused evidence is FTF-H027-P3 work and is not collected here"
+            ),
+        )
+    return probes
+
+
 def build_qualification_report(
     evidence_dir: Path, target: QualificationTarget, root: Path = ROOT
 ) -> dict[str, Any]:
@@ -585,7 +617,7 @@ def build_qualification_report(
             unexpected.append({"probe_id": probe_id, **entry})
 
     probes: list[dict[str, Any]] = []
-    for probe_id, spec in PROBES.items():
+    for probe_id, spec in _probes_for_this_build().items():
         base = {
             "probe_id": probe_id,
             "source_task": spec.source_task,

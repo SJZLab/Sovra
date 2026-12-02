@@ -9654,29 +9654,41 @@ FTF-0701:
   proving_symbol: build_training_experiment_router
   proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: AUTO config rule engine
-  evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
+  evidence_hash: 16fed647608ffcd8590dd56d1183e832a62aa726
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
-    PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
-    hardware profile and token statistics are recorded where the API can read them. Independent L2 review
-    2026-12-01: no blocking finding, FTF-0701 requalified. Stays PROVISIONAL and uncounted until the live
-    path can resolve AUTO (slice FTF-0702-P2 records the three inputs; a real-GPU profile is BLOCKED_EXTERNAL).'
-  proof_state: L1-PROVEN
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
+    PR #1126 (merge ae87b741) and slice P2, PR #1149 (merge 16fed647, migration 0047_auto_config_inputs):
+    model facts, token statistics and a hardware profile are recorded where the API reads them, and the
+    live route (create_training_experiment on the real create_app) resolves AUTO from them and refuses
+    with a typed error when an input is missing, expired, blocked or of another tenant. Independent L2
+    review 2026-12-02 (session_01TEaAUurHNGh29wUJEjZ4mD): every buildable clause met, no blocking finding;
+    the hardware clause is proven with a typed fixture profile.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Training estimate API
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0702, FTF-0806
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0702,
+    FTF-0806. Slice FTF-0703-P1 (PR #1173): estimate_training, called by the POST
+    /training/estimate route mounted in apps/api/app/main.py; FTF-0806 estimate_compute per
+    recorded device, dated FTF-1301 rate, uncertainty and the Section 70.3 paid-start verdict.
+    NOT COUNTED: the measured preflight calibration (FTF-0703-P2) and the estimate on a real GPU
+    (BLOCKED_EXTERNAL on a host without an NVIDIA GPU, as FTF-0806).
+  proof_state: L1-PROVEN
+  proving_symbol: estimate_training
+  proving_test: tests/tasks/test_ftf_0703.py
 FTF-0704:
   certification_state: NONE
   criticality: MUST
@@ -9688,21 +9700,22 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: NVIDIA environment validation
   evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
     PR #1119 (merge 3525b223): workers/training/nvidia_environment_validation.py, called by
-    workers/training/__main__.py. Proven here: the negative clause (no GPU, an incompatible driver report
-    or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
-    (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
-    the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
-    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
-    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
-    it is the first acceptance clause of the task (Law 2).'
-  proof_state: L1-PROVEN
+    workers/training/__main__.py. Negative clause proven for real (no GPU, an incompatible driver report
+    or no object-store access stays blocked; real SeaweedFS job). Independent L2 review 2026-12-01
+    (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met, no blocking finding. Without a real
+    GPU the live path returns BLOCKED, never SUPPORTED.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
@@ -9899,17 +9912,21 @@ FTF-0802:
   proving_symbol: ''
   proving_test: ''
 FTF-0803:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: LocalNvidiaProvider
   evidence_hash: 904b8fbec3596126be4e84a9c6305b56e5d42e17
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
     FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) and P2 (the durable exclusive
-    device lease, PR #1127, merge 904b8fbe) both CERTIFIED 2026-12-01. Lease expiry and reaping
-    belong to FTF-0802. BLOCKED_EXTERNAL: real inventory and lease on a real NVIDIA GPU (QUEUE.md Owner
-    actions 2026-12-01); the task stays PROVISIONAL and uncounted until that run.'
-  proof_state: L1-PROVEN
+    device lease, PR #1127, merge 904b8fbe) both certified by independent L2 reviewers on 2026-12-01.
+    Lease expiry and reaping belong to FTF-0802. Without a real GPU the live path returns BLOCKED with
+    blocked_external, never AVAILABLE.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: LocalNvidiaProvider
   proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
@@ -9918,14 +9935,18 @@ FTF-0804:
   description: BYOCKubernetesProvider
   evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805. P1 (PR #1161): BYOCKubernetesProvider submit/status/logs/cancel for a CPU job,
-    every submission behind FTF-0805 admit_provisioning, tenant/project scoped by labels; worker entry
-    byoc-kubernetes; namespace must carry both organization and project labels (Control-plane ruling
-    2026-12-01); real kind+Calico proof is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL:
-    the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path).
-    P2 GPU qualification and P3 estimate/cost/reconciliation hooks remain. PROVISIONAL; independent
-    L2 pending.'
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
+    FTF-0803, FTF-0805. P1 (PR #1161, round 2 PR #1166, merge bf814fb4): BYOCKubernetesProvider submit,
+    status, logs and cancel for a CPU job on a real kind and Calico cluster (byoc-kubernetes-integration),
+    every submission behind FTF-0805 admit_provisioning with the full pod label set, namespace bound to
+    organisation and project and re-checked before create, live Job read back against the admitted
+    template, logs redacted and bounded. P1 CERTIFIED 2026-12-02 by an independent L2 reviewer on round
+    2. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on
+    the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
+    qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
+    eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
+    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run.
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -9948,7 +9969,7 @@ FTF-0805:
   proving_symbol: admit_provisioning
   proving_test: tests/tasks/test_ftf_0805.py
 FTF-0806:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Compute estimation
   evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
@@ -9957,12 +9978,13 @@ FTF-0806:
     kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403,
     FTF-0705, FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by
     LocalNvidiaProvider.estimate_now and the worker entry compute-estimate. Independent L2 review
-    2026-12-01: no blocking finding on the built clauses (dated rate profile from the FTF-1301
-    store, unknown never read as zero or free, estimate kept apart from settlement). NOT COUNTED:
-    the first acceptance clause (estimate on the selected real GPU, memory fit) is proven on
-    fixtures only; on the live path it returns BLOCKED nvidia_smi_not_found until a real NVIDIA
-    host exists (Owner actions). Stays PROVISIONAL so dependents can start.
-  proof_state: L1-PROVEN
+    2026-12-01: no blocking finding (dated rate profile from the FTF-1301 store, unknown never read as
+    zero or free, estimate kept apart from settlement); requalified 2026-12-02 after the additive device
+    descriptor of FTF-0804-P3a. Without a real GPU the live path returns BLOCKED nvidia_smi_not_found.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
@@ -14495,8 +14517,13 @@ FTF-R003:
   description: Integrate Axolotl behind the real training worker
   evidence_hash: ''
   implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
-    FTF-0701, FTF-0707
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
+    FTF-0701, FTF-0707. Slice P1 (PR #1141, merge 69afddc9) CERTIFIED 2026-12-02: compile_axolotl_inputs
+    compiles an approved configuration into inputs the pinned Axolotl 0.21.1 release validates, and
+    refuses plugins, custom code, remote references, telemetry and held-out data. Library-only until
+    slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
+    QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
   proof_state: UNPROVEN
   proving_symbol: ''
   proving_test: ''
@@ -14674,14 +14701,17 @@ FTF-R006:
   description: Integrate internal Argilla review, reviewer identity and immutable export
   evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: 'kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
-    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a/P1b/P2/P3 certified (client, identity scope,
-    review queues, approved immutable export). P4: the Section 77.6 /reviews/{id}/exports routes on
-    create_app() (session identity only, cross-tenant/project 404, typed errors in 05-interface.yaml),
-    migration 0047 binding each export approval to its response''s item and reviewer, read-time
-    source_changed_since_export; real-stack proof tests/integration/test_argilla_review_export_routes.py
-    in argilla-review-export-integration. Parent still open: the queue/response routes and the
-    reviewer UI (see the P4 PR closure table). PROVISIONAL; independent L2 pending.'
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
+    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a, P1b, P2 and P3 certified (client, identity
+    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168, in review):
+    the Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
+    and cross-project 404, typed errors in 05-interface.yaml), migration 0048_review_export_binding
+    (renumbered from 0047 by PR #1170) binding each export approval to the item and reviewer of its
+    response, read-time source_changed_since_export; real-stack proof
+    tests/integration/test_argilla_review_export_routes.py in argilla-review-export-integration. Parent
+    still open: queue and response routes with live callers for reconcile and revocation (slice P5), the
+    reviewer UI and the Section 78.4 lifecycle record. PROVISIONAL.
   proof_state: L1-PROVEN
   proving_symbol: build_review_export_router
   proving_test: tests/tasks/test_ftf_r006_p4.py

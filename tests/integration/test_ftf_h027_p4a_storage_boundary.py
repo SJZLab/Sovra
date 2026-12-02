@@ -34,7 +34,6 @@ import packages.security.privacy_boundary as pb  # noqa: E402
 from packages.security.privacy_boundary import runtime_private_boundary  # noqa: E402
 from packages.security.security_profile_enforcement import RouteBlockedByProfileError  # noqa: E402
 
-import app.services.storage_semantics_client as client_module  # noqa: E402
 from app.services.storage_semantics_client import S3Client, S3Credentials, S3Endpoint  # noqa: E402
 
 FAILURES: list[str] = []
@@ -98,13 +97,13 @@ def main() -> None:
         boundary is not None and boundary.boundary_id == "sovra-local-stack",
     )
     calls: list[str] = []
-    real_open = client_module.open_boundary_stream
+    real_open = pb.open_boundary_stream
 
     def counting_open(*args, **kwargs):
         calls.append(str(args[1]))
         return real_open(*args, **kwargs)
 
-    client_module.open_boundary_stream = counting_open
+    pb.open_boundary_stream = counting_open
     sockets: list[str] = []
     real_socket_open = pb._open
 
