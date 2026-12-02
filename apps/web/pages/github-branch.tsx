@@ -6,6 +6,7 @@ import {
   type GitHubRepositorySummary,
 } from "../components/target-application/github_accessible_repository_selector_ui";
 import { GitHubBranchRefSelector } from "../components/target-application/github_branch_ref_selector_immutable_sha_resolver";
+import type { Locale } from "../components/ui/phrases";
 import { JourneyPage } from "../lib/JourneyPage";
 import { JOURNEYS } from "../lib/journeys";
 
@@ -24,7 +25,9 @@ function GitHubBranchFlow({
   organizationId,
   projectId,
   targetApplicationConnectionId,
+  locale,
 }: {
+  locale: Locale;
   apiBaseUrl: string;
   organizationId: string;
   projectId: string;
@@ -34,6 +37,7 @@ function GitHubBranchFlow({
   return (
     <>
       <GitHubAccessibleRepositorySelector
+        locale={locale}
         apiBaseUrl={apiBaseUrl}
         organizationId={organizationId}
         projectId={projectId}
@@ -41,6 +45,7 @@ function GitHubBranchFlow({
       />
       {chosen && (
         <GitHubBranchRefSelector
+          locale={locale}
           key={chosen.repository.repository_identity}
           apiBaseUrl={apiBaseUrl}
           organizationId={organizationId}
@@ -59,8 +64,9 @@ export default function GitHubBranchPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <GitHubBranchFlow
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           projectId={v("projectId")}
