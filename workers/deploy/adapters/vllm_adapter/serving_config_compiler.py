@@ -63,6 +63,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from packages.litellm_client.secret_manager_integration import (
+    SecretRefFormatError,
+    parse_secret_ref,
+)
+
 from app.artifacts.local_artifact_resolver import resolve_local_artifact
 
 __all__ = [
@@ -123,6 +128,10 @@ ENGINE_ENVIRONMENT: Final = MappingProxyType(
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
         "VLLM_DO_NOT_TRACK": "1",
         "VLLM_NO_USAGE_STATS": "1",
+        # FTF-1003-P2: no vLLM plugin is loaded. The pinned release ships two general plugins,
+        # `lora_filesystem_resolver` and `lora_hf_hub_resolver` (the latter fetches adapters from
+        # the Hugging Face hub on request); an empty allow-list loads none of them.
+        "VLLM_PLUGINS": "",
         "VLLM_SERVER_DEV_MODE": "0",
     }
 )
@@ -132,6 +141,7 @@ _EXPECTED_SWITCHES: Final = MappingProxyType(
         "VLLM_DO_NOT_TRACK": True,
         "VLLM_NO_USAGE_STATS": True,
         "VLLM_SERVER_DEV_MODE": False,
+        "general_plugins_loaded": 0,
     }
 )
 
@@ -240,7 +250,22 @@ class PinnedParserResult:
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-_SECRET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,127}")
+_SECRET_REF_MAX: Final = 256
+
+
+def _is_secret_reference(reference: object) -> bool:
+    """An `openbao://<mount>/<path>/<field>` reference (FTF-0202's own parser), bounded, with no
+    empty, `.` or `..` path segment. The endpoint key itself never enters the compiled inputs."""
+    try:
+        parsed = parse_secret_ref(reference)
+    except SecretRefFormatError:
+        return False
+    segments = parsed.path.split("/")
+    return len(str(reference)) <= _SECRET_REF_MAX and all(
+        s not in {"", ".", ".."} for s in segments
+    )
+
+
 _SAFE_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,4095}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _LORA_RANKS: Final = frozenset({8, 16, 32, 64, 128, 256})
@@ -363,9 +388,7 @@ def _check_request(request: object) -> dict[str, Any]:
 
 
 def _check_declaration(declaration: ServingDeclaration, request: Mapping[str, Any]) -> None:
-    if type(declaration.api_key_secret_ref) is not str or not _SECRET_REF.fullmatch(
-        declaration.api_key_secret_ref
-    ):
+    if not _is_secret_reference(declaration.api_key_secret_ref):
         raise _fail("authentication_required", "endpoint_key_secret_reference_missing")
     try:
         declared_host = ipaddress.ip_address(declaration.bind_host)

@@ -1,0 +1,360 @@
+"""Serving deployment record and its approval gate (FTF-1003-P2; Sections 6.22, 34-36, 65.1, 68.1).
+
+The persistence behind the vLLM serving controller (`workers/deploy/adapters/vllm_adapter/
+vllm_serving_controller.py`, driven by `python -m workers.deploy serving ...`; nothing in the web
+or API process writes it in P2). Every call runs in the caller's one tenant-scoped transaction
+(`tenant_scoped_session_for`), so another organization's row is invisible by row-level security,
+and another organization's or another project's deployment or model version is the same refusal as
+a missing one.
+
+- `approve_for_serving`: a model version may be served only when it is in an approved,
+  content-verified state (Law 13: a finished training run or a registry tag is not permission to
+  serve). Here that is, all read from the database and never from request text: the version is in
+  this organization and project; it is VALIDATED (Factory-trained, or a succeeded import job names
+  it, `model_role_crud.is_validated`); an authorized user has EXPLICITLY assigned it an active role
+  (`model_role_assignments`, FTF-0403: the Factory's own approval record; no MLflow tag or alias
+  counts); it is weight-backed (`full_weight`; an `endpoint` import is served by its own runtime and
+  an `adapter` version is FTF-1003-P3); its artifact is `ready`, still carries the digest the
+  version recorded, its license is accepted, and it lies on an approved local path
+  (`local_filesystem`; the tenant object store through the private boundary is P3).
+- `create_deployment`: re-runs the gate in the same transaction, then inserts the record in state
+  `starting`. One live deployment per (project, key) and per endpoint (database partial unique
+  indexes, migration 0053): a collision is `deployment_key_in_use` / `endpoint_in_use`.
+- `get_deployment`: the record, or `deployment_not_found`.
+- `transition_deployment`: one conditional UPDATE from the state the caller observed to the state
+  it observed next. The database trigger refuses every transition the lifecycle does not allow
+  (`transition_refused`); a lost race (the row moved meanwhile) is `state_changed`, never a
+  silent overwrite.
+
+Every refusal is a `ServingDeploymentError` whose text is its stable code only. A database error
+that is not one of these races propagates as itself (Law 17). Audit rows are content-free.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from sqlalchemy import DateTime, String, func, select, update
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from app.artifacts.artifact_schema import TrainableArtifact
+from app.auth.audit_event_writer import write_audit_event
+from app.auth.organization_workspace_schema import Base
+from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+from app.db.tenant_context import TenantContext
+from app.model_versions.model_role_crud import (
+    _active_roles,
+    _artifact_of,
+    _license_accepted,
+    _weights_artifact_usable,
+    is_validated,
+)
+from app.model_versions.model_version_crud import ModelVersionNotFoundError, get_model_version
+from app.model_versions.model_version_schema import ModelVersion
+
+__all__ = [
+    "ERROR_CODES",
+    "PROVIDERS",
+    "STATES",
+    "ApprovedServingVersion",
+    "ServingDeployment",
+    "ServingDeploymentActor",
+    "ServingDeploymentError",
+    "approve_for_serving",
+    "create_deployment",
+    "get_deployment",
+    "transition_deployment",
+]
+
+STARTING: Final = "starting"
+READY: Final = "ready"
+FAILED: Final = "failed"
+UNKNOWN: Final = "unknown"
+TERMINATED: Final = "terminated"
+STATES: Final = (STARTING, READY, FAILED, UNKNOWN, TERMINATED)
+PROVIDERS: Final = ("local_nvidia", "byoc_kubernetes")
+_RESOURCE: Final = "serving_deployment"
+_KEY: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
+_DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
+_PRINTABLE: Final = re.compile(r"[\x21-\x7e]{1,128}")
+_KEY_INDEX: Final = "uq_serving_deployments_live_key"
+_ENDPOINT_INDEX: Final = "uq_serving_deployments_live_endpoint"
+
+ERROR_CODES: Final[Mapping[str, str]] = {
+    "invalid_request": "a field of the request is malformed",
+    "model_version_not_found": "no such model version in this organization and project",
+    "model_version_not_approved": "the version is not validated or has no explicitly assigned role",
+    "not_weight_backed": "the version has no Factory-held weights to serve",
+    "adapter_serving_not_in_this_slice": "adapter versions are served from FTF-1003-P3",
+    "artifact_not_usable": "the artifact is not ready or no longer carries the version's digest",
+    "license_not_accepted": "the artifact's license is not accepted",
+    "artifact_source_not_supported": "only approved local paths are served in this slice",
+    "deployment_key_in_use": "a live deployment already uses this key in this project",
+    "endpoint_in_use": "a live deployment already uses this endpoint",
+    "deployment_not_found": "no such deployment in this organization and project",
+    "transition_refused": "the lifecycle does not allow this state change",
+    "state_changed": "the deployment changed state meanwhile",
+}
+
+
+class ServingDeploymentError(Exception):
+    """A refusal with a stable `code`; the text is the code and nothing else."""
+
+    def __init__(self, code: str) -> None:
+        if code not in ERROR_CODES:
+            raise ValueError("unknown serving deployment error code")
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class ServingDeploymentActor:
+    """The controller's own identity, never a request body."""
+
+    actor_type: str
+    actor_id: str
+    request_id: str
+
+
+class ServingDeployment(Base):
+    """One serving deployment (`0053_serving_deployments.py`)."""
+
+    __tablename__ = "serving_deployments"
+    __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    model_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    deployment_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    serving_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    serving_config_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    weights_digest: Mapped[str] = mapped_column(String(71), nullable=False)
+    vllm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(128), nullable=False)
+    health_endpoint: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    terminated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+@dataclass(frozen=True)
+class ApprovedServingVersion:
+    """A version that passed the gate, and the artifact facts the controller re-verifies."""
+
+    version: ModelVersion
+    artifact: TrainableArtifact
+
+
+def approve_for_serving(
+    session: Session, context: TenantContext, project_id: uuid.UUID, model_version_id: uuid.UUID
+) -> ApprovedServingVersion:
+    if not isinstance(project_id, uuid.UUID) or not isinstance(model_version_id, uuid.UUID):
+        raise ServingDeploymentError("invalid_request")
+    try:
+        version = get_model_version(session, context, project_id, model_version_id)
+    except ModelVersionNotFoundError:
+        raise ServingDeploymentError("model_version_not_found") from None
+    if not is_validated(session, context, version) or not _active_roles(session, context, version):
+        raise ServingDeploymentError("model_version_not_approved")
+    if version.import_kind == "adapter" or version.adapter_only:
+        raise ServingDeploymentError("adapter_serving_not_in_this_slice")
+    if version.import_kind != "full_weight" or version.trainable_artifact_id is None:
+        raise ServingDeploymentError("not_weight_backed")
+    artifact = _artifact_of(session, context, version.trainable_artifact_id)
+    if artifact is None or not _weights_artifact_usable(version, artifact):
+        raise ServingDeploymentError("artifact_not_usable")
+    if not _license_accepted(artifact):
+        raise ServingDeploymentError("license_not_accepted")
+    if artifact.source_type != "local_filesystem":
+        raise ServingDeploymentError("artifact_source_not_supported")
+    return ApprovedServingVersion(version=version, artifact=artifact)
+
+
+def _constraint(exc: DBAPIError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+def _check_fields(**fields: object) -> None:
+    patterns = {
+        "deployment_key": _KEY,
+        "serving_config_sha256": _SHA256,
+        "weights_digest": _DIGEST,
+        "vllm_version": _PRINTABLE,
+        "endpoint": _PRINTABLE,
+        "health_endpoint": _PRINTABLE,
+        "provider_ref": _PRINTABLE,
+    }
+    for name, pattern in patterns.items():
+        value = fields[name]
+        if not isinstance(value, str) or pattern.fullmatch(value) is None:
+            raise ServingDeploymentError("invalid_request")
+    if fields["serving_provider"] not in PROVIDERS:
+        raise ServingDeploymentError("invalid_request")
+
+
+def create_deployment(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    project_id: uuid.UUID,
+    model_version_id: uuid.UUID,
+    deployment_key: str,
+    serving_provider: str,
+    serving_config_sha256: str,
+    weights_digest: str,
+    vllm_version: str,
+    endpoint: str,
+    health_endpoint: str,
+    provider_ref: str,
+) -> ServingDeployment:
+    _check_fields(
+        deployment_key=deployment_key,
+        serving_provider=serving_provider,
+        serving_config_sha256=serving_config_sha256,
+        weights_digest=weights_digest,
+        vllm_version=vllm_version,
+        endpoint=endpoint,
+        health_endpoint=health_endpoint,
+        provider_ref=provider_ref,
+    )
+    approved = approve_for_serving(session, context, project_id, model_version_id)
+    if approved.version.weights_digest != weights_digest:
+        raise ServingDeploymentError("artifact_not_usable")
+    deployment = ServingDeployment(
+        id=uuid.uuid4(),
+        organization_id=context.organization_id,
+        project_id=project_id,
+        model_version_id=model_version_id,
+        deployment_key=deployment_key,
+        serving_provider=serving_provider,
+        serving_config_sha256=serving_config_sha256,
+        weights_digest=weights_digest,
+        vllm_version=vllm_version,
+        endpoint=endpoint,
+        health_endpoint=health_endpoint,
+        provider_ref=provider_ref,
+        state=STARTING,
+        created_by=actor.actor_id,
+    )
+    try:
+        with session.begin_nested():
+            session.add(deployment)
+            session.flush()
+    except IntegrityError as exc:
+        name = _constraint(exc)
+        if name == _KEY_INDEX:
+            raise ServingDeploymentError("deployment_key_in_use") from None
+        if name == _ENDPOINT_INDEX:
+            raise ServingDeploymentError("endpoint_in_use") from None
+        raise
+    write_audit_event(
+        session,
+        organization_id=context.organization_id,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        action="serving_deployment.create",
+        resource_type=_RESOURCE,
+        resource_id=str(deployment.id),
+        request_id=actor.request_id,
+        details={
+            "model_version_id": str(model_version_id),
+            "serving_provider": serving_provider,
+            "serving_config_sha256": serving_config_sha256,
+        },
+    )
+    return deployment
+
+
+def get_deployment(
+    session: Session, context: TenantContext, project_id: uuid.UUID, deployment_id: uuid.UUID
+) -> ServingDeployment:
+    if not isinstance(project_id, uuid.UUID) or not isinstance(deployment_id, uuid.UUID):
+        raise ServingDeploymentError("invalid_request")
+    statement = select(ServingDeployment).where(
+        ServingDeployment.organization_id == context.organization_id,
+        ServingDeployment.project_id == project_id,
+        ServingDeployment.id == deployment_id,
+    )
+    found: ServingDeployment | None = (
+        execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
+    )
+    if found is None:
+        raise ServingDeploymentError("deployment_not_found")
+    return found
+
+
+def transition_deployment(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    project_id: uuid.UUID,
+    deployment_id: uuid.UUID,
+    observed: str,
+    state: str,
+    failure_code: str | None = None,
+) -> ServingDeployment:
+    if observed not in STATES or state not in STATES:
+        raise ServingDeploymentError("invalid_request")
+    if failure_code is not None and _CODE.fullmatch(failure_code) is None:
+        raise ServingDeploymentError("invalid_request")
+    if (state == FAILED) != (failure_code is not None) and state != TERMINATED:
+        raise ServingDeploymentError("invalid_request")
+    current = get_deployment(session, context, project_id, deployment_id)
+    values: dict[str, object] = {"state": state, "updated_at": func.now()}
+    if failure_code is not None:
+        values["failure_code"] = failure_code
+    if state == TERMINATED:
+        values["terminated_at"] = func.now()
+    statement = (
+        update(ServingDeployment)
+        .filter_by(organization_id=context.organization_id, id=current.id, state=observed)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    try:
+        with session.begin_nested():
+            result = execute_tenant_scoped(session, context.organization_id, statement)
+    except DBAPIError as exc:
+        if "serving_deployment_transition_refused" in str(exc.orig) or _constraint(exc) in {
+            "ck_serving_deployments_failure_code",
+            "ck_serving_deployments_terminated",
+        }:
+            raise ServingDeploymentError("transition_refused") from None
+        raise
+    if result.rowcount != 1:
+        raise ServingDeploymentError("state_changed")
+    session.refresh(current)
+    write_audit_event(
+        session,
+        organization_id=context.organization_id,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        action="serving_deployment.transition",
+        resource_type=_RESOURCE,
+        resource_id=str(current.id),
+        request_id=actor.request_id,
+        details={"from": observed, "to": state, "failure_code": failure_code},
+    )
+    return current

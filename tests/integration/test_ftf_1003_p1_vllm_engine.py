@@ -86,6 +86,7 @@ def main() -> None:
                     "VLLM_DO_NOT_TRACK": True,
                     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": False,
                     "VLLM_SERVER_DEV_MODE": False,
+                    "general_plugins_loaded": 0,
                 },
             )
             check(f"{label}: remote code off", result.engine["trust_remote_code"] is False)
@@ -124,6 +125,7 @@ def main() -> None:
             ("runtime lora updating", {"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1"}),
             ("usage stats", {"VLLM_NO_USAGE_STATS": "0", "VLLM_DO_NOT_TRACK": "0"}),
             ("dev endpoints", {"VLLM_SERVER_DEV_MODE": "1"}),
+            ("plugins (runtime LoRA resolvers) loaded", {"VLLM_PLUGINS": "lora_hf_hub_resolver"}),
         ):  # fmt: skip
             tampered = variant(argv, environment=MappingProxyType({**adapters.environment, **env}))
             try:

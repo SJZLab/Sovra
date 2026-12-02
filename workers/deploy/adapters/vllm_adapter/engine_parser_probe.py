@@ -68,6 +68,7 @@ def main() -> int:
         import vllm.envs as envs
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+        from vllm.plugins import load_plugins_by_group
         from vllm.utils.argparse_utils import FlexibleArgumentParser
 
         parser = make_arg_parser(FlexibleArgumentParser(prog="vllm serve", exit_on_error=False))
@@ -81,6 +82,8 @@ def main() -> int:
             "VLLM_DO_NOT_TRACK": bool(envs.VLLM_DO_NOT_TRACK),
             "VLLM_ALLOW_RUNTIME_LORA_UPDATING": bool(envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING),
             "VLLM_SERVER_DEV_MODE": bool(envs.VLLM_SERVER_DEV_MODE),
+            # what vLLM itself would load (e.g. the runtime LoRA resolvers), not what we hope
+            "general_plugins_loaded": len(load_plugins_by_group("vllm.general_plugins")),
         }
         result["ok"] = True
     except BaseException as exc:  # argparse exits with SystemExit; report the class only

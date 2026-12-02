@@ -60,7 +60,7 @@ CID = "FTF-1003-P1"
 ORG = "org-7f3a"
 PROJECT = "proj-support"
 MODEL_VERSION = "mv-support-agent-v7"
-SECRET_REF = "serving/support-agent/api-key"
+SECRET_REF = "openbao://kv/serving/support-agent/api-key"
 
 
 def check(description: str, condition: bool) -> None:
@@ -252,6 +252,7 @@ def acceptance_suite(fx: Fixture) -> None:
             "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
             "VLLM_DO_NOT_TRACK": "1",
             "VLLM_NO_USAGE_STATS": "1",
+            "VLLM_PLUGINS": "",
             "VLLM_SERVER_DEV_MODE": "0",
         },
     )
@@ -640,7 +641,20 @@ def refusal_suite(fx: Fixture) -> None:
         fields.update(over)
         return sc.ServingDeclaration(**fields)
 
-    for secret in ("", None, "-x", "a b", "x" * 129):
+    long_ref = "openbao://kv/" + "p" * (256 - len("openbao://kv//f")) + "/f"
+    for secret in (
+        "",
+        None,
+        "-x",
+        "a b",
+        "serving/support-agent/api-key",
+        "vault://kv/a/b",
+        "openbao://kv/a/../b/f",
+        "openbao://kv/./a/f",
+        "openbao://kv/a//b/f",
+        "openbao://kv/a/b/f?x",
+        long_ref + "x",
+    ):
         refused(
             f"secret ref {secret!r}",
             lambda r=secret: compile_(declaration=decl(api_key_secret_ref=r)),
@@ -648,8 +662,14 @@ def refusal_suite(fx: Fixture) -> None:
             "endpoint_key_secret_reference_missing",
         )
     check(
-        "128-char secret ref accepted",
-        fx.compile(declaration=decl(api_key_secret_ref="s" * 128)).api_key_secret_ref == "s" * 128,
+        "256-char secret ref accepted",
+        fx.compile(declaration=decl(api_key_secret_ref=long_ref)).api_key_secret_ref == long_ref,
+    )
+    check(
+        "secret ref with dotted names accepted",
+        fx.compile(
+            declaration=decl(api_key_secret_ref="openbao://kv/a.b/c..d/f")
+        ).api_key_secret_ref.endswith("c..d/f"),
     )
     refused(
         "declared host not an IP",
@@ -1346,6 +1366,7 @@ def good_probe(compiled: sc.CompiledServingInputs, **over: Any) -> dict[str, Any
             "VLLM_DO_NOT_TRACK": True,
             "VLLM_ALLOW_RUNTIME_LORA_UPDATING": False,
             "VLLM_SERVER_DEV_MODE": False,
+            "general_plugins_loaded": 0,
         },
     }
     result.update(over)
@@ -1680,6 +1701,7 @@ def probe_suite() -> None:
             self.kw = kw
 
     validated: list[object] = []
+    plugin_groups: list[str] = []
     stubs = {
         "vllm": types.ModuleType("vllm"),
         "vllm.envs": types.SimpleNamespace(
@@ -1693,6 +1715,9 @@ def probe_suite() -> None:
             make_arg_parser=make_arg_parser, validate_parsed_serve_args=validated.append
         ),
         "vllm.utils.argparse_utils": types.SimpleNamespace(FlexibleArgumentParser=Flexible),
+        "vllm.plugins": types.SimpleNamespace(
+            load_plugins_by_group=lambda group: plugin_groups.append(group) or {}
+        ),
     }
     versions = {"vllm": "0.34.0", "setuptools": "84.2.1"}
 
@@ -1809,9 +1834,11 @@ def probe_suite() -> None:
                 "VLLM_DO_NOT_TRACK": True,
                 "VLLM_ALLOW_RUNTIME_LORA_UPDATING": False,
                 "VLLM_SERVER_DEV_MODE": False,
+                "general_plugins_loaded": 0,
             },
         },
     )
+    check("probe asks vLLM for its general plugins", plugin_groups == ["vllm.general_plugins"])
     check("probe parses exactly the argv", parsed["argv"] == ["--model", "/m"])
     check(
         "probe parser does not exit on error",
