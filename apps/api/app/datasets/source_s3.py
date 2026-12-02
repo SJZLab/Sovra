@@ -175,7 +175,8 @@ def parse_s3_source_grant(config: object, credential: object) -> S3SourceGrant:
     except ValueError:
         raise SourceIngestionError("source_config_invalid") from None
     prefix = _text(config["prefix"])
-    if prefix.startswith("/") or ".." in prefix.split("/") or not prefix.strip("/"):
+    # Never the bucket root and never a traversal: `_text` already refused a blank prefix.
+    if prefix.startswith("/") or ".." in prefix.split("/"):
         raise SourceIngestionError("source_config_invalid")
     return S3SourceGrant(
         endpoint=S3Endpoint(parts.scheme, parts.hostname, port, _text(config["region"], _REGION)),
@@ -199,7 +200,6 @@ def source_policy(
         allowed_schemes=frozenset({grant.endpoint.scheme}),
         allowed_ports=frozenset({grant.endpoint.port}),
         explicit_private_allowlist=private_networks,
-        allow_redirects=False,
     )
 
 

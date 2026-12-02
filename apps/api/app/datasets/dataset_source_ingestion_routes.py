@@ -144,7 +144,7 @@ async def _body(request: Request) -> dict[str, Any]:
         not isinstance(purpose, str)
         or purpose not in ALLOWED_PURPOSES
         or not isinstance(name, str)
-        or not name.strip()
+        or not name
         or name != name.strip()
         or len(name) > DATASET_NAME_MAX_LENGTH
         or not isinstance(encoding, str)

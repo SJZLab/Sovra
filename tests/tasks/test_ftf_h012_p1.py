@@ -3339,7 +3339,7 @@ def part_v() -> None:
                     os.environ[k] = v
     check("V-SIZE", "16 parts per step by default", service.MAX_PARTS_PER_STEP == 16)
     target = service._target(
-        SimpleNamespace(key="k", content_type="text/csv", expires_at=NOW, encoding="utf-8"),
+        SimpleNamespace(key="k", content_type="text/csv", expires_at=NOW, encoding="windows-1256"),
         3,
         "a" * 64,
     )
@@ -3354,7 +3354,7 @@ def part_v() -> None:
             target.expires_at,
             target.declared_encoding,
         )
-        == ("k", 3, "a" * 64, "text/csv", NOW, "utf-8"),
+        == ("k", 3, "a" * 64, "text/csv", NOW, "windows-1256"),
     )
     check(
         "V-PARTS",
@@ -3533,6 +3533,24 @@ def part_r() -> None:
                 "invalid_body",
             ),
             (
+                "a trailing-space name",
+                {"purpose": "training", "dataset_name": "x "},
+                "r-2",
+                None,
+                "user-admin",
+                400,
+                "invalid_body",
+            ),
+            (
+                "an empty name",
+                {"purpose": "training", "dataset_name": ""},
+                "r-2",
+                None,
+                "user-admin",
+                400,
+                "invalid_body",
+            ),
+            (
                 "a padded name",
                 {"purpose": "training", "dataset_name": " x"},
                 "r-2",
@@ -3664,7 +3682,18 @@ def part_r() -> None:
             key="r-7b",
         )
         check("R-REFUSE", f"a body of exactly 16 KiB is read (got {status})", status == 201)
-        check("R-REFUSE", "refusals stored nothing", len(w.rows()) == before + 1)
+        status, answer = call(
+            "POST", base, {"purpose": "training", "dataset_name": "n" * 200}, key="r-7c"
+        )
+        check("R-REFUSE", f"a 200-character name is accepted (got {status})", status == 201)
+        event = w.audit.events[-1]
+        check(
+            "R-AUDIT",
+            "a route-created ingestion is audited as the user principal",
+            (event["actor_type"], event["actor_id"], len(event["request_id"]))
+            == ("user", "user-admin", 32),
+        )
+        check("R-REFUSE", "refusals stored nothing", len(w.rows()) == before + 2)
         status, answer = call(
             "POST",
             f"/api/v1/organizations/{ORG}/projects/{OTHER_PROJECT}/dataset-sources/{cid}/ingestions",
@@ -4103,8 +4132,14 @@ def part_m() -> None:
         )
     namespace: dict[str, Any] = {}
     executed: list[str] = []
+    created_items: list[Any] = []
+
+    def create_table(name: str, *items: Any, **_k: Any) -> None:
+        executed.append(f"create {name}")
+        created_items.extend(items)
+
     fake_op = SimpleNamespace(
-        create_table=lambda *a, **k: executed.append(f"create {a[0]}"),
+        create_table=create_table,
         execute=lambda sql: executed.append(sql),
         drop_table=lambda name: executed.append(f"drop {name}"),
     )
@@ -4117,6 +4152,32 @@ def part_m() -> None:
         "upgrade creates the table, grants, enables/forces RLS, a policy and the trigger",
         executed[0] == "create dataset_source_ingestions"
         and len([e for e in executed if "TRIGGER" in e or "FUNCTION" in e]) == 2,
+    )
+    columns = {
+        c.name: c
+        for c in created_items
+        if hasattr(c, "nullable") and hasattr(c, "name") and not hasattr(c, "sqltext")
+    }
+    check(
+        "M-RUN",
+        "required uuid columns are NOT NULL, optional ones nullable",
+        all(
+            columns[n].nullable is False
+            for n in ("project_id", "dataset_source_connection_id", "extract_session_id")
+        )
+        and all(
+            columns[n].nullable is True for n in ("lease_token", "upload_session_id", "dataset_id")
+        ),
+    )
+    checks_sql = " ".join(str(c.sqltext) for c in created_items if hasattr(c, "sqltext"))
+    check(
+        "M-RUN",
+        "the status / source type / purpose CHECKs list their values",
+        "status IN ('capturing', 'blocked', 'completed', 'failed')" in checks_sql
+        and "source_type IN ('s3', 'minio', 'database', 'api', 'agent_traces', 'production_conversations')"
+        in checks_sql
+        and "purpose IN ('training', 'validation', 'held_out_evaluation', 'candidate_development', 'baseline_only')"
+        in checks_sql,
     )
     guard = namespace["_GUARD_FUNCTION"]
     check(
@@ -4342,7 +4403,81 @@ def part_c() -> None:
         check("C-SWEEP", "an unknown key stays undated", unknown is None)
 
 
+def part_x() -> None:
+    """Exact-match and fallback rules the parts above leave implicit."""
+    http_policy = s3.source_policy(
+        s3.parse_s3_source_grant({**CONFIG, "endpoint": "http://minio.internal:9000"}, CREDENTIAL),
+        (),
+    )
+    check(
+        "X-POLICY",
+        "an http grant allows only http on its own port, no redirects",
+        (http_policy.allowed_schemes, http_policy.allowed_ports, http_policy.allow_redirects)
+        == (frozenset({"http"}), frozenset({9000}), False),
+    )
+    check(
+        "X-NETS",
+        "a whitespace-only or empty list is no networks",
+        service.parse_private_networks(" \t") == () and service.parse_private_networks("") == (),
+    )
+    for exc in (OSError("x"), TimeoutError("x"), S3Error(500, "x", "")):
+        check(
+            "X-STORAGE",
+            f"_storage turns {type(exc).__name__} into a storage outage",
+            str(
+                code_of(lambda exc=exc: service._storage(lambda: (_ for _ in ()).throw(exc), "op"))
+            ).startswith("UploadStorageUnavailableError"),
+        )
+    check(
+        "X-STORAGE",
+        "_storage returns the call's answer",
+        service._storage(lambda: "ok", "op") == "ok",
+    )
+
+    def digest(document: Any) -> str:
+        return hashlib.sha256(
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    good = {"objects": [["k/a.jsonl", "v", 1, "e"]], "content_type": "application/jsonl"}
+    check(
+        "X-SNAP",
+        "a self-consistent snapshot reloads with its digest",
+        s3.snapshot_from_json(good, digest(good), "t").manifest_sha256 == digest(good),
+    )
+    check(
+        "X-SNAP",
+        "the digest is compared exactly (an upper-case copy is refused)",
+        code_of(lambda: s3.snapshot_from_json(good, digest(good).upper(), "t"))
+        == "snapshot_invalid",
+    )
+    for label, value in {
+        "objects a number": {"objects": 5, "content_type": "application/jsonl"},
+        "objects empty": {"objects": [], "content_type": "application/jsonl"},
+        "type a number": {"objects": good["objects"], "content_type": 7},
+        "key a number": {"objects": [[5, "v", 1, "e"]], "content_type": "application/jsonl"},
+        "version blank": {"objects": [["k", "", 1, "e"]], "content_type": "application/jsonl"},
+        "etag a number": {"objects": [["k", "v", 1, 9]], "content_type": "application/jsonl"},
+    }.items():
+        check(
+            "X-SNAP",
+            f"{label} (with a matching digest): snapshot_invalid",
+            code_of(lambda value=value: s3.snapshot_from_json(value, digest(value), "t"))
+            == "snapshot_invalid",
+        )
+    with sqlite_world() as w:
+        w.source.put("teams/a/x.jsonl", b"{}\n")
+        for variant in ("UTF-8", " utf-8"):
+            check(
+                "X-ENC",
+                f"encoding {variant!r} is matched exactly",
+                code_of(lambda variant=variant: w.start(w.connect(), "k-enc", encoding=variant))
+                == "encoding_not_allowed",
+            )
+
+
 def main() -> None:
+    part_x()
     part_k()
     part_g()
     part_s()

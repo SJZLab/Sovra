@@ -108,7 +108,7 @@ def parse_private_networks(value: str | None) -> tuple[Network, ...]:
     """The deployment's allowlist of private source networks (comma-separated CIDRs). Unset is
     empty: a private source address is then refused by FTF-H006. A malformed entry raises
     `ValueError` (fail closed at configuration time)."""
-    if value is None or not value.strip():
+    if value is None or not value or value.isspace():
         return ()
     return tuple(ipaddress.ip_network(item.strip()) for item in value.split(","))
 
