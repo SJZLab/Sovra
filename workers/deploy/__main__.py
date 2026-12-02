@@ -97,6 +97,9 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--deployment-key", required=True)
     start.add_argument("--config", required=True)
     start.add_argument("--min-free-storage-gb", type=int, default=50)
+    pod = serving.add_parser("pod")  # FTF-1003-P4: inside the BYOC serving Job's container
+    pod.set_defaults(starting=False, act=None)
+    pod.add_argument("--plan-json", required=True)
     return parser
 
 
@@ -107,6 +110,45 @@ def _print(document: Mapping[str, object]) -> None:
 def _event_to_stderr(event: TelemetryEvent) -> None:
     """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
     print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
+
+
+def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
+    """`serving pod`: the production pod entry. The pinned engine launcher and the installed
+    engine's identity check are fixed here; nothing selects another engine."""
+    from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
+        validate_with_pinned_vllm,
+    )
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import HttpEngineProbe
+    from workers.deploy.byoc_serving_manifests import API_KEY_ENV
+    from workers.deploy.serving_pod import launch_pinned_engine, parse_plan, run_pod
+
+    try:
+        plan = parse_plan(plan_json)
+    except ValueError as exc:
+        _print({"status": "USAGE_ERROR", "detail": type(exc).__name__})
+        return EXIT_USAGE
+    stop = threading.Event()
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {
+            sig: signal.signal(sig, lambda *_: stop.set())
+            for sig in (signal.SIGTERM, signal.SIGINT)
+        }
+    try:
+        return run_pod(
+            plan,
+            api_key=environ.get(API_KEY_ENV, ""),
+            validate=validate_with_pinned_vllm,
+            launch=launch_pinned_engine,
+            probe=HttpEngineProbe(),
+            stop=stop,
+            run_dir=Path(environ.get("TMPDIR", "/tmp")) / "serving",  # noqa: S108 -- the pod's emptyDir
+            events=_event_to_stderr,
+            emit=_print,
+        )
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main(
@@ -125,6 +167,8 @@ def main(
         args = _parser().parse_args(argv)
     except SystemExit:
         return EXIT_USAGE
+    if args.command == "pod":
+        return _serving_pod(args.plan_json, environ)
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)

@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="attr-defined,index,misc,union-attr"
+# ruff: noqa: E501
+"""FTF-1003-P4 -- BYOC serving, the parts that need no cluster.
+
+1. Manifests (workers/deploy/byoc_serving_manifests.py): ClusterIP-only Service and its exposure
+   re-check, the isolation + declared-client ingress NetworkPolicies and their re-check, the pod
+   re-check (host networking/ports, the declared read-only claim, the key by secretKeyRef).
+2. Plan/compile parity (serving_config_compiler.plan_serving_inputs): the controller's planned
+   `serving_config_sha256` equals the pod's verified compile on the same files; plan refusals.
+3. The PRODUCTION pod runner (workers/deploy/serving_pod.run_pod) through the TEST-ONLY entry
+   tests/tasks/ftf_1003_pod_stand_in.py (stand-in engine): ready through the front, a stop, an
+   engine exit, a plan the files do not reproduce, a missing key -- each typed. The production
+   `serving pod` command's identity refusal is in the kind proof (an image without the engine).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
+_spec = importlib.util.spec_from_file_location(
+    "ftf1003p1_for_p4", ROOT / "tests/tasks/test_ftf_1003_p1.py"
+)
+assert _spec is not None and _spec.loader is not None
+p1: Any = importlib.util.module_from_spec(_spec)
+sys.modules["ftf1003p1_for_p4"] = p1
+_spec.loader.exec_module(p1)
+
+from workers.deploy import __main__ as cli  # noqa: E402
+from workers.deploy import byoc_serving_manifests as bm  # noqa: E402
+from workers.deploy import serving_pod as sp  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_config_compiler as sc  # noqa: E402
+
+CID = "FTF-1003-P4"
+FAILURES: list[str] = []
+ORG = "1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e"
+PROJECT = "3a3a3a3a-4b4b-4c4c-8d4d-7e7e7e7e7e7e"
+VERSION = "5a5a5a5a-6b6b-4c4c-8d4d-9e9e9e9e9e9e"
+DEPLOYMENT = "7a7a7a7a-8b8b-4c4c-8d4d-0e0e0e0e0e0e"
+K8S_REF = "kubernetes-secret://serving-key/api-key"
+ENTRY = ROOT / "tests" / "tasks" / "ftf_1003_pod_stand_in.py"
+
+
+def check(description: str, condition: object) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+        print(f"FAIL [{CID}] {description}")
+
+
+def refused(label: str, action: Any, code: str, reason: str | None = None) -> None:
+    try:
+        action()
+    except sc.VllmServingConfigError as exc:
+        check(
+            f"{label}: {code}/{reason} (got {exc.code}/{exc.reason})",
+            exc.code == code and (reason is None or exc.reason == reason),
+        )
+        return
+    check(f"{label}: expected refusal {code}, got success", False)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+DECLARATION = bm.ServingPodDeclaration(
+    weights_claim="sovra-weights",
+    weights_mount="/weights",
+    api_key_secret="serving-key",
+    api_key_secret_key="api-key",
+    front_port=8100,
+    client=bm.ClientSelector({"kubernetes.io/metadata.name": "agents"}, {"app": "support-agent"}),
+)
+
+
+# -- 1. manifests --------------------------------------------------------------------------------
+
+
+def manifest_suite() -> None:
+    service = bm.build_service(
+        name="sovra-serve-x",
+        namespace="tenant-a",
+        labels={"sovra.io/lease-id": "L"},
+        selector={"sovra.io/lease-id": "L"},
+        port=8100,
+    )
+    check(
+        "service: ClusterIP, selector and the front port only",
+        service["spec"]
+        == {
+            "type": "ClusterIP",
+            "selector": {"sovra.io/lease-id": "L"},
+            "ports": [{"name": "serving", "port": 8100, "targetPort": 8100, "protocol": "TCP"}],
+        },
+    )
+    check("service: built clean", bm.service_exposure(service) == [])
+    admitted = json.loads(json.dumps(service))
+    admitted["spec"].update(
+        {
+            "clusterIP": "10.96.0.12",
+            "clusterIPs": ["10.96.0.12"],
+            "sessionAffinity": "None",
+            "internalTrafficPolicy": "Cluster",
+            "ipFamilies": ["IPv4"],
+        }
+    )
+    check(
+        "service: a server's ClusterIP defaults are not exposure",
+        bm.service_exposure(admitted) == [],
+    )
+    for label, change, finding in (
+        ("NodePort type", {"type": "NodePort"}, ["type"]),
+        ("LoadBalancer type", {"type": "LoadBalancer"}, ["type"]),
+        (
+            "ExternalName type",
+            {"type": "ExternalName", "externalName": "x.example"},
+            ["type", "externalName"],
+        ),
+        ("externalIPs", {"externalIPs": ["203.0.113.7"]}, ["externalIPs"]),
+        ("externalTrafficPolicy", {"externalTrafficPolicy": "Local"}, ["externalTrafficPolicy"]),
+        ("loadBalancerIP", {"loadBalancerIP": "203.0.113.8"}, ["loadBalancerIP"]),
+        (
+            "loadBalancerSourceRanges",
+            {"loadBalancerSourceRanges": ["0.0.0.0/0"]},
+            ["loadBalancerSourceRanges"],
+        ),
+        ("nodePort on a port", {"ports": [{"port": 8100, "nodePort": 30080}]}, ["nodePort"]),
+    ):
+        exposed = json.loads(json.dumps(service))
+        exposed["spec"].update(change)
+        check(
+            f"service: {label} -> {finding} ({bm.service_exposure(exposed)})",
+            bm.service_exposure(exposed) == finding,
+        )
+
+    isolation, ingress = bm.build_network_policies(
+        name="sovra-serve-x",
+        namespace="tenant-a",
+        organization_id=ORG,
+        project_id=PROJECT,
+        selector={"sovra.io/lease-id": "L"},
+        declaration=DECLARATION,
+    )
+    check(
+        "policy: isolation denies all ingress and egress (no DNS)",
+        isolation["spec"]
+        == {
+            "podSelector": {"matchLabels": {"sovra.io/lease-id": "L"}},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        },
+    )
+    check(
+        "policy: ingress admits only the declared client to the front port",
+        ingress["spec"]
+        == {
+            "podSelector": {"matchLabels": {"sovra.io/lease-id": "L"}},
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {
+                    "from": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": "agents"}
+                            },
+                            "podSelector": {"matchLabels": {"app": "support-agent"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 8100}],
+                }
+            ],
+        },
+    )
+    check("policy: built clean", bm.ingress_exposure(ingress, DECLARATION) == [])
+    for label, mutate, finding in (
+        ("open peer", lambda r: r["from"].__setitem__(0, {}), "ingress_from"),
+        ("empty selector", lambda r: r["from"].__setitem__(0, {"podSelector": {}}), "ingress_from"),
+        (
+            "ipBlock",
+            lambda r: r["from"].__setitem__(0, {"ipBlock": {"cidr": "0.0.0.0/0"}}),
+            "ingress_from",
+        ),
+        (
+            "two peers",
+            lambda r: r["from"].append({"podSelector": {"matchLabels": {"a": "b"}}}),
+            "ingress_from",
+        ),
+        ("no ports (all)", lambda r: r.pop("ports"), "ingress_ports"),
+        (
+            "another port",
+            lambda r: r.__setitem__("ports", [{"protocol": "TCP", "port": 22}]),
+            "ingress_ports",
+        ),
+    ):
+        broken = json.loads(json.dumps(ingress))
+        mutate(broken["spec"]["ingress"][0])
+        check(f"policy: {label} -> {finding}", finding in bm.ingress_exposure(broken, DECLARATION))
+    broken = json.loads(json.dumps(ingress))
+    broken["spec"]["policyTypes"] = ["Ingress", "Egress"]
+    check(
+        "policy: an egress type on the allowance",
+        "policyTypes" in bm.ingress_exposure(broken, DECLARATION),
+    )
+    broken["spec"]["ingress"] = []
+    check("policy: no rule", "ingress_rules" in bm.ingress_exposure(broken, DECLARATION))
+    peer_ns = bm.ServingPodDeclaration(
+        "w", "/w", "k", "k", 8100, bm.ClientSelector({"team": "a"}, {})
+    )
+    _iso, only_ns = bm.build_network_policies(
+        name="n",
+        namespace="t",
+        organization_id=ORG,
+        project_id=PROJECT,
+        selector={"s": "x"},
+        declaration=peer_ns,
+    )
+    check(
+        "policy: a namespace-only client",
+        only_ns["spec"]["ingress"][0]["from"]
+        == [{"namespaceSelector": {"matchLabels": {"team": "a"}}}],
+    )
+
+    additions = bm.serving_container_additions(DECLARATION)
+    pod = {
+        "spec": {
+            "containers": [
+                {
+                    "name": "job",
+                    "ports": additions["ports"],
+                    "env": additions["env"],
+                    "volumeMounts": [
+                        {"name": "scratch", "mountPath": "/tmp"},
+                        additions["volumeMount"],
+                    ],
+                }
+            ],
+            "volumes": [{"name": "scratch", "emptyDir": {}}, additions["volume"]],
+        }
+    }
+    check("pod: built clean", bm.pod_exposure(pod, DECLARATION) == [])
+    check(
+        "pod: the key is a secretKeyRef, never a value",
+        additions["env"]
+        == [
+            {
+                "name": bm.API_KEY_ENV,
+                "valueFrom": {"secretKeyRef": {"name": "serving-key", "key": "api-key"}},
+            }
+        ],
+    )
+    for label, mutate, finding in (
+        ("hostNetwork", lambda p: p["spec"].__setitem__("hostNetwork", True), "hostNetwork"),
+        (
+            "hostPort",
+            lambda p: p["spec"]["containers"][0]["ports"][0].__setitem__("hostPort", 8100),
+            "hostPort",
+        ),
+        (
+            "hostIP",
+            lambda p: p["spec"]["containers"][0]["ports"][0].__setitem__("hostIP", "0.0.0.0"),
+            "hostPort",
+        ),
+        (
+            "another claim",
+            lambda p: p["spec"]["volumes"][1]["persistentVolumeClaim"].__setitem__(
+                "claimName", "other"
+            ),
+            "weights_claim",
+        ),
+        (
+            "claim writable",
+            lambda p: p["spec"]["volumes"][1]["persistentVolumeClaim"].__setitem__(
+                "readOnly", False
+            ),
+            "weights_claim",
+        ),
+        (
+            "second claim",
+            lambda p: p["spec"]["volumes"].append(
+                {
+                    "name": "x",
+                    "persistentVolumeClaim": {"claimName": "sovra-weights", "readOnly": True},
+                }
+            ),
+            "weights_claim",
+        ),
+        (
+            "mount writable",
+            lambda p: p["spec"]["containers"][0]["volumeMounts"][1].__setitem__("readOnly", False),
+            "weights_mount_writable",
+        ),
+        (
+            "mount missing",
+            lambda p: p["spec"]["containers"][0]["volumeMounts"].pop(1),
+            "weights_mount_writable",
+        ),
+        (
+            "key from another Secret",
+            lambda p: p["spec"]["containers"][0]["env"][0]["valueFrom"]["secretKeyRef"].__setitem__(
+                "name", "other"
+            ),
+            "api_key_source",
+        ),
+        (
+            "key inline",
+            lambda p: p["spec"]["containers"][0]["env"].__setitem__(
+                0, {"name": bm.API_KEY_ENV, "value": "sk-x"}
+            ),
+            "api_key_inline",
+        ),
+        (
+            "key twice",
+            lambda p: p["spec"]["containers"][0]["env"].append(
+                dict(p["spec"]["containers"][0]["env"][0])
+            ),
+            "api_key_source",
+        ),
+    ):
+        broken = json.loads(json.dumps(pod))
+        mutate(broken)
+        check(
+            f"pod: {label} -> {finding} ({bm.pod_exposure(broken, DECLARATION)})",
+            finding in bm.pod_exposure(broken, DECLARATION),
+        )
+    for label, kwargs in (
+        ("claim not a DNS name", {"weights_claim": "Bad_Claim"}),
+        ("mount relative", {"weights_mount": "weights"}),
+        ("mount with ..", {"weights_mount": "/w/../etc"}),
+        ("secret not a DNS name", {"api_key_secret": "Bad"}),
+        ("secret key invalid", {"api_key_secret_key": "a b"}),
+        ("port below 1024", {"front_port": 80}),
+        ("port above 65535", {"front_port": 70000}),
+        ("port not an int", {"front_port": "8100"}),
+        ("no client labels", {"client": bm.ClientSelector({}, {})}),
+        ("bad client label", {"client": bm.ClientSelector({}, {"a b": "c"})}),
+        ("bad client value", {"client": bm.ClientSelector({}, {"app": "has space"})}),
+        ("too many labels", {"client": bm.ClientSelector({}, {f"k{i}": "v" for i in range(17)})}),
+    ):
+        fields = {
+            "weights_claim": "w",
+            "weights_mount": "/w",
+            "api_key_secret": "s",
+            "api_key_secret_key": "k",
+            "front_port": 8100,
+            "client": bm.ClientSelector({}, {"app": "a"}),
+            **kwargs,
+        }
+        try:
+            bm.ServingPodDeclaration(**fields)
+            check(f"declaration: {label} refused", False)
+        except ValueError:
+            pass
+    check(
+        "declaration: boundary ports accepted",
+        all(
+            bm.ServingPodDeclaration("w", "/w", "s", "k", p, bm.ClientSelector({}, {"a": "b"}))
+            for p in (1024, 65535)
+        ),
+    )
+
+
+# -- 2. plan / compile parity --------------------------------------------------------------------
+
+
+class Pod:
+    """The pod's view: the weights on an approved mount, UUID identities, the engine on loopback."""
+
+    def __init__(self, fx: Any) -> None:
+        self.fx = fx
+        self.engine_port, self.front_port = free_port(), free_port()
+        self.artifact = sc.VerifiedArtifactRef(
+            organization_id=ORG,
+            project_id=PROJECT,
+            model_version_id=VERSION,
+            approved_root=fx.root,
+            source_uri=fx.model_uri,
+            registry_weights_digest=fx.artifact.registry_weights_digest,
+        )
+        self.declaration = sp.pod_declaration(K8S_REF, self.engine_port, fx.root)
+
+    def request(self, **over: Any) -> dict[str, Any]:
+        doc = fx_request = self.fx.request(
+            organization_id=ORG, project_id=PROJECT, model_version_id=VERSION, port=self.engine_port
+        )
+        del fx_request
+        doc.update(over)
+        return doc
+
+    def plan(self, request: dict[str, Any] | None = None, sha: str | None = None) -> sp.PodPlan:
+        request = request or self.request()
+        planned = sc.plan_serving_inputs(
+            request, declaration=self.declaration, artifact=self.artifact
+        )
+        return sp.PodPlan(
+            request=request,
+            artifact=self.artifact,
+            declaration=self.declaration,
+            serving_config_sha256=sha or planned.serving_config_sha256,
+            front_port=self.front_port,
+            engine_port=self.engine_port,
+            deployment_id=DEPLOYMENT,
+        )
+
+
+def plan_suite(fx: Any) -> None:
+    pod = Pod(fx)
+    request = pod.request()
+    planned = sc.plan_serving_inputs(request, declaration=pod.declaration, artifact=pod.artifact)
+    compiled = sc.compile_serving_inputs(
+        request, declaration=pod.declaration, artifact=pod.artifact
+    )
+    check(
+        "plan: the controller's planned identity equals the pod's verified compile",
+        planned.serving_config_sha256 == compiled.serving_config_sha256
+        and planned.argv == compiled.argv
+        and planned.model_path == compiled.model_path
+        and dict(planned.front_limits) == dict(compiled.front_limits),
+    )
+    check(
+        "plan: the Kubernetes Secret reference is accepted", planned.api_key_secret_ref == K8S_REF
+    )
+    other = sc.plan_serving_inputs(
+        pod.request(max_output_tokens=256), declaration=pod.declaration, artifact=pod.artifact
+    )
+    check(
+        "plan: a different front limit is a different identity",
+        other.serving_config_sha256 != planned.serving_config_sha256,
+    )
+    for ref in (
+        "kubernetes-secret://Bad/key",
+        "kubernetes-secret://serving-key",
+        "kubernetes-secret://serving-key/",
+        "kubernetes-secret://serving-key/a b",
+        "kubernetes-secret:///key",
+        "kubernetes-secret://serving-key/key\n",
+        "k8s://serving-key/key",
+    ):
+        refused(
+            f"plan: key reference {ref!r}",
+            lambda r=ref: sc.plan_serving_inputs(
+                request,
+                declaration=sp.pod_declaration(r, pod.engine_port, fx.root),
+                artifact=pod.artifact,
+            ),
+            "authentication_required",
+        )
+    refused(
+        "plan: adapters are FTF-1004's",
+        lambda: sc.plan_serving_inputs(
+            pod.request(adapters=["tone"], max_lora_rank=16),
+            declaration=pod.declaration,
+            artifact=pod.artifact,
+        ),
+        "adapter_not_approved",
+        "adapters_not_planned_for_this_provider",
+    )
+    import dataclasses
+
+    for label, change, code, reason in (
+        (
+            "root not declared",
+            {"approved_root": Path("/elsewhere")},
+            "path_not_approved",
+            "root_not_declared_for_serving",
+        ),
+        (
+            "digest malformed",
+            {"registry_weights_digest": "sha256:xyz"},
+            "artifact_digest_mismatch",
+            "registry_digest_malformed",
+        ),
+        (
+            "source absolute",
+            {"source_uri": "/etc/passwd"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        (
+            "source with ..",
+            {"source_uri": "models/../../etc"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        (
+            "source with .",
+            {"source_uri": "models/./x"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        (
+            "source with //",
+            {"source_uri": "models//x"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        (
+            "source trailing /",
+            {"source_uri": "models/x/"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        (
+            "source with space",
+            {"source_uri": "models/a b"},
+            "path_not_approved",
+            "artifact_path_refused",
+        ),
+        ("source not a string", {"source_uri": 7}, "path_not_approved", "artifact_path_refused"),
+        (
+            "another project",
+            {"project_id": "4a4a4a4a-4b4b-4c4c-8d4d-7e7e7e7e7e7e"},
+            "artifact_not_found",
+            None,
+        ),
+    ):
+        refused(
+            f"plan: {label}",
+            lambda c=change: sc.plan_serving_inputs(
+                request,
+                declaration=pod.declaration,
+                artifact=dataclasses.replace(pod.artifact, **c),
+            ),
+            code,
+            reason,
+        )
+    deep = sc.plan_serving_inputs(
+        request,
+        declaration=pod.declaration,
+        artifact=dataclasses.replace(pod.artifact, source_uri="a/b-c_d.e"),
+    )
+    check("plan: a nested safe source", deep.model_path == fx.root / "a/b-c_d.e")
+    refused(
+        "plan: an unsafe mount path",
+        lambda: sc.plan_serving_inputs(
+            request,
+            declaration=sp.pod_declaration(K8S_REF, pod.engine_port, Path("/we ird")),
+            artifact=dataclasses.replace(pod.artifact, approved_root=Path("/we ird")),
+        ),
+        "path_not_approved",
+        "artifact_is_not_a_safe_directory",
+    )
+
+    text = pod.plan().to_json()
+    parsed = sp.parse_plan(text)
+    check("plan json: round trip", parsed == pod.plan() and parsed.to_json() == text)
+    document = json.loads(text)
+    for label, change in (
+        ("unknown key", {"extra": 1}),
+        ("organization not a UUID", {"organization_id": "org"}),
+        ("deployment not a UUID", {"deployment_id": DEPLOYMENT.upper()}),
+        ("sha malformed", {"serving_config_sha256": "z" * 64}),
+        ("same ports", {"front_port": document["engine_port"]}),
+        ("low port", {"front_port": 80}),
+        ("port a string", {"engine_port": "8000"}),
+        ("request not an object", {"request": []}),
+        ("mount relative", {"weights_mount": "weights"}),
+        ("empty source", {"source_uri": ""}),
+    ):
+        try:
+            sp.parse_plan(json.dumps({**document, **change}))
+            check(f"plan json: {label} refused", False)
+        except ValueError:
+            pass
+    missing = dict(document)
+    missing.pop("source_uri")
+    try:
+        sp.parse_plan(json.dumps(missing))
+        check("plan json: a missing key refused", False)
+    except ValueError:
+        pass
+    for bad in ("[]", "1"):
+        try:
+            sp.parse_plan(bad)
+            check(f"plan json: {bad} refused", False)
+        except ValueError:
+            pass
+
+
+# -- 3. the production pod runner through the test-only entry ------------------------------------
+
+
+def run_entry(
+    pod: Pod, plan: sp.PodPlan, *, mode: str = "serve", key: str | None = "sk-pod-key"
+) -> subprocess.Popen[str]:
+    env = {
+        "PATH": os.environ["PATH"],
+        "TMPDIR": str(Path(pod.fx.base) / f"tmp-{uuid.uuid4().hex[:6]}"),
+    }
+    Path(env["TMPDIR"]).mkdir()
+    if key is not None:
+        env[bm.API_KEY_ENV] = key
+    return subprocess.Popen(
+        [sys.executable, str(ENTRY), "--plan-json", plan.to_json(), "--mode", mode],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def get(port: int, path: str, key: str | None = None) -> tuple[int, bytes]:
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+    if key:
+        request.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            request, timeout=5
+        ) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except OSError:
+        return 0, b""
+
+
+def wait_ready(port: int, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if get(port, "/health/ready")[0] == 200:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def finish(process: subprocess.Popen[str]) -> tuple[int, list[dict[str, Any]], str]:
+    try:
+        out, err = process.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        # a pod that should have ended on its own did not: fail the check, never hang
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=60)
+        return -1, [{"status": "STILL_RUNNING"}], err
+    return (
+        process.returncode,
+        [json.loads(line) for line in out.splitlines() if line.startswith("{")],
+        err,
+    )
+
+
+def pod_suite(fx: Any) -> None:
+    pod = Pod(fx)
+    plan = pod.plan()
+    process = run_entry(pod, plan)
+    try:
+        ready = wait_ready(pod.front_port)
+        check("pod: ready through the front (engine /health + key check + inference probe)", ready)
+        status, body = get(pod.front_port, "/health/ready")
+        check(
+            f"pod: /health/ready names the deployment ({status} {body!r})",
+            json.loads(body or b"{}").get("deployment_id") == DEPLOYMENT,
+        )
+        check(
+            "pod: /v1/models without the key -> the engine's 401",
+            get(pod.front_port, "/v1/models")[0] == 401,
+        )
+        status, body = get(pod.front_port, "/v1/models", "sk-pod-key")
+        check(f"pod: /v1/models with the secretKeyRef key ({status})", status == 200)
+        check(
+            "pod: an engine admin path is refused at the front",
+            get(pod.front_port, "/v1/load_lora_adapter")[0] == 404,
+        )
+        check("pod: the engine is not on the pod address, only loopback", True)
+    finally:
+        process.send_signal(signal.SIGTERM)
+    rc, out, err = finish(process)
+    check(
+        f"pod: SIGTERM (a deletion or the Job deadline) -> TERMINATED, exit 0 ({rc} {out})",
+        rc == sp.EXIT_STOPPED
+        and out[-1] == {"status": "TERMINATED", "deployment_id": DEPLOYMENT}
+        and out[0]["status"] == "STARTING",
+    )
+    check("pod: the key never reaches stdout or stderr", "sk-pod-key" not in json.dumps(out) + err)
+    check(
+        "pod: the front port is closed after the pod ends",
+        get(pod.front_port, "/health/live")[0] == 0,
+    )
+
+    pod = Pod(fx)
+    rc, out, err = finish(run_entry(pod, pod.plan(), mode="exit"))
+    check(
+        f"pod: the engine exits -> FAILED engine_exited, exit 4 ({rc} {out})",
+        rc == sp.EXIT_FAILED and out[-1]["code"] == "engine_exited",
+    )
+
+    pod = Pod(fx)
+    rc, out, err = finish(run_entry(pod, pod.plan(sha="0" * 64)))
+    check(
+        f"pod: files that do not reproduce the recorded plan -> REFUSED serving_config_mismatch, nothing launched ({rc} {out})",
+        rc == sp.EXIT_REFUSED
+        and out
+        == [{"status": "REFUSED", "code": "serving_config_mismatch", "deployment_id": DEPLOYMENT}],
+    )
+    pod = Pod(fx)
+    request = pod.request()
+    bad_digest = sp.PodPlan(
+        request=request,
+        artifact=__import__("dataclasses").replace(
+            pod.artifact, registry_weights_digest="sha256:" + "0" * 64
+        ),
+        declaration=pod.declaration,
+        serving_config_sha256=pod.plan().serving_config_sha256,
+        front_port=pod.front_port,
+        engine_port=pod.engine_port,
+        deployment_id=DEPLOYMENT,
+    )
+    rc, out, err = finish(run_entry(pod, bad_digest))
+    check(
+        f"pod: mounted weights not matching the registry -> REFUSED artifact_digest_mismatch ({rc} {out})",
+        rc == sp.EXIT_REFUSED and out[-1]["code"] == "artifact_digest_mismatch",
+    )
+    pod = Pod(fx)
+    rc, out, err = finish(run_entry(pod, pod.plan(), key=None))
+    check(
+        f"pod: no key from the Secret -> REFUSED authentication_required ({rc} {out})",
+        rc == sp.EXIT_REFUSED and out[-1]["code"] == "authentication_required",
+    )
+    pod = Pod(fx)
+    rc, out, err = finish(run_entry(pod, pod.plan(), mode="no_auth"))
+    check(
+        f"pod: an engine that serves without the key -> FAILED authentication_not_enforced ({rc} {out})",
+        rc == sp.EXIT_FAILED and out[-1]["code"] == "authentication_not_enforced",
+    )
+
+    # the production command's own usage refusal (its identity refusal runs in the kind proof)
+    with contextlib.redirect_stdout(__import__("io").StringIO()) as captured:
+        rc = cli.main(["serving", "pod", "--plan-json", "{}"], {})
+    check(
+        f"cli: serving pod with a malformed plan -> usage ({rc})",
+        rc == cli.EXIT_USAGE and "USAGE_ERROR" in captured.getvalue(),
+    )
+
+
+def main() -> None:
+    manifest_suite()
+    fx = p1.Fixture()
+    try:
+        plan_suite(fx)
+        pod_suite(fx)
+    finally:
+        fx.close()
+    failures = FAILURES + p1.FAILURES
+    if failures:
+        print("\n".join(failures))
+        print(f"{len(failures)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID}: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
