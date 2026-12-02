@@ -1335,6 +1335,28 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
     refused(
         "empty secret", Case(fx, gate, factory, secret=Secret("")), "BLOCKED", "secret_unavailable"
     )
+    for label, secret in (("backend failure", Secret(RuntimeError("down"))), ("empty", Secret(""))):
+        outcome = Case(fx, gate, factory, secret=secret).start()
+        check(
+            f"secret {label}: BLOCKED is blocked_external ({outcome.to_dict()})",
+            outcome.blocked_external is True and outcome.to_dict()["blocked_external"] is True,
+        )
+    import dataclasses
+
+    case = Case(fx, gate, factory)
+    original_compile = case.controller._compile
+
+    def tampered(*args: Any) -> Any:
+        compiled = original_compile(*args)
+        return dataclasses.replace(compiled, argv=(*compiled.argv, "--trust-remote-code"))
+
+    case.controller._compile = tampered
+    refused(
+        "argv tampered after compile: re-checked before anything is leased",
+        case,
+        "REFUSED",
+        "remote_code_refused",
+    )
     no_gpu = t5.Host()
     no_gpu.commands["nvidia-smi"] = t5.nv.CommandResult(127, "", "nvidia-smi: not found")
     case = Case(fx, gate, factory, host=no_gpu)
@@ -1343,6 +1365,26 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
         f"no GPU: BLOCKED nvidia_smi_failed (got {result.status} {result.code})",
         result.status == "BLOCKED" and result.code == "nvidia_smi_failed",
     )
+    check(
+        f"no GPU: the provider's own blocked_external is carried ({result.to_dict()})",
+        result.blocked_external is False,
+    )
+    for external in (True, False):
+        case = Case(fx, gate, factory)
+        blocked = lp.ProviderBlocked(
+            "local_nvidia", "BLOCKED", "probe", "gpu_absent", "d", external, ("probe",)
+        )
+        case.controller._provider = type(
+            "Blocked", (), {"provision_now": lambda self, request, b=blocked: b}
+        )()
+        result = case.start()
+        check(
+            f"provider BLOCKED blocked_external={external} carried ({result.to_dict()})",
+            result.status == "BLOCKED"
+            and result.code == "gpu_absent"
+            and result.blocked_external is external
+            and ("blocked_external" in result.to_dict()) is external,
+        )
     check("no GPU: no process, no record", case.events == [] and not any(case.run_dir.iterdir()))
     busy = t803.FakeLeaseStore()
     busy.acquire_result = lp.LeaseStoreRefused("device_busy")
@@ -1361,6 +1403,27 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
         "REFUSED",
         "deployment_key_in_use",
         leased=True,
+    )
+    # a launched engine whose identity cannot be read is ended, never supervised blind
+    from unittest import mock
+
+    case = Case(fx, gate, factory)
+    began = time.monotonic()
+    with mock.patch.object(vc, "process_start_time", lambda pid: None):
+        thread = case.start_async("no-identity")
+        thread.join(15)
+    record = case.record(str(case.result.deployment.id)) if case.result is not None else {}
+    check(
+        f"no start time: the child is killed and the record closed engine_exited ({case.result})",
+        not thread.is_alive()
+        and case.result.code == "engine_exited"
+        and case.result.deployment.state == "terminated"
+        and time.monotonic() - began < 10,
+    )
+    del record
+    check(
+        f"no start time: the lease is released ({case.leases.calls})",
+        [c[0] for c in case.leases.calls] == ["acquire", "release"],
     )
 
 
@@ -1794,6 +1857,141 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
 
 
 # -- probe, settings, helpers ------------------------------------------------------------------
+
+
+def scripted_stop(
+    alive: list[bool], clock: list[float], grace: float
+) -> tuple[bool, list[tuple[str, ...]]]:
+    """`_stop_engine` with the process checks, signals, clock and sleep scripted: the exact call
+    sequence pins the TERM wait, the early exit and the final verdict."""
+    from unittest import mock
+
+    calls: list[tuple[str, ...]] = []
+    alive_it, clock_it = iter(alive), iter(clock)
+    settings = vc.ServingSettings(
+        "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, stop_grace_s=grace
+    )
+    controller = vc.ServingController(
+        organization_id=ORG,
+        settings=settings,
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: next(clock_it),
+        sleep=lambda seconds: calls.append(("sleep",)),
+    )
+
+    def checked(pid: int, start_time: int) -> bool:
+        calls.append(("alive",))
+        return next(alive_it)
+
+    with (
+        mock.patch.object(vc, "_alive", checked),
+        mock.patch.object(vc.os, "killpg", lambda pid, sig: calls.append(("kill", sig.name))),
+    ):
+        verdict = controller._stop_engine(4242, 7)
+    return verdict, calls
+
+
+def edge_suite() -> None:
+    # /proc/<pid>/stat parsing: the start time is field 22; comm may hold spaces and ')'
+    after = ["S"] + [str(i) for i in range(1, 19)] + ["987"]
+    check(
+        "stat: exactly 20 fields after comm",
+        vc.stat_start_time("1 (a b) " + " ".join(after)) == 987,
+    )
+    check(
+        "stat: 19 fields is too short", vc.stat_start_time("1 (a) " + " ".join(after[:-1])) is None
+    )
+    check("stat: comm with ') '", vc.stat_start_time("1 (x) y) " + " ".join(after)) == 987)
+    for state in ("Z", "X"):
+        check(
+            f"stat: state {state} is not running",
+            vc.stat_start_time("1 (a) " + " ".join([state, *after[1:]])) is None,
+        )
+    check("stat: own process has a start time", vc.process_start_time(os.getpid()) is not None)
+
+    idle = vc.ServingController(
+        organization_id=ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+    )
+    check("health before any launch: neither live nor ready", idle.health() == (False, False))
+    check("serving id before any launch: none", idle.serving_id() is None)
+    zombie = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    started = vc.process_start_time(zombie.pid)
+    deadline = time.monotonic() + 5
+    while vc.process_start_time(zombie.pid) is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    check(
+        "an exited, unreaped child reads as gone (zombie)",
+        started is not None
+        and vc.process_start_time(zombie.pid) is None
+        and zombie.returncode is None,
+    )
+    zombie.wait()
+    verdict, calls = scripted_stop([False], [], 5.0)
+    check(f"stop: already gone -> True, no signal ({calls})", verdict and calls == [("alive",)])
+    verdict, calls = scripted_stop([True, False], [0.0, 1.0], 5.0)
+    check(
+        f"stop: gone during the TERM wait -> True at once, no KILL ({calls})",
+        verdict and calls == [("alive",), ("kill", "SIGTERM"), ("alive",)],
+    )
+    verdict, calls = scripted_stop([True, True, False], [0.0, 0.0, 0.0, 20.0], 0.0)
+    check(
+        f"stop: a zero grace never waits at its deadline; KILL follows ({calls})",
+        verdict
+        and calls == [("alive",), ("kill", "SIGTERM"), ("alive",), ("kill", "SIGKILL"), ("alive",)],
+    )
+    verdict, calls = scripted_stop([True, True, True], [0.0, 0.0, 0.0, 20.0], 0.0)
+    check(f"stop: still there after KILL -> False ({calls})", verdict is False)
+    verdict, calls = scripted_stop([True, True, True, False], [0.0, 1.0, 9.0, 0.0, 0.0], 5.0)
+    check(
+        f"stop: waits out the grace, sleeping between checks ({calls})",
+        verdict
+        and calls
+        == [
+            ("alive",),
+            ("kill", "SIGTERM"),
+            ("alive",),
+            ("sleep",),
+            ("alive",),
+            ("kill", "SIGKILL"),
+            ("alive",),
+        ],
+    )
+
+    # the health answer must name this deployment's id exactly as recorded
+    port = free_port()
+    row = vc.DeploymentRow(
+        id="Dep-Upper ",
+        project_id=str(PROJECT),
+        model_version_id=str(VERSION),
+        deployment_key="k",
+        serving_provider="local_nvidia",
+        serving_config_sha256=CONFIG_SHA,
+        weights_digest=DIGEST,
+        vllm_version="0.34.0",
+        endpoint="127.0.0.1:1",
+        health_endpoint=f"127.0.0.1:{port}",
+        provider_ref="lease-1",
+        state="ready",
+        failure_code=None,
+    )
+    fake = FakeHealth(port, {"/health/live": (200, {"deployment_id": "Dep-Upper "})})
+    try:
+        check("own health: the exact recorded id", vc._own_health(row, "live") == 200)
+        fake.answers["/health/live"] = (200, {"deployment_id": "dep-upper"})
+        check(
+            "own health: a case/space variant is foreign",
+            vc._own_health(row, "live") == vc._FOREIGN,
+        )
+    finally:
+        fake.close()
 
 
 def probe_suite() -> None:
@@ -2376,6 +2574,7 @@ def main() -> None:
     store_suite()
     binding_suite()
     probe_suite()
+    edge_suite()
     settings_suite()
     controller_suite()
     cli_suite()

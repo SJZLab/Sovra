@@ -483,6 +483,12 @@ def process_start_time(pid: int) -> int | None:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
     except (OSError, ValueError):
         return None
+    return stat_start_time(stat)
+
+
+def stat_start_time(stat: str) -> int | None:
+    """Field 22 (`starttime`) of a `/proc/<pid>/stat` line; None for a zombie or dead process or
+    a line too short to hold it. Fields count after `(comm)`, which may hold spaces."""
     fields = stat.rsplit(")", 1)[-1].split()
     if len(fields) < 20 or fields[0] in {"Z", "X"}:
         return None  # an exited (zombie / dead) process is not running
@@ -648,6 +654,12 @@ class ServingController:
             status, external = _REFUSAL.get(exc.state, ("REFUSED", False))
             return ServingOutcome(status, exc.code, blocked_external=external)
         try:
+            # the exact argv about to run, against this host's declaration, before anything is
+            # leased or recorded
+            check_vllm_arguments(compiled.argv, self._settings.declaration())
+        except VllmServingConfigError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        try:
             api_key = self._secrets.resolve(self._settings.api_key_secret_ref)
         except Exception:  # noqa: BLE001 -- every secret failure is the same typed block
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
@@ -759,7 +771,6 @@ class ServingController:
         api_key: str,
         lease: ComputeLease,
     ) -> ServingOutcome:
-        check_vllm_arguments(compiled.argv, self._settings.declaration())
         base, run_file = self._run_paths(row.id)
         for sub in ("home", "tmp", "cache"):
             (base / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -781,6 +792,8 @@ class ServingController:
             return self._close(row, lease.lease_id, "engine_launch_failed")
         start_time = process_start_time(process.pid)
         if start_time is None:
+            # no identity to supervise by: end our own child (Popen holds its pid until reaped)
+            process.kill()
             process.wait()
             return self._close(row, lease.lease_id, "engine_exited")
         self._write_run_file(run_file, row, process.pid, start_time)
@@ -881,16 +894,11 @@ class ServingController:
                 return True
             deadline = self._clock() + wait
             while self._clock() < deadline:
-                if self._reaped(pid) or not _alive(pid, start_time):
+                # an exited child is a zombie until reaped, and a zombie is not alive
+                if not _alive(pid, start_time):
                     return True
                 self._sleep(0.2)
         return not _alive(pid, start_time)
-
-    def _reaped(self, pid: int) -> bool:
-        supervision = self._supervision
-        if supervision is not None and supervision.process.pid == pid:
-            return supervision.process.poll() is not None
-        return False
 
     def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
         """The engine is verifiably gone (or never started): release the lease, close the record.
