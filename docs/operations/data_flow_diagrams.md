@@ -76,9 +76,24 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   `history`.
 - **Empty surfaces.** `source`, `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
   nothing. Under this profile every call on those surfaces is refused before a socket opens.
-- **Scope.** The shipped Docker stack's `api` service runs the readiness bootstrap
-  (`app.config.docker_local_stack`), not the product API. CI runs the routed transports with
-  `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
+- **Scope.** The development Docker stack's `api` service (`infra/docker`) runs the readiness
+  bootstrap (`app.config.docker_local_stack`), not the product API. CI runs the routed transports
+  with `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
+- **Internal placement (FTF-R008-P1b).** `infra/internal/compose.yaml` runs the product API and the
+  web UI as the two declared front doors (Control-plane ruling (A)), the only two published ports, on the operator's host address (loopback
+  by default):
+  - the browser loads the UI from `factory-web` (static pages, no data of its own) and calls the
+    API directly (F01). The API grants CORS to exactly the web front door's origin
+    (`SOVRA_OIDC_ALLOWED_ORIGIN`, set from `SOVRA_PUBLIC_WEB_ORIGIN`) and to no other origin;
+  - the API's flows are the ones drawn below;
+  - the workers run as command-line jobs (`docker compose run`), with their entry points as listed
+    in section 6;
+  - the Factory reaches MLflow with HTTP Basic as `sovra-factory` (the same `mlflow` call site,
+    which now has a second authentication mode).
+
+  The placement starts with `SOVRA_PRIVATE_BOUNDARY` unset, so the API logs that the boundary is
+  not enforced. Its own manifest, network policies and egress limits are FTF-R008-P2 (FTF-0902
+  templates). Until then this map's strict-privacy verdict does not describe that placement.
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.
@@ -219,6 +234,11 @@ These are the limits of this map. They are not claims about the product.
   `add_route` and websocket routes are not walked; none exist today.
 
   The inventory also does not cover these:
+  - **Deployment glue outside those directories.** `infra/internal` has its own one-shot jobs: the
+    Factory migration job (`factory/migrate.py`, Postgres as the migration owner), the bucket job
+    (boto3 to the Factory's own SeaweedFS) and the shell entry points of the API and workers. They
+    stay inside the placement's internal `data` network. They are checked by
+    `tests/integration/test_internal_placement.py`, not by this map.
   - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The `kubectl`
     binary is covered separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
