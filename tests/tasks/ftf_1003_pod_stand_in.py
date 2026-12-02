@@ -28,8 +28,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api")]
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # noqa: E402
     HttpEngineProbe,
 )
-from workers.deploy.byoc_serving_manifests import API_KEY_ENV  # noqa: E402
-from workers.deploy.serving_pod import parse_plan, run_pod  # noqa: E402
+from workers.deploy.serving_pod import API_KEY_ENV, parse_plan, run_pod  # noqa: E402
 
 STAND_IN = Path(__file__).resolve().parent / "ftf_1003_stand_in_engine.py"
 

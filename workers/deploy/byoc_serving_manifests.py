@@ -28,6 +28,8 @@ from packages.security.network_policy_templates import (
     render_network_policy_manifest,
 )
 
+from workers.deploy.serving_pod import API_KEY_ENV
+
 _DNS_LABEL: Final = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _LABEL_KEY: Final = re.compile(
     r"([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?"
@@ -35,7 +37,6 @@ _LABEL_KEY: Final = re.compile(
 _LABEL_VALUE: Final = re.compile(r"([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?")
 _SECRET_KEY: Final = re.compile(r"[-._a-zA-Z0-9]{1,253}")
 _MOUNT: Final = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
-API_KEY_ENV: Final = "SOVRA_SERVING_API_KEY"
 WEIGHTS_VOLUME: Final = "weights"
 _EXPOSING_SPEC_KEYS: Final = ("externalIPs", "externalName", "externalTrafficPolicy")
 

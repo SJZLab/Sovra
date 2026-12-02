@@ -57,6 +57,8 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     stop_process_group,
 )
 
+# the endpoint key's environment variable, set by the Job's `secretKeyRef` (byoc_serving_manifests)
+API_KEY_ENV: Final = "SOVRA_SERVING_API_KEY"
 EXIT_STOPPED: Final = 0
 EXIT_REFUSED: Final = 3
 EXIT_FAILED: Final = 4

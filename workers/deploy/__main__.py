@@ -119,8 +119,7 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
         validate_with_pinned_vllm,
     )
     from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import HttpEngineProbe
-    from workers.deploy.byoc_serving_manifests import API_KEY_ENV
-    from workers.deploy.serving_pod import launch_pinned_engine, parse_plan, run_pod
+    from workers.deploy.serving_pod import API_KEY_ENV, launch_pinned_engine, parse_plan, run_pod
 
     try:
         plan = parse_plan(plan_json)
