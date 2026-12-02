@@ -843,7 +843,7 @@ def check_bound_release(
         ident = started[0] if started else None
         check(
             f"{label}: started=(the engine group it stopped,) ({started})",
-            started is not None
+            ident is not None
             and len(started) == 1
             and ident.pgid == ident.leader_pid
             and (ident.leader_pid, ident.leader_start_ticks) in done["recorded_engines"]
@@ -1273,6 +1273,7 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     check(
         "happy: the released engine group is the recorded engine",
         bool(case.terminations)
+        and bool(case.terminations[0]["started"])
         and case.terminations[0]["started"][0].leader_pid == engine_pid
         and case.terminations[0]["started"][0].leader_start_ticks == doc["engine_start_time"],
     )
@@ -1287,8 +1288,17 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and final.observation == "recorded",
     )
     check("happy: health after stop", case.controller.health() == (False, False))
-    replay = case.controller.stop(PROJECT, uuid.UUID(deployment_id))
-    check("happy: stop replay", replay.status == "TERMINATED" and replay.deployment is not None)
+    # (only once the record is closed: a stop of a still-open record would signal the recorded
+    # controller, which is this very test process)
+    replay = (
+        case.controller.stop(PROJECT, uuid.UUID(deployment_id))
+        if case.store.get(PROJECT, uuid.UUID(deployment_id)).state == "terminated"
+        else None
+    )
+    check(
+        "happy: stop replay",
+        replay is not None and replay.status == "TERMINATED" and replay.deployment is not None,
+    )
     check(
         "happy: outcome dict",
         result.to_dict()["status"] == "TERMINATED"
@@ -1839,6 +1849,7 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
     check(
         "orphan stop: the released group is the recorded orphan",
         bool(case.terminations)
+        and bool(case.terminations[0]["started"])
         and case.terminations[0]["started"][0].leader_pid == orphan.pid
         and case.terminations[0]["started"][0].leader_start_ticks == start_time,
     )
