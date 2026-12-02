@@ -209,8 +209,9 @@ def trace_source_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> 
 def postgres_source_pin(conninfo: str) -> dict[str, str]:
     """Refuse-before-connect for the Postgres source (FTF-H027-P4c-B). No private boundary:
     nothing (`{}`). With one: the conninfo must name exactly one TCP host and port declared
-    on the `source` surface (no socket path, no host list, no `hostaddr` of its own); the
-    declared endpoint's validated address is returned as `hostaddr`, so the driver dials
+    on the `source` surface (no socket path, no host list, no `hostaddr` or `service` of its
+    own); the declared endpoint's validated address and port are returned as `hostaddr` and
+    `port`, so the driver dials
     exactly that address. A refusal is `TraceSourceDestinationRefusedError` before any
     connection; a declared endpoint that does not resolve is `SourceUnavailableError`."""
     if not _boundary_may_apply():
@@ -234,15 +235,17 @@ def postgres_source_pin(conninfo: str) -> dict[str, str]:
     host_or_none = host if isinstance(host, str) and host and "," not in host else None
     port = int(port_text) if port_text.isdigit() else None
     try:
-        if params.get("hostaddr") is not None:
-            # An address of its own would let the driver dial past the declared name.
+        if any(params.get(key) is not None for key in ("hostaddr", "service")):
+            # An address or service of its own would let the driver dial past the declared
+            # name and port.
             host_or_none = None
         pinned = admit_tcp_destination(boundary, SOURCE_SURFACE, host_or_none, port)
     except BoundaryTransportError:
         raise SourceUnavailableError("the declared Postgres source did not resolve") from None
     except BOUNDARY_REFUSALS:
         raise TraceSourceDestinationRefusedError() from None
-    return {"hostaddr": pinned}
+    # Both pinned explicitly: libpq's own PGPORT / PGSERVICE defaults never apply.
+    return {"hostaddr": pinned, "port": str(port)}
 
 
 class UnknownSourceContractError(SourceUnavailableError):

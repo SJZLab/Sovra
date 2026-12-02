@@ -479,6 +479,8 @@ def test_postgres_source() -> None:
         ("a host list", _boundary(source=[pg]), "host=127.0.0.1,10.0.0.1 port=5432,5432"),
         ("an address of its own", _boundary(source=[pg]), f"{config.conninfo} hostaddr=10.0.0.1"),
         ("the default port", _boundary(source=[{**pg, "port": 6000}]), "host=127.0.0.1"),
+        ("another port", _boundary(source=[pg]), "host=127.0.0.1 port=5433 dbname=d"),
+        ("a service of its own", _boundary(source=[pg]), f"{config.conninfo} service=elsewhere"),
     ):
         calls.clear()
         with _ProcessBoundary(boundary):
@@ -503,7 +505,35 @@ def test_postgres_source() -> None:
         f"Postgres source declared on source: the driver is pinned to the validated address "
         f"({calls})",
         isinstance(routed, _Stop)
-        and calls == [(config.conninfo, {"autocommit": False, "hostaddr": "127.0.0.1"})],
+        and calls
+        == [(config.conninfo, {"autocommit": False, "hostaddr": "127.0.0.1", "port": "5432"})],
+    )
+    calls.clear()
+    bare = "host=127.0.0.1 dbname=d user=u"
+    os.environ["PGPORT"] = "6000"
+    try:
+        with _ProcessBoundary(_boundary(source=[pg])):
+            run(trace.PostgresSourceConfig(**{**config.__dict__, "conninfo": bare}))
+    finally:
+        os.environ.pop("PGPORT", None)
+    check(
+        cid,
+        f"a conninfo naming no port is pinned to the declared default port, never to libpq's "
+        f"PGPORT ({calls})",
+        calls == [(bare, {"autocommit": False, "hostaddr": "127.0.0.1", "port": "5432"})],
+    )
+    calls.clear()
+    with _ProcessBoundary(_boundary(source=[{**pg, "host": "db.invalid"}])):
+        down = run(
+            trace.PostgresSourceConfig(
+                **{**config.__dict__, "conninfo": "host=db.invalid port=5432 dbname=d"}
+            )
+        )
+    check(
+        cid,
+        f"a declared source that does not resolve is SourceUnavailableError (an outage, not a "
+        f"refusal), before connect ({down!r})",
+        type(down) is trace.SourceUnavailableError and calls == [],
     )
     calls.clear()
     with _ProcessBoundary(None):
@@ -531,7 +561,11 @@ def test_platform_database() -> None:
         engine = boundary_database.create_platform_engine(url)
         creator_args = engine.dialect.create_connect_args(engine.url)
         engine.dispose()
-    check(cid, f"declared on data: pinned ({pinned!r})", pinned == {"hostaddr": "127.0.0.1"})
+    check(
+        cid,
+        f"declared on data: pinned to address and port ({pinned!r})",
+        pinned == {"hostaddr": "127.0.0.1", "port": 5432},
+    )
     with _ProcessBoundary(_boundary(data=[pg])):
         kwargs_seen: dict[str, Any] = {}
         real = boundary_database.create_engine
@@ -548,7 +582,8 @@ def test_platform_database() -> None:
     check(
         cid,
         f"the engine gets the pin merged into its own connect_args ({kwargs_seen})",
-        kwargs_seen.get("connect_args") == {"connect_timeout": 3, "hostaddr": "127.0.0.1"}
+        kwargs_seen.get("connect_args")
+        == {"connect_timeout": 3, "hostaddr": "127.0.0.1", "port": 5432}
         and creator_args is not None,
     )
     for label, boundary, candidate in (
@@ -557,6 +592,8 @@ def test_platform_database() -> None:
         ("another port", _boundary(data=[pg]), url.replace(":5432", ":5433")),
         ("an address of its own", _boundary(data=[pg]), f"{url}?hostaddr=10.0.0.1"),
         ("a host in the query", _boundary(data=[pg]), f"{url}?host=10.0.0.1"),
+        ("a port in the query", _boundary(data=[pg]), f"{url}?port=5433"),
+        ("a service in the query", _boundary(data=[pg]), f"{url}?service=elsewhere"),
         ("a host list", _boundary(data=[pg]), url.replace("127.0.0.1:5432", "127.0.0.1,10.0.0.1")),
         ("another backend", _boundary(data=[pg]), "mysql://app@127.0.0.1:5432/x"),
     ):
@@ -585,12 +622,24 @@ def test_platform_database() -> None:
     )
     with _ProcessBoundary(_boundary()):
         local = _outcome(lambda: args("sqlite:///tmp/x.db"))
+    os.environ["PGPORT"] = "6000"
+    try:
+        with _ProcessBoundary(_boundary(data=[pg])):
+            portless = _outcome(lambda: args("postgresql+psycopg://app@127.0.0.1/sovra"))
+    finally:
+        os.environ.pop("PGPORT", None)
     with _ProcessBoundary(None):
         plain = _outcome(lambda: args(url))
     check(
         cid,
         "a SQLite file and the no-boundary path are unchanged",
         local == {} and plain == {},
+    )
+    check(
+        cid,
+        f"a URL naming no port is checked and pinned at the default port, never libpq's "
+        f"PGPORT ({portless!r})",
+        portless == {"hostaddr": "127.0.0.1", "port": 5432},
     )
     sites = {
         "apps/api/app/main.py": "create_platform_engine(app_settings.database_url)",
@@ -599,6 +648,9 @@ def test_platform_database() -> None:
         "workers/training/compute_estimate_binding.py": "create_platform_engine(url)",
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
+        "apps/api/alembic/env.py": (
+            'connect_args=platform_database_connect_args(configuration["sqlalchemy.url"])'
+        ),
     }
     for path, call in sites.items():
         check(
@@ -669,6 +721,115 @@ def test_deadline_through_boundary() -> None:
     )
 
 
+# -- the environment half of every lazy gate ----------------------------------------------
+
+_POLICY_CODE = (
+    "import ipaddress\n"
+    "from packages.security.url_policy import ConnectionPolicy\n"
+    "POLICY = ConnectionPolicy(name='p4cb', allowed_schemes=frozenset({'http'}), "
+    "allowed_ports=frozenset({%d}), "
+    "explicit_private_allowlist=(ipaddress.ip_network('127.0.0.1/32'),))\n"
+)
+
+# (module label, setup + call code, the refusal's class name). Each runs in a fresh process
+# with SOVRA_PRIVATE_BOUNDARY naming a manifest that declares nothing, and imports only the
+# module under test before the call -- so for every lazily gated module the variable alone
+# is what routes it. (The preview loads the boundary module itself and has no lazy gate.)
+ENV_GATE_CALLS: list[tuple[str, str, str]] = [
+    (
+        "secret manager",
+        "from packages.litellm_client import secret_manager_integration as m\n"
+        "call = lambda: m.resolve_secret_ref('openbao://secret/f/o/k', "
+        "config=m.OpenBaoConfig(address=BASE, token='t'))",
+        "SecretBackendRefusedError",
+    ),
+    (
+        "Argilla client",
+        "from packages.integrations.argilla import client as m\n"
+        "call = lambda: m.ArgillaClient(BASE, POLICY, api_key='k').get_status()",
+        "ArgillaRejectedError",
+    ),
+    (
+        "MLflow client",
+        "from packages.integrations.mlflow import client as m\n"
+        "call = lambda: m.MlflowClient(BASE, POLICY).get_or_create_experiment('e')",
+        "TrackingRejectedError",
+    ),
+    (
+        "S3/MinIO preview",
+        "from app.datasets import s3_minio_source_validation_metadata_preview as m\n"
+        "from app.services.storage_semantics_client import S3Credentials, S3Endpoint\n"
+        "cfg = m.S3MinioSourceConfig(endpoint=S3Endpoint(scheme='http', host='127.0.0.1', "
+        "port=PORT), credentials=S3Credentials(access_key='a', secret_key='s'), "
+        "bucket='bucket', tenant_key_prefix='tenants/t1/')\n"
+        "call = lambda: m.validate_and_preview_s3_minio_source(cfg, policy=POLICY)",
+        "PreviewDestinationRefusedError",
+    ),
+    (
+        "REST/trace source",
+        "from app.datasets import "
+        "database_api_trace_source_contract_and_fail_closed_validation as m\n"
+        "cfg = m.RestTraceSourceConfig(base_url=BASE + '/traces', records_field='records', "
+        "cursor_response_field='next', cursor_query_param='cursor')\n"
+        "call = lambda: m.validate_and_preview_rest_trace_source(cfg, policy=POLICY)",
+        "TraceSourceDestinationRefusedError",
+    ),
+    (
+        "Postgres trace source",
+        "from app.datasets import "
+        "database_api_trace_source_contract_and_fail_closed_validation as m\n"
+        "call = lambda: m.postgres_source_pin('host=127.0.0.1 port=%d dbname=d' % PORT)",
+        "TraceSourceDestinationRefusedError",
+    ),
+    (
+        "platform database",
+        "from packages.security import boundary_database as m\n"
+        "call = lambda: m.platform_database_connect_args("
+        "'postgresql+psycopg://u@127.0.0.1:%d/d' % PORT)",
+        "PlatformDatabaseNotPermittedError",
+    ),
+]
+
+
+def test_env_gate() -> None:
+    import tempfile
+
+    import yaml
+
+    cid = "FTF-H027-P4C-B-GATE"
+    committed = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+    document = yaml.safe_load(committed.read_text(encoding="utf-8"))
+    document["surfaces"] = {name: [] for name in document["surfaces"]}
+    manifest = Path(tempfile.mkdtemp(prefix="p4cb-gate-")) / "boundary.yaml"
+    manifest.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    for label, code, refusal in ENV_GATE_CALLS:
+        script = (
+            "import json, sys\n"
+            f"sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]\n"
+            f"PORT = {PORT}\nBASE = {BASE!r}\n" + _POLICY_CODE % PORT + code + "\n"
+            "loaded = 'packages.security.privacy_boundary' in sys.modules\n"
+            "try:\n    call()\n    outcome = 'answered'\n"
+            "except Exception as exc:  # noqa: BLE001\n    outcome = type(exc).__name__\n"
+            "print(json.dumps({'loaded': loaded, 'outcome': outcome}))\n"
+        )
+        env = {**os.environ, "SOVRA_PRIVATE_BOUNDARY": str(manifest)}
+        before = SERVER.requests
+        proc = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+        )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+        result = json.loads(lines[-1]) if lines else {}
+        check(
+            cid,
+            f"{label}: with only SOVRA_PRIVATE_BOUNDARY set and the boundary module not yet "
+            f"loaded, an undeclared destination is refused with no request "
+            f"({result or proc.stderr[-400:]})",
+            result.get("loaded") is (label == "S3/MinIO preview")
+            and result.get("outcome") == refusal
+            and SERVER.requests == before,
+        )
+
+
 # -- sweep guard: every outbound transport call site is routed or a named exclusion -------
 
 _TRANSPORT_NAMES = {
@@ -676,8 +837,15 @@ _TRANSPORT_NAMES = {
     "guarded_stream_fetch",
     "urlopen",
     "create_engine",
+    "engine_from_config",
     "create_connection",
+    "HTTPConnection",
+    "HTTPSConnection",
+    "connect",
 }
+# Names that are transports only on a given module object (`socket.create_connection`,
+# `psycopg.connect`); anywhere else the same name is a store function or a context manager.
+_QUALIFIED_ONLY = {"create_connection": "socket", "connect": "psycopg"}
 
 # (path, function name) -> why it is allowed to call a raw transport.
 SWEEP_ALLOWED: dict[tuple[str, str], str] = {
@@ -687,14 +855,15 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("packages/integrations/argilla/client.py", "_review_stream_fetch"): "routed: review",
     ("packages/integrations/mlflow/client.py", "_registry_fetch"): "routed: registry",
     (
-        "apps/api/app/datasets/s3_minio_source_validation_metadata_preview.py",
-        "preview_fetch",
-    ): "routed: preview",
-    (
         "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
         "trace_source_fetch",
     ): "routed: source",
     ("packages/security/boundary_database.py", "create_platform_engine"): "routed: data",
+    ("apps/api/alembic/env.py", "run_migrations_online"): "routed: data (pinned connect_args)",
+    (
+        "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
+        "validate_and_preview_postgres_source",
+    ): "routed: source (postgres_source_pin before connect)",
     ("workers/evaluation/llm_judge_grader.py", "_judge_fetch"): "routed: judge",
     ("workers/training/object_store_probe.py", "_open"): "routed: training",
     ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
@@ -735,10 +904,10 @@ def _transport_sites() -> list[tuple[str, str, str]]:
     """(path, enclosing function, transport name) for every reference to a raw transport
     in product code -- a call or a default-argument reference."""
     found: list[tuple[str, str, str]] = []
-    for top in ("apps/api/app", "workers", "packages"):
+    for top in ("apps/api", "workers", "packages"):
         for path in sorted((ROOT / top).rglob("*.py")):
             rel = path.relative_to(ROOT).as_posix()
-            if "/tests/" in rel or rel.startswith("packages/security/test"):
+            if "/tests/" in rel or "/node_modules/" in rel:
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
             stack: list[str] = []
@@ -747,15 +916,25 @@ def _transport_sites() -> list[tuple[str, str, str]]:
                 pushed = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
                 if pushed:
                     stack.append(node.name)  # type: ignore[attr-defined]
+                where = stack[-1] if stack else "<module>"
                 if isinstance(node, ast.Name | ast.Attribute) and isinstance(node.ctx, ast.Load):
                     name = node.id if isinstance(node, ast.Name) else node.attr
-                    raw_socket = (
+                    owner = _QUALIFIED_ONLY.get(name)
+                    qualified = (
                         isinstance(node, ast.Attribute)
                         and isinstance(node.value, ast.Name)
-                        and node.value.id == "socket"
+                        and node.value.id == owner
                     )
-                    if name in _TRANSPORT_NAMES and (name != "create_connection" or raw_socket):
-                        found.append((rel, stack[-1] if stack else "<module>", name))
+                    if name in _TRANSPORT_NAMES and (owner is None or qualified):
+                        found.append((rel, where, name))
+                if isinstance(node, ast.ImportFrom | ast.Import):
+                    # An aliased import of a transport would hide every later use.
+                    for alias in node.names:
+                        leaf = alias.name.rsplit(".", 1)[-1]
+                        if alias.asname and (
+                            leaf in _TRANSPORT_NAMES or alias.name in ("psycopg", "socket")
+                        ):
+                            found.append((rel, f"<import {alias.asname}>", leaf))
                 for child in ast.iter_child_nodes(node):
                     visit(child)
                 if pushed:
@@ -797,6 +976,7 @@ TARGETS = {
     "trace": ROOT
     / "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
     "database": ROOT / "packages" / "security" / "boundary_database.py",
+    "alembic": ROOT / "apps" / "api" / "alembic" / "env.py",
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
@@ -872,7 +1052,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "preview",
         "the preview default left on the raw transport",
         r"    fetch: GuardedFetchFn = preview_fetch,",
-        "    fetch: GuardedFetchFn = guarded_fetch,",
+        '    fetch: GuardedFetchFn = __import__("packages.security.outbound_guard", '
+        'fromlist=["x"]).guarded_fetch,',
     ),
     (
         "preview",
@@ -929,6 +1110,74 @@ FAULTS: list[tuple[str, str, str, str]] = [
         r"        raise\n\n\ndef _headers",
         "    except ():\n        raise\n\n\ndef _headers",
     ),
+    (
+        "secrets",
+        "the secret gate ignoring SOVRA_PRIVATE_BOUNDARY",
+        r" and _BOUNDARY_ENV_VAR not in os\.environ",
+        "",
+    ),
+    (
+        "argilla",
+        "the Argilla gate ignoring SOVRA_PRIVATE_BOUNDARY",
+        r" and _BOUNDARY_ENV_VAR not in os\.environ",
+        "",
+    ),
+    (
+        "mlflow",
+        "the MLflow gate ignoring SOVRA_PRIVATE_BOUNDARY",
+        r" and _BOUNDARY_ENV_VAR not in os\.environ",
+        "",
+    ),
+    (
+        "trace",
+        "the trace-source gate ignoring SOVRA_PRIVATE_BOUNDARY",
+        r" or _BOUNDARY_ENV_VAR in os\.environ",
+        "",
+    ),
+    (
+        "database",
+        "the platform-database gate ignoring SOVRA_PRIVATE_BOUNDARY",
+        r" and _BOUNDARY_ENV_VAR not in os\.environ",
+        "",
+    ),
+    (
+        "database",
+        "a platform URL with its own port admitted",
+        r'        or "port" in url\.query\n',
+        "",
+    ),
+    (
+        "database",
+        "the platform pin leaving the port to libpq",
+        r'    return \{"hostaddr": pinned, "port": port\}',
+        '    return {"hostaddr": pinned}',
+    ),
+    (
+        "trace",
+        "the Postgres source pin leaving the port to libpq",
+        r'    return \{"hostaddr": pinned, "port": str\(port\)\}',
+        '    return {"hostaddr": pinned}',
+    ),
+    (
+        "trace",
+        "a Postgres conninfo with its own service admitted",
+        r'\("hostaddr", "service"\)',
+        '("hostaddr",)',
+    ),
+    (
+        "trace",
+        "a Postgres source outage reported as a refusal",
+        r"        raise SourceUnavailableError\("
+        r'"the declared Postgres source did not resolve"\) from None',
+        "        raise TraceSourceDestinationRefusedError() from None",
+    ),
+    (
+        "alembic",
+        "migrations opening an unpinned engine",
+        r"        connect_args=platform_database_connect_args\("
+        r"configuration\[\"sqlalchemy\.url\"\]\),\n",
+        "",
+    ),
 ]
 
 
@@ -980,6 +1229,7 @@ def main() -> int:
     test_postgres_source()
     test_platform_database()
     test_deadline_through_boundary()
+    test_env_gate()
     test_sweep()
     if os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1" and not FAILURES:
         run_faults()

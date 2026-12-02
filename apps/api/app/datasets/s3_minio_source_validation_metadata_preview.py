@@ -148,14 +148,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from xml.etree import ElementTree as ET
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.privacy_boundary import guarded_fetch_in_boundary
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint, sign_request
@@ -196,19 +195,14 @@ DEFAULT_MAX_PAGE_FETCHES = 10_000
 GuardedFetchFn = Callable[..., GuardedResponse]
 
 PREVIEW_SURFACE = "preview"
-_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
-_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def preview_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
-    """The preview's default transport (FTF-H027-P4c-B): `guarded_fetch` with no private
-    boundary; through it on `preview` with one. The boundary module is imported only when
-    it may apply (already loaded, or the variable is present); once it may, the process's
-    cached `runtime_private_boundary()` decides. A refusal is `OutboundPolicyError`."""
-    if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
-        return guarded_fetch(url, policy, **kwargs)  # type: ignore[arg-type]
-    from packages.security.privacy_boundary import guarded_fetch_in_boundary
-
+    """The preview's default transport (FTF-H027-P4c-B): through the declared private
+    boundary on `preview`. This module already loads the boundary module (through the
+    storage client), so there is no lazy gate here: the process's cached
+    `runtime_private_boundary()` decides, and with no boundary configured this is FTF-H006
+    `guarded_fetch` itself. A refusal is `OutboundPolicyError`."""
     return guarded_fetch_in_boundary(url, policy, surface=PREVIEW_SURFACE, **kwargs)  # type: ignore[arg-type]
 
 

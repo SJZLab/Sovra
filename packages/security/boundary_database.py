@@ -8,7 +8,8 @@ membership admin CLI, the upload sweeper and the training-worker bindings) is cr
   * a boundary configured: before any connection, the URL must name exactly one TCP host
     and port declared on the boundary's `data` surface (FTF-0901 `data`), with no
     `hostaddr` of its own; the declared endpoint is resolved, every address must lie in its
-    declared network, and the one validated address is handed to the driver as `hostaddr`,
+    declared network, and the one validated address and the declared port are handed to the
+    driver as `hostaddr` and `port`,
     so the driver dials exactly that address and never re-resolves the name. A refusal is
     `PlatformDatabaseNotPermittedError` (content-free, names the surface) and a refusal
     event, raised at start -- never a later connection failure, never retried.
@@ -70,8 +71,9 @@ class PlatformDatabaseUnreachableError(ConnectionError):
 
 def platform_database_connect_args(database_url: str) -> dict[str, Any]:
     """The driver arguments that pin the platform database inside the boundary: `{}` with
-    no boundary (or a SQLite file), `{"hostaddr": <validated address>}` with one. Raises
-    `PlatformDatabaseNotPermittedError` before any connection when the boundary refuses."""
+    no boundary (or a SQLite file), `{"hostaddr": <validated address>, "port": <declared
+    port>}` with one. Raises `PlatformDatabaseNotPermittedError` before any connection when
+    the boundary refuses."""
     if _BOUNDARY_MODULE not in sys.modules and _BOUNDARY_ENV_VAR not in os.environ:
         return {}
     from packages.security.privacy_boundary import (
@@ -96,11 +98,13 @@ def platform_database_connect_args(database_url: str) -> dict[str, Any]:
         url.get_backend_name() != "postgresql"
         or "host" in url.query
         or "hostaddr" in url.query
+        or "port" in url.query
+        or "service" in url.query
         or not isinstance(host, str)
         or "," in host
     ):
-        # Another backend, a host list, or an address of its own: never a single declared
-        # TCP endpoint, so it is refused like an undeclared one.
+        # Another backend, a host list, or an address, port or service of its own: never a
+        # single declared TCP endpoint, so it is refused like an undeclared one.
         host = None
     try:
         pinned = admit_tcp_destination(boundary, DATA_SURFACE, host, port)
@@ -109,7 +113,8 @@ def platform_database_connect_args(database_url: str) -> dict[str, Any]:
         raise PlatformDatabaseUnreachableError() from None
     except BOUNDARY_REFUSALS:
         raise PlatformDatabaseNotPermittedError() from None
-    return {"hostaddr": pinned}
+    # Both pinned explicitly: libpq's own PGPORT / PGSERVICE defaults never apply.
+    return {"hostaddr": pinned, "port": port}
 
 
 def create_platform_engine(database_url: str, **kwargs: Any) -> Engine:

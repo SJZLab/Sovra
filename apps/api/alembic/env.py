@@ -21,6 +21,9 @@ from sqlalchemy import engine_from_config, pool
 from alembic import context
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from packages.security.boundary_database import platform_database_connect_args  # noqa: E402
 
 from app.auth.organization_workspace_schema import Base  # noqa: E402
 
@@ -57,7 +60,15 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section) or {}
     configuration["sqlalchemy.url"] = _database_url()
-    connectable = engine_from_config(configuration, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    # FTF-H027-P4c-B: the migration connection is a platform database connection too --
+    # with the private boundary enforced it must be a declared `data` endpoint, pinned to its
+    # validated address and port, or migrations refuse before connecting.
+    connectable = engine_from_config(
+        configuration,
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+        connect_args=platform_database_connect_args(configuration["sqlalchemy.url"]),
+    )
 
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
