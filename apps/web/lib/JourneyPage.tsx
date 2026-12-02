@@ -3,7 +3,7 @@ import { useRouter } from "next/router";
 import { useEffect, type ReactElement } from "react";
 
 import { dirFor, phrase, resolveLocale, type Locale } from "../components/ui/phrases";
-import { LANG_PARAM, PARAM_LABELS_AR, type Journey } from "./journeys";
+import { LANG_PARAM, PARAM_LABELS_AR, journeyLocales, type Journey } from "./journeys";
 
 export type JourneyValue = (name: string) => string;
 
@@ -38,7 +38,10 @@ export function JourneyPage({
 }): ReactElement {
   const router = useRouter();
   const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
-  const locale: Locale = router.isReady ? resolveLocale(first(router.query[LANG_PARAM])) : "en";
+  const asked: Locale = router.isReady ? resolveLocale(first(router.query[LANG_PARAM])) : "en";
+  // A journey whose component is English-only stays English (and left-to-right): marking English
+  // content as Arabic would make screen readers read it in an Arabic voice (WCAG 3.1.1).
+  const locale: Locale = journeyLocales(journey).includes(asked) ? asked : "en";
   const dir = dirFor(locale);
   useEffect(() => {
     document.documentElement.lang = locale;

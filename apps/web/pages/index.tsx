@@ -2,7 +2,8 @@ import Head from "next/head";
 import { useEffect, type ReactElement } from "react";
 
 import { OidcLoginButton } from "../components/identity-and-tenancy/oidc_login";
-import { LANG_PARAM, JOURNEYS } from "../lib/journeys";
+import { phrase } from "../components/ui/phrases";
+import { LANG_PARAM, JOURNEYS, journeyLocales } from "../lib/journeys";
 
 // Front door (CLAUDE.md Law 6): "/" is where a user starts. Each journey is a form here.
 export default function Home(): ReactElement {
@@ -38,18 +39,27 @@ export default function Home(): ReactElement {
               </label>
             ))}
             {/* FTF-H029-P0: the journey's language travels in its URL (lang=en|ar), so a deep
-                link, a refresh and Back keep it. Each option is written in its own language. */}
-            <label>
-              Language · <span lang="ar">اللغة</span>
-              <select name={LANG_PARAM} defaultValue="en">
-                <option value="en" lang="en">
-                  English
-                </option>
-                <option value="ar" lang="ar">
-                  العربية
-                </option>
-              </select>
-            </label>
+                link, a refresh and Back keep it. Each option is written in its own language. A
+                journey whose component is English-only offers no choice and says so. */}
+            {journeyLocales(j).includes("ar") ? (
+              <label>
+                {phrase("shellLanguage", "en")} ·{" "}
+                <span lang="ar">{phrase("shellLanguage", "ar")}</span>
+                <select name={LANG_PARAM} defaultValue="en">
+                  <option value="en" lang="en">
+                    English
+                  </option>
+                  <option value="ar" lang="ar">
+                    العربية
+                  </option>
+                </select>
+              </label>
+            ) : (
+              <p data-testid={`english-only-${j.slug}`}>
+                {phrase("shellEnglishOnly", "en")} ·{" "}
+                <span lang="ar">{phrase("shellEnglishOnly", "ar")}</span>
+              </p>
+            )}
             <button type="submit">Open</button>
           </form>
         </section>

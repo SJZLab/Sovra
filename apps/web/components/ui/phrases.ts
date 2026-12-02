@@ -526,6 +526,10 @@ export const PHRASES = {
   shellMissing: { en: "Missing {fields}.", ar: "قيم ناقصة: {fields}." },
   shellStartAgain: { en: "Start again", ar: "ابدأ من جديد" },
   shellLanguage: { en: "Language", ar: "اللغة" },
+  shellEnglishOnly: {
+    en: "This page is available in English only.",
+    ar: "هذه الصفحة متاحة باللغة الإنجليزية فقط.",
+  },
 } as const satisfies Record<string, Record<Locale, string>>;
 
 /** `{name}` placeholders in a catalogue string are replaced from `vars`; nothing else is touched

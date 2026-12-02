@@ -9,6 +9,9 @@ export interface Journey {
   slug: string;
   title: string;
   params: JourneyParam[];
+  /** FTF-H029-P0: the languages the journey's component really renders. Omitted means en and ar.
+   * An English-only journey is never marked Arabic or right-to-left, whatever `lang` asks for. */
+  locales?: readonly ("en" | "ar")[];
 }
 
 export const JOURNEYS: Journey[] = [
@@ -42,6 +45,8 @@ export const JOURNEYS: Journey[] = [
   {
     slug: "dataset-upload",
     title: "Resumable dataset upload",
+    // ResumableDatasetUploadUI's form (purpose, content type, Start upload) is English-only.
+    locales: ["en"],
     params: [
       { name: "organizationId", label: "Organization ID" },
       { name: "projectId", label: "Project ID" },
@@ -112,6 +117,8 @@ export const JOURNEYS: Journey[] = [
   {
     slug: "dataset-issues",
     title: "Dataset issue resolution",
+    // DatasetIssueResolutionUI (FTF-0516) has no locale support yet.
+    locales: ["en"],
     params: [
       { name: "organizationId", label: "Organization ID" },
       { name: "projectId", label: "Project ID" },
@@ -211,3 +218,6 @@ export const PARAM_LABELS_AR: Record<string, string> = {
 
 /** The query parameter that carries the language of a journey (`lang=ar`); anything else is "en". */
 export const LANG_PARAM = "lang";
+
+/** The languages a journey offers: its declared `locales`, or both. */
+export const journeyLocales = (j: Journey): readonly ("en" | "ar")[] => j.locales ?? ["en", "ar"];

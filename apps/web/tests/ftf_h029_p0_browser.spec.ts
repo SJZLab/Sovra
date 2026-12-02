@@ -56,7 +56,7 @@ afterAll(async () => {
 });
 
 async function open(
-  page: "home" | "dataset-report" | "dataset-review",
+  page: "home" | "dataset-report" | "dataset-review" | "dataset-issues",
   query: Record<string, string>,
   scheme: Scheme,
 ): Promise<Page> {
@@ -101,8 +101,19 @@ describe.concurrent("[H029-P0-BROWSER] real-Chromium §72.5 evidence", () => {
         expect(problems, problems.join("\n")).toEqual([]);
         const select = p.locator('form[action="/dataset-report"] select[name="lang"]');
         expect(await select.inputValue()).toBe("en");
-        // reached by Tab, changed with the keyboard alone
-        await select.focus();
+        // reached by Tab from the form's last input, with a visible focus outline, and changed
+        // with the keyboard alone
+        await p.locator('form[action="/dataset-report"] input[name="datasetId"]').focus();
+        await p.keyboard.press("Tab");
+        expect(await p.evaluate(() => (document.activeElement as HTMLSelectElement).name)).toBe(
+          "lang",
+        );
+        const outline = await select.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { style: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
+        });
+        expect(outline.style).not.toBe("none");
+        expect(outline.width).toBeGreaterThanOrEqual(2);
         await p.keyboard.press("ArrowDown");
         expect(await select.inputValue()).toBe("ar");
         const label = await select.evaluate(
@@ -136,6 +147,17 @@ describe.concurrent("[H029-P0-BROWSER] real-Chromium §72.5 evidence", () => {
         }
       }, 60_000);
     }
+
+    test(`an English-only journey asked for lang=ar ${scheme}: stays en/ltr, axe clean`, async () => {
+      const p = await open("dataset-issues", { ...IDS, lang: "ar" }, scheme);
+      try {
+        expect(await html(p)).toEqual({ lang: "en", dir: "ltr", direction: "ltr" });
+        const problems = [...(await axeProblems(p)), ...(await overflowProblems(p))];
+        expect(problems, problems.join("\n")).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    }, 60_000);
 
     test(`shell message lang=ar ${scheme}: Arabic, right to left, axe clean`, async () => {
       const { datasetId: _omit, ...partial } = IDS;
