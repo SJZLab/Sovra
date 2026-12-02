@@ -12,6 +12,10 @@
 # supported_version_profile is "NOT_YET_RESOLVED (Section 64.3 onboarding
 # gate not yet run)") -- this task does not fabricate a pinned version
 # ahead of that onboarding gate.
+# FTF-R006-P5b (Section 78.4 lifecycle gate) records Argilla's real pin:
+# the digests of infra/docker/argilla/docker-compose.yml, kept equal by
+# tests/tasks/test_ftf_r006_p5b.py; its Section 64.3 customer profile stays
+# NOT_YET_RESOLVED.
 
 component_maintenance_records:
   - component_key: axolotl
@@ -162,30 +166,57 @@ component_maintenance_records:
       from Factory's own PostgreSQL backup (Section 48).
 
   - component_key: argilla
-    owner: Factory implementation owner (relay/control-plane per QUEUE.md)
+    owner: >-
+      Factory platform operator role (operates the internal Argilla deployment:
+      patching, backup, restore, search-index rebuild per
+      docs/operations/argilla-lifecycle.md); adapter defects escalate to the
+      Factory implementation owner (relay/control-plane per QUEUE.md).
     support_model: community_oss_self_hosted
     spdx_license_id: Apache-2.0
     license_evidence_url: https://raw.githubusercontent.com/argilla-io/argilla/main/LICENSE
     enterprise_or_proprietary_features_used: false
     security_process: >-
-      Tracked via upstream GitHub Security Advisories and release notes;
-      exact version pinned at onboarding (Section 64.3), not asserted here;
-      no CVE/vulnerability status claimed without a real scan record.
+      Advisories tracked via GitHub Security Advisories and release notes of
+      argilla-io/argilla, OpenSearch, Redis and PostgreSQL. An advisory that
+      affects a pinned image is remediated by a reviewed PR changing the digest
+      in infra/docker/argilla/docker-compose.yml and in this record together,
+      re-running the real-stack suites; a deferral is a dated exception under
+      the C-SCAN-02 (FTF-1506) policy. Upstream is in maintenance mode (bug
+      fixes/patches only, Section 78.4): with no upstream fix a compensating
+      control is recorded (internal-network-only reachability through the
+      outbound guard), and if none is adequate review export is blocked and an
+      architecture decision requested -- never a silent product swap. Image
+      scanning is C-SCAN-03 (FTF-1507, not built): no CVE status is claimed.
     version_status: >-
-      NOT_YET_RESOLVED -- Section 64.3 onboarding gate has not run (see
-      spec/release-scope.yaml). Deployment mode is fixed regardless of the
-      pinned version: self-hosted internal server via SDK/API (Section
-      77.3) -- no SaaS-hosted Argilla deployment is a supported option
+      PINNED for the Factory's own self-hosted deployment (FTF-R006-P5b):
+      argilla-server and argilla-worker
+      argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
+      (v2.8.0); postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+      (16-alpine); opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
+      (2.19.1); redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
+      (7.2.13-alpine); equal to infra/docker/argilla/docker-compose.yml
+      (tests/tasks/test_ftf_r006_p5b.py). The customer supported-version profile
+      of Section 64.3 is still NOT_YET_RESOLVED (spec/release-scope.yaml).
+      Deployment mode is fixed: self-hosted internal server via SDK/API
+      (Section 77.3) -- no SaaS-hosted Argilla deployment is a supported option
       under Section 65's internal-only routing default.
     export_plan: >-
-      Canonical datasets and annotations export independently of vendor
-      availability into Factory-owned immutable artifacts (Section 80.4:
-      "Canonical datasets and annotations must export independently of
-      vendor availability").
+      Every approved review export is a canonical immutable Factory dataset
+      version (JSONL through the certified upload path, re-importable to the
+      queued normalized hashes, provenance per approving response), so reviewed
+      data never depends on Argilla availability (Section 80.4). The Argilla
+      database itself is backed up with the argilla-backup block of
+      docs/operations/argilla-lifecycle.md (pg_dump; the dump holds Argilla API
+      keys and is stored as a secret-class artifact).
     restore_plan: >-
-      Section 80.4: search indexes are rebuilt only from complete
-      authorized canonical source; sealed data is never restored into a
-      normal index.
+      argilla-restore block of docs/operations/argilla-lifecycle.md: stop
+      server/worker, pg_restore the dump, start, rebuild the search index from
+      the restored database (argilla_server search-engine reindex), then the
+      queue reconcile must report no drift. Search indexes are rebuilt only
+      from the complete authorized database, which never holds sealed content,
+      so sealed data is never restored into a normal index (Section 80.4).
+      Executed on the real stack by tests/integration/test_argilla_review_export_routes.py
+      (Y11).
 
 old_external_s3_compatibility:
   policy: >-

@@ -166,6 +166,7 @@ from app.model_versions.model_role_routes import build_model_role_router
 from app.model_versions.model_version_routes import build_model_version_router
 from app.projects.project_routes import build_project_router
 from app.reviews.review_export_routes import build_review_export_router
+from app.reviews.review_queue_routes import build_review_queue_router
 from app.target_connectors.agent_manifest_routes import build_agent_manifest_router
 from app.target_connectors.discovered_agent_candidate_routes import (
     build_discovered_agent_candidate_router,
@@ -421,6 +422,12 @@ def create_app() -> FastAPI:
     # FTF-0703-P1: the training estimate (Section 70.3 paid-start verdict; writes nothing).
     app.include_router(
         build_training_estimate_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
+        )
+    )
+    # FTF-R006-P5a: review queues, items, responses, reconcile and reviewer sync (Section 77.6).
+    app.include_router(
+        build_review_queue_router(
             session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )
