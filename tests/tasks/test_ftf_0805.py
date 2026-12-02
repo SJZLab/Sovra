@@ -2249,6 +2249,23 @@ def _storage_cluster(volumes=None, annotations=None) -> FakeCluster:
     return cluster
 
 
+def section_f1() -> None:
+    """FTF-0804-F1 beside the existing controls: AKS workload identity needs a public token
+    exchange and is refused behind private egress; the existing healthy cluster is unchanged."""
+    aks = target(storage=_store(cloud="aks", binding="0b0c0d0e-1111-4111-8111-0804aaaaaaaa"))
+    cluster = FakeCluster()
+    cluster.sa["metadata"]["annotations"] = {
+        "azure.workload.identity/client-id": "0b0c0d0e-1111-4111-8111-0804aaaaaaaa"
+    }
+    findings, _ = psp.validate_cluster_controls(aks, cluster, clock=Clock())
+    check(
+        "F1-1",
+        "aks workload identity: workload_identity_unavailable_private_egress, naming secret_reference",
+        [f.code for f in findings] == ["workload_identity_unavailable_private_egress"]
+        and "secret_reference" in findings[0].detail,
+    )
+
+
 def section_p4() -> None:
     eks = target(storage=_store())
     findings, _ = psp.validate_cluster_controls(eks, _storage_cluster(), clock=Clock())
@@ -2359,6 +2376,7 @@ def main() -> None:
         section_r,
         section_s,
         section_p4,
+        section_f1,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

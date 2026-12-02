@@ -9983,8 +9983,12 @@ FTF-0804:
     evidence until release") and three real-cloud runs (EKS, GKE, AKS workload identity with private
     storage), which that rule does not cover ("for real-GPU clauses only"). PROVISIONAL and not
     counted until the owner extends the rule or the cloud runs exist (QUEUE.md "Owner actions —
-    current", 2026-12-02). Backlog FTF-0804-F1: GKE metadata egress under the private-only egress
-    rule.
+    current", 2026-12-02). F1 (PROVISIONAL, certifier advisory A2): the GKE metadata server's exact
+    egress rule (169.254.169.252/32 TCP 988, and 169.254.169.254/32 TCP 80 only beside it) is admitted
+    only in GKE workload identity mode; AKS workload identity is refused behind private-only egress
+    (workload_identity_unavailable_private_egress, naming secret_reference); the EKS STS interface
+    endpoint and GKE metadata requirements are stated as following the cloud docs, NOT verified on a
+    real cluster (owed rows C1, C2).
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -10073,8 +10077,12 @@ FTF-0808:
     bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
     control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
     path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
-    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
-    (Law 4).
+    Not self-certified (Law 4). FTF-0808-F1 (PROVISIONAL, certifier advisory): provision's Job create
+    is fenced on the lease still being the held one (record, Job, scope, fencing epoch) and active, so a
+    verified termination in the acquire-to-create window makes provision refuse lease_not_active with
+    nothing created; a lease released during the create is caught at the read-back and its Job
+    deleted; and the termination lists again after its own release, so a create that landed between
+    its list and its release is never believed cleared (UNKNOWN, the charge stays open).
   proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py

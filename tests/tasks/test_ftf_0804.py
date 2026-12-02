@@ -4635,6 +4635,13 @@ def section_s() -> None:
         and d["admission_controls"]["findings"] == []
         and len(d["admission_controls"]["evidence_sha256"]) == 64,
     )
+    check(
+        "S1b",
+        "FTF-0804-F1: no storage declared -> validate states no workload identity requirement "
+        "and no metadata allowance (nothing implicit)",
+        "workload_identity_network" not in d["admission_controls"]
+        and "cloud_metadata_egress" not in d["admission_controls"],
+    )
     target, kubectl, pod, clock = c.calls[0]
     labels = pod["metadata"]["labels"]
     check(
@@ -5490,6 +5497,16 @@ def section_u() -> None:
         "U7",
         "a lease row for another job -> BLOCKED lease_store_unavailable, no Job",
         is_blocked(r, "lease_store_unavailable", "provision") and not creates(kk),
+    )
+    kk = FakeK8s()
+    st = leases_of(kk)
+    r = provider(kk).provision_now(request())
+    order = [c[0] for c in st.calls if c[0] in ("acquire", "get")]
+    check(
+        "U7b",
+        "FTF-0808-F1: provision re-reads its lease before the create and after the read-back "
+        f"(acquire, then two fence reads) ({order})",
+        isinstance(r, bk.KubernetesJobLease) and order == ["acquire", "get", "get"],
     )
     kk = FakeK8s()
     kk.fail["create"] = R(1, "", "Error from server (Forbidden): jobs.batch is forbidden")

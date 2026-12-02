@@ -113,7 +113,7 @@ def run_0802(t: Any, owner: Any) -> None:
         "another organization cannot beat this Job's lease (exit 3, no beat)",
         rc == 3
         and foreign.get("code") in ("job_not_found", "lease_not_found")
-        and heartbeat_row(owner, record)["seq"] == row["seq"],
+        and (heartbeat_row(owner, record) or {}).get("seq") == (row or {}).get("seq"),
         foreign,
     )
     rc, other_record = beat("0802-mismatch", lease, str(uuid.uuid4()), job)
@@ -144,14 +144,16 @@ def run_0802(t: Any, owner: Any) -> None:
         elsewhere,
     )
     rc, reaped = t.worker("0802-reap", "reap-expired")
-    entry = next((e for e in reaped.get("entries", []) if e.get("lease_id") == record), {})
+    entry: dict[str, Any] = next(
+        (e for e in reaped.get("entries", []) if e.get("lease_id") == record), {}
+    )
     t.check(
         "0802-reap",
         "reap-expired: the stopped lease is terminated through FTF-0808 (CLEARED) and released",
         rc == 0
         and entry.get("status") == "CLEARED"
         and t.lease_state(owner, record) == "released"
-        and heartbeat_row(owner, record)["reaped_at"] is not None,
+        and (heartbeat_row(owner, record) or {}).get("reaped_at") is not None,
         reaped,
     )
 
@@ -172,7 +174,9 @@ def run_0802(t: Any, owner: Any) -> None:
         bool(t.jobs_for(lease2)),
     )
     rc, reaped2 = t.worker("0802-orphan-reap", "reap-expired")
-    entry2 = next((e for e in reaped2.get("entries", []) if e.get("lease_id") == record2), {})
+    entry2: dict[str, Any] = next(
+        (e for e in reaped2.get("entries", []) if e.get("lease_id") == record2), {}
+    )
     t.check(
         "0802-orphan-reap",
         "the orphaned healthy Job is deleted and verified gone (CLEARED), its lease released",

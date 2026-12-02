@@ -1435,7 +1435,7 @@ def part_b() -> None:
         claimed=True,
     )
     try:
-        binding_mod.tenant_scoped_session_for = scoped
+        binding_mod.tenant_scoped_session_for = scoped  # type: ignore[assignment]
         bs = binding_mod.SqlHeartbeatStore(
             FACTORY, ORG, settings=settings, server_key=KEY, request_id="req-b"
         )

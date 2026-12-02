@@ -1446,6 +1446,90 @@ def run_0808(owner: Any) -> None:
     )
 
 
+def run_f1() -> None:
+    """FTF-0804-F1 on the real cluster (Control-plane ruling 2026-12-02): the GKE metadata server's
+    exact egress rule is admitted only in GKE workload identity mode (GREEN), the same policy is
+    open in EKS mode (RED), and an AKS workload identity is refused at validate, naming
+    secret_reference. kind has no GKE metadata server, so no token is fetched: the real GKE run is
+    owed row C2."""
+    endpoint = f"{STORE_HOST}:{STORE_PORT}"
+    gsa = "sovra-tenant@sovra-project.iam.gserviceaccount.com"
+    arn = "arn:aws:iam::123456789012:role/sovra-ftf-0804-f1"
+    client = "0b0c0d0e-1111-4111-8111-0804aaaaaaaa"
+    labels = "\n".join(f"      {key}: {value}" for key, value in psi.JOB_LABELS.items())
+    psi.apply(
+        CLUSTER,
+        f"""apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gke-metadata-egress
+  namespace: {NS}
+spec:
+  podSelector:
+    matchLabels:
+{labels}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 988
+""",
+    )
+    try:
+        cases = (
+            ("gke", "iam.gke.io/gcp-service-account", gsa, 0, None),
+            ("eks", "eks.amazonaws.com/role-arn", arn, 3, "network_policy_egress_open"),
+            (
+                "aks",
+                "azure.workload.identity/client-id",
+                client,
+                3,
+                "workload_identity_unavailable_private_egress",
+            ),
+        )
+        for cloud, annotation, binding, want_rc, want_code in cases:
+            k("-n", NS, "annotate", "serviceaccount", SA, f"{annotation}={binding}", "--overwrite")
+            flags = (
+                "--storage-identity",
+                "workload_identity",
+                "--storage-cloud",
+                cloud,
+                "--storage-binding",
+                binding,
+            )
+            rc, v = worker(f"f1-{cloud}", "validate", *storage_flags(endpoint, endpoint, *flags))
+            k("-n", NS, "annotate", "serviceaccount", SA, f"{annotation}-")
+            if want_code is None:
+                check(
+                    "f1-gke",
+                    "gke workload identity with the exact metadata-server rule: AVAILABLE, the "
+                    "allowance and the requirement shown as not verified on a real GKE cluster",
+                    rc == 0
+                    and v.get("status") == "AVAILABLE"
+                    and (v.get("admission_controls") or {})
+                    .get("cloud_metadata_egress", {})
+                    .get("verified_on_real_cluster")
+                    is False
+                    and (v.get("admission_controls") or {})
+                    .get("workload_identity_network", {})
+                    .get("owed")
+                    == "C2",
+                    v,
+                )
+            else:
+                check(
+                    f"f1-{cloud}",
+                    f"{cloud} workload identity beside the same policy: {want_code}",
+                    rc == want_rc and want_code in codes_of(v),
+                    v,
+                )
+    finally:
+        k("-n", NS, "delete", "networkpolicy", "gke-metadata-egress", check_rc=False)
+
+
 def lease_scope(owner: Any, record: str) -> str | None:
     from sqlalchemy import text
 
@@ -1527,6 +1611,109 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
     )
 
 
+def run_0808_f1(owner: Any) -> None:
+    """FTF-0808-F1 on the real cluster and the real lease table: a real `terminate-verified`
+    (its own worker process) runs in the window between provision's lease acquire and its Job
+    create. The window is forced from the test side, with no production seam: provision runs
+    in-process with the real Postgres job-lease store wrapped so that its `acquire` runs the
+    termination first. The termination sees no Job, releases the lease and records CLEARED;
+    provision must then refuse `lease_not_active` and create nothing."""
+    import contextlib
+    import io
+    import uuid as uuidlib
+
+    import workers.training.__main__ as entry
+
+    allowed = POLICY[POLICY.index("--allowed-egress") + 1]
+    denied = POLICY[POLICY.index("--denied-egress") + 1]
+    real_factory = entry.BYOC_JOB_LEASES
+    ran: dict[str, Any] = {}
+
+    class Hooked:
+        def __init__(self, store: Any) -> None:
+            self._store = store
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._store, name)
+
+        def acquire(self, holder_ref: str, resource_id: str, scope_digest: str) -> Any:
+            row = self._store.acquire(holder_ref, resource_id, scope_digest)
+            ran["lease"], ran["record"] = resource_id, row[0].lease_record_id
+            ran["job"] = str(uuidlib.uuid4())
+            # The helper echoes its command line; keep it out of provision's captured stdout,
+            # which must hold only provision's own JSON result.
+            with contextlib.redirect_stdout(sys.__stdout__):
+                ran["rc"], ran["out"] = worker(
+                    "0808-f1-window",
+                    "terminate-verified",
+                    "--job-id",
+                    ran["job"],
+                    "--lease-id",
+                    resource_id,
+                )
+            return row
+
+    entry.BYOC_JOB_LEASES = lambda environ, org: Hooked(real_factory(environ, org))
+    argv = [
+        "byoc-kubernetes",
+        "submit",
+        "--context",
+        f"kind-{CLUSTER}",
+        "--namespace",
+        NS,
+        "--organization-id",
+        ORG,
+        "--project-id",
+        PROJ,
+        "--holder-ref",
+        "holder-0808-f1",
+        "--image",
+        IMAGE,
+        "--command-json",
+        json.dumps(["sh", "-c", "sleep 600"]),
+        "--cpu-millicores",
+        "100",
+        "--memory-mib",
+        "64",
+        "--ephemeral-storage-mib",
+        "32",
+        "--gpu-count",
+        "0",
+        "--active-deadline-seconds",
+        "900",
+        *policy_flags(allowed, denied),
+    ]
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = entry.main(argv, env={**os.environ, **BACKEND_ENV})
+    finally:
+        entry.BYOC_JOB_LEASES = real_factory
+    try:
+        result = json.loads(out.getvalue())
+    except ValueError:
+        result = {"unparsed_stdout": out.getvalue()[-400:]}
+    check(
+        "0808-f1",
+        "the real terminate-verified in the acquire-to-create window: CLEARED, exit 0",
+        ran.get("rc") == 0 and (ran.get("out") or {}).get("status") == "CLEARED",
+        ran.get("out"),
+    )
+    stored = reconciliation_record(owner, str(ran.get("job")))
+    check(
+        "0808-f1",
+        "provision then refuses lease_not_active (exit 3); no Job or pod of the lease exists; the "
+        "lease is released and the durable record CLEARED",
+        rc == 3
+        and result.get("code") == "lease_not_active"
+        and not jobs_for(str(ran.get("lease")))
+        and lease_state(owner, str(ran.get("record"))) == "released"
+        and stored is not None
+        and stored["state"] == "CLEARED",
+        result,
+    )
+
+
 def main() -> int:
     import tempfile
 
@@ -1539,6 +1726,8 @@ def main() -> int:
         _load("ftf0802_byoc", "tests/integration/test_ftf_0802_byoc_heartbeat.py").run_0802(
             sys.modules[__name__], owner
         )
+        run_f1()
+        run_0808_f1(owner)
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()
