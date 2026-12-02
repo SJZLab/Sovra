@@ -66,7 +66,12 @@ def main() -> None:
         cases = {
             "base": fx.request(),
             "adapters": fx.request(adapters=["tone", "billing"], max_lora_rank=16),
-            "limits": fx.request(enforce_eager=True, max_num_batched_tokens=8192, dtype="float16"),
+            "limits": fx.request(
+                enforce_eager=True,
+                max_num_batched_tokens=8192,
+                max_num_queued_tokens=65536,
+                dtype="float16",
+            ),
         }
         compiled = {}
         for label, request in cases.items():

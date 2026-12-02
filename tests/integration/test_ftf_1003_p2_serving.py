@@ -82,6 +82,7 @@ SERVING = {
     "served_model_name": "support-agent-v7",
     "max_model_len": 4096,
     "max_num_seqs": 16,
+    "max_num_queued_reqs": 64,
     "gpu_memory_utilization": 0.85,
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,

@@ -278,6 +278,7 @@ _REQUIRED_KEYS: Final = frozenset(
         "port",
         "max_model_len",
         "max_num_seqs",
+        "max_num_queued_reqs",
         "gpu_memory_utilization",
         "dtype",
         "tensor_parallel_size",
@@ -285,7 +286,13 @@ _REQUIRED_KEYS: Final = frozenset(
     }
 )
 _OPTIONAL_KEYS: Final = frozenset(
-    {"max_num_batched_tokens", "enforce_eager", "adapters", "max_lora_rank"}
+    {
+        "max_num_batched_tokens",
+        "max_num_queued_tokens",
+        "enforce_eager",
+        "adapters",
+        "max_lora_rank",
+    }
 )
 ALLOWED_KEYS: Final = _REQUIRED_KEYS | _OPTIONAL_KEYS
 
@@ -307,6 +314,9 @@ _VALUE_CHECKS: Final = MappingProxyType(
         "served_model_name": lambda v: type(v) is str and _NAME.fullmatch(v) is not None,
         "max_model_len": lambda v: _is_int(v, 16, 131072),
         "max_num_seqs": lambda v: _is_int(v, 1, 256),
+        # Section 36 waiting-queue bound: the pinned engine answers 503 past it
+        "max_num_queued_reqs": lambda v: _is_int(v, 1, 4096),
+        "max_num_queued_tokens": lambda v: _is_int(v, 16, 1048576),
         "max_num_batched_tokens": lambda v: _is_int(v, 16, 262144),
         "gpu_memory_utilization": _is_utilization,
         "dtype": lambda v: v in ("auto", "bfloat16", "float16"),
@@ -415,6 +425,9 @@ def _check_values(request: Mapping[str, Any]) -> None:
         raise _fail("serving_value_invalid", "adapter_names_not_unique")
     if ("max_lora_rank" in request) != bool(adapters):
         raise _fail("serving_value_invalid", "max_lora_rank_iff_adapters")
+    if request["max_num_queued_reqs"] < request["max_num_seqs"]:
+        # in-flight cap below concurrency would refuse work the engine could run
+        raise _fail("serving_value_invalid", "queue_bound_below_concurrency")
 
 
 # -- artifacts -----------------------------------------------------------------------------------
@@ -535,6 +548,8 @@ _ARG_CHECKS: Final = MappingProxyType(
         "--max-model-len": str.isdigit,
         "--max-num-seqs": str.isdigit,
         "--max-num-batched-tokens": str.isdigit,
+        "--max-num-queued-reqs": str.isdigit,
+        "--max-num-queued-tokens": str.isdigit,
         "--gpu-memory-utilization": lambda v: re.fullmatch(r"0\.[0-9]+", v) is not None,
         "--dtype": lambda v: v in ("auto", "bfloat16", "float16"),
         "--tensor-parallel-size": lambda v: v in ("1", "2", "4", "8"),
@@ -556,6 +571,7 @@ _REQUIRED_OPTIONS: Final = frozenset(
         "--load-format",
         "--max-model-len",
         "--max-num-seqs",
+        "--max-num-queued-reqs",
         "--gpu-memory-utilization",
         "--dtype",
         "--tensor-parallel-size",
@@ -678,6 +694,7 @@ def compile_serving_inputs(
         "--load-format", "safetensors",
         "--max-model-len", str(config["max_model_len"]),
         "--max-num-seqs", str(config["max_num_seqs"]),
+        "--max-num-queued-reqs", str(config["max_num_queued_reqs"]),
         "--gpu-memory-utilization", repr(config["gpu_memory_utilization"]),
         "--dtype", config["dtype"],
         "--tensor-parallel-size", str(config["tensor_parallel_size"]),
@@ -696,6 +713,8 @@ def compile_serving_inputs(
         "load_format": "safetensors",
         "max_model_len": config["max_model_len"],
         "max_num_seqs": config["max_num_seqs"],
+        "max_num_queued_reqs": config["max_num_queued_reqs"],
+        "max_num_queued_tokens": config.get("max_num_queued_tokens"),
         "gpu_memory_utilization": config["gpu_memory_utilization"],
         "dtype": config["dtype"],
         "tensor_parallel_size": config["tensor_parallel_size"],
@@ -728,6 +747,8 @@ def compile_serving_inputs(
     if "max_num_batched_tokens" in config:
         argv += ["--max-num-batched-tokens", str(config["max_num_batched_tokens"])]
         namespace["max_num_batched_tokens"] = config["max_num_batched_tokens"]
+    if "max_num_queued_tokens" in config:
+        argv += ["--max-num-queued-tokens", str(config["max_num_queued_tokens"])]
     if resolved_adapters:
         count = str(len(resolved_adapters))
         argv += ["--enable-lora", "--max-lora-rank", str(config["max_lora_rank"])]
@@ -747,6 +768,8 @@ def compile_serving_inputs(
             "enable_prefix_caching",
             "max_model_len",
             "max_num_seqs",
+            "max_num_queued_reqs",
+            "max_num_queued_tokens",
             "gpu_memory_utilization",
             "dtype",
             "tensor_parallel_size",
