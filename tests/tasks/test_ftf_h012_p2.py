@@ -851,6 +851,14 @@ def part_r() -> None:
             got == "source_not_read_only" and db.conns[-1].closed,
         )
     db = FakePG()
+    db.fail_on = ("SHOW transaction_read_only", 1, sqlstate("08006"))
+    got = code_of(lambda: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect))
+    check(
+        "R-READONLY",
+        f"a connection lost while reading the read-only state is typed and closed (got {got})",
+        got == "source_unavailable~" and db.conns[-1].closed,
+    )
+    db = FakePG()
     pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect)
     check(
         "R-READONLY",

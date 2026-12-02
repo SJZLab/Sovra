@@ -266,13 +266,11 @@ def _run(migration_url: str, app_password: str) -> None:
     # Both loopbacks (as in the P1 proof): on a CI runner `localhost` is also ::1, and FTF-H006 requires
     # every resolved address to be allowed. The grants here name 127.0.0.1 literally.
     loopback = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
-    # Never plaintext (Control-plane TLS ruling): every source connection goes through a real TLS
-    # termination in front of the server, as `require` inside the declared private network.
+    # Never plaintext (Control-plane TLS ruling): the server runs its own TLS with a test-CA
+    # certificate, and every source connection is `require` inside the declared private network.
     tls_dir = Path(tempfile.mkdtemp(prefix="h012p2-tls-"))
     certs = tls.make_ca(tls_dir)
-    tls_proxy = tls.TlsPostgresProxy(
-        (src["host"], src["port"]), tls.server_context(certs["cert"], certs["key"])
-    )
+    tls.enable_server_tls(owner_dsn, certs["cert"], certs["key"])
 
     def runtime(**changes: Any) -> IngestionRuntime:
         args: dict[str, Any] = {
@@ -375,7 +373,7 @@ def _run(migration_url: str, app_password: str) -> None:
         def grant(**changes: Any) -> dict[str, Any]:
             config: dict[str, Any] = {
                 "host": "127.0.0.1",
-                "port": tls_proxy.port,
+                "port": src["port"],
                 "database": src["database"],
                 "schema": "app",
                 "table": "tickets",
@@ -560,9 +558,7 @@ def _run(migration_url: str, app_password: str) -> None:
         )
 
         # ---- J3: a connection cut mid-extract, then resumed -----------------------------------
-        proxy = tls.TlsPostgresProxy(
-            (src["host"], src["port"]), tls.server_context(certs["cert"], certs["key"])
-        )
+        proxy = tls.CutRelay((src["host"], src["port"]))
         conn3 = connect(grant(host="127.0.0.1", port=proxy.port))
         status, created = start(conn3, "j3-key-0001")
         first = run(conn3, created["id"])[1]
@@ -733,7 +729,7 @@ def _run(migration_url: str, app_password: str) -> None:
                 "name": "crm",
                 "scheme": "tcp",
                 "host": "127.0.0.1",
-                "port": tls_proxy.port,
+                "port": src["port"],
                 "network": "127.0.0.1/32",
             }
         ]

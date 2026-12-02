@@ -614,30 +614,30 @@ def _claim(
 Chunks = Callable[[object], Iterator[ExtractChunk]]
 
 
-def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
-    """How this step reads the source, and how the stored extract is checked at the end."""
-    kind = _kind(plan.grant.source_type)
-    if kind == "rest":
-        rest = _rest(plan.grant, runtime)
-        pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
-        rest_transport = runtime.rest_transport(rest)
+def _rest_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+    rest = _rest(plan.grant, runtime)
+    pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
+    rest_transport = runtime.rest_transport(rest)
 
-        def pages(position: object) -> Iterator[ExtractChunk]:
-            return rest_extract_chunks(rest, pin, rest_transport, position, sleep=runtime.sleep)
+    def pages(position: object) -> Iterator[ExtractChunk]:
+        return rest_extract_chunks(rest, pin, rest_transport, position, sleep=runtime.sleep)
 
-        return pages, None
-    if kind == "database":
-        database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
-        pinned = postgres_snapshot_from_json(
-            plan.snapshot_json, plan.snapshot_sha256, plan.captured_at
-        )
+    return pages, None
 
-        def rows(position: object) -> Iterator[ExtractChunk]:
-            return postgres_extract_chunks(
-                database, pinned, address, position, connect=runtime.connect
-            )
 
-        return rows, ExtractVerifier(pinned)
+def _database_reader(
+    plan: _Plan, runtime: IngestionRuntime
+) -> tuple[Chunks, ExtractVerifier | None]:
+    database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
+    pinned = postgres_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
+
+    def rows(position: object) -> Iterator[ExtractChunk]:
+        return postgres_extract_chunks(database, pinned, address, position, connect=runtime.connect)
+
+    return rows, ExtractVerifier(pinned)
+
+
+def _s3_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
     grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
     transport = runtime.transport(grant)
@@ -646,6 +646,18 @@ def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVeri
         return s3_extract_chunks(grant, snapshot, transport, position)
 
     return objects, None
+
+
+_READERS: dict[str, Callable[[_Plan, IngestionRuntime], tuple[Chunks, ExtractVerifier | None]]] = {
+    "s3": _s3_reader,
+    "database": _database_reader,
+    "rest": _rest_reader,
+}
+
+
+def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+    """How this step reads the source, and how the stored extract is checked at the end."""
+    return _READERS[_kind(plan.grant.source_type)](plan, runtime)
 
 
 def _advance(

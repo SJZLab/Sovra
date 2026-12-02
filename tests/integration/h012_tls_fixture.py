@@ -6,10 +6,10 @@ REST source is https with the server verified. The proofs therefore run real TLS
 - `make_ca(dir)` writes a throwaway CA and a server certificate for 127.0.0.1 (and a second,
   self-signed "rogue" certificate the CA did not sign), with the `cryptography` package the
   workspace already installs.
-- `TlsPostgresProxy` terminates PostgreSQL's in-protocol TLS (SSLRequest -> 'S', then the TLS
-  handshake; a GSSENCRequest is answered 'N') in front of a plaintext server, so libpq's `require`
-  negotiates real TLS. `cut_after` drops the connection after that many bytes from the server (an
-  interrupt mid-extract).
+- `enable_server_tls(owner_dsn, cert, key)` turns on the PostgreSQL server's own TLS with that
+  certificate, so libpq's `require` / `verify-full` negotiate real TLS with the real server.
+- `CutRelay` is a plain TCP relay; `cut_after` drops the connection after that many bytes from
+  the server (an interrupt mid-extract).
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ import ipaddress
 import select
 import socket
 import ssl
-import struct
 import threading
 from pathlib import Path
 
@@ -28,9 +27,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-
-_SSL_REQUEST = 80877103
-_GSSENC_REQUEST = 80877104
 
 
 def _name(common: str) -> x509.Name:
@@ -148,22 +144,63 @@ def server_context(cert: Path, key: Path) -> ssl.SSLContext:
     return context
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    data = b""
-    while len(data) < n:
-        chunk = sock.recv(n - len(data))
-        if not chunk:
-            raise ConnectionError("closed")
-        data += chunk
-    return data
+def enable_server_tls(owner_dsn: str, cert: Path, key: Path) -> None:
+    """Turn on the PostgreSQL server's own TLS with `cert`/`key` (needs a superuser owner DSN).
+
+    The files are written into the data directory with `COPY ... TO PROGRAM` under umask 077 (the
+    server requires a 0600 key), then `ssl` is set with ALTER SYSTEM and reloaded. Works
+    the same on the CI service container and a local cluster; a plaintext client still connects
+    (the grant parser never offers one)."""
+    import psycopg
+    from psycopg import sql
+
+    with psycopg.connect(owner_dsn, autocommit=True) as conn:
+        row = conn.execute("SHOW data_directory").fetchone()
+        assert row is not None
+        data_dir = row[0]
+        targets = {}
+        for setting, source in (("ssl_cert_file", cert), ("ssl_key_file", key)):
+            target = f"{data_dir}/sovra_h012_{source.name}"
+            conn.execute(
+                sql.SQL(
+                    "COPY (SELECT line FROM unnest(string_to_array({}, chr(10))) "
+                    "WITH ORDINALITY AS t(line, n) ORDER BY n) TO PROGRAM {}"
+                ).format(
+                    sql.Literal(source.read_text().strip()),
+                    # COPY TO a file leaves it 0644; the server requires 0600 for a key.
+                    sql.Literal(f"umask 077 && rm -f '{target}' && cat > '{target}'"),
+                )
+            )
+            targets[setting] = target
+        for setting, target in targets.items():
+            conn.execute(
+                sql.SQL("ALTER SYSTEM SET {} = {}").format(
+                    sql.Identifier(setting), sql.Literal(target)
+                )
+            )
+        conn.execute("ALTER SYSTEM SET ssl = on")
+        conn.execute("SELECT pg_reload_conf()")
+    for _ in range(100):
+        try:
+            with psycopg.connect(owner_dsn, sslmode="require", connect_timeout=5) as conn:
+                row = conn.execute(
+                    "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                ).fetchone()
+                if row is not None and row[0]:
+                    return
+        except psycopg.OperationalError:
+            pass
+        threading.Event().wait(0.1)
+    raise RuntimeError("the PostgreSQL server did not enable TLS")
 
 
-class TlsPostgresProxy:
-    """PostgreSQL in-protocol TLS termination in front of a plaintext server."""
+class CutRelay:
+    """A plain TCP relay in front of a server; `cut_after` drops the connection after that many
+    bytes from the server (an interrupt mid-extract, cutting the TLS stream mid-record). It never
+    terminates TLS: select() only ever watches plain sockets."""
 
-    def __init__(self, upstream: tuple[str, int], context: ssl.SSLContext) -> None:
+    def __init__(self, upstream: tuple[str, int]) -> None:
         self.upstream = upstream
-        self.context = context
         self.cut_after: int | None = None
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -182,59 +219,10 @@ class TlsPostgresProxy:
 
     def _serve(self, client: socket.socket) -> None:
         limit = self.cut_after
-        try:
-            while True:
-                length, code = struct.unpack("!II", _recv_exact(client, 8))
-                if length == 8 and code == _GSSENC_REQUEST:
-                    client.sendall(b"N")
-                    continue
-                if length == 8 and code == _SSL_REQUEST:
-                    client.sendall(b"S")
-                    break
-                client.close()  # a plaintext startup: refused (never plaintext)
-                return
-        except (OSError, ConnectionError, ssl.SSLError):
-            with contextlib.suppress(OSError):
-                client.close()
-            return
-        # TLS runs over memory BIOs: select() watches only the plain sockets, and every byte
-        # OpenSSL has buffered is drained after each read, so nothing waits on a readiness
-        # signal an SSL socket can hide (read-ahead, post-handshake messages).
-        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-        tls = self.context.wrap_bio(incoming, outgoing, server_side=True)
         upstream: socket.socket | None = None
         sent = 0
-
-        def flush() -> None:
-            data = outgoing.read()
-            if data:
-                client.sendall(data)
-
-        def drain(to: socket.socket) -> None:
-            while True:
-                try:
-                    plain = tls.read(65536)
-                except ssl.SSLWantReadError:
-                    break
-                if not plain:
-                    raise ConnectionError("closed")
-                to.sendall(plain)
-            flush()
-
         try:
-            while True:
-                try:
-                    tls.do_handshake()
-                    break
-                except ssl.SSLWantReadError:
-                    flush()
-                    data = client.recv(65536)
-                    if not data:
-                        return
-                    incoming.write(data)
-            flush()
             upstream = socket.create_connection(self.upstream)
-            drain(upstream)
             while True:
                 ready, _, _ = select.select([client, upstream], [], [], 120)
                 if not ready:
@@ -243,20 +231,17 @@ class TlsPostgresProxy:
                     data = client.recv(65536)
                     if not data:
                         return
-                    incoming.write(data)
-                    drain(upstream)
+                    upstream.sendall(data)
                 if upstream in ready:
                     data = upstream.recv(65536)
                     if not data:
                         return
                     if limit is not None and sent + len(data) > limit:
-                        tls.write(data[: limit - sent])
-                        flush()
+                        client.sendall(data[: limit - sent])
                         return
-                    tls.write(data)
+                    client.sendall(data)
                     sent += len(data)
-                    flush()
-        except (OSError, ConnectionError, ssl.SSLError):
+        except OSError:
             pass
         finally:
             with contextlib.suppress(OSError):
