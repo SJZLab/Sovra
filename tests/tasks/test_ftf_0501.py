@@ -5440,7 +5440,7 @@ def test_s9_the_session_expiry_lookup_reads_only_the_named_session() -> None:
         # FTF-H012-P1: an unknown session id is also looked up as a planned ingestion extract.
         from app.datasets.dataset_source_ingestion_store import DatasetSourceIngestion
 
-        DatasetSourceIngestion.__table__.create(engine)
+        DatasetSourceIngestion.__table__.create(engine)  # type: ignore[attr-defined]
         wanted, other = uuid.uuid4(), uuid.uuid4()
         expiry = datetime(2026, 10, 9, 12, 0, 0)
         with Session(engine) as db:
