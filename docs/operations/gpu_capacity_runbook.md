@@ -64,18 +64,26 @@ Release 1 has no separate quota source to read. What exists is this:
 `POST /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate` (FTF-0703;
 Section 70.3) estimates one saved experiment from stored inputs only. These are the experiment
 config, the recorded hardware profile and token statistics, the project's budget policy and the
-named dated cost profile. For each device it returns:
-- the `estimate` itself: memory fit, duration, cost range, and the budget comparison under
-  `budget`;
-- `paid_start`, made of `allowed` and its `reasons`.
+named dated cost profile. For each device it returns the `estimate` itself (memory fit, duration,
+cost range, and the budget comparison under `budget`) and that device's own `paid_start`.
 
-A paid start is admitted only when `allowed` is true; the `reasons` list says why it is not.
+The admission verdict is the top-level `paid_start`, which the route also writes to the audit log:
+- A paid start is admitted only when `paid_start.allowed` is true, and only on a device listed in
+  `paid_start.allowed_device_uuids`.
+- `paid_start.reasons` lists why the whole estimate is refused: the inputs changed since the
+  estimate the caller decided on, or no unexpired hardware profile is recorded
+  (`hardware_profile_unavailable`, with the estimate itself BLOCKED).
+- Each device's `devices[].paid_start.reasons` lists why that device is refused.
+- Send the `inputs_sha256` you decided on back as `expected_inputs_sha256`. If any stored input
+  changed since, the verdict is refused with `estimate_inputs_changed`.
+
 `compute-estimate` on the worker host and `byoc-kubernetes estimate` give the same FTF-0806
-numbers for a local device or for a cluster pool.
+numbers for a local device or for a cluster pool. They size the job; they are not the verdict.
 
 The project's budget policy is read through
 `GET /api/v1/organizations/{organization_id}/projects/{project_id}/budget-policy` (FTF-0403). Its
-total, reserved amount and remaining headroom are the figures the verdict compared against.
+`total_amount`, `reserved_amount` and `available_amount` are the figures the verdict compared
+against.
 
 Today every paid start is blocked with `stop_lag_headroom_unknown`. Section 70.3 reserves the
 worst case plus stop-lag headroom, and the control that measures that headroom (FTF-H018) is not
@@ -89,7 +97,8 @@ FTF-H018 lands.
   passes its live security controls.
 - **Settle.** `compute-cost` (FTF-0807) reports the actual cost of one lease. It is SETTLED only when
   no pending reason remains: the termination is verified, the lifetime is closed, no charge is open,
-  and the invoice is final wherever one is required. Otherwise it is PENDING, listing every
+  and the invoice is final wherever one is required and not below the accrual. Otherwise it is
+  PENDING, listing every
   `pending_reasons` entry. Read `variance_to_estimate` against the estimate above. It is never a
   promise.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
@@ -112,6 +121,8 @@ column; none of the moves substitutes fake capacity or lowers the declared scale
 | Over budget | estimate route + budget policy | paid start blocked (`budget_headroom_exceeded`, `job_max_cost_exceeded`, `budget_headroom_unknown`, `job_max_cost_unknown`) | The budget owner changes the policy through its route (audited), or a new experiment and a new estimate |
 | Stop-lag headroom unknown | estimate route | paid start blocked (`stop_lag_headroom_unknown`) | None until FTF-H018; no override exists |
 | The inputs changed since the estimate | estimate route | paid start blocked (`estimate_inputs_changed`, `config_inputs_changed`) | Re-run the estimate and decide on the new one |
+| No hardware profile is recorded | estimate route | BLOCKED (`hardware_profile_unavailable`) | Re-run `compute-inventory` on the worker so a fresh profile is recorded, then re-estimate |
+| The cost inputs are not usable | `compute-cost` | BLOCKED (`rate_profile_unavailable`, `rate_profile_expired`, `rate_profile_not_yet_effective`, `currency_mismatch`, `invoice_invalid`) | Fix the cost profile or the invoice record; no amount is reported meanwhile |
 | Cost not settled | `compute-cost` | PENDING (`pending_reasons`: `invoice_missing`, `invoice_not_final`, `invoice_below_accrual`, `termination_unverified`, `lifetime_open`, `pending_charges_open`) | Wait for the invoice and the verified termination; the amount stays outstanding |
 | Cleanup not verified | `terminate-verified` / `reconcile` | RECONCILIATION_REQUIRED (`attempts_exhausted`, `deadline_exceeded`, `termination_refused`, `termination_blocked`, `reconciliation_record_unwritten`) | `reconcile` until CLEARED; the pending charge stays open meanwhile |
 
@@ -120,7 +131,9 @@ column; none of the moves substitutes fake capacity or lowers the declared scale
 When a branch blocks, these are the only alternatives. Each is measured again before it is used:
 - another qualified device from the same live inventory;
 - another host whose `compute-inventory` answers AVAILABLE;
-- another tenant cluster or namespace whose `byoc-kubernetes validate` answers AVAILABLE;
+- another tenant cluster or namespace whose `byoc-kubernetes validate` answers AVAILABLE and whose
+  `gpu_pool` shows a ready, schedulable node with enough `allocatable_gpus` and a ready device
+  plugin (AVAILABLE alone does not mean there is GPU room);
 - a budget-policy change made by the budget owner through the budget-policy route;
 - a smaller workload declared as a new experiment config, with a new `config_sha256`, a new
   estimate and a new paid-start verdict. The old verdict's inputs no longer match
@@ -152,7 +165,7 @@ steps:
     results:
       - workers/training/byoc_kubernetes_provider.py::KubernetesClusterValidation
       - workers/training/byoc_kubernetes_provider.py::KubernetesJobBlocked
-    reads: [status, gpu_pool, kube_system_uid, code]
+    reads: [status, gpu_pool, kube_system_uid, code, findings]
   - id: byoc_estimate
     kind: cli
     argv: [byoc-kubernetes, estimate, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --experiment-id, "<EXPERIMENT>", --cost-profile-id, "<COST_PROFILE>", --gpu-count, "<GPUS>"]
@@ -184,12 +197,13 @@ steps:
     method: POST
     path: /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate
     source: apps/api/app/training/training_estimate.py::estimate_training
-    reads: [devices.paid_start.allowed, devices.paid_start.reasons, devices.estimate.budget, devices.estimate.memory_fit, inputs_sha256]
+    reads: [paid_start.allowed, paid_start.allowed_device_uuids, paid_start.reasons, devices.paid_start.reasons, devices.estimate.budget, devices.estimate.memory_fit, inputs_sha256, status, blocked]
   - id: budget_policy
     kind: route
     method: GET
     path: /api/v1/organizations/{organization_id}/projects/{project_id}/budget-policy
     source: apps/api/app/budget/budget_policy_routes.py::build_budget_policy_router
+    reads: [total_amount, reserved_amount, available_amount, currency]
   - id: local_estimate
     kind: cli
     argv: [compute-estimate, --organization-id, "<ORG>", --project-id, "<PROJECT>", --experiment-id, "<EXPERIMENT>", --cost-profile-id, "<COST_PROFILE>", --device-uuid, "<DEVICE_UUID>", --min-free-storage-gb, "<GIB>"]
@@ -277,6 +291,16 @@ branches:
     terminal: PAID_START_BLOCKED
     code_set: apps/api/app/training/training_estimate.py::PAID_START_REASONS
     codes: [estimate_inputs_changed, config_inputs_changed]
+  - id: hardware_unavailable
+    step: paid_start_verdict
+    terminal: BLOCKED
+    code_set: apps/api/app/training/training_estimate.py::HARDWARE_PROFILE_UNAVAILABLE
+    codes: [hardware_profile_unavailable]
+  - id: cost_blocked
+    step: actual_cost
+    terminal: BLOCKED
+    code_set: workers/training/actual_compute_cost.py::BLOCKED_CODES
+    codes: [rate_profile_unavailable, rate_profile_expired, rate_profile_not_yet_effective, currency_mismatch, invoice_invalid]
   - id: cost_pending
     step: actual_cost
     terminal: PENDING

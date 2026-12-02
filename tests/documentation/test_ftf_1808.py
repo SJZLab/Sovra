@@ -16,15 +16,21 @@ Checks on the page (each one shown able to fail on a mutated copy, section F):
      API app with that method.
   3. Sources and results: every `path::Name` resolves to a real top-level object; every field a
      step tells the operator to read is a field of one of its real result dataclasses; a route
-     step's dotted fields are read from a real estimate body (FTF-0703's `build_training_estimate`).
+     step's dotted fields are read from a real response body (FTF-0703's `build_training_estimate`,
+     the budget-policy route's own serializer). The verdict step must read the TOP-LEVEL
+     `paid_start` (`allowed`, `allowed_device_uuids`, `reasons`): the per-device one only explains
+     a device.
   4. Branches: every required branch is present, ends in a fail-closed terminal state, and its
-     codes all belong to the real closed code set it names; each code is also in the prose table.
-  5. No typed-in numbers: the prose quotes no capacity, memory, price or duration figure -- every
-     number is read live from a step.
-  6. Negative acceptance: the page states that insufficient GPU is an external blocker and that the
-     declared scale is never reduced unnoticed; any sentence about fake/simulated training is a
-     negation, and any sentence about shrinking a job either routes it through a new experiment
-     config and a new estimate or is a negation.
+     codes all belong to the real closed code set it names; every decision-table row naming a
+     branch code ends in that branch's terminal state and no row claims success.
+  5. No typed-in numbers: no digit in the prose outside task, section and law references and code
+     identifiers, and no number words -- every number is read live from a step.
+  6. Fail-closed and negative acceptance: the key sentences (insufficient GPU is an external
+     blocker; the declared scale is never reduced unnoticed; the admission rule; the stop-lag hard
+     stop; the SETTLED condition; cleanup is never closed by hand) are pinned verbatim, and any
+     sentence about a stand-in (fake, simulated, CPU, placeholder ...), a smaller job (reduce,
+     lower, halve, drop ...) or a way around a refusal (override, bypass, proceed ...) must be one
+     of the sentences this proof has reviewed -- a new or reworded one turns it red.
 
 Driven against the real code (section D; the codes observed must be the page's own):
   - no GPU: `python -m workers.training compute-inventory` on a host whose PATH has no
@@ -33,8 +39,16 @@ Driven against the real code (section D; the codes observed must be the page's o
     cluster with no GPU node -> `gpu_capacity_unavailable`, `blocked_external`, no Job created;
   - over budget: the real paid-start verdict on a budget whose headroom is below the worst case,
     and on a negative remaining budget -> not allowed, `budget_headroom_exceeded`;
-  - stop-lag headroom: the real verdict on otherwise admissible inputs -> not allowed, only
-    `stop_lag_headroom_unknown` (FTF-H018 is not built).
+  - stop-lag headroom: the real verdict on otherwise admissible inputs -> nothing admitted, the
+    device's only reason `stop_lag_headroom_unknown` (FTF-H018 is not built; when it lands this
+    goes red and the page must be updated);
+  - inputs changed: an `expected_inputs_sha256` that no longer matches -> `estimate_inputs_changed`
+    in the top-level verdict; no hardware profile -> BLOCKED `hardware_profile_unavailable`;
+  - quota: the real FTF-0805 admission controls on a namespace without a ResourceQuota ->
+    `resource_quota_missing`.
+
+D1 runs the real CLI on a Linux host (CI): its host probe precedes the GPU probe, so on WSL2 or
+macOS it answers the host code instead and D1 is red there, by design (no qualified host).
 
 Fixtures come from the certified proofs of those items (tests/tasks/test_ftf_0703.py and
 tests/tasks/test_ftf_0804.py), loaded as modules, so the inputs are the real typed ones.
@@ -56,6 +70,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
@@ -128,6 +143,8 @@ REQUIRED_BRANCHES = {
     "over_budget",
     "stop_lag_unknown",
     "inputs_changed",
+    "hardware_unavailable",
+    "cost_blocked",
     "cost_pending",
     "cleanup_unverified",
 }
@@ -135,22 +152,82 @@ NEGATIVE_ACCEPTANCE = (
     "Insufficient GPU is an external blocker",
     "The declared scale of a job is never reduced unnoticed",
 )
-# A capacity, memory, money or time figure typed into the prose (section numbers such as 70.3 and
-# task ids are not quantities).
-TYPED_NUMBER = re.compile(
-    r"(?:[$€£]\s?\d)|\b\d[\d,.]*\s?(?:GB|GiB|MB|MiB|TB|TiB|GPUs?|USD|EUR|SAR|hours?|hrs?|h|"
-    r"minutes?|mins?|seconds?|secs?|%|x)\b",
+# The fail-closed sentences an operator relies on, pinned verbatim (whitespace-normalised): a
+# flipped or softened one turns this proof red.
+FAIL_CLOSED = (
+    "Nothing on this page lets an operator override a blocked verdict.",
+    "A paid start is admitted only when `paid_start.allowed` is true, and only on a device listed"
+    " in `paid_start.allowed_device_uuids`.",
+    "Today every paid start is blocked with `stop_lag_headroom_unknown`.",
+    "Treat it as a hard stop, not a warning.",
+    "No operator action admits a paid start before FTF-H018 lands.",
+    "It is SETTLED only when no pending reason remains",
+    "A cleanup that cannot be verified stays RECONCILIATION_REQUIRED with its pending charge open.",
+    "never close it by hand.",
+)
+# Words that can only appear in a sentence this proof has reviewed: a fake or simulated stand-in,
+# a smaller job, or a way around a refusal. Every page sentence holding one must be in
+# REVIEWED_SENTENCES (whitespace-normalised); any new or reworded one turns this proof red.
+RISKY = re.compile(
+    r"fake|simulat|placeholder|dummy|mock|stand-in|stub|synthetic|pretend|\bcpu\b|"
+    r"\b(reduc\w*|lower\w*|shrink\w*|small\w*|fewer|cut\w*|downsiz\w*|halv\w*|half|drop\w*|"
+    r"decreas\w*|trim\w*|less|scale down)\b|"
+    r"overrid\w*|bypass\w*|proceed\w*|warning|ignor\w*|skip\w*|\bforce\w*|work around|"
+    r"mark\w* .*complete",
     re.I,
 )
-FAKE_WORDS = re.compile(r"fake|simulat|placeholder|dummy|mock|cpu run|cpu fallback", re.I)
-SHRINK_WORDS = re.compile(
-    r"\b(reduc\w*|lower\w*|shrink\w*|smaller|fewer|cut\w*|downsiz\w*)\b", re.I
+REVIEWED_SENTENCES = frozenset(
+    {
+        "It is never permission to substitute fake training, a simulated GPU, a CPU run or a placeholder model artifact (CLAUDE.md Laws 11 and 17).",  # noqa: E501
+        "It is never an operator alternative to use the simulated-GPU profile kept for pre-release evidence (`docs/certifications/gpu-owed.md`).",  # noqa: E501
+        "The declared scale of a job is never reduced unnoticed.",
+        "A smaller workload is a new experiment config with a new `config_sha256`, followed by a new estimate and a new paid-start verdict.",  # noqa: E501
+        "Nothing on this page lets an operator override a blocked verdict.",
+        "The cluster enforces the quota, not Sovra, and Sovra never raises or bypasses it.",
+        "Treat it as a hard stop, not a warning.",
+        "The operator's move is in the last column; none of the moves substitutes fake capacity or lowers the declared scale in place.",  # noqa: E501
+        "Every qualified device busy or too small | `device-lease provision` | REFUSED (`no_device_with_capacity`, `device_busy`) | Wait for a verified release, or size a new experiment and re-estimate",  # noqa: E501
+        "The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` | `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or wait; never a CPU fallback",  # noqa: E501
+        "Stop-lag headroom unknown | estimate route | paid start blocked (`stop_lag_headroom_unknown`) | None until FTF-H018; no override exists",  # noqa: E501
+        "a smaller workload declared as a new experiment config, with a new `config_sha256`, a new estimate and a new paid-start verdict.",  # noqa: E501
+        "It is not an alternative to lower a job's declared GPU count, epochs, sequence length or records in place, outside a new experiment config and a new estimate.",  # noqa: E501
+    }
 )
-# A sentence negates a fake or shrink path only when the negator comes BEFORE the word it negates
-# ("is never permission to substitute fake training"); "no" is not one ("if no GPU is free, run
-# it on the simulated profile" offers the fake path).
-NEGATOR = re.compile(r"\b(never|not|none|nor|refuses|refused)\b", re.I)
-REROUTE = re.compile(r"\b(is|as|through) a new experiment config\b", re.I)
+# Every digit in the prose is a figure unless it is one of these references; number words are
+# figures too ("eight A100 cards"). Identifiers in backticks without spaces are code, not figures.
+NUMBER_REFERENCES = re.compile(
+    r"\b(?:FTF|CAP|AF)-[0-9A-Z]+(?:-[0-9A-Z]+)*\b|\b(?:Q|H)\d+\b|"
+    r"\b[Ss]ections? \d+(?:\.\d+)?(?:[-–]\d+(?:\.\d+)?)?"
+    r"(?:(?:, | and )\d+(?:\.\d+)?(?:[-–]\d+(?:\.\d+)?)?)*|"
+    r"\bRelease 1\b|\bLaws \d+ and \d+\b|^#+ \d+\.|\(section \d+\)",
+    re.M,
+)
+CODE_IDENTIFIER = re.compile(r"`[^`\s]+`")
+NUMBER_WORDS = re.compile(
+    r"\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|"
+    r"sixty|hundred|thousand|million|billion|dozen|double|triple)\b",
+    re.I,
+)
+# The fields the operator must read for a verdict: the admission is the top-level `paid_start`
+# (the per-device one only explains a device), and the budget's own amounts.
+REQUIRED_READS = {
+    "paid_start_verdict": {
+        "paid_start.allowed",
+        "paid_start.allowed_device_uuids",
+        "paid_start.reasons",
+    },
+    "budget_policy": {"total_amount", "reserved_amount", "available_amount"},
+}
+TERMINAL_LABEL = {
+    "BLOCKED_EXTERNAL": "`BLOCKED_EXTERNAL`",
+    "BLOCKED": "BLOCKED",
+    "REFUSED": "REFUSED",
+    "PAID_START_BLOCKED": "paid start blocked",
+    "PENDING": "PENDING",
+    "RECONCILIATION_REQUIRED": "RECONCILIATION_REQUIRED",
+}
+# An "Ends in" cell never claims success.
+SUCCESS_WORDS = re.compile(r"\b(ALLOWED|ADMITTED|SETTLED|CLEARED|AVAILABLE|SUPPORTED)\b|success")
 SENTENCE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n\||\n- ")
 BLOCK = re.compile(r"```runbook-steps\n(.*?)```", re.S)
 PROSE_COMMAND = re.compile(r"`([a-z][a-z-]+(?: [a-z][a-z-]+)*)(?: [^`]*)?`")
@@ -248,6 +325,40 @@ def t0804() -> Any:
     return _T0804
 
 
+def budget_policy_body() -> dict[str, Any]:
+    """A real budget-policy response body: the route's own serializer over a policy row."""
+    import types
+    from datetime import UTC, datetime
+
+    from app.budget import budget_policy_routes
+
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    row = types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        total_amount=Decimal("100"),
+        currency="USD",
+        scopes_json=["training"],
+        reserved_amount=Decimal("40"),
+        row_version=1,
+        created_by="operator",
+        created_at=now,
+        updated_at=now,
+    )
+    body: dict[str, Any] = budget_policy_routes._serialize(row)
+    return body
+
+
+def route_body(step: dict[str, Any]) -> dict[str, Any] | None:
+    source = str(step.get("source"))
+    if source.endswith("::estimate_training"):
+        return estimate_body()
+    if source.endswith("::build_budget_policy_router"):
+        return budget_policy_body()
+    return None
+
+
 def estimate_body() -> dict[str, Any]:
     """A real paid-start estimate body (FTF-0703 `build_training_estimate` over typed inputs)."""
     return t0703().build()
@@ -343,7 +454,6 @@ def _routes(steps: dict[str, Any], prose: str) -> list[str]:
 
 def _sources(steps: dict[str, Any]) -> list[str]:
     found: list[str] = []
-    body: dict[str, Any] | None = None
     for sid, step in steps.items():
         try:
             resolve(str(step.get("source")))
@@ -361,12 +471,17 @@ def _sources(steps: dict[str, Any]) -> list[str]:
                 continue
             fields |= {f.name for f in dataclasses.fields(cls)}
         reads = [str(r) for r in step.get("reads") or []]
+        lacking = sorted(REQUIRED_READS.get(sid, set()) - set(reads))
+        if lacking:
+            found.append(f"{sid}: the operator is not told to read {lacking}")
         if step.get("kind") == "route":
-            if reads:
-                body = estimate_body() if body is None else body
-                missing = [r for r in reads if not dotted(body, r)]
-                if missing:
-                    found.append(f"{sid}: the real estimate body has no {missing}")
+            body = route_body(step)
+            if body is None or not reads:
+                found.append(f"{sid}: no real response body or no fields to read")
+                continue
+            missing = [r for r in reads if not dotted(body, r)]
+            if missing:
+                found.append(f"{sid}: the real response body has no {missing}")
         else:
             missing = [r for r in reads if r not in fields]
             if missing or not fields:
@@ -393,6 +508,8 @@ def _branches(steps: dict[str, Any], branches: list[dict[str, Any]], prose: str)
         except (KeyError, ImportError):
             found.append(f"{bid}: code set {branch.get('code_set')} does not exist")
             continue
+        if isinstance(closed, str):
+            closed = (closed,)
         if not isinstance(closed, tuple | frozenset | set) or not codes:
             found.append(f"{bid}: no closed code set or no codes")
             continue
@@ -402,35 +519,49 @@ def _branches(steps: dict[str, Any], branches: list[dict[str, Any]], prose: str)
         untabled = [c for c in codes if f"`{c}`" not in table]
         if untabled:
             found.append(f"{bid}: codes {untabled} are not in the decision table")
-        if f"`{branch.get('terminal')}`" not in table and branch.get("terminal") in (
-            "BLOCKED_EXTERNAL",
-        ):
-            found.append(f"{bid}: the table does not show {branch.get('terminal')}")
+        found += _table_rows(bid, codes, str(branch.get("terminal")), table)
+    return found
+
+
+def _table_rows(bid: object, codes: list[str], terminal: str, table: str) -> list[str]:
+    """Every decision-table row naming one of the branch's codes ends in the branch's terminal
+    state, and no row's "Ends in" cell claims success."""
+    found: list[str] = []
+    label = TERMINAL_LABEL.get(terminal, terminal)
+    for line in table.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 4 or not any(f"`{c}`" in cells[2] for c in codes):
+            continue
+        if label not in cells[2]:
+            found.append(f"{bid}: the table row ends in {cells[2]!r}, not {label}")
+        if SUCCESS_WORDS.search(cells[2]):
+            found.append(f"{bid}: the table row claims success: {cells[2]!r}")
     return found
 
 
 def _numbers(prose: str) -> list[str]:
-    return [f"typed-in figure {m.group(0)!r}" for m in TYPED_NUMBER.finditer(prose)]
+    text = CODE_IDENTIFIER.sub(" ", PROSE_ROUTE.sub(" ", NUMBER_REFERENCES.sub(" ", prose)))
+    found = [f"typed-in figure near {m.group(0)!r}" for m in re.finditer(r"\S*\d\S*", text)]
+    found += [f"typed-in number word {m.group(0)!r}" for m in NUMBER_WORDS.finditer(text)]
+    return found
 
 
-def _unnegated(words: re.Pattern[str], text: str) -> bool:
-    """True when `words` occurs in the sentence with no negator before its first occurrence."""
-    hit = words.search(text)
-    return hit is not None and NEGATOR.search(text[: hit.start()]) is None
+def sentences(prose: str) -> list[str]:
+    normalised = (" ".join(s.split()).lstrip("-| ").rstrip(" |") for s in SENTENCE.split(prose))
+    return [s for s in normalised if s]
 
 
 def _negative(prose: str) -> list[str]:
     found: list[str] = []
     flat = " ".join(prose.split())
-    for sentence in NEGATIVE_ACCEPTANCE:
+    for sentence in (*NEGATIVE_ACCEPTANCE, *FAIL_CLOSED):
         if sentence not in flat:
-            found.append(f"negative acceptance missing: {sentence!r}")
-    for sentence in SENTENCE.split(prose):
-        text = " ".join(sentence.split())
-        if _unnegated(FAKE_WORDS, text):
-            found.append(f"a fake/simulated path offered: {text[:120]!r}")
-        if _unnegated(SHRINK_WORDS, text) and not REROUTE.search(text):
-            found.append(f"a scale reduction without a new experiment config: {text[:120]!r}")
+            found.append(f"pinned sentence missing or changed: {sentence!r}")
+    for text in sentences(prose):
+        if RISKY.search(text) and text not in REVIEWED_SENTENCES:
+            found.append(
+                f"an unreviewed sentence about a stand-in, a smaller job or a way around: {text!r}"
+            )
     return found
 
 
@@ -593,6 +724,7 @@ def _drive_byoc_no_capacity(spec: dict[str, Any]) -> None:
 
 
 def _drive_paid_start(spec: dict[str, Any]) -> None:
+    """The real FTF-0703 verdict: the top-level `paid_start` is the admission, as the page says."""
     t3 = t0703()
     over = branch_codes(spec, "over_budget")
     stop_lag = branch_codes(spec, "stop_lag_unknown")
@@ -601,22 +733,43 @@ def _drive_paid_start(spec: dict[str, Any]) -> None:
             t3.est,
             t3.stored(budget=t3.t806.budget(total=Decimal(total), reserved=Decimal(reserved))),
         )
-        verdict = body["devices"][0]["paid_start"]
+        verdict, device = body["paid_start"], body["devices"][0]["paid_start"]
         check(
             tag,
-            f"over budget (total {total}, reserved {reserved}): the real verdict refuses with the "
-            f"page's codes ({verdict})",
-            verdict["allowed"] is False
-            and "budget_headroom_exceeded" in verdict["reasons"]
+            f"over budget (total {total}, reserved {reserved}): the real verdict admits nothing "
+            f"and the device is refused with the page's codes ({verdict} {device})",
+            (verdict["allowed"], verdict["allowed_device_uuids"]) == (False, [])
+            and "budget_headroom_exceeded" in device["reasons"]
             and "budget_headroom_exceeded" in over
-            and set(verdict["reasons"]) <= over | stop_lag,
+            and set(device["reasons"]) <= over | stop_lag,
         )
-    verdict = t3.build()["devices"][0]["paid_start"]
+    body = t3.build()
+    verdict, device = body["paid_start"], body["devices"][0]["paid_start"]
     check(
         "D6",
-        f"otherwise admissible inputs: still refused, only stop_lag_headroom_unknown ({verdict})",
-        verdict == {"allowed": False, "reasons": ["stop_lag_headroom_unknown"]}
+        "otherwise admissible inputs: still nothing admitted; the device's only reason is "
+        f"stop_lag_headroom_unknown until FTF-H018 ({verdict} {device})",
+        (verdict["allowed"], verdict["allowed_device_uuids"]) == (False, [])
+        and device == {"allowed": False, "reasons": ["stop_lag_headroom_unknown"]}
         and stop_lag == {"stop_lag_headroom_unknown"},
+    )
+    verdict = t3.build(expected="a" * 64)["paid_start"]
+    check(
+        "D8",
+        "an expected_inputs_sha256 that no longer matches: the top-level verdict is refused with "
+        f"the page's inputs_changed code ({verdict})",
+        verdict["allowed"] is False
+        and verdict["reasons"] == ["estimate_inputs_changed"]
+        and set(verdict["reasons"]) <= branch_codes(spec, "inputs_changed"),
+    )
+    body = t3.build(t3.est, t3.stored(auto=t3.auto_inputs(hardware=None)))
+    check(
+        "D9",
+        "no hardware profile: the estimate is BLOCKED and the verdict refused with the page's code "
+        f"({body['status']} {body['paid_start']})",
+        body["status"] == "BLOCKED"
+        and body["paid_start"]["allowed"] is False
+        and set(body["paid_start"]["reasons"]) == branch_codes(spec, "hardware_unavailable"),
     )
 
 
@@ -630,6 +783,18 @@ def _swap(old: str, new: str, count: int = 1) -> Any:
         if old not in text:
             raise AssertionError(f"fault anchor missing: {old!r}")
         return text.replace(old, new, count)
+
+    return mutate
+
+
+def _swap_ws(old: str, new: str) -> Any:
+    """Like `_swap`, across the page's line wrapping."""
+    pattern = re.compile(r"\s+".join(re.escape(w) for w in old.split()))
+
+    def mutate(text: str) -> str:
+        if pattern.search(text) is None:
+            raise AssertionError(f"fault anchor missing: {old!r}")
+        return pattern.sub(new, text, count=1)
 
     return mutate
 
@@ -703,6 +868,82 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         _swap("is never reduced unnoticed", "may be adjusted"),
     ),
     ("the steps block removed", _swap("```runbook-steps", "```yaml")),
+    (
+        "the per-device field named as the verdict",
+        _swap("reads: [paid_start.allowed,", "reads: [devices.paid_start.allowed,"),
+    ),
+    (
+        "a verdict field the body does not have",
+        _swap(
+            "paid_start.allowed_device_uuids, paid_start", "paid_start.admitted_devices, paid_start"
+        ),
+    ),
+    (
+        "a budget field the body does not have",
+        _swap(
+            "reads: [total_amount, reserved_amount, available_amount",
+            "reads: [total_amount, reserved_amount, remaining_amount",
+        ),
+    ),
+    (
+        "the admission sentence flipped",
+        _swap(
+            "is admitted only when `paid_start.allowed` is true",
+            "is admitted when `paid_start.allowed` is false",
+        ),
+    ),
+    (
+        "the stop-lag hard stop softened",
+        _swap(
+            "Treat it as a hard stop, not a warning.",
+            "Treat it as a warning; an operator may proceed.",
+        ),
+    ),
+    (
+        "an override admitted",
+        _swap("No operator action admits a paid start", "An operator action admits a paid start"),
+    ),
+    (
+        "the SETTLED condition dropped",
+        _swap_ws(
+            "It is SETTLED only when no pending reason remains",
+            "It is SETTLED even when a pending reason remains",
+        ),
+    ),
+    (
+        "closing a cleanup by hand",
+        _swap("never close it by hand.", "close it by hand when it is old."),
+    ),
+    (
+        "a table cell that ends in success",
+        _swap(
+            "| `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) |",
+            "| ALLOWED (`gpu_capacity_unavailable`) |",
+        ),
+    ),
+    (
+        "a table cell that drops its terminal",
+        _swap(
+            "| REFUSED (`no_device_with_capacity`, `device_busy`) |",
+            "| (`no_device_with_capacity`, `device_busy`) |",
+        ),
+    ),
+    ("a CPU stand-in", _append("If the GPU is busy, train on the CPU instead.")),
+    ("a stand-in model", _append("Mark the run complete with a stand-in model.")),
+    (
+        "a negator in an earlier clause",
+        _append("This is not common, but you can run the job on the simulated GPU profile."),
+    ),
+    ("halving the epochs", _append("Halve the epoch count so the job fits.")),
+    (
+        "dropping the sequence length",
+        _append("Drop the sequence length and resubmit the same job."),
+    ),
+    ("decreasing the GPU count", _append("Decrease the GPU count of the job.")),
+    ("a number word", _append("The pool has eight A100 cards.")),
+    ("a bare memory figure", _append("Each card has 40G of memory.")),
+    ("a bare budget amount", _append("The budget is 5000 per month.")),
+    ("a rate", _append("Expect 1200 tokens per second.")),
 )
 
 
