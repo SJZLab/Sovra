@@ -38,7 +38,10 @@
  * mocked `fetch`) and UNWIRED to a page.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+
+import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
+import { error0516, t0516, vocab0516, type M0516Key } from "./strings_0516";
 
 export type IssueAction = "exclude" | "correct" | "new_version" | "waive";
 export type IssueSeverity = "blocking" | "warning";
@@ -104,6 +107,8 @@ export interface DatasetIssueResolutionUIProps {
   organizationId: string;
   projectId: string;
   datasetId: string;
+  /** FTF-0516-F1: "ar" renders the screen in Arabic, right to left; English is the default. */
+  locale?: Locale;
 }
 
 const REASON_MAX = 2000;
@@ -143,45 +148,47 @@ export function resolveUrl(base: string): string {
   return `${base}/resolve-issue`;
 }
 
-const ERROR_MESSAGES: Record<string, string> = {
-  not_found: "The dataset or issue was not found.",
-  quality_report_not_found: "No quality report has been recorded for this dataset yet.",
-  invalid_body: "The server rejected the decision as malformed.",
-  positions_not_in_issue: "The selected positions are not part of this issue.",
-  waive_not_permitted: "Your role may not waive an issue.",
-  report_version_conflict:
-    "The decisions changed since this screen was loaded. Reload and review again.",
-  report_superseded: "A newer quality report exists. Reload and review again.",
-  issue_already_decided: "This issue already has a decision.",
-  waiver_not_allowed_for_blocking: "A blocking issue cannot be waived.",
-  detector_failure_requires_rerun: "A detector failure requires a rerun, not a decision.",
-  evidence_mismatch: "The issue evidence changed since this screen was loaded. Reload.",
-  successor_not_revalidated: "The successor dataset has not been revalidated.",
-  successor_not_later_version: "The successor must be a later version of this dataset.",
-  idempotency_key_reused: "That request key was already used for a different decision.",
-  request_too_large: "The request was too large.",
-};
+/**
+ * An error as the screen shows it, resolved to text only when rendered (so it follows the locale):
+ * a server code (known: its message; unknown: the localized "unexpected answer" with the code once,
+ * in <bdi>), or one of the screen's own messages.
+ */
+type ErrorView = { code: string } | { key: M0516Key; vars?: Record<string, string> };
 
-async function readErrorDetail(response: Response): Promise<string> {
+async function readErrorDetail(response: Response): Promise<ErrorView> {
   try {
     const body: unknown = await response.json();
-    if (isRecord(body) && typeof body.detail === "string") {
-      return ERROR_MESSAGES[body.detail] ?? body.detail;
-    }
+    if (isRecord(body) && typeof body.detail === "string") return { code: body.detail };
   } catch {
     // fall through to the generic message
   }
-  return `request failed (${response.status})`;
+  return { key: "requestFailed", vars: { status: String(response.status) } };
 }
 
-function networkErrorMessage(caught: unknown): string {
-  const reason = caught instanceof Error && caught.message ? caught.message : "unknown error";
-  return `network error: ${reason}`;
+function networkError(caught: unknown): ErrorView {
+  return caught instanceof Error && caught.message
+    ? { key: "networkError", vars: { reason: caught.message } }
+    : { key: "networkError" };
 }
 
-function shown(value: unknown): string {
-  if (value === null || value === undefined || value === "") return "not recorded";
-  return String(value);
+/** `{name}` placeholders filled with nodes (data stays isolated in <bdi> where the caller says). */
+function fill(template: string, vars: Record<string, ReactNode>): ReactNode {
+  // All plain text (English): one string, exactly the text and DOM shape FTF-0516 was certified with.
+  if (Object.values(vars).every((v) => typeof v === "string"))
+    return template.replace(/\{(\w+)\}/g, (whole, name: string) =>
+      Object.hasOwn(vars, name) ? (vars[name] as string) : whole,
+    );
+  const out: ReactNode[] = [];
+  const re = /\{(\w+)\}/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(template)) !== null) {
+    out.push(template.slice(last, m.index));
+    out.push(<Fragment key={m.index}>{Object.hasOwn(vars, m[1]!) ? vars[m[1]!] : m[0]}</Fragment>);
+    last = re.lastIndex;
+  }
+  out.push(template.slice(last));
+  return <>{out}</>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -420,9 +427,16 @@ export function validReason(reason: string): string | null {
 }
 
 /** Why the issue offers no decision at all, or null when it is open and decidable. */
-export function undecidableReason(issue: DatasetQualityIssue): string | null {
-  if (issue.state !== "open") return `Already ${issue.state}; a decision cannot be changed here.`;
-  if (issue.is_detector_failure) return "A detector failure requires a rerun, not a decision.";
+export function undecidableReason(
+  issue: DatasetQualityIssue,
+  locale: Locale | string = "en",
+): string | null {
+  if (issue.state !== "open")
+    return t0516("alreadyDecided", locale).replace(
+      "{state}",
+      vocab0516(issue.state, locale) ?? issue.state,
+    );
+  if (issue.is_detector_failure) return t0516("detectorFailure", locale);
   return null;
 }
 
@@ -499,11 +513,41 @@ export function DatasetIssueResolutionUI({
   organizationId,
   projectId,
   datasetId,
+  locale = "en",
 }: DatasetIssueResolutionUIProps) {
+  const lang = resolveLocale(locale);
+  const tr = (key: M0516Key) => t0516(key, lang);
+  // Under English every value is shown exactly as before (byte-identical); under Arabic a known
+  // vocabulary value gets its label and anything else stays data, isolated in <bdi>.
+  const word = (value: string): ReactNode => {
+    if (lang === "en") return value;
+    const label = vocab0516(value, lang);
+    return label === null ? <bdi>{value}</bdi> : label;
+  };
+  const data = (value: string): ReactNode => (lang === "en" ? value : <bdi>{value}</bdi>);
+  const num = (n: number): string =>
+    lang === "en" ? String(n) : new Intl.NumberFormat(lang).format(n);
+  const shown = (value: unknown): ReactNode =>
+    value === null || value === undefined || value === "" ? tr("notRecorded") : data(String(value));
+  const renderError = (e: ErrorView): ReactNode => {
+    if ("code" in e) {
+      const known = error0516(e.code, lang);
+      if (known !== null) return known;
+      // A code this screen does not know: under English the code itself, exactly as certified;
+      // under Arabic the localized "unexpected answer" with the code once, as data.
+      return lang === "en"
+        ? e.code
+        : fill(`${tr("unexpectedAnswer")} ({code})`, { code: data(e.code) });
+    }
+    const vars: Record<string, ReactNode> = {};
+    for (const [k, v] of Object.entries(e.vars ?? {})) vars[k] = data(v);
+    if (e.key === "networkError" && !e.vars) vars.reason = tr("unknownError");
+    return fill(tr(e.key), vars);
+  };
   const identity = JSON.stringify([apiBaseUrl, organizationId, projectId, datasetId]);
   const base = datasetBase(apiBaseUrl, organizationId, projectId, datasetId);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ErrorView | null>(null);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
@@ -532,7 +576,7 @@ export function DatasetIssueResolutionUI({
 
   async function fetchJson(
     url: string,
-  ): Promise<{ ok: true; body: unknown } | { ok: false; message: string }> {
+  ): Promise<{ ok: true; body: unknown } | { ok: false; message: ErrorView }> {
     const response = await fetch(url, { method: "GET", credentials: "include" });
     if (!response.ok) return { ok: false, message: await readErrorDetail(response) };
     return { ok: true, body: await response.json() };
@@ -563,7 +607,7 @@ export function DatasetIssueResolutionUI({
       const resolutions = parseResolutionPage(resolutionsReply.body);
       if (report === null || page === null || resolutions === null) {
         setLoaded(null);
-        setError("malformed quality response");
+        setError({ key: "malformed" });
         return false;
       }
       if (
@@ -571,7 +615,7 @@ export function DatasetIssueResolutionUI({
         page.items.some((issue) => issue.report_id !== report.id)
       ) {
         setLoaded(null);
-        setError("quality response does not match the request");
+        setError({ key: "qualityMismatch" });
         return false;
       }
       setLoaded({ report, issues: page.items, next: page.next, resolutions });
@@ -579,7 +623,7 @@ export function DatasetIssueResolutionUI({
     } catch (caught) {
       if (!stale()) {
         setLoaded(null);
-        setError(networkErrorMessage(caught));
+        setError(networkError(caught));
       }
       return false;
     } finally {
@@ -602,16 +646,16 @@ export function DatasetIssueResolutionUI({
       }
       const page = parseIssuePage(reply.body);
       if (page === null) {
-        setError("malformed quality response");
+        setError({ key: "malformed" });
         return;
       }
       if (page.items.some((issue) => issue.report_id !== loaded.report.id)) {
-        setError("quality response does not match the request");
+        setError({ key: "qualityMismatch" });
         return;
       }
       setLoaded({ ...loaded, issues: [...loaded.issues, ...page.items], next: page.next });
     } catch (caught) {
-      if (!stale()) setError(networkErrorMessage(caught));
+      if (!stale()) setError(networkError(caught));
     } finally {
       if (!stale()) setLoading(false);
     }
@@ -627,19 +671,18 @@ export function DatasetIssueResolutionUI({
   const needsSuccessor = draft.action === "correct" || draft.action === "new_version";
   const problems: string[] = [];
   if (issue) {
-    if (!allowedActions(issue).includes(draft.action))
-      problems.push("This action is not available for this issue.");
+    if (!allowedActions(issue).includes(draft.action)) problems.push(tr("actionNotAvailable"));
     if (reason === null) {
       problems.push(
         draft.reason.trim() === ""
-          ? "A rationale is required."
-          : `The rationale must be at most ${REASON_MAX} characters.`,
+          ? tr("rationaleRequired")
+          : tr("rationaleTooLong").replace("{max}", num(REASON_MAX)),
       );
     }
     if (draft.action === "exclude" && draft.positions.length === 0) {
-      problems.push("Select at least one position to exclude.");
+      problems.push(tr("selectPosition"));
     }
-    if (needsSuccessor && !successorOk) problems.push("A successor dataset id (UUID) is required.");
+    if (needsSuccessor && !successorOk) problems.push(tr("successorRequired"));
   }
   // A submit during a reload would supersede it (stuck "Loading..."); decide on settled data only.
   const canSubmit = !!issue && !!loaded && problems.length === 0 && !submitting && !loading;
@@ -698,7 +741,8 @@ export function DatasetIssueResolutionUI({
       if (!response.ok) {
         const message = await readErrorDetail(response);
         if (!stale()) {
-          if (/idempotency_key_reused|already used/.test(message)) attempt.current = null;
+          if ("code" in message && message.code === "idempotency_key_reused")
+            attempt.current = null;
           setError(message);
         }
         return;
@@ -719,7 +763,7 @@ export function DatasetIssueResolutionUI({
         decision === null ||
         !decisionMatchesRequest(decision, expected)
       ) {
-        setError("resolution response does not match the request");
+        setError({ key: "resolutionMismatch" });
         return;
       }
       attempt.current = null;
@@ -730,7 +774,7 @@ export function DatasetIssueResolutionUI({
       await load();
       return;
     } catch (caught) {
-      if (!stale()) setError(networkErrorMessage(caught));
+      if (!stale()) setError(networkError(caught));
     } finally {
       if (!stale()) setSubmitting(false);
     }
@@ -746,43 +790,93 @@ export function DatasetIssueResolutionUI({
   }
 
   return (
-    <section aria-label="Dataset issue resolution">
-      <h2>Dataset quality issues</h2>
+    // Long hashes and ids wrap instead of widening the page (WCAG 1.4.10 reflow at 320 px).
+    <section
+      aria-label={tr("region")}
+      lang={lang}
+      dir={dirFor(lang)}
+      style={{ overflowWrap: "anywhere", minInlineSize: 0, maxInlineSize: "100%" }}
+    >
+      <h2>{tr("heading")}</h2>
       <button type="button" onClick={() => void load()} disabled={loading || submitting}>
-        {loading ? "Loading..." : "Load quality report"}
+        {loading ? tr("loading") : tr("loadReport")}
       </button>
-      {error ? <p role="alert">{error}</p> : null}
+      {error ? <p role="alert">{renderError(error)}</p> : null}
       {recorded ? (
         <div role="status" data-testid="recorded-decision">
-          <p>{`Decision recorded: ${recorded.action} (${recorded.engine_decision}) by ${recorded.actor_id} as ${recorded.actor_role}.`}</p>
-          <p>{`Before evidence ${recorded.before_evidence_sha256}; after evidence ${shown(recorded.after_evidence_sha256)}.`}</p>
+          <p>
+            {fill(tr("recorded"), {
+              action: word(recorded.action),
+              decision: word(recorded.engine_decision),
+              actor: data(recorded.actor_id),
+              role: word(recorded.actor_role),
+            })}
+          </p>
+          <p>
+            {fill(tr("evidence"), {
+              before: data(recorded.before_evidence_sha256),
+              after: shown(recorded.after_evidence_sha256),
+            })}
+          </p>
         </div>
       ) : null}
       {loaded ? (
         <div>
           <dl data-testid="report">
-            <dt>Dataset version</dt>
-            <dd>{loaded.report.dataset_version}</dd>
-            <dt>Report</dt>
-            <dd>{`#${loaded.report.report_seq} ${loaded.report.report_sha256}`}</dd>
-            <dt>Issues</dt>
-            <dd>{`${loaded.report.issue_count} (${loaded.report.blocking_count} blocking, ${loaded.report.warning_count} warning)`}</dd>
-            <dt>Blocks split</dt>
-            <dd>{loaded.report.blocks_split ? "yes" : "no"}</dd>
-            <dt>Blocks training</dt>
-            <dd>{loaded.report.blocks_training ? "yes" : "no"}</dd>
-            <dt>Resolution version</dt>
-            <dd>{loaded.report.resolution_version}</dd>
+            <dt>{tr("datasetVersion")}</dt>
+            <dd>{num(loaded.report.dataset_version)}</dd>
+            <dt>{tr("report")}</dt>
+            <dd>
+              {fill("#{seq} {sha}", {
+                seq: num(loaded.report.report_seq),
+                sha: data(loaded.report.report_sha256),
+              })}
+            </dd>
+            <dt>{tr("issues")}</dt>
+            <dd>
+              {fill(tr("issueCounts"), {
+                total: num(loaded.report.issue_count),
+                blocking: num(loaded.report.blocking_count),
+                warning: num(loaded.report.warning_count),
+              })}
+            </dd>
+            <dt>{tr("blocksSplit")}</dt>
+            <dd>{loaded.report.blocks_split ? tr("yes") : tr("no")}</dd>
+            <dt>{tr("blocksTraining")}</dt>
+            <dd>{loaded.report.blocks_training ? tr("yes") : tr("no")}</dd>
+            <dt>{tr("resolutionVersion")}</dt>
+            <dd>{num(loaded.report.resolution_version)}</dd>
           </dl>
-          <p data-testid="residual-risk">{loaded.report.residual_risk_disclosure}</p>
-          <ul aria-label="Issues">
+          {/* The server's own disclosure text: data, shown as sent. */}
+          <p data-testid="residual-risk">{data(loaded.report.residual_risk_disclosure)}</p>
+          <ul aria-label={tr("issues")}>
             {loaded.issues.map((entry) => (
               <li key={entry.issue_id} data-testid={`issue-${entry.issue_id}`}>
-                <span>{`${entry.severity} ${entry.detector}/${entry.category}: ${entry.reason_code} [${entry.state}]`}</span>
-                <span>{` positions ${entry.batch_positions.join(", ") || "none"}`}</span>
+                <span>
+                  {fill(tr("issueLine"), {
+                    severity: word(entry.severity),
+                    detector: data(entry.detector),
+                    category: data(entry.category),
+                    reason: data(entry.reason_code),
+                    state: word(entry.state),
+                  })}
+                </span>
+                <span>
+                  {fill(tr("positions"), {
+                    list:
+                      entry.batch_positions.map(num).join(lang === "ar" ? "، " : ", ") ||
+                      tr("none"),
+                  })}
+                </span>
                 {entry.resolution ? (
                   <span data-testid={`evidence-${entry.issue_id}`}>
-                    {` before ${entry.resolution.before_evidence_sha256} after ${shown(entry.resolution.after_evidence_sha256)} by ${entry.resolution.actor_id} (${entry.resolution.actor_role}): ${entry.resolution.reason}`}
+                    {fill(tr("issueEvidence"), {
+                      before: data(entry.resolution.before_evidence_sha256),
+                      after: shown(entry.resolution.after_evidence_sha256),
+                      actor: data(entry.resolution.actor_id),
+                      role: word(entry.resolution.actor_role),
+                      reason: data(entry.resolution.reason),
+                    })}
                   </span>
                 ) : null}
                 <button
@@ -794,31 +888,37 @@ export function DatasetIssueResolutionUI({
                     setError(null);
                   }}
                 >
-                  {`Review ${entry.issue_id.slice(0, 8)}`}
+                  {fill(tr("review"), { id: data(entry.issue_id.slice(0, 8)) })}
                 </button>
               </li>
             ))}
           </ul>
           {loaded.next !== null ? (
             <button type="button" onClick={() => void loadMore()} disabled={loading || submitting}>
-              Load more issues
+              {tr("loadMore")}
             </button>
           ) : null}
           {issue ? (
             <form
-              aria-label="Resolve issue"
+              aria-label={tr("resolveForm")}
               onSubmit={(event) => {
                 event.preventDefault();
                 void handleSubmit();
               }}
             >
-              <p data-testid="selected-issue">{`Issue ${issue.issue_id} (${issue.severity}, evidence ${issue.evidence_sha256})`}</p>
-              {undecidableReason(issue) ? (
-                <p role="note">{undecidableReason(issue)}</p>
+              <p data-testid="selected-issue">
+                {fill(tr("selectedIssue"), {
+                  id: data(issue.issue_id),
+                  severity: word(issue.severity),
+                  evidence: data(issue.evidence_sha256),
+                })}
+              </p>
+              {undecidableReason(issue, lang) ? (
+                <p role="note">{undecidableReason(issue, lang)}</p>
               ) : (
                 <div>
                   <label>
-                    Action
+                    {tr("action")}
                     <select
                       value={draft.action}
                       onChange={(event) =>
@@ -827,14 +927,14 @@ export function DatasetIssueResolutionUI({
                     >
                       {allowedActions(issue).map((action) => (
                         <option key={action} value={action}>
-                          {action}
+                          {vocab0516(action, lang) ?? action}
                         </option>
                       ))}
                     </select>
                   </label>
                   {draft.action === "exclude" ? (
                     <fieldset>
-                      <legend>Positions to exclude</legend>
+                      <legend>{tr("positionsToExclude")}</legend>
                       {issue.batch_positions.map((position) => (
                         <label key={position}>
                           <input
@@ -842,14 +942,14 @@ export function DatasetIssueResolutionUI({
                             checked={draft.positions.includes(position)}
                             onChange={() => togglePosition(position)}
                           />
-                          {`position ${position}`}
+                          {tr("position").replace("{n}", num(position))}
                         </label>
                       ))}
                     </fieldset>
                   ) : null}
                   {needsSuccessor ? (
                     <label>
-                      Successor dataset id
+                      {tr("successorId")}
                       <input
                         type="text"
                         value={draft.successor}
@@ -858,31 +958,41 @@ export function DatasetIssueResolutionUI({
                     </label>
                   ) : null}
                   <label>
-                    Rationale
+                    {tr("rationale")}
                     <textarea
                       value={draft.reason}
                       onChange={(event) => setDraft({ ...draft, reason: event.target.value })}
                     />
                   </label>
                   {problems.length > 0 ? (
-                    <ul aria-label="Why this cannot be submitted">
+                    <ul aria-label={tr("whyNot")}>
                       {problems.map((problem) => (
                         <li key={problem}>{problem}</li>
                       ))}
                     </ul>
                   ) : null}
                   <button type="submit" disabled={!canSubmit}>
-                    {submitting ? "Submitting..." : "Record decision"}
+                    {submitting ? tr("submitting") : tr("recordDecision")}
                   </button>
                 </div>
               )}
             </form>
           ) : null}
-          <h3>Recent decisions</h3>
-          <ul aria-label="Recent decisions">
+          <h3>{tr("recentDecisions")}</h3>
+          <ul aria-label={tr("recentDecisions")}>
             {loaded.resolutions.map((item) => (
               <li key={item.id}>
-                {`${item.action} (${item.engine_decision}) issue ${item.issue_id} before ${item.before_evidence_sha256} after ${shown(item.after_evidence_sha256)} by ${item.actor_id} (${item.actor_role}) at ${item.created_at}: ${item.reason}`}
+                {fill(tr("recentItem"), {
+                  action: word(item.action),
+                  decision: word(item.engine_decision),
+                  issue: data(item.issue_id),
+                  before: data(item.before_evidence_sha256),
+                  after: shown(item.after_evidence_sha256),
+                  actor: data(item.actor_id),
+                  role: word(item.actor_role),
+                  at: data(item.created_at),
+                  reason: data(item.reason),
+                })}
               </li>
             ))}
           </ul>

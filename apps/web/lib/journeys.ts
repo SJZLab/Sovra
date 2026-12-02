@@ -117,8 +117,6 @@ export const JOURNEYS: Journey[] = [
   {
     slug: "dataset-issues",
     title: "Dataset issue resolution",
-    // DatasetIssueResolutionUI (FTF-0516) has no locale support yet.
-    locales: ["en"],
     params: [
       { name: "organizationId", label: "Organization ID" },
       { name: "projectId", label: "Project ID" },
