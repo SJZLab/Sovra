@@ -995,6 +995,12 @@ def part_l() -> None:
         "only the bridge's own AnyIO worker class is exempt, never a thread by its name",
         jr._is_pool_worker(WorkerThread.__new__(WorkerThread))
         and not jr._is_pool_worker(threading.Thread(name="AnyIO worker thread"))
+        and not jr._is_pool_worker(type("WorkerThread", (threading.Thread,), {})())
+        and not jr._is_pool_worker(
+            type("WorkerThread", (WorkerThread,), {}).__new__(
+                type("WorkerThread", (WorkerThread,), {})
+            )
+        )
         and not jr._is_pool_worker(threading.Thread()),
     )
     check(
@@ -1004,7 +1010,8 @@ def part_l() -> None:
         and result.code == "adapter_thread_still_running"
         and h.sink == []
         and h.s3.objects == {}
-        and [t for t, _ in before_release] == ["search_records"] * 3,
+        and [t for t, _ in before_release] == ["search_records"] * 3
+        and dict(result.case_outcomes) == dict.fromkeys(("c-01", "c-02", "c-03"), "completed"),
     )
 
     h = Harness()

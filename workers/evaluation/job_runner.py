@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 import threading
 import time
 import uuid
@@ -344,6 +345,23 @@ def _call_mismatch(observed: list[dict[str, Any]], reported: tuple[str, ...]) ->
     return None
 
 
+@dataclass(frozen=True)
+class _Verdict:
+    """What a case's refused real call makes of it: its outcome and its synthesized result."""
+
+    outcome: str
+    status: str
+    why: tuple[str, ErrorClassification]
+
+
+_POLICY_VERDICT: Final = _Verdict(
+    "tool_policy_violation", "error", ("tool_policy", ErrorClassification.REFUSAL)
+)
+_STEPS_VERDICT: Final = _Verdict(
+    "max_steps_exceeded", "cancelled", ("max_steps", ErrorClassification.NONE)
+)
+
+
 class LimitedRuntimeAdapter:
     """`RuntimeAdapterProtocol` around any registered adapter, enforcing `RunLimits` at the
     protocol boundary (see the module docstring). It deliberately has no `bind_bridge_hook`: the
@@ -575,8 +593,8 @@ class LimitedRuntimeAdapter:
         if "error" in box:
             if verdict is not None:
                 # the refused call is what ended the case: its limit wins over the exception
-                trace.outcome = verdict
-                result = self._verdict_result(request, verdict, ())
+                trace.outcome = verdict.outcome
+                result = self._synthesized(request, verdict.status, (), *verdict.why)
                 trace.checked = True
                 self._results[request.case_id] = result
                 return result
@@ -595,8 +613,8 @@ class LimitedRuntimeAdapter:
         trace.outcome = result.status
         if verdict is not None:
             # a real call refused for the policy or the step limit (it never ran)
-            trace.outcome = verdict
-            result = self._verdict_result(request, verdict, result.side_effects)
+            trace.outcome = verdict.outcome
+            result = self._synthesized(request, verdict.status, result.side_effects, *verdict.why)
         elif len(trace.reported_tools) > self._limits.max_steps:
             trace.outcome = "max_steps_exceeded"
             result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
@@ -622,24 +640,15 @@ class LimitedRuntimeAdapter:
         self._results[request.case_id] = result
         return result
 
-    def _observed_verdict(self, trace: _CaseTrace) -> str | None:
+    def _observed_verdict(self, trace: _CaseTrace) -> _Verdict | None:
         """The limit the case's own real calls broke (each refused before it ran), if any."""
         if trace.observed is None:
             return None
         if any(call["tool"] not in self._limits.allowed_tools for call in trace.observed):
-            return "tool_policy_violation"
+            return _POLICY_VERDICT
         if any(call.get("refused") == "max_steps" for call in trace.observed):
-            return "max_steps_exceeded"
+            return _STEPS_VERDICT
         return None
-
-    def _verdict_result(
-        self, request: AdapterInvokeRequest, verdict: str, effects: tuple[str, ...]
-    ) -> AdapterInvokeResult:
-        if verdict == "tool_policy_violation":
-            return self._synthesized(
-                request, "error", effects, "tool_policy", ErrorClassification.REFUSAL
-            )
-        return self._synthesized(request, "cancelled", effects, "max_steps")
 
     def policy_attempted(self) -> bool:
         """Whether any real call outside the policy was attempted in this run (every one was
@@ -723,10 +732,10 @@ class LimitedRuntimeAdapter:
 
 
 def _is_pool_worker(thread: threading.Thread) -> bool:
-    """An AnyIO pooled worker thread, matched on its exact class -- never on a name an adapter
-    could choose."""
-    kind = type(thread)
-    return kind.__module__ == "anyio._backends._asyncio" and kind.__qualname__ == "WorkerThread"
+    """An AnyIO pooled worker thread: its type IS anyio's own `WorkerThread` class (identity,
+    never a name or a look-alike class). No anyio backend loaded -> no such worker exists."""
+    backend = sys.modules.get("anyio._backends._asyncio")
+    return backend is not None and type(thread) is getattr(backend, "WorkerThread", None)
 
 
 def _stray_threads(
