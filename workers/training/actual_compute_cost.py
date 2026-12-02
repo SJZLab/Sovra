@@ -30,6 +30,11 @@ unbreachable remote bill"):
 - the estimate (FTF-0806) is compared only when it is given in the same currency; the variance is
   `None`, never zero, when it is not.
 
+`outstanding` is the part no FINAL invoice covers; it is not "what is left to pay" while the status
+is PENDING: an open pending charge of unknown size, or a lifetime still running, can raise the
+amount later, so read `pending_reasons` with it. `gpu_count` and the cost profile are the caller's
+(the lease records neither); binding them to the lease and job is the next slice's.
+
 Nothing here reads a store or a provider: the caller supplies the facts. Persisting the result to
 the cost ledger is the durable store of the next slice, not this module.
 """
@@ -102,6 +107,7 @@ _BASIS: Final = {
     (False, True, False, False): "partial_invoice_and_accrual",
     (False, True, False, True): "partial_invoice_and_accrual+committed_minimum",
 }
+_CURRENCY = re.compile(r"^[A-Z]{3}$")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _PROVIDERS: Final = ("local_nvidia", "byoc_kubernetes")
 
@@ -220,6 +226,10 @@ def _amount_ok(value: object) -> bool:
     return type(value) is Decimal and value.is_finite() and value >= 0
 
 
+def _currency_ok(value: object) -> bool:
+    return isinstance(value, str) and _CURRENCY.fullmatch(value) is not None
+
+
 def _aware(value: object) -> bool:
     return isinstance(value, datetime) and value.tzinfo is not None
 
@@ -260,6 +270,8 @@ def _check_rate(rate: RateProfile | None, started_at: datetime) -> RateProfile |
         return _blocked("rate_profile_unavailable", "no dated rate profile was found")
     if rate.rate_unit != "per_gpu_hour":
         return _blocked("rate_profile_wrong_unit", f"rate {rate.profile_id} is not per_gpu_hour")
+    if not _currency_ok(rate.currency):
+        return _blocked("rate_profile_invalid", f"rate {rate.profile_id} has no 3-letter currency")
     if type(rate.rate_amount) is not Decimal or not rate.rate_amount.is_finite():
         return _blocked("rate_profile_invalid", f"rate {rate.profile_id} is not a finite amount")
     if rate.rate_amount <= 0:
@@ -284,8 +296,11 @@ def _check_amounts(request: CostRequest) -> BlockedCost | None:
     ):
         if item is None:
             continue
-        if not _amount_ok(item.amount) or not isinstance(item.currency, str):
-            return _blocked("amount_invalid", f"{name} is not a finite, non-negative amount")
+        if not _amount_ok(item.amount) or not _currency_ok(item.currency):
+            return _blocked(
+                "amount_invalid",
+                f"{name} is not a finite, non-negative amount in a 3-letter currency",
+            )
     if request.meter is not None and not _aware(request.meter.as_of):
         return _blocked("amount_invalid", "meter.as_of must be timezone-aware")
     inv = request.invoice
@@ -299,12 +314,21 @@ def _check_amounts(request: CostRequest) -> BlockedCost | None:
         not isinstance(request.estimate, EstimatedMoney)
         or type(request.estimate.amount) is not Decimal
         or not request.estimate.amount.is_finite()
+        or not _currency_ok(request.estimate.currency)
     ):
         return _blocked("amount_invalid", "estimate is not a finite estimated amount")
     return None
 
 
 def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
+    try:
+        return _reconcile(request)
+    except ArithmeticError:
+        # An amount too large to price (Decimal overflow) is a typed refusal, never a traceback.
+        return _blocked("amount_invalid", "an amount is too large to reconcile")
+
+
+def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
     problem = _well_formed(request)
     if problem is not None:
         return _blocked("invalid_request", problem)

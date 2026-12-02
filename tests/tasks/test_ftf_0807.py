@@ -1206,6 +1206,53 @@ def part_n_review() -> None:
     check("N", "a release exactly at as_of is accepted", isinstance(edge, ac.ActualCost))
 
 
+def part_o_round2() -> None:
+    huge = D("1e40")
+    for what, kw in (
+        ("meter", {"meter": ac.ProviderMeter(huge, "USD", T0)}),
+        ("invoice", {"invoice": ac.ProviderInvoice("inv-1", huge, "USD", True)}),
+        ("rate", {"rate_profile": rate(rate_amount=huge)}),
+        ("minimum", {"committed_minimum": ac.CommittedMinimum(huge, "USD")}),
+    ):
+        out = ac.reconcile_actual_cost(req(**kw))
+        check(
+            "O",
+            f"a huge {what} is a typed BLOCKED, not a traceback",
+            isinstance(out, ac.BlockedCost) and out.code in ("amount_invalid",),
+        )
+    for cur in ("", "usd", "US", "USDX", None, 5):
+        check(
+            "O",
+            f"currency {cur!r} refused",
+            blocked(
+                ac.reconcile_actual_cost(req(meter=ac.ProviderMeter(D("1"), cur, T0))),
+                "amount_invalid",
+            ),
+        )
+        check(
+            "O",
+            f"estimate currency {cur!r} refused",
+            blocked(
+                ac.reconcile_actual_cost(req(estimate=EstimatedMoney(D("1"), cur))),
+                "amount_invalid",
+            ),
+        )
+    check(
+        "O",
+        "a rate profile without a currency is BLOCKED",
+        blocked(
+            ac.reconcile_actual_cost(req(rate_profile=rate(currency=None))), "rate_profile_invalid"
+        ),
+    )
+    check(
+        "O",
+        "a lowercase rate currency is BLOCKED",
+        blocked(
+            ac.reconcile_actual_cost(req(rate_profile=rate(currency="usd"))), "rate_profile_invalid"
+        ),
+    )
+
+
 def main() -> None:
     part_a_validation()
     part_b_rate()
@@ -1221,6 +1268,7 @@ def main() -> None:
     part_l_entry()
     part_m_survivors()
     part_n_review()
+    part_o_round2()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

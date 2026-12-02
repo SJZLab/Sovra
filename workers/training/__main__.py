@@ -1087,7 +1087,7 @@ def _compute_cost(
 
         facts = parse_declared_facts(facts_text)
         stored = _cost_inputs_loader(environ)(organization_id, **ids)
-    except (ValueError, TypeError, OSError) as exc:
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     result = reconcile_actual_cost(

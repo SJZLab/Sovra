@@ -10002,7 +10002,7 @@ FTF-0807:
     late or partial bill stays PENDING with the outstanding charge; a missing rate, a currency
     mismatch or an unknown start is BLOCKED; a final invoice below the accrual stays PENDING. Called by the worker entry compute-cost
     (actual_cost_binding reads the lease, the FTF-0808 record and the FTF-1301 profile). Not built
-    yet (P2): the durable cost ledger (a migration the Control plane numbers), the 08 get_cost
+    yet (P2, first item: a PostgreSQL 16 integration proof of the binding as the restricted app role, other organisation reading as missing): the durable cost ledger (a migration the Control plane numbers), the 08 get_cost
     contract entry and the provider get_cost methods. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: reconcile_actual_cost
