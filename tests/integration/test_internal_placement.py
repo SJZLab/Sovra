@@ -2367,6 +2367,145 @@ EOF""",
         (run.returncode, run.stdout[-600:], run.stderr[-600:]),
     )
 
+    # P12 the bucket one-shots wait, bounded, for an authenticated storage answer (the storage
+    # health check proves only that the S3 gateway listens) and print why on every failed attempt.
+    bucket_wait_probes(env, secrets_env)
+
+
+def bucket_wait_probes(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    import time
+
+    factory_keys = {
+        "K": secrets_env["SOVRA_S3_FACTORY_ACCESS_KEY"],
+        "S": secrets_env["SOVRA_S3_FACTORY_SECRET_KEY"],
+    }
+    s3_script = (
+        "import os, boto3\n"
+        "s3 = boto3.client('s3', endpoint_url='http://seaweedfs-factory:8333', region_name='us-east-1',"
+        " aws_access_key_id=os.environ['K'], aws_secret_access_key=os.environ['S'])\n"
+        "import sys\n"
+        "if sys.argv[1] == 'drop':\n"
+        "    s3.delete_bucket(Bucket='sovra-evaluation')\n"
+        "print('buckets=' + ','.join(sorted(b['Name'] for b in s3.list_buckets()['Buckets'])))\n"
+    )
+
+    def factory_s3(action: str) -> str:
+        out = run_in(
+            "data",
+            f"{PROJECT}-mlflow",
+            factory_keys,
+            ["-c", s3_script, action],
+            entrypoint="python3",
+        )
+        return next((x for x in out.splitlines() if x.startswith("buckets=")), out)
+
+    def run_job(service: str, wait_seconds: int) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [
+                "docker",
+                "compose",
+                "-p",
+                PROJECT,
+                "-f",
+                str(COMPOSE),
+                "run",
+                "--rm",
+                "--no-deps",
+                "-e",
+                f"SOVRA_BUCKET_WAIT_SECONDS={wait_seconds}",
+                service,
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    # Storage not usable yet, ready 15 s later: the job still ends with the bucket created.
+    factory_s3("drop")
+    compose(env, "stop", "seaweedfs-factory", timeout=120)
+    job = run_job("factory-buckets", 120)
+    time.sleep(15)
+    compose(env, "start", "seaweedfs-factory", timeout=120)
+    out, _ = job.communicate(timeout=300)
+    after = factory_s3("list")
+    live_check(
+        "P12",
+        "factory-buckets started before its storage is usable still ends with the bucket created",
+        job.returncode == 0
+        and "factory-buckets: attempt 1:" in out
+        and "present" in out
+        and "sovra-evaluation" in after,
+        (job.returncode, out[-800:], after),
+    )
+    compose(env, "stop", "seaweedfs-mlflow", timeout=120)
+    job = run_job("mlflow-bucket", 120)
+    time.sleep(15)
+    compose(env, "start", "seaweedfs-mlflow", timeout=120)
+    out, _ = job.communicate(timeout=300)
+    live_check(
+        "P12",
+        "mlflow-bucket started before its storage is usable waits and ends with its bucket present",
+        job.returncode == 0 and "mlflow-bucket: attempt 1:" in out and "present" in out,
+        (job.returncode, out[-800:]),
+    )
+
+    # Storage never usable: each job fails within its bound and prints the reason.
+    for service, store in (
+        ("factory-buckets", "seaweedfs-factory"),
+        ("mlflow-bucket", "seaweedfs-mlflow"),
+    ):
+        compose(env, "stop", store, timeout=120)
+        started = time.monotonic()
+        job = run_job(service, 20)
+        out, _ = job.communicate(timeout=300)
+        elapsed = time.monotonic() - started
+        compose(env, "start", store, timeout=120)
+        live_check(
+            "P12",
+            f"{service} against storage that never becomes usable fails within its bound, with the reason",
+            job.returncode == 1
+            and f"{service}: storage not usable within 20s:" in out
+            and elapsed < 20 + 45,
+            (job.returncode, round(elapsed, 1), out[-800:]),
+        )
+    compose(
+        env,
+        "up",
+        "-d",
+        "--no-build",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "seaweedfs-factory",
+        "seaweedfs-mlflow",
+    )
+
+
+def failed_services(env: dict[str, str]) -> list[str]:
+    """Services that exited non-zero or are unhealthy, from `docker compose ps -a`."""
+    ps = compose(env, "ps", "-a", "--format", "json")
+    bad: list[str] = []
+    for line in ps.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        for r in row if isinstance(row, list) else [row]:
+            exited_badly = r.get("State") == "exited" and r.get("ExitCode") not in (0, None)
+            if exited_badly or r.get("Health") == "unhealthy":
+                bad.append(str(r.get("Service")))
+    return sorted(set(bad))
+
+
+def print_failed_service_logs(env: dict[str, str]) -> None:
+    """Each failed service's own log, in full, before the tail of the rest: a one-shot's error is
+    never crowded out by the long-running services' output."""
+    for name in failed_services(env):
+        log = compose(env, "logs", "--no-color", name)
+        print(f"----- {name} (failed) -----")
+        print((log.stdout + log.stderr)[-20000:])
+
 
 def run_live() -> int:
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
@@ -2431,6 +2570,7 @@ def run_live() -> int:
         up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "900")
         if up.returncode != 0:
             print(up.stdout[-3000:], up.stderr[-3000:])
+            print_failed_service_logs(env)
             print(compose(env, "logs", "--tail", "40").stdout[-6000:])
             return 1
         live(secrets_env)
