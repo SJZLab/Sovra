@@ -35,7 +35,7 @@ loopback Argilla container (production default: https-only).
       before any claim
   Y10 FTF-R006-P5b (Section 78.4 revalidation): after the queue was built on a clear report, a
       newer REAL quality report with an unresolved blocking issue makes the export 409
-      quality_not_clear with nothing written and Argilla never listed; a newer clear report
+      quality_not_clear with nothing written (no export row, approval, dataset or session); a newer clear report
       lets the same key export 201
   Y11 FTF-R006-P5b (Section 78.4 lifecycle): the three blocks of docs/operations/argilla-lifecycle.md
       executed literally against the compose stack: the canonical export re-imports to the queued

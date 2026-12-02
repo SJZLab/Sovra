@@ -769,7 +769,10 @@ class XEnv(P2T.Env):
             check(
                 "G",
                 "the quality report is the source dataset's, held-out included",
-                kw["include_held_out"] is True and context.organization_id == env.org,
+                kw["include_held_out"] is True
+                and context.organization_id == env.org
+                and kw["project_id"] == env.project
+                and kw["dataset_id"] == env.dataset_id,
             )
             verdict = env.x_quality_plan.pop(0) if env.x_quality_plan else "clear"
             env.x_quality_calls.append("load")
