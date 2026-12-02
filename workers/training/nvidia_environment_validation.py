@@ -115,12 +115,21 @@ NVIDIA_SMI_TIMEOUT_SECONDS = 30.0
 TORCH_PROBE_TIMEOUT_SECONDS = 180.0
 DOCKER_INFO_TIMEOUT_SECONDS = 30.0
 MAX_PROBE_OUTPUT_CHARS = 65536
+# CUDA enumerates devices fastest-first unless told otherwise; nvidia-smi lists them in PCI bus
+# order. The probe pins PCI order (the order the trainer runs in) and every torch device is then
+# cross-checked against the nvidia-smi row at the same index, so a qualified index always names
+# the card whose facts were measured.
+DEVICE_ORDER = "PCI_BUS_ID"
+# Same rule as the supervisor's device probe: total memory may differ by at most 10 % between
+# torch and nvidia-smi for the same card (the driver reserves some).
+DEVICE_MEMORY_TOLERANCE = 0.1
 
 # Runs in a separate interpreter (`python -I -c`), so PyTorch never loads into the caller. It prints
 # exactly one JSON object; anything else is `cuda_probe_unparseable`.
 TORCH_PROBE_SCRIPT = r"""
-import json
-report = {"torch_importable": False}
+import json, os
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+report = {"torch_importable": False, "device_order": os.environ["CUDA_DEVICE_ORDER"]}
 try:
     import torch
 except Exception as exc:
@@ -151,7 +160,11 @@ if report["cuda_available"]:
             except Exception as exc:
                 report["bf16_error"] = type(exc).__name__
                 matmul = False
-        devices.append({"index": index, "name": torch.cuda.get_device_name(index),
+        try:
+            uuid = str(torch.cuda.get_device_properties(index).uuid)
+        except Exception:
+            uuid = None
+        devices.append({"index": index, "name": torch.cuda.get_device_name(index), "uuid": uuid,
                         "capability": [int(major), int(minor)],
                         "total_bytes": int(total), "free_bytes": int(free),
                         "bf16_native": native, "bf16_matmul_ok": matmul})
@@ -206,6 +219,7 @@ class TorchDevice:
     free_bytes: int
     bf16_native: bool | None
     bf16_matmul_ok: bool | None
+    uuid: str | None = None
 
     @property
     def bf16_ok(self) -> bool:
@@ -497,6 +511,7 @@ class _TorchReport:
     cuda_version: str | None
     cuda_available: bool
     devices: tuple[TorchDevice, ...]
+    device_order: str | None = None
 
 
 def _strict_bool(value: object, *, optional: bool = False) -> bool | None:
@@ -545,6 +560,9 @@ def parse_torch_report(stdout: str) -> _TorchReport:
         name = item.get("name")
         if not isinstance(name, str):
             raise _ParseError("device name must be a string")
+        device_uuid = item.get("uuid")
+        if device_uuid is not None and not isinstance(device_uuid, str):
+            raise _ParseError("device uuid must be a string or null")
         total = _strict_int(item.get("total_bytes"))
         free = _strict_int(item.get("free_bytes"))
         if free > total:
@@ -558,14 +576,19 @@ def parse_torch_report(stdout: str) -> _TorchReport:
                 free_bytes=free,
                 bf16_native=_strict_bool(item.get("bf16_native"), optional=True),
                 bf16_matmul_ok=_strict_bool(item.get("bf16_matmul_ok"), optional=True),
+                uuid=device_uuid,
             )
         )
+    order = raw.get("device_order")
+    if order is not None and not isinstance(order, str):
+        raise _ParseError("device_order must be a string or null")
     return _TorchReport(
         importable=True,
         torch_version=version,
         cuda_version=cuda_version,
         cuda_available=bool(_strict_bool(raw.get("cuda_available"))),
         devices=tuple(devices),
+        device_order=order,
     )
 
 
@@ -742,8 +765,46 @@ def _probe_cuda(host: HostAccess, st: _State) -> ProbeOutcome:
             "cuda_driver_mismatch",
             f"CUDA {report.cuda_version} needs driver >= {need}, found {st.driver_text}",
         )
+    if report.device_order != DEVICE_ORDER:
+        return _fail(
+            "cuda_runtime",
+            "gpu_identity_mismatch",
+            "the PyTorch probe did not enumerate devices in PCI bus order",
+        )
+    mismatch = _identity_mismatch(report.devices, st.gpus)
+    if mismatch:
+        return _fail("cuda_runtime", "gpu_identity_mismatch", mismatch)
     st.torch = report
     return _ok("cuda_runtime", f"torch {report.torch_version}, CUDA {report.cuda_version}")
+
+
+def _bare_uuid(text: str) -> str:
+    lowered = text.lower()
+    return lowered[4:] if lowered[:4] in {"gpu-", "mig-"} else lowered
+
+
+def _identity_mismatch(devices: tuple[TorchDevice, ...], gpus: tuple[GpuDevice, ...]) -> str:
+    """Why the torch devices are not the nvidia-smi devices at the same indices ("" when they
+    are): the same count, and per index the same UUID when torch reports one, otherwise the
+    same name and total memory within `DEVICE_MEMORY_TOLERANCE`."""
+    if len(devices) != len(gpus):
+        return f"torch sees {len(devices)} device(s), nvidia-smi lists {len(gpus)}"
+    rows = {g.index: g for g in gpus}
+    for device in devices:
+        row = rows.get(device.index)
+        if row is None:
+            return f"torch device {device.index} has no nvidia-smi row"
+        if device.uuid is not None:
+            same = _bare_uuid(device.uuid) == _bare_uuid(row.uuid)
+        else:
+            same = (
+                device.name == row.name
+                and abs(device.total_bytes - row.memory_total_bytes)
+                <= row.memory_total_bytes * DEVICE_MEMORY_TOLERANCE
+            )
+        if not same:
+            return f"device {device.index}: torch and nvidia-smi name different cards"
+    return ""
 
 
 def _probe_bf16(req: EnvironmentRequirements, st: _State) -> ProbeOutcome:

@@ -102,7 +102,9 @@ _REPORT_KEYS: Final = frozenset(
 # One JSON argument in, exactly one JSON object out. Runs only on a worker with the Axolotl extra
 # (PyTorch, Transformers, PEFT, bitsandbytes for nf4) and a CUDA device.
 CALIBRATION_PROBE_SCRIPT: Final = r"""
-import json, sys, time
+import json, os, sys, time
+# FTF-0705-F1: `device_index` is an FTF-0705 qualified index, i.e. PCI bus numbering.
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 args = json.loads(sys.argv[1])
 def done(report):
     print(json.dumps(report, sort_keys=True))

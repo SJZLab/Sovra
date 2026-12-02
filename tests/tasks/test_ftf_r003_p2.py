@@ -1828,12 +1828,18 @@ A100 = ("NVIDIA A100-SXM4-80GB", 80)
 
 
 def scripted_gpu_host(
-    root: Path, total_gib: int = 80, gpus: tuple[tuple[str, int], ...] | None = None
+    root: Path,
+    total_gib: int = 80,
+    gpus: tuple[tuple[str, int], ...] | None = None,
+    torch_order: tuple[int, ...] | None = None,
 ) -> Any:
     """FTF-0705's scripted host facts (nvidia-smi, container runtime, torch probe) for `gpus`
-    (name, GiB) at host indices 0.., default one A100 of `total_gib` GiB, with the job workspace
-    as the storage path. No real GPU is touched."""
+    (name, GiB) at host (PCI) indices 0.., default one A100 of `total_gib` GiB, with the job
+    workspace as the storage path. `torch_order` is the torch probe's own enumeration, independent
+    of nvidia-smi's: torch index j is PCI card `torch_order[j]` (default: the same order). No real
+    GPU is touched."""
     devices = gpus if gpus is not None else ((A100[0], total_gib),)
+    order = torch_order if torch_order is not None else tuple(range(len(devices)))
     host = t5.Host()
     host.work_dirs.add(str(root))
     host.dirs["/dev"] = ["null", "nvidia-uvm", "nvidiactl", "zero"] + [
@@ -1850,13 +1856,13 @@ def scripted_gpu_host(
     )
     report = [
         {
-            "index": i,
-            "name": name,
+            "index": j,
+            "name": devices[card][0],
             "capability": [8, 0],
-            "total_bytes": gib * t5.GIB,
-            "free_bytes": gib * t5.GIB,
+            "total_bytes": devices[card][1] * t5.GIB,
+            "free_bytes": devices[card][1] * t5.GIB,
         }
-        for i, (name, gib) in enumerate(devices)
+        for j, card in enumerate(order)
     ]
     host.commands[sys.executable] = t5.nv.CommandResult(0, t5.torch_report(devices=report), "")
     return host
@@ -2145,6 +2151,60 @@ def gpu_dispatch_suite() -> None:
     )
     check("(b) an unqualified card is state blocked", getattr(exc, "state", None) == "blocked")
     check("(b) an unqualified card: nothing launched", not (record / "launched").exists())
+
+    # FTF-0705-F1, the certifier's case: nvidia-smi (PCI) 0 = A10G 16 GiB, 1 = A100 80 GiB; torch
+    # enumerates fastest-first, 0 = A100, 1 = A10G; the job needs 24 GiB. The probe stand-in
+    # answers truthfully for PCI numbering (GPU "0" is the A10G), so a run that launched would
+    # pass its own device check on the unqualified A10G. It must end blocked, never on the A10G.
+    for name in ("trainer-env", "launched"):
+        (record / name).unlink(missing_ok=True)
+    swapped = fix.build()
+    probed = validate_nvidia_environment(
+        gpu_requirements(swapped.root),
+        scripted_gpu_host(swapped.root, gpus=two_gpus, torch_order=(1, 0)),
+    )
+    check(
+        "FTF-0705-F1: fastest-first torch order is not a qualified index",
+        not isinstance(probed, SupportedNvidiaProfile)
+        and getattr(probed, "code", None) == "gpu_identity_mismatch",
+    )
+    exc = expect(
+        "FTF-0705-F1: torch fastest-first, nvidia-smi PCI order",
+        lambda: run(
+            swapped,
+            "gpu",
+            environment=gpu_requirements(swapped.root),
+            host=scripted_gpu_host(swapped.root, gpus=two_gpus, torch_order=(1, 0)),
+            interpreter=gpu_host_interpreter(
+                record,
+                swapped.root / swapped.config.config_sha256 / "output",
+                {"0": probe_verdict(("NVIDIA A10G", 16)), "1": probe_verdict(A100)},
+                source,
+            ),
+        ),
+        "gpu_unavailable",
+        "no_supported_nvidia_profile",
+    )
+    check("FTF-0705-F1: blocked, not failed", getattr(exc, "state", None) == "blocked")
+    check("FTF-0705-F1: nothing launched on the A10G", not (record / "launched").exists())
+    # The same mixed host with torch in PCI order: the A100 (GPU 1) is the card that runs.
+    done = run(
+        swapped,
+        "gpu",
+        environment=gpu_requirements(swapped.root),
+        host=scripted_gpu_host(swapped.root, gpus=two_gpus, torch_order=(0, 1)),
+        interpreter=gpu_host_interpreter(
+            record,
+            swapped.root / swapped.config.config_sha256 / "output",
+            {"0": probe_verdict(("NVIDIA A10G", 16)), "1": probe_verdict(A100)},
+            source,
+        ),
+    )
+    check(
+        "FTF-0705-F1: in PCI order the run is on the A100, GPU 1",
+        done.receipt.gpu_indices == (1,)
+        and env_of(record / "trainer-env").get("CUDA_VISIBLE_DEVICES") == "1",
+    )
 
     # (a) a scripted SUPPORTED host, the REAL interpreter and the real pinned torch on this
     # CPU-only box: the probe sees no CUDA device, so the run is blocked, never a cuda receipt.

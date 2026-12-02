@@ -852,8 +852,8 @@ def part_p(tmp: Path) -> None:
         blocked_code(prov.estimate_now(request(device_uuid="GPU-nope")))
         == "device_not_in_inventory",
     )
-    h3 = t3.host_for(real)
-    h3.commands["nvidia-smi"] = nv.CommandResult(0, t3.SMI_TWO, "")
+    # FTF-0705-F1: a two-card machine whose torch probe sees the same two cards (A100, T400).
+    h3 = t3.two_device_host(real)
     two = t3.provider(str(work), (str(root),), h3)
     inv = two.validate_now()
     t400 = next((x.uuid for x in getattr(inv, "devices", ()) if not x.qualified), None)

@@ -72,12 +72,22 @@ def check(tag: str, description: str, condition: object) -> None:
 SMI_A100 = "0, NVIDIA A100-SXM4-80GB, GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab, 535.104.05, 81920, 81000, 8.0\n"
 
 
+A100_TORCH: dict[str, Any] = {
+    "index": 0,
+    "name": "NVIDIA A100-SXM4-80GB",
+    "capability": [8, 0],
+    "total_bytes": 80 * GIB,
+    "free_bytes": 79 * GIB,
+}
+
+
 def torch_report(**overrides: Any) -> str:
     report: dict[str, Any] = {
         "torch_importable": True,
         "torch_version": "2.5.1+cu124",
         "cuda_version": "12.4",
         "cuda_available": True,
+        "device_order": "PCI_BUS_ID",
         "devices": [
             {
                 "index": 0,
@@ -101,6 +111,31 @@ def torch_report(**overrides: Any) -> str:
             d.setdefault("bf16_matmul_ok", True if capable else None)
             d.update(bf16)
     return json.dumps(report) + "\n"
+
+
+DEFAULT_SMI = nv.CommandResult(0, SMI_A100, "")
+DEFAULT_TORCH = nv.CommandResult(0, torch_report(), "")
+
+
+def smi_rows_for(torch_result: nv.CommandResult | None) -> str | None:
+    """nvidia-smi rows describing the same cards, in the same order, as a recorded torch report:
+    the default host is a consistent machine. A test that wants the two to disagree sets the
+    nvidia-smi rows itself (see `part_v_identity`). None when the report has no usable devices."""
+    try:
+        devices = json.loads(torch_result.stdout)["devices"]
+        rows = []
+        for d in devices:
+            uuid = d.get("uuid") or f"00000000-0000-0000-0000-{d['index']:012d}"
+            rows.append(
+                f"{d['index']}, {d['name']}, GPU-{uuid}, 535.104.05, "
+                f"{d['total_bytes'] // MIB}, {d['free_bytes'] // MIB}, "
+                f"{d['capability'][0]}.{d['capability'][1]}"
+            )
+        text = "\n".join(rows) + "\n"
+        nv.parse_nvidia_smi(text)
+    except Exception:
+        return None
+    return text if rows else None
 
 
 class Store:
@@ -132,7 +167,7 @@ class Host:
         self.write_error: OSError | None = None
         self.free_error: OSError | None = None
         self.commands: dict[str, nv.CommandResult] = {
-            "nvidia-smi": nv.CommandResult(0, SMI_A100, ""),
+            "nvidia-smi": DEFAULT_SMI,
             "docker": nv.CommandResult(
                 0, '{"nvidia":{"path":"nvidia-container-runtime"},"runc":{}}\n', ""
             ),
@@ -142,6 +177,14 @@ class Host:
 
     def run(self, argv, timeout):
         self.calls.append((tuple(argv), timeout))
+        if (
+            argv[0] == "nvidia-smi"
+            and self.commands.get("nvidia-smi") is DEFAULT_SMI
+            and self.commands.get(sys.executable) != DEFAULT_TORCH
+        ):
+            derived = smi_rows_for(self.commands.get(sys.executable))
+            if derived is not None:
+                return nv.CommandResult(0, derived, "")
         return self.commands.get(argv[0], nv.CommandResult(None, "", "not found"))
 
     def system(self):
@@ -449,11 +492,15 @@ def part_v_nvidia_smi() -> None:
             "nvidia_smi",
             "nvidia_smi_unparseable",
         )
+    long_named = with_smi(
+        nv.CommandResult(0, SMI_A100.replace("NVIDIA A100-SXM4-80GB", "N" * 200), "")
+    )
+    long_named.commands[sys.executable] = nv.CommandResult(
+        0, torch_report(devices=[dict(A100_TORCH, name="N" * 200)]), ""
+    )
     expect_supported(
         "N8 name 200 chars",
-        run(
-            with_smi(nv.CommandResult(0, SMI_A100.replace("NVIDIA A100-SXM4-80GB", "N" * 200), ""))
-        ),
+        run(long_named),
     )
     expect_supported(
         "N8 free == total",
@@ -477,7 +524,11 @@ def part_v_nvidia_smi() -> None:
         "driver_inconsistent",
     )
     two_same = SMI_A100 + SMI_A100.replace("0, NVIDIA", "1, NVIDIA").replace("GPU-5f1c", "GPU-6f1c")
-    r = run(with_smi(nv.CommandResult(0, two_same, "")))
+    two_host = with_smi(nv.CommandResult(0, two_same, ""))
+    two_host.commands[sys.executable] = nv.CommandResult(
+        0, torch_report(devices=[dict(A100_TORCH), dict(A100_TORCH, index=1)]), ""
+    )
+    r = run(two_host)
     expect_supported("N10 two GPUs", r)
     check("N10", "two gpus parsed", len(getattr(r, "gpus", ())) == 2)
 
@@ -1248,6 +1299,135 @@ def part_v_order() -> None:
         )
 
 
+def part_v_identity() -> None:
+    """FTF-0705-F1: a qualified index names the card whose facts were measured. torch enumerates
+    in PCI bus order (the trainer's order) and every torch device is the nvidia-smi row at the same
+    index; anything else is BLOCKED, never a qualified index."""
+    a10g = ("NVIDIA A10G", 16, "a10a10a1-0000-0000-0000-000000000001")
+    a100 = ("NVIDIA A100-SXM4-80GB", 80, "a100a100-0000-0000-0000-000000000002")
+
+    def smi(cards) -> str:
+        return "".join(
+            f"{i}, {name}, GPU-{uuid}, 535.104.05, {gib * 1024}, {gib * 1024}, 8.0\n"
+            for i, (name, gib, uuid) in enumerate(cards)
+        )
+
+    def tdev(i, card, *, uuid=None, total=None):
+        name, gib, _ = card
+        return {
+            "index": i,
+            "name": name,
+            "uuid": uuid,
+            "capability": [8, 0],
+            "total_bytes": total if total is not None else gib * GIB,
+            "free_bytes": gib * GIB if total is None else min(total, gib * GIB),
+        }
+
+    def host(smi_cards, torch_devices, **report) -> Host:
+        h = Host()
+        h.commands["nvidia-smi"] = nv.CommandResult(0, smi(smi_cards), "")
+        h.commands[sys.executable] = nv.CommandResult(
+            0, torch_report(devices=torch_devices, **report), ""
+        )
+        return h
+
+    # The certifier's case: nvidia-smi (PCI) 0 = A10G 16 GiB, 1 = A100 80 GiB; torch fastest-first
+    # 0 = A100, 1 = A10G; the job needs 24 GiB. Before the fix FTF-0705 qualified (0,), which the
+    # trainer (PCI order) runs as the A10G. Now: BLOCKED, never a qualified index.
+    r = run(host([a10g, a100], [tdev(0, a100), tdev(1, a10g)]))
+    expect_blocked("I1 fastest-first torch order", r, "cuda_runtime", "gpu_identity_mismatch")
+    check(
+        "I1",
+        "detail names the index",
+        getattr(r, "detail", None) == "device 0: torch and nvidia-smi name different cards",
+    )
+    check("I1", "never qualifies the A10G", getattr(r, "qualified_device_indices", None) is None)
+    # Same machine, torch in PCI order: the A100 (index 1) is the qualified card.
+    r = run(host([a10g, a100], [tdev(0, a10g), tdev(1, a100)]))
+    expect_supported("I2 PCI order on the mixed host", r)
+    check("I2", "the A100 qualifies", getattr(r, "qualified_device_indices", None) == (1,))
+    check(
+        "I2",
+        "qualified index names the A100 in nvidia-smi",
+        [g.name for g in getattr(r, "gpus", ()) if g.index == 1] == [a100[0]],
+    )
+    # UUIDs decide when torch reports them: swapped identical cards are caught by UUID alone.
+    twin = ("NVIDIA A100-SXM4-80GB", 80, "a100a100-0000-0000-0000-00000000000b")
+    r = run(host([a100, twin], [tdev(0, a100, uuid=twin[2]), tdev(1, twin, uuid=a100[2])]))
+    expect_blocked("I3 identical cards, swapped UUIDs", r, "cuda_runtime", "gpu_identity_mismatch")
+    r = run(host([a100, twin], [tdev(0, a100, uuid=a100[2]), tdev(1, twin, uuid=twin[2])]))
+    expect_supported("I3 identical cards, matching UUIDs", r)
+    check("I3", "both qualify", getattr(r, "qualified_device_indices", None) == (0, 1))
+    for label, form in (
+        ("GPU- prefix, upper case", "GPU-" + a100[2].upper()),
+        ("MIG- prefix", "MIG-" + a100[2]),
+    ):
+        r = run(host([a100], [tdev(0, a100, uuid=form)]))
+        expect_supported(f"I4 uuid {label}", r)
+    r = run(host([a100], [tdev(0, a100, uuid="GPU-" + twin[2])]))
+    expect_blocked("I4 uuid differs", r, "cuda_runtime", "gpu_identity_mismatch")
+    # With a UUID the name is not compared (the UUID is the identity); without one it is.
+    renamed = dict(tdev(0, a100, uuid=a100[2]), name="something else")
+    expect_supported("I5 uuid match, other name", run(host([a100], [renamed])))
+    r = run(host([a100], [dict(tdev(0, a100), name="something else")]))
+    expect_blocked("I5 no uuid, other name", r, "cuda_runtime", "gpu_identity_mismatch")
+    # Count and index must agree.
+    r = run(host([a10g, a100], [tdev(0, a10g)]))
+    expect_blocked("I6 torch sees fewer", r, "cuda_runtime", "gpu_identity_mismatch")
+    check(
+        "I6",
+        "detail counts",
+        getattr(r, "detail", None) == "torch sees 1 device(s), nvidia-smi lists 2",
+    )
+    r = run(host([a100], [tdev(0, a100), tdev(1, a100)]))
+    expect_blocked("I6 torch sees more", r, "cuda_runtime", "gpu_identity_mismatch")
+    r = run(host([a10g, a100], [tdev(0, a10g), tdev(2, a100)]))
+    expect_blocked("I7 torch index with no row", r, "cuda_runtime", "gpu_identity_mismatch")
+    check(
+        "I7",
+        "detail",
+        getattr(r, "detail", None) == "torch device 2 has no nvidia-smi row",
+    )
+    # Memory: within 10 % of nvidia-smi's total is the same card, one byte beyond is not.
+    for label, total, ok in (
+        ("+10 %", 88 * GIB, True),
+        ("+10 % + 1 byte", 88 * GIB + 1, False),
+        ("-10 %", 72 * GIB, True),
+        ("-10 % - 1 byte", 72 * GIB - 1, False),
+    ):
+        r = run(host([a100], [tdev(0, a100, total=total)]), min_gpu_vram_gb=24)
+        if ok:
+            expect_supported(f"I8 memory {label}", r)
+        else:
+            expect_blocked(f"I8 memory {label}", r, "cuda_runtime", "gpu_identity_mismatch")
+    # The report must state it enumerated in PCI bus order.
+    for label, order in (
+        ("missing", None),
+        ("fastest first", "FASTEST_FIRST"),
+        ("lower", "pci_bus_id"),
+    ):
+        r = run(host([a100], [tdev(0, a100)], device_order=order))
+        expect_blocked(f"I9 order {label}", r, "cuda_runtime", "gpu_identity_mismatch")
+        check(
+            "I9",
+            f"detail ({label})",
+            getattr(r, "detail", None)
+            == "the PyTorch probe did not enumerate devices in PCI bus order",
+        )
+    for label, report in (
+        ("uuid int", torch_report(devices=[tdev(0, a100, uuid=7)])),
+        ("order int", torch_report(device_order=1)),
+    ):
+        h = Host()
+        h.commands[sys.executable] = nv.CommandResult(0, report, "")
+        expect_blocked(f"I10 {label}", run(h), "cuda_runtime", "cuda_probe_unparseable")
+    check(
+        "I11",
+        "the tolerance is the supervisor's",
+        nv.DEVICE_MEMORY_TOLERANCE == 0.1 and nv.DEVICE_ORDER == "PCI_BUS_ID",
+    )
+
+
 def part_v_requirements() -> None:
     for name, overrides in (
         ("vram 0", {"min_gpu_vram_gb": 0}),
@@ -1315,6 +1495,7 @@ def _fake_torch(
     emulation_kw=True,
     matmul_value=512.0,
     matmul_raises=False,
+    uuids=None,
 ):
     torch = types.ModuleType("torch")
     torch.__version__ = "2.5.1"
@@ -1361,8 +1542,21 @@ def _fake_torch(
     torch.ones = ones
     torch.placed = placed
     torch.synced = synced
+    torch.order_at_init = []
+
+    def is_available():
+        # CUDA reads CUDA_DEVICE_ORDER when it initializes, i.e. at the first torch.cuda call.
+        torch.order_at_init.append(os.environ.get("CUDA_DEVICE_ORDER"))
+        return available
+
+    def get_device_properties(i):
+        if uuids is None:
+            raise AttributeError("uuid")
+        return types.SimpleNamespace(uuid=uuids[i])
+
     torch.cuda = types.SimpleNamespace(
-        is_available=lambda: available,
+        is_available=is_available,
+        get_device_properties=get_device_properties,
         device_count=lambda: len(caps),
         get_device_capability=lambda i: caps[i],
         mem_get_info=lambda i: (10 * GIB, 40 * GIB),
@@ -1381,6 +1575,7 @@ def _exec_probe(torch_module) -> dict[str, Any]:
     else:
         sys.modules["torch"] = torch_module
     buf = io.StringIO()
+    saved_order = os.environ.pop("CUDA_DEVICE_ORDER", None)
     try:
         with contextlib.redirect_stdout(buf):
             try:
@@ -1391,6 +1586,9 @@ def _exec_probe(torch_module) -> dict[str, Any]:
             except SystemExit:
                 pass
     finally:
+        os.environ.pop("CUDA_DEVICE_ORDER", None)
+        if saved_order is not None:
+            os.environ["CUDA_DEVICE_ORDER"] = saved_order
         if saved is None:
             sys.modules.pop("torch", None)
         else:
@@ -1403,7 +1601,12 @@ def part_p_script() -> None:
     check(
         "P1",
         "import failure reported",
-        out == {"torch_importable": False, "import_error": "ModuleNotFoundError"},
+        out
+        == {
+            "torch_importable": False,
+            "device_order": "PCI_BUS_ID",
+            "import_error": "ModuleNotFoundError",
+        },
     )
     torch, calls = _fake_torch()
     out = _exec_probe(torch)
@@ -1420,6 +1623,7 @@ def part_p_script() -> None:
             {
                 "index": 0,
                 "name": "GPU0",
+                "uuid": None,
                 "capability": [8, 0],
                 "total_bytes": 40 * GIB,
                 "free_bytes": 10 * GIB,
@@ -1437,6 +1641,23 @@ def part_p_script() -> None:
         "P2", "matmul on cuda:0, synchronized", torch.placed == ["cuda:0"] and torch.synced == [0]
     )
     check("P2", "parses", nv.parse_torch_report(json.dumps(out)).devices[0].bf16_ok)
+    check(
+        "P2",
+        "PCI bus order is set before CUDA initializes, and reported",
+        torch.order_at_init == ["PCI_BUS_ID"] and out["device_order"] == "PCI_BUS_ID",
+    )
+    torch, _ = _fake_torch(caps=((8, 0), (8, 6)), uuids=("u-0", "u-1"))
+    out = _exec_probe(torch)
+    check(
+        "P2",
+        "each device reports its own uuid",
+        [d["uuid"] for d in out["devices"]] == ["u-0", "u-1"],
+    )
+    check(
+        "P2",
+        "uuids parse onto the devices",
+        [d.uuid for d in nv.parse_torch_report(json.dumps(out)).devices] == ["u-0", "u-1"],
+    )
     torch, calls = _fake_torch(emulation_kw=False)
     out = _exec_probe(torch)
     check(
@@ -2284,6 +2505,7 @@ def main() -> None:
     part_v_object_store()
     part_v_order()
     part_v_requirements()
+    part_v_identity()
     part_p_script()
     part_s_probe()
     part_s_client()
