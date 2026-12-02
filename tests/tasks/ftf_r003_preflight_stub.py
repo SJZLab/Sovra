@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 import sys
+from typing import Any
 
 
-def report(config_path: str) -> dict[str, object]:
+def report(config_path: str) -> dict[str, Any]:
     with open(config_path, encoding="ascii") as handle:
         config = json.load(handle)
     with open(config["datasets"][0]["path"], encoding="ascii") as handle:

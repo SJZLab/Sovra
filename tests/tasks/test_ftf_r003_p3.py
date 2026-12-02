@@ -663,7 +663,8 @@ def gpu_suite() -> None:
             launched = scratch("l")
             exc = expect(
                 f"{label} on {host_label}",
-                lambda again=again, host=host, launched=launched, bf16=bf16: t2.run(
+                functools.partial(
+                    t2.run,
                     again,
                     "gpu",
                     environment=gpu_requirements(again.root, bf16=bf16),
@@ -677,7 +678,7 @@ def gpu_suite() -> None:
         cpu = fix.build(method=method, dtype=dtype)
         expect(
             f"{label} never runs on the CPU proof profile",
-            lambda cpu=cpu: t2.run(cpu, "cpu_proof", interpreter=t2.interpreter("exit 1\n")),
+            functools.partial(t2.run, cpu, "cpu_proof", interpreter=t2.interpreter("exit 1\n")),
             "cpu_proof_not_eligible",
         )
     # bf16 required but the simulated GPU lacks it (capability 7.0): blocked.
