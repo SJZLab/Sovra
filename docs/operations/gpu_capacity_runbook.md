@@ -49,6 +49,16 @@ namespace (FTF-0804).
 `device_uuid` and `fencing_epoch` from the durable lease table (FTF-0803-P2). A device that holds
 an active lease is not free, whatever `nvidia-smi` shows.
 
+**Quota.** Sections 59 and 64 name quota as its own alternative, next to capacity and budget.
+Release 1 has no separate quota source to read. What exists is this:
+- A tenant namespace must carry a Kubernetes ResourceQuota. Admission (`byoc-kubernetes validate`
+  and `submit`) blocks a namespace without one with the finding `resource_quota_missing`.
+- Sovra does not read the quota's remaining GPU headroom. The cluster enforces the quota, not
+  Sovra, and Sovra never raises or bypasses it.
+- The money quota is the project's budget policy (section 2): its headroom feeds the paid-start
+  verdict.
+- No cloud-provider quota exists in Release 1, because no managed-cloud provider is built.
+
 ## 2. Size the workload and get the paid-start verdict
 
 `POST /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate` (FTF-0703;
@@ -96,6 +106,7 @@ column; none of the moves substitutes fake capacity or lowers the declared scale
 |---|---|---|---|
 | No usable NVIDIA GPU on the host | `compute-inventory` | `BLOCKED_EXTERNAL` (`nvidia_smi_not_found`, `gpu_absent`, `driver_not_loaded`) | Escalate for hardware; pick another qualified host or a validated cluster |
 | Every qualified device busy or too small | `device-lease provision` | REFUSED (`no_device_with_capacity`, `device_busy`) | Wait for a verified release, or size a new experiment and re-estimate |
+| The namespace has no ResourceQuota | `byoc-kubernetes validate` / `submit` | BLOCKED (`admission_blocked` with the finding `resource_quota_missing`) | The cluster owner adds the quota; Sovra never runs an unquoted namespace |
 | The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` | `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or wait; never a CPU fallback |
 | The model does not fit the device | estimate route | paid start blocked (`memory_does_not_fit`, `memory_fit_unknown`) | A device that fits, or a new experiment config and a new estimate |
 | Over budget | estimate route + budget policy | paid start blocked (`budget_headroom_exceeded`, `job_max_cost_exceeded`, `budget_headroom_unknown`, `job_max_cost_unknown`) | The budget owner changes the policy through its route (audited), or a new experiment and a new estimate |
@@ -241,6 +252,11 @@ branches:
     terminal: BLOCKED_EXTERNAL
     code_set: workers/training/byoc_kubernetes_provider.py::BLOCKED_CODES
     codes: [gpu_capacity_unavailable]
+  - id: quota_missing
+    step: byoc_capacity
+    terminal: BLOCKED
+    code_set: workers/training/provisioning_security_policies.py::FINDING_CODES
+    codes: [resource_quota_missing]
   - id: memory_does_not_fit
     step: paid_start_verdict
     terminal: PAID_START_BLOCKED

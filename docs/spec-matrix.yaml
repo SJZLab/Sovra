@@ -13556,7 +13556,8 @@ FTF-1808:
     API), field (each on the real result) and branch code (each in the real closed code set); the
     prose quotes no capacity, memory, price or time figure. The "no GPU" branch runs the real
     `compute-inventory` on a PATH without nvidia-smi (BLOCKED_EXTERNAL); the BYOC branch drives the
-    real provider on a cluster with no GPU node (gpu_capacity_unavailable, no Job); "over budget" and
+    real provider on a cluster with no GPU node (gpu_capacity_unavailable, no Job); quota maps to the
+    namespace ResourceQuota admission finding (driven) and the budget policy; "over budget" and
     "stop-lag unknown" drive the real FTF-0703 paid-start verdict (every paid start is refused until
     FTF-H018). Negative acceptance: insufficient GPU is an external blocker, never fake or simulated
     training, and a smaller workload is only a new experiment config with a new estimate.

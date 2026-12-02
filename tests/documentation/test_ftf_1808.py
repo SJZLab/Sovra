@@ -78,11 +78,13 @@ CID = "FTF-1808"
 # workers/training/actual_compute_cost.py, workers/training/verified_termination.py,
 # workers/training/nvidia_environment_validation.py, apps/api/app/training/training_estimate.py,
 # apps/api/app/training/training_estimate_routes.py, apps/api/app/budget/budget_policy_routes.py,
-# tests/tasks/test_ftf_0703.py, tests/tasks/test_ftf_0804.py, tests/tasks/test_ftf_0103a.py.
+# tests/tasks/test_ftf_0703.py, tests/tasks/test_ftf_0804.py, tests/tasks/test_ftf_0103a.py,
+# tests/tasks/test_ftf_0805.py, workers/training/provisioning_security_policies.py.
 FIXTURE_TESTS = (
     "tests/tasks/test_ftf_0703.py",
     "tests/tasks/test_ftf_0804.py",
     "tests/tasks/test_ftf_0103a.py",
+    "tests/tasks/test_ftf_0805.py",
 )
 
 PLACEHOLDERS = {
@@ -120,6 +122,7 @@ TERMINALS = {
 REQUIRED_BRANCHES = {
     "no_gpu",
     "device_busy_or_small",
+    "quota_missing",
     "byoc_no_capacity",
     "memory_does_not_fit",
     "over_budget",
@@ -489,6 +492,21 @@ def section_d(text: str) -> None:
     _drive_no_gpu(spec)
     _drive_byoc_no_capacity(spec)
     _drive_paid_start(spec)
+    _drive_quota_missing(spec)
+
+
+def _drive_quota_missing(spec: dict[str, Any]) -> None:
+    """The real FTF-0805 admission controls on a namespace without a ResourceQuota."""
+    t5 = _load("t0805_for_1808", FIXTURE_TESTS[3])
+    cluster = t5.FakeCluster()
+    cluster.quotas = []
+    findings, _ = t5.psp.validate_cluster_controls(t5.target(), cluster, clock=t5.Clock())
+    codes = {f.code for f in findings}
+    check(
+        "D7",
+        f"a namespace without a ResourceQuota: the real admission finds the page's code ({codes})",
+        bool(codes & branch_codes(spec, "quota_missing")),
+    )
 
 
 def _drive_no_gpu(spec: dict[str, Any]) -> None:
@@ -654,6 +672,13 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     ("a required branch removed", _swap("  - id: over_budget\n", "  - id: over_budget_old\n")),
     ("a branch code missing from the table", _swap("`invoice_missing`, `invoice_not_final`, ", "")),
     ("a typed-in memory figure", _append("Each device in the pool has 80 GB of memory.")),
+    (
+        "a typed-in GPU count in a decision step",
+        _swap(
+            "| Every qualified device busy or too small |",
+            "| Fewer than 4 GPUs free on the host |",
+        ),
+    ),
     ("a typed-in price", _append("A GPU hour costs $2.50 on the default profile.")),
     (
         "a fake-training hint",
