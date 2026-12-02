@@ -568,7 +568,10 @@ def _observed(operation: str) -> Callable[[_Op], _Op]:
         def run(self: BYOCKubernetesProvider, *args: object, **kwargs: object) -> object:
             started = self._timer()
             result = method(self, *args, **kwargs)
-            self._emit(operation, result, self._timer() - started, args)
+            try:
+                self._emit(operation, result, self._timer() - started, args)
+            except Exception:  # noqa: BLE001, S110 -- telemetry never changes an operation's result
+                pass
             return result
 
         return cast(_Op, run)

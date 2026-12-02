@@ -5234,6 +5234,28 @@ def section_t() -> None:
         and lines[0]["name"] == "byoc_kubernetes_validate"
         and lines[1]["message_code"] == "available",
     )
+
+    def broken_sink(event):
+        raise OSError("stderr closed")
+
+    k2 = FakeK8s()
+    p2 = bk.BYOCKubernetesProvider(
+        kubectl=k2,
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        admit=Admit(),
+        controls=Controls(),
+        events=broken_sink,
+    )
+    r2 = p2.provision_now(request())
+    check(
+        "T22",
+        "a failing event sink never changes the result: the created Job's lease is returned",
+        isinstance(r2, bk.KubernetesJobLease) and len(k2.jobs) == 1,
+    )
     check(
         "T21",
         "the provider's default sink is none (events are opt-in by the caller)",

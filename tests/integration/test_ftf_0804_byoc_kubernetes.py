@@ -207,6 +207,8 @@ def run() -> None:
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
     POLICY[:] = policy_flags(allowed, denied)
+    # The tenant labels first: validate refuses a namespace that is not this tenant's.
+    k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
     rc, held = worker("validate-controls", "validate")
     check(
         "validate-controls",
@@ -229,7 +231,6 @@ def run() -> None:
         and NS not in json.dumps(EVENTS["validate-controls-validate"]),
         EVENTS.get("validate-controls-validate"),
     )
-    k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
 
     # The job's own command proves its own egress: the allowed sink connects, the denied one not.
     probe = (
