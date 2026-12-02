@@ -72,6 +72,13 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol, TypeVar, cast
 
+from packages.component_contracts.job_identity import (
+    MAX_TTL_SECONDS,
+    WorkerJobIdentityError,
+    mint_worker_job_identity,
+    sign_worker_job_identity,
+    verify_worker_job_identity,
+)
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from packages.security.log_redaction import LogRedactionError, redact_text
 
@@ -164,6 +171,7 @@ BLOCKED_CODES: tuple[str, ...] = (
     "cluster_permission_denied",
     "lease_store_not_configured",
     "lease_store_unavailable",
+    "identity_key_not_configured",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
 PROJECT_LABEL = "sovra.io/project-id"
@@ -173,6 +181,11 @@ FINGERPRINT_ANNOTATION = "sovra.io/request-fingerprint"
 # P3c: the durable lease record (FTF-0803-P2 table, byoc_kubernetes row) and its fencing epoch.
 LEASE_RECORD_ANNOTATION = "sovra.io/lease-record-id"
 EPOCH_ANNOTATION = "sovra.io/fencing-epoch"
+# P3c: the Job's signed resource identity, FTF-R002's job_identity envelope (HMAC-SHA256 over the
+# organization, project, lease (job_id), fencing epoch, component and policy version).
+IDENTITY_ANNOTATION = "sovra.io/job-identity"
+IDENTITY_COMPONENT = "axolotl"
+IDENTITY_POLICY_VERSION = "ftf-0804-byoc-kubernetes.v1"
 # sha256 of the Pod spec the API server returned for the server-side dry run (defaults applied).
 ADMISSION_ANNOTATION = "sovra.io/server-defaulted-pod-spec-digest"
 JOB_NAME_PREFIX = "sovra-job-"
@@ -1050,6 +1063,7 @@ class BYOCKubernetesProvider:
         events: Callable[[TelemetryEvent], None] = lambda event: None,
         timer: Callable[[], float] = time.monotonic,
         job_leases: JobLeaseStore | None = None,
+        identity_key: bytes | None = None,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -1075,6 +1089,9 @@ class BYOCKubernetesProvider:
         self._events = events
         self._timer = timer
         self._job_leases = job_leases
+        if identity_key is not None and (type(identity_key) is not bytes or len(identity_key) < 32):
+            raise ValueError("the job identity key must be at least 32 bytes")
+        self._identity_key = identity_key
         self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
@@ -1164,7 +1181,62 @@ class BYOCKubernetesProvider:
             return _refused(operation, "job_not_found", "no such job")
         if len(jobs) > 1:
             return _blocked(operation, "job_state_unknown", "more than one job carries this lease")
+        if self._identity_key is None:
+            return _blocked(
+                operation, "identity_key_not_configured", "no job identity key is configured"
+            )
+        if not self._identity_holds(jobs[0], lease_id):
+            # A missing, unsigned, foreign-key or other-scope identity: the same answer as no Job.
+            return _refused(operation, "job_not_found", "no such job")
         return jobs[0]
+
+    def _sign(self, lease_id: str, held: JobLeaseRow, request: KubernetesJobRequest) -> str:
+        identity = mint_worker_job_identity(
+            organization_id=uuid.UUID(self._org),
+            project_id=uuid.UUID(self._project),
+            job_id=uuid.UUID(lease_id),
+            component_key=IDENTITY_COMPONENT,
+            policy_version=IDENTITY_POLICY_VERSION,
+            allowed_object_refs=frozenset(),
+            issued_at=self._clock(),
+            ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
+            fencing_epoch=held.fencing_epoch,
+        )
+        return sign_worker_job_identity(identity, signing_key=cast(bytes, self._identity_key))
+
+    def _identity_holds(self, job: Mapping[str, object], lease_id: str) -> bool:
+        """The Job's signed identity verifies with this provider's key and names exactly this
+        organization, project, lease, epoch, component and policy. It is checked as of the Job's
+        own creation time (the API server's), so a long Job stays reachable after the envelope's
+        expiry but an envelope already expired when the Job was created never verifies."""
+        metadata = _dict(job.get("metadata"))
+        annotations = _dict(metadata.get("annotations"))
+        token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
+        try:
+            created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
+            if created.tzinfo is None or not isinstance(token, str):
+                return False
+            identity = verify_worker_job_identity(
+                token, signing_key=cast(bytes, self._identity_key), now=created
+            )
+        except (ValueError, WorkerJobIdentityError):
+            return False
+        claimed = (
+            identity.organization_id,
+            identity.project_id,
+            identity.job_id,
+            str(identity.fencing_epoch),
+            identity.component_key,
+            identity.policy_version,
+        )
+        return claimed == (
+            uuid.UUID(self._org),
+            uuid.UUID(self._project),
+            uuid.UUID(lease_id),
+            epoch,
+            IDENTITY_COMPONENT,
+            IDENTITY_POLICY_VERSION,
+        )
 
     def _job_name(self, holder_ref: str) -> str:
         digest = hashlib.sha256(f"{self._org}\n{self._project}\n{holder_ref}".encode()).hexdigest()
@@ -1222,6 +1294,10 @@ class BYOCKubernetesProvider:
         ):
             return _refused(
                 "provision", "holder_conflict", "the holder already has a different job"
+            )
+        if not self._identity_holds(job, str(lease)):
+            return _refused(
+                "provision", "holder_conflict", "the holder's job carries no valid identity"
             )
         held = self._acquire(request.holder_ref, str(lease))
         if not isinstance(held, JobLeaseRow):
@@ -1581,6 +1657,10 @@ class BYOCKubernetesProvider:
             return _blocked(
                 "provision", "lease_store_not_configured", "no job lease store is configured"
             )
+        if self._identity_key is None:
+            return _blocked(
+                "provision", "identity_key_not_configured", "no job identity key is configured"
+            )
         fingerprint = request.fingerprint(self._org, self._project)
         name = self._job_name(request.holder_ref)
         try:
@@ -1679,6 +1759,7 @@ class BYOCKubernetesProvider:
         annotations = cast(dict, cast(dict, job["metadata"])["annotations"])
         annotations[LEASE_RECORD_ANNOTATION] = held.lease_record_id
         annotations[EPOCH_ANNOTATION] = str(held.fencing_epoch)
+        annotations[IDENTITY_ANNOTATION] = self._sign(lease_id, held, request)
         created = self._create_leased(
             job, request, fingerprint, name, lease_id, pod, admitted, held
         )

@@ -184,6 +184,7 @@ x-byoc-kubernetes:
     - cluster_permission_denied
     - lease_store_not_configured
     - lease_store_unavailable
+    - identity_key_not_configured
 components:
   schemas:
     ProviderValidation:

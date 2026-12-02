@@ -53,6 +53,8 @@ import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
 import workers.training.local_nvidia_provider as lp  # noqa: E402
 
 ORIGINAL_JOB_LEASES = worker.BYOC_JOB_LEASES
+# The job identity signing key the tests sign with (the real one comes from the secret manager).
+IDENTITY_KEY = bytes(range(32))
 import workers.training.provisioning_security_policies as psp  # noqa: E402
 import yaml  # noqa: E402
 
@@ -460,6 +462,7 @@ def provider(
         admit=admit or Admit(),
         controls=controls or Controls(),
         job_leases=leases_of(k) if leases is None else leases,
+        identity_key=IDENTITY_KEY,
     )
 
 
@@ -611,7 +614,9 @@ def section_a() -> None:
         ),
     ):
         try:
-            bk.BYOCKubernetesProvider(job_leases=JobLeases(), kubectl=k, **kw)
+            bk.BYOCKubernetesProvider(
+                job_leases=JobLeases(), identity_key=IDENTITY_KEY, kubectl=k, **kw
+            )
         except ValueError:
             check(tag, "a malformed scope is refused at construction", True)
         else:
@@ -808,6 +813,7 @@ def section_b() -> None:
             bk.ADMISSION_ANNOTATION: "d" * 64,
             bk.LEASE_RECORD_ANNOTATION: meta["annotations"][bk.LEASE_RECORD_ANNOTATION],
             bk.EPOCH_ANNOTATION: meta["annotations"][bk.EPOCH_ANNOTATION],
+            bk.IDENTITY_ANNOTATION: meta["annotations"][bk.IDENTITY_ANNOTATION],
         }
         and len(meta["annotations"][bk.LEASE_RECORD_ANNOTATION]) == 36
         and meta["annotations"][bk.EPOCH_ANNOTATION].isdigit(),
@@ -1765,6 +1771,7 @@ def section_f() -> None:
         "NotFound on delete but the Job is still listed -> termination_unverified",
         is_blocked(r, "termination_unverified", "terminate"),
     )
+    ann5 = copy.deepcopy(k5.jobs[l5.job_name]["metadata"]["annotations"])
     k5.jobs.clear()
     orig5 = k5.__call__
     state = {"listed": 0}
@@ -1781,6 +1788,8 @@ def section_f() -> None:
                                 "metadata": {
                                     "name": l5.job_name,
                                     "uid": "u",
+                                    "annotations": ann5,
+                                    "creationTimestamp": "2026-12-01T12:00:00Z",
                                     "labels": {
                                         bk.ORGANIZATION_LABEL: ORG,
                                         bk.PROJECT_LABEL: PROJ,
@@ -1795,7 +1804,7 @@ def section_f() -> None:
             )
         return orig5(args, stdin=stdin, timeout=timeout)
 
-    r = provider(gone_after_read).terminate_now(l5.lease_id)
+    r = provider(gone_after_read, leases=leases_of(k5)).terminate_now(l5.lease_id)
     check(
         "F13",
         "NotFound on delete (raced) and nothing remains -> verified TERMINATED",
@@ -1840,6 +1849,7 @@ def run_cli(argv: list[str], k: FakeK8s, controls=None) -> tuple[int, dict, str]
     worker.KUBECTL_FACTORY = lambda context: k
     worker.BYOC_CONTROLS = controls or Controls()
     worker.BYOC_JOB_LEASES = lambda environ, org: leases_of(k)
+    worker.BYOC_IDENTITY_KEY = lambda environ: IDENTITY_KEY
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         rc = worker.main(argv, env={})
@@ -2193,6 +2203,7 @@ def section_i() -> None:
         k.daemonsets = [plugin()]
         p = bk.BYOCKubernetesProvider(
             job_leases=JobLeases(),
+            identity_key=IDENTITY_KEY,
             kubectl=k,
             organization_id=ORG,
             project_id=PROJ,
@@ -2212,6 +2223,7 @@ def section_i() -> None:
     k = FakeK8s()
     p = bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -2415,6 +2427,7 @@ def section_l() -> None:
     )
     kk = FakeK8s()
     l3 = submitted(kk)
+    ann3 = copy.deepcopy(kk.jobs[l3.job_name]["metadata"]["annotations"])
     kk.jobs.clear()
     kk.fail["delete"] = R(1, "", "error: NotFound-ish failure")
     orig = kk.__call__
@@ -2431,6 +2444,8 @@ def section_l() -> None:
                                 "metadata": {
                                     "name": l3.job_name,
                                     "uid": "u",
+                                    "annotations": ann3,
+                                    "creationTimestamp": "2026-12-01T12:00:00Z",
                                     "labels": {
                                         bk.ORGANIZATION_LABEL: ORG,
                                         bk.PROJECT_LABEL: PROJ,
@@ -2610,6 +2625,7 @@ def section_q() -> None:
     k = FakeK8s()
     p = bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -2653,6 +2669,7 @@ def section_q() -> None:
         k = FakeK8s()
         p = bk.BYOCKubernetesProvider(
             job_leases=JobLeases(),
+            identity_key=IDENTITY_KEY,
             kubectl=k,
             organization_id=ORG,
             project_id=PROJ,
@@ -3415,6 +3432,7 @@ def section_p() -> None:
         kk = gpu_cluster("2", taints=taints)
         p = bk.BYOCKubernetesProvider(
             job_leases=JobLeases(),
+            identity_key=IDENTITY_KEY,
             kubectl=kk,
             organization_id=ORG,
             project_id=PROJ,
@@ -3837,6 +3855,7 @@ def section_p() -> None:
         try:
             bk.BYOCKubernetesProvider(
                 job_leases=JobLeases(),
+                identity_key=IDENTITY_KEY,
                 kubectl=FakeK8s(),
                 organization_id=ORG,
                 project_id=PROJ,
@@ -3848,6 +3867,7 @@ def section_p() -> None:
             check(tag, f"gpu_toleration_keys {keys!r} refused", True)
     bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=FakeK8s(),
         organization_id=ORG,
         project_id=PROJ,
@@ -4675,6 +4695,7 @@ def section_s() -> None:
     fc = t0805.FakeCluster()
     real = bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=FakeK8s(),
         organization_id=ORG,
         project_id=PROJ,
@@ -4707,6 +4728,7 @@ def section_s() -> None:
         mutate(fc)
         r = bk.BYOCKubernetesProvider(
             job_leases=JobLeases(),
+            identity_key=IDENTITY_KEY,
             kubectl=FakeK8s(),
             organization_id=ORG,
             project_id=PROJ,
@@ -5138,6 +5160,7 @@ def observed(k: FakeK8s, timer=None, **kw):
     seen: list = []
     p = bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=k,
         organization_id=ORG,
         project_id=PROJ,
@@ -5322,6 +5345,7 @@ def section_t() -> None:
     k2 = FakeK8s()
     p2 = bk.BYOCKubernetesProvider(
         job_leases=JobLeases(),
+        identity_key=IDENTITY_KEY,
         kubectl=k2,
         organization_id=ORG,
         project_id=PROJ,
