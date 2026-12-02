@@ -1108,6 +1108,9 @@ test("(7) under ar the dataset and manifest versions read as a word, not a Latin
     if (locale === "ar") {
       expect(heading).not.toMatch(/\bv\d|v[٠-٩]/);
       expect(heading).toContain("الإصدار");
+      const name = screen.getByTestId(`manifest-${MANIFEST}`).getAttribute("aria-label")!;
+      expect(name).toContain("الإصدار");
+      expect(name).not.toMatch(/ v\d/);
       expect(label).toContain("الإصدار");
       expect(label).not.toMatch(/ v/);
     } else {
