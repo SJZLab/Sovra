@@ -21,9 +21,16 @@ workers/training/byoc_kubernetes_provider.py (`_create_leased`, `_lease_fence`):
 Each interleaving is forced on the scripted kubectl/lease store; each check is RED without the
 fence (section M runs the provider with the fence removed and shows the bad outcome).
 
-The kind half: the window is inside one `provision` call (acquire -> sign -> create, in one
-process, with no seam to pause it), so it cannot be forced deterministically on a real cluster
-without a test-only pause in production code, which this change does not add.
+  R   the residual window (review round 1): the termination listed before the create and releases
+      after provision's post-create fence. It lists again after its own release, so a create
+      that landed in between is never believed cleared: `unknown`, verified termination's
+      inventory UNKNOWN, the CLI not CLEARED with the charge open, and `reconcile` then deletes the
+      Job and clears. M3 shows the defect with the second list blinded.
+
+The kind half (tests/integration/test_ftf_0804_byoc_kubernetes.py `run_0808_f1`): window W1 forced
+on the real cluster and the real lease table from the test side -- provision runs in-process with
+the real Postgres job-lease store wrapped so that its `acquire` first runs a real
+`terminate-verified` worker process; no production seam is added.
 
 Run: `uv run python3 tests/tasks/test_ftf_0808_f1.py`
 """
