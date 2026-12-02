@@ -1823,7 +1823,7 @@ def run_0808_f2(owner: Any) -> None:
         rc == 3
         and result.get("code") == "termination_unverified"
         and (result.get("evidence") or {}).get("reconciliation_record")
-        == {"key": key, "state": "RECONCILIATION_REQUIRED"}
+        == {"key": key, "state": "RECONCILIATION_REQUIRED", "path": "lease_fence"}
         and jobs_named(str(ran.get("job"))),
         result,
     )

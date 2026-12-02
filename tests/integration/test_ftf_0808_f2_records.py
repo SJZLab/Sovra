@@ -131,7 +131,8 @@ def main() -> None:
             f"{label}: BLOCKED termination_unverified; the record RECONCILIATION_REQUIRED in "
             f"Postgres, charge open, the lease's scope, generation 1 ({got and got['state']})",
             t4.is_blocked(result, "termination_unverified", "provision")
-            and tf2.ev(result) == {"key": key, "state": "RECONCILIATION_REQUIRED"}
+            and tf2.ev(result)
+            == {"key": key, "state": "RECONCILIATION_REQUIRED", "path": tf2.PATH_OF[label]}
             and got is not None
             and (got["state"], got["pending_charges_open"], got["attempts"], got["generation"])
             == ("RECONCILIATION_REQUIRED", True, 1, 1)
@@ -168,7 +169,8 @@ def main() -> None:
     check(
         f"...the open charge under the distinct key, which passes the record_key CHECK ({got and got['record_key']})",
         t4.is_blocked(result, "termination_unverified", "provision")
-        and tf2.ev(result) == {"key": distinct, "state": "RECONCILIATION_REQUIRED"}
+        and tf2.ev(result)
+        == {"key": distinct, "state": "RECONCILIATION_REQUIRED", "path": "lease_fence"}
         and got is not None
         and (got["job_id"], got["lease_id"], got["state"], got["generation"])
         == (name, lease, "RECONCILIATION_REQUIRED", 1)

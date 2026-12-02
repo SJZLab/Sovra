@@ -2151,7 +2151,7 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"the created job could not be read back ({exc}); cleanup: {cleanup}"
-                return self._record_unverified(name, lease_id, held, detail)
+                return self._record_unverified(name, lease_id, held, detail, "read_back")
             detail = f"the created job could not be read back and was deleted: {exc}"
             return _blocked("provision", "cluster_unreachable", detail)
         drift = self._template_drift(live or {}, admitted.job_manifest, pod)
@@ -2161,7 +2161,7 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"job template mutated ({', '.join(drift)}); cleanup unverified: {cleanup}"
-                return self._record_unverified(name, lease_id, held, detail)
+                return self._record_unverified(name, lease_id, held, detail, "template_drift")
             detail = f"the live job template differs from the admitted pod: {', '.join(drift)}"
             return _blocked("provision", "job_template_mutated", detail)
         # The lease may have been released after the fence and before the create returned: a
@@ -2171,17 +2171,18 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"{fenced.detail}; cleanup unverified: {cleanup}"
-                return self._record_unverified(name, lease_id, held, detail)
+                return self._record_unverified(name, lease_id, held, detail, "lease_fence")
             return fenced
         return self._lease_from_job(obj, request, fingerprint, False, evidence, held)
 
     def _record_unverified(
-        self, name: str, lease_id: str, held: JobLeaseRow, detail: str
+        self, name: str, lease_id: str, held: JobLeaseRow, detail: str, path: str
     ) -> KubernetesJobBlocked:
         """FTF-0808-F2: a provision whose own cleanup of the Job it created could not be verified
         leaves an open reconciliation record (pending charge open) and alerts, exactly as a
         verified termination that ran out of attempts would. The result stays BLOCKED
-        `termination_unverified`; its evidence names the record's key and state. A record that
+        `termination_unverified`; its evidence names the record's key and state, and which
+        cleanup path wrote it (`read_back`, `template_drift`, `lease_fence`). A record that
         could not be written is said (`record_unwritten`, with the reason in the evidence) and
         alerted, never passed over."""
         try:
@@ -2195,7 +2196,9 @@ class BYOCKubernetesProvider:
                 "provision",
                 "termination_unverified",
                 f"record_unwritten; {detail}",
-                evidence={"reconciliation_record": {"state": "unwritten", "reason": reason}},
+                evidence={
+                    "reconciliation_record": {"state": "unwritten", "reason": reason, "path": path}
+                },
             )
         self._alert_unverified(
             record.job_id,
@@ -2209,7 +2212,9 @@ class BYOCKubernetesProvider:
             "provision",
             "termination_unverified",
             f"reconciliation record open; {detail}",
-            evidence={"reconciliation_record": {"key": record.key, "state": record.state}},
+            evidence={
+                "reconciliation_record": {"key": record.key, "state": record.state, "path": path}
+            },
         )
 
     def _write_unverified_record(

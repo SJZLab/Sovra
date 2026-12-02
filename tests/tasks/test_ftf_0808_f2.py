@@ -260,6 +260,9 @@ PATHS = (
     ("drift", drifting, "job template mutated"),
     ("fence", fenced_after_create, "cleanup unverified"),
 )
+# The cleanup path the evidence names for each of the three.
+PATH_OF = {"read-back": "read_back", "drift": "template_drift", "fence": "lease_fence"}
+_UNUSED = ()
 
 
 def no_events() -> list[Any]:
@@ -304,7 +307,8 @@ def section_p(module: Any = bk) -> list[bool]:
             t4.is_blocked(result, "termination_unverified", "provision")
             and phrase in result.detail
             and result.detail.startswith("reconciliation record open; ")
-            and ev(result) == {"key": key, "state": vt.RECONCILIATION_REQUIRED},
+            and ev(result)
+            == {"key": key, "state": vt.RECONCILIATION_REQUIRED, "path": PATH_OF[label]},
         )
         pin(
             f"P2 {label}",
@@ -386,9 +390,25 @@ def section_p(module: Any = bk) -> list[bool]:
         and (row.state, row.job_id, row.lease_id, row.project_id, row.attempts)
         == (vt.RECONCILIATION_REQUIRED, name, lease, PROJ, 1)
         and sorted(store.rows) == sorted([primary, distinct])
-        and ev(result) == {"key": distinct, "state": vt.RECONCILIATION_REQUIRED},
+        and ev(result)
+        == {"key": distinct, "state": vt.RECONCILIATION_REQUIRED, "path": "lease_fence"},
     )
     got = alerts_of(events)
+    holder_ref = t4.request().holder_ref
+    pin(
+        "P8b",
+        "the Job name in the alert is an opaque digest: no organization, project or holder "
+        f"text ({name})",
+        name.startswith(bk.JOB_NAME_PREFIX)
+        and all(
+            part not in name
+            for text in (ORG, PROJ, holder_ref)
+            for part in [text, *text.split("-")]
+            if len(part) >= 4
+        )
+        and len(name) == len(bk.JOB_NAME_PREFIX) + 20
+        and all(c in "0123456789abcdef" for c in name[len(bk.JOB_NAME_PREFIX) :]),
+    )
     pin(
         "P8",
         f"...alerted under the Job name ({got})",
@@ -438,6 +458,7 @@ def section_p(module: Any = bk) -> list[bool]:
         == {
             "state": "unwritten",
             "reason": f"the record {ORG}/{bk_name()}/" f"{lease_of(k)} is already cleared",
+            "path": "lease_fence",
         }
         and len(store.rows) == 2
         and not store.writes
@@ -461,6 +482,7 @@ def section_p(module: Any = bk) -> list[bool]:
             t4.is_blocked(result, "termination_unverified", "provision")
             and result.detail.startswith("record_unwritten; ")
             and ev(result).get("state") == "unwritten"
+            and ev(result).get("path") == "template_drift"
             and [a["code"] for a in alerts_of(events)] == ["reconciliation_record_unwritten"],
         )
 
@@ -830,7 +852,11 @@ def section_c() -> None:
             rc == 3
             and line.get("code") == "termination_unverified"
             and line.get("evidence", {}).get("reconciliation_record")
-            == {"key": f"{ORG}/{lease}/{lease}", "state": vt.RECONCILIATION_REQUIRED}
+            == {
+                "key": f"{ORG}/{lease}/{lease}",
+                "state": vt.RECONCILIATION_REQUIRED,
+                "path": "template_drift",
+            }
             and built == [(ORG, lease_scope(k, lease))]
             and [r.state for r in store.rows.values()] == [vt.RECONCILIATION_REQUIRED],
         )
@@ -847,7 +873,7 @@ def section_c() -> None:
             rc == 3
             and line.get("code") == "termination_unverified"
             and line.get("evidence", {}).get("reconciliation_record")
-            == {"state": "unwritten", "reason": "ValueError"},
+            == {"state": "unwritten", "reason": "ValueError", "path": "template_drift"},
         )
         built.clear()
         worker.RECONCILIATION_STORE = records
@@ -894,7 +920,7 @@ def _section_m() -> None:
             "M1 a path not recorded (read-back)",
             '                detail = f"the created job could not be read back ({exc}); cleanup: '
             '{cleanup}"\n                return self._record_unverified(name, lease_id, held, '
-            "detail)",
+            'detail, "read_back")',
             '                detail = f"the created job could not be read back ({exc}); cleanup: '
             '{cleanup}"\n                return _blocked("provision", '
             '"termination_unverified", detail)',
@@ -924,6 +950,16 @@ def _section_m() -> None:
             "M6 no alert",
             "        self._alert_unverified(\n            record.job_id,",
             "        (lambda *a, **k: None)(\n            record.job_id,",
+        ),
+        (
+            "M7b the wrong path named in the evidence",
+            'return self._record_unverified(name, lease_id, held, detail, "template_drift")',
+            'return self._record_unverified(name, lease_id, held, detail, "read_back")',
+        ),
+        (
+            "M7c the result's code changed for a recorded cleanup",
+            '            "termination_unverified",\n            f"reconciliation record open; ',
+            '            "job_state_unknown",\n            f"reconciliation record open; ',
         ),
         (
             "M7 the inventory drops the name",
