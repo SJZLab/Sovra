@@ -1679,7 +1679,18 @@ class BYOCKubernetesProvider:
         digest = hashlib.sha256(
             json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str).encode()
         ).hexdigest()
-        return {"checked": "read_only", "findings": [], "evidence_sha256": digest}
+        controls: dict[str, object] = {
+            "checked": "read_only",
+            "findings": [],
+            "evidence_sha256": digest,
+        }
+        # FTF-0804-F1: what a declared workload identity needs from the network (and a GKE
+        # metadata allowance in use), stated to the operator with its unverified status.
+        if "workload_identity_network" in evidence:
+            controls["workload_identity_network"] = evidence["workload_identity_network"]
+        if "cloud_metadata_egress" in evidence:
+            controls["cloud_metadata_egress"] = evidence["cloud_metadata_egress"]
+        return controls
 
     async def estimate(
         self, gpu_count: int, request: EstimateRequest
