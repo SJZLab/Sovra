@@ -158,7 +158,7 @@ class ServingHealthChecks:
         # last: a "health" route that answers 200 for a route the engine does not have is no proof
         absent = f"{base}/{self._native.strip('/')}-{secrets.token_hex(8)}"
         status, _ = timed("native_health_discrimination", "GET", absent)
-        if status == 200:
+        if status != 404:  # 200 = catch-all; 0 = no answer: neither proves the route is real
             return report(False, False, "native_health_not_discriminating")
         return report(True, True, "ready")
 

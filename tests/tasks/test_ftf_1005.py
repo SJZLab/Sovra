@@ -363,6 +363,28 @@ def main() -> int:
         "a mixed-case served name is ready when answered exactly",
         (mixed_report.ready, mixed_report.code) == (True, "ready"),
     )
+
+    # the discrimination probe must get a real "no such route" (404); silence proves nothing
+    def silent_absent(method: str, url: str, **kw: Any) -> tuple[int, bytes]:
+        if method == "GET" and url.rsplit("/", 1)[-1].startswith("health-"):
+            return 0, b""
+        return vc._http(method, url, **kw)
+
+    server, endpoint, _ = serve()
+    try:
+        quiet = shc.ServingHealthChecks(http=silent_absent).check(endpoint, SERVED, KEY)
+        no_model = shc.ServingHealthChecks().probe(endpoint, "other-model", KEY)
+    finally:
+        server.shutdown()
+        server.server_close()
+    check(
+        "a silent absent route is not proof: not ready",
+        (quiet.live, quiet.ready, quiet.code) == (False, False, "native_health_not_discriminating"),
+    )
+    check(
+        "probe() for an alive engine without the model is not ready",
+        no_model == vc.ProbeResult(False, "served_model_missing"),
+    )
     expected = shc.HealthReport(True, False, "served_model_missing", False, (("models", 3),))
     check(
         "report to_dict is exactly the content-free shape",
