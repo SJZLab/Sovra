@@ -48,6 +48,7 @@ __all__ = [
     "ReconciliationActor",
     "ReconciliationRecordError",
     "insert_record",
+    "list_open_records",
     "read_record",
     "update_record",
 ]
@@ -180,6 +181,31 @@ def read_record(
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
     )
     return found
+
+
+MAX_LISTED_RECORDS: Final = 500
+
+
+def list_open_records(
+    session: Session, context: TenantContext, provider: str, scope_digest: str
+) -> list[ComputeReconciliationRecord]:
+    """FTF-0809: this organization's records of one provider and scope that are not CLEARED
+    (TERMINATING or RECONCILIATION_REQUIRED), oldest first, at most `MAX_LISTED_RECORDS` + 1 (the
+    caller refuses a cut list). Read-only, under the same row-level security."""
+    if PROVIDERS.count(provider) != 1 or not isinstance(scope_digest, str):
+        raise ReconciliationRecordError("invalid_request")
+    if _DIGEST.fullmatch(scope_digest) is None:
+        raise ReconciliationRecordError("invalid_request")
+    statement = (
+        select(ComputeReconciliationRecord)
+        .filter_by(
+            organization_id=context.organization_id, provider=provider, scope_digest=scope_digest
+        )
+        .filter(ComputeReconciliationRecord.state != "CLEARED")
+        .order_by(ComputeReconciliationRecord.created_at)
+        .limit(MAX_LISTED_RECORDS + 1)
+    )
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
 
 
 def _constraint(exc: IntegrityError) -> str | None:

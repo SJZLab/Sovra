@@ -62,10 +62,15 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
+import math
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -83,8 +88,13 @@ from packages.security.content_free_telemetry import ContentRef, TelemetryEvent,
 from packages.security.outbound_guard import (
     GuardedResponse,
     OutboundGuardError,
+    StreamCutError,
+    _abort_connection,
     _build_connection,
+    check_max_bytes,
     guarded_fetch,
+    guarded_stream_fetch,
+    read_capped,
     resolve_and_validate,
 )
 from packages.security.security_profile_enforcement import (
@@ -127,12 +137,14 @@ __all__ = [
     "parse_private_boundary",
     "load_private_boundary",
     "boundary_digest",
+    "admit_tcp_destination",
     "classify_destination",
     "endpoint_connection_policy",
     "boundary_fetch",
     "send_boundary_telemetry",
     "BOUNDARY_ENV_VAR",
     "BOUNDARY_REFUSALS",
+    "refusal_events",
     "BoundaryStream",
     "open_boundary_stream",
     "boundary_profiles",
@@ -140,6 +152,8 @@ __all__ = [
     "BoundaryURLResponse",
     "urlopen_in_boundary",
     "guarded_fetch_in_boundary",
+    "guarded_stream_fetch_in_boundary",
+    "BoundaryGuardedStream",
 ]
 
 # The goal's surfaces (source, previews, data, embeddings, training, judge,
@@ -156,6 +170,9 @@ BOUNDARY_SURFACES: tuple[str, ...] = (
     "browser",
     "telemetry",
     "identity",
+    "gateway",
+    "secrets",
+    "review",
 )
 # Each boundary surface is policed under the FTF-0901 surface it belongs to.
 SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
@@ -175,6 +192,17 @@ SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
         # `source` (Control-plane ruling, FTF-H027-P4b). Evidence labels it `identity`,
         # never as a dataset source.
         "identity": "source",
+        # The LiteLLM gateway (catalog discovery, connection validation, model info,
+        # capability probes, route attestation): model traffic, so FTF-0901 `model`
+        # (Control-plane ruling, FTF-H027-P4c). Evidence labels it `gateway`, apart from
+        # the `judge` surface the LLM judge uses.
+        "gateway": "model",
+        # The secret backend (OpenBao): credentials the Factory reads, held in storage the
+        # organization runs -- FTF-0901 `storage` (Control-plane ruling, FTF-H027-P4c-B).
+        "secrets": "storage",
+        # The review tool (Argilla): identities, workspaces and the dataset records people
+        # review -- FTF-0901 `data` (Control-plane ruling, FTF-H027-P4c-B).
+        "review": "data",
     }
 )
 ENDPOINT_SCHEMES: tuple[str, ...] = ("http", "https", "tcp")
@@ -287,6 +315,32 @@ BOUNDARY_REFUSALS: tuple[type[Exception], ...] = (
     PrivacyBoundaryError,
     SecurityProfileEnforcementError,
 )
+
+# FTF-H027-P4c (Control-plane ruling): every refusal at a boundary entry point is also the
+# boundary's own content-free event (FTF-0903 `log`, `boundary_refused_<surface>`), kept in
+# a bounded process log for the per-deployment FTF-0909 evidence and logged. Surface and
+# refusal code only: never a URL, host, header or body.
+_REFUSAL_LOG_MAX = 1024
+_REFUSALS: deque[tuple[str, str]] = deque(maxlen=_REFUSAL_LOG_MAX)
+_REFUSAL_LOGGER = logging.getLogger("sovra.boundary")
+
+
+def refusal_events() -> tuple[tuple[str, str], ...]:
+    """The boundary refusals this process recorded, oldest first, as (surface, code)."""
+    return tuple(_REFUSALS)
+
+
+def _record_refusal(surface: object, exc: BaseException) -> None:
+    if isinstance(exc, BoundaryTransportError):
+        # A failed in-boundary connection is an outage, not a refusal (Law 17).
+        return
+    name = surface if type(surface) is str and surface in BOUNDARY_SURFACES else "unknown"
+    code = getattr(exc, "code", "profile_refused")
+    if type(code) is not str or not code:
+        code = "profile_refused"
+    event = emit_event("log", {"level": "warning", "message_code": f"boundary_refused_{name}"})
+    _REFUSALS.append((name, code))
+    _REFUSAL_LOGGER.warning("%s: %s", event.fields["message_code"], code)
 
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -665,7 +719,12 @@ def endpoint_connection_policy(endpoint: BoundaryEndpoint) -> ConnectionPolicy:
     )  # ConnectionPolicy's defaults: no redirects, max_redirects 0
 
 
-def _pinned_address(url: str, endpoint: BoundaryEndpoint, policy: ConnectionPolicy) -> str:
+def _pinned_address(
+    url: str,
+    endpoint: BoundaryEndpoint,
+    policy: ConnectionPolicy,
+    caller_policy: ConnectionPolicy | None = None,
+) -> str:
     try:
         literal = normalize_host_literal(endpoint.host)
         if literal is not None:
@@ -685,7 +744,54 @@ def _pinned_address(url: str, endpoint: BoundaryEndpoint, policy: ConnectionPoli
             raise ResolvedOutsideBoundaryError(
                 "declared endpoint resolved outside its declared network"
             )
+        if caller_policy is not None:
+            # FTF-H027-P4c: the caller's own H006 policy still governs the address the
+            # boundary pinned -- the boundary narrows a call, it never widens one.
+            try:
+                validate_resolved_address(endpoint.host, address, caller_policy)
+            except OutboundPolicyError:
+                raise ResolvedOutsideBoundaryError(
+                    "declared endpoint is outside the caller's own connection policy"
+                ) from None
     return str(addresses[0])
+
+
+def admit_tcp_destination(
+    boundary: PrivateBoundary, surface: str, host: object, port: object
+) -> str:
+    """Refuse-before-connect for a client that is not HTTP (a database driver; FTF-H027-P4c-B).
+
+    The destination must be a `tcp` endpoint declared on `surface` by exact host and port,
+    and FTF-0901 must allow the effect at the boundary's own profile; the endpoint is then
+    resolved, every address must lie in its declared network, and the one validated address
+    is returned for the caller to dial directly (so the driver never re-resolves the name).
+    A refusal is the boundary's coded error, recorded as a refusal event, before any socket.
+    """
+    try:
+        if type(host) is not str or not host or type(port) is not int or not 0 < port < 65536:
+            raise DestinationOutsideBoundaryError("destination is not a host and port")
+        literal = host if ":" not in host else f"[{host}]"
+        url = f"tcp://{literal}:{port}/"
+        _name, endpoint, _decision, _headers_unused = _admit(
+            boundary,
+            surface,
+            url,
+            authorization=None,
+            headers=None,
+            timeout=10.0,
+            allow_telemetry=False,
+            **boundary_profiles(boundary),
+        )
+        network_policy = ConnectionPolicy(
+            name=f"boundary-{endpoint.name}",
+            allowed_schemes=frozenset({"http"}),
+            allowed_ports=frozenset({endpoint.port}),
+            explicit_private_allowlist=(endpoint.network,),
+        )
+        return _pinned_address(url, endpoint, network_policy)
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
 
 
 def _headers(value: object) -> dict[str, str]:
@@ -710,9 +816,17 @@ def _open(
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
+    caller_policy: ConnectionPolicy | None = None,
+    deadline: float | None = None,
 ) -> tuple[HTTPConnection, HTTPResponse]:
     """Validate the request target, pin the endpoint's validated address, send the
-    request and return the open connection and response (body not yet read)."""
+    request and return the open connection and response (body not yet read).
+
+    `deadline` (FTF-H027-P4c-B; seconds from entry, `None` = none) is one total budget for
+    connect, TLS, status line and headers -- the plain FTF-H006 path's watchdog: when it
+    expires the connection is shut down and the call fails as a transport failure. It does
+    not bound the body, which the caller reads and bounds itself."""
+    started = time.monotonic()
     parsed = urlsplit(url)
     path = parsed.path or "/"
     if parsed.query:
@@ -720,20 +834,76 @@ def _open(
     if not _REQUEST_TARGET_RE.fullmatch(path):
         raise InvalidBoundaryRequestError("request path must be printable ASCII")
     policy = endpoint_connection_policy(endpoint)
-    pinned_ip = _pinned_address(url, endpoint, policy)
+    pinned_ip = _pinned_address(url, endpoint, policy, caller_policy)
     request_headers = dict(headers)
     request_headers["Connection"] = "close"
+    # A budget already spent before the connection is built needs no separate check: its
+    # non-positive socket timeout fails the connect (a transport failure, before any byte is
+    # sent) and its watchdog fires at once.
+    remaining = None if deadline is None else deadline - (time.monotonic() - started)
     conn: HTTPConnection = _build_connection(
-        endpoint.scheme, endpoint.host, pinned_ip, endpoint.port, timeout
+        endpoint.scheme,
+        endpoint.host,
+        pinned_ip,
+        endpoint.port,
+        timeout if remaining is None else min(timeout, remaining),
     )
+    watchdog = None if remaining is None else _Watchdog(conn, remaining)
     try:
         conn.request(method, path, body=body, headers=request_headers)
-        return conn, conn.getresponse()
+        response = conn.getresponse()
     except (OSError, HTTPException, UnicodeError, ValueError):
+        if watchdog is not None:
+            watchdog.finish()
         conn.close()
         # `from None`: the cause's message can carry the server's bytes or the
         # path, and a logged traceback would print it.
         raise BoundaryTransportError("in-boundary connection failed") from None
+    if watchdog is not None and watchdog.finish():
+        conn.close()
+        raise BoundaryTransportError("in-boundary call exceeded its deadline")
+    return conn, response
+
+
+class _Watchdog:
+    """The total-deadline timer for one `_open` (FTF-H006's, on the boundary's connection):
+    on expiry it marks the connection expired before aborting it, so either the abort sees
+    the socket or the connection's own post-connect check sees the mark."""
+
+    def __init__(self, conn: HTTPConnection, seconds: float) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+        self._done = False
+        self._expired = False
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._expired = True
+        # FTF-H006's pinned connections always carry this event (`_build_connection`).
+        cast(Any, self._conn)._deadline_expired.set()
+        _abort_connection(self._conn)
+
+    def finish(self) -> bool:
+        """Stops the timer; True when it had already fired."""
+        with self._lock:
+            self._done = True
+            expired = self._expired
+        self._timer.cancel()
+        return expired
+
+
+def _valid_deadline(deadline: object) -> bool:
+    return deadline is None or (
+        not isinstance(deadline, bool)
+        and isinstance(deadline, int | float)
+        and math.isfinite(deadline)
+        and deadline > 0
+    )
 
 
 def _perform(
@@ -889,20 +1059,24 @@ def boundary_fetch(
     timeout: float = 10.0,
 ) -> BoundaryFetchResult:
     """Perform one in-boundary HTTP(S) effect, or raise a coded refusal before any socket."""
-    return _fetch(
-        boundary,
-        surface,
-        url,
-        organization_profile=organization_profile,
-        project_profile=project_profile,
-        job_profile=job_profile,
-        authorization=authorization,
-        method=method,
-        headers=headers,
-        body=body,
-        timeout=timeout,
-        allow_telemetry=False,
-    )
+    try:
+        return _fetch(
+            boundary,
+            surface,
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=authorization,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            allow_telemetry=False,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
 
 
 def _event_json(event: TelemetryEvent) -> bytes:
@@ -984,7 +1158,13 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.
-        if not data and amt != 0 and (self._response.length or 0) > 0:
+        # A read that comes back empty, or short of a sized request (FTF-H027-P4c), while
+        # declared bytes are still owed is a cut-off connection, not the end of the data.
+        if (
+            (self._response.length or 0) > 0
+            and amt != 0
+            and (not data or (amt is not None and len(data) < amt))
+        ):
             raise BoundaryTransportError("in-boundary response ended early") from None
         return data
 
@@ -1011,13 +1191,57 @@ def open_boundary_stream(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    caller_policy: ConnectionPolicy | None = None,
+    deadline: float | None = None,
 ) -> BoundaryStream:
     """Open one in-boundary HTTP(S) exchange and hand back the response stream,
-    or raise a coded refusal before any socket. The caller closes the stream."""
+    or raise a coded refusal before any socket. The caller closes the stream.
+    `deadline`: one total budget for connect, TLS, status line and headers (`_open`)."""
+    try:
+        return _open_stream(
+            boundary,
+            surface,
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=authorization,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            caller_policy=caller_policy,
+            deadline=deadline,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
+
+
+def _open_stream(
+    boundary: PrivateBoundary,
+    surface: str,
+    url: str,
+    *,
+    organization_profile: str,
+    project_profile: str,
+    job_profile: str | None,
+    authorization: RouteAuthorization | None,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    timeout: float,
+    caller_policy: ConnectionPolicy | None,
+    deadline: float | None = None,
+) -> BoundaryStream:
     if type(method) is not str or method not in _STREAM_METHODS:
         raise InvalidBoundaryRequestError("method is not permitted")
     if body is not None and type(body) is not bytes:
         raise InvalidBoundaryRequestError("body must be bytes")
+    if caller_policy is not None and type(caller_policy) is not ConnectionPolicy:
+        raise InvalidBoundaryRequestError("caller_policy must be a ConnectionPolicy")
+    if not _valid_deadline(deadline):
+        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
     name, endpoint, decision, request_headers = _admit(
         boundary,
         surface,
@@ -1030,7 +1254,9 @@ def open_boundary_stream(
         timeout=timeout,
         allow_telemetry=False,
     )
-    conn, response = _open(url, endpoint, method, request_headers, body, float(timeout))
+    conn, response = _open(
+        url, endpoint, method, request_headers, body, float(timeout), caller_policy, deadline
+    )
     return BoundaryStream(name, endpoint.name, decision, conn, response)
 
 
@@ -1084,6 +1310,9 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
         self.close()
 
 
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
 def urlopen_in_boundary(
     request: urllib.request.Request,
     *,
@@ -1118,7 +1347,9 @@ def urlopen_in_boundary(
         raise urllib.error.URLError("in-boundary connection failed") from None
     if stream.status >= 300:
         try:
-            body = stream.read()
+            # FTF-H027-P4c: an error answer is read only up to a small bound -- a declared
+            # endpoint cannot make the caller hold an unbounded error body in memory.
+            body = stream.read(_MAX_ERROR_BODY_BYTES)
         except BoundaryTransportError:
             body = b""
         finally:
@@ -1127,6 +1358,122 @@ def urlopen_in_boundary(
             request.full_url, stream.status, stream.reason, stream.headers, io.BytesIO(body)
         )
     return BoundaryURLResponse(stream)
+
+
+def _open_for_caller(
+    boundary: PrivateBoundary,
+    surface: str,
+    url: str,
+    policy: ConnectionPolicy,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    timeout: float,
+    deadline: float | None = None,
+) -> BoundaryStream:
+    """The H006-shaped entry for both caller variants (FTF-H027-P4c): the caller's policy
+    shapes the URL and must admit the pinned address, then the boundary opens the exchange.
+    A refusal is H006's `OutboundPolicyError` (a denial, never an outage); a failed
+    connection is `OutboundGuardError`."""
+    validate_url_shape(url, policy)
+    try:
+        return open_boundary_stream(
+            boundary,
+            surface,
+            url,
+            method=method,
+            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            body=body,
+            timeout=timeout,
+            caller_policy=policy,
+            deadline=deadline,
+            **boundary_profiles(boundary),
+        )
+    except BoundaryTransportError:
+        raise OutboundGuardError("in-boundary connection failed") from None
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+
+
+class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
+    """`GuardedStreamResponse`'s interface over an in-boundary stream (FTF-H027-P4c):
+    `status`, `headers`, `final_url`, incremental `read_chunk`, idempotent `close`. A
+    chunk read that fails, or a stream that ends while declared bytes are still owed, is
+    an `OutboundGuardError` (a failed fetch), never a quiet end of data."""
+
+    def __init__(self, stream: BoundaryStream, url: str) -> None:
+        self._stream = stream
+        # `GuardedStreamResponse._connection`'s counterpart: a caller that bounds each read
+        # by its own remaining budget sets the socket timeout through it (FTF-H027-P4c-B).
+        self._connection = stream._conn
+        self.status = stream.status
+        self.headers = dict(stream.headers.items())
+        self.final_url = url
+        self._closed = False
+
+    def read_chunk(self, size: int = 4096) -> bytes:
+        if self._closed:
+            return b""
+        response = self._stream._response
+        try:
+            data = response.read1(size)
+        except OSError:
+            # A socket failure (timeout, reset, TLS) reaches the caller exactly as it does on
+            # the plain path, so the caller's own classification is unchanged.
+            raise
+        except (HTTPException, ValueError):
+            raise StreamCutError("in-boundary stream read failed") from None
+        if not data and size != 0 and (response.length or 0) > 0:
+            raise StreamCutError("in-boundary stream ended before its declared length")
+        return data
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stream.close()
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
+
+
+def guarded_stream_fetch_in_boundary(
+    url: str,
+    policy: ConnectionPolicy,
+    *,
+    surface: str,
+    method: str = "POST",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+    deadline: float | None = None,
+) -> Any:
+    """FTF-H006 `guarded_stream_fetch` through the process boundary (FTF-H027-P4c). No
+    boundary: `guarded_stream_fetch` itself, unchanged. With one: the caller's H006 policy
+    shapes the URL and must admit the pinned address, the request goes through
+    `open_boundary_stream` on `surface` (no redirect is ever followed), and the open
+    response is handed back as a `BoundaryGuardedStream`. A refusal is H006's
+    `OutboundPolicyError`, a failed connection `OutboundGuardError`."""
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        return guarded_stream_fetch(
+            url,
+            policy,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            deadline=deadline,
+        )
+    if not _valid_deadline(deadline):
+        # The plain path's own error for a malformed deadline, before any socket.
+        raise OutboundGuardError("deadline must be a positive finite number of seconds")
+    # FTF-H027-P4c-B: the deadline is enforced through the boundary by the same watchdog
+    # as on the plain path (`_open`), never dropped to a per-read timeout.
+    stream = _open_for_caller(
+        boundary, surface, url, policy, method, headers, body, timeout, deadline
+    )
+    return BoundaryGuardedStream(stream, url)
 
 
 def guarded_fetch_in_boundary(
@@ -1138,33 +1485,33 @@ def guarded_fetch_in_boundary(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    max_bytes: int | None = None,
 ) -> GuardedResponse:
     """FTF-H006 `guarded_fetch`'s signature and result, through the process boundary.
 
     No process boundary (`SOVRA_PRIVATE_BOUNDARY` unset): `guarded_fetch` itself,
     unchanged. With one: the caller's own H006 policy still shapes the URL (scheme,
     port, userinfo), then the request goes through `open_boundary_stream` on `surface`
-    and the whole body is read (artifacts can exceed the 1 MiB fetch cap). A refusal
+    and the body is read whole, or up to the caller's `max_bytes` (FTF-H027-P4c). The
+    caller's policy must also admit the address the boundary pinned. A refusal
     maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
     transport failure to `OutboundGuardError`, so callers keep their handling."""
+    check_max_bytes(max_bytes)
     boundary = runtime_private_boundary()
     if boundary is None:
         return guarded_fetch(
-            url, policy, method=method, headers=headers, body=body, timeout=timeout
-        )
-    validate_url_shape(url, policy)
-    try:
-        with open_boundary_stream(
-            boundary,
-            surface,
             url,
+            policy,
             method=method,
-            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            headers=headers,
             body=body,
             timeout=timeout,
-            **boundary_profiles(boundary),
-        ) as stream:
-            data = stream.read()
+            max_bytes=max_bytes,
+        )
+    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, timeout)
+    try:
+        with stream:
+            data = read_capped(stream.read, max_bytes)
             return GuardedResponse(
                 status=stream.status,
                 headers=dict(stream.headers.items()),
@@ -1172,6 +1519,4 @@ def guarded_fetch_in_boundary(
                 final_url=url,
             )
     except BoundaryTransportError:
-        raise OutboundGuardError("in-boundary connection failed") from None
-    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
-        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+        raise OutboundGuardError("in-boundary read failed") from None

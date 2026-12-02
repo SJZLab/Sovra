@@ -9,11 +9,13 @@ their stable codes. Rows leave the session as plain `DeploymentRow` values.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, Final
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -29,6 +31,7 @@ from app.serving.serving_deployment_store import (
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     ApprovedVersion,
     DeploymentRow,
+    StoreUnavailable,
 )
 
 __all__ = ["DATABASE_URL_ENV", "SqlServingStore"]
@@ -68,6 +71,16 @@ class SqlServingStore:
             actor_type="worker", actor_id="vllm-serving-controller", request_id=request_id
         )
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _reachable() -> Iterator[None]:
+        """A database that cannot be reached is the controller's typed `StoreUnavailable` (never a
+        driver traceback); every other error keeps its own meaning."""
+        try:
+            yield
+        except (OperationalError, InterfaceError):
+            raise StoreUnavailable from None
+
     @classmethod
     def from_environment(
         cls, env: Mapping[str, str], organization_id: uuid.UUID, *, request_id: str
@@ -75,12 +88,15 @@ class SqlServingStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 
     def approve(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> ApprovedVersion:
-        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+        with (
+            self._reachable(),
+            tenant_scoped_session_for(self._session_factory, self._context) as session,
+        ):
             approved = approve_for_serving(session, self._context, project_id, model_version_id)
             return ApprovedVersion(
                 organization_id=str(self._context.organization_id),
@@ -91,11 +107,17 @@ class SqlServingStore:
             )
 
     def create(self, **fields: Any) -> DeploymentRow:
-        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+        with (
+            self._reachable(),
+            tenant_scoped_session_for(self._session_factory, self._context) as session,
+        ):
             return _row(create_deployment(session, self._context, self._actor, **fields))
 
     def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> DeploymentRow:
-        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+        with (
+            self._reachable(),
+            tenant_scoped_session_for(self._session_factory, self._context) as session,
+        ):
             return _row(get_deployment(session, self._context, project_id, deployment_id))
 
     def transition(
@@ -107,7 +129,10 @@ class SqlServingStore:
         state: str,
         failure_code: str | None = None,
     ) -> DeploymentRow:
-        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+        with (
+            self._reachable(),
+            tenant_scoped_session_for(self._session_factory, self._context) as session,
+        ):
             return _row(
                 transition_deployment(
                     session,

@@ -45,6 +45,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Final
 
+# The engine listens on loopback only; the front is the only listener on the serving address.
+# A plain literal: the FTF-1804 data-flow map proves the front's loopback destination from it.
+ENGINE_HOST = "127.0.0.1"
 HEALTH_SLOTS: Final = 4
 HEADER_TIMEOUT_S: Final = 10.0
 _POLL_S: Final = 0.05
@@ -69,6 +72,7 @@ _REASONS: Final[Mapping[int, str]] = {
     404: "Not Found",
     405: "Method Not Allowed",
     411: "Length Required",
+    414: "URI Too Long",
     413: "Content Too Large",
     500: "Internal Server Error",
     502: "Bad Gateway",
@@ -142,7 +146,7 @@ class ServingFront:
         event: Callable[[str, str], None],
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._engine = ("127.0.0.1", engine_port)
+        self._engine_port = engine_port
         self._limits = limits
         self._health = health
         self._event = event
@@ -230,7 +234,7 @@ class ServingFront:
             except _Refused as refused:
                 return self.refuse(connection, refused.status, refused.code)
         _request_read(handler)
-        head = [f"{method} {path} HTTP/1.1", f"Host: {self._engine[0]}:{self._engine[1]}"]
+        head = [f"{method} {path} HTTP/1.1", f"Host: {ENGINE_HOST}:{self._engine_port}"]
         authorization = handler.headers.get("Authorization")
         if authorization is not None:
             if len(
@@ -243,7 +247,9 @@ class ServingFront:
         head += ["Connection: close", "", ""]
         request = "\r\n".join(head).encode("latin-1") + body
         try:
-            upstream = socket.create_connection(self._engine, timeout=self._remaining(deadline))
+            upstream = socket.create_connection(
+                (ENGINE_HOST, self._engine_port), timeout=self._remaining(deadline)
+            )
         except OSError:
             return self.refuse(connection, 502, "engine_unreachable")
         with upstream:
@@ -320,35 +326,40 @@ class ServingFront:
 
 class _Answer:
     """Tracks the engine's response head so a Content-Length answer is known complete at its last
-    byte (the relay then ends at once, and a client closing after it is not a disconnect)."""
+    byte (the relay then ends at once, and a client closing after it is not a disconnect). The head
+    is looked for in the first `_CHUNK` bytes only; a longer head, a chunked answer or one with no
+    declared length is relayed until the engine closes (or the deadline)."""
 
     def __init__(self) -> None:
         self._head = b""
+        self._head_done = False
         self._expected: int | None = None
         self._seen = 0
 
     def complete_after(self, chunk: bytes) -> bool:
         self._seen += len(chunk)
-        if self._expected is None and len(self._head) < _CHUNK:
-            self._head += chunk
-            end = self._head.find(b"\r\n\r\n")
-            if end >= 0:
-                self._expected = _content_end(self._head[:end], end + 4)
-                self._head = b"" if self._expected is not None else self._head[:_CHUNK]
-        return self._expected is not None and self._expected >= 0 and self._seen >= self._expected
+        if not self._head_done:
+            self._head = (self._head + chunk)[:_CHUNK]
+            head, blank, _ = self._head.partition(b"\r\n\r\n")
+            if blank:
+                self._head_done, self._head = True, b""
+                self._expected = _content_end(head, len(head) + len(blank))
+        return self._expected is not None and self._seen >= self._expected
 
 
-def _content_end(head: bytes, body_start: int) -> int:
-    """head + Content-Length, or -1 when the length is not declared (streamed to the close)."""
-    length = -1
-    for line in head.split(b"\r\n")[1:]:
-        name, _, value = line.partition(b":")
-        name = name.strip().lower()
-        if name == b"transfer-encoding":
-            return -1
-        if name == b"content-length" and value.strip().isdigit():
-            length = int(value.strip())
-    return body_start + length if length >= 0 else -1
+def _content_end(head: bytes, body_start: int) -> int | None:
+    """head + Content-Length, or None when the length is not declared or the answer is chunked
+    (Transfer-Encoding overrides Content-Length, RFC 9112 6.3): streamed to the close."""
+    fields = {
+        # a field name carries no whitespace (RFC 9112 5.1): a line that starts with it is an
+        # obsolete continuation, never a field of its own, so names are not stripped
+        name.lower(): value.strip()
+        for name, _, value in (line.partition(b":") for line in head.split(b"\r\n")[1:])
+    }
+    length = fields.get(b"content-length", b"")
+    if b"transfer-encoding" in fields or not length.isdigit():
+        return None
+    return body_start + int(length)
 
 
 def _request_read(handler: BaseHTTPRequestHandler) -> None:
@@ -431,7 +442,10 @@ def _handler(front: ServingFront) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 return
             self.close_connection = True
-            if not self.raw_requestline or len(self.raw_requestline) > 65536:
+            if len(self.raw_requestline) > 65536:
+                # a request line over the bound is refused, typed (an empty one -- the client
+                # closed -- is no request: parse_request below declines it without an answer)
+                front.refuse(self.connection, 414, "request_line_too_long")
                 return
             parsed = self.parse_request()
             # one request per connection: parse_request reopens keep-alive for HTTP/1.1

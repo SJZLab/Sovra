@@ -8,9 +8,13 @@
 
 `start` runs the deployment in the FOREGROUND (run it under the host's process manager): it prints
 one JSON line per lifecycle event (`starting`, `ready`, `unknown`, `failed`, `terminated`) and a
-final JSON result, and returns on stop (SIGTERM/SIGINT, or `serving stop`) or failure. The other
-commands print one JSON object. Exit codes: 0 ok (started-and-stopped cleanly, status, health
-answered), 3 blocked / refused / failed, 2 usage.
+final JSON result, and returns on stop (SIGTERM/SIGINT, or `serving stop`) or failure. While it
+supervises, the controller's own `/health/ready` (on SOVRA_SERVING_HEALTH_PORT) is 200 only while
+the latest full readiness probe succeeded within one probe round: the probe interval plus the
+probe's own bound of 40 s (4 requests x 10 s); a failing probe ends readiness at once, a hung one
+within that bound. The other commands print one JSON object. Exit codes: 0 ok
+(started-and-stopped cleanly, status, health answered), 3 blocked / refused / failed (a database
+that cannot be reached is BLOCKED `store_unavailable`), 2 usage.
 
 Configuration (environment): `SOVRA_DATABASE_URL` (app role), `SOVRA_SERVING_BIND_HOST`,
 `SOVRA_SERVING_PORT` (the bounded front), `SOVRA_SERVING_HEALTH_PORT`,
@@ -45,6 +49,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # no
     ServingOutcome,
     ServingSettings,
     ServingStatus,
+    StoreUnavailable,
 )
 
 EXIT_OK = 0
@@ -258,6 +263,37 @@ def main(
     secrets_source: Any = None,
     object_store: Any = None,
     controller_options: Mapping[str, Any] | None = None,
+) -> int:
+    """Every command answers one typed JSON result: a database that cannot be reached is BLOCKED
+    `store_unavailable` (exit 3), never a driver traceback."""
+    from sqlalchemy.exc import InterfaceError, OperationalError
+
+    try:
+        return _main(
+            argv,
+            env,
+            host=host,
+            lease_store=lease_store,
+            store=store,
+            secrets_source=secrets_source,
+            object_store=object_store,
+            controller_options=controller_options,
+        )
+    except (StoreUnavailable, OperationalError, InterfaceError):
+        _print({"status": "BLOCKED", "code": "store_unavailable"})
+        return EXIT_BLOCKED
+
+
+def _main(
+    argv: Sequence[str] | None,
+    env: Mapping[str, str] | None,
+    *,
+    host: Any,
+    lease_store: Any,
+    store: Any,
+    secrets_source: Any,
+    object_store: Any,
+    controller_options: Mapping[str, Any] | None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
