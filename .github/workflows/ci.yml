@@ -421,6 +421,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h011_p7.py
       - name: FTF-H011-P3 negative-test proof (dataset mapping routes and contract, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h011.py
+      - name: FTF-H012-P1 negative-test proof (shared source-ingestion contract + S3 connector -- resumable watermark rebuilds the exact bytes, pinned versions and exact ranges checked on the response (no If-Match, which the pinned SeaweedFS refuses on versioned buckets), drift / truncation / outage / boundary verdicts, store lease and fencing on SQLite, runner and routes with doubles, migration 0050 shape faults, 05 contract and app wiring; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p1.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -1928,6 +1930,30 @@ jobs:
         uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Install Python dependencies
         run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Start Postgres for the job-lease table (FTF-0804-P3c; same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf0804-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf0804 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf0804-postgres pg_isready -U sovra_migrate -d sovra_ftf0804 && break
+            sleep 2
+          done
+          docker exec ftf0804-postgres pg_isready -U sovra_migrate -d sovra_ftf0804
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0804" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Prove the byoc_kubernetes job lease in the real lease table (Postgres)
+        run: uv run python3 tests/integration/test_ftf_0804_p3c_job_leases.py
       - name: Install kind
         run: |
           curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
@@ -2233,6 +2259,60 @@ jobs:
           bao version
       - name: Prove the real DatasetSourceConnection evidence against the live database and live OpenBao
         run: uv run python3 tests/integration/test_ftf_0500_dataset_source_connection.py
+
+  dataset-source-ingestion-integration:
+    # FTF-H012-P1: S3 source ingestion on real services -- PostgreSQL 16 as the restricted
+    # sovra_app role (migration 0050 upgrade / downgrade to 0049_evaluation_case_artifacts / upgrade, one
+    # head, ENABLE+FORCE RLS, no DELETE, trigger-frozen rows, cross-tenant insert refused), the live
+    # SeaweedFS S3 API as both a versioned customer source bucket and the Factory's dataset storage,
+    # and a real OpenBao dev server holding each connection's endpoint/bucket/prefix and key pair,
+    # behind a real uvicorn server running the FTF-0500 connection routes, the ingestion routes and
+    # the FTF-H011 mapping routes: three JSONL shards ingested in 1-part steps with an independent
+    # byte/sha256 check, drift (a deleted pinned version) refused, a newer version never leaking in,
+    # a real TCP proxy cutting the source mid-body (blocked, then resumed to the exact bytes), every
+    # create refusal storing nothing, a declared private boundary refusing and then admitting the
+    # source, tenant/project/connection isolation, revocation and a content-sniff refusal --
+    # tests/integration/test_ftf_h012_p1_s3_ingestion.py. The test boots the compose `s3` service
+    # itself when nothing answers; OpenBao is the same pinned from-source build as
+    # dataset-source-connection-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-source-ingestion-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfh012p1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfh012p1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfh012p1
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove S3 source ingestion against PostgreSQL 16, SeaweedFS and OpenBao
+        run: uv run python3 tests/integration/test_ftf_h012_p1_s3_ingestion.py
 
   target-application-connection-integration:
     # FTF-04A01: real Postgres + real OpenBao TargetApplicationConnection
@@ -5601,6 +5681,7 @@ jobs:
       - model-version-schema-api-integration
       - api-load-test-integration
       - dataset-source-connection-integration
+      - dataset-source-ingestion-integration
       - argilla-identity-scope-integration
       - argilla-real-server-integration
       - argilla-review-export-integration

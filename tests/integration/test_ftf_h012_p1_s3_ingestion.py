@@ -278,7 +278,9 @@ def _run(migration_url: str, app_password: str) -> None:
     client.put_bucket_versioning(source_bucket, enabled=True)
     storage = dos.UploadStorageSettings(endpoint, credentials, factory_bucket)
     secret_config = OpenBaoConfig(address=BAO_ADDRESS, token=BAO_TOKEN)
-    loopback = (ipaddress.ip_network("127.0.0.0/8"),)
+    # Both loopbacks: on a CI runner `localhost` resolves to ::1 as well as 127.0.0.1, and FTF-H006
+    # requires every resolved address to be allowed.
+    loopback = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
     runtime_state: dict[str, IngestionRuntime] = {
         "runtime": IngestionRuntime(
             storage=storage,
@@ -526,6 +528,8 @@ def _run(migration_url: str, app_password: str) -> None:
             f"I1 create answers 201 capturing (got {status} {created})",
             status == 201 and created["status"] == "capturing",
         )
+        if status != 201:
+            return  # reported above; nothing later can run without the ingestion
         check(
             "I1 the snapshot pins exactly the three shards under the prefix",
             created["snapshot_object_count"] == 3
