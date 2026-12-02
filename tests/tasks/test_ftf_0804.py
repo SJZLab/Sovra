@@ -6482,8 +6482,8 @@ P3C_REVISION = "0051_byoc_job_leases"
 
 def section_y() -> None:
     t2 = _load_0803_p2()
-    up = t2.rendered("upgrade", f"0049_evaluation_case_artifacts:{P3C_REVISION}")
-    down = t2.rendered("downgrade", f"{P3C_REVISION}:0049_evaluation_case_artifacts")
+    up = t2.rendered("upgrade", f"0050_dataset_source_ingestions:{P3C_REVISION}")
+    down = t2.rendered("downgrade", f"{P3C_REVISION}:0050_dataset_source_ingestions")
     check(
         "Y1",
         f"upgrade renders exactly the reviewed statements ({len(up)})",
@@ -6497,7 +6497,7 @@ def section_y() -> None:
     check(
         "Y3",
         "the chain is 0049 -> the P3c revision",
-        f"'{P3C_REVISION}' WHERE alembic_version.version_num = '0049_evaluation_case_artifacts'"
+        f"'{P3C_REVISION}' WHERE alembic_version.version_num = '0050_dataset_source_ingestions'"
         in up[-1],
     )
     flat = " ".join(up)

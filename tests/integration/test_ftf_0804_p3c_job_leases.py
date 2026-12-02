@@ -109,7 +109,7 @@ def main() -> None:
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
     for args in (
         ["upgrade", "head"],
-        ["downgrade", "0049_evaluation_case_artifacts"],
+        ["downgrade", "0050_dataset_source_ingestions"],
         ["upgrade", "head"],
     ):
         done = p2._alembic(args, migration_url)
@@ -489,7 +489,7 @@ def main() -> None:
     )
 
     # A downgrade with a BYOC row present is refused; the table keeps the lease.
-    down = p2._alembic(["downgrade", "0049_evaluation_case_artifacts"], migration_url)
+    down = p2._alembic(["downgrade", "0050_dataset_source_ingestions"], migration_url)
     still = env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE provider = 'byoc_kubernetes'")[0][
         "n"
     ]

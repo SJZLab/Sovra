@@ -24,7 +24,7 @@ Downgrade restores the old shape. It fails (NOT NULL / CHECK violation) while an
 so it can never silently drop a lease.
 
 Revision ID: 0051_byoc_job_leases
-Revises: 0049_evaluation_case_artifacts
+Revises: 0050_dataset_source_ingestions
 Create Date: 2026-12-02
 """
 
@@ -35,7 +35,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0051_byoc_job_leases"
-down_revision = "0049_evaluation_case_artifacts"
+down_revision = "0050_dataset_source_ingestions"
 branch_labels = None
 depends_on = None
 
