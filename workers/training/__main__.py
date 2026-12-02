@@ -86,6 +86,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobRequest,
 )
 from workers.training.compute_estimation import (
+    BlockedEstimate,
     ComputeEstimate,
     EstimateRequest,
     ThroughputObservation,
@@ -220,6 +221,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     _byoc_scope(byoc_validate)
     byoc_validate.set_defaults(byoc_run=_byoc_validate)
+    byoc_estimate = byoc_ops.add_parser(
+        "estimate", help="FTF-0806's estimate for one experiment on the live GPU node pool"
+    )
+    _byoc_scope(byoc_estimate)
+    for flag in ("--experiment-id", "--cost-profile-id"):
+        byoc_estimate.add_argument(flag, required=True)
+    byoc_estimate.add_argument("--gpu-count", type=int, required=True)
+    byoc_estimate.add_argument("--declared-facts", default=None)
+    byoc_estimate.set_defaults(byoc_run=_byoc_estimate)
     submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
     _byoc_scope(submit)
     submit.add_argument("--service-account", required=True)
@@ -305,7 +315,9 @@ def _job_labels(items: Sequence[str]) -> dict[str, str]:
     return labels
 
 
-def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_submit(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     command = json.loads(args.command_json)
     if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
         raise ValueError("--command-json must be a JSON array of strings")
@@ -322,19 +334,52 @@ def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> 
     return asyncio.run(provider.provision(request))
 
 
-def _byoc_validate(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_validate(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.validate())
 
 
-def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_estimate(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
+    """The experiment's config, the project's budget policy and the dated cost profile are read
+    under the provider's own organization (row-level security), never another tenant's."""
+    model, count, throughput = _declared_facts(args.declared_facts)
+    stored = _stored_inputs_loader(environ)(
+        _canonical_uuid(args.organization_id),
+        project_id=_canonical_uuid(args.project_id),
+        experiment_id=_canonical_uuid(args.experiment_id),
+        cost_profile_id=_canonical_uuid(args.cost_profile_id),
+    )
+    request = EstimateRequest(
+        device_uuid="",
+        config=stored.config,
+        rate_profile=stored.rate_profile,
+        budget=stored.budget,
+        as_of=datetime.now(UTC),
+        model=model,
+        train_record_count=count,
+        throughput=throughput,
+    )
+    return asyncio.run(provider.estimate(args.gpu_count, request))
+
+
+def _byoc_status(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.get_status(args.lease_id))
 
 
-def _byoc_logs(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_logs(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.get_logs(args.lease_id, args.limit_bytes))
 
 
-def _byoc_cancel(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+def _byoc_cancel(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> object:
     return asyncio.run(provider.terminate(args.lease_id))
 
 
@@ -359,15 +404,15 @@ def _byoc_kubernetes(
             admission=admission,
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
         )
-        result = args.byoc_run(provider, args)
-    except ValueError as exc:
+        result = args.byoc_run(provider, args, environ)
+    except (ValueError, TypeError, OSError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     text = json.dumps(result.to_dict(), sort_keys=True)
     print(text)
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
-    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused)
+    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
     return EXIT_BLOCKED if failed else EXIT_SUPPORTED
 
 

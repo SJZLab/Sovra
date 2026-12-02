@@ -1555,8 +1555,8 @@ FAULTS: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "    cost_max = EstimatedMoney(min(_money(hourly * max_seconds / SECONDS_PER_HOUR), Decimal(job_limit_cap)), rate.currency)",
             ),
             (
-                "    hourly = rate.rate_amount\n",
-                "    hourly = rate.rate_amount\n    job_limit_cap = '1'\n",
+                "    hourly = rate.rate_amount * device.count\n",
+                "    hourly = rate.rate_amount * device.count\n    job_limit_cap = '1'\n",
             ),
         ],
     ),
