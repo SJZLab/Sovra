@@ -232,7 +232,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 // FTF-H029-P0 declared gaps (journeys.ts `locales: ["en"]`), pinned here so they cannot be
 // forgotten: the shell keeps them English and left-to-right whatever `lang` asks for.
 // None remain: dataset-upload became bilingual in FTF-0501-F1, dataset-issues in FTF-0516-F1.
-// The shell's English-only path stays covered by the journeyLocales unit checks below.
+// The shell's English-only rule is pinned below on a synthetic journey declared locales ["en"].
 const ENGLISH_ONLY = new Set<string>([]);
 
 // Render "/" and submit one journey's form the way a browser does: fill each input by its visible
