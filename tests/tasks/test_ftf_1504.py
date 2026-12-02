@@ -779,6 +779,136 @@ def test_role_and_refusal_units() -> None:
     )
 
 
+_INGEST = (
+    "/api/v1/organizations/{organization_id}/projects/{project_id}"
+    "/dataset-sources/{connection_id}/ingestions/{ingestion_id}"
+)
+_RESOLVE = (
+    "/api/v1/organizations/{organization_id}/projects/{project_id}"
+    "/target-connections/github-resolve-ref"
+)
+_SNAPSHOT = (
+    "/api/v1/organizations/{organization_id}/projects/{project_id}"
+    "/target-connections/{connection_id}/github-source-snapshot"
+)
+_GITHUB_DETAIL = (
+    "could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': DNS resolution failed "
+    "for 'github-api.invalid': [Errno -2] Name or service not known"
+)
+
+
+def test_server_error_rule() -> None:
+    """Certifier RETURN B1 (b, d): a 5xx own answer is a positive-control FAILURE unless it is
+    exactly an entry of the closed UNROUTABLE_UPSTREAM table; the table is closed and every
+    entry is asserted exactly; and the evidence invariant refuses a passed own 5xx."""
+    missing = _obs(404, b'{"detail":"not_found"}')
+    # The old seed: `watermark_json = {}` made every own ingestion read die with a bare 500.
+    old_seed = suite.Observed(500, (("content-type", "text/plain"),), b"Internal Server Error")
+
+    def control(
+        own: suite.Observed, template: str = _INGEST, role: str = "organization_admin"
+    ) -> suite.CellVerdict:
+        return suite.evaluate_positive_control(
+            method="GET" if template == _INGEST else "POST",
+            template=template,
+            slot="ingestion_id",
+            role=role,
+            send=lambda cls: own if cls == "own" else missing,
+            uniform_refusal_ok=role != "organization_admin",
+        )
+
+    check(
+        "FTF-1504-F-5XX-OLD-RULE",
+        "the old rule (own != missing only) passed the old seed's 500 -- the gap B1 names",
+        suite.positive_control_problems(old_seed, missing) == [],
+    )
+    check(
+        "FTF-1504-F-5XX-OWN",
+        "the old seed's own 500 on an ingestion route is now a RED positive control",
+        not control(old_seed).passed,
+    )
+    check(
+        "FTF-1504-F-5XX-OWN",
+        "an own 500 stays RED for a non-admin role too (no uniform-refusal pass)",
+        not control(old_seed, role="viewer").passed,
+    )
+    check("FTF-1504-5XX", "an own 200 passes", control(_obs(200, b'{"id":"x"}')).passed)
+    github = _obs(502, json.dumps({"detail": _GITHUB_DETAIL}).encode())
+    listed = control(github, _RESOLVE)
+    check(
+        "FTF-1504-5XX",
+        "a listed upstream's exact 502 + typed code passes and is classed as the exception",
+        listed.passed and listed.id_class == suite.UNROUTABLE_CLASS,
+    )
+    check(
+        "FTF-1504-F-5XX-STATUS",
+        "a listed route answering another 5xx (503) is RED",
+        not control(_obs(503, json.dumps({"detail": _GITHUB_DETAIL}).encode()), _RESOLVE).passed,
+    )
+    check(
+        "FTF-1504-F-5XX-CODE",
+        "a listed route answering 502 with another typed code is RED",
+        not control(_obs(502, b'{"detail":"upstream_error"}'), _RESOLVE).passed,
+    )
+    check(
+        "FTF-1504-F-5XX-UNLISTED",
+        "the same exact 502 on an unlisted route-verb is RED",
+        not control(github).passed,
+    )
+    check(
+        "FTF-1504-5XX-TABLE",
+        "the exception table is closed: exactly the two GitHub entries (resolve-ref 3, "
+        "source-snapshot 4)",
+        {k: (e.status, e.cells) for k, e in suite.UNROUTABLE_UPSTREAM.items()}
+        == {("POST", _RESOLVE): (502, 3), ("POST", _SNAPSHOT): (502, 4)},
+    )
+    check(
+        "FTF-1504-5XX-TABLE",
+        "every entry is a registered route-verb with a 5xx status and a reason",
+        all(
+            key in suite.ROUTE_REGISTRY and e.status >= 500 and e.reason
+            for key, e in suite.UNROUTABLE_UPSTREAM.items()
+        ),
+    )
+
+    def hits(n: int) -> list[suite.CellVerdict]:
+        return [suite.CellVerdict("POST", _RESOLVE, "s", suite.UNROUTABLE_CLASS, "r", 502, ())] * n
+
+    def table(n: int) -> bool:
+        return all(
+            v.passed for v in suite.unroutable_upstream_problems(hits(n), [("POST", _RESOLVE)])
+        )
+
+    check("FTF-1504-5XX-TABLE", "an entry hit by exactly its cell count passes", table(3))
+    check(
+        "FTF-1504-F-5XX-CAUSE-GONE", "an entry hit by 0 cells (cause removed) is RED", not table(0)
+    )
+    check(
+        "FTF-1504-F-5XX-COUNT",
+        "an entry hit by fewer or more cells is RED",
+        not (table(2) or table(4)),
+    )
+    recorded = suite.CellVerdict(
+        "GET", _INGEST, "ingestion_id", "own", "organization_admin", 500, ()
+    )
+    check(
+        "FTF-1504-F-5XX-EVIDENCE",
+        "the evidence invariant refuses an own cell recorded passed with an unlisted 5xx",
+        bool(suite.evidence_problems([recorded])),
+    )
+    check(
+        "FTF-1504-5XX-EVIDENCE",
+        "the evidence invariant accepts the matched exception and a 2xx own cell",
+        not suite.evidence_problems(hits(1) + [dataclasses.replace(recorded, status=200)]),
+    )
+    ingestion_kinds = {s.name: s.kind for s in suite.ROUTE_REGISTRY[("GET", _INGEST)].path_slots}
+    check(
+        "FTF-1504-INV",
+        "an ingestion's {connection_id} is the non-upload source-connection kind",
+        ingestion_kinds.get("connection_id") == "ingestion_source_connection",
+    )
+
+
 def main() -> None:
     live = test_registry_covers_live_surface()
     test_completeness_gate_is_able_to_fail(live)
@@ -789,6 +919,7 @@ def main() -> None:
     test_role_and_refusal_units()
     test_outbound_rule()
     test_gateway_resolution_rule()
+    test_server_error_rule()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
