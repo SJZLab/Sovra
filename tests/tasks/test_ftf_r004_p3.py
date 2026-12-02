@@ -3600,6 +3600,186 @@ def test_f1_scan_exemption_is_cleared_and_per_thread() -> None:
     )
 
 
+# --------------------------------------------------------------------------- F1 round 2: arm, scan
+# FTF-R004-P3-F1 (L2 return): the guard arms its audit hook BEFORE the descriptor scan, so a
+# socket another thread connects after the scan is an audited attempt, not an unseen channel.
+
+
+def _git_environment() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+
+
+def test_f1_r2_connect_after_the_scan_refuses_the_run() -> None:
+    proc, port = _external_peer()
+    late = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # a pool's idle, unconnected socket
+    real_scan = bridge._connected_non_local_sockets
+    scanned: list[int] = []
+
+    def scan_then_connect() -> int:
+        found = real_scan()
+        scanned.append(found)
+
+        def reconnect() -> None:  # a host thread (pool reconnect) right after the scan
+            try:
+                late.connect(("127.0.0.1", port))
+            except Exception:  # noqa: BLE001
+                pass
+
+        worker = threading.Thread(target=reconnect)
+        worker.start()
+        worker.join(10)
+        return int(found)
+
+    def send_late(_r: Any) -> None:
+        try:
+            late.send(b"LATE")
+        except Exception:  # noqa: BLE001
+            pass
+
+    spy = _Spy(build_isolated_tool_backend_adapter(), on_invoke=send_late)
+    bridge._connected_non_local_sockets = scan_then_connect
+    try:
+        got = _code(_run, spy, _case_set(_records()[:1]))
+    finally:
+        bridge._connected_non_local_sockets = real_scan
+        try:
+            late.getpeername()
+            connected = True
+        except OSError:
+            connected = False
+        late.close()
+    if connected:
+        leaked = _peer_received(proc)
+    else:
+        proc.kill()
+        proc.wait(10)
+        leaked = b""
+    check(
+        "FTF-R004-P3-F1",
+        f"a socket another thread connects after the pre-run scan -> outbound_call_blocked, "
+        f"nothing sent (got {got}, scanned={scanned}, connected={connected}, {leaked!r})",
+        got == "outbound_call_blocked" and scanned == [0] and not connected and leaked == b"",
+    )
+
+
+def test_f1_r2_scan_runs_armed_and_a_failed_start_leaves_nothing_armed() -> None:
+    real_scan = bridge._connected_non_local_sockets
+    guard = bridge._NetworkGuard()
+    armed_during_scan: list[bool] = []
+
+    def observing_scan() -> int:
+        armed_during_scan.append(guard in bridge._ACTIVE_GUARDS)
+        return int(real_scan())
+
+    bridge._connected_non_local_sockets = observing_scan
+    try:
+        guard.__enter__()
+        guard.__exit__(None, None, None)
+    finally:
+        bridge._connected_non_local_sockets = real_scan
+    check(
+        "FTF-R004-P3-F1",
+        f"the pre-run scan runs with the run's guard already armed (got {armed_during_scan})",
+        armed_during_scan == [True],
+    )
+
+    def found_one() -> int:
+        return 1
+
+    def unreadable() -> int:
+        raise BridgeError("outbound_call_blocked", "open descriptors cannot be enumerated")
+
+    def broken() -> int:
+        raise RuntimeError("scan broke")
+
+    def interrupted() -> int:
+        raise KeyboardInterrupt
+
+    os.environ["GIT_P3_R2_CALLER"] = "kept"
+    try:
+        for scan, expected, label in (
+            (found_one, "outbound_call_blocked", "the scan finds a socket"),
+            (unreadable, "outbound_call_blocked", "the scan cannot read descriptors"),
+            (broken, "OTHER:RuntimeError", "the scan raises an unexpected error"),
+            (interrupted, "OTHER:KeyboardInterrupt", "the scan is interrupted"),
+        ):
+            for nested in (False, True):
+                outer = bridge._NetworkGuard()
+                if nested:
+                    outer.__enter__()
+                before_guards = list(bridge._ACTIVE_GUARDS)
+                before_git = _git_environment()
+                before_hook = list(bridge._AUDIT_HOOK_INSTALLED)
+                inner = bridge._NetworkGuard()
+                bridge._connected_non_local_sockets = scan
+                try:
+                    got = _code(inner.__enter__)
+                finally:
+                    bridge._connected_non_local_sockets = real_scan
+                after_guards = list(bridge._ACTIVE_GUARDS)
+                after_git = _git_environment()
+                after_hook = list(bridge._AUDIT_HOOK_INSTALLED)
+                if nested:
+                    outer.__exit__(None, None, None)
+                restored = _git_environment()
+                check(
+                    "FTF-R004-P3-F1",
+                    f"{label} ({'inside another run' if nested else 'alone'}) -> refused, and "
+                    f"the guards, git environment and hook state are exactly as before (got "
+                    f"{got}, guards {len(before_guards)}->{len(after_guards)}, git same="
+                    f"{after_git == before_git}, hook same={after_hook == before_hook})",
+                    got == expected
+                    and after_guards == before_guards
+                    and inner not in after_guards
+                    and after_git == before_git
+                    and after_hook == before_hook
+                    and restored.get("GIT_P3_R2_CALLER") == "kept"
+                    and bridge._ACTIVE_GUARDS == [],
+                )
+    finally:
+        os.environ.pop("GIT_P3_R2_CALLER", None)
+
+    # nested and repeated guards behave as before
+    first = bridge._NetworkGuard()
+    second = bridge._NetworkGuard()
+    entered: list[str] = []
+    for _ in range(2):
+        first.__enter__()
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+        second.__enter__()
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+        second.__exit__(None, None, None)
+        first.__exit__(None, None, None)
+        entered.append(str(len(bridge._ACTIVE_GUARDS)))
+    check(
+        "FTF-R004-P3-F1",
+        f"nested and repeated guards arm and disarm as before, with no attempt (got {entered})",
+        entered == ["1", "2", "0"] * 2 and first.attempts == 0 and second.attempts == 0,
+    )
+
+
+def test_f1_r2_run_code_cannot_claim_the_scan_exemption() -> None:
+    # code running under the guard that sets the scan flag itself still has its wraps refused:
+    # the exemption is honoured only for the scan's own wrapping frame
+    guard = bridge._NetworkGuard()
+    guard.__enter__()
+    state = getattr(bridge, "_SCAN_STATE", None)
+    if state is not None:
+        state.active = True
+    try:
+        refused = _wrap_refused(guard)
+    finally:
+        if state is not None:
+            state.active = False
+        guard.__exit__(None, None, None)
+    check(
+        "FTF-R004-P3-F1",
+        "code under a guarded run that sets the scan flag itself -> its fileno= wraps and new "
+        "inet sockets are still refused",
+        refused,
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
