@@ -96,6 +96,7 @@ flowchart LR
   api -->|F02| idp[Organization identity provider]
   api -->|F03| pg[(Factory Postgres)]
   api -->|F10| openbao[OpenBao secret manager]
+  evalw[Evaluation worker] -->|F30| openbao
   api -->|F12| components[MLflow and Argilla health endpoints]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
@@ -123,6 +124,7 @@ flowchart LR
 flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
   evalw[Evaluation worker] -->|F09| gateway
+  evalw -->|F29| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
   api -->|F15| objstore[(Private object storage)]
@@ -316,6 +318,8 @@ flows:
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+  F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
+  F30: {category: control, from: evalw, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "The model route connection secret reference resolved before the run"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
   - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
@@ -364,7 +368,7 @@ entry_points:
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
-  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
+  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
@@ -425,6 +429,7 @@ call_sites:
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_engine], route: database, surface: null, flow: F19, wiring: live}
+  - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
