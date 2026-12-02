@@ -1256,7 +1256,7 @@ def _storage_resolution(run: _Run, pod_name: str) -> None:
     addresses: list[str] = []
     named = False
     for raw in result.stdout.splitlines():
-        line = raw.strip()  # an indented answer line is still an answer line
+        line = raw.lstrip()  # an indented answer line is still an answer line
         if line.startswith("Name:"):
             named = True
             continue
