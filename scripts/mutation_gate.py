@@ -43,7 +43,10 @@ own fault injection uses -- stays byte-identical):
                           keyword from a returned constructor call
   M9 normalization bypass `a == b` -> `a.strip().lower() == b`, and
                           `a in S` -> `a.strip().lower() in S` (Name/Attribute
-                          operand), modelling a case/whitespace-tolerant match
+                          operand), modelling a case/whitespace-tolerant match;
+                          not generated for a module constant bound once to an
+                          already-normalized string literal (equivalent by
+                          construction, see normalized_constants)
   M10 normalizer swap     `.strip()` -> `.lstrip()` / `.rstrip()`, `.lstrip()` /
                           `.rstrip()` -> `.strip()`, `.casefold()` -> `.lower()`;
                           also bare `str.strip` / `str.casefold` references
@@ -64,6 +67,15 @@ evidence for it, so narrowing can only turn a KILLED into a SURVIVED, never the 
 gate gets stricter, and a pull request that touches many modules no longer runs every suite
 against every mutant (2026-12-02: 758 mutants x 16 suites could not finish in the job's 90
 minutes). `--all-tests-per-mutant` restores the old behaviour.
+
+`--also-test` names an unchanged proof (CI passes every tests/tasks and tests/reference file the
+pull request did not change but which references a changed module). It judges only the mutants
+of the modules its file references, with no fallback and only after the --test commands left
+the mutant green, and it is dropped with a notice when it is
+not green on the unmutated tree: it is not this change's proof, and a red test would "kill"
+every mutant. Before this, only the tests a pull request changed counted, so a line already
+proven by a merged task test had to be proven a second time (2026-12-02: four pull requests each
+lost a CI round to that).
 
 Exit: 0 = no unallowlisted survivor; 1 = survivor(s), or the tests are
 already red on the unmutated tree; 2 = usage/configuration error (including
@@ -468,10 +480,65 @@ def _func_lines(fn: _Scope) -> range:
     return range(first, (fn.end_lineno or fn.lineno) + 1)
 
 
+def normalized_constants(tree: ast.Module) -> frozenset[str]:
+    """Module-level names bound exactly once, to a string literal that is already normalized.
+
+    For such a name N, `N.strip().lower()` is the same string as `N`, so the M9 mutant on that
+    operand cannot change behaviour: it is equivalent by construction and is not generated. The
+    rule is deliberately narrow. The name must have one binding in the whole module (no second
+    assignment, parameter, loop target, import, `global` or `nonlocal` of the same name anywhere)
+    and that binding must be a plain top-level assignment of a `str` literal S with
+    `S.strip().lower() == S`. An imported constant, an attribute, a local or a rebound name
+    still gets the mutant.
+    """
+    bindings: dict[str, int] = {}
+
+    def bind(name: str | None) -> None:
+        if name:
+            bindings[name] = bindings.get(name, 0) + 1
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            bind(node.id)
+        elif isinstance(node, ast.arg):
+            bind(node.arg)
+        elif isinstance(node, ast.alias):
+            bind((node.asname or node.name).split(".")[0])
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bind(node.name)
+        elif isinstance(node, ast.ExceptHandler):
+            bind(node.name)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            for name in node.names:
+                bind(name)
+        elif isinstance(node, ast.MatchAs | ast.MatchStar):
+            bind(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            bind(node.rest)
+    found: set[str] = set()
+    for stmt in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.strip().lower() == value.value
+            and bindings.get(target.id) == 1
+        ):
+            found.add(target.id)
+    return frozenset(found)
+
+
 def generate_mutants(
     rel: str, source: bytes, lines: set[int] | None, operators: tuple[str, ...] = OPERATORS
 ) -> list[Mutant]:
     tree = ast.parse(source, filename=rel)
+    normalized = normalized_constants(tree)
     baseline_dump = ast.dump(tree)
     starts = _line_starts(source)
     col = _Collector(tree)
@@ -593,6 +660,8 @@ def generate_mutants(
                     operand, peer = operands[j], operands[k]
                     if not isinstance(operand, ast.Name | ast.Attribute):
                         continue
+                    if isinstance(operand, ast.Name) and operand.id in normalized:
+                        continue  # equivalent by construction, see normalized_constants
                     if isinstance(peer, ast.Constant) and not isinstance(peer.value, str):
                         continue
                     wrapped = ast.Call(
@@ -890,6 +959,15 @@ def tests_for(
     return sorted(chosen, key=lambda cmd: seconds.get(cmd, 0.0))
 
 
+def also_tests_for(rel: str, also: list[str], texts: dict[str, str | None]) -> list[str]:
+    """The --also-test commands that judge a mutant of `rel`: only those whose file names it.
+
+    Unlike --test there is no fallback: an unchanged proof that never references the module is
+    not evidence for it, so it never runs against that module's mutants.
+    """
+    return [cmd for cmd in also if references_module(texts.get(cmd) or "", rel)]
+
+
 def _sample(mutants: list[Mutant], cap: int) -> list[Mutant]:
     if cap <= 0 or len(mutants) <= cap:
         return mutants
@@ -917,6 +995,15 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         metavar="CMD",
         help="test command (shell); repeatable; non-zero exit = mutant killed",
+    )
+    ap.add_argument(
+        "--also-test",
+        action="append",
+        default=[],
+        metavar="CMD",
+        help="an unchanged proof (shell command naming its test file); repeatable. It judges "
+        "only the mutants of modules its file references, and is dropped with a notice when it "
+        "references no mutated module or is not green on the unmutated tree",
     )
     ap.add_argument(
         "--files",
@@ -1024,6 +1111,30 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 )
                 _write_json(args, root, targets, baseline, mutants, generated, t_start)
                 return 1
+        also_texts: dict[str, str | None] = {}
+        seconds_also: dict[str, float] = {}
+        for cmd in dict.fromkeys(c for c in args.also_test if c not in args.test):
+            test_file = test_file_of(cmd)
+            test_path = root / test_file if test_file else None
+            text = (
+                test_path.read_text(encoding="utf-8", errors="replace")
+                if test_path is not None and test_path.is_file()
+                else None
+            )
+            if text is None or not any(references_module(text, rel) for rel in targets):
+                print(f"also-test  DROPPED (references no mutated module)  {cmd}")
+                continue
+            verdict, secs, _ = run_command(cmd, root, env, args.timeout)
+            baseline.append(
+                {"test": cmd, "verdict": verdict, "duration_s": round(secs, 2), "also": True}
+            )
+            seconds_also[cmd] = secs
+            if verdict != "PASS":
+                # Not this change's proof: its own CI step judges it. It cannot judge mutants.
+                print(f"also-test  DROPPED (baseline {verdict}) {secs:6.1f}s  {cmd}")
+                continue
+            print(f"also-test  {verdict:<7} {secs:6.1f}s  {cmd}")
+            also_texts[cmd] = text
         texts: dict[str, str | None] = {}
         for cmd in args.test:
             test_file = None if args.all_tests_per_mutant else test_file_of(cmd)
@@ -1033,10 +1144,20 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 if test_path is not None and test_path.is_file()
                 else None
             )
-        seconds = {str(b["test"]): float(b["duration_s"]) for b in baseline}
-        per_file = {rel: tests_for(rel, list(args.test), texts, seconds) for rel in targets}
+        seconds = {str(b["test"]): float(str(b["duration_s"])) for b in baseline}
+        seconds.update(seconds_also)
+        per_file = {
+            # The change's own tests first: an also-test only runs for a mutant they leave green,
+            # so a module many old proofs reference costs no more than before when it is killed.
+            rel: tests_for(rel, list(args.test), texts, seconds)
+            + sorted(
+                also_tests_for(rel, list(also_texts), also_texts),
+                key=lambda cmd: seconds.get(cmd, 0.0),
+            )
+            for rel in targets
+        }
         for rel, chosen in per_file.items():
-            print(f"tests      {len(chosen)}/{len(args.test)} for {rel}")
+            print(f"tests      {len(chosen)}/{len(args.test) + len(also_texts)} for {rel}")
         for i, m in enumerate(mutants, 1):
             path = root / m.file
             original = originals[m.file]

@@ -65,6 +65,7 @@ import atexit
 import hashlib
 import ipaddress
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -84,6 +85,10 @@ from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 import app.datasets.database_api_trace_source_contract_and_fail_closed_validation as source_module  # noqa: E402
 
 FAILURES: list[str] = []
+# `scripts/mutation_gate.py` edits the real module in place and re-runs this file once per
+# mutant; the on-disk `test_disabling_*` faults would race that and only repeat its work, so
+# they step aside there (the FTF-0616-F1 / FTF-0617 precedent).
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 
 
 def check(criterion_id: str, description: str, condition: bool) -> None:
@@ -1304,9 +1309,42 @@ def test_rest_connector_reports_truncated_when_the_cap_exactly_fills_a_page() ->
     )
 
 
+_RAW_TRANSPORTS = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_trace_source_routes_through_the_private_boundary() -> None:
+    """FTF-H027-P4c-B requalification (the check names the routed transport)."""
+    import ast
+
+    tree = ast.parse(
+        (
+            ROOT
+            / "apps/api/app/datasets"
+            / "database_api_trace_source_contract_and_fail_closed_validation.py"
+        ).read_text(encoding="utf-8")
+    )
+    calls: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls[node.name] = {
+                sub.func.id if isinstance(sub.func, ast.Name) else getattr(sub.func, "attr", "")
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            }
+    check(
+        "FTF-H027-P4c-B",
+        "the Postgres trace source pins its connection through postgres_source_pin before connect",
+        "postgres_source_pin" in calls.get("validate_and_preview_postgres_source", set())
+        and not calls.get("validate_and_preview_postgres_source", set())
+        & {"guarded_fetch", "guarded_stream_fetch", "urlopen"},
+    )
+
+
 def main() -> int:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
+            if UNDER_MUTATION_GATE and name.startswith("test_disabling_"):
+                continue
             fn()
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed:")

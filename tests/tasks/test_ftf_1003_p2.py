@@ -751,10 +751,19 @@ def binding_suite() -> None:
 # -- the controller ----------------------------------------------------------------------------
 
 
+_ISSUED_PORTS: set[int] = set()
+
+
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """A free port never handed out before in this run: records left live by earlier cases keep
+    their endpoints, so a port the kernel reissues would collide (`endpoint_in_use`)."""
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in _ISSUED_PORTS:
+            _ISSUED_PORTS.add(port)
+            return port
 
 
 class MemoryStore:
@@ -774,13 +783,19 @@ class MemoryStore:
         self.inner = binding.SqlServingStore(factory, ORG, request_id="req-c")
         self.approve_error: str | None = None
         self.create_error: str | None = None
+        # the database becoming unreachable, per call kind
+        self.unreachable: set[str] = set()
 
     def approve(self, project_id: uuid.UUID, version_id: uuid.UUID) -> vc.ApprovedVersion:
+        if "approve" in self.unreachable:
+            raise vc.StoreUnavailable
         if self.approve_error:
             raise store.ServingDeploymentError(self.approve_error)
         return self.inner.approve(project_id, version_id)
 
     def create(self, **kw: Any) -> vc.DeploymentRow:
+        if "create" in self.unreachable:
+            raise vc.StoreUnavailable
         if self.create_error:
             raise store.ServingDeploymentError(self.create_error)
         return self.inner.create(**kw)
@@ -789,6 +804,8 @@ class MemoryStore:
         return self.inner.get(project_id, deployment_id)
 
     def transition(self, *a: Any, **kw: Any) -> vc.DeploymentRow:
+        if "transition" in self.unreachable:
+            raise vc.StoreUnavailable
         return self.inner.transition(*a, **kw)
 
 
@@ -923,6 +940,22 @@ def get_status(url: str) -> int:
     return vc._http("GET", url)[0]
 
 
+def eventually(probe: Any, timeout: float = 5.0) -> bool:
+    """True once `probe()` is truthy, polled for at most `timeout` seconds.
+
+    For waits that are genuinely about startup. Readiness itself is asserted at the sampled
+    instant: since FTF-1003-P2-F1 the controller stays ready for one whole probe round
+    (`readiness_window_s`), so a healthy engine never lapses between probes.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if probe():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def controller_suite() -> None:
     fx = p1.Fixture()
     try:
@@ -933,6 +966,11 @@ def controller_suite() -> None:
             stop_paths(fx, gate, factory)
             review_fixes(fx, gate, factory)
             boundary_pins(fx, gate, factory)
+            group_termination(fx, gate, factory)
+            unverified_termination(fx, gate, factory)
+            store_loss_and_run_file(fx, gate, factory)
+            review_round_one(fx, gate, factory)
+            readiness_window(fx, gate, factory)
     finally:
         fx.close()
 
@@ -1033,8 +1071,16 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     )
     del requests
     base_url = f"http://127.0.0.1:{case.health_port}"
+
+    # Readiness is fresh for one whole probe round after the last good probe (readiness_window_s:
+    # 0.05 s + 40 s here), so every read below is an assertion at the sampled instant -- the
+    # P2-F1 window fix, not a wait, is what keeps a healthy engine ready on a loaded runner
+    # (readiness_window: ready on every read while each probe takes 3 x the interval).
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
-    check("happy: /health/ready 200", get_status(f"{base_url}/health/ready") == 200)
+    check(
+        "happy: /health/ready 200",
+        get_status(f"{base_url}/health/ready") == 200,
+    )
     check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
     for path in ("/HEALTH/LIVE", "/health/ready/", "/health/live ", "/Health/Ready"):
         check(
@@ -1080,13 +1126,7 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and row.model_version_id
         and row.deployment_key,
     )
-    # readiness is fresh for two probe intervals (0.1 s here): on a loaded runner one cycle can run
-    # longer, so wait (bounded) for a fresh ready answer -- staleness is reported, never hidden
-    for _ in range(50):
-        health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
-        if isinstance(health, vc.ServingHealth) and health.ready_status == 200:
-            break
-        time.sleep(0.05)
+    health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: observe_health",
         isinstance(health, vc.ServingHealth)
@@ -1349,6 +1389,13 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
     refused(
         "empty secret", Case(fx, gate, factory, secret=Secret("")), "BLOCKED", "secret_unavailable"
     )
+    for blank in (" ", "\t\n  "):
+        refused(
+            f"whitespace-only secret {blank!r}",
+            Case(fx, gate, factory, secret=Secret(blank)),
+            "BLOCKED",
+            "secret_unavailable",
+        )
     for label, secret in (("backend failure", Secret(RuntimeError("down"))), ("empty", Secret(""))):
         outcome = Case(fx, gate, factory, secret=secret).start()
         check(
@@ -1885,18 +1932,19 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
         and case.result.deployment.state == "failed"
         and case.result.deployment.failure_code == "lease_release_failed",
     )
-    # (5) readiness is fresh: only within two probe intervals of the last full probe
+    # (5) readiness is fresh only within one probe round of the last full probe
+    #     (readiness_window_s: 0.05 + 40 = 40.05 s here)
     case = Case(fx, gate, factory)
     now = [100.0]
     case.controller._clock = lambda: now[0]
     alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         case.controller._supervision = vc._Supervision(
-            row, alive, 0, t803.LEASE_A, last_ready_at=99.9, ready=True, ever_ready=True
+            row, alive, 0, t803.LEASE_A, last_ready_at=60.0, ready=True, ever_ready=True
         )
-        check("fresh within two intervals", case.controller.health() == (True, True))
-        case.controller._supervision.last_ready_at = 99.89
-        check("stale beyond two intervals", case.controller.health() == (True, False))
+        check("fresh within one probe round", case.controller.health() == (True, True))
+        case.controller._supervision.last_ready_at = 59.9
+        check("stale beyond one probe round", case.controller.health() == (True, False))
         case.controller._supervision.last_ready_at = 100.0
         case.controller._supervision.ready = False
         check("not ready when the latest probe failed", case.controller.health() == (True, False))
@@ -1912,6 +1960,561 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
 
 
 # -- probe, settings, helpers ------------------------------------------------------------------
+
+
+def running(pid: int) -> bool:
+    return vc.process_start_time(pid) is not None
+
+
+def reap(pids: list[int]) -> None:
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 (1): the engine's whole process group -- not just its leader -- is verified gone
+    before the lease is released (vLLM's EngineCore is a child in that group and holds the GPU)."""
+    # repro A: the leader exits on its own, a same-group worker keeps running
+    case = Case(fx, gate, factory, mode="orphan_exit", startup=5.0)
+    thread = case.start_async("group-leader-exits")
+    thread.join(30)
+    result = case.result
+    workers = case.record(result.deployment.id).get("workers", []) if result.deployment else []
+    time.sleep(0.2)
+    alive = [w for w in workers if running(w)]
+    check(
+        f"leader exits, worker runs: FAILED engine_exited only after the worker is gone ({result.status} {result.code} workers={workers} alive={alive})",
+        result.status == "FAILED"
+        and result.code == "engine_exited"
+        and result.deployment.state == "terminated"
+        and workers
+        and not alive,
+    )
+    check(
+        "... and only then the lease is released",
+        [c[0] for c in case.leases.calls] == ["acquire", "release"],
+    )
+    reap(alive)
+    # repro B: a clean stop; the leader exits on TERM, a same-group worker ignores it
+    case = Case(fx, gate, factory, mode="worker_ignores_term", grace=0.3)
+    thread = case.start_async("group-worker-ignores-term")
+    ready = case.wait_event("ready")
+    check(f"worker ignores TERM: ready ({case.events} {case.result})", ready)
+    if not case.events:
+        case.controller.request_stop()
+        thread.join(30)
+        return
+    row = case.store.get(PROJECT, uuid.UUID(case.events[0]["deployment"]["id"]))
+    workers = case.record(row.id).get("workers", [])
+    case.controller.request_stop()
+    thread.join(30)
+    time.sleep(0.2)
+    alive = [w for w in workers if running(w)]
+    check(
+        f"stop, a worker ignoring TERM: the group is KILLed, then TERMINATED ({case.result.status} workers={workers} alive={alive})",
+        case.result.status == "TERMINATED" and workers and not alive,
+    )
+    check(
+        "... and the lease released after it",
+        [c[0] for c in case.leases.calls] == ["acquire", "release"],
+    )
+    reap(alive)
+    # the orphan path (`stop` with the controller gone): the leader already exited, its worker runs
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="orphan-group",
+        )
+    )
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time\n"
+            "w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "print(w.pid, flush=True)\n"
+            "time.sleep(0.5)\n",
+        ],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    leader_start = vc.process_start_time(leader.pid)
+    assert leader.stdout is not None
+    worker = int(leader.stdout.readline())
+    leader.wait(10)
+    run_file = case.run_dir / f"{row.id}.json"
+    run_file.write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": leader.pid,
+                "engine_start_time": leader_start,
+            }
+        )
+    )
+    check("orphan group: the worker outlived its leader", running(worker))
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    time.sleep(0.2)
+    check(
+        f"orphan group: stop ends the worker, then FAILED controller_lost, lease released ({result.status} {result.code})",
+        result.status == "FAILED"
+        and result.code == "controller_lost"
+        and not running(worker)
+        and [c[0] for c in case.leases.calls] == ["release"],
+    )
+    reap([worker])
+    # a reused pid as it really happens: the recorded engine started BEFORE the process that now
+    # holds its pid (and leads its own group) -- that group is not the engine's, never signalled
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="reused-older",
+        )
+    )
+    newcomer = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    older = (vc.process_start_time(newcomer.pid) or 1) - 1
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": newcomer.pid,
+                "engine_start_time": older,
+            }
+        )
+    )
+    check(
+        "a pid reused by a newer group leader: no member of the engine's group",
+        vc.group_members(newcomer.pid, older) == [],
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    check(
+        f"... stop never signals it ({result.status} {result.code} alive={newcomer.poll() is None})",
+        newcomer.poll() is None and result.code == "controller_lost",
+    )
+    newcomer.kill()
+    newcomer.wait()
+
+
+THREADED_LEADER = """
+import ctypes, signal, sys, threading, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+threading.Thread(target=time.sleep, args=(120,)).start()
+print("ready", flush=True)
+time.sleep(0.3)
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+class ShapedProbe:
+    """The controller's real probe, shaped: `slow` adds a delay, `fail` answers not ready, `hang`
+    blocks until released."""
+
+    def __init__(self, real: Any, delay: float) -> None:
+        self.real, self.delay, self.mode = real, delay, "slow"
+        self.release = threading.Event()
+
+    def probe(self, *args: Any, **kwargs: Any) -> Any:
+        if self.mode == "fail":
+            return vc.ProbeResult(False, "engine_health_unavailable")
+        if self.mode == "hang":
+            self.release.wait(30)
+        time.sleep(self.delay)
+        return self.real.probe(*args, **kwargs)
+
+
+def readiness_window(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 (Control plane): readiness stays fresh for one whole probe round -- the interval plus
+    the probe's own bound (`readiness_window_s`) -- so a healthy engine whose probe takes longer
+    than the interval never flaps, and a probe that stops succeeding ends readiness within it."""
+    from unittest import mock
+
+    interval = 0.05
+    check(
+        "the window is one probe round: the interval plus 4 requests x the request bound",
+        vc.readiness_window_s(interval) == interval + 4 * vc._PROBE_TIMEOUT_S
+        and vc.readiness_window_s(5.0) == 45.0,
+    )
+    case = Case(fx, gate, factory)
+    shaped = ShapedProbe(case.controller._probe, 3 * interval)
+    case.controller._probe = shaped
+    thread = case.start_async("readiness-slow-probe")
+    check("slow healthy probe: ready", case.wait_event("ready"))
+    lapses, reads = 0, 0
+    end = time.monotonic() + 1.5
+    while time.monotonic() < end:
+        reads += 1
+        lapses += not case.controller.health()[1]
+        time.sleep(0.01)
+    check(
+        f"a healthy engine whose probe takes 3 x the interval stays ready throughout ({lapses} lapses in {reads} reads)",
+        lapses == 0 and reads > 50,
+    )
+    shaped.mode = "fail"
+    began = time.monotonic()
+    while case.controller.health()[1] and time.monotonic() - began < 5:
+        time.sleep(0.01)
+    took = time.monotonic() - began
+    check(
+        f"probes that stop succeeding: not ready within one round ({took:.2f}s)",
+        not case.controller.health()[1] and took < 1.0,
+    )
+    case.controller.request_stop()
+    thread.join(30)
+    # a probe that hangs: readiness ends within the stated window (bound patched small to test it)
+    with mock.patch.object(vc, "_PROBE_TIMEOUT_S", 0.1):
+        window = vc.readiness_window_s(interval)
+        case = Case(fx, gate, factory)
+        shaped = ShapedProbe(case.controller._probe, 0.0)
+        case.controller._probe = shaped
+        thread = case.start_async("readiness-hung-probe")
+        check("hung probe: ready first", case.wait_event("ready"))
+        shaped.mode = "hang"
+        began = time.monotonic()
+        while case.controller.health()[1] and time.monotonic() - began < 5:
+            time.sleep(0.01)
+        took = time.monotonic() - began
+        check(
+            f"a hung probe: not ready within the window ({took:.2f}s, window {window:.2f}s)",
+            not case.controller.health()[1] and took <= window + 0.3,
+        )
+        shaped.release.set()
+        case.controller.request_stop()
+        thread.join(30)
+
+
+def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 review: a leader whose main thread exited while another thread runs is still a member;
+    an engine whose identity cannot be read at launch has its whole GROUP killed and verified
+    before the lease goes; the real binding turns an unreachable database into StoreUnavailable."""
+    from unittest import mock
+
+    # (3) zombie-looking leader, live thread, SIGTERM ignored: needs the group's KILL
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="threaded-leader",
+        )
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", THREADED_LEADER],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert leader.stdout is not None
+    leader.stdout.readline()
+    started = vc.process_start_time(leader.pid)
+    for _ in range(100):
+        if vc.process_start_time(leader.pid) is None:
+            break
+        time.sleep(0.02)
+    check(
+        "threaded leader: its own stat reads as a zombie, yet it runs",
+        vc.process_start_time(leader.pid) is None and leader.poll() is None,
+    )
+    check(
+        "threaded leader: still a member of the engine's group",
+        vc.group_members(leader.pid, started) == [leader.pid],
+    )
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": leader.pid,
+                "engine_start_time": started,
+            }
+        )
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    try:
+        leader.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+    check(
+        f"threaded leader: stop KILLs it before releasing ({result.status} {result.code} rc={leader.returncode})",
+        leader.returncode is not None
+        and result.code == "controller_lost"
+        and [c[0] for c in case.leases.calls] == ["release"],
+    )
+    if leader.returncode is None:
+        leader.kill()
+        leader.wait()
+    # (4) the engine's identity cannot be read at launch: its whole group is KILLed and verified
+    seen: list[int] = []
+    real = vc.process_start_time
+
+    def unreadable(pid: int) -> int | None:
+        if pid != os.getpid() and not seen:
+            seen.append(pid)
+            time.sleep(0.5)  # the engine has forked its worker meanwhile
+            return None
+        return real(pid)
+
+    case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
+    with mock.patch.object(vc, "process_start_time", unreadable):
+        result = case.start(key="identity-unreadable")
+    left = vc.group_members(seen[0], None) if seen else [-1]
+    check(
+        f"identity unreadable at launch: the whole group is gone before the lease is released ({result.status} {result.code} left={left})",
+        (result.status, result.code) == ("FAILED", "engine_exited")
+        and left == []
+        and [c[0] for c in case.leases.calls] == ["acquire", "release"],
+    )
+    # ... and a group that does not empty after the KILL keeps the lease: FAILED
+    # termination_unverified, the record failed, nothing released
+    seen.clear()
+    calls: list[str] = []
+    case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
+    original_terminate = case.provider.terminate_now
+
+    def terminate(lease_id: str) -> Any:
+        calls.append("terminate")
+        return original_terminate(lease_id)
+
+    def stuck(pgid: int, start: int | None) -> list[int]:
+        calls.append("members")
+        return [pgid]
+
+    case.provider.terminate_now = terminate  # type: ignore[method-assign]
+    with (
+        mock.patch.object(vc, "process_start_time", unreadable),
+        mock.patch.object(vc, "group_members", stuck),
+    ):
+        result = case.start(key="identity-unreadable-stuck")
+    check(
+        f"identity unreadable, group not emptied: FAILED termination_unverified, record failed, lease KEPT ({result.status} {result.code} {getattr(result.deployment, 'state', None)} {[c[0] for c in case.leases.calls]})",
+        (result.status, result.code) == ("FAILED", "termination_unverified")
+        and result.deployment.state == "failed"
+        and result.deployment.failure_code == "termination_unverified"
+        and [c[0] for c in case.leases.calls] == ["acquire"]
+        and "terminate" not in calls
+        and calls.count("members") > 1,
+    )
+    if seen:
+        reap([seen[0]])
+        for pid in vc.group_members(seen[0], None):
+            reap([pid])
+    # (2) the real binding: an unreachable database is StoreUnavailable on every call
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker as maker
+
+    unreachable = binding.SqlServingStore(
+        maker(bind=create_engine(f"postgresql+psycopg://x:y@127.0.0.1:{free_port()}/z")),
+        ORG,
+        request_id="req-down",
+    )
+    for name, call in (
+        (
+            "create",
+            lambda: unreachable.create(
+                **fields(
+                    serving_config_sha256=CONFIG_SHA,
+                    weights_digest=gate.version.weights_digest,
+                    endpoint="127.0.0.1:1",
+                    health_endpoint="127.0.0.1:2",
+                    provider_ref=t803.LEASE_A,
+                    deployment_key="unreachable",
+                )
+            ),
+        ),
+        ("get", lambda: unreachable.get(PROJECT, uuid.uuid4())),
+        (
+            "transition",
+            lambda: unreachable.transition(
+                PROJECT, uuid.uuid4(), observed="starting", state="ready"
+            ),
+        ),
+    ):
+        try:
+            call()
+            raised = "nothing"
+        except vc.StoreUnavailable:
+            raised = "StoreUnavailable"
+        except Exception as exc:  # noqa: BLE001 -- the check names what was raised
+            raised = type(exc).__name__
+        check(
+            f"real binding, database unreachable: {name} -> StoreUnavailable ({raised})",
+            raised == "StoreUnavailable",
+        )
+
+
+def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 A1/A3: a database that cannot be reached, before and during supervision; run files
+    whose pids or start times are not plain integers."""
+    for kind, label in (("approve", "before anything"), ("create", "after the lease")):
+        case = Case(fx, gate, factory)
+        case.store.unreachable = {kind}
+        result = case.start(key=f"store-lost-{kind}")
+        released = [c[0] for c in case.leases.calls]
+        check(
+            f"database unreachable {label}: BLOCKED store_unavailable, nothing launched, no lease left ({result.to_dict()} {released})",
+            (result.status, result.code) == ("BLOCKED", "store_unavailable")
+            and result.blocked_external
+            and released in ([], ["acquire", "release"])
+            and (released == []) == (kind == "approve"),
+        )
+    # lost while supervising: the next write (ready -> unknown) fails
+    case = Case(fx, gate, factory, mode="flap", startup=5.0)
+    thread = case.start_async("store-lost-supervising")
+    check("store lost while supervising: ready first", case.wait_event("ready"))
+    row = case.store.get(PROJECT, uuid.UUID(case.events[0]["deployment"]["id"]))
+    engine_pid = json.loads((case.run_dir / f"{row.id}.json").read_text())["engine_pid"]
+    case.store.unreachable = {"transition"}
+    thread.join(30)
+    result = case.result
+    health = get_status(f"http://127.0.0.1:{case.health_port}/health/live")
+    check(
+        f"store lost while supervising: the engine is stopped (no unwatched engine), BLOCKED store_unavailable ({result.to_dict()})",
+        (result.status, result.code) == ("BLOCKED", "store_unavailable")
+        and result.blocked_external is True
+        and any(e["event"] == "store_unavailable" for e in case.events)
+        and not thread.is_alive(),
+    )
+    check(
+        f"... the engine group is gone, the lease released, the health endpoint closed ({health})",
+        not running(engine_pid)
+        and [c[0] for c in case.leases.calls] == ["acquire", "release"]
+        and health == 0,
+    )
+    case.store.unreachable = set()
+    status = case.controller.status(PROJECT, uuid.UUID(row.id))
+    check(
+        f"... the record still says ready, but status reports unknown, never ready ({status.deployment.state} {status.observed_state} {status.observation})",
+        status.deployment.state == "ready"
+        and status.observed_state == "unknown"
+        and status.observation == "controller_unreachable",
+    )
+    # status / stop with the database unreachable propagate the typed exception to the CLI
+    case.store.unreachable = {"get"}
+    case.store.get = lambda *a: (_ for _ in ()).throw(vc.StoreUnavailable())  # type: ignore[method-assign]
+    for action in (case.controller.status, case.controller.stop):
+        try:
+            action(PROJECT, uuid.UUID(row.id))
+            raised = False
+        except vc.StoreUnavailable:
+            raised = True
+        check(f"{action.__name__} with the database unreachable: StoreUnavailable", raised)
+    # A3: run files with a null start time, booleans as pids
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="run-file-types",
+        )
+    )
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    for label, document in (
+        (
+            "a dead controller pid with a null start time",
+            {"controller_pid": dead.pid, "controller_start_time": None},
+        ),
+        (
+            "a boolean controller pid",
+            {"controller_pid": True, "controller_start_time": vc.process_start_time(1)},
+        ),
+        ("a boolean engine pid", {"engine_pid": True, "engine_start_time": 1}),
+        ("a boolean engine start time", {"engine_pid": dead.pid, "engine_start_time": True}),
+        ("a null engine start time", {"engine_pid": dead.pid, "engine_start_time": None}),
+    ):
+        (case.run_dir / f"{row.id}.json").write_text(
+            json.dumps({"deployment_id": row.id, "lease_id": t803.LEASE_A, **document})
+        )
+        try:
+            result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+            answer = (result.status, result.code)
+        except Exception as exc:  # noqa: BLE001 -- the check reports what was raised
+            answer = ("raised", type(exc).__name__)
+        check(
+            f"run file with {label}: BLOCKED engine_state_unknown, nothing signalled, lease kept ({answer})",
+            answer == ("BLOCKED", "engine_state_unknown") and case.leases.calls == [],
+        )
+
+
+def unverified_termination(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 (2): an engine group whose end cannot be verified keeps the lease, on both paths."""
+    case = Case(fx, gate, factory, mode="exit")
+    case.controller._stop_engine = lambda pid, start_time: False  # type: ignore[method-assign]
+    thread = case.start_async("unverified-supervision")
+    thread.join(30)
+    result = case.result
+    check(
+        f"supervision: an unverifiable end -> FAILED termination_unverified, record failed, lease KEPT ({result.status} {result.code})",
+        result.status == "FAILED"
+        and result.code == "termination_unverified"
+        and result.deployment.state == "failed"
+        and result.deployment.failure_code == "termination_unverified"
+        and [c[0] for c in case.leases.calls] == ["acquire"],
+    )
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="orphan-unverified",
+        )
+    )
+    engine = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": engine.pid,
+                "engine_start_time": vc.process_start_time(engine.pid),
+            }
+        )
+    )
+    case.controller._stop_engine = lambda pid, start_time: False  # type: ignore[method-assign]
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    check(
+        f"stop: an unverifiable end -> BLOCKED termination_unverified, lease KEPT, record open ({result.status} {result.code})",
+        result.status == "BLOCKED"
+        and result.code == "termination_unverified"
+        and case.leases.calls == []
+        and case.store.get(PROJECT, uuid.UUID(row.id)).state == "starting",
+    )
+    engine.kill()
+    engine.wait()
 
 
 def scripted_stop(
@@ -1936,19 +2539,59 @@ def scripted_stop(
         sleep=lambda seconds: calls.append(("sleep",)),
     )
 
-    def checked(pid: int, start_time: int) -> bool:
+    def checked(pid: int, start_time: int) -> list[int]:
         calls.append(("alive",))
-        return next(alive_it)
+        return [pid] if next(alive_it) else []
 
     with (
-        mock.patch.object(vc, "_alive", checked),
+        mock.patch.object(vc, "group_members", checked),
         mock.patch.object(vc.os, "killpg", lambda pid, sig: calls.append(("kill", sig.name))),
     ):
         verdict = controller._stop_engine(4242, 7)
     return verdict, calls
 
 
+def scripted_group_emptied(members: list[bool], clock: list[float]) -> tuple[bool, list[str]]:
+    """`_group_emptied` with the scans, clock and sleep scripted: the exact sequence pins the
+    deadline (no scan after it) and the final verdict."""
+    from unittest import mock
+
+    calls: list[str] = []
+    members_it, clock_it = iter(members), iter(clock)
+    settings = vc.ServingSettings(
+        "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+    )
+    controller = vc.ServingController(
+        organization_id=ORG,
+        settings=settings,
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: next(clock_it),
+        sleep=lambda seconds: calls.append("sleep"),
+    )
+
+    def scan(pgid: int, start: int | None) -> list[int]:
+        calls.append("scan")
+        return [pgid] if next(members_it) else []
+
+    with mock.patch.object(vc, "group_members", scan):
+        verdict = controller._group_emptied(4242, wait=10.0)
+    return verdict, calls
+
+
 def edge_suite() -> None:
+    # _group_emptied: deadline at 0 + 10; the clock reads 0 (start), 5, then exactly 10
+    verdict, calls = scripted_group_emptied([True, True], [0.0, 5.0, 10.0])
+    check(
+        f"group emptied: still a member at the deadline -> False, no scan or sleep past it ({verdict} {calls})",
+        verdict is False and calls == ["scan", "sleep", "scan"],
+    )
+    verdict, calls = scripted_group_emptied([True, False], [0.0, 5.0, 9.0])
+    check(
+        f"group emptied: empty before the deadline -> True at once ({verdict} {calls})",
+        verdict is True and calls == ["scan", "sleep", "scan"],
+    )
     # /proc/<pid>/stat parsing: the start time is field 22; comm may hold spaces and ')'
     after = ["S"] + [str(i) for i in range(1, 19)] + ["987"]
     check(
@@ -1976,7 +2619,8 @@ def edge_suite() -> None:
         provider=None,  # type: ignore[arg-type]
     )
     check("health before any launch: neither live nor ready", idle.health() == (False, False))
-    # readiness is fresh for exactly two probe intervals after the last ready probe
+    # readiness is fresh for exactly one probe round (0.5 + 4 x 10 = 40.5 s) after the last ready
+    # probe
     now = [0.0]
     timed = vc.ServingController(
         organization_id=ORG,
@@ -1998,7 +2642,7 @@ def edge_suite() -> None:
     )
     running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
     timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
-    for at, expected in ((10.0, (True, True)), (11.0, (True, True)), (11.0001, (True, False))):
+    for at, expected in ((10.0, (True, True)), (50.5, (True, True)), (50.5001, (True, False))):
         now[0] = at
         check(f"health freshness at {at}: {expected}", timed.health() == expected)
     timed._supervision.ready = False
@@ -2595,6 +3239,28 @@ def cli_suite() -> None:
                 rc == cli.EXIT_BLOCKED
                 and json.loads(out.text().splitlines()[-1])["code"] == "secret_unavailable",
             )
+
+            class LeaseStoreDown:
+                def acquire(self, *a: Any, **k: Any) -> Any:
+                    from sqlalchemy.exc import OperationalError
+
+                    raise OperationalError("SELECT 1", {}, ConnectionRefusedError("refused"))
+
+                def release(self, *a: Any, **k: Any) -> Any:
+                    raise AssertionError("nothing was leased")
+
+            down = {**parts, "lease_store": LeaseStoreDown()}
+            out = io_capture()
+            with out:
+                rc = cli.main(
+                    [*start[:8], "--deployment-key", "cli-lease-down", *start[10:]], env, **down
+                )
+            check(
+                f"cli start with the lease store's database unreachable: BLOCKED store_unavailable, exit 3 ({rc} {out.text()[-120:]!r})",
+                rc == cli.EXIT_BLOCKED
+                and json.loads(out.text().splitlines()[-1])
+                == {"status": "BLOCKED", "code": "store_unavailable"},
+            )
             check(
                 "cli secret source class",
                 isinstance(cli.OpenBaoSecretSource(env), cli.OpenBaoSecretSource),
@@ -2664,6 +3330,56 @@ EXPECTED_DOWN: tuple[str, ...] = (
 )
 
 
+def cli_store_unreachable() -> None:
+    """P2-F1 A1: with the database unreachable every `serving` command answers the typed BLOCKED
+    JSON (`store_unavailable`, exit 3) through the REAL binding, never a driver traceback."""
+    closed = free_port()  # nothing listens: the connection is refused
+    fx = p1.Fixture()
+    try:
+        config = fx.base / "serving.json"
+        config.write_text(json.dumps(SERVING))
+        env = {
+            "PATH": os.environ["PATH"],
+            "SOVRA_DATABASE_URL": f"postgresql+psycopg://x:y@127.0.0.1:{closed}/z",
+            "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+            "SOVRA_SERVING_PORT": str(free_port()),
+            "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
+            "SOVRA_SERVING_HEALTH_PORT": str(free_port()),
+            "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
+            "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
+            "SOVRA_SERVING_RUN_DIR": str(Path(tempfile.mkdtemp(dir=fx.base))),
+            "SOVRA_SERVING_MIN_VRAM_GB": "8",
+            "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
+        }
+        scope = ["--organization-id", str(ORG), "--project-id", str(PROJECT)]
+        target = ["--deployment-id", str(uuid.uuid4())]
+        for command in (
+            ["start", *scope, "--model-version-id", str(VERSION), "--deployment-key", "k",
+             "--config", str(config)],
+            ["status", *scope, *target],
+            ["stop", *scope, *target],
+            ["health", *scope, *target],
+        ):  # fmt: skip
+            done = subprocess.run(
+                [sys.executable, "-m", "workers.deploy", "serving", *command],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+            answer = json.loads(lines[-1]) if lines else {}
+            check(
+                f"database unreachable: serving {command[0]} -> BLOCKED store_unavailable, exit 3, no traceback ({done.returncode} {answer} {done.stderr[-160:]!r})",
+                done.returncode == cli.EXIT_BLOCKED
+                and (answer.get("status"), answer.get("code")) == ("BLOCKED", "store_unavailable")
+                and "Traceback" not in done.stderr,
+            )
+    finally:
+        fx.close()
+
+
 def rendered(action: str, revisions: str) -> list[str]:
     env = {**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"}
     result = subprocess.run(
@@ -2729,6 +3445,7 @@ def main() -> None:
     settings_suite()
     controller_suite()
     cli_suite()
+    cli_store_unreachable()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} {CID} check(s) failed")

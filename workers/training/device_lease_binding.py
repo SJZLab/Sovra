@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TypeVar
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -33,6 +35,7 @@ from app.compute.device_lease_store import (
     find_job_lease,
     get_device_lease,
     get_job_lease,
+    list_active_job_leases,
     release_device_lease,
     release_job_lease,
 )
@@ -44,7 +47,13 @@ from workers.training.local_nvidia_provider import (
     LeaseStoreRefused,
 )
 
-__all__ = ["DATABASE_URL_ENV", "SqlJobLeaseStore", "SqlLeaseStore", "WORKER_ACTOR_ID"]
+__all__ = [
+    "DATABASE_URL_ENV",
+    "ActiveJobLeaseRow",
+    "SqlJobLeaseStore",
+    "SqlLeaseStore",
+    "WORKER_ACTOR_ID",
+]
 
 _T = TypeVar("_T")
 
@@ -103,7 +112,7 @@ class SqlLeaseStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 
@@ -161,6 +170,28 @@ def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
     )
 
 
+@dataclass(frozen=True)
+class ActiveJobLeaseRow:
+    """FTF-0809: one active `byoc_kubernetes` lease as the sweeper reads it (plain values, with
+    the database's acquisition time for the grace period)."""
+
+    lease_record_id: str
+    resource_id: str
+    state: str
+    scope_digest: str | None
+    acquired_at: datetime
+
+
+def _active_row(lease: ComputeDeviceLease) -> ActiveJobLeaseRow:
+    return ActiveJobLeaseRow(
+        lease_record_id=str(lease.id),
+        resource_id=_present(lease.resource_id),
+        state=lease.state,
+        scope_digest=lease.scope_digest,
+        acquired_at=lease.acquired_at,
+    )
+
+
 class SqlJobLeaseStore:
     """The byoc_kubernetes provider's `JobLeaseStore` (FTF-0804-P3c): the same table, unit of work,
     row-level security and actor as `SqlLeaseStore`, on `byoc_kubernetes` rows only."""
@@ -185,7 +216,7 @@ class SqlJobLeaseStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 
@@ -207,6 +238,11 @@ class SqlJobLeaseStore:
                 return _job_row(acquired.lease), acquired.replayed
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
+
+    def list_active(self) -> list[ActiveJobLeaseRow]:
+        """FTF-0809: this organization's active job leases (read-only)."""
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return [_active_row(row) for row in list_active_job_leases(session, self._context)]
 
     def find(self, resource_id: str) -> JobLeaseRow | None:
         try:

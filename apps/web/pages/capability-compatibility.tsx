@@ -10,8 +10,9 @@ export default function CapabilityCompatibilityPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <CapabilityCompatibilityUI
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           connectionId={v("connectionId")}

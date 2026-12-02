@@ -295,7 +295,18 @@ def test_non_admin_roles_never_report_capable() -> None:
     # proxy_admin_viewer is LiteLLM's own explicitly read-only admin role --
     # this is this task's own central negative_acceptance case: a role that
     # sounds admin-adjacent must never be treated as registration-capable.
-    for role in ("proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer"):
+    # A case or whitespace variant of proxy_admin is a different, unknown role: matched
+    # exactly, never normalised into authority (FTF-H027-P4c-A mutation gate).
+    for role in (
+        "proxy_admin_viewer",
+        "internal_user",
+        "internal_user_viewer",
+        "team",
+        "customer",
+        "PROXY_ADMIN",
+        " proxy_admin",
+        "proxy_admin ",
+    ):
         handler = _make_gateway_handler(
             valid_token=_SECRET_VALUE,
             user_info_body=json.dumps({"user_role": role}).encode("utf-8"),
@@ -567,6 +578,26 @@ print("STATE=" + result.state.value)
             "the module file is restored byte-identical after fault injection",
             restored == original,
         )
+
+
+def test_network_calls_go_through_the_gateway_surface() -> None:
+    import ast
+
+    source = (
+        ROOT / "packages" / "litellm_client" / "litellm_registration_capability_detection.py"
+    ).read_text(encoding="utf-8")
+    calls = {
+        node.func.id
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    check(
+        "FTF-1201",
+        "FTF-H027-P4c requalification: every network call this module makes goes through "
+        "the gateway boundary surface (gateway_transport), never the FTF-H006 guard directly",
+        bool(calls & {"gateway_fetch", "gateway_stream_fetch"})
+        and not calls & {"guarded_fetch", "guarded_stream_fetch"},
+    )
 
 
 def main() -> None:

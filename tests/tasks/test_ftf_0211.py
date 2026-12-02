@@ -588,6 +588,71 @@ def test_malformed_stream_event_is_never_fabricated_into_a_success() -> None:
     )
 
 
+def test_non_object_stream_event_is_malformed_not_skipped() -> None:
+    """A stream event that is valid JSON but not an object (an array, a number, a string) is
+    a malformed response with its own detail, never read as a chunk or skipped
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    for event in (b"data: [1, 2]\n\n", b"data: 7\n\n", b'data: "chunk"\n\n'):
+        _reset_gateway()
+        _STREAM_STATE.events = [event, _DONE_EVENT]
+        server = _start_https_server(_StreamGatewayHandler)
+        port = server.server_address[1]
+        result = _probe(port)
+        check(
+            "FTF-0211",
+            f"stream event {event!r} is malformed_response: not a JSON object "
+            f"({result.state}, {result.detail!r})",
+            result.state == StreamProbeState.MALFORMED_RESPONSE
+            and result.detail == "a stream event was not a JSON object",
+        )
+    _reset_gateway()
+
+
+def test_only_a_real_model_name_and_known_finish_reason_are_recorded() -> None:
+    """An empty or non-string `model` never becomes the resolved model, and an unknown or
+    non-string `finish_reason` neither crashes the probe nor becomes its termination reason
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+
+    def events(model: object, finish: object) -> list[bytes]:
+        return [
+            _sse({"id": "c", "model": model, "choices": [{"index": 0, "delta": {"content": "x"}}]}),
+            _sse({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+            _DONE_EVENT,
+        ]
+
+    for model in ("", 5):
+        _reset_gateway()
+        _STREAM_STATE.events = events(model, "stop")
+        server = _start_https_server(_StreamGatewayHandler)
+        result = _probe(server.server_address[1])
+        check(
+            "FTF-0211",
+            f"model {model!r} is never a resolved model ({result.resolved_model!r}, "
+            f"{result.route_identity_state})",
+            result.resolved_model is None
+            and result.route_identity_state == RouteIdentityState.UNVERIFIED,
+        )
+    for finish in ("weird", ["stop"]):
+        _reset_gateway()
+        _STREAM_STATE.events = events("gpt-4o-mini-2024-07-18", finish)
+        server = _start_https_server(_StreamGatewayHandler)
+        try:
+            result = _probe(server.server_address[1])
+            outcome: object = result.termination_reason
+        except Exception as exc:  # noqa: BLE001 -- a crash is the failure under test
+            outcome = exc
+        check(
+            "FTF-0211",
+            f"finish_reason {finish!r} is ignored, not a termination reason ({outcome!r})",
+            outcome is None,
+        )
+    _reset_gateway()
+
+
 def test_stream_budget_ceiling_stops_an_unterminated_stream() -> None:
     """A gateway that never terminates (no [DONE], no connection close)
     within the bounded probe read budget must be stopped and closed, not
@@ -953,6 +1018,26 @@ def test_extract_data_payload_joins_multiline_and_ignores_non_data_lines() -> No
         "FTF-0211",
         "multiple data: lines in one event join with a newline, per the SSE spec",
         _extract_data_payload(b"data: line1\ndata: line2") == b"line1\nline2",
+    )
+
+
+def test_network_calls_go_through_the_gateway_surface() -> None:
+    import ast
+
+    source = (ROOT / "packages" / "litellm_client" / "real_streaming_probe.py").read_text(
+        encoding="utf-8"
+    )
+    calls = {
+        node.func.id
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    check(
+        "FTF-0211",
+        "FTF-H027-P4c requalification: every network call this module makes goes through "
+        "the gateway boundary surface (gateway_transport), never the FTF-H006 guard directly",
+        bool(calls & {"gateway_fetch", "gateway_stream_fetch"})
+        and not calls & {"guarded_fetch", "guarded_stream_fetch"},
     )
 
 

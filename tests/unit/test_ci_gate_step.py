@@ -46,6 +46,30 @@ def test_suite_wide_inputs_and_ci_full_run_every_proof():
     assert _run(["apps/web/pages/index.tsx"], body="notes\nci-full\n") is True
 
 
+def test_a_repository_wide_scan_runs_on_every_change():
+    scan = TEXT + "\n# ci-gate: every-change\n"
+    assert _run(["apps/web/pages/index.tsx", "QUEUE.md"], text=scan) is True
+    assert _run(["infra/internal/compose.yaml"], text=scan) is True
+    assert _run([], text=scan) is True
+    assert gs.decide(TEST, ["x.txt"], scan, "")[1].startswith("the proof scans the whole")
+    # only the exact comment line counts: prose, an indented or a longer line does not
+    for near in (
+        "about # ci-gate: every-change in a sentence",
+        "    # ci-gate: every-change",
+        "# ci-gate: every-change-maybe",
+        "#ci-gate: every-change",
+    ):
+        assert _run(["infra/internal/compose.yaml"], text=TEXT + "\n" + near + "\n") is False, near
+
+
+def test_the_compose_isolation_proof_declares_itself_a_repository_wide_scan():
+    # It lists every compose-shaped file in the repository, so no changed file selects it.
+    text = (ROOT / "tests/tasks/test_ftf_0803.py").read_text(encoding="utf-8")
+    assert (
+        gs.decide("tests/tasks/test_ftf_0803.py", ["infra/new/compose.yaml"], text, "")[0] is True
+    )
+
+
 def test_the_app_entry_point_alone_does_not_run_every_api_proof():
     assert _run(["apps/api/app/main.py"], text="import apps.api.app.main\n") is False
 
@@ -68,6 +92,9 @@ def test_main_runs_when_it_cannot_decide(monkeypatch):
 
 def test_main_skips_with_exit_zero_and_passes_through_a_failure(monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    # The gate job exports the real PR body; a `ci-full` line there must not reach this test
+    # (2026-12-02: the first PR to use `ci-full` turned this test red in its own gate).
+    monkeypatch.setenv("PR_BODY", "")
     # A path this very file does not name (it names several others as fixtures above).
     monkeypatch.setattr(gs, "changed_files", lambda base: ["unrelated-area/notes.txt"])
     real = "tests/unit/test_ci_gate_step.py"

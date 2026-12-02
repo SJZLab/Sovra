@@ -492,6 +492,33 @@ def test_management_not_found_is_distinct_from_forbidden() -> None:
     )
 
 
+def test_management_server_error_is_unavailable_even_with_a_json_body() -> None:
+    """A non-200 enrichment answer is never read as availability, whatever its body says
+    (FTF-H027-P4c-A mutation gate: the `status != 200` branch)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    for status in (500, 201, 302):
+        handler = _make_gateway_handler(
+            valid_token=_SECRET_VALUE,
+            model_info_status=status,
+            model_info_body=b'{"data":[{"id":"gpt-a"}]}',
+        )
+        server = _start_https_server(handler, _TRUSTED_LEAF, _TRUSTED_KEY)
+        port = server.server_address[1]
+        result = validate_connection(
+            base_url=f"https://127.0.0.1:{port}",
+            secret_ref=_secret_ref(),
+            secret_config=_SECRET_CONFIG,
+            policy=_policy_for(port),
+        )
+        check(
+            "FTF-0203",
+            f"a real {status} on enrichment with a JSON object body is unavailable, never "
+            f"available ({result.management_state})",
+            result.management_state == ManagementCheckState.UNAVAILABLE,
+        )
+
+
 def test_malformed_models_response_never_invents_a_count() -> None:
     if not _UPDATE_CA_AVAILABLE:
         return
@@ -888,6 +915,26 @@ def test_fault_injection_fabricating_a_key_on_secret_denial_is_caught() -> None:
             "the module file is restored byte-identical after fault injection",
             restored == original,
         )
+
+
+def test_network_calls_go_through_the_gateway_surface() -> None:
+    import ast
+
+    source = (ROOT / "packages" / "litellm_client" / "connection_validation.py").read_text(
+        encoding="utf-8"
+    )
+    calls = {
+        node.func.id
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    check(
+        "FTF-0203",
+        "FTF-H027-P4c requalification: every network call this module makes goes through "
+        "the gateway boundary surface (gateway_transport), never the FTF-H006 guard directly",
+        bool(calls & {"gateway_fetch", "gateway_stream_fetch"})
+        and not calls & {"guarded_fetch", "guarded_stream_fetch"},
+    )
 
 
 def main() -> None:
