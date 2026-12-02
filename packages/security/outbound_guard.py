@@ -44,6 +44,7 @@ from packages.security.url_policy import (
 __all__ = [
     "OutboundGuardError",
     "ResponseTooLargeError",
+    "StreamCutError",
     "GuardedResponse",
     "GuardedStreamResponse",
     "resolve_and_validate",
@@ -59,6 +60,13 @@ class OutboundGuardError(Exception):
     denial. `OutboundPolicyError` (from `url_policy`) is let propagate
     unwrapped for policy denials, so callers can tell "not authorized"
     apart from "authorized but unreachable" without string matching."""
+
+
+class StreamCutError(OutboundGuardError, ConnectionError):
+    """A streamed response that ended, or failed mid-read, while its declared bytes were
+    still owed (FTF-H027-P4c): a failed fetch, never a complete stream. Also a
+    `ConnectionError`, so a caller that classifies a mid-stream socket failure (an `OSError`)
+    still classifies it instead of letting it escape."""
 
 
 class ResponseTooLargeError(OutboundGuardError):

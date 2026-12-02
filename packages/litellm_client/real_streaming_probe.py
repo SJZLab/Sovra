@@ -116,7 +116,11 @@ from packages.litellm_client.secret_manager_integration import (
     SecretRefFormatError,
     resolve_secret_ref,
 )
-from packages.security.outbound_guard import GuardedStreamResponse, OutboundGuardError
+from packages.security.outbound_guard import (
+    GuardedStreamResponse,
+    OutboundGuardError,
+    StreamCutError,
+)
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 __all__ = [
@@ -253,6 +257,10 @@ def _classify_read_failure(exc: OSError) -> StreamProbeState:
     `_classify_guard_failure`, which classifies a wrapped
     `OutboundGuardError.__cause__` raised by `guarded_stream_fetch` itself
     before headers ever arrived."""
+    if isinstance(exc, StreamCutError):
+        # The stream ended with declared bytes still owed (through the private boundary,
+        # FTF-H027-P4c): the same truncated stream the plain path reports by content.
+        return StreamProbeState.TRUNCATED_STREAM
     if isinstance(exc, TimeoutError):
         return StreamProbeState.TIMEOUT
     if isinstance(exc, ssl.SSLError):

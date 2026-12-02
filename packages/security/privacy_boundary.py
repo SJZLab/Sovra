@@ -62,10 +62,12 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -83,6 +85,7 @@ from packages.security.content_free_telemetry import ContentRef, TelemetryEvent,
 from packages.security.outbound_guard import (
     GuardedResponse,
     OutboundGuardError,
+    StreamCutError,
     _build_connection,
     check_max_bytes,
     guarded_fetch,
@@ -136,6 +139,7 @@ __all__ = [
     "send_boundary_telemetry",
     "BOUNDARY_ENV_VAR",
     "BOUNDARY_REFUSALS",
+    "refusal_events",
     "BoundaryStream",
     "open_boundary_stream",
     "boundary_profiles",
@@ -298,6 +302,32 @@ BOUNDARY_REFUSALS: tuple[type[Exception], ...] = (
     PrivacyBoundaryError,
     SecurityProfileEnforcementError,
 )
+
+# FTF-H027-P4c (Control-plane ruling): every refusal at a boundary entry point is also the
+# boundary's own content-free event (FTF-0903 `log`, `boundary_refused_<surface>`), kept in
+# a bounded process log for the per-deployment FTF-0909 evidence and logged. Surface and
+# refusal code only: never a URL, host, header or body.
+_REFUSAL_LOG_MAX = 1024
+_REFUSALS: deque[tuple[str, str]] = deque(maxlen=_REFUSAL_LOG_MAX)
+_REFUSAL_LOGGER = logging.getLogger("sovra.boundary")
+
+
+def refusal_events() -> tuple[tuple[str, str], ...]:
+    """The boundary refusals this process recorded, oldest first, as (surface, code)."""
+    return tuple(_REFUSALS)
+
+
+def _record_refusal(surface: object, exc: BaseException) -> None:
+    if isinstance(exc, BoundaryTransportError):
+        # A failed in-boundary connection is an outage, not a refusal (Law 17).
+        return
+    name = surface if type(surface) is str and surface in BOUNDARY_SURFACES else "unknown"
+    code = getattr(exc, "code", "profile_refused")
+    if type(code) is not str or not code:
+        code = "profile_refused"
+    event = emit_event("log", {"level": "warning", "message_code": f"boundary_refused_{name}"})
+    _REFUSALS.append((name, code))
+    _REFUSAL_LOGGER.warning("%s: %s", event.fields["message_code"], code)
 
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -915,20 +945,24 @@ def boundary_fetch(
     timeout: float = 10.0,
 ) -> BoundaryFetchResult:
     """Perform one in-boundary HTTP(S) effect, or raise a coded refusal before any socket."""
-    return _fetch(
-        boundary,
-        surface,
-        url,
-        organization_profile=organization_profile,
-        project_profile=project_profile,
-        job_profile=job_profile,
-        authorization=authorization,
-        method=method,
-        headers=headers,
-        body=body,
-        timeout=timeout,
-        allow_telemetry=False,
-    )
+    try:
+        return _fetch(
+            boundary,
+            surface,
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=authorization,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            allow_telemetry=False,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
 
 
 def _event_json(event: TelemetryEvent) -> bytes:
@@ -1047,6 +1081,41 @@ def open_boundary_stream(
 ) -> BoundaryStream:
     """Open one in-boundary HTTP(S) exchange and hand back the response stream,
     or raise a coded refusal before any socket. The caller closes the stream."""
+    try:
+        return _open_stream(
+            boundary,
+            surface,
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=authorization,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            caller_policy=caller_policy,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
+
+
+def _open_stream(
+    boundary: PrivateBoundary,
+    surface: str,
+    url: str,
+    *,
+    organization_profile: str,
+    project_profile: str,
+    job_profile: str | None,
+    authorization: RouteAuthorization | None,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    timeout: float,
+    caller_policy: ConnectionPolicy | None,
+) -> BoundaryStream:
     if type(method) is not str or method not in _STREAM_METHODS:
         raise InvalidBoundaryRequestError("method is not permitted")
     if body is not None and type(body) is not bytes:
@@ -1223,10 +1292,14 @@ class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
         response = self._stream._response
         try:
             data = response.read1(size)
-        except (OSError, HTTPException, ValueError):
-            raise OutboundGuardError("in-boundary stream read failed") from None
+        except OSError:
+            # A socket failure (timeout, reset, TLS) reaches the caller exactly as it does on
+            # the plain path, so the caller's own classification is unchanged.
+            raise
+        except (HTTPException, ValueError):
+            raise StreamCutError("in-boundary stream read failed") from None
         if not data and size != 0 and (response.length or 0) > 0:
-            raise OutboundGuardError("in-boundary stream ended before its declared length")
+            raise StreamCutError("in-boundary stream ended before its declared length")
         return data
 
     def close(self) -> None:
@@ -1267,8 +1340,12 @@ def guarded_stream_fetch_in_boundary(
             timeout=timeout,
             deadline=deadline,
         )
-    budget = timeout if deadline is None else min(timeout, deadline)
-    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, budget)
+    if deadline is not None:
+        # The plain path's deadline is one total budget for connect, TLS, status line and
+        # headers, enforced by a watchdog; the boundary has no such watchdog, so a deadline
+        # is refused before any socket rather than silently weakened to a per-read timeout.
+        raise ValueError("a total deadline is not supported through the private boundary")
+    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, timeout)
     return BoundaryGuardedStream(stream, url)
 
 

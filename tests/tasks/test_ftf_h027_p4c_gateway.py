@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,7 +53,7 @@ from packages.litellm_client import (  # noqa: E402
     v1_models_discovery,
 )
 from packages.litellm_client.secret_manager_integration import OpenBaoConfig  # noqa: E402
-from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.outbound_guard import OutboundGuardError, StreamCutError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 FAILURES: list[str] = []
@@ -77,6 +78,16 @@ def _gateway() -> tuple[int, _Gateway]:
             raw = self.rfile.read(length) if length else b""
             state.requests += 1
             streamed = b'"stream": true' in raw or b'"stream":true' in raw
+            if state.mode == "stall" and streamed:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", "4000")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices": []}\n\n')
+                self.wfile.flush()
+                time.sleep(3)
+                self.close_connection = True
+                return
             if state.mode == "truncate" and streamed:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -278,9 +289,12 @@ FAMILIES: list[tuple[str, Callable[[], Any], Callable[[Any], Any], str]] = [
 def _is_denial(state: Any, expected: str) -> bool:
     if expected == "registration-denial":
         value, detail = state
-        # The frozen FTF-1201 contract has no denial value: the refusal is UNAVAILABLE
-        # with the policy reason as its detail (reported to the Control plane).
-        return getattr(value, "value", value) == "unavailable" and "policy" in (detail or "")
+        # Control-plane ruling: the frozen FTF-1201 contract keeps `unavailable`, and the
+        # refusal is told apart only by its one exact detail constant (FTF-H027-F1).
+        return (
+            getattr(value, "value", value) == "unavailable"
+            and detail == litellm_registration_capability_detection.REFUSED_BY_POLICY_DETAIL
+        )
     return getattr(state, "value", state) == expected
 
 
@@ -313,12 +327,20 @@ def test_families() -> None:
             ):
                 with _ProcessBoundary(boundary):
                     before = GATEWAY.requests
+                    events_before = len(pb.refusal_events())
                     refused = state_of(call())
+                    events = pb.refusal_events()[events_before:]
                 check(
                     "FTF-H027-P4C-SEP" if "judge" in label else "FTF-H027-P4C-GW",
                     f"{family}: {label} is the family's typed denial, with no request "
                     f"({refused})",
                     _is_denial(refused, denial) and GATEWAY.requests == before,
+                )
+                check(
+                    "FTF-H027-P4C-EVT",
+                    f"{family}: {label} records exactly one boundary refusal event on the "
+                    f"gateway surface -- one attempt, never retried ({events})",
+                    len(events) == 1 and events[0][0] == "gateway",
                 )
     finally:
         pb.open_boundary_stream = real_open
@@ -365,6 +387,123 @@ def test_judge_on_gateway_refused() -> None:
     )
 
 
+def test_stream_probe_parity() -> None:
+    """Review round 2 (B1): through the boundary the streaming probe classifies a mid-stream
+    failure exactly as it does without one -- a cut-off stream is TRUNCATED_STREAM and a
+    stalled one TIMEOUT -- and never lets an exception escape (FTF-0211)."""
+    probe_args = {**PROBE, "timeout": 1.0}
+    for mode, expected in (("truncate", "truncated_stream"), ("stall", "timeout")):
+        states: dict[str, Any] = {}
+        for label, boundary in (("plain", None), ("boundary", _boundary(gateway=[EP]))):
+            GATEWAY.mode = mode
+            try:
+                if boundary is None:
+                    result = real_streaming_probe.probe_stream_chat(**probe_args)
+                else:
+                    with _ProcessBoundary(boundary):
+                        result = real_streaming_probe.probe_stream_chat(**probe_args)
+                states[label] = getattr(result.state, "value", result.state)
+            except BaseException as exc:  # noqa: BLE001 - an escape is the failure
+                states[label] = f"raised {type(exc).__name__}"
+            finally:
+                GATEWAY.mode = "ok"
+        check(
+            "FTF-H027-P4C-STR",
+            f"streaming probe, {mode}: {expected} with and without the boundary ({states})",
+            states == {"plain": expected, "boundary": expected},
+        )
+    with _ProcessBoundary(_boundary(gateway=[EP])):
+        before = GATEWAY.requests
+        refused: BaseException | None = None
+        try:
+            gateway_transport.gateway_stream_fetch(
+                f"{BASE}/v1/chat/completions", POLICY, method="POST", body=b"{}", deadline=5.0
+            )
+        except BaseException as exc:  # noqa: BLE001
+            refused = exc
+    check(
+        "FTF-H027-P4C-STR",
+        "a total deadline through the boundary is refused before any request, never "
+        "weakened to a per-read timeout",
+        type(refused) is ValueError and GATEWAY.requests == before,
+    )
+
+
+def test_registration_refusal_label() -> None:
+    """Control-plane ruling on the frozen contract 12 enum: the refusal keeps the public
+    `unavailable`, told apart by one exact detail constant that no outage ever carries."""
+    import ast
+
+    detect = litellm_registration_capability_detection
+    constant = detect.REFUSED_BY_POLICY_DETAIL
+    check(
+        "FTF-H027-P4C-REG",
+        "the refusal detail constant is exactly the ruled text",
+        constant == "gateway destination is not authorized by policy",
+    )
+    closed = ConnectionPolicy(
+        name="gw-closed",
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({1}),
+        explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+    )
+    outage = detect.detect_registration_capability(
+        base_url="http://127.0.0.1:1",
+        secret_ref=SECRET_REF,
+        secret_config=SECRETS,
+        policy=closed,
+    )
+    check(
+        "FTF-H027-P4C-REG",
+        f"a real connection failure is unavailable with a different detail ({outage.detail!r})",
+        getattr(outage.state, "value", None) == "unavailable" and outage.detail != constant,
+    )
+    with _ProcessBoundary(_boundary()):
+        refused = detect.detect_registration_capability(**COMMON)
+    check(
+        "FTF-H027-P4C-REG",
+        "a refused destination is unavailable with exactly the refusal constant",
+        getattr(refused.state, "value", None) == "unavailable" and refused.detail == constant,
+    )
+    source = ROOT / "packages" / "litellm_client" / f"{detect.__name__.rsplit('.', 1)[1]}.py"
+    strings = [
+        node.value
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    check(
+        "FTF-H027-P4C-REG",
+        "the refusal text appears once in the module (the constant), never as an outage detail",
+        strings.count(constant) == 1,
+    )
+
+
+def test_transport_failure_is_not_a_refusal() -> None:
+    gone = {**EP, "port": 1}
+    with _ProcessBoundary(_boundary(gateway=[gone])):
+        before = len(pb.refusal_events())
+        exc: BaseException | None = None
+        try:
+            gateway_transport.gateway_fetch(
+                "http://127.0.0.1:1/v1/models",
+                ConnectionPolicy(
+                    name="gw-1",
+                    allowed_schemes=frozenset({"http"}),
+                    allowed_ports=frozenset({1}),
+                    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+                ),
+            )
+        except BaseException as e:  # noqa: BLE001
+            exc = e
+        after = pb.refusal_events()[before:]
+    check(
+        "FTF-H027-P4C-EVT",
+        "a failed in-boundary connection is an outage (OutboundGuardError) and records no "
+        f"refusal event ({after})",
+        type(exc) is OutboundGuardError and after == (),
+    )
+
+
 def test_stream_truncation() -> None:
     with _ProcessBoundary(_boundary(gateway=[EP])):
         GATEWAY.mode = "truncate"
@@ -385,9 +524,11 @@ def test_stream_truncation() -> None:
             GATEWAY.mode = "ok"
     check(
         "FTF-H027-P4C-STR",
-        "a streamed gateway answer cut off with declared bytes owed is a failed fetch, "
-        "never a complete stream",
-        type(exc) is OutboundGuardError,
+        "a streamed gateway answer cut off with declared bytes owed is a failed fetch "
+        "(StreamCutError, an OutboundGuardError and a ConnectionError), never a complete stream",
+        type(exc) is StreamCutError
+        and isinstance(exc, OutboundGuardError)
+        and isinstance(exc, ConnectionError),
     )
     with _ProcessBoundary(_boundary(gateway=[EP])):
         with gateway_transport.gateway_stream_fetch(
@@ -418,6 +559,10 @@ TARGETS = {
     "chat": ROOT / "packages" / "litellm_client" / "real_chat_probe.py",
     "stream": ROOT / "packages" / "litellm_client" / "real_streaming_probe.py",
     "manifest": ROOT / "infra" / "policies" / "private_data_plane.yaml",
+    "registration": ROOT
+    / "packages"
+    / "litellm_client"
+    / "litellm_registration_capability_detection.py",
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
@@ -459,6 +604,50 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "        if False:\n",
     ),
     ("manifest", "the committed manifest drops the gateway surface", r"  gateway: \[\]\n", ""),
+    (
+        "registration",
+        "the registration refusal carries an outage detail",
+        r"            REFUSED_BY_POLICY_DETAIL,\n            checked_at,",
+        '            "gateway connection failed",\n            checked_at,',
+    ),
+    (
+        "boundary",
+        "a stream refusal records no event",
+        r"    except BOUNDARY_REFUSALS as exc:\n        _record_refusal\(surface, exc\)\n"
+        r"        raise\n\n\ndef _open_stream",
+        "    except BOUNDARY_REFUSALS as exc:\n        raise\n\n\ndef _open_stream",
+    ),
+    (
+        "stream",
+        "the probe misreads a cut-off stream",
+        r"    if isinstance\(exc, StreamCutError\):\n",
+        "    if False:\n",
+    ),
+    (
+        "boundary",
+        "a mid-stream socket failure wrapped instead of passed through",
+        r"        except OSError:\n            # A socket failure",
+        "        except OSError:\n            raise StreamCutError('wrapped') from None\n"
+        "            # A socket failure",
+    ),
+    (
+        "boundary",
+        "a cut-off stream raised as a bare OutboundGuardError",
+        r"            raise StreamCutError\(" r'"in-boundary stream ended before',
+        '            raise OutboundGuardError("in-boundary stream ended before',
+    ),
+    (
+        "boundary",
+        "a total deadline accepted through the boundary",
+        r"    if deadline is not None:\n        # The plain path",
+        "    if False:\n        # The plain path",
+    ),
+    (
+        "boundary",
+        "a transport failure recorded as a refusal",
+        r"    if isinstance\(exc, BoundaryTransportError\):\n        # A failed",
+        "    if False:\n        # A failed",
+    ),
 ]
 
 
@@ -505,6 +694,9 @@ def main() -> int:
     pb._RUNTIME.clear()
     test_families()
     test_judge_on_gateway_refused()
+    test_registration_refusal_label()
+    test_stream_probe_parity()
+    test_transport_failure_is_not_a_refusal()
     test_stream_truncation()
     if os.environ.get("FTFH027P4C_GW_SUITE_FAULT") != "1" and not FAILURES:
         run_faults()
