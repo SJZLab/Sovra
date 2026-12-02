@@ -6199,8 +6199,9 @@ def section_w() -> None:
         once = []
 
         def unrelated(self, objects=None):
-            # Only the store's insert fails; any later flush (its follow-up read) is real.
-            if not once:
+            # Only the store's insert fails (the first flush with a pending row); every other
+            # flush, such as a read's autoflush, is real.
+            if self.new and not once:
                 once.append(1)
                 raise t2.IntegrityError("INSERT", {}, t2.PgOrig("ck_compute_device_leases_shape"))
             return saved_flush(self, objects)
