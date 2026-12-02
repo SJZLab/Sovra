@@ -636,6 +636,18 @@ def test_platform_database() -> None:
         ("a service in the query", _boundary(data=[pg]), f"{url}?service=elsewhere"),
         ("a host list", _boundary(data=[pg]), url.replace("127.0.0.1:5432", "127.0.0.1,10.0.0.1")),
         ("another backend", _boundary(data=[pg]), "mysql://app@127.0.0.1:5432/x"),
+        (
+            "a host list with ports",
+            _boundary(data=[pg]),
+            url.replace("127.0.0.1:5432", "127.0.0.1:5432,10.0.0.1:5432"),
+        ),
+        (
+            "a driver that takes no hostaddr",
+            _boundary(data=[pg]),
+            url.replace("+psycopg", "+asyncpg"),
+        ),
+        ("libpq's default driver", _boundary(data=[pg]), url.replace("+psycopg", "")),
+        ("an unparseable URL", _boundary(data=[pg]), "::not a url::"),
     ):
         with _ProcessBoundary(boundary):
             events_before = len(pb.refusal_events())
@@ -1489,6 +1501,18 @@ TARGETS = {
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "database",
+        "a host list's unparseable ports escape as an uncoded ValueError",
+        r"except \(ArgumentError, ValueError\):",
+        "except ArgumentError:",
+    ),
+    (
+        "database",
+        "a driver that takes no hostaddr admitted unpinned",
+        r'        or url\.get_driver_name\(\) != "psycopg"\n',
+        "",
+    ),
     (
         "secrets",
         "the secret read on the wrong surface",
