@@ -590,6 +590,8 @@ def part_l() -> None:
         f"the last case overruns and calls a tool outside the policy: the run is refused, never completed ({result.code})",
         result.status == "blocked"
         and result.code == "tool_policy_violation_after_deadline"
+        and dict(result.case_outcomes)
+        == {"c-01": "completed", "c-02": "completed", "c-03": "case_deadline_exceeded"}
         and h.sink == []
         and h.s3.objects == {},
     )
