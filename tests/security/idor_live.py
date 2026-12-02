@@ -473,6 +473,7 @@ PROJECT_KINDS = (
     "evaluation_run",
     "review_queue",
     "review_export",
+    "review_item",
 )
 
 
@@ -1246,6 +1247,34 @@ def seed_project_kind(
                 "created_by": marker(tag, "rxby"),
             },
         )
+    if kind == "review_item":
+        # The queue's one item, named by its Factory record id (`{dataset_id}:{position}`, the
+        # value POST .../responses takes), plus a SIBLING queue of the same project (its own
+        # upload session, dataset and item): its record id is the `foreign_parent` class.
+        sibling_tag = tag + "-sib"
+        sibling: dict[str, Any] = dict(deps)
+        for dep in ("upload_session", "dataset", "review_queue"):
+            sibling[dep] = seed_project_kind(conn, dep, tenant, project_id, sibling_tag, sibling)
+        for queue_key, item_tag, into in (
+            ("review_queue", tag, deps),
+            ("review_queue", sibling_tag, sibling),
+        ):
+            record_id = f"{into['dataset']}:0"
+            _insert(
+                conn,
+                "review_items",
+                {
+                    "organization_id": org,
+                    "queue_id": into[queue_key],
+                    "record_id": record_id,
+                    "batch_position": 0,
+                    "group_id": marker_sha256(item_tag, "rigroup"),
+                    "record_sha256": marker_sha256(item_tag, "rirecord"),
+                    "fields_sha256": marker_sha256(item_tag, "rifields"),
+                },
+            )
+        deps["review_item_sibling"] = f"{sibling['dataset']}:0"
+        return f"{deps['dataset']}:0"
     raise IdorSuiteError(f"no project-level seeder for kind {kind!r}")
 
 
@@ -1519,6 +1548,12 @@ WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
         "parent_model_version_id": "$own:model_version",
         "trainable_artifact_id": "$own:trainable_artifact",
     },
+    ("POST", _ORG + "/projects/{project_id}/reviews"): {"dataset_id": "$own:dataset"},
+    ("POST", _ORG + "/projects/{project_id}/reviews/{queue_id}/responses"): {
+        "record_id": "$own:review_item",
+        "decision": "accept",
+        "expected_version": 0,
+    },
     ("POST", _ORG + "/projects/{project_id}/reviews/{queue_id}/exports"): {
         "target_purpose": "training",
         "dataset_name": "idor-export",
@@ -1650,6 +1685,9 @@ def _slot_value(
             "workspace": bravo["workspace_id"],
         }
         return str(foreign.get(slot_kind) or bravo["ids"].get(slot_kind))
+    if id_class == "foreign_parent":
+        sibling = SIBLING_OF.get(slot_kind)
+        return str(alpha["ids"][sibling]) if sibling else None
     if id_class == "foreign_project":
         if slot_kind == "project":
             return str(alpha["project2_id"])
@@ -1657,6 +1695,12 @@ def _slot_value(
             return str(alpha["ids_project2"][slot_kind])
         return None
     return None
+
+
+#: Kinds whose row is named within a parent the path already resolved (a review item within its
+#: queue): `foreign_parent` is a row of the same kind under ANOTHER parent of the acting
+#: tenant's own project, seeded under this key.
+SIBLING_OF: dict[str, str] = {"review_item": "review_item_sibling"}
 
 
 def _all_ids(tenant: dict[str, Any]) -> list[str]:
@@ -1674,6 +1718,8 @@ def _foreign_ids(id_class: str, alpha: dict[str, Any], bravo: dict[str, Any]) ->
     """Ids that must never appear in a denial audit of this class."""
     if id_class == "foreign_project":
         return [str(v) for v in alpha["ids_project2"].values()] + [str(alpha["project2_id"])]
+    if id_class == "foreign_parent":
+        return [str(alpha["ids"][v]) for v in SIBLING_OF.values() if v in alpha["ids"]]
     return _all_ids(bravo)
 
 
@@ -1972,6 +2018,8 @@ def run_live_matrix(
             # is masked before the comparison (the marker scan still sees everything else).
             echo = slot.kind in ("model_name", "member_identity")
             classes = ["foreign_org"]
+            if slot.kind in SIBLING_OF:
+                classes.append("foreign_parent")
             if foreign_project_applies(slots, index):
                 classes.append("foreign_project")
             elif slot.kind == "project":
