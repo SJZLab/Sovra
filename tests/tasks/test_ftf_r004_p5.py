@@ -1437,6 +1437,7 @@ def view_expected(w: World, run_id: uuid.UUID) -> dict[str, Any]:
         "log_sha256": raw["log_sha256"],
         "suite_sha256": raw["suite_sha256"],
         "final_test_restricted": False,
+        "case_artifacts_restricted": True,  # FTF-0614-P1: no role given -> no artifact references
         "model_version_id": _uuid_text(raw["model_version_id"]),
         "baseline_catalog_entry_id": _uuid_text(raw["baseline_catalog_entry_id"]),
         "bridge_run_id": raw["bridge_run_id"],
@@ -1754,6 +1755,7 @@ VIEW = {"id": str(RUN), "purpose": "development", "final_test_restricted": False
 class Stub:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.roles: list[Any] = []
         self.raise_exc: BaseException | None = None
         self.body: dict[str, Any] = dict(VIEW)
         self.principals = {
@@ -1779,7 +1781,11 @@ class Stub:
     def session_for(self, factory: Any, context: Any) -> Iterator[Any]:
         yield SimpleNamespace(factory=factory, context=context)
 
-    def get(self, session: Any, context: Any, project_id: Any, run_id: Any) -> Any:
+    def get(
+        self, session: Any, context: Any, project_id: Any, run_id: Any, *, role: Any = None
+    ) -> Any:
+        # FTF-0614-P1: the route passes the caller's role (case artifact references)
+        self.roles.append(role)
         self.calls.append((session, context, project_id, run_id))
         if self.raise_exc is not None:
             raise self.raise_exc
@@ -1926,10 +1932,13 @@ def part_c() -> None:
         == set(restricted)
         == set(schemas["EvaluationEngineEvidenceRestricted"]["required"]),
     )
+    # FTF-0614-P1: the four case-artifact fields are optional (served to artifact reader roles)
+    artifact_keys = {f"{k}_{p}" for k in ("raw_output", "tool_trace") for p in ("uri", "sha256")}
     check(
         "CONTRACT",
         "the case schema's properties are the case view keys",
-        set(schemas["EvaluationCaseResult"]["properties"]) == set(full["cases"][0]),
+        set(schemas["EvaluationCaseResult"]["properties"]) == set(full["cases"][0]) | artifact_keys
+        and set(schemas["EvaluationCaseResult"]["required"]) == set(full["cases"][0]),
     )
     check(
         "CONTRACT",
@@ -1951,9 +1960,10 @@ def part_c() -> None:
     )
     check(
         "CONTRACT",
-        "no raw output or tool trace field anywhere in the contract",
-        "raw_output" not in OPENAPI_PATH.read_text()
-        and 'tool_trace_uri"' not in SCHEMA_PATH.read_text(),
+        "raw output / tool trace appear only as the optional FTF-0614-P1 reference fields",
+        all(k not in schemas["EvaluationCaseResult"]["required"] for k in artifact_keys)
+        and "raw_output_text" not in OPENAPI_PATH.read_text()
+        and '"raw_output"' not in SCHEMA_PATH.read_text(),
     )
 
 
