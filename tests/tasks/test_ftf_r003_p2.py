@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import dataclasses
+import email.message
 import functools
 import hashlib
 import importlib.util
@@ -64,7 +65,10 @@ from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_run as tr  # noqa: E402
 from workers.training.adapters.axolotl_adapter import component_lock as lock  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
-from workers.training.adapters.axolotl_adapter import load_check  # noqa: E402
+from workers.training.adapters.axolotl_adapter import (  # noqa: E402
+    device_probe,
+    load_check,
+)
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     EnvironmentRequirements,
@@ -269,12 +273,17 @@ def interpreter(body: str) -> str:
 
 
 def supervise(
-    compiled: cc.CompiledAxolotlInputs, job: Path, interp: str, seconds: float = 120, **over: Any
+    compiled: cc.CompiledAxolotlInputs,
+    job: Path,
+    interp: str,
+    seconds: float = 120,
+    device: str = "cpu",
+    **over: Any,
 ) -> sv.EngineRunReceipt:
     return sv.supervise_axolotl_run(
         compiled,
         job_directory=job,
-        device="cpu",
+        device=device,
         wall_clock_seconds=seconds,
         interpreter=interp,
         **over,
@@ -326,6 +335,7 @@ def supervisor_suite() -> None:
         "PYTHONHASHSEED",
         "PYTHONDONTWRITEBYTECODE",
         "TOKENIZERS_PARALLELISM",
+        "CUDA_DEVICE_ORDER",
         "CUDA_VISIBLE_DEVICES",
         *cc.OFFLINE_ENVIRONMENT,
     }
@@ -336,6 +346,10 @@ def supervisor_suite() -> None:
     for key, value in cc.OFFLINE_ENVIRONMENT.items():
         check(f"child sees {key}={value}", env.get(key) == value)
     check("no GPU for the CPU device", env.get("CUDA_VISIBLE_DEVICES") == "")
+    check(
+        "CUDA numbers devices in PCI bus order, as nvidia-smi does",
+        env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID",
+    )
     check("private HOME under the job", env.get("HOME", "").startswith(str(job / "run")))
     check("TMPDIR short (AF_UNIX limit)", len(env.get("TMPDIR", "x" * 200)) < 40)
     check(
@@ -350,11 +364,11 @@ def supervisor_suite() -> None:
         and (record / "nofile").read_text().strip() == str(sv.MAX_OPEN_FILES),
     )
     check(
-        "a cuda child sees exactly GPU 0",
-        sv.child_environment(job / "run", interpreter=recorder, device="cuda", temporary=record)[
-            "CUDA_VISIBLE_DEVICES"
-        ]
-        == "0",
+        "a cuda child sees exactly its qualified GPU indices, in order",
+        sv.child_environment(
+            job / "run", interpreter=recorder, gpu_indices=(3, 1), temporary=record
+        )["CUDA_VISIBLE_DEVICES"]
+        == "3,1",
     )
     check(
         "failed child: output quarantined", not out.exists() and any((job / "quarantine").iterdir())
@@ -497,7 +511,7 @@ def supervisor_suite() -> None:
         receipt.status == "completed" and (job / "publication.json").is_file(),
     )
     check("receipt reports the load-back change", receipt.max_logit_delta == 0.01)
-    check("receipt names the device", receipt.device == "cpu")
+    check("receipt names the device", receipt.device == "cpu" and receipt.gpu_indices == ())
     check(
         "receipt steps and loss come from the trainer state",
         receipt.global_step == 8 and abs(receipt.final_loss - (4.2 - 8 / 100)) < 1e-9,
@@ -1810,19 +1824,41 @@ sys.modules["ftf0705_task"] = t5
 _spec0705.loader.exec_module(t5)  # its scripted FTF-0705 Host only; its suites do not run
 
 
-def scripted_gpu_host(root: Path, total_gib: int = 80) -> Any:
-    """FTF-0705's scripted host facts (nvidia-smi, container runtime, torch probe) for one GPU of
-    `total_gib` GiB, with the job workspace as the storage path. No real GPU is touched."""
+A100 = ("NVIDIA A100-SXM4-80GB", 80)
+
+
+def scripted_gpu_host(
+    root: Path, total_gib: int = 80, gpus: tuple[tuple[str, int], ...] | None = None
+) -> Any:
+    """FTF-0705's scripted host facts (nvidia-smi, container runtime, torch probe) for `gpus`
+    (name, GiB) at host indices 0.., default one A100 of `total_gib` GiB, with the job workspace
+    as the storage path. No real GPU is touched."""
+    devices = gpus if gpus is not None else ((A100[0], total_gib),)
     host = t5.Host()
     host.work_dirs.add(str(root))
-    device = {
-        "index": 0,
-        "name": "NVIDIA A100-SXM4-80GB",
-        "capability": [8, 0],
-        "total_bytes": total_gib * t5.GIB,
-        "free_bytes": total_gib * t5.GIB,
-    }
-    host.commands[sys.executable] = t5.nv.CommandResult(0, t5.torch_report(devices=[device]), "")
+    host.dirs["/dev"] = ["null", "nvidia-uvm", "nvidiactl", "zero"] + [
+        f"nvidia{i}" for i in range(len(devices))
+    ]
+    host.commands["nvidia-smi"] = t5.nv.CommandResult(
+        0,
+        "".join(
+            f"{i}, {name}, GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789a{i}, 535.104.05, "
+            f"{gib * 1024}, {gib * 1024}, 8.0\n"
+            for i, (name, gib) in enumerate(devices)
+        ),
+        "",
+    )
+    report = [
+        {
+            "index": i,
+            "name": name,
+            "capability": [8, 0],
+            "total_bytes": gib * t5.GIB,
+            "free_bytes": gib * t5.GIB,
+        }
+        for i, (name, gib) in enumerate(devices)
+    ]
+    host.commands[sys.executable] = t5.nv.CommandResult(0, t5.torch_report(devices=report), "")
     return host
 
 
@@ -1916,41 +1952,7 @@ def review_suite() -> None:
         len(made) == 1 and not Path(made[0]).exists(),
     )
 
-    # (3) the GPU profile on scripted FTF-0705 host facts (SUPPORTED), with a stand-in trainer.
-    gpu = fix.build()
-    gpu_out = gpu.root / gpu.config.config_sha256 / "output"
-    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
-    report = record / "report.json"
-    report.write_text(
-        json.dumps({"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.3})
-        + "\n"
-    )
-    gpu_trainer = interpreter(
-        f'if [ "$2" = "-m" ]; then env > {record}/gpu-env; cp -r {source} {gpu_out}; exit 0; fi\n'
-        f"cat {report}\nexit 0\n"
-    )
-    host = scripted_gpu_host(gpu.root)
-    probed = validate_nvidia_environment(gpu_requirements(gpu.root), host)
-    check("the scripted host is SUPPORTED", isinstance(probed, SupportedNvidiaProfile))
-    done = run(
-        gpu,
-        "gpu",
-        environment=gpu_requirements(gpu.root),
-        host=scripted_gpu_host(gpu.root),
-        interpreter=gpu_trainer,
-    )
-    env = dict(
-        line.split("=", 1) for line in (record / "gpu-env").read_text().splitlines() if "=" in line
-    )
-    check(
-        "gpu profile on a SUPPORTED host runs on cuda",
-        done.profile == "gpu"
-        and done.environment_status == "SUPPORTED"
-        and done.environment_code == "supported"
-        and done.receipt.device == "cuda"
-        and done.receipt.status == "completed",
-    )
-    check("the gpu trainer sees exactly GPU 0", env.get("CUDA_VISIBLE_DEVICES") == "0")
+    # (3) the GPU profile on scripted FTF-0705 host facts (SUPPORTED): FTF-R003-P2-F1 below.
     small = fix.build()
     exc = expect(
         "gpu profile on a GPU below the job's memory requirement",
@@ -1967,6 +1969,525 @@ def review_suite() -> None:
     check("below-requirement GPU: nothing launched", not (record / "launched").exists())
 
 
+# -- FTF-R003-P2-F1: the certifier's returned items --------------------------------------------
+
+GOOD_LOAD = {"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.3}
+
+
+def probe_verdict(*devices: tuple[str, int], available: bool = True) -> str:
+    """What `device_probe.py` prints for these visible devices (name, total GiB)."""
+    return json.dumps(
+        {
+            "cuda_available": available,
+            "devices": [{"name": n, "total_memory": gib * t5.GIB} for n, gib in devices],
+        }
+    )
+
+
+def gpu_host_interpreter(
+    record: Path, out: Path, probes: dict[str, str], source: Path | None = None
+) -> str:
+    """A stand-in interpreter for a GPU host: the device probe answers for whatever GPUs the
+    child's own `CUDA_VISIBLE_DEVICES` exposes (`probes[<value>]`; none -> no CUDA), the trainer
+    records its environment and copies a complete output, the load-back reports success."""
+    directory = Path(tempfile.mkdtemp(prefix="ftfr003-probe-"))
+    for key, text in probes.items():
+        (directory / f"visible-{key}.json").write_text(text + "\n")
+    (directory / "load.json").write_text(json.dumps(GOOD_LOAD) + "\n")
+    trainer = f"cp -r {source} {out}; exit 0" if source is not None else "exit 1"
+    return interpreter(
+        f'if [ "$2" = "-m" ]; then env > {record}/trainer-env; touch {record}/launched; '
+        f"{trainer}; fi\n"
+        f'case "$2" in *device_probe.py)\n'
+        f'  printf "%s\\n" "$@" > {record}/probe-argv; env > {record}/probe-env\n'
+        f'  f="{directory}/visible-$CUDA_VISIBLE_DEVICES.json"\n'
+        f'  if [ -f "$f" ]; then cat "$f"; else echo \'{probe_verdict(available=False)}\'; fi\n'
+        f"  exit 0;;\nesac\n"
+        f"cat {directory}/load.json\nexit 0\n"
+    )
+
+
+def env_of(path: Path) -> dict[str, str]:
+    lines = path.read_text().splitlines()
+    return {
+        k: v
+        for k, v in (line.split("=", 1) for line in lines if "=" in line)
+        if k not in ("PWD", "SHLVL", "_", "OLDPWD")
+    }
+
+
+ONE_A100 = (sv.QualifiedGpu(index=0, name=A100[0], memory_total_bytes=80 * t5.GIB),)
+
+
+def gpu_dispatch_suite() -> None:
+    """(1) The GPU profile launches on exactly the GPUs FTF-0705 qualified, and only after a probe
+    child in the trainer's own environment observed them; a CPU fallback or another card is
+    `gpu_unavailable` (blocked), never a receipt."""
+    record = Path(tempfile.mkdtemp(prefix="ftfr003-gpu-"))
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+
+    # One qualified A100 at index 0, observed by the probe: completed on cuda, GPU 0.
+    one = fix.build()
+    one_out = one.root / one.config.config_sha256 / "output"
+    done = run(
+        one,
+        "gpu",
+        environment=gpu_requirements(one.root),
+        host=scripted_gpu_host(one.root),
+        interpreter=gpu_host_interpreter(record, one_out, {"0": probe_verdict(A100)}, source),
+    )
+    check(
+        "gpu profile on a SUPPORTED host whose GPU the probe observed runs on cuda",
+        done.profile == "gpu"
+        and done.environment_status == "SUPPORTED"
+        and done.environment_code == "supported"
+        and done.receipt.device == "cuda"
+        and done.receipt.gpu_indices == (0,)
+        and done.receipt.status == "completed",
+    )
+    trainer_env = env_of(record / "trainer-env")
+    check("the gpu trainer sees exactly GPU 0", trainer_env.get("CUDA_VISIBLE_DEVICES") == "0")
+    check(
+        "the device probe runs as `-I device_probe.py`",
+        (record / "probe-argv").read_text().splitlines() == ["-I", str(sv.DEVICE_PROBE)],
+    )
+    probe_env = env_of(record / "probe-env")
+    check(
+        "the device probe runs in the trainer's exact environment",
+        probe_env == trainer_env and probe_env.get("CUDA_VISIBLE_DEVICES") == "0",
+    )
+
+    # (b) GPU 0 is 16 GiB, GPU 1 is 80 GiB, the job needs 24 GiB: FTF-0705 qualifies (1,).
+    two_gpus = (("NVIDIA A10G", 16), A100)
+    two = fix.build()
+    two_out = two.root / two.config.config_sha256 / "output"
+    probed = validate_nvidia_environment(
+        gpu_requirements(two.root), scripted_gpu_host(two.root, gpus=two_gpus)
+    )
+    check(
+        "the two-GPU host qualifies only GPU 1",
+        isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (1,),
+    )
+    for name in ("trainer-env", "launched"):
+        (record / name).unlink(missing_ok=True)
+    done = run(
+        two,
+        "gpu",
+        environment=gpu_requirements(two.root),
+        host=scripted_gpu_host(two.root, gpus=two_gpus),
+        interpreter=gpu_host_interpreter(
+            record,
+            two_out,
+            {"0": probe_verdict(("NVIDIA A10G", 16)), "1": probe_verdict(A100)},
+            source,
+        ),
+    )
+    check(
+        "(b) the trainer sees only the qualified GPU 1, never GPU 0",
+        env_of(record / "trainer-env").get("CUDA_VISIBLE_DEVICES") == "1",
+    )
+    check(
+        "(b) the receipt names the qualified GPU",
+        done.receipt.device == "cuda" and done.receipt.gpu_indices == (1,),
+    )
+    # Two qualified A100s: the trainer sees both, in order, and the receipt names both.
+    pair = fix.build()
+    pair_out = pair.root / pair.config.config_sha256 / "output"
+    for name in ("trainer-env", "launched"):
+        (record / name).unlink(missing_ok=True)
+    probed = validate_nvidia_environment(
+        gpu_requirements(pair.root), scripted_gpu_host(pair.root, gpus=(A100, A100))
+    )
+    check(
+        "the 2xA100 host qualifies both GPUs",
+        isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (0, 1),
+    )
+    done = run(
+        pair,
+        "gpu",
+        environment=gpu_requirements(pair.root),
+        host=scripted_gpu_host(pair.root, gpus=(A100, A100)),
+        interpreter=gpu_host_interpreter(
+            record, pair_out, {"0,1": probe_verdict(A100, A100)}, source
+        ),
+    )
+    pair_env = env_of(record / "trainer-env")
+    check(
+        "2xA100: the trainer sees both qualified GPUs, in order, in PCI bus numbering",
+        pair_env.get("CUDA_VISIBLE_DEVICES") == "0,1"
+        and pair_env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID",
+    )
+    check(
+        "2xA100: the receipt names both GPUs",
+        done.receipt.device == "cuda" and done.receipt.gpu_indices == (0, 1),
+    )
+
+    # (b') the environment exposes the 16 GiB card under the qualified index: blocked.
+    for name in ("trainer-env", "launched"):
+        (record / name).unlink(missing_ok=True)
+    wrong = fix.build()
+    exc = expect(
+        "(b) the probe observes an unqualified card",
+        lambda: run(
+            wrong,
+            "gpu",
+            environment=gpu_requirements(wrong.root),
+            host=scripted_gpu_host(wrong.root, gpus=two_gpus),
+            interpreter=gpu_host_interpreter(
+                record,
+                wrong.root / wrong.config.config_sha256 / "output",
+                {"1": probe_verdict(("NVIDIA A10G", 16))},
+                source,
+            ),
+        ),
+        "gpu_unavailable",
+        "trainer_environment_sees_other_gpus",
+    )
+    check("(b) an unqualified card is state blocked", getattr(exc, "state", None) == "blocked")
+    check("(b) an unqualified card: nothing launched", not (record / "launched").exists())
+
+    # (a) a scripted SUPPORTED host, the REAL interpreter and the real pinned torch on this
+    # CPU-only box: the probe sees no CUDA device, so the run is blocked, never a cuda receipt.
+    real = fix.build()
+    exc = expect(
+        "(a) real interpreter on a host with no CUDA device behind the scripted facts",
+        lambda: run(
+            real,
+            "gpu",
+            environment=gpu_requirements(real.root),
+            host=scripted_gpu_host(real.root),
+            interpreter=sys.executable,
+        ),
+        "gpu_unavailable",
+        "trainer_environment_has_no_cuda_device",
+    )
+    job = real.root / real.config.config_sha256
+    check("(a) a CPU fallback is state blocked", getattr(exc, "state", None) == "blocked")
+    check(
+        "(a) a CPU fallback launched no trainer",
+        not (job / "output").exists() and not (job / "run" / "axolotl.log").exists(),
+    )
+
+    # The supervisor's own device rules.
+    case, compiled, job = compiled_job()
+    for label, kind, gpus in (
+        ("cuda without qualified GPUs", "cuda", ()),
+        ("cpu with GPUs", "cpu", ONE_A100),
+        ("the same GPU twice", "cuda", ONE_A100 * 2),
+    ):
+        expect(
+            f"device rule: {label}",
+            lambda d=kind, g=gpus: supervise(  # type: ignore[misc]
+                compiled, job, interpreter("exit 1\n"), device=d, gpus=g
+            ),
+            "device_invalid",
+            "cuda_runs_on_its_qualified_gpus_and_cpu_on_none",
+        )
+    cpu_record = Path(tempfile.mkdtemp(prefix="ftfr003-cpu-"))
+    expect(
+        "the cpu device runs no device probe",
+        lambda: supervise(
+            compiled, job, gpu_host_interpreter(cpu_record, job / "output", {}), device="cpu"
+        ),
+        "child_failed",
+    )
+    check("cpu: no probe child", not (cpu_record / "probe-argv").exists())
+    check("cpu: the trainer launched", (cpu_record / "launched").exists())
+
+    # Probe verdicts, one at a time (the stand-in trainer exits 1: `child_failed` means the probe
+    # accepted the device and the trainer was launched).
+    gib80 = 80 * t5.GIB
+    tolerance = int(gib80 * sv.GPU_MEMORY_TOLERANCE)
+
+    def verdict(text: str, code: int = 0) -> str:
+        report = Path(tempfile.mkdtemp(prefix="ftfr003-pv-")) / "verdict"
+        report.write_text(text)
+        return interpreter(
+            f'if [ "$2" = "-m" ]; then touch {cpu_record}/probed-launch; exit 1; fi\n'
+            f"cat {report}\nexit {code}\n"
+        )
+
+    def seen(**over: Any) -> str:
+        return json.dumps(
+            {
+                "cuda_available": True,
+                "devices": [{"name": A100[0], "total_memory": gib80, **over}],
+            }
+        )
+
+    accepted = (
+        ("exactly the qualified GPU", seen() + "\n"),
+        ("memory at +10%", seen(total_memory=gib80 + tolerance) + "\n"),
+        ("memory at -10%", seen(total_memory=gib80 - tolerance) + "\n"),
+        ("the last verdict line counts", probe_verdict() + "\n" + seen() + "\n"),
+        ("log lines around the verdict", "warming up\n" + seen() + "\ndone\n"),
+    )
+    for label, text in accepted:
+        expect(
+            f"probe accepted: {label}",
+            lambda t=text: supervise(  # type: ignore[misc]
+                compiled, job, verdict(t), device="cuda", gpus=ONE_A100
+            ),
+            "child_failed",
+        )
+    refused = (
+        ("probe exits non-zero", seen() + "\n", 1, "device_probe_gave_no_verdict"),
+        ("probe prints nothing", "", 0, "device_probe_gave_no_verdict"),
+        ("verdict is not JSON", "{not json\n", 0, "device_probe_gave_no_verdict"),
+        ("verdict is a list", "[1]\n", 0, "device_probe_gave_no_verdict"),
+        (
+            "no CUDA (a CPU fallback)",
+            probe_verdict(available=False) + "\n",
+            0,
+            "trainer_environment_has_no_cuda_device",
+        ),
+        (
+            "cuda_available not a boolean",
+            json.dumps({"cuda_available": "true", "devices": []}) + "\n",
+            0,
+            "trainer_environment_has_no_cuda_device",
+        ),
+        (
+            "devices not a list",
+            json.dumps({"cuda_available": True, "devices": {}}) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        ("no device visible", probe_verdict() + "\n", 0, "trainer_environment_sees_other_gpus"),
+        (
+            "an extra device visible",
+            probe_verdict(A100, A100) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        (
+            "another card",
+            probe_verdict(("NVIDIA A10G", 80)) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        (
+            "memory beyond +10%",
+            seen(total_memory=gib80 + tolerance + 1) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        (
+            "memory beyond -10%",
+            seen(total_memory=gib80 - tolerance - 1) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        (
+            "memory not an integer",
+            seen(total_memory=float(gib80)) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+        (
+            "a device that is not an object",
+            json.dumps({"cuda_available": True, "devices": [A100[0]]}) + "\n",
+            0,
+            "trainer_environment_sees_other_gpus",
+        ),
+    )
+    for label, text, code, reason in refused:
+        (cpu_record / "probed-launch").unlink(missing_ok=True)
+        exc = expect(
+            f"probe refused: {label}",
+            lambda t=text, c=code: supervise(  # type: ignore[misc]
+                compiled, job, verdict(t, c), device="cuda", gpus=ONE_A100
+            ),
+            "gpu_unavailable",
+            reason,
+        )
+        check(f"probe refused ({label}): blocked", getattr(exc, "state", None) == "blocked")
+        check(f"probe refused ({label}): no launch", not (cpu_record / "probed-launch").exists())
+    # A verdict an earlier probe left behind is never read as this one's.
+    (job / "run").mkdir(parents=True, exist_ok=True)
+    (job / "run" / "device_probe.log").write_text(seen() + "\n")
+    expect(
+        "a stale probe verdict",
+        lambda: supervise(compiled, job, verdict(""), device="cuda", gpus=ONE_A100),
+        "gpu_unavailable",
+        "device_probe_gave_no_verdict",
+    )
+    saved = sv.DEVICE_PROBE_SECONDS
+    sv.DEVICE_PROBE_SECONDS = 1  # type: ignore[misc]
+    try:
+        hangs = interpreter(f'if [ "$2" = "-m" ]; then touch {cpu_record}/hung; fi\nsleep 30\n')
+        expect(
+            "a probe that hangs",
+            lambda: supervise(compiled, job, hangs, device="cuda", gpus=ONE_A100),
+            "gpu_unavailable",
+            "device_probe_timed_out",
+        )
+        check("a hung probe launched no trainer", not (cpu_record / "hung").exists())
+    finally:
+        sv.DEVICE_PROBE_SECONDS = saved  # type: ignore[misc]
+
+
+def device_probe_main(available: bool, devices: list[tuple[str, int]]) -> tuple[int, Any]:
+    """`device_probe.main` against a stand-in torch exposing `devices` (name, total bytes)."""
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: available,
+        device_count=lambda: len(devices),
+        get_device_properties=lambda i: types.SimpleNamespace(
+            name=devices[i][0], total_memory=devices[i][1]
+        ),
+    )
+    stdout = io.StringIO()
+    with (
+        unittest.mock.patch.dict(sys.modules, {"torch": torch}),
+        contextlib.redirect_stdout(stdout),
+    ):
+        code = device_probe.main()
+    return code, json.loads(stdout.getvalue())
+
+
+def device_probe_suite() -> None:
+    """The probe child reports what the trainer's environment exposes, device by device."""
+    code, report = device_probe_main(True, [("GPU-A", 5), ("GPU-B", 7)])
+    check(
+        "device probe: every visible device, in order, with its name and total memory",
+        code == 0
+        and report
+        == {
+            "cuda_available": True,
+            "devices": [
+                {"name": "GPU-A", "total_memory": 5},
+                {"name": "GPU-B", "total_memory": 7},
+            ],
+        },
+    )
+    code, report = device_probe_main(False, [("GPU-A", 5)])
+    check(
+        "device probe: no CUDA means no devices are listed",
+        code == 0 and report == {"cuda_available": False, "devices": []},
+    )
+
+
+def group_kill_suite() -> None:
+    """(2) A trainer that exits 0 leaving a same-group background child: the child is killed when
+    the trainer exits, so it can never rewrite the adapter after publication."""
+    case, compiled, job = compiled_job()
+    out = job / "output"
+    record = Path(tempfile.mkdtemp(prefix="ftfr003-grp-"))
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+    report = record / "load.json"
+    report.write_text(json.dumps(GOOD_LOAD) + "\n")
+    lingering = interpreter(
+        f'if [ "$2" = "-m" ]; then cp -r {source} {out}\n'
+        f"  ( while [ ! -f {job}/publication.json ]; do sleep 0.05; done\n"
+        f"    printf rewritten > {out}/adapter_model.safetensors; touch {record}/rewrote ) &\n"
+        f"  exit 0\nfi\ncat {report}\nexit 0\n"
+    )
+    receipt = supervise(compiled, job, lingering)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not (record / "rewrote").exists():
+        time.sleep(0.1)
+    published = {name: digest for name, _size, digest in receipt.artifact.files}
+    check(
+        "a same-group child left by the trainer never rewrites the published adapter",
+        not (record / "rewrote").exists()
+        and published["adapter_model.safetensors"] == sha(out / "adapter_model.safetensors"),
+    )
+
+
+def boundary_fetch_suite() -> None:
+    """(3) run_training_job's base-artifact fetch defaults to the boundary-routed transport on
+    `training`: with a private boundary configured, an object store that is not a declared
+    `training` endpoint is refused, and a declared one is reached through the boundary."""
+    import packages.security.privacy_boundary as pb
+    from packages.security.url_policy import ConnectionPolicy
+
+    manifest = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+    routed: list[tuple[str, str]] = []
+
+    class Response:
+        def __init__(self, answer: Any) -> None:
+            self.status = answer.status
+            self.reason = "OK"
+            self.msg = email.message.Message()
+            for key, value in answer.headers.items():
+                self.msg[key] = value
+            self._body = io.BytesIO(answer.body)
+            self.length = len(answer.body)
+
+        def read(self, amt: int | None = None) -> bytes:
+            data = self._body.read(amt)
+            self.length -= len(data)
+            return data
+
+        def close(self) -> None:
+            pass
+
+    def job(case: fix.Case, connection: Any) -> tr.TrainingRun:
+        # No `fetch=`: the default transport is what is under test.
+        return tr.run_training_job(
+            case.config,
+            case.artifact,
+            profile="cpu_proof",
+            environment=requirements(case.root),
+            connection=connection,
+            workspace_root=case.root,
+            mount_datasets=fix.mount,
+            splits_of=lambda _m: case.splits(),
+            # Plain http, as the boundary manifest declares the training object store.
+            policy=ConnectionPolicy(
+                name="ftfr003-f1",
+                allowed_schemes=frozenset({"http"}),
+                allowed_ports=frozenset({8333}),
+            ),
+            interpreter=interpreter("exit 1\n"),
+        )
+
+    os.environ["SOVRA_PRIVATE_BOUNDARY"] = str(manifest)
+    pb._RUNTIME.clear()
+    try:
+        outside = fix.build()
+        refused: Any = None
+        with unittest.mock.patch.object(pb, "_open", side_effect=AssertionError("socket")):
+            try:
+                job(outside, fix.fx.CONNECTION)
+            except Exception as exc:  # noqa: BLE001 - the refusal's type and text are checked
+                refused = exc
+        check(
+            "boundary: an object store that is not a declared training endpoint is refused "
+            "by the boundary, before any socket",
+            type(refused).__name__ == "OutboundPolicyError"
+            and str(refused) == "destination is outside the declared private boundary",
+        )
+        inside = fix.build()
+
+        def through_boundary(
+            url: str, endpoint: Any, method: str, headers: Any, body: Any, timeout: float
+        ) -> Any:
+            routed.append((endpoint.name, url))
+            answer = inside.store.fetch(url, None, method=method, headers=headers, body=body)
+            return types.SimpleNamespace(close=lambda: None), Response(answer)
+
+        declared = dataclasses.replace(
+            fix.fx.CONNECTION,
+            endpoint=dataclasses.replace(fix.fx.CONNECTION.endpoint, host="127.0.0.1"),
+        )
+        with unittest.mock.patch.object(pb, "_open", through_boundary):
+            expect(
+                "boundary: a declared training endpoint is reached and the job runs on",
+                lambda: job(inside, declared),
+                "child_failed",
+            )
+        check(
+            "boundary: every base-artifact request went through the boundary's training "
+            "object store",
+            bool(routed) and {name for name, _url in routed} == {"object-store"},
+        )
+    finally:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     preflight_suite()
@@ -1978,6 +2499,10 @@ def main() -> None:
     stage_suite()
     advisory_suite()
     review_suite()
+    gpu_dispatch_suite()
+    device_probe_suite()
+    group_kill_suite()
+    boundary_fetch_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:
