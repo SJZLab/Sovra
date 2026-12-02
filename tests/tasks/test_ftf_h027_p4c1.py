@@ -24,6 +24,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c1.py
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import os
 import re
@@ -773,6 +774,96 @@ def test_resolver_size() -> None:
     )
 
 
+def test_resolver_contract() -> None:
+    """The resolver's whole contract on the routed path (FTF-H027-P4c changed this function,
+    so every branch is re-pinned here): refusals before any request, each transport and
+    response outcome typed, and the verified result's fields."""
+    calls: list[str] = []
+
+    def answering(
+        status: int, body: bytes = b"abc", etag: str = '"0123456789abcdef0123456789abcdef"'
+    ):  # noqa: ANN202, E501
+        def fetch(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+            calls.append(url)
+            return GuardedResponse(status=status, headers={"ETag": etag}, body=body, final_url=url)
+
+        return fetch
+
+    def raising(exc: BaseException):  # noqa: ANN202
+        def fetch(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+            calls.append(url)
+            raise exc
+
+        return fetch
+
+    connection = t6.CONNECTION
+    good = f"s3://{t6.BUCKET}/{t6.PREFIX}model.safetensors"
+    resolve = s3_resolver.resolve_private_s3_object
+    for label, uri, version, expected in (
+        ("another bucket", f"s3://other/{t6.PREFIX}m", "v1", s3_resolver.BucketMismatchError),
+        ("another tenant's key", f"s3://{t6.BUCKET}/org-x/models/m", "v1",
+         s3_resolver.CrossTenantPrefixError),
+        ("a blank version", good, "  ", s3_resolver.ObjectVersionUnavailableError),
+        ("an empty version", good, "", s3_resolver.ObjectVersionUnavailableError),
+    ):  # fmt: skip
+        calls.clear()
+        exc = _err(
+            lambda u=uri, v=version: resolve(u, v, connection=connection, fetch=answering(200))
+        )
+        check(
+            "FTF-H027-P4C1-R",
+            f"{label} is refused before any request ({exc!r})",
+            type(exc) is expected and calls == [],
+        )
+    outcomes: tuple[tuple[str, Any, type[Exception]], ...] = (
+        ("a 404", answering(404), s3_resolver.ObjectVersionUnavailableError),
+        ("a 500", answering(500), s3_resolver.PrivateS3ResolutionError),
+        ("a 206", answering(206), s3_resolver.PrivateS3ResolutionError),
+        ("an unreachable store", raising(OutboundGuardError("down")),
+         s3_resolver.PrivateS3ResolutionError),
+        ("a refused destination", raising(OutboundPolicyError("no")),
+         s3_resolver.DestinationRefusedError),
+    )  # fmt: skip
+    for label, fetch, outcome in outcomes:
+        exc = _err(lambda f=fetch: resolve(good, "v1", connection=connection, fetch=f))
+        check("FTF-H027-P4C1-R", f"{label} is {outcome.__name__} ({exc!r})", type(exc) is outcome)
+    exc = _err(
+        lambda: resolve(
+            good, "v1", connection=connection, expected_size_bytes=4, fetch=answering(200)
+        )
+    )
+    check(
+        "FTF-H027-P4C1-R",
+        f"a short body against a known size is PartialUploadError ({exc!r})",
+        type(exc) is s3_resolver.PartialUploadError,
+    )
+    calls.clear()
+    result = resolve(good, "v7", connection=connection, expected_size_bytes=3, fetch=answering(200))
+    check(
+        "FTF-H027-P4C1-R",
+        f"a verified object reports its own fields, the digest from the body ({result})",
+        len(calls) == 1
+        and f"/{t6.BUCKET}/{t6.PREFIX}model.safetensors" in calls[0]
+        and "versionId=v7" in calls[0]
+        and result.bucket == t6.BUCKET
+        and result.key == f"{t6.PREFIX}model.safetensors"
+        and result.version_id == "v7"
+        and result.size_bytes == 3
+        and result.sha256_hex == hashlib.sha256(b"abc").hexdigest()
+        and result.etag_raw == "0123456789abcdef0123456789abcdef"
+        and result.etag_looks_like_content_hash is True,
+    )
+    multipart = resolve(good, "v7", connection=connection, fetch=answering(200, etag='"abc-2"'))
+    bare = resolve(good, "v7", connection=connection, fetch=answering(200, etag=""))
+    check(
+        "FTF-H027-P4C1-R",
+        "a multipart or missing ETag is never taken as a content hash",
+        multipart.etag_looks_like_content_hash is False
+        and bare.etag_raw == ""
+        and bare.etag_looks_like_content_hash is False,
+    )
+
+
 def test_registry_digest_routing() -> None:
     import dataclasses
 
@@ -1090,6 +1181,7 @@ def main() -> int:
     test_acquisition_stage()
     test_inspect_composition()
     test_resolver_size()
+    test_resolver_contract()
     test_registry_digest_routing()
     test_loader_refusals()
     test_content_length()
