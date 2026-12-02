@@ -566,17 +566,13 @@ class _Supervision:
 @dataclass(frozen=True)
 class EngineGroup:
     """The engine's recorded process-group identity -- the ONE place it is held: the group id is
-    the engine leader's pid (it starts its own session) and `start_ticks` is the leader's start
+    the engine leader's pid (it starts its own session), and `start_ticks` is the leader's start
     time (`/proc/<pid>/stat` field 22). Everything that ends an engine verifies this group through
     `group_members` (supervision, `stop`'s orphan path, a lost store); the run file records it as
     `engine_pid` / `engine_start_time`."""
 
-    leader_pid: int
+    pgid: int  # = the leader's pid
     start_ticks: int
-
-    @property
-    def pgid(self) -> int:
-        return self.leader_pid
 
     @classmethod
     def from_run_file(cls, record: Mapping[str, object]) -> EngineGroup | None:
