@@ -3241,6 +3241,10 @@ jobs:
         run: uv sync --all-packages --frozen --extra axolotl
       - name: Prove the Axolotl config compiler against the installed release
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p1.py
+      - name: Prove the Axolotl supervisor (fault paths, stage, lock)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p2.py
+      - name: Prove the Axolotl supervisor with a real CPU training run
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p2_real_run.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
