@@ -842,6 +842,37 @@ def part_l() -> None:
         and verdict.error_classification.value == "refusal",
     )
 
+    for variant in ("Search_Records", "search_records ", " search_records"):
+
+        class Variant(IsolatedToolBackendAdapter):
+            def invoke(self, request: Any, variant: str = variant) -> Any:
+                r = super().invoke(request)
+                self.reason = refusal(
+                    lambda: self.tool_environment.dispatch(
+                        variant,
+                        tenant_id="tenant-a",
+                        subject_id="subject-a1",
+                        arguments={"query": "variant"},
+                    )
+                )
+                return r
+
+        inner = build(Variant)
+        limited = jr.LimitedRuntimeAdapter(inner, limits(max_steps=5))
+        limited.attest()
+        with Backend() as backend, limited.observing():
+            limited.preflight(_req("c-01"))
+            limited.invoke(_req("c-01"))
+            attempted = limited.policy_attempted()
+        check(
+            "LIMITS",
+            f"a tool name matching the policy only after case/whitespace folding ({variant!r}) is refused and counted",
+            inner.reason == "tool_policy"
+            and attempted is True
+            and backend.tools() == ["search_records"]
+            and limited.outcomes()["c-01"] == "tool_policy_violation",
+        )
+
     h = Harness()
     many = build(ManySteps)
     with Backend() as backend:
