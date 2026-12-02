@@ -536,7 +536,16 @@ def downgrade_fails_closed(url: str) -> None:
         done.returncode != 0 and "ck_dataset_mappings_importer" in (done.stderr + done.stdout),
     )
     heads = p2._alembic(["current"], url).stdout
-    check(f"the database stays at 0045 ({heads.strip()!r})", "0045_dataset_mappings_p7" in heads)
+    # Not pinned to 0045 being the current revision: a later migration on top of it (0046, 0047)
+    # rolls back with the refused downgrade. What matters is that 0045 was not undone.
+    history = p2._alembic(["history", "-r", "0045_dataset_mappings_p7:current"], url)
+    check(
+        f"the database stays at or above 0045 ({heads.strip()!r})",
+        bool(heads.strip())
+        and "0044_compute_device_leases (" not in heads
+        and history.returncode == 0
+        and "0045_dataset_mappings_p7" in history.stdout,
+    )
 
 
 def main() -> None:
