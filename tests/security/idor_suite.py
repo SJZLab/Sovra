@@ -143,6 +143,8 @@ BODY_SLOT_KINDS: dict[str, tuple[str, bool, str]] = {
     "quality_report_id": ("dataset_quality_report", True, ""),
     "issue_id": ("dataset_quality_issue", True, ""),
     "successor_dataset_id": ("dataset", True, ""),
+    "dataset_id": ("dataset", True, ""),
+    "record_id": ("review_item", True, ""),
     "agent_manifest_id": ("agent_manifest", True, ""),
     "reviewer_id": ("member_identity", True, ""),
     "parent_model_version_id": ("model_version", True, ""),
@@ -400,6 +402,13 @@ _ROWS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
     ),
     ("POST", _PP + "/dataset-splits/{manifest_id}/reject", (), (), ()),
     ("GET", _PP + "/requirements", (), (), ()),
+    ("GET", _PP + "/reviews", (), ("after",), ()),
+    ("POST", _PP + "/reviews", (), (), ("dataset_id",)),
+    ("POST", _PP + "/reviews/reviewers/sync", (), (), ()),
+    ("GET", _PP + "/reviews/{queue_id}", (), (), ()),
+    ("GET", _PP + "/reviews/{queue_id}/items", (), (), ()),
+    ("POST", _PP + "/reviews/{queue_id}/reconcile", (), (), ()),
+    ("POST", _PP + "/reviews/{queue_id}/responses", (), (), ("record_id",)),
     ("GET", _EXPORTS, (), ("after",), ()),
     ("POST", _EXPORTS, (), (), ()),
     ("GET", _EXPORTS + "/{export_id}", (), (), ()),
@@ -885,6 +894,12 @@ _GITHUB_DNS = (
     r"for 'github-api\.invalid': \[Errno -?\d+\] [^\n]+"
 )
 
+_ARGILLA_REASON = (
+    "Argilla is not configured in the suite's stack: the only component binding seeded there is "
+    "MLflow, so the review scope has no component_key='argilla' binding and the route stops at "
+    "the binding (review_export_routes._endpoint_of) before any secret read or Argilla call"
+)
+
 #: The CLOSED table of own-cell 5xx answers (certifier RETURN B1b). Anything not listed here
 #: that answers 5xx to an own request fails its positive control.
 UNROUTABLE_UPSTREAM: dict[tuple[str, str], UnroutableUpstream] = {
@@ -893,6 +908,21 @@ UNROUTABLE_UPSTREAM: dict[tuple[str, str], UnroutableUpstream] = {
     ),
     ("POST", _TC + "/github-source-snapshot"): UnroutableUpstream(
         502, _GITHUB_DNS, 4, _GITHUB_REASON
+    ),
+    # FTF-R006-P5a: the review routes that must reach the scope's Argilla binding. Their success
+    # paths (items read, reconcile, a response write 201/200, reviewer sync) are proven against
+    # the real argilla-server 2.8.0 in tests/integration/test_argilla_review_queue_routes.py.
+    ("GET", _PP + "/reviews/{queue_id}/items"): UnroutableUpstream(
+        503, "argilla_not_configured", 9, _ARGILLA_REASON
+    ),
+    ("POST", _PP + "/reviews/{queue_id}/reconcile"): UnroutableUpstream(
+        503, "argilla_not_configured", 6, _ARGILLA_REASON
+    ),
+    ("POST", _PP + "/reviews/{queue_id}/responses"): UnroutableUpstream(
+        503, "argilla_not_configured", 12, _ARGILLA_REASON
+    ),
+    ("POST", _PP + "/reviews/reviewers/sync"): UnroutableUpstream(
+        503, "argilla_not_configured", 4, _ARGILLA_REASON
     ),
 }
 
