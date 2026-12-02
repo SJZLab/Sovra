@@ -7,6 +7,7 @@ becomes one stable `ObjectStoreFailure` code; nothing is retried into a success 
 - `object_store_denied`            the store refused the caller's identity (401/403);
 - `object_store_bucket_missing`    the bucket does not exist (404 `NoSuchBucket`);
 - `object_store_unreachable`       no HTTP answer (connection refused, DNS, timeout, reset);
+- `object_store_outside_boundary`  the private boundary refused the endpoint (FTF-H027-P4b);
 - `object_store_readback_mismatch` the object read back differs from what was written;
 - `object_store_delete_unverified` the probe object is still present after its delete;
 - `object_store_error`             any other S3 error response.
@@ -28,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -143,7 +145,7 @@ class S3ProbeClient:
             url, data=body if body else None, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:  # noqa: S310
+            with _open(req, self.timeout_seconds) as resp:  # type: ignore[attr-defined]
                 return bytes(resp.read())
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:_MAX_ERROR_BODY]
@@ -156,6 +158,36 @@ class S3ProbeClient:
             except ET.ParseError:
                 pass
             raise S3ProbeError(exc.code, code) from exc
+
+
+class S3ProbeRefused(Exception):
+    """The declared private boundary refused the object store before any request
+    (FTF-H027-P4b): not an outage, never retried as one."""
+
+
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+
+
+def _open(req: urllib.request.Request, timeout: float) -> object:
+    """urllib with no private boundary configured; through it on the `training`
+    surface when `SOVRA_PRIVATE_BOUNDARY` is present (set, even empty, which fails
+    closed). The boundary module is imported only then, so the worker keeps working
+    without the API package when no boundary is configured."""
+    if _BOUNDARY_ENV_VAR not in os.environ:
+        return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    from packages.security.privacy_boundary import (
+        PrivacyBoundaryError,
+        runtime_private_boundary,
+        urlopen_in_boundary,
+    )
+    from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
+
+    try:
+        return urlopen_in_boundary(
+            req, boundary=runtime_private_boundary(), surface="training", timeout=timeout
+        )
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise S3ProbeRefused("object store outside the declared private boundary") from None
 
 
 def _failure_for(exc: S3ProbeError) -> ObjectStoreFailure:
@@ -182,6 +214,10 @@ class S3RoundTripProbe:
             self.client.request("DELETE", self.bucket, key)
         except S3ProbeError as exc:
             raise _failure_for(exc) from exc
+        except S3ProbeRefused:
+            raise ObjectStoreFailure(
+                "object_store_outside_boundary", "not a declared training endpoint"
+            ) from None
         except _NETWORK_ERRORS as exc:
             raise ObjectStoreFailure("object_store_unreachable", type(exc).__name__) from exc
         try:

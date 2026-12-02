@@ -1180,6 +1180,119 @@ def test_refresh_rejected_by_provider_ends_the_session() -> None:
             )
 
 
+class _TokenEndpointHandler(BaseHTTPRequestHandler):
+    """A real token / JWKS endpoint answering 400 on /bad and a JSON object with no
+    id_token on /no-id-token."""
+
+    def _answer(self) -> None:
+        if self.path == "/bad":
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b'{"access_token": "a"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _answer
+    do_POST = _answer
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+def _token_error(fn: object) -> tuple[type[BaseException] | None, str | None]:
+    try:
+        fn()  # type: ignore[operator]
+    except TokenValidationError as exc:
+        return TokenValidationError, exc.reason
+    except Exception as exc:  # noqa: BLE001 - the type is the assertion
+        return type(exc), None
+    return None, None
+
+
+def test_identity_provider_failures_keep_their_own_codes() -> None:
+    """The default opener (plain urllib with no private boundary configured): a token
+    endpoint error status, a response with no id_token and an unreachable endpoint
+    each keep their own outcome; none is swallowed or re-labelled (FTF-H027-P4b
+    requalification of the identity transport)."""
+    import urllib.error
+
+    from app.auth.oidc_login import (
+        exchange_code_for_tokens,
+        exchange_refresh_token,
+        fetch_jwks,
+    )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TokenEndpointHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    closed = f"http://127.0.0.1:{free_port()}"
+    try:
+
+        def settings(token_endpoint: str) -> OidcSettings:
+            env = _base_settings_env(server.server_address[1], 8000)
+            env["SOVRA_OIDC_TOKEN_ENDPOINT"] = token_endpoint
+            return OidcSettings.from_env(env, production=False)
+
+        def exchange(endpoint: str) -> object:
+            return exchange_code_for_tokens(
+                settings(endpoint), code="c", code_verifier="v", client_secret=CLIENT_SECRET
+            )
+
+        def refresh(endpoint: str) -> object:
+            return exchange_refresh_token(
+                settings(endpoint), refresh_token="r", client_secret=CLIENT_SECRET
+            )
+
+        cases = [
+            (
+                "exchange: error status",
+                lambda: exchange(f"{base}/bad"),
+                (TokenValidationError, "token_exchange_failed"),
+            ),
+            (
+                "exchange: no id_token",
+                lambda: exchange(f"{base}/no-id-token"),
+                (TokenValidationError, "token_exchange_failed"),
+            ),
+            (
+                "exchange: unreachable",
+                lambda: exchange(f"{closed}/token"),
+                (urllib.error.URLError, None),
+            ),
+            (
+                "refresh: error status",
+                lambda: refresh(f"{base}/bad"),
+                (TokenValidationError, "refresh_failed"),
+            ),
+            (
+                "refresh: no id_token",
+                lambda: refresh(f"{base}/no-id-token"),
+                (TokenValidationError, "refresh_failed"),
+            ),
+            (
+                "refresh: unreachable",
+                lambda: refresh(f"{closed}/token"),
+                (urllib.error.URLError, None),
+            ),
+            (
+                "jwks: unreachable",
+                lambda: fetch_jwks(f"{closed}/jwks"),
+                (urllib.error.URLError, None),
+            ),
+        ]
+        for label, fn, expected in cases:
+            got = _token_error(fn)
+            check("FTF-0101", f"{label} -> {expected[0].__name__} {expected[1]}", got == expected)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> None:
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

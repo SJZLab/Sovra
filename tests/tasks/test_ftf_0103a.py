@@ -959,6 +959,56 @@ def test_session_resolver_malformed_claims_and_decision_events() -> None:
 # -- 6. main.create_app: production flag + shared logout revocation ----------
 
 
+def test_create_app_states_the_private_boundary_at_start() -> None:
+    """FTF-H027-P4b: `create_app` loads the private boundary once at start and logs its
+    state: unset is a warning that it is not enforced; set names the boundary."""
+    import logging
+
+    import packages.security.privacy_boundary as pb
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Keep(level=logging.DEBUG)
+    logger = logging.getLogger("sovra.api")
+    old_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    manifest = str(ROOT / "infra" / "policies" / "private_data_plane.yaml")
+    try:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+        _build_real_app()
+        unset = [(r.levelno, r.getMessage()) for r in records]
+        records.clear()
+        os.environ["SOVRA_PRIVATE_BOUNDARY"] = manifest
+        pb._RUNTIME.clear()
+        _build_real_app()
+        configured = [(r.levelno, r.getMessage()) for r in records]
+    finally:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    check(
+        "FTF-0103A",
+        "an unset private boundary is logged as not enforced",
+        (logging.WARNING, "private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset")
+        in unset,
+    )
+    check(
+        "FTF-0103A",
+        "a configured private boundary is logged by id",
+        any(
+            level == logging.INFO and msg.startswith("private boundary enforced: sovra-local-stack")
+            for level, msg in configured
+        ),
+    )
+
+
 def test_create_app_honours_the_production_flag() -> None:
     from app.auth.oidc_settings import OidcConfigurationError
 
