@@ -1686,9 +1686,10 @@ class BYOCKubernetesProvider:
         }
         # FTF-0804-F1: what a declared workload identity needs from the network (and a GKE
         # metadata allowance in use), stated to the operator with its unverified status.
-        for key in ("workload_identity_network", "cloud_metadata_egress"):
-            if key in evidence:
-                controls[key] = evidence[key]
+        if "workload_identity_network" in evidence:
+            controls["workload_identity_network"] = evidence["workload_identity_network"]
+        if "cloud_metadata_egress" in evidence:
+            controls["cloud_metadata_egress"] = evidence["cloud_metadata_egress"]
         return controls
 
     async def estimate(
