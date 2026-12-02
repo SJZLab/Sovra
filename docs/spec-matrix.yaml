@@ -9991,15 +9991,25 @@ FTF-0806:
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Actual compute cost
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-22; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-22; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
+    PROVISIONAL, P1: workers/training/actual_compute_cost.py reconcile_actual_cost reconciles the
+    instance lifetime (the lease's own acquisition and release, priced at the dated per-GPU-hour rate
+    and rounded up), the provider meter, the provider invoice and the committed minimum into a typed
+    ActualCost (SETTLED or PENDING) or BlockedCost. Cancellation never erases a started instance; a
+    late or partial bill stays PENDING with the outstanding charge; a missing rate, a currency
+    mismatch or an unknown start is BLOCKED; a final invoice below the accrual stays PENDING. Called by the worker entry compute-cost
+    (actual_cost_binding reads the lease, the FTF-0808 record and the FTF-1301 profile). Not built
+    yet (P2, first item: a PostgreSQL 16 integration proof of the binding as the restricted app role, other organisation reading as missing): the durable cost ledger (a migration the Control plane numbers), the 08 get_cost
+    contract entry and the provider get_cost methods. Not self-certified (Law 4).
+  proof_state: L1-PROVEN
+  proving_symbol: reconcile_actual_cost
+  proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
   certification_state: PROVISIONAL
   criticality: MUST
