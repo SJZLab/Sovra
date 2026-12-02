@@ -339,6 +339,9 @@ def _load_back(
     ids_file = run_directory / "load_check_ids.json"
     ids_file.write_text(json.dumps(list(ids)), "ascii")
     report = run_directory / "load_check.log"
+    # A fresh report per check: a verdict left by an earlier check must never be read as this
+    # one's (a child that exits 0 and prints nothing is a failed load-back, not a passed one).
+    report.unlink(missing_ok=True)
     argv = [interpreter, "-I", str(LOAD_CHECK), str(base_directory), str(output_directory)]
     argv.append(str(ids_file))
     try:

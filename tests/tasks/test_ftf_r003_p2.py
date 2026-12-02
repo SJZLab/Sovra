@@ -2,15 +2,15 @@
 # ci-extra: axolotl
 """FTF-R003-P2 -- Axolotl supervisor, component lock and training-run stage (needs the extra).
 
-The acceptance run is REAL: `run_training_job` runs the FTF-0705 environment preflight on the real
-host, FTF-0706/0707 on a tiny real Llama served by the FTF-0706 bucket, the FTF-R003-P1 compiler,
-then the pinned Axolotl 0.21.1 in a supervised child on CPU (the explicit `cpu_proof` profile),
-verifies the checkpoints, loads the produced adapter back and publishes hashes.
-
-Failure paths that need a misbehaving trainer (a non-zero exit, a kill, a hang, an exit 0 with a
-missing or partial output) use small executable stand-ins for the INTERPRETER the supervisor
-launches -- isolated fault tests of the supervisor's own handling (Section 75.1 allows test
-doubles there); they never stand in for the real-run evidence above.
+This is the fast task test (the mutation gate re-runs it per mutant). It drives the real stage,
+FTF-0705/0706/0707, the P1 compiler and the supervisor, with the real environment probe, real
+base artifact and real installed Axolotl, but no training run. Paths that need a trainer use
+small executable stand-ins for the INTERPRETER the supervisor launches: isolated fault tests of
+the supervisor's own handling (a non-zero exit, a kill, a hang, an exit 0 with missing, partial or
+complete output, each load-back verdict). Section 75.1 allows test doubles there, and they never
+replace the real-run evidence. That evidence is tests/integration/test_ftf_r003_p2_real_run.py: a
+real supervised Axolotl run on a tiny real Llama, the real load-back of its adapter (and of a
+zeroed and a corrupt one), and its real output checked against `verify_run_outputs`.
 
 Acceptance (P2 part): "Run pinned CLI/package in isolated ... worker, disable telemetry/external
 callbacks and preserve leases/budgets/hash publication." Negative (P2 part): "Reject shell/config
@@ -113,105 +113,25 @@ def sha(path: Path) -> str:
 
 # -- a real run ----------------------------------------------------------------------------------
 
-REAL: dict[str, Any] = {}
 
-
-def acceptance_suite() -> None:
-    case = fix.build()
-    os.environ["HTTPS_PROXY"] = "http://proxy.invalid:3128"  # never reaches the trainer
-    os.environ["HF_TOKEN"] = "hf_worker_secret"
-    temporaries = set(Path(tempfile.gettempdir()).glob("sovra-axl-*"))
-    started = time.monotonic()
-    try:
-        result = run(case)
-    finally:
-        del os.environ["HTTPS_PROXY"], os.environ["HF_TOKEN"]
-    receipt = result.receipt
-    job = case.root / case.config.config_sha256
-    check("run completed", receipt.status == "completed" and receipt.exit_code == 0)
-    check("ran on the CPU proof profile", result.profile == "cpu_proof" and receipt.device == "cpu")
-    check(
-        "FTF-0705 result recorded",
-        result.environment_status in ("SUPPORTED", "BLOCKED") and bool(result.environment_code),
-    )
-    check(
-        "measured wall clock within the run",
-        0 < receipt.wall_clock_seconds < time.monotonic() - started,
-    )
-    check(
-        "checkpoints at steps 4 and 8 (16 rows, micro batch 2)",
-        [c.step for c in receipt.checkpoints] == [4, 8] and receipt.global_step == 8,
-    )
-    check(
-        "final loss is a finite measured value",
-        receipt.final_loss == receipt.final_loss and 0 < receipt.final_loss < 100,
-    )
-    check("adapter changes the model's logits", receipt.max_logit_delta > 0)
-    check(
-        "receipt carries both config hashes",
-        receipt.training_config_sha256 == case.config.config_sha256
-        and receipt.config_sha256 == sha(job / "axolotl" / "config.yml"),
-    )
-    check("dependency tuple pins axolotl", receipt.dependency_tuple["axolotl"] == "0.21.1")
-
-    entry = lock.build_axolotl_lock_entry(lock.verify_installed_axolotl_lock())
-    check(
-        "receipt carries the verified component-lock entry",
-        receipt.component_lock_sha256 == lock.lock_entry_sha256(entry),
-    )
-
-    publication = job / "publication.json"
-    check(
-        "publication written", publication.is_file() and not (job / "publication.json.tmp").exists()
-    )
-    check("publication hash recorded", sha(publication) == receipt.publication_sha256)
-    document = json.loads(publication.read_text())
-    check(
-        "publication names the run",
-        document["config_sha256"] == receipt.config_sha256
-        and document["component_lock_sha256"] == receipt.component_lock_sha256,
-    )
-    for published in (receipt.artifact, *receipt.checkpoints):
-        for name, size, digest in published.files:
-            path = published.directory / name
-            check(
-                f"published {path.name} size and hash",
-                path.stat().st_size == size and sha(path) == digest,
-            )
-    names = {name for name, _s, _d in receipt.artifact.files}
-    check(
-        "artifact manifest holds the adapter",
-        {"adapter_model.safetensors", "adapter_config.json"} <= names,
-    )
-    check(
-        "checkpoint manifests hold the full state",
-        all(
-            set(sv.REQUIRED_CHECKPOINT_FILES) <= {n for n, _s, _d in c.files}
-            for c in receipt.checkpoints
-        ),
-    )
-    log = (job / "run" / "axolotl.log").read_text(errors="replace")
-    check("trainer log exists", "Training completed" in log or "train_runtime" in log)
-    check(
-        "worker secrets never reached the trainer",
-        "hf_worker_secret" not in log and "proxy.invalid" not in log,
-    )
-    check("working directory left empty", list((job / "run" / "cwd").iterdir()) == [])
-    lingering = []
-    for proc in Path("/proc").iterdir():
-        try:
-            if os.readlink(proc / "cwd").startswith(str(job)):
-                lingering.append(proc.name)
-        except OSError:
-            continue
-    check(f"no trainer or load-check process outlives the run ({lingering})", lingering == [])
-    check(
-        "private TMPDIR removed",
-        set(Path(tempfile.gettempdir()).glob("sovra-axl-*")) == temporaries,
-    )
-    REAL["output"] = Path(tempfile.mkdtemp(prefix="ftfr003-out-")) / "output"
-    shutil.copytree(job / "output", REAL["output"])
-    REAL["case"] = case
+def synthetic_output(target: Path, steps: tuple[int, ...] = (4, 8)) -> Path:
+    """A finished run's output tree in the shape the pinned Axolotl writes (checked against a real
+    run by tests/integration/test_ftf_r003_p2_real_run.py), for the supervisor's isolated fault
+    tests: every required checkpoint file, a trainer state per checkpoint, the final adapter."""
+    target.mkdir(parents=True)
+    history: list[dict[str, Any]] = []
+    for step in range(1, max(steps) + 1):
+        history.append({"step": step, "loss": 4.2 - step / 100, "grad_norm": 0.4})
+    for step in steps:
+        checkpoint = target / f"checkpoint-{step}"
+        checkpoint.mkdir()
+        for name in sv.REQUIRED_CHECKPOINT_FILES:
+            (checkpoint / name).write_bytes(f"{name}:{step}".encode())
+        state = {"global_step": step, "log_history": history[:step] + [{"eval_loss": 4.1}]}
+        (checkpoint / "trainer_state.json").write_text(json.dumps(state))
+    for name in ("adapter_config.json", "adapter_model.safetensors", "README.md"):
+        (target / name).write_bytes(f"final:{name}".encode())
+    return target
 
 
 # -- preflight order on the real stage -----------------------------------------------------------
@@ -452,42 +372,119 @@ def supervisor_suite() -> None:
     )
     check("partial checkpoint: nothing published", not (job / "publication.json").exists())
 
-    # Exit 0 with a real run's complete output, but an adapter that changes nothing / is corrupt:
-    # the load-back child (the real interpreter) refuses to publish it.
-    real_python = sys.executable
+    # Exit 0 with a complete output: publication only after the load-back child's verdict.
+    # (The real load-back of a real adapter: tests/integration/test_ftf_r003_p2_real_run.py.)
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
 
-    def copying(source: Path) -> str:
+    def trained(load_check: str, code: int = 0) -> str:
+        report = record / f"report-{hashlib.sha256(load_check.encode()).hexdigest()[:8]}.txt"
+        report.write_text(
+            load_check + ("\n" if load_check and not load_check.endswith("\n") else "")
+        )
         return interpreter(
             f'if [ "$2" = "-m" ]; then cp -r {source} {out}; exit 0; fi\n'
-            f'exec {real_python} "$@"\n'
+            f"cat {report}\nexit {code}\n"
         )
 
-    zeroed = Path(tempfile.mkdtemp(prefix="ftfr003-zero-")) / "output"
-    shutil.copytree(REAL["output"], zeroed)
-    from safetensors.torch import load_file, save_file
-
-    weights = load_file(zeroed / "adapter_model.safetensors")
-    save_file(
-        {k: v * 0 if "lora_B" in k else v for k, v in weights.items()},
-        str(zeroed / "adapter_model.safetensors"),
-    )
+    good_report = {"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.01}
+    for label, report, rc, code in (
+        (
+            "load-back: adapter changes nothing",
+            {**good_report, "max_logit_delta": 0.0},
+            0,
+            "artifact_not_updated",
+        ),
+        (
+            "load-back: negative change",
+            {**good_report, "max_logit_delta": -1.0},
+            0,
+            "artifact_not_updated",
+        ),
+        (
+            "load-back: adapter did not load",
+            {**good_report, "loaded": False},
+            0,
+            "artifact_load_failed",
+        ),
+        (
+            "load-back: logits not finite",
+            {**good_report, "finite": False},
+            0,
+            "artifact_load_failed",
+        ),
+        (
+            "load-back: change is not a number",
+            {**good_report, "max_logit_delta": "0.1"},
+            0,
+            "artifact_load_failed",
+        ),
+        (
+            "load-back: NaN change",
+            {**good_report, "max_logit_delta": float("nan")},
+            0,
+            "artifact_load_failed",
+        ),
+        (
+            "load-back: no tensor count",
+            {**good_report, "adapter_tensors": None},
+            0,
+            "artifact_not_updated",
+        ),
+        ("load-back: child failed", good_report, 1, "artifact_load_failed"),
+    ):
+        expect(
+            label,
+            functools.partial(supervise, compiled, job, trained(json.dumps(report), rc)),
+            code,
+        )
+        check(f"{label}: nothing published", not (job / "publication.json").exists())
+        check(f"{label}: output quarantined", not out.exists())
     expect(
-        "adapter that changes nothing",
-        lambda: supervise(compiled, job, copying(zeroed)),
-        "artifact_not_updated",
-    )
-    corrupt = Path(tempfile.mkdtemp(prefix="ftfr003-bad-")) / "output"
-    shutil.copytree(REAL["output"], corrupt)
-    (corrupt / "adapter_model.safetensors").write_bytes(b"not safetensors")
-    expect(
-        "adapter that does not load",
-        lambda: supervise(compiled, job, copying(corrupt)),
+        "load-back: no JSON report",
+        functools.partial(supervise, compiled, job, trained("not json\n")),
         "artifact_load_failed",
     )
-    good = supervise(compiled, job, copying(REAL["output"]))
+    receipt = supervise(compiled, job, trained("noise\n" + json.dumps(good_report) + "\n"))
+    # A later check whose child prints nothing must not inherit that passing verdict.
+    shutil.rmtree(out)
+    (job / "publication.json").unlink()
+    expect(
+        "load-back: silent child after an earlier passing check",
+        functools.partial(supervise, compiled, job, trained("")),
+        "artifact_load_failed",
+    )
+    check("silent child: nothing published", not (job / "publication.json").exists())
+    shutil.rmtree(out, ignore_errors=True)  # keep the next case independent if it published
+    (job / "publication.json").unlink(missing_ok=True)
+    receipt = supervise(compiled, job, trained(json.dumps(good_report) + "\n"))
     check(
-        "the same path with a real complete output publishes",
-        good.status == "completed" and (job / "publication.json").is_file(),
+        "complete output + passing load-back publishes",
+        receipt.status == "completed" and (job / "publication.json").is_file(),
+    )
+    check("receipt reports the load-back change", receipt.max_logit_delta == 0.01)
+    check(
+        "receipt steps and loss come from the trainer state",
+        receipt.global_step == 8 and abs(receipt.final_loss - (4.2 - 8 / 100)) < 1e-9,
+    )
+    published = json.loads((job / "publication.json").read_text())
+    check("publication hash recorded", sha(job / "publication.json") == receipt.publication_sha256)
+    check(
+        "publication names config, training config and lock",
+        published["config_sha256"] == compiled.config_sha256
+        and published["training_config_sha256"] == compiled.training_config_sha256
+        and published["component_lock_sha256"] == receipt.component_lock_sha256,
+    )
+    for item in (receipt.artifact, *receipt.checkpoints):
+        for name, size, digest in item.files:
+            path = item.directory / name
+            check(
+                f"published {name} size and hash",
+                path.stat().st_size == size and sha(path) == digest,
+            )
+    check("checkpoints published at 4 and 8", [c.step for c in receipt.checkpoints] == [4, 8])
+    check(
+        "manifests differ per checkpoint",
+        len({c.manifest_sha256 for c in receipt.checkpoints}) == 2,
     )
 
     # Refusals before any launch (the recorder would leave a trace if launched).
@@ -555,11 +552,13 @@ def supervisor_suite() -> None:
 def outputs_suite() -> None:
     def variant(edit: Callable[[Path], object]) -> Path:
         target = Path(tempfile.mkdtemp(prefix="ftfr003-v-")) / "output"
-        shutil.copytree(REAL["output"], target)
+        synthetic_output(target)
         edit(target)
         return target
 
-    checkpoints, step, loss = sv.verify_run_outputs(REAL["output"])
+    checkpoints, step, loss = sv.verify_run_outputs(
+        synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-v-")) / "output")
+    )
     check("real output verifies", [n for n, _ in checkpoints] == [4, 8] and step == 8 and loss > 0)
 
     def state(path: Path, change: Callable[[dict[str, Any]], None]) -> None:
@@ -722,7 +721,6 @@ def lock_suite() -> None:
 
 def main() -> None:
     logging.disable(logging.CRITICAL)
-    acceptance_suite()
     preflight_suite()
     supervisor_suite()
     outputs_suite()
