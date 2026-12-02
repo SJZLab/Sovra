@@ -47,6 +47,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import workers.training.__main__ as worker  # noqa: E402
+import workers.training.byoc_kubernetes_provider as bkp  # noqa: E402,F401
+import workers.training.device_lease_binding as dlb  # noqa: E402,F401
 import workers.training.reconciliation_binding as rb  # noqa: E402
 from packages.security import content_free_telemetry as cft  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
@@ -57,6 +59,9 @@ from sqlalchemy.schema import CreateTable  # noqa: E402
 from workers.training import local_nvidia_provider as lp  # noqa: E402
 from workers.training import verified_termination as vt  # noqa: E402
 
+# FTF-0808-P2-F1 proves these directly (section A55, G): the lease store, its binding, the BYOC
+# provider and migration apps/api/alembic/versions/0055_byoc_lease_scope.py.
+import app.compute.device_lease_store as dls  # noqa: E402,F401
 import app.compute.reconciliation_store as rs  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
 
