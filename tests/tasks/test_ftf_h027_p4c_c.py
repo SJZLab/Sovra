@@ -149,12 +149,6 @@ def _stand_in() -> tuple[int, _Server]:
 PORT, SERVER = _stand_in()
 BASE = f"http://127.0.0.1:{PORT}"
 EP = {"name": "acq", "scheme": "http", "host": "127.0.0.1", "port": PORT, "network": "127.0.0.1/32"}
-ENDPOINT_POLICY = ConnectionPolicy(
-    name="boundary-acq",
-    allowed_schemes=frozenset({"http"}),
-    allowed_ports=frozenset({PORT}),
-    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
-)
 POLICY = ConnectionPolicy(
     name="p4cc",
     allowed_schemes=frozenset({"http"}),
@@ -391,20 +385,29 @@ def test_helper() -> None:
         ),
     ):
         seen.clear()
+        before = SERVER.requests
         with _ProcessBoundary(boundary):
             fetch = acquisition_egress.acquisition_fetch(
                 recording, profile, token_mod.GitHubDestinationRefusedError
             )
-            out = fetch(f"{BASE}/x", POLICY, timeout=1.0)
-        check(
-            cid,
-            f"{label}: the request goes on under "
-            f"{'the caller' if follows else 'the declared endpoint'}'s own policy",
-            out == f"{BASE}/x"
-            and len(seen) == 1
-            and (seen[0] == POLICY if follows else seen[0] == ENDPOINT_POLICY)
-            and (follows or (seen[0].allow_redirects, seen[0].max_redirects) == (False, 0)),
-        )
+            out = _outcome(partial(fetch, f"{BASE}/x", POLICY, timeout=1.0))
+        if follows:
+            check(
+                cid,
+                f"{label}: the resolver's own fetch runs under its own policy ({out!r})",
+                out == f"{BASE}/x" and seen == [POLICY],
+            )
+        else:
+            # FTF-H027-P4c-C-F1: a strict read of a declared endpoint goes through the boundary
+            # itself -- never through the resolver's own transport.
+            check(
+                cid,
+                f"{label}: read through the boundary, never the resolver's own fetch "
+                f"({out!r}, {SERVER.requests - before})",
+                seen == []
+                and getattr(out, "status", None) == 200
+                and SERVER.requests - before == 1,
+            )
     # The live routes pass no policy, so the resolvers use their public defaults, which refuse
     # a private address: under a strict profile the declared endpoint's own policy is what lets
     # a declared private mirror be read at all (never a 502 that looks like an outage).
@@ -656,6 +659,122 @@ def _routes_answer_403(cid: str) -> None:
     finally:
         for module, name, original in patched:
             setattr(module, name, original)
+
+
+def test_declared_containment() -> None:
+    """FTF-H027-P4c-C-F1 (certifier RETURN): under a strict profile a declared `source` name
+    is read through the boundary, so the declared network contains it. A public answer (DNS
+    rebinding of the declared name) and a mixed answer are refused before any socket; an
+    in-network answer dials the pinned address only; a redirect is not followed. For every
+    caller of the check: GitHub, Hugging Face and the base-model digest resolver."""
+    import unittest.mock
+
+    cid = "FTF-H027-P4C-C-CONTAINMENT"
+    name = "mirror.test"
+    mirror = {
+        "name": "mirror",
+        "scheme": "http",
+        "host": name,
+        "port": PORT,
+        "network": "127.0.0.0/8",
+    }
+    answers: dict[str, list[str]] = {"value": []}
+    dialled: list[tuple[str, int]] = []
+    real_getaddrinfo = socket.getaddrinfo
+    real_connect = socket.create_connection
+
+    def getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == name:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))
+                for ip in answers["value"]
+            ]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    def create_connection(address: Any, *args: Any, **kwargs: Any) -> Any:
+        dialled.append(address)
+        return real_connect(address, *args, **kwargs)
+
+    base = f"http://{name}:{PORT}"
+    callers: list[tuple[str, Callable[[str], Any], type[Exception]]] = [
+        (
+            "GitHub listing",
+            lambda b: listing.list_accessible_repositories(
+                token="ghs_test", base_url=b, policy=POLICY, security_profile="zero_egress"
+            ),
+            token_mod.GitHubDestinationRefusedError,
+        ),
+        (
+            "Hugging Face snapshot",
+            lambda b: hf.resolve_huggingface_snapshot(
+                "org/model",
+                SHA,
+                trust_remote_code_allowed=False,
+                base_url=b,
+                policy=POLICY,
+                security_profile="zero_egress",
+            ),
+            hf.HuggingFaceDestinationRefusedError,
+        ),
+        (
+            "base-model digest",
+            lambda b: digest.verify_or_compute_weights_digest(
+                _hf_artifact(),
+                digest.HuggingFaceResolutionInputs(
+                    base_url=b, policy=POLICY, security_profile="zero_egress"
+                ),
+            ),
+            hf.HuggingFaceDestinationRefusedError,
+        ),
+    ]
+    with (
+        unittest.mock.patch("socket.getaddrinfo", getaddrinfo),
+        unittest.mock.patch("socket.create_connection", create_connection),
+        _ProcessBoundary(_boundary(source=[mirror])),
+    ):
+        for label, call, refusal in callers:
+            for case, ips in (
+                ("a public answer", ["140.82.112.3"]),
+                ("a mixed answer", ["127.0.0.1", "140.82.112.3"]),
+            ):
+                answers["value"] = ips
+                dialled.clear()
+                before = SERVER.requests
+                events_before = len(pb.refusal_events())
+                out = _outcome(partial(call, base))
+                events = pb.refusal_events()[events_before:]
+                check(
+                    cid,
+                    f"{label}, the declared name gives {case} ({ips}): refused, no socket opened "
+                    f"({out!r}, {dialled}, {events})",
+                    type(out) is refusal
+                    and dialled == []
+                    and SERVER.requests == before
+                    and len(events) == 1
+                    and events[0][0] == "source",
+                )
+            answers["value"] = ["127.0.0.1"]
+            dialled.clear()
+            before = SERVER.requests
+            out = _outcome(partial(call, base))
+            check(
+                cid,
+                f"{label}, an in-network answer: dials the pinned address only "
+                f"({out!r}, {dialled})",
+                not isinstance(out, acquisition_egress.AcquisitionDestinationRefusedError)
+                and bool(dialled)
+                and all(a == ("127.0.0.1", PORT) for a in dialled)
+                and SERVER.requests > before,
+            )
+        answers["value"] = ["127.0.0.1"]
+        before = SERVER.requests
+        out = _outcome(partial(callers[0][1], f"{base}/redir"))
+    check(
+        cid,
+        f"a redirect from the declared mirror is not followed ({out!r}, "
+        f"{SERVER.requests - before} request)",
+        SERVER.requests - before == 1 and isinstance(out, token_mod.GitHubConnectionError),
+    )
 
 
 def test_wiring() -> None:
@@ -1153,6 +1272,7 @@ def test_crud_contracts() -> None:
 # -- self-injected faults -----------------------------------------------------------------------
 
 HELPER = ROOT / "packages" / "security" / "acquisition_egress.py"
+BOUNDARY = ROOT / "packages" / "security" / "privacy_boundary.py"
 TOKEN = (
     ROOT
     / "apps"
@@ -1200,9 +1320,16 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         HELPER,
-        "the caller's policy kept under a strict profile",
-        r"policy = pb\.endpoint_connection_policy\(endpoint\)",
-        "pass",
+        "a declared read through the resolver's own transport (P4c-C before F1)",
+        r"(?s)        try:\n            answer = pb\.guarded_fetch_in_boundary\("
+        r".*?return cast\(R, answer\)",
+        "        return fetch(url, pb.endpoint_connection_policy(endpoint), **kwargs)",
+    ),
+    (
+        BOUNDARY,
+        "the boundary's declared-network containment dropped",
+        r"        if address not in endpoint\.network:\n",
+        "        if False:\n",
     ),
     (
         HELPER,
@@ -1310,6 +1437,7 @@ def main() -> int:
     socket.setdefaulttimeout(30)
     test_resolvers()
     test_helper()
+    test_declared_containment()
     test_wiring()
     test_hugging_face_contracts()
     test_github_contracts()
