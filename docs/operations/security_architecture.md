@@ -93,7 +93,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-PROF-01 Project security profile selection | certified | live | `apps/api/app/services/project_security_profile.py` :: `enforce_security_profile_selection` |
 | C-PROF-02 Effect-level profile enforcement | certified | live (storage path, opt-in) | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
 | C-PROF-03 External provider and judge denial | certified | operator-cli | `packages/security/external_provider_denial.py` :: `authorize_external_provider` |
-| C-NET-01 Network-policy templates | certified | library-only | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
+| C-NET-01 Network-policy templates | certified | operator-cli | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
 | C-TEL-01 Content-free telemetry | certified | operator-cli | `packages/security/content_free_telemetry.py` :: `emit_event` |
 | C-EGR-01 Canary secrets and egress verification | certified | library-only | `packages/security/egress_capture_verification.py` :: `verify_egress` |
 | C-EGR-02 Zero-egress qualification report | certified | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
@@ -377,7 +377,8 @@ controls:
     tests:
       - tests/tasks/test_ftf_0902.py
       - tests/integration/test_ftf_0902_network_policy_enforcement.py
-    wiring: library-only
+    wiring: operator-cli
+    entry: [workers/deploy/__main__.py]
     proof: Rendered policy enforced on a real kind cluster with Calico in CI; denial probes refused.
     limits: Local kind cluster only, no production cluster or cloud CNI; see R03. The BYOC serving controller (FTF-1003-P4, not yet certified) renders its pods' deny-all isolation with this template and adds one declared-client ingress allowance, both re-checked as the API server returns them.
   - id: C-TEL-01
