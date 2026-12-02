@@ -551,7 +551,8 @@ def part_l() -> None:
         result.status == "blocked"
         and result.code == "unattributed_tool_call"
         and h.sink == []
-        and h.s3.objects == {},
+        and h.s3.objects == {}
+        and dict(result.case_outcomes) == dict.fromkeys(("c-01", "c-02", "c-03"), "completed"),
     )
 
     h = Harness()

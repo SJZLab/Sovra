@@ -475,11 +475,7 @@ class LimitedRuntimeAdapter:
         worker.join(budget)
         trace.elapsed_ms = int((self._clock() - trace.started) * 1000)
         if worker.is_alive():
-            if observer is not None:
-                with observer.lock:
-                    trace.deadline_passed = True
-            else:
-                trace.deadline_passed = True
+            trace.deadline_passed = True  # read under the observer lock; a bool store is atomic
             self._hung.append(worker)
             trace.outcome = "case_deadline_exceeded"
             try:
