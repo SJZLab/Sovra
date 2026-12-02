@@ -989,6 +989,7 @@ def section_e() -> None:
             False,
         ),
         ("an Address line with no address", ["Address 1: 10.0.0.9", "Address 2:"], False),
+        ("an indented public answer", ["Address: 10.0.0.9", "  Address: 8.8.8.8"], False),
     ):
         c = with_connect(StorageCluster(), ext)
         out = (
