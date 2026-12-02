@@ -177,6 +177,10 @@ test("R5 real: ml_engineer gets 404 for held-out data and a hidden held-out grou
   mount(S.held);
   await settled();
   expect(text("dataset-error")).toContain("(not_found)");
+  // the held-out dataset IS in the proposed split: an unreadable dataset gets no "not split" verdict
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.queryByTestId("review-none")).toBeNull();
   cleanup();
   mount(S.train.id);
   await settled();
@@ -193,4 +197,6 @@ test("R6 real: another organization's dataset is a 404 and nothing of it is show
   expect(screen.queryByTestId("dataset-name")).toBeNull();
   expect(screen.getByTestId("quality-error")).toBeTruthy();
   expect(screen.queryByTestId("quality-issues")).toBeNull();
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  expect(screen.getByTestId("review-waiting")).toBeTruthy();
 });

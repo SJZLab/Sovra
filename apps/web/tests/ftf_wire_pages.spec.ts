@@ -134,8 +134,8 @@ const CASES: Case[] = [
     ],
   },
   {
-    // FTF-0520-P1: the dataset report reads every section on mount; lineage (upload session and
-    // source) follows only once the dataset itself has answered.
+    // FTF-0520-P1: the dataset report reads the dataset, quality and mapping on mount; lineage,
+    // split and review scans follow only once the dataset itself has answered.
     slug: "dataset-report",
     title: "Dataset report",
     params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
@@ -144,8 +144,6 @@ const CASES: Case[] = [
       `${proj(v)}/datasets/${v.datasetId}`,
       `${proj(v)}/datasets/${v.datasetId}/quality-report`,
       `${proj(v)}/datasets/${v.datasetId}/mappings?limit=200`,
-      `${proj(v)}/dataset-splits?limit=50`,
-      `${proj(v)}/reviews?limit=200`,
     ],
   },
   {

@@ -125,13 +125,22 @@ const STATES: UiState[] = [
   {
     id: "every load fails",
     routes: toRoutes({
-      [URLS.dataset]: [403, { detail: "role_not_authorized" }],
+      [URLS.dataset]: [200, dataset()],
+      [URLS.upload]: [403, { detail: "role_not_authorized" }],
       [URLS.quality]: [500, { detail: "internal_error" }],
       [URLS.mappings]: [200, { items: "malformed", next_after: null }],
       [URLS.splits]: [-1, null],
       [URLS.queues]: [409, { detail: "brand_new_code" }],
     }),
     ready: '[data-testid="review-error"]',
+  },
+  {
+    id: "dataset unreadable",
+    routes: toRoutes({
+      ...fullRoutes(),
+      [URLS.dataset]: [404, { detail: "not_found" }],
+    }),
+    ready: '[data-testid="review-waiting"]',
   },
   {
     id: "scans capped, held-out counts hidden",
@@ -267,7 +276,7 @@ describe("[F0520-BROWSER] states, headings and bilingual behaviour in a real bro
     const page = await openState(find("every load fails"), "en", "light");
     try {
       for (const id of [
-        "dataset-error",
+        "lineage-error",
         "quality-error",
         "mapping-error",
         "splits-error",

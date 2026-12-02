@@ -638,8 +638,12 @@ function ReportInner({
   const [lineage, setLineage] = useState<Loaded<Lineage>>({ state: "waiting" });
   const [quality, setQuality] = useState<Loaded<QualityItem | null>>({ state: "loading" });
   const [mapping, setMapping] = useState<Loaded<MappingItem | null>>({ state: "loading" });
-  const [splits, setSplits] = useState<Loaded<Splits>>({ state: "loading" });
-  const [review, setReview] = useState<Loaded<Review>>({ state: "loading" });
+  // Splits and review are scanned only once the dataset itself has been read: a "not split" or
+  // "not queued" verdict about a dataset that could not be read (404, held-out for this role,
+  // another organization's id) would turn an unknown state into a false negative (Law 17).
+  const [splits, setSplits] = useState<Loaded<Splits>>({ state: "waiting" });
+  const [review, setReview] = useState<Loaded<Review>>({ state: "waiting" });
+  const afterDataset = useRef<() => void>(() => undefined);
 
   // Only the newest request of a section may write that section.
   const seq = useRef<Record<string, number>>({});
@@ -674,6 +678,11 @@ function ReportInner({
     const latest = guard("dataset");
     setDataset({ state: "loading" });
     setLineage({ state: "waiting" });
+    // Invalidate any in-flight scan of the previous read before showing "waiting".
+    guard("splits");
+    guard("review");
+    setSplits({ state: "waiting" });
+    setReview({ state: "waiting" });
     try {
       const reply = await getJson(datasetUrl(base, datasetId));
       if (!latest()) return;
@@ -683,6 +692,7 @@ function ReportInner({
         return setDataset({ state: "error", error: uiError(t0520("malformed", locale)) });
       setDataset({ state: "ok", value: parsed });
       void loadLineage(parsed);
+      afterDataset.current();
     } catch (caught) {
       if (latest()) setDataset(failure(caught, "failedDataset", locale));
     }
@@ -808,9 +818,11 @@ function ReportInner({
     void loadDataset();
     void loadQuality();
     void loadMapping();
+  }, [loadDataset, loadQuality, loadMapping]);
+  afterDataset.current = () => {
     void loadSplits(null);
     void loadReview(null);
-  }, [loadDataset, loadQuality, loadMapping, loadSplits, loadReview]);
+  };
 
   useEffect(() => {
     loadAll();
@@ -862,9 +874,14 @@ function ReportInner({
   const yesNo = (b: boolean) => tr(b ? "yes" : "no");
   const params = { organizationId, projectId, datasetId };
 
+  /** After Check more or a section Reload the button unmounts; focus the section heading instead of
+   *  letting it fall to <body> (NN/g H3, WCAG 2.4.3). */
+  const focusSection = (key: string) => document.getElementById(`${uid}-${key}`)?.focus();
   const section = (key: string, heading: M0520Key, body: ReactElement) => (
     <section aria-labelledby={`${uid}-${key}`} data-testid={`section-${key}`}>
-      <h2 id={`${uid}-${key}`}>{tr(heading)}</h2>
+      <h2 id={`${uid}-${key}`} tabIndex={-1}>
+        {tr(heading)}
+      </h2>
       {body}
     </section>
   );
@@ -874,7 +891,10 @@ function ReportInner({
     if (dataset.state === "loading" || dataset.state === "waiting")
       return loading("loadingDataset", "dataset-loading");
     if (dataset.state === "error")
-      return errorBlock(dataset.error, "dataset-error", () => void loadDataset());
+      return errorBlock(dataset.error, "dataset-error", () => {
+        focusSection("dataset");
+        void loadDataset();
+      });
     const d = dataset.value;
     return (
       <dl style={dlStyle} data-testid="dataset-facts">
@@ -951,7 +971,10 @@ function ReportInner({
     if (quality.state === "loading" || quality.state === "waiting")
       return loading("loadingQuality", "quality-loading");
     if (quality.state === "error")
-      return errorBlock(quality.error, "quality-error", () => void loadQuality());
+      return errorBlock(quality.error, "quality-error", () => {
+        focusSection("quality");
+        void loadQuality();
+      });
     const q = quality.value;
     if (q === null)
       return (
@@ -1010,7 +1033,10 @@ function ReportInner({
     if (mapping.state === "loading" || mapping.state === "waiting")
       return loading("loadingMapping", "mapping-loading");
     if (mapping.state === "error")
-      return errorBlock(mapping.error, "mapping-error", () => void loadMapping());
+      return errorBlock(mapping.error, "mapping-error", () => {
+        focusSection("mapping");
+        void loadMapping();
+      });
     const m = mapping.value;
     const link = (
       <a href={journeyHref("dataset-mapping", params)} data-testid="link-mapping">
@@ -1149,10 +1175,15 @@ function ReportInner({
   };
 
   const splitsBody = (() => {
+    if (splits.state === "waiting" && dataset.state === "error")
+      return <p data-testid="splits-waiting">{tr("waitingDataset")}</p>;
     if (splits.state === "loading" || splits.state === "waiting")
       return loading("loadingSplits", "splits-loading");
     if (splits.state === "error")
-      return errorBlock(splits.error, "splits-error", () => void loadSplits(null));
+      return errorBlock(splits.error, "splits-error", () => {
+        focusSection("splits");
+        void loadSplits(null);
+      });
     const s = splits.value;
     return (
       <>
@@ -1178,7 +1209,13 @@ function ReportInner({
               `${tr("partialBefore")} ${num(s.checked)} ${tr("splitsPartialAfter")}`,
               "splits-partial",
             )}
-            <Button data-testid="splits-more" onClick={() => void loadSplits(s)}>
+            <Button
+              data-testid="splits-more"
+              onClick={() => {
+                focusSection("splits");
+                void loadSplits(s);
+              }}
+            >
               {tr("checkMore")}
             </Button>
           </>
@@ -1212,10 +1249,15 @@ function ReportInner({
   };
 
   const reviewBody = (() => {
+    if (review.state === "waiting" && dataset.state === "error")
+      return <p data-testid="review-waiting">{tr("waitingDataset")}</p>;
     if (review.state === "loading" || review.state === "waiting")
       return loading("loadingReview", "review-loading");
     if (review.state === "error")
-      return errorBlock(review.error, "review-error", () => void loadReview(null));
+      return errorBlock(review.error, "review-error", () => {
+        focusSection("review");
+        void loadReview(null);
+      });
     const r = review.value;
     if (r.queue === null)
       return (
@@ -1237,7 +1279,13 @@ function ReportInner({
                 `${tr("partialBefore")} ${num(r.checked)} ${tr("queuesPartialAfter")}`,
                 "queues-partial",
               )}
-              <Button data-testid="queues-more" onClick={() => void loadReview(r)}>
+              <Button
+                data-testid="queues-more"
+                onClick={() => {
+                  focusSection("review");
+                  void loadReview(r);
+                }}
+              >
                 {tr("checkMoreQueues")}
               </Button>
             </>

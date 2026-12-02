@@ -48,6 +48,7 @@ import {
   exportRow,
   fullRoutes,
   manifestDetail,
+  mapping,
   manifestSummary,
   pendingRoutes,
   queue,
@@ -455,7 +456,6 @@ test("STATES malformed / mismatched: a reply for another dataset or a bad hash i
     ...fullRoutes(),
     [URLS.dataset]: [200, dataset({ id: OTHER_DATASET })],
     [URLS.quality]: [200, quality({ report_sha256: "not-a-hash" })],
-    [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, { id: OTHER_MANIFEST })],
   });
   mount();
   await settled();
@@ -463,7 +463,17 @@ test("STATES malformed / mismatched: a reply for another dataset or a bad hash i
   expect(screen.queryByTestId("dataset-name")).toBeNull();
   expect(screen.getByTestId("quality-error")).toBeTruthy();
   expect(screen.queryByTestId("quality-issues")).toBeNull();
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  cleanup();
+  // a split detail answering for another manifest id is refused
+  install({
+    ...fullRoutes(),
+    [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, { id: OTHER_MANIFEST })],
+  });
+  mount();
+  await settled();
   expect(screen.getByTestId("splits-error")).toBeTruthy();
+  expect(screen.queryByTestId("splits-none")).toBeNull();
 });
 
 test("STATES lineage: an upload session of another project is refused as a lineage mismatch", async () => {
@@ -609,8 +619,6 @@ test("MALFORMED-200: a non-JSON 200, a {} 200 and a list with a null item are ea
       const path = String(url).slice(API.length);
       if (path === URLS.dataset) return new Response("<html>gateway</html>", { status: 200 });
       if (path === URLS.quality) return new Response("{}", { status: 200 });
-      if (path === URLS.queues)
-        return new Response(JSON.stringify({ items: [null], next_after: null }), { status: 200 });
       const hit = base[path];
       return new Response(JSON.stringify(hit ? hit[1] : { detail: "not_found" }), {
         status: hit ? hit[0] : 404,
@@ -619,7 +627,7 @@ test("MALFORMED-200: a non-JSON 200, a {} 200 and a list with a null item are ea
   );
   mount("ar");
   await settled();
-  for (const id of ["dataset-error", "quality-error", "review-error"]) {
+  for (const id of ["dataset-error", "quality-error"]) {
     const el = screen.getByTestId(id);
     expect(el.getAttribute("role"), id).toBe("alert");
     expect(el.textContent, id).not.toMatch(/[A-Za-z]{3,}/);
@@ -806,4 +814,149 @@ test("SCAN exports capped: more export pages than the cap read Partial with the 
     `Partial: the first ${EXPORT_SCAN_PAGES} exports are shown and more exist`,
   );
   expect(screen.getByTestId(`export-status-${mid(EXPORT_SCAN_PAGES - 1)}`)).toBeTruthy();
+});
+
+// ---- pre-review round 1 fixes ---------------------------------------------------------------
+
+test("FIX1 no split or review verdict while the dataset itself is unreadable (404, held-out for this role)", async () => {
+  for (const [status, detail] of [
+    [404, "not_found"],
+    [403, "role_not_authorized"],
+  ] as const) {
+    install({ ...fullRoutes(), [URLS.dataset]: [status, { detail }] });
+    mount();
+    await settled();
+    expect(screen.getByTestId("splits-waiting").textContent).toBe(
+      "Shown once the dataset has loaded.",
+    );
+    expect(screen.getByTestId("review-waiting").textContent).toBe(
+      "Shown once the dataset has loaded.",
+    );
+    expect(screen.queryByTestId("splits-none")).toBeNull();
+    expect(screen.queryByTestId("review-none")).toBeNull();
+    expect(calls).not.toContain(URLS.splits);
+    expect(calls).not.toContain(URLS.queues);
+    cleanup();
+  }
+});
+
+test("FIX1 a dataset that loads after a failed first read then gets its scans", async () => {
+  install({ ...fullRoutes(), [URLS.dataset]: [500, { detail: "internal_error" }] });
+  mount();
+  await settled();
+  expect(screen.getByTestId("splits-waiting")).toBeTruthy();
+  routes[URLS.dataset] = [200, dataset()];
+  fireEvent.click(screen.getByTestId("dataset-error-reload"));
+  await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
+  expect(text("queue-records")).toBe("43");
+});
+
+test("FIX2 a proposed mapping reads Validation required and still does after a reload; a rejected one reads Rejected", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.mappings]: [
+      200,
+      {
+        items: [
+          mapping({
+            status: "proposed",
+            approved_by: null,
+            approved_at: null,
+            approved_purpose: null,
+          }),
+        ],
+        next_after: null,
+      },
+    ],
+  });
+  mount();
+  await settled();
+  const pending = () => {
+    const st = screen.getByTestId("mapping-state");
+    expect(st.querySelector('[data-status="validation_required"]')).not.toBeNull();
+    expect(st.querySelector('[data-status="approved"]')).toBeNull();
+    expect(st.textContent).toContain("mapping not approved");
+  };
+  pending();
+  fireEvent.click(screen.getByTestId("reload-all"));
+  await settled();
+  pending();
+  cleanup();
+  install({
+    ...fullRoutes(),
+    [URLS.mappings]: [200, { items: [mapping({ status: "rejected" })], next_after: null }],
+  });
+  mount();
+  await settled();
+  const st = screen.getByTestId("mapping-state");
+  expect(st.querySelector('[data-status="rejected"]')).not.toBeNull();
+  expect(st.querySelector('[data-status="approved"]')).toBeNull();
+});
+
+test("FIX2 a rejected split manifest reads Rejected, never Approved", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.split(MANIFEST)]: [
+      200,
+      manifestDetail(MANIFEST, DATASET, {
+        status: "rejected",
+        frozen_manifest_sha256: null,
+        locked_at: null,
+      }),
+    ],
+  });
+  mount();
+  await settled();
+  const st = screen.getByTestId(`manifest-state-${MANIFEST}`);
+  expect(st.querySelector('[data-status="rejected"]')).not.toBeNull();
+  expect(st.querySelector('[data-status="approved"]')).toBeNull();
+});
+
+test("FIX3 an export page with a null item or {} is one announced error, never 'No export yet'", async () => {
+  for (const body of [{ items: [null], next_after: null }, {}]) {
+    install({ ...fullRoutes(), [URLS.exports(QUEUE)]: [200, body] });
+    mount();
+    await settled();
+    expect(screen.getByTestId("review-error").getAttribute("role")).toBe("alert");
+    expect(screen.queryByTestId("exports-none")).toBeNull();
+    expect(screen.queryByTestId("queue-facts")).toBeNull();
+    cleanup();
+  }
+});
+
+test("FIX3 an exports read that fails (403, network) is one announced error, never 'No export yet'", async () => {
+  for (const reply of [
+    [403, { detail: "role_not_authorized" }],
+    [-1, null],
+  ] as Array<[number, unknown]>) {
+    install({ ...fullRoutes(), [URLS.exports(QUEUE)]: reply });
+    mount();
+    await settled();
+    expect(screen.getByTestId("review-error").getAttribute("role")).toBe("alert");
+    expect(screen.queryByTestId("exports-none")).toBeNull();
+    cleanup();
+  }
+});
+
+test("FIX3 a null item in the split list or the queue list is a section error, never skipped", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.splits]: [200, { items: [manifestSummary(MANIFEST), null], next_after: null }],
+    [URLS.queues]: [200, { items: [null, queue(QUEUE, DATASET)], next_after: null }],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId("splits-error").getAttribute("role")).toBe("alert");
+  expect(screen.queryByTestId(`manifest-${MANIFEST}`)).toBeNull();
+  expect(screen.getByTestId("review-error").getAttribute("role")).toBe("alert");
+  expect(screen.queryByTestId("queue-facts")).toBeNull();
+});
+
+test("H3 focus: Check more and a section Reload move focus to the section heading, not <body>", async () => {
+  install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "internal_error" }] });
+  mount();
+  await settled();
+  fireEvent.click(screen.getByTestId("quality-error-reload"));
+  expect(document.activeElement?.tagName).toBe("H2");
+  expect(document.activeElement?.textContent).toBe("Quality findings");
 });
