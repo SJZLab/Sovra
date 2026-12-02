@@ -165,7 +165,7 @@ class TerminationRequest:
         ):
             if (
                 isinstance(number, bool)
-                or not isinstance(number, (int, float))
+                or not isinstance(number, int | float)
                 or not 0 < number <= cap
             ):
                 raise TerminationRequestError("invalid_request")
