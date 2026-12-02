@@ -610,9 +610,13 @@ def _cleanup_authority(leases: SweepLeases, lease_id: str, record_id: str, live:
     if newest is None:
         return "unknown"
     row_record, resource, state, digest = newest
-    if (row_record, resource) != (record_id, lease_id):
+    if (resource,) != (lease_id,):
+        return "unknown"  # the store answered for another Job: never authority
+    if (row_record,) != (record_id,) and (state,) != ("released",):
         # A newer lease holds the Job (a holder replayed onto it): the signed one is history.
         return "lease_superseded"
+    # The signed lease is the newest, or every lease of this Job is released (a re-adoption that
+    # lost the race to a release gave its new lease back, FTF-0809-P2a): judged by the newest.
     if digest is None:
         return "scope_unverified"
     if (digest,) != (live,):
@@ -658,7 +662,7 @@ class ClusterSweepResult:
     # Namespaces whose organization label names an organization the deployment did not bind to
     # that kube context: never passed to that organization's stores (Control-plane ruling).
     unbound_org_scopes: int = 0
-    # Leases absent on this pass per scope digest: the next pass's memory.
+    # Leases absent on this pass per (organization, scope digest): the next pass's memory.
     absent: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     @property
@@ -805,10 +809,10 @@ async def sweep_clusters(
                 sleep=sleep,
                 monotonic=monotonic,
                 on_event=on_event,
-                previously_absent=memory.get(digest, frozenset()),
+                previously_absent=memory.get(_memory_key(org, digest), frozenset()),
                 now=now,
             )
-            absent[digest] = result.absent_leases
+            absent[_memory_key(org, digest)] = result.absent_leases
             outcomes.append(ScopeOutcome(index, org, binding.project_id, digest, result))
     unknown: list[str] = []
     if not blocked:
@@ -842,6 +846,12 @@ async def sweep_clusters(
         unbound_org_scopes=unbound_scopes,
         absent=absent,
     )
+
+
+def _memory_key(org: str, digest: str) -> str:
+    """The two-pass memory of one scope of one organization: another organization's scope with
+    the same digest (a hostile cluster reporting this one's identity) never shares it."""
+    return f"{org}\n{digest}"
 
 
 def _is_discovery(value: object) -> bool:
