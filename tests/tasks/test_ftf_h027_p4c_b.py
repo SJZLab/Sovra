@@ -1377,16 +1377,15 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
         "excluded: local-stack operator readiness probe (P3b local stack)"
     ),
-    ("apps/api/app/component_bindings/component_binding_crud.py", "_unmapped_health_fetch"): (
-        "P4c-B2: a component kind with no boundary surface -- refused while the boundary is "
-        "enforced, the FTF-H006 guard otherwise"
-    ),
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
 SWEEP_EXCLUDED_MODULES: dict[str, str] = {
     "packages/security/outbound_guard.py": "the FTF-H006 transport itself",
     "packages/security/privacy_boundary.py": "the boundary transport itself",
+    "packages/security/boundary_refusal.py": (
+        "P4c-B2: the H006 guard only where no boundary is enforced, refused otherwise"
+    ),
     "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
         "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
