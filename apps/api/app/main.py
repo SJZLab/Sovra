@@ -125,6 +125,7 @@ import logging
 import os
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from packages.litellm_client.secret_manager_integration import require_secret_backend_in_boundary
 from packages.security.boundary_database import create_platform_engine
 from packages.security.privacy_boundary import runtime_private_boundary
@@ -233,6 +234,18 @@ def create_app() -> FastAPI:
     session_factory = sessionmaker(bind=engine)
 
     app = FastAPI(title="Sovra Factory API")
+    # FTF-R008-P1b (Control-plane ruling, front door (A)): the web UI and the API are two front
+    # doors, so the browser calls the API cross-origin. Exactly one origin may read the API's
+    # answers with the session cookie: the web front door's own, the validated OIDC allowed origin
+    # (no wildcard, no second origin). Any other origin gets no CORS grant, so the browser withholds
+    # the answer; the login CSRF check (csrf_protection.py) still compares Origin on its own.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.allowed_origin],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "Idempotency-Key", "X-CSRF-Token"],
+    )
     revocations = SessionRevocationStore()
     # FTF-0103A: the one real resolver + role lookup every router receives.
     principal_resolver = SessionPrincipalResolver(

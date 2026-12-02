@@ -51,8 +51,6 @@ export const JOURNEYS: Journey[] = [
     slug: "dataset-upload",
     title: "Resumable dataset upload",
     titleAr: "رفع مجموعة بيانات قابل للاستئناف",
-    // ResumableDatasetUploadUI's form (purpose, content type, Start upload) is English-only.
-    locales: ["en"],
     params: [
       { name: "organizationId", label: "Organization ID" },
       { name: "projectId", label: "Project ID" },

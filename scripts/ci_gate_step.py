@@ -8,6 +8,11 @@ changed, when the test file names a changed source file or module, when a suite-
 changed, or when the PR body has a `ci-full` line. Otherwise it is skipped and says so. On every
 other event (the nightly run on main, a manual dispatch) every step runs. Any doubt runs the step:
 a missing test file, an unreadable diff or an unknown event never skips.
+
+A proof that scans the whole repository cannot be selected by the files it names: it carries the
+line `# ci-gate: every-change` and runs on every pull request. (2026-12-02: a pull request added
+a compose file, the compose isolation proof named none of its files and was skipped, and main
+went red for every later pull request.)
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ FULL_RUN_FILES = {
     "pnpm-workspace.yaml",
 }
 FULL_LINE = re.compile(r"^[ \t]*ci-full[ \t]*$", re.M | re.I)
+# A test file declares itself a repository-wide scan with this exact comment line.
+EVERY_CHANGE_LINE = re.compile(r"^# ci-gate: every-change[ \t]*$", re.M)
 MODULE_NAME = re.compile(r"\b(?:apps|workers|packages|evals)(?:\.[A-Za-z_]\w*)+")
 API_IMPORT = re.compile(r"^[ \t]*(?:from|import)[ \t]+(app(?:\.[A-Za-z_]\w*)+)", re.M)
 PATH_LITERAL = re.compile(
@@ -58,6 +65,8 @@ def decide(test: str, files: list[str], test_text: str | None, body: str) -> tup
         return True, f"suite-wide input changed: {wide[0]}"
     if test in files:
         return True, "the test file changed"
+    if EVERY_CHANGE_LINE.search(test_text):
+        return True, "the proof scans the whole repository (ci-gate: every-change)"
     names = named_inputs(test_text)
     for f in files:
         s = EXTENSION.sub("", f)

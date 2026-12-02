@@ -40,6 +40,7 @@ from app.auth.resource_authorization import (  # noqa: E402
     authorize_resource_ownership,
 )
 from app.db.tenant_context import TenantContext  # noqa: E402
+from app.projects.project_crud import get_project  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 from app.target_connectors.github_accessible_repository_listing import (  # noqa: E402
     DEFAULT_GITHUB_API_BASE_URL,
@@ -122,10 +123,17 @@ def list_project_accessible_github_repositories(
     integration test caught: without this explicit commit, a denied
     listing's own audit row silently never reached the database)."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-H027-P4c-C: the resolver is refused under a strict profile unless its host is declared.
+    security_profile = get_project(session, context, project_id).security_profile
 
     try:
         page_result = list_accessible_repositories(
-            token=credential, page=page, per_page=per_page, base_url=base_url, policy=policy
+            token=credential,
+            page=page,
+            per_page=per_page,
+            base_url=base_url,
+            policy=policy,
+            security_profile=security_profile,
         )
     except GitHubConnectionError as exc:
         write_audit_event(

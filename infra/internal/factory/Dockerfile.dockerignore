@@ -1,0 +1,21 @@
+# FTF-R008-P1b -- the Factory image is built from the repository root; only its sources go in.
+**
+!pyproject.toml
+!uv.lock
+!apps/api
+!workers
+!packages
+!evals
+!infra/internal/factory/uv-requirements.txt
+!infra/internal/factory/run.sh
+!infra/internal/factory/migrate.py
+!infra/internal/factory/buckets.py
+!infra/internal/factory/api.sh
+!infra/internal/factory/worker.sh
+**/__pycache__
+**/node_modules
+**/.venv
+**/tests
+workers/deploy/vllm_engine
+packages/shared
+packages/component-contracts

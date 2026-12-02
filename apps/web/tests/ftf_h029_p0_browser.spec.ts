@@ -132,12 +132,25 @@ describe.concurrent("[H029-P0-BROWSER] real-Chromium §72.5 evidence", () => {
       ["dataset-review", "ar"],
       // FTF-0516-F1: the issues screen is bilingual now; its page-level checks run through the shell.
       ["dataset-issues", "ar"],
-    ] as Array<["dataset-report" | "dataset-review" | "dataset-issues", Locale]>) {
+      // FTF-0501-F1: the upload form is bilingual; no journey is English-only any more (the shell's
+      // English-only rule is pinned on a synthetic journey in ftf_wire_pages.spec.ts).
+      ["dataset-upload", "ar"],
+    ] as Array<
+      ["dataset-report" | "dataset-review" | "dataset-issues" | "dataset-upload", Locale]
+    >) {
       test(`${slug} lang=${locale} ${scheme}: html lang/dir, direction, axe, viewports, zoom`, async () => {
-        const p = await open(slug, { ...IDS, lang: locale }, scheme);
+        const p = await open(
+          slug,
+          { ...IDS, datasetSourceConnectionId: IDS.datasetId, lang: locale },
+          scheme,
+        );
         try {
           await p.waitForSelector(
-            slug === "dataset-issues" ? "main section[lang]" : `[data-testid="${slug}"]`,
+            slug === "dataset-issues"
+              ? "main section[lang]"
+              : slug === "dataset-upload"
+                ? '[data-testid="resumable-dataset-upload-ui"]'
+                : `[data-testid="${slug}"]`,
             { timeout: 10_000 },
           );
           expect(await html(p)).toEqual({
@@ -152,23 +165,6 @@ describe.concurrent("[H029-P0-BROWSER] real-Chromium §72.5 evidence", () => {
         }
       }, 60_000);
     }
-
-    test(`an English-only journey asked for lang=ar ${scheme}: stays en/ltr`, async () => {
-      // dataset-upload is the remaining English-only journey (dataset-issues: FTF-0516-F1)
-      const p = await open(
-        "dataset-upload",
-        { ...IDS, datasetSourceConnectionId: IDS.datasetId, lang: "ar" },
-        scheme,
-      );
-      try {
-        expect(await html(p)).toEqual({ lang: "en", dir: "ltr", direction: "ltr" });
-        // The upload form's own axe finding (an unlabelled file input) and its 390/320 px overflow
-        // are known FTF-0501 defects, fixed with its localization in FTF-0501-F1. This test is
-        // about the shell keeping an English-only journey en/ltr.
-      } finally {
-        await p.close();
-      }
-    }, 60_000);
 
     test(`shell message lang=ar ${scheme}: Arabic, right to left, axe clean`, async () => {
       const { datasetId: _omit, ...partial } = IDS;
