@@ -63,6 +63,7 @@ counts, timestamps. Never record content, a reviewer key, an object key or an Ar
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import uuid
@@ -81,9 +82,11 @@ from packages.litellm_client.secret_manager_integration import (
     SecretManagerError,
     resolve_secret_ref,
 )
+from packages.security.outbound_guard import OutboundGuardError, resolve_and_validate
 from packages.security.url_policy import (
     ConnectionPolicy,
     OutboundPolicyError,
+    default_port_for_scheme,
     validate_url_shape,
 )
 from sqlalchemy import text
@@ -118,6 +121,10 @@ from app.reviews.review_queue_store import QUEUE_PURPOSES
 
 __all__ = [
     "ERROR_STATUS",
+    "ArgillaEndpoint",
+    "check_endpoint",
+    "resolve_org_endpoint",
+    "resolve_scope_endpoint",
     "WRITE_ROLES",
     "OwnerApiError",
     "build_review_export_router",
@@ -243,6 +250,107 @@ def _default_storage() -> UploadStorageSettings | None:
         return None
 
 
+@dataclass(frozen=True)
+class ArgillaEndpoint:
+    """One resolved Argilla binding: where to dial, under which policy, with the owner key.
+    `repr` never shows the key."""
+
+    binding_id: uuid.UUID
+    url: str
+    policy: ConnectionPolicy
+    api_key: str = dataclasses.field(repr=False)
+
+    def transport(self, api_key: str | None = None) -> ArgillaTransport:
+        return ArgillaTransport(
+            self.url,
+            self.policy,
+            api_key=self.api_key if api_key is None else api_key,
+            timeout=_ARGILLA_TIMEOUT_SECONDS,
+        )
+
+
+def check_endpoint(url: str, policy: ConnectionPolicy) -> None:
+    """Every check the dial would make, before anything is claimed: the URL shape, then real DNS
+    with EVERY resolved address validated against the policy. A refused shape or address is a
+    configuration fault (`argilla_not_configured`); a failed resolution is an outage
+    (`argilla_unavailable`). Either way nothing is written and no key is spent. (The dial
+    re-validates; a DNS answer that changes between here and the dial is still refused there.)"""
+    try:
+        parts = validate_url_shape(url, policy)
+        port = parts.port or default_port_for_scheme(parts.scheme.lower())
+        if port is None or not parts.hostname:
+            raise OwnerApiError("argilla_not_configured")
+        resolve_and_validate(parts.hostname, port, policy)
+    except OutboundPolicyError:
+        raise OwnerApiError("argilla_not_configured") from None
+    except OutboundGuardError:
+        raise OwnerApiError("argilla_unavailable") from None
+
+
+def _endpoint_of(
+    row: Any, openbao_config: OpenBaoConfig | None, policy: ConnectionPolicy
+) -> ArgillaEndpoint:
+    """`row` is (binding id, deployment_mode, approved_endpoint, secret_reference)."""
+    if row is None or row[1] != "internal_service" or not row[2] or not row[3]:
+        raise OwnerApiError("argilla_not_configured")
+    try:
+        ArgillaTransport(row[2], policy, api_key=None, timeout=_ARGILLA_TIMEOUT_SECONDS)
+    except ValueError:
+        raise OwnerApiError("argilla_not_configured") from None
+    check_endpoint(row[2], policy)
+    if openbao_config is None:
+        raise OwnerApiError("argilla_not_configured")
+    try:
+        api_key = resolve_secret_ref(row[3], config=openbao_config)
+    except SecretManagerError:
+        raise OwnerApiError("argilla_credential_unavailable") from None
+    return ArgillaEndpoint(binding_id=row[0], url=row[2], policy=policy, api_key=api_key)
+
+
+def resolve_scope_endpoint(
+    session: Session,
+    context: TenantContext,
+    *,
+    scope_id: uuid.UUID,
+    openbao_config: OpenBaoConfig | None,
+    policy: ConnectionPolicy,
+) -> ArgillaEndpoint:
+    """The Argilla endpoint of one review scope, from that scope's own FTF-R002 binding."""
+    row = execute_tenant_scoped(
+        session,
+        context.organization_id,
+        text(
+            "SELECT b.id, b.deployment_mode, b.approved_endpoint, b.secret_reference "
+            "FROM argilla_review_scopes s JOIN component_bindings b "
+            "ON b.organization_id = s.organization_id AND b.id = s.component_binding_id "
+            "WHERE s.id = :scope AND b.component_key = 'argilla'"
+        ),
+        {"scope": scope_id},
+    ).first()
+    return _endpoint_of(row, openbao_config, policy)
+
+
+def resolve_org_endpoint(
+    session: Session,
+    context: TenantContext,
+    *,
+    openbao_config: OpenBaoConfig | None,
+    policy: ConnectionPolicy,
+) -> ArgillaEndpoint:
+    """The organization's one Argilla binding (unique per organization and component key), for
+    a project that has no review scope yet."""
+    row = execute_tenant_scoped(
+        session,
+        context.organization_id,
+        text(
+            "SELECT id, deployment_mode, approved_endpoint, secret_reference "
+            "FROM component_bindings WHERE organization_id = :org AND component_key = 'argilla'"
+        ),
+        {"org": context.organization_id},
+    ).first()
+    return _endpoint_of(row, openbao_config, policy)
+
+
 def resolve_owner_api(
     session: Session,
     context: TenantContext,
@@ -251,41 +359,13 @@ def resolve_owner_api(
     openbao_config: OpenBaoConfig | None,
     policy: ConnectionPolicy,
 ) -> ArgillaReviewApi:
-    """The provisioning client of one review scope, from that scope's own FTF-R002 Argilla
-    binding. Raises `OwnerApiError` (`argilla_not_configured` /
-    `argilla_credential_unavailable`); the key is never returned or logged."""
-    row = execute_tenant_scoped(
-        session,
-        context.organization_id,
-        text(
-            "SELECT b.deployment_mode, b.approved_endpoint, b.secret_reference "
-            "FROM argilla_review_scopes s JOIN component_bindings b "
-            "ON b.organization_id = s.organization_id AND b.id = s.component_binding_id "
-            "WHERE s.id = :scope AND b.component_key = 'argilla'"
-        ),
-        {"scope": scope_id},
-    ).first()
-    if row is None or row[0] != "internal_service" or not row[1] or not row[2]:
-        raise OwnerApiError("argilla_not_configured")
-    try:
-        # An endpoint the dial policy would refuse is a configuration fault, reported before
-        # anything is claimed (never a terminal `argilla_rejected` that spends the key).
-        validate_url_shape(row[1], policy)
-    except OutboundPolicyError:
-        raise OwnerApiError("argilla_not_configured") from None
-    if openbao_config is None:
-        raise OwnerApiError("argilla_not_configured")
-    try:
-        api_key = resolve_secret_ref(row[2], config=openbao_config)
-    except SecretManagerError:
-        raise OwnerApiError("argilla_credential_unavailable") from None
-    try:
-        transport = ArgillaTransport(
-            row[1], policy, api_key=api_key, timeout=_ARGILLA_TIMEOUT_SECONDS
-        )
-    except ValueError:
-        raise OwnerApiError("argilla_not_configured") from None
-    return ArgillaReviewApi(transport)
+    """The provisioning client of one review scope. Raises `OwnerApiError`
+    (`argilla_not_configured` / `argilla_unavailable` / `argilla_credential_unavailable`), always
+    before anything is claimed; the key is never returned or logged."""
+    endpoint = resolve_scope_endpoint(
+        session, context, scope_id=scope_id, openbao_config=openbao_config, policy=policy
+    )
+    return ArgillaReviewApi(endpoint.transport())
 
 
 # ----------------------------------------------------------------------------------- reads
