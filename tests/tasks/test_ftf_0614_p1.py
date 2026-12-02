@@ -305,10 +305,25 @@ def part_m_sql() -> None:
         timeout=300,
         check=False,
     )
+    history = subprocess.run(
+        ["uv", "run", "alembic", "history"],
+        cwd=ROOT / "apps" / "api",
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+        check=False,
+    )
+    # one head with this migration on its chain (later migrations sit on top of it; pinning the
+    # head itself broke as soon as main gained 0050)
     check(
         "MIGRATION",
-        f"one alembic head, {REVISION} ({heads.stdout.strip()})",
-        heads.stdout.split() == [REVISION, "(head)"],
+        f"one alembic head, with {REVISION} on its chain ({heads.stdout.strip()})",
+        heads.stdout.count("(head)") == 1
+        and re.search(
+            rf"(^|\n){re.escape(DOWN_REVISION)} -> {re.escape(REVISION)}[ ,]", history.stdout
+        )
+        is not None,
     )
 
 
