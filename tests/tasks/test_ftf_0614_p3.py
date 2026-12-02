@@ -330,6 +330,29 @@ def part_g() -> None:
             and rb.AdmittedRoute("h", 65535, "::1").ip.version == 6,
         )
 
+        upper = rb.AdmittedRoute("LOCALHOST", port, "127.0.0.1")
+        _, code, attempts = run_in_guard(
+            upper,
+            upper,
+            lambda: hook(upper, lambda r, b: socket.getaddrinfo("localhost", r.port)).model_request(
+                BODY
+            ),
+        )
+        check(
+            "GUARD",
+            f"the admitted host matches exactly: a lookup differing only in case is refused ({code}, {attempts})",
+            attempts > 0,
+        )
+        in_flight = rb._InFlight(route)
+        check(
+            "GUARD",
+            "a connect address that is not an (ip, port) tuple is never admitted",
+            rb._admit_connect(in_flight, [route.address, route.port]) is False
+            and rb._admit_connect(in_flight, (route.address,)) is False
+            and in_flight.connects == 0
+            and rb._admit_connect(in_flight, (route.address, route.port)) is True,
+        )
+
         called: list[int] = []
         _, code, attempts = run_in_guard(
             route,

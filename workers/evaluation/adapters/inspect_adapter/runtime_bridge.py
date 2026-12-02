@@ -620,7 +620,7 @@ def _admit_connect(request: _InFlight, address: object) -> bool:
     """One connection per request, to exactly the address and port resolved before the run."""
     if not isinstance(address, tuple) or len(address) < 2:
         return False
-    if address[0] != request.route.address or address[1] != request.route.port:
+    if _as_ip(address[0]) != request.route.ip or address[1] != request.route.port:
         return False
     if request.connects:
         return False
