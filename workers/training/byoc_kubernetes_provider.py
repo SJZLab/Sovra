@@ -1107,8 +1107,6 @@ class JobLeaseRow:
     # 0054: where the Job lives (sha256 of provider, kube-system UID, namespace); None only on a
     # row from before 0054, which verified termination treats as unverified.
     scope_digest: str | None = None
-    # FTF-0809: when the lease was acquired (the database's clock); None when not read.
-    acquired_at: datetime | None = None
 
 
 class JobLeaseStore(Protocol):

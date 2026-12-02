@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TypeVar
 
 from sqlalchemy import create_engine
@@ -45,7 +47,13 @@ from workers.training.local_nvidia_provider import (
     LeaseStoreRefused,
 )
 
-__all__ = ["DATABASE_URL_ENV", "SqlJobLeaseStore", "SqlLeaseStore", "WORKER_ACTOR_ID"]
+__all__ = [
+    "DATABASE_URL_ENV",
+    "ActiveJobLeaseRow",
+    "SqlJobLeaseStore",
+    "SqlLeaseStore",
+    "WORKER_ACTOR_ID",
+]
 
 _T = TypeVar("_T")
 
@@ -159,6 +167,27 @@ def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
         state=lease.state,
         fencing_epoch=lease.fencing_epoch,
         scope_digest=lease.scope_digest,
+    )
+
+
+@dataclass(frozen=True)
+class ActiveJobLeaseRow:
+    """FTF-0809: one active `byoc_kubernetes` lease as the sweeper reads it (plain values, with
+    the database's acquisition time for the grace period)."""
+
+    lease_record_id: str
+    resource_id: str
+    state: str
+    scope_digest: str | None
+    acquired_at: datetime
+
+
+def _active_row(lease: ComputeDeviceLease) -> ActiveJobLeaseRow:
+    return ActiveJobLeaseRow(
+        lease_record_id=str(lease.id),
+        resource_id=_present(lease.resource_id),
+        state=lease.state,
+        scope_digest=lease.scope_digest,
         acquired_at=lease.acquired_at,
     )
 
@@ -210,10 +239,10 @@ class SqlJobLeaseStore:
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 
-    def list_active(self) -> list[JobLeaseRow]:
+    def list_active(self) -> list[ActiveJobLeaseRow]:
         """FTF-0809: this organization's active job leases (read-only)."""
         with tenant_scoped_session_for(self._session_factory, self._context) as session:
-            return [_job_row(row) for row in list_active_job_leases(session, self._context)]
+            return [_active_row(row) for row in list_active_job_leases(session, self._context)]
 
     def find(self, resource_id: str) -> JobLeaseRow | None:
         try:

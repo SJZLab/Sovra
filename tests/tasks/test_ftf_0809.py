@@ -34,6 +34,7 @@ Run: `uv run python3 tests/tasks/test_ftf_0809.py`
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import importlib.util
 import io
@@ -132,21 +133,22 @@ OLD = NOW - timedelta(hours=1)
 
 
 def with_list_active(leases):
-    """FTF-0804's job-lease double plus FTF-0809's read-only `list_active` (active rows, epoch
-    order); every row it made is stamped acquired an hour before NOW unless a test says otherwise."""
-    original = leases.acquire
-
-    def acquire(holder_ref, resource_id, scope_digest=None):
-        row, replayed = original(holder_ref, resource_id, scope_digest)
-        if row.acquired_at is None:
-            row = dataclasses.replace(row, acquired_at=OLD)
-            leases.rows[row.lease_record_id] = row
-        return row, replayed
-
-    leases.acquire = acquire
-    leases.list_active = lambda: sorted(
-        (r for r in leases.rows.values() if r.state == "active"), key=lambda r: r.fencing_epoch
-    )
+    """FTF-0804's job-lease double plus FTF-0809's read-only `list_active` (active rows in epoch
+    order, each with its acquisition time: an hour before NOW unless `leases.acquired` says
+    otherwise, None meaning unknown)."""
+    if not hasattr(leases, "acquired"):
+        leases.acquired = {}
+        leases.list_active = lambda: [
+            types.SimpleNamespace(
+                lease_record_id=r.lease_record_id,
+                resource_id=r.resource_id,
+                state=r.state,
+                scope_digest=r.scope_digest,
+                acquired_at=leases.acquired.get(r.lease_record_id, OLD),
+            )
+            for r in sorted(leases.rows.values(), key=lambda r: r.fencing_epoch)
+            if r.state == "active"
+        ]
     return leases
 
 
@@ -1017,9 +1019,7 @@ def section_f() -> None:
     )
     w = world()
     mine = job(w)
-    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
-        w.leases.rows[mine.lease_record_id], acquired_at=NOW - timedelta(seconds=5)
-    )
+    w.leases.acquired[mine.lease_record_id] = NOW - timedelta(seconds=5)
     gone(w, mine)
     sweep(w, sweeper=m, absent=frozenset({mine.lease_id}))
     check(
@@ -1039,9 +1039,7 @@ def section_f() -> None:
         w.leases.rows[mine.lease_record_id].state == "released",
     )
     # 7. The per-attempt authority guard removed: the re-adopted Job is deleted (A16 red).
-    m = _mutant(
-        "guard = _AuthorityGuard(port, leases, job.lease_record_id, live)", "guard = port"
-    )
+    m = _mutant("guard = _AuthorityGuard(port, leases, job.lease_record_id, live)", "guard = port")
     w = world()
     mine = job(w)
     release(w, mine)
@@ -1103,9 +1101,7 @@ def section_g() -> None:
     # The provision race: a lease seconds old with no Job yet survives any number of passes.
     w = world()
     mine = job(w)
-    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
-        w.leases.rows[mine.lease_record_id], acquired_at=NOW - timedelta(seconds=5)
-    )
+    w.leases.acquired[mine.lease_record_id] = NOW - timedelta(seconds=5)
     gone(w, mine)
     absent = frozenset()
     for _ in range(3):
@@ -1118,10 +1114,7 @@ def section_g() -> None:
         and w.leases.rows[mine.lease_record_id].state == "active"
         and not w.store.rows,
     )
-    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
-        w.leases.rows[mine.lease_record_id],
-        acquired_at=NOW - timedelta(seconds=sw.LEASE_GRACE_SECONDS - 1),
-    )
+    w.leases.acquired[mine.lease_record_id] = NOW - timedelta(seconds=sw.LEASE_GRACE_SECONDS - 1)
     result = sweep(w, absent=absent)
     check(
         "G3b",
@@ -1129,9 +1122,7 @@ def section_g() -> None:
         classes(result) == ["lease_without_resource"]
         and w.leases.rows[mine.lease_record_id].state == "active",
     )
-    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
-        w.leases.rows[mine.lease_record_id], acquired_at=None
-    )
+    w.leases.acquired[mine.lease_record_id] = None
     result = sweep(w, absent=absent)
     check(
         "G3c",
@@ -1320,8 +1311,197 @@ def section_g() -> None:
     )
 
 
+# --- H: the two read-only listings the sweeper adds (no schema change) -----------------------------
+
+
+def _load_task(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tests" / "tasks" / file)
+    mod = importlib.util.module_from_spec(spec)
+    with redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def section_h() -> None:
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    import workers.training.device_lease_binding as dlb
+    import workers.training.reconciliation_binding as rcb
+
+    import app.compute.device_lease_store as dls
+    import app.compute.reconciliation_store as rcs
+
+    # list_active_job_leases / SqlJobLeaseStore.list_active on FTF-0803-P2's SQLite world.
+    t2 = t4._load_0803_p2()
+    stack = contextlib.ExitStack()
+    w = stack.enter_context(t4.job_world(t2))
+    try:
+
+        @contextlib.contextmanager
+        def scoped(factory, ctx):
+            try:
+                yield w.session
+                w.session.commit()
+            except BaseException:
+                w.session.rollback()
+                raise
+
+        saved = dlb.tenant_scoped_session_for
+        dlb.tenant_scoped_session_for = scoped
+        try:
+            org = dlb.SqlJobLeaseStore(lambda: w.session, t2.ORG1, request_id="req-h")
+            other = dlb.SqlJobLeaseStore(lambda: w.session, t2.ORG2, request_id="req-h2")
+            a, _ = org.acquire("holder-a", "res-a", "a" * 64)
+            b, _ = org.acquire("holder-b", "res-b", None)
+            c, _ = org.acquire("holder-c", "res-c", "c" * 64)
+            org.release(uuid.UUID(c.lease_record_id))
+            other.acquire("holder-o", "res-o", "a" * 64)
+            listed = org.list_active()
+            check(
+                "H1",
+                "list_active: this organization's ACTIVE byoc leases only, in epoch order, with "
+                "record id, resource, state, scope and acquisition time",
+                [(r.resource_id, r.state, r.scope_digest) for r in listed]
+                == [("res-a", "active", "a" * 64), ("res-b", "active", None)]
+                and [r.lease_record_id for r in listed] == [a.lease_record_id, b.lease_record_id]
+                and all(r.acquired_at is not None for r in listed)
+                and isinstance(listed[0], dlb.ActiveJobLeaseRow),
+            )
+            check(
+                "H2",
+                "another organization's list holds only its own lease",
+                [r.resource_id for r in other.list_active()] == ["res-o"],
+            )
+            w.session.add(
+                dls.ComputeDeviceLease(
+                    id=uuid.uuid4(),
+                    organization_id=t2.ORG1,
+                    provider="local_nvidia",
+                    device_uuid="GPU-h",
+                    device_index=0,
+                    device_name="x",
+                    device_memory_total_bytes=2,
+                    holder_ref="holder-local",
+                    min_vram_bytes=1,
+                    state="active",
+                    created_by="t",
+                )
+            )
+            w.session.commit()
+            check(
+                "H3",
+                "a local_nvidia device lease is never listed as a job lease",
+                [r.resource_id for r in org.list_active()] == ["res-a", "res-b"],
+            )
+            for i in range(dls.MAX_LISTED_JOB_LEASES + 1):
+                org.acquire(f"holder-{i}", f"res-{i}", "a" * 64)
+            check(
+                "H4",
+                "the listing is bounded at the cap plus one (the sweeper refuses a cut list)",
+                len(org.list_active()) == dls.MAX_LISTED_JOB_LEASES + 1
+                and len(
+                    dls.list_active_job_leases(
+                        w.session, t2.store.TenantContext(organization_id=t2.ORG1)
+                    )
+                )
+                == dls.MAX_LISTED_JOB_LEASES + 1,
+            )
+        finally:
+            dlb.tenant_scoped_session_for = saved
+    finally:
+        stack.close()
+
+    # list_open_records / SqlReconciliationStore.list_open on FTF-0808-P2's SQLite world.
+    t8 = _load_task("t0808p2_for_0809", "test_ftf_0808_p2.py")
+    byoc = vt.scope_digest("byoc_kubernetes", "ks-uid", "ns")
+    with t8.world() as w8:
+        store = w8.store(scope=byoc)
+
+        def values(ctx, job, provider, state, digest):
+            return rcs.RecordValues(
+                record_key=f"{ctx.organization_id}/{job}/{t8.LEASE}",
+                project_id=t8.PROJ,
+                job_id=job,
+                lease_id=t8.LEASE,
+                provider=provider,
+                scope_digest=digest,
+                state=state,
+                attempts=0 if state == "TERMINATING" else 1,
+                last_code={"TERMINATING": "intent", "CLEARED": "verified_absent"}.get(
+                    state, "attempts_exhausted"
+                ),
+                pending_charges_open=state != "CLEARED",
+                request_id="r",
+            )
+
+        session = w8.factory()
+        for job, provider, state, digest in (
+            ("job-k1", "byoc_kubernetes", "TERMINATING", byoc),
+            ("job-k2", "byoc_kubernetes", "RECONCILIATION_REQUIRED", byoc),
+            ("job-k3", "byoc_kubernetes", "CLEARED", byoc),
+            ("job-k4", "local_nvidia", "TERMINATING", byoc),
+            ("job-k5", "byoc_kubernetes", "TERMINATING", "f" * 64),
+        ):
+            rcs.insert_record(
+                session, t8.CTX, t8.ACTOR, values(t8.CTX, job, provider, state, digest)
+            )
+            session.commit()
+        rcs.insert_record(
+            session,
+            t8.CTX2,
+            t8.ACTOR,
+            values(t8.CTX2, "job-k6", "byoc_kubernetes", "TERMINATING", byoc),
+        )
+        session.commit()
+        session.close()
+        got = asyncio.run(store.list_open("byoc_kubernetes"))
+        check(
+            "H5",
+            "list_open: this organization's unfinished records of this provider AND this scope "
+            "only (no CLEARED, no other provider, scope or organization), oldest first, mapped "
+            "to FTF-0808 records",
+            [r.job_id for r in got] == ["job-k1", "job-k2"]
+            and all(isinstance(r, vt.ReconciliationRecord) for r in got)
+            and [r.state for r in got] == ["TERMINATING", "RECONCILIATION_REQUIRED"],
+        )
+        for bad in (("aws", byoc), ("byoc_kubernetes", "nothex"), ("byoc_kubernetes", 5)):
+            try:
+                rcs.list_open_records(w8.factory(), t8.CTX, *bad)
+                refused = False
+            except rcs.ReconciliationRecordError as exc:
+                refused = exc.code == "invalid_request"
+            check("H6", f"list_open_records refuses {bad!r}", refused)
+        session = w8.factory()
+        for i in range(rcs.MAX_LISTED_RECORDS + 1):
+            rcs.insert_record(
+                session,
+                t8.CTX,
+                t8.ACTOR,
+                values(t8.CTX, f"job-m{i}", "byoc_kubernetes", "TERMINATING", byoc),
+            )
+        session.commit()
+        check(
+            "H7",
+            "the record listing is bounded at the cap plus one",
+            len(asyncio.run(store.list_open("byoc_kubernetes"))) == rcs.MAX_LISTED_RECORDS + 1,
+        )
+        check(
+            "H8",
+            "the binding module is the one the CLI builds",
+            rcb.SqlReconciliationStore is type(store),
+        )
+
+
 def main() -> None:
-    for section in (section_a, section_b, section_c, section_d, section_e, section_f, section_g):
+    for section in (
+        section_a,
+        section_b,
+        section_c,
+        section_d,
+        section_e,
+        section_f,
+        section_g,
+        section_h,
+    ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
     if _failures:
