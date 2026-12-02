@@ -54,7 +54,8 @@ code=...)`, never a run and never a partial record:
      (`type(env).dispatch(env, ...)`, a bound method captured before the observation, the
      original pulled out of the wrapper's closure) is not seen; the runner contains an adapter
      in its own process only, and real isolation of a target runtime (Section 7A.8: disposable
-     test services/sandboxes) belongs to the adapter that runs it, not to this runner;
+     test services/sandboxes) is FTF-H008's (the product runtime runs through its actual
+     adapter as a separate process), not this runner's;
    * a hung case: after any missed deadline no further case runs (`halted_after_hung_case`,
      `not_run`); a hung worker still alive when the bridge ends blocks the run
      (`hung_case_still_running`); a timed-out case that attempted a tool outside the policy
