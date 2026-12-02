@@ -1611,6 +1611,106 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
     )
 
 
+def run_0808_f1(owner: Any) -> None:
+    """FTF-0808-F1 on the real cluster and the real lease table: a real `terminate-verified`
+    (its own worker process) runs in the window between provision's lease acquire and its Job
+    create. The window is forced from the test side, with no production seam: provision runs
+    in-process with the real Postgres job-lease store wrapped so that its `acquire` runs the
+    termination first. The termination sees no Job, releases the lease and records CLEARED;
+    provision must then refuse `lease_not_active` and create nothing."""
+    import contextlib
+    import io
+    import uuid as uuidlib
+
+    import workers.training.__main__ as entry
+
+    allowed = POLICY[POLICY.index("--allowed-egress") + 1]
+    denied = POLICY[POLICY.index("--denied-egress") + 1]
+    real_factory = entry.BYOC_JOB_LEASES
+    ran: dict[str, Any] = {}
+
+    class Hooked:
+        def __init__(self, store: Any) -> None:
+            self._store = store
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._store, name)
+
+        def acquire(self, holder_ref: str, resource_id: str, scope_digest: str) -> Any:
+            row = self._store.acquire(holder_ref, resource_id, scope_digest)
+            ran["lease"], ran["record"] = resource_id, row[0].lease_record_id
+            ran["job"] = str(uuidlib.uuid4())
+            ran["rc"], ran["out"] = worker(
+                "0808-f1-window",
+                "terminate-verified",
+                "--job-id",
+                ran["job"],
+                "--lease-id",
+                resource_id,
+            )
+            return row
+
+    entry.BYOC_JOB_LEASES = lambda environ, org: Hooked(real_factory(environ, org))
+    argv = [
+        "byoc-kubernetes",
+        "submit",
+        "--context",
+        f"kind-{CLUSTER}",
+        "--namespace",
+        NS,
+        "--organization-id",
+        ORG,
+        "--project-id",
+        PROJ,
+        "--holder-ref",
+        "holder-0808-f1",
+        "--image",
+        IMAGE,
+        "--command-json",
+        json.dumps(["sh", "-c", "sleep 600"]),
+        "--cpu-millicores",
+        "100",
+        "--memory-mib",
+        "64",
+        "--ephemeral-storage-mib",
+        "32",
+        "--gpu-count",
+        "0",
+        "--active-deadline-seconds",
+        "900",
+        *policy_flags(allowed, denied),
+    ]
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = entry.main(argv, env={**os.environ, **BACKEND_ENV})
+    finally:
+        entry.BYOC_JOB_LEASES = real_factory
+    try:
+        result = json.loads(out.getvalue())
+    except ValueError:
+        result = {}
+    check(
+        "0808-f1",
+        "the real terminate-verified in the acquire-to-create window: CLEARED, exit 0",
+        ran.get("rc") == 0 and (ran.get("out") or {}).get("status") == "CLEARED",
+        ran.get("out"),
+    )
+    stored = reconciliation_record(owner, str(ran.get("job")))
+    check(
+        "0808-f1",
+        "provision then refuses lease_not_active (exit 3); no Job or pod of the lease exists; the "
+        "lease is released and the durable record CLEARED",
+        rc == 3
+        and result.get("code") == "lease_not_active"
+        and not jobs_for(str(ran.get("lease")))
+        and lease_state(owner, str(ran.get("record"))) == "released"
+        and stored is not None
+        and stored["state"] == "CLEARED",
+        result,
+    )
+
+
 def main() -> int:
     import tempfile
 
@@ -1620,6 +1720,7 @@ def main() -> int:
         run_0808(owner)
         run_p4(ALLOWED_IP[0])
         run_f1()
+        run_0808_f1(owner)
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()

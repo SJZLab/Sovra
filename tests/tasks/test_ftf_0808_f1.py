@@ -308,6 +308,102 @@ def section_m() -> None:
         bk.BYOCKubernetesProvider._lease_fence = original  # type: ignore[method-assign]
 
 
+class CreateDuringRelease(t4.JobLeases):  # type: ignore[name-defined]
+    """The lease store, where `release` lets a pending create land first: the Job is created
+    between the termination's list and its release (provision's post-create fence ran while the
+    lease was still active)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.land: Any = None
+
+    def release(self, lease_record_id):
+        if self.land is not None:
+            land, self.land = self.land, None
+            land()
+        return super().release(lease_record_id)
+
+
+def section_r() -> None:
+    """The residual window (review round 1): terminate lists before the create, releases after
+    provision's post-create fence. The termination lists again after its release, so it never
+    answers `released` while a Job of the lease exists."""
+
+    def staged() -> tuple[Any, Any, Any, dict]:
+        k = t4.FakeK8s()
+        leases = CreateDuringRelease()
+        k.job_leases = leases
+        lease = t4.provider(k, leases=leases).provision_now(t4.request())
+        job = k.jobs.pop(lease.job_name)  # not created yet, from the termination's point of view
+        leases.land = lambda: k.jobs.__setitem__(lease.job_name, job)
+        return k, leases, lease, job
+
+    k, leases, lease, _ = staged()
+    state = t4.provider(k, leases=leases).job_lease_state_now(lease.lease_id)
+    check(
+        "R1",
+        f"the create lands between the list and the release: unknown, never released ({state})",
+        state == "unknown" and lease.job_name in k.jobs,
+    )
+    k, leases, lease, _ = staged()
+    port = bk_port(t4.provider(k, leases=leases))
+    inventory = asyncio_run(port.inventory(lease.lease_id))
+    check(
+        "R2",
+        f"...so verified termination's inventory is UNKNOWN, not ABSENT ({inventory})",
+        inventory.kind.value == "unknown",
+    )
+    with p2.world() as w:
+        p2.CLI(w)
+        k, leases, lease, _ = staged()
+        k.job_leases = leases
+        argv = ["byoc-kubernetes", "terminate-verified", *t4.scope(), "--job-id", str(uuid.uuid4())]
+        rc, out, _ = t4.run_cli([*argv, "--lease-id", lease.lease_id, "--max-attempts", "1"], k)
+        check(
+            "R3",
+            f"the real CLI: not CLEARED while the Job runs; the charge stays open ({rc} "
+            f"{out.get('status')})",
+            out.get("status") != "CLEARED"
+            and out.get("pending_charges_open") is True
+            and w.rows()[0]["state"] != "CLEARED",
+        )
+        key = w.rows()[0]["record_key"]
+        rc, out, _ = t4.run_cli(["byoc-kubernetes", "reconcile", *t4.scope(), "--key", key], k)
+        check(
+            "R4",
+            f"reconcile then deletes the Job it can see and clears ({rc} {out.get('status')})",
+            (rc, out.get("status")) == (0, "CLEARED") and lease.job_name not in k.jobs,
+        )
+    p2.restore()
+    # RED without the second list: the same interleaving with the re-list blinded.
+    k, leases, lease, _ = staged()
+    blind = t4.provider(k, leases=leases)
+    real_list, calls = blind._list, {"n": 0}
+
+    def first_list_only(kind: str, lease_id: str) -> list:
+        calls["n"] += 1
+        return real_list(kind, lease_id) if calls["n"] <= 2 else []
+
+    blind._list = first_list_only
+    check(
+        "M3",
+        "without the second list the same interleaving answers released (the defect)",
+        blind.job_lease_state_now(lease.lease_id) == "released" and lease.job_name in k.jobs,
+    )
+
+
+def bk_port(provider: Any) -> Any:
+    from workers.training import verified_termination as vt
+
+    return vt.adapt_byoc_provider(provider)
+
+
+def asyncio_run(coro: Any) -> Any:
+    import asyncio
+
+    return asyncio.run(coro)
+
+
 def section_c() -> None:
     check(
         "C1",
@@ -322,6 +418,7 @@ def main() -> None:
     section_w2()
     section_e()
     section_m()
+    section_r()
     section_c()
     if FAILURES:
         for failure in FAILURES:

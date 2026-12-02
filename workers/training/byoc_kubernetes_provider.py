@@ -2189,7 +2189,15 @@ class BYOCKubernetesProvider:
             store.release(uuid.UUID(row.lease_record_id))
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
-        return "released"
+        # FTF-0808-F1: a provision may have created the Job between the list above and the
+        # release (its own post-create fence saw the lease still active). Listed again after the
+        # release: anything of the lease there means the release raced a create, so nothing is
+        # believed cleared (the verified termination stays open and re-drives the delete).
+        try:
+            left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
+        except _ClusterUnreadable:
+            return "unknown"
+        return "unknown" if left else "released"
 
     async def terminate(self, lease_id: str) -> TerminateResult:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""
