@@ -10,8 +10,9 @@ export default function DatasetUploadPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <ResumableDatasetUploadUI
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           projectId={v("projectId")}
