@@ -642,7 +642,7 @@ def verify_base_artifact(
     connection: PrivateS3ConnectionConfig,
     directory: Path,
     policy: ConnectionPolicy | None = None,
-    fetch: FetchFn = guarded_fetch,
+    fetch: FetchFn = _fetch_in_boundary,
 ) -> LoadedBaseArtifact:
     """The same verification and load as `load_base_artifact`, for an approved artifact that no
     job names yet (FTF-0702-P2: the AUTO model facts are derived before any config exists). Every

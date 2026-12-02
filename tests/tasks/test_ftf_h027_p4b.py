@@ -448,6 +448,20 @@ def test_guarded() -> None:
         "training job preparation passes the boundary fetch down by default",
         tjp_defaults == [base_artifact_loading._fetch_in_boundary],
     )
+    from workers.training import auto_input_recording
+
+    air_defaults = [
+        p.default
+        for fn in vars(auto_input_recording).values()
+        if inspect.isfunction(fn) and fn.__module__ == auto_input_recording.__name__
+        for p in inspect.signature(fn).parameters.values()
+        if p.name == "fetch" and p.default is not inspect.Parameter.empty
+    ]
+    check(
+        "FTF-H027-P4B-G",
+        "AUTO-input recording verifies the base artifact through the boundary fetch by default",
+        bool(air_defaults) and set(air_defaults) == {base_artifact_loading._fetch_in_boundary},
+    )
     bal_defaults = [
         p.default
         for fn in vars(base_artifact_loading).values()
@@ -631,8 +645,16 @@ MODULES = {
     "resolver": ROOT / "apps" / "api" / "app" / "artifacts" / "private_s3_artifact_resolver.py",
     "bal": ROOT / "workers" / "training" / "base_artifact_loading.py",
     "tjp": ROOT / "workers" / "training" / "training_job_preparation.py",
+    "air": ROOT / "workers" / "training" / "auto_input_recording.py",
 }
 FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "air",
+        "AUTO-input recording overrides the routing with plain guarded_fetch",
+        r"    fetch: FetchFn = _fetch_in_boundary,",
+        "    fetch: FetchFn = __import__("
+        "'packages.security.outbound_guard', fromlist=['x']).guarded_fetch,",
+    ),
     (
         "tjp",
         "job preparation overrides the routing with plain guarded_fetch",

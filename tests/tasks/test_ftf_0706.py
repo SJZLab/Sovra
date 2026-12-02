@@ -1442,6 +1442,8 @@ def routing_suite() -> None:
     check("routing: the default fetch is the boundary-aware one", default is bal._fetch_in_boundary)
     default = inspect.signature(prepare_training_job).parameters["fetch"].default
     check("routing: job preparation keeps that default", default is bal._fetch_in_boundary)
+    default = inspect.signature(bal.verify_base_artifact).parameters["fetch"].default
+    check("routing: job-free verification uses the same default", default is bal._fetch_in_boundary)
 
 
 def main() -> None:
