@@ -2509,6 +2509,20 @@ def section_q() -> None:
         "an answer cut at the fetch bound inside a secret: the incomplete line is dropped, no partial key",
         r.truncated is True and r.text == "" and "AKIA" not in r.text,
     )
+    exact = (" AKIAIOSFODNN7EXAMPLE\n" * 458) + " AKIAIOSFODNN7EXAMPL"
+    assert len(exact.encode()) == 6000 + bk.LOG_FETCH_MARGIN_BYTES
+
+    def cut_exactly(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, exact, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(cut_exactly).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9d",
+        "kubectl's own cut exactly at the fetch bound inside a key: the partial key is dropped",
+        "AKIA" not in r.text and r.truncated is True and r.text.endswith("[REDACTED]\n"),
+    )
     from packages.security.log_redaction import MAX_TEXT_LENGTH
 
     check(
