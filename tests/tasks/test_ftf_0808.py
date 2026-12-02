@@ -320,7 +320,10 @@ def part_c_verified_clearance() -> None:
     check(
         "C7",
         "a terminate the provider did not verify never clears, even with an absent read-back",
-        result.status == vt.RECONCILIATION_REQUIRED and p.inventory_calls == 0,
+        result.status == vt.RECONCILIATION_REQUIRED
+        and p.inventory_calls == 0
+        and result.attempts == 3
+        and result.code == "attempts_exhausted",
     )
     p = Provider([blocked("termination_unverified"), OK], [ABSENT])
     result, *_ = go(request(), p)

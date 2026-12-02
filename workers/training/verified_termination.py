@@ -301,8 +301,7 @@ class TerminationResult:
         }
 
 
-def _discard(_event: Mapping[str, object]) -> None:
-    """The default event sink: events are dropped."""
+_discard: Callable[[Mapping[str, object]], None] = lambda _event: None  # noqa: E731
 
 
 def _refused(code: str) -> TerminationResult:
@@ -396,7 +395,7 @@ async def terminate_and_verify(
             final = "deadline_exceeded"
             break
         attempts += 1
-        code, cleared = await _one_attempt(request, provider, emit, attempts)
+        code, cleared, retry = await _one_attempt(request, provider, emit, attempts)
         if cleared:
             record = _record(request, CLEARED, attempts, code)
             try:
@@ -408,7 +407,7 @@ async def terminate_and_verify(
             return TerminationResult(
                 status=CLEARED, code="cleared", attempts=attempts, record=record
             )
-        if code not in TRANSIENT_CODES:
+        if not retry:
             final = code
             break
         if attempts < request.max_attempts:
@@ -421,46 +420,47 @@ async def _one_attempt(
     provider: ProviderPort,
     emit: Callable[[str, int, str], None],
     attempt: int,
-) -> tuple[str, bool]:
-    """One terminate plus one read-back. Returns (code, cleared)."""
+) -> tuple[str, bool, bool]:
+    """One terminate plus one read-back. Returns (code, cleared, retry): `retry` is true only for
+    a classified transient answer."""
     try:
         outcome = await provider.terminate(request.lease_id)
     except Exception:  # noqa: BLE001 -- an unknown outcome is retried, never read as success
         emit("terminate_unknown", attempt, "provider_error")
-        return "provider_error", False
+        return "provider_error", False, True
     if not isinstance(outcome, TerminationOutcome):
         emit("terminate_unknown", attempt, "provider_error")
-        return "provider_error", False
+        return "provider_error", False, True
     if outcome.kind is OutcomeKind.TERMINATED and outcome.verified:
         reading = await _safe_inventory(provider, request.lease_id)
         if reading.kind is InventoryKind.ABSENT:
             emit("cleared", attempt, "verified_absent")
-            return "verified_absent", True
+            return "verified_absent", True, False
         code = (
             "inventory_present" if reading.kind is InventoryKind.PRESENT else "inventory_unreadable"
         )
         emit("not_verified", attempt, code)
-        return code, False
+        return code, False, True
     if outcome.kind is OutcomeKind.TERMINATED:
         emit("not_verified", attempt, "termination_unverified")
-        return "termination_unverified", False
+        return "termination_unverified", False, True
     if not isinstance(outcome.kind, OutcomeKind):
         emit("terminate_unknown", attempt, "provider_error")
-        return "provider_error", False
+        return "provider_error", False, True
     if outcome.kind is OutcomeKind.REFUSED and outcome.code in NOT_FOUND_CODES:
         reading = await _safe_inventory(provider, request.lease_id)
         if reading.kind is InventoryKind.ABSENT:
             emit("cleared", attempt, "already_absent")
-            return "already_absent", True
+            return "already_absent", True, False
         emit("not_verified", attempt, "inventory_unreadable")
-        return "inventory_unreadable", False
+        return "inventory_unreadable", False, True
     if outcome.code in TRANSIENT_CODES:
         emit("terminate_retry", attempt, outcome.code)
-        return outcome.code, False
+        return outcome.code, False, True
     # A provider code outside the classified set is never copied into an event or a record.
     stop = "termination_blocked" if outcome.kind is OutcomeKind.BLOCKED else "termination_refused"
     emit("terminate_stopped", attempt, stop)
-    return stop, False
+    return stop, False, False
 
 
 async def _unresolved(
