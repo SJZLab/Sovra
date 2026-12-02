@@ -613,6 +613,67 @@ def test_a_mutant_runs_against_the_tests_that_reference_its_module(repo: Path) -
     )
 
 
+RED_REFERENCING = f"{PY} tests/test_red_referencing.py"
+
+
+def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) -> None:
+    # CI passes the task tests a pull request did not change as --also-test. One that names the
+    # mutated module is evidence; one that does not, or is red before any mutation, is not.
+    code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", STRONG)
+    statuses = {m["status"] for m in data.get("mutants", [])}
+    check(
+        CID,
+        f"also-test: an unchanged proof naming the module kills the weak test's survivors "
+        f"(got {code}, {statuses})",
+        code == 0 and statuses == {"KILLED"} and "tests      2/2 for apps/api/guard.py" in out,
+    )
+    indirect = _write_indirect_strong(repo)
+    red = repo / "tests" / "test_red_referencing.py"
+    red.write_text("from guard import normalize\nraise SystemExit(1)\n", encoding="utf-8")
+    try:
+        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", INDIRECT_STRONG)
+        check(
+            CID,
+            f"also-test: a proof that never names the module is dropped, survivors stay (got "
+            f"{code})",
+            weak_scenario_ok(repo, code, out, data)
+            and "DROPPED (references no mutated module)" in out
+            and all(m.get("killed_by") != INDIRECT_STRONG for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING)
+        check(
+            CID,
+            f"also-test: a proof red on the unmutated tree is dropped and kills nothing (got "
+            f"{code})",
+            weak_scenario_ok(repo, code, out, data)
+            and "DROPPED (baseline FAIL)" in out
+            and "BASELINE RED" not in out
+            and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", RED_REFERENCING, "--also-test", STRONG)
+        check(
+            CID,
+            f"also-test: a red --test is still BASELINE RED whatever the also-tests (got {code})",
+            code == 1
+            and "BASELINE RED" in out
+            and all(m["status"] != "KILLED" for m in data.get("mutants", [])),
+        )
+    finally:
+        indirect.unlink()
+        red.unlink()
+    texts: dict[str, str | None] = {"a": "import pkg.mod", "b": "import pkg.x", "raw": None}
+    check(
+        CID,
+        "also-test: only the commands whose file names the module are chosen",
+        mg.also_tests_for("pkg/mod.py", list(texts), texts) == ["a"],
+    )
+    check(
+        CID,
+        "also-test: no fallback when nothing names the module",
+        mg.also_tests_for("pkg/none.py", list(texts), texts) == [],
+    )
+
+
 def _broken_gate(base: Path, old: str, new: str) -> Path:
     """A copy of the real gate with one fault injected (Law 1 on the gate)."""
     scripts = base / "scripts"
@@ -662,6 +723,108 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
         )
     finally:
         indirect.unlink()
+    # A gate that lets an also-test red on the unmutated tree judge mutants: it "kills" them all.
+    red = repo / "tests" / "test_red_referencing.py"
+    red.write_text("from guard import normalize\nraise SystemExit(1)\n", encoding="utf-8")
+    try:
+        keeps_red = _broken_gate(
+            base / "fi4",
+            'if verdict != "PASS":\n                # Not this change',
+            "if False:\n                # Not this change",
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, gate=keeps_red
+        )
+        check(
+            CID,
+            "fault injection: a gate that keeps a red also-test is rejected by the predicate",
+            not weak_scenario_ok(repo, code, out, data),
+        )
+    finally:
+        red.unlink()
+
+
+def _m9(source: str) -> list[str]:
+    mutants = mg.generate_mutants("apps/api/m9.py", source.encode(), None, ("M9",))
+    return sorted(m.summary for m in mutants)
+
+
+def test_no_normalization_mutant_on_an_already_normalized_module_constant() -> None:
+    # `C.strip().lower()` is `C` when C is a module constant bound once to a normalized string
+    # literal: the mutant on that operand is equivalent by construction, so it is not generated
+    # (2026-12-02: two workers asked for allowlist entries for exactly this). Every other
+    # operand, and every name the rule cannot prove, still gets its mutant.
+    both = ["C -> C.strip().lower()", "p -> p.strip().lower()"]
+    cases: list[tuple[str, str, list[str]]] = [
+        (
+            "normalized constant: only the other side is mutated",
+            'C = ".gitattributes"\n\n\ndef f(p):\n    return p == C\n',
+            ["p -> p.strip().lower()"],
+        ),
+        (
+            "annotated normalized constant",
+            'C: str = "blob"\n\n\ndef f(p):\n    return C != p\n',
+            ["p -> p.strip().lower()"],
+        ),
+        ("upper-case value", 'C = "Abc"\n\n\ndef f(p):\n    return p == C\n', both),
+        ("padded value", 'C = " abc"\n\n\ndef f(p):\n    return p == C\n', both),
+        (
+            "assigned twice at module level",
+            'C = "a"\nC = "b"\n\n\ndef f(p):\n    return p == C\n',
+            both,
+        ),
+        (
+            "rebound through global",
+            'C = "a"\n\n\ndef g():\n    global C\n    C = "B"\n\n\n'
+            "def f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "shadowed by a parameter",
+            'C = "a"\n\n\ndef f(p, C):\n    return p == C\n',
+            both,
+        ),
+        (
+            "shadowed by a loop target elsewhere",
+            'C = "a"\n\n\ndef g(xs):\n    for C in xs:\n        pass\n\n\n'
+            "def f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "function-local constant",
+            'def f(p):\n    C = "a"\n    return p == C\n',
+            both,
+        ),
+        (
+            "imported constant",
+            "from x import C\n\n\ndef f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "not a string literal",
+            'C = "a" + "b"\n\n\ndef f(p):\n    return p == C\n',
+            both,
+        ),
+        (
+            "attribute operand",
+            'C = "a"\n\n\ndef f(p, o):\n    return p == o.C\n',
+            ["o.C -> o.C.strip().lower()", "p -> p.strip().lower()"],
+        ),
+        (
+            "membership probe that is a normalized constant",
+            'C = "a"\n\n\ndef f(s):\n    return C in s\n',
+            [],
+        ),
+    ]
+    for label, source, expected in cases:
+        got = _m9(source)
+        check(CID, f"M9 on a module constant: {label} (got {got})", got == expected)
+    tree = mg.ast.parse('A = "a"\nB = "B"\nC = "c"\nC = "d"\nD = 1\n')
+    check(
+        CID,
+        "normalized_constants names only single-bound, normalized string constants",
+        mg.normalized_constants(tree) == frozenset({"A"}),
+    )
 
 
 def test_mutation_roots_cover_every_production_python_tree() -> None:
@@ -689,6 +852,7 @@ def main() -> None:
         base = Path(tmp)
         repo = make_repo(base)
         test_mutation_roots_cover_every_production_python_tree()
+        test_no_normalization_mutant_on_an_already_normalized_module_constant()
         test_every_operator_generates_a_localized_parseable_mutant()
         test_weak_test_reports_survivors_and_fails(repo)
         test_strong_test_kills_every_mutant(repo)
@@ -698,6 +862,7 @@ def main() -> None:
         test_timeout_counts_as_killed_and_restores(repo)
         test_interrupt_restores_tree(repo)
         test_a_mutant_runs_against_the_tests_that_reference_its_module(repo)
+        test_an_unchanged_proof_judges_only_the_modules_it_references(repo)
         test_fault_injection_this_test_rejects_a_broken_gate(repo, base)
 
     if FAILURES:

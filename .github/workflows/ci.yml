@@ -91,8 +91,10 @@ jobs:
   ftf0904-fault-matrix:
     # FTF-0904 fault matrix: every fault in tests/tasks/test_ftf_0904.py FAULTS is applied to a
     # copy of packages/security/log_redaction.py and must turn the behavioural suite RED (each copy
-    # runs fail-fast: it stops at its first failing check). It runs whenever the redactor or its
-    # test file changes -- its only inputs: the redactor is stdlib-only, so ci.yml, pyproject.toml
+    # runs fail-fast: it stops at its first failing check). It runs whenever the redactor, the
+    # two package files its test file also imports (content_free_telemetry.py, __init__.py) or
+    # the test file changes, not on any other packages/security module (2026-12-02: every PR
+    # touching that package paid 8 shards for nothing) -- the redactor is stdlib-only, so ci.yml, pyproject.toml
     # and uv.lock cannot change its result (owner-approved 2026-10-23) -- split into 8 shards that
     # together run every fault exactly once
     # (test_fault_shards_partition_the_matrix). Inputs unchanged: each shard exits at once, so the
@@ -114,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
-          if printf '%s\n' "$changed" | grep -qE '^(packages/security/|tests/tasks/test_ftf_0904\.py$)'; then
+          if printf '%s\n' "$changed" | grep -qE '^(packages/security/(log_redaction|content_free_telemetry|__init__)\.py|tests/tasks/test_ftf_0904\.py)$'; then
             echo "FTF-0904 inputs changed: running fault shard ${{ matrix.shard }}/8"
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -701,6 +703,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c1.py
       - name: FTF-H027-P4c-A negative-test proof (every LiteLLM gateway call family through the boundary's gateway surface -- one routed-against-refused proof per family against a local OpenAI-compatible stand-in, the committed manifest's empty gateway surface refuses every call before a request, gateway and judge surfaces kept apart, a cut-off stream is a failed fetch, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_gateway.py
+      - name: FTF-H027-P4c-B negative-test proof (the remaining product transports through the boundary -- secret reads on secrets, Argilla identity and review on review, MLflow on registry, the S3/MinIO preview on preview, the REST/trace and Postgres sources on source, every platform database engine on data pinned to its declared address; one routed-against-refused proof per surface against local stand-ins, typed content-free refusals with one refusal event and no request, secret-backend and platform-database start-up refusals, the total deadline kept through the boundary, a sweep guard over every raw transport in product code, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -773,7 +777,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0807.py
       - name: FTF-0808 negative-test proof (verified termination compensation -- write-ahead intent, CLEARED only on a verified terminate AND an absent provider read-back, bounded transient retry with capped back-off and deadline, unknown/unreadable outcomes RECONCILIATION_REQUIRED with an open pending charge and one alert, replay, cleanup-owner mismatch refused, over the real local_nvidia provider and the real BYOC result types)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808.py
-      - name: FTF-0808-P2 negative-test proof (durable reconciliation record -- migration 0054 pinned as the exact SQL alembic renders offline, the store and its fenced conditional update on real SQLite, the binding's generation fencing and scope digest, the closed reconciliation_alert event, the device-lease and byoc-kubernetes terminate-verified/reconcile CLI end to end with one alert per RECONCILIATION_REQUIRED; the PostgreSQL half is in the byoc-kubernetes-integration job)
+      - name: FTF-0808-P2 negative-test proof (durable reconciliation record -- migration 0052 pinned as the exact SQL alembic renders offline, the store and its fenced conditional update on real SQLite, the binding's generation fencing and scope digest, the closed reconciliation_alert event, the device-lease and byoc-kubernetes terminate-verified/reconcile CLI end to end with one alert per RECONCILIATION_REQUIRED; the PostgreSQL half is in the byoc-kubernetes-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808_p2.py
       - name: FTF-0809 negative-test proof (orphan-resource sweeper -- only a signed, leased, in-scope Job whose lease is released is terminated, through FTF-0808's verified run; another organization's Job, a Factory-named lookalike with no or a forged signature, another scope's lease, a pre-0054 lease, a missing or superseded lease are never touched; lost credentials, an unreadable cluster or store and an oversized inventory are BLOCKED with a sweeper_alert, never a silent skip; the byoc-kubernetes sweep CLI; fault injection; the real-cluster half is in the byoc-kubernetes-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0809.py
@@ -822,7 +826,8 @@ jobs:
     # Law 1 made mechanical for relay submissions: every production function a
     # `[relay]` PR changes (under product_truth_check.SOURCE_ROOTS) is broken one
     # small way at a time (scripts/mutation_gate.py, operators M1-M10) and the PR's
-    # own tests/tasks tests are re-run; any mutant they leave GREEN fails this job
+    # own tests/tasks tests are re-run, then the unchanged task proofs that reference
+    # the mutated module; any mutant they all leave GREEN fails this job
     # and is listed, so the relay sees every surviving mutant before L2 review
     # instead of one returned round at a time. Unit tests only for now: no
     # services, so only tests/tasks/test_*.py (all no-DB by convention) are used.
@@ -835,6 +840,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+      # The same interpreter as the gate job. Without it this job ran the runner image's own
+      # CPython patch release and a proof green in `gate` was red here at baseline (2026-12-02).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
       - name: Install uv
         uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Install Python dependencies
@@ -901,10 +911,29 @@ jobs:
               with out.open("a") as fh:
                   fh.write("skip=true\n")
           else:
+              # Unchanged task proofs that reference a changed production module also judge its
+              # mutants (scripts/mutation_gate.py --also-test): a line a merged proof already
+              # kills does not need a second proof in this PR's tests.
+              import sys
+              sys.path.insert(0, ".")
+              from scripts.mutation_gate import is_test_path, references_module, under_source_roots
+              prod = [f for f in git("diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD").split()
+                      if f.endswith(".py") and under_source_roots(f) and not is_test_path(f)]
+              also = []
+              for p in sorted(pathlib.Path("tests/tasks").glob("test_*.py")) + sorted(pathlib.Path("tests/reference").glob("test_*.py")):
+                  f = p.as_posix()
+                  if f in tests or f == "tests/tasks/test_mutation_gate.py":
+                      continue
+                  text = p.read_text(encoding="utf-8", errors="replace")
+                  if any(references_module(text, m) for m in prod):
+                      also.append(f)
+              also_lst = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mutation-also-tests.txt"
+              also_lst.write_text("".join(f + "\n" for f in also))
               lst.write_text("\n".join(tests) + "\n")
               print("Tests the mutants must be killed by:\n" + "\n".join(tests))
+              print("Unchanged proofs that reference a changed module (--also-test):\n" + ("\n".join(also) or "(none)"))
               with out.open("a") as fh:
-                  fh.write(f"skip=false\nlist={lst}\n")
+                  fh.write(f"skip=false\nlist={lst}\nalso={also_lst}\n")
           PY
       - name: Install the optional axolotl extra when a selected test declares it (FTF-R003)
         # A task test that needs the pinned Axolotl release (workers/training's optional `axolotl`
@@ -913,12 +942,13 @@ jobs:
         if: steps.select.outputs.skip == 'false'
         env:
           TEST_LIST: ${{ steps.select.outputs.list }}
+          ALSO_LIST: ${{ steps.select.outputs.also }}
         run: |
           set -euo pipefail
           needs_extra=false
           while IFS= read -r t; do
             if grep -qx '# ci-extra: axolotl' "$t"; then needs_extra=true; fi
-          done < "$TEST_LIST"
+          done < <(cat "$TEST_LIST" "$ALSO_LIST")
           if [ "$needs_extra" = true ]; then
             uv sync --all-packages --frozen --extra axolotl
           fi
@@ -927,12 +957,16 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
           TEST_LIST: ${{ steps.select.outputs.list }}
+          ALSO_LIST: ${{ steps.select.outputs.also }}
         run: |
           set -euo pipefail
           args=()
           while IFS= read -r t; do
             args+=(--test "uv run --no-sync python3 $t")
           done < "$TEST_LIST"
+          while IFS= read -r t; do
+            args+=(--also-test "uv run --no-sync python3 $t")
+          done < "$ALSO_LIST"
           mkdir -p reports
           uv run --no-sync python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
             --timeout 300 --max-mutants 200 --json reports/mutation-gate.json
@@ -4290,6 +4324,36 @@ jobs:
       - name: Prove the real dataset report against the real read routers and PostgreSQL 16
         run: uv run python3 tests/integration/test_ftf_0520_ui_real_api.py
 
+  web-live-build-integration:
+    # FTF-H029-P0-F1 (LIVE-APP-UNSTYLED): the REAL production build of apps/web -- `next build` +
+    # `next start`, exactly as deployed -- driven in real Chromium, light and dark, on "/",
+    # dataset-report and dataset-review: body font and colours from apps/web/styles/tokens.css
+    # (imported by apps/web/pages/_app.tsx), primary and danger fills from the tokens and distinct
+    # from the secondary, the token focus ring (>= 2 px, >= 3:1), the pre-rendered <html lang>
+    # (apps/web/pages/_document.tsx), and "/" -> report (ar) -> review -> report staying Arabic.
+    # A stub API on 127.0.0.1 serves the FTF-0520 fixtures (no service container needed).
+    # Spec: apps/web/tests/live_build/styles.livebuild.ts (vitest.live-build.config.ts).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' web-live-build-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Prove the styles, focus ring, dark mode and language on the real build
+        run: pnpm exec vitest run -c vitest.live-build.config.ts
+
   my-role-integration:
     # FTF-0520-P2a: GET .../projects/{project_id}/my-role (apps/api/app/auth/my_role_routes.py) on
     # the real path -- real uvicorn, the real session principal resolver (signed sovra_session
@@ -5752,6 +5816,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the durable exclusive device lease against the live database
         run: uv run python3 tests/integration/test_ftf_0803_p2_device_leases.py
+      - name: FTF-H027-P4c-B -- the platform database engine and the Postgres trace source through the private boundary against the live database (pinned when declared, refused before any connection when not)
+        run: uv run python3 tests/integration/test_ftf_h027_p4c_b_database.py
 
   worker-heartbeat-integration:
     # FTF-0802: the heartbeat migration (compute_lease_heartbeats) on real Postgres -- upgrade,
@@ -6018,6 +6084,7 @@ jobs:
       - resumable-upload-ui-real-api-integration
       - dataset-quality-ui-real-api-integration
       - dataset-report-ui-real-api-integration
+      - web-live-build-integration
       - project-mandate-ui-real-api-integration
       - oidc-provider-integration
       - license-acceptance-workflow-integration

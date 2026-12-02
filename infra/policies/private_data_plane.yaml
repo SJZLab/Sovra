@@ -53,3 +53,5 @@ surfaces:
   telemetry: []
   identity: []
   gateway: []
+  secrets: []
+  review: []
