@@ -756,7 +756,9 @@ def main() -> None:
     def raw_update(lease_id: str, assignment: str) -> str:
         return (
             env.app_fails(
-                org_a, f"UPDATE {TABLE} SET {assignment} WHERE lease_id = CAST(:l AS uuid)", l=lease_id
+                org_a,
+                f"UPDATE {TABLE} SET {assignment} WHERE lease_id = CAST(:l AS uuid)",
+                l=lease_id,
             )
             or ""
         )
@@ -770,9 +772,7 @@ def main() -> None:
         "immutable": raw_update(l9.lease_id, "reap_request_id = 'raw-reap'"),
         "reaped": raw_update(lid, "seq = seq + 1"),
     }
-    leases.release(
-        uuid.UUID(l9.lease_id), holder_ref=l9.holder_ref, fencing_epoch=l9.fencing_epoch
-    )
+    leases.release(uuid.UUID(l9.lease_id), holder_ref=l9.holder_ref, fencing_epoch=l9.fencing_epoch)
     raw_rules["lease_not_active"] = raw_update(l9.lease_id, "seq = seq + 1")
     for rule, error in raw_rules.items():
         check(

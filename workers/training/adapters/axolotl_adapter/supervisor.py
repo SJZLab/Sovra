@@ -301,19 +301,27 @@ def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> i
         return process.wait(timeout=seconds)
     beat, period, lease_deadline = hook
     deadline = started + seconds
+    last_beat: float | None = None
     while True:
         now = time.monotonic()
-        lease_left = lease_deadline() - now
-        if lease_left <= 0:
+        lease_end = lease_deadline()
+        if now >= lease_end:
             raise _lease_lost()
-        timeout = min(period, deadline - now, lease_left)
+        # Beat every period, but at the latest half a period BEFORE the lease deadline (so the
+        # smallest setting, expiry = 2 x interval, never wakes exactly at it); after a missed beat
+        # retry no sooner than a quarter period later, and never sleep past either deadline.
+        wake = min(now + period, lease_end - period / 2)
+        if last_beat is not None:
+            wake = max(wake, last_beat + period / 4)
+        wake = min(wake, lease_end, deadline)
         try:
-            return process.wait(timeout=timeout)
+            return process.wait(timeout=max(0.0, wake - now))
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 raise  # the wait ran into the wall-clock budget
             if time.monotonic() >= lease_deadline():
                 raise _lease_lost() from None
+            last_beat = time.monotonic()
             if not _beat_until(beat, lease_deadline()):
                 raise _lease_lost() from None
 

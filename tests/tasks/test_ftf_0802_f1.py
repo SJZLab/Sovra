@@ -480,9 +480,11 @@ def part_g() -> None:
     result, took, _ = run_child(["sh", "-c", "sleep 30"], 60.0, (ok, 10.0, lambda: deadline))
     check(
         "G6",
-        f"the wait never sleeps past the lease deadline even with a long beat period ({took:.1f}s)",
-        code(result) == "lease_lost" and 0.5 <= took < 3 and beats == [],
+        "the wait never sleeps past the lease deadline even with a long beat period; it beats "
+        f"early (half a period before the deadline) and, the deadline unmoved, stops at it ({took:.1f}s)",
+        code(result) == "lease_lost" and 0.5 <= took < 3 and len(beats) == 1,
     )
+    beats.clear()
     result, took, _ = run_child(
         ["sh", "-c", "sleep 30"], 60.0, (ok, 0.2, lambda: time.monotonic() - 1)
     )
@@ -504,6 +506,38 @@ def part_g() -> None:
         "G6",
         "accepted beats move the deadline: the trainer runs to its exit",
         isinstance(result, tuple) and result[0] == 0,
+    )
+    tight = [time.monotonic() + 0.3]
+    tight_beats: list[float] = []
+
+    def at_twice_interval() -> bool:
+        # expiry = 2 x interval: each accepted beat gives a deadline exactly one period away
+        tight_beats.append(time.monotonic())
+        tight[0] = time.monotonic() + 0.3
+        return True
+
+    result, took, _ = run_child(
+        ["sh", "-c", "sleep 1.5; exit 0"], 60.0, (at_twice_interval, 0.3, lambda: tight[0])
+    )
+    check(
+        "G6",
+        "the smallest setting (expiry = 2 x interval: the deadline one period after a beat) still "
+        f"runs to its exit: the beat comes half a period early ({len(tight_beats)} beats)",
+        isinstance(result, tuple) and result[0] == 0 and len(tight_beats) >= 4,
+    )
+    missed: list[float] = []
+
+    def miss() -> bool:
+        missed.append(time.monotonic())
+        return True  # a MISSED beat: the deadline does not move
+
+    fixed = time.monotonic() + 1.0
+    result, took, _ = run_child(["sh", "-c", "sleep 30"], 60.0, (miss, 0.4, lambda: fixed))
+    gaps = [b - a for a, b in zip(missed, missed[1:], strict=False)]
+    check(
+        "G6",
+        f"after a missed beat the retry is paced (no tighter than a quarter period) until the deadline ({len(missed)} beats)",
+        code(result) == "lease_lost" and 1 <= len(missed) <= 6 and all(g >= 0.09 for g in gaps),
     )
 
 
