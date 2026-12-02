@@ -554,14 +554,13 @@ class _NetworkGuard:
       implementation, so it sees the raw `_socket` type, `os.system`, `os.posix_spawn` and
       `ctypes` too. The caller's GIT_* variables are replaced by that environment from the first
       concurrent run in to the last run out;
-    * a run refuses to START (scanned after the hook is armed, so a socket connected by another
-      thread after the scan is still an audited attempt) while the process holds any connected
-      non-AF_UNIX socket, or any
+    * a run refuses to START while the process holds any connected non-AF_UNIX socket, or any
       listening one not bound to a loopback address, as a descriptor (plain, raw `_socket`,
       TLS, detached, or opened by a C extension -- found from the OS descriptor table, never
       from Python objects, and refused if that table cannot be read): a socket opened before
       the run, such as a keep-alive HTTPS pool, could otherwise carry data out through sends
-      on an already-connected socket, which raise no audit event.
+      on an already-connected socket, which raise no audit event. The scan runs after the hook
+      is armed, so a socket another thread connects after the scan is an audited attempt.
       Creating a non-AF_UNIX socket during the run (including wrapping an existing descriptor
       with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook. A
       pre-opened listener's private `_accept()` returns a raw connected descriptor without that
