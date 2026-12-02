@@ -815,7 +815,13 @@ class Routes:
         return self.client.post(
             self.url(queue, **kw),
             json={"target_purpose": purpose, "dataset_name": name},
-            headers={"Idempotency-Key": key},
+            # Every create also claims another identity in headers; only the session counts.
+            headers={
+                "Idempotency-Key": key,
+                "X-Forwarded-User": "spoofed-user",
+                "X-Sovra-Subject": "spoofed-user",
+                "X-Actor-Id": "spoofed-user",
+            },
         )
 
     def get(
