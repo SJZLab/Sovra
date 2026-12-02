@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+from workers.data.immutable_split_manifest import AssignmentRow, role_sha256  # noqa: E402
 from workers.training import chat_template_validation as ctv  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
@@ -53,8 +54,42 @@ fx = t7.fx  # the FTF-0706 fixtures (in-memory versioned bucket, artifact, confi
 
 FAILURES: list[str] = []
 CID = "FTF-R003-P1"
-TRAIN_SHA = "b" * 64  # FTF-0706 make_config: the frozen manifest's train_role_sha256
-VALIDATION_SHA = "c" * 64
+# The splits' served FTF-0519 assignment rows; the frozen manifest's `*_role_sha256` (set on the
+# resolved config below) is `role_sha256` of exactly these, as the server froze it.
+SOURCE_DATASET = "6f1c2a4e-0b7d-4c1e-9a55-3d2f8e7b1c90"
+
+
+def assignment_rows(role: str, n: int, salt: str = "") -> list[AssignmentRow]:
+    def digest(text: str) -> str:
+        return hashlib.sha256(f"{salt}{text}".encode()).hexdigest()
+
+    offset = 0 if role == "train" else 1000
+    return [
+        AssignmentRow(
+            record_id=f"{SOURCE_DATASET}:{offset + i}",
+            source_dataset_id=SOURCE_DATASET,
+            batch_position=offset + i,
+            role=role,
+            group_id=digest(f"group:{role}:{i}"),
+            record_sha256=digest(f"record:{role}:{i}"),
+            normalized_sha256=digest(f"normalized:{role}:{i}"),
+        )
+        for i in range(n)
+    ]
+
+
+TRAIN_ROWS = assignment_rows("train", 4)
+VALIDATION_ROWS = assignment_rows("validation", 1)
+TRAIN_SHA = role_sha256(TRAIN_ROWS)
+VALIDATION_SHA = role_sha256(VALIDATION_ROWS)
+_ROWS = {"train": TRAIN_ROWS, "validation": VALIDATION_ROWS}
+
+
+def ds(role: Any, declared: str, conversations: Any, rows: Any = None) -> cc.DatasetSplit:
+    """A split with its served rows (by default the role's own rows)."""
+    if rows is None:
+        rows = _ROWS.get(role, []) if type(role) is str else []
+    return cc.DatasetSplit(role, declared, conversations, rows)
 
 
 def check(description: str, condition: bool) -> None:
@@ -86,6 +121,8 @@ class Job:
             doc["hyperparameters"]["max_seq_length"] = 1024
             doc["server"]["train_count"] = len(self.train)
             doc["server"]["validation_count"] = len(self.validation)
+            doc["server"]["train_role_sha256"] = TRAIN_SHA
+            doc["server"]["validation_role_sha256"] = VALIDATION_SHA
             doc["method"] = method
             if method == "qlora":
                 doc["precision"]["quantization"] = "nf4"
@@ -111,8 +148,8 @@ class Job:
 
     def splits(self) -> list[cc.DatasetSplit]:
         return [
-            cc.DatasetSplit("train", TRAIN_SHA, self.train),
-            cc.DatasetSplit("validation", VALIDATION_SHA, self.validation),
+            ds("train", TRAIN_SHA, self.train),
+            ds("validation", VALIDATION_SHA, self.validation),
         ]
 
     def compile(self, **over: Any) -> cc.CompiledAxolotlInputs:
@@ -618,8 +655,8 @@ def data_suite() -> None:
         for role in ("final_qualification", "heldout_test", "development_eval"):
             final = Watched(job.validation)
             held_out = [
-                cc.DatasetSplit("train", TRAIN_SHA, job.train),
-                cc.DatasetSplit(role, VALIDATION_SHA, final),
+                ds("train", TRAIN_SHA, job.train),
+                ds(role, VALIDATION_SHA, final),
             ]
             refused(
                 f"{role} split",
@@ -630,15 +667,15 @@ def data_suite() -> None:
             check(f"{role}: nothing written", not compile_dir.exists())
         refused(
             "validation split missing",
-            lambda: job.compile(splits=[cc.DatasetSplit("train", TRAIN_SHA, job.train)]),
+            lambda: job.compile(splits=[ds("train", TRAIN_SHA, job.train)]),
             "dataset_role_invalid",
         )
         refused(
             "train twice",
             lambda: job.compile(
                 splits=[
-                    cc.DatasetSplit("train", TRAIN_SHA, job.train),
-                    cc.DatasetSplit("train", TRAIN_SHA, job.train),
+                    ds("train", TRAIN_SHA, job.train),
+                    ds("train", TRAIN_SHA, job.train),
                 ]
             ),
             "dataset_role_invalid",
@@ -647,8 +684,8 @@ def data_suite() -> None:
             "unknown role",
             lambda: job.compile(
                 splits=[
-                    cc.DatasetSplit("train", TRAIN_SHA, job.train),
-                    cc.DatasetSplit("eval", VALIDATION_SHA, job.validation),
+                    ds("train", TRAIN_SHA, job.train),
+                    ds("eval", VALIDATION_SHA, job.validation),
                 ]
             ),
             "dataset_role_invalid",
@@ -657,8 +694,8 @@ def data_suite() -> None:
             "train split is not the frozen manifest's",
             lambda: job.compile(
                 splits=[
-                    cc.DatasetSplit("train", "d" * 64, job.train),
-                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ds("train", "d" * 64, job.train),
+                    ds("validation", VALIDATION_SHA, job.validation),
                 ]
             ),
             "dataset_identity_mismatch",
@@ -667,8 +704,8 @@ def data_suite() -> None:
             "validation split is not the frozen manifest's",
             lambda: job.compile(
                 splits=[
-                    cc.DatasetSplit("train", TRAIN_SHA, job.train),
-                    cc.DatasetSplit("validation", TRAIN_SHA, job.validation),
+                    ds("train", TRAIN_SHA, job.train),
+                    ds("validation", TRAIN_SHA, job.validation),
                 ]
             ),
             "dataset_identity_mismatch",
@@ -677,8 +714,8 @@ def data_suite() -> None:
             "one conversation fewer than the manifest",
             lambda: job.compile(
                 splits=[
-                    cc.DatasetSplit("train", TRAIN_SHA, job.train[:-1]),
-                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ds("train", TRAIN_SHA, job.train[:-1]),
+                    ds("validation", VALIDATION_SHA, job.validation),
                 ]
             ),
             "dataset_count_mismatch",
@@ -691,8 +728,8 @@ def data_suite() -> None:
                 functools.partial(
                     job.compile,
                     splits=[
-                        cc.DatasetSplit(bad_role, TRAIN_SHA, job.train),  # type: ignore[arg-type]
-                        cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                        ds(bad_role, TRAIN_SHA, job.train),
+                        ds("validation", VALIDATION_SHA, job.validation),
                     ],
                 ),
                 "dataset_role_invalid",
@@ -701,18 +738,18 @@ def data_suite() -> None:
             job.train
         )
         for label, third in (
-            ("a third, unknown split", cc.DatasetSplit("eval", VALIDATION_SHA, job.validation)),
-            ("a second train split", cc.DatasetSplit("train", TRAIN_SHA, extra_train)),
-            ("a ' train' split beside train", cc.DatasetSplit(" train", TRAIN_SHA, job.train)),
-            ("a 'Validation' split", cc.DatasetSplit("Validation", VALIDATION_SHA, job.train)),
+            ("a third, unknown split", ds("eval", VALIDATION_SHA, job.validation)),
+            ("a second train split", ds("train", TRAIN_SHA, extra_train)),
+            ("a ' train' split beside train", ds(" train", TRAIN_SHA, job.train)),
+            ("a 'Validation' split", ds("Validation", VALIDATION_SHA, job.train)),
         ):
             refused(
                 label,
                 functools.partial(
                     job.compile,
                     splits=[
-                        cc.DatasetSplit("train", TRAIN_SHA, job.train),
-                        cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                        ds("train", TRAIN_SHA, job.train),
+                        ds("validation", VALIDATION_SHA, job.validation),
                         third,
                     ],
                 ),
@@ -723,8 +760,8 @@ def data_suite() -> None:
             functools.partial(
                 job.compile,
                 splits=[
-                    cc.DatasetSplit("train", TRAIN_SHA.upper(), job.train),
-                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ds("train", TRAIN_SHA.upper(), job.train),
+                    ds("validation", VALIDATION_SHA, job.validation),
                 ],
             ),
             "dataset_identity_mismatch",
@@ -744,8 +781,8 @@ def data_suite() -> None:
             functools.partial(
                 job.compile,
                 splits=[
-                    cc.DatasetSplit(Sneaky("train"), TRAIN_SHA, job.train),
-                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ds(Sneaky("train"), TRAIN_SHA, job.train),
+                    ds("validation", VALIDATION_SHA, job.validation),
                 ],
             ),
             "dataset_role_invalid",
@@ -832,12 +869,12 @@ def data_suite() -> None:
         try:
             job.compile(
                 splits=[
-                    cc.DatasetSplit(
+                    ds(
                         "train",
                         TRAIN_SHA,
                         [t7.canonical(t7.plain(("user", "hello")))] + job.train[1:],
                     ),
-                    cc.DatasetSplit("validation", VALIDATION_SHA, job.validation),
+                    ds("validation", VALIDATION_SHA, job.validation),
                 ]
             )
             check("conversation without an assistant turn refused", False)

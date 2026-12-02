@@ -69,6 +69,7 @@ from app.target_connectors.target_application_connection_crud import (
 from app.target_connectors.target_application_connection_crud import (
     get_target_application_connection,
 )
+from app.target_connectors.target_source_snapshot_crud import get_target_source_snapshot
 from app.target_connectors.target_source_snapshot_schema import (
     TargetSourceSnapshot,
     TargetSourceSnapshotValidationError,
@@ -192,6 +193,13 @@ def build_github_source_snapshot_router(
                 get_target_application_connection(
                     session, tenant_context, project_id, connection_id
                 )
+                # FTF-1504-F2: a superseded snapshot named in the body is resolved under this
+                # connection BEFORE the GitHub capture, so a snapshot of another connection,
+                # project or organization (or a never-issued id) is refused with no outbound call.
+                if supersedes_snapshot_id is not None:
+                    get_target_source_snapshot(
+                        session, tenant_context, connection_id, supersedes_snapshot_id
+                    )
                 snapshot = capture_and_create_github_source_snapshot(
                     session,
                     tenant_context,

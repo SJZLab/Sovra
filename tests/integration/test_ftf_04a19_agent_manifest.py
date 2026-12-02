@@ -435,8 +435,9 @@ def main() -> None:
             "FTF-04A19",
             "negative_acceptance-adjacent: a real snapshot belonging (via "
             "its own connection) to a DIFFERENT project in the SAME "
-            "organization is refused (409), not silently accepted",
-            r.status == 409,
+            "organization is refused as not found (404, FTF-1504-F2: no "
+            "cross-project existence oracle), not silently accepted",
+            r.status == 404 and r.json() == {"detail": "not_found"},
         )
 
         # -- acceptance: a real draft manifest is created --

@@ -1,0 +1,25 @@
+# FTF-1003: vLLM, the reused serving engine (docs/architecture/REFERENCE_REPOSITORIES.md), pinned to
+# one exact release in its OWN uv project and lock (workers/deploy/vllm_engine/uv.lock), excluded
+# from the root workspace. vLLM runs as a separate serving process; its environment is the serving
+# image's, never the API's or a worker's. A separate lock keeps the engine's pins (torch,
+# transformers, huggingface-hub, fastapi, ...) from moving the default workspace environment or the
+# Axolotl fork at all (an optional extra in the root lock did move them through uv's fork
+# preferences). The Factory adapter (workers/deploy/adapters/vllm_adapter) never imports vLLM; it
+# runs this environment's interpreter as a subprocess.
+# Install: uv sync --project workers/deploy/vllm_engine --frozen
+[project]
+name = "sovra-vllm-engine"
+version = "0.0.0"
+description = "Pinned vLLM serving engine environment (FTF-1003)"
+requires-python = "==3.12.*"
+dependencies = ["vllm==0.34.0"]
+
+[tool.uv]
+package = false
+# The serving image and CI runner: Linux x86_64, CPython 3.12.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# vLLM 0.34.0 caps setuptools < 81 (python > 3.11), which resolves 80.10.2: PYSEC-2026-3447 /
+# GHSA-h35f-9h28-mq5c (CVE-2026-59890, fixed in 83.0.0) and GHSA-xmj3-9gf7-h52w (fixed in 84.1.0).
+# Overridden to a patched release, never excused; tests/tasks/test_ftf_1003_p1.py runs the pinned
+# release's own argument parser on this set and fails if 80.x reappears in this lock.
+override-dependencies = ["setuptools>=84.1.0"]

@@ -283,8 +283,9 @@ def part_u(m: Any = est) -> None:
     check(
         "U3",
         "calibration is shown as unknown with its reason",
-        body["calibration"]
-        == {"status": "unknown", "unknown_reason": "measured_preflight_calibration_unavailable"},
+        body["calibration"] == {"status": "unknown", "measured_devices": 0, "devices": 1}
+        and body["devices"][0]["calibration"]
+        == {"status": "unknown", "unknown_reason": "calibration_unavailable"},
     )
     check(
         "U3",
@@ -620,7 +621,7 @@ def part_i(m: Any = est) -> None:
             "reserved": "80",
             "remaining": "20",
         }
-        and inputs["throughput"] is None,
+        and inputs["calibrations"] == [],
     )
     check(
         "I1",
@@ -779,7 +780,12 @@ def _loader_world(state: dict[str, Any]) -> tuple[Recorder, dict[str, Any]]:
             raise CostProfileNotFoundError(str(profile_id))
         return state["profile"]
 
+    def calibrations(session, context, *, experiment_id, config_sha256):
+        rec.calls.append(("calibrations", session, context, experiment_id, config_sha256))
+        return state.get("calibrations", [])
+
     return rec, {
+        "current_calibrations": calibrations,
         "get_training_experiment": get_exp,
         "get_artifact": get_art,
         "RecordedAutoInputs": Inputs,
@@ -868,6 +874,7 @@ def part_l(m: Any = est) -> None:
                 ),
                 ("profile", "session", ctx, COST_ID),
                 ("policy", "session", ctx, PROJECT),
+                ("calibrations", "session", ctx, uuid.UUID(EXP_ID), cfg.config_sha256),
             ],
         )
         check(
@@ -1545,7 +1552,7 @@ FAULTS: list[tuple[str, list[tuple[str, str]]]] = [
         "throughput_invented",
         [
             (
-                "                throughput=None,\n",
+                "                throughput=throughput,\n",
                 "                throughput=ThroughputObservation(1, device.name, 'guess', as_of),\n",
             )
         ],
@@ -1570,8 +1577,8 @@ def part_f() -> None:
         extra = (
             [
                 (
-                    "from workers.training.compute_estimation import (\n",
-                    "from workers.training.compute_estimation import (\n    ThroughputObservation,\n",
+                    "    ThroughputObservation,\n",
+                    "    ThroughputObservation,\n",
                 )
             ]
             if name == "throughput_invented"

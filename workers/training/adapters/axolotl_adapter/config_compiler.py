@@ -13,8 +13,11 @@ directory, in a fixed order:
      FTF-0706 prepared job directory is the one named by that hash;
   2. data roles (Law 12): exactly one `train` and one `validation` split. A held-out role
      (`final_qualification`, `heldout_test`, `development_eval`) is `final_data_refused` before a
-     single conversation is read; each split's identity must be the `*_role_sha256` the frozen
-     split manifest recorded in the resolved config;
+     single conversation is read. A split's identity is never taken from the caller: the worker
+     computes it (`immutable_split_manifest.role_sha256`) from the split's served assignment rows
+     and requires it to equal the `*_role_sha256` the frozen split manifest recorded in the
+     resolved config (and the caller's declared value, which is only cross-checked); the rows'
+     count and the conversations' count must both be the manifest's count;
   3. tensors: every conversation goes through FTF-0707's ONE renderer
      (`ChatRenderer.build_training_example`, the trainer input path the chat-template preflight
      proved), and the resulting `input_ids` / `attention_mask` / `labels` rows are what Axolotl
@@ -29,9 +32,10 @@ directory, in a fixed order:
   5. the default-deny guard `check_axolotl_config` (enumerated keys and values only; see below);
   6. validation by the INSTALLED Axolotl release's own config schema
      (`axolotl.utils.config.validate_config`, the loader `axolotl train` runs), with telemetry off
-     and the hub offline; the validated result must still carry every emitted value (the loader did
-     not silently change a hyperparameter) and must enable no tracker, hub push, plugin, remote
-     code or launcher.
+     and the hub offline (set for the validation only, then restored: the worker process's
+     environment is not changed), and the installed plugins checked; the validated result must
+     still carry every emitted value (the loader did not silently change a hyperparameter) and
+     must enable no tracker, hub push, plugin, remote code or launcher.
 
 What the guard refuses (a typed `AxolotlConfigError`, static reason, never the offending value):
 `remote_reference_refused` (a URL or a non-absolute model, tokenizer or dataset reference such as
@@ -41,7 +45,19 @@ a hub id), `path_not_local` (a path outside the job directory, missing, or with 
 `report_to`), `plugin_refused`, `cloud_launch_refused` (ray, cloud, deepspeed, fsdp launchers),
 `lm_eval_integration_refused` (Axolotl's lm_eval plugin, `lm_eval_*` settings or
 `do_causal_lm_eval`: evaluation is Inspect AI's, and lm-eval is excluded from the lock),
-`config_key_not_allowed` (anything else not on the allow-list) and `config_value_invalid`.
+`job_path_not_bound` (`output_dir` is not exactly `<job>/output`, `dataset_prepared_path` not
+exactly `<job>/prepared`), `dataset_path_not_bound` (`datasets` is not exactly
+`<job>/axolotl/train.jsonl`, `test_datasets` not exactly `<job>/axolotl/validation.jsonl`),
+`resume_incompatible` (`resume_from_checkpoint` is not a `<job>/output/checkpoint-N`
+directory; that the checkpoint is this job's own published one is the supervisor's check before
+launch), `config_key_not_allowed` (anything else not on the allow-list) and
+`config_value_invalid`.
+
+Plugins: importing the pinned release registers every plugin in the `axolotl.plugins` entry-point
+group of ANY installed distribution, plus its own bundled `BUILTIN_PLUGINS`
+(`ExpertParallelPlugin`, `ContextParallelPlugin`), even with no `plugins` key in the config.
+`check_installed_plugins` compares that set with `PINNED_BUILTIN_PLUGINS` (the pinned release's
+own two, from the `axolotl` distribution only) and refuses anything else (`plugin_refused`).
 
 The config file is the only thing handed to the Axolotl process (FTF-R003-P2); the supervisor
 re-reads it from disk, re-hashes it and re-runs `check_axolotl_config` before any launch.
@@ -57,6 +73,7 @@ so a QLoRA run is BLOCKED_EXTERNAL until a GPU worker exists (FTF-R003 clause ta
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -66,10 +83,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from importlib import metadata
+from operator import attrgetter
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from workers.data.immutable_split_manifest import AssignmentRow, role_sha256
 from workers.training.chat_template_validation import (
     IGNORE_INDEX,
     ChatRenderer,
@@ -88,13 +107,16 @@ __all__ = [
     "AXOLOTL_PINNED_VERSION",
     "DEPENDENCY_DISTRIBUTIONS",
     "OFFLINE_ENVIRONMENT",
+    "PINNED_BUILTIN_PLUGINS",
     "AxolotlConfigError",
     "AxolotlDatasetFile",
     "CompiledAxolotlInputs",
     "DatasetSplit",
     "check_axolotl_config",
+    "check_installed_plugins",
     "compile_axolotl_inputs",
     "installed_dependency_tuple",
+    "same_digest",
     "validate_with_installed_axolotl",
 ]
 
@@ -143,17 +165,20 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "config_value_invalid",
     "dataset_count_mismatch",
     "dataset_identity_mismatch",
+    "dataset_path_not_bound",
     "dataset_role_invalid",
     "external_callback_refused",
     "final_data_refused",
     "hub_push_refused",
     "job_config_mismatch",
+    "job_path_not_bound",
     "lm_eval_integration_refused",
     "method_not_supported",
     "path_not_local",
     "plugin_refused",
     "remote_code_refused",
     "remote_reference_refused",
+    "resume_incompatible",
     "token_mask_invalid",
     "token_mask_missing",
     "training_config_integrity_failed",
@@ -198,7 +223,9 @@ _CALLBACK_KEYS: Final = (
     "use_otel_metrics",
     "otel_",
     "report_to",
+    "use_swanlab",
     "swanlab",
+    "swanlab_",
 )
 _PLUGIN_KEYS: Final = ("plugins", "plugin_")
 # Axolotl's optional lm_eval integration (the `axolotl.integrations.lm_eval` plugin, its
@@ -307,8 +334,18 @@ _PATH_KEYS: Final[Mapping[str, tuple[bool, bool]]] = MappingProxyType(
         "resume_from_checkpoint": (True, False),
     }
 )
-_DATASET_LIST_KEYS: Final = ("datasets", "test_datasets")
-_REQUIRED_KEYS: Final = frozenset({"base_model", "output_dir", "dataset_prepared_path", "datasets"})
+# dataset list key -> the one compiled file it may name, inside `<job>/axolotl/`
+_DATASET_FILES: Final = MappingProxyType(
+    {"datasets": "train.jsonl", "test_datasets": "validation.jsonl"}
+)
+_DATASET_LIST_KEYS: Final = tuple(_DATASET_FILES)
+_REQUIRED_KEYS: Final = frozenset(
+    {"base_model", "output_dir", "dataset_prepared_path", "datasets", "test_datasets"}
+)
+# path key -> the one location under `<job>/` it may name (the supervisor publishes checkpoints
+# only from `<job>/output/` and empties `<job>/prepared/` around every launch)
+_JOB_PATHS: Final = MappingProxyType({"output_dir": "output", "dataset_prepared_path": "prepared"})
+_RESUME_CHECKPOINT = re.compile(r"checkpoint-[1-9][0-9]{0,9}")
 ALLOWED_KEYS: Final = (
     frozenset(_VALUE_CHECKS) | frozenset(_PATH_KEYS) | frozenset(_DATASET_LIST_KEYS)
 )
@@ -367,6 +404,9 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
     for key in sorted(_PATH_KEYS.keys() & config.keys()):
         directory, inputs = _PATH_KEYS[key]
         _check_path(config[key], job_directory, directory=directory, inputs=inputs)
+    for key, name in _JOB_PATHS.items():
+        if config[key] != str(job_directory / name):
+            raise _fail("job_path_not_bound", "path_is_not_the_job_location_for_its_key")
     for key in sorted(config.keys() & set(_DATASET_LIST_KEYS)):
         entries = config[key]
         if type(entries) is not list or len(entries) != 1:
@@ -380,6 +420,16 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
             if entry.get("ds_type") != "json" or entry.get("split") != "train":
                 raise _fail("config_value_invalid", "dataset_must_be_local_json")
             _check_path(entry.get("path"), job_directory, directory=False, inputs=True)
+            bound = job_directory / COMPILE_DIRECTORY / _DATASET_FILES[key]
+            if entry.get("path") != str(bound):
+                raise _fail("dataset_path_not_bound", "dataset_is_not_the_compiled_split_file")
+    if "resume_from_checkpoint" in config:
+        resume = Path(config["resume_from_checkpoint"])
+        if (
+            resume.parent != job_directory / "output"
+            or _RESUME_CHECKPOINT.fullmatch(resume.name) is None
+        ):
+            raise _fail("resume_incompatible", "resume_is_not_a_checkpoint_of_this_job")
     for key in sorted(_VALUE_CHECKS.keys() & config.keys()):
         if not _VALUE_CHECKS[key](config[key]):
             raise _fail("config_value_invalid", "value_outside_enumerated_range")
@@ -396,13 +446,16 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
 
 @dataclass(frozen=True)
 class DatasetSplit:
-    """One mounted split: its role, the identity the frozen split manifest recorded for it
-    (`train_role_sha256` / `validation_role_sha256` in the resolved config), and its canonical
-    conversations (FTF-0506 documents, as `prepare_training_job` validated them)."""
+    """One mounted split: its role, the identity the caller declares for it, its canonical
+    conversations (FTF-0506 documents, as `prepare_training_job` validated them) and the split's
+    served assignment rows (FTF-0519 `load_training_split`: record id, record and normalized
+    hashes, group id). The declared identity is never trusted: the compiler computes
+    `role_sha256(rows)` and binds THAT to the frozen manifest's `*_role_sha256`."""
 
     role: str
     role_sha256: str
     conversations: Iterable[TrainingConversation]
+    rows: Sequence[AssignmentRow] = ()
 
 
 @dataclass(frozen=True)
@@ -526,10 +579,36 @@ def _ordered_splits(
             raise _fail("dataset_role_invalid", "split_role_given_twice")
     if _SPLIT_ROLES - by_role.keys():
         raise _fail("dataset_role_invalid", "train_and_validation_splits_required")
-    for role in ("train", "validation"):
-        if by_role[role].role_sha256 != server[f"{role}_role_sha256"]:
-            raise _fail("dataset_identity_mismatch", "split_differs_from_frozen_manifest")
-    return by_role["train"], by_role["validation"]
+    bound = {role: _bound_split(by_role[role], server) for role in ("train", "validation")}
+    return bound["train"], bound["validation"]
+
+
+_ROLE_OF: Final = attrgetter("role")
+
+
+def same_digest(value: object, digest: str) -> bool:
+    """`value` is exactly the hex digest `digest` (a str, byte for byte: no case or whitespace
+    tolerance); anything else, of any type, is not."""
+    return type(value) is str and value.isascii() and hmac.compare_digest(value, digest)
+
+
+def _bound_split(split: DatasetSplit, server: Mapping[str, Any]) -> DatasetSplit:
+    """The split with the identity the worker computed from its served rows (never the declared
+    one): every row is an `AssignmentRow` of this role, as many as the frozen count, hashing to
+    the frozen `*_role_sha256`; a declared identity that differs is refused, never overridden."""
+    rows = split.rows
+    if type(rows) not in (list, tuple) or not all(type(r) is AssignmentRow for r in rows):
+        raise _fail("dataset_identity_mismatch", "split_rows_are_not_assignment_rows")
+    if set(map(_ROLE_OF, rows)) - {split.role}:
+        raise _fail("dataset_identity_mismatch", "split_row_has_another_role")
+    if len(rows) != server[f"{split.role}_count"]:
+        raise _fail("dataset_count_mismatch", "rows_differ_from_frozen_manifest_count")
+    computed = role_sha256(rows)
+    if not same_digest(server[f"{split.role}_role_sha256"], computed):
+        raise _fail("dataset_identity_mismatch", "split_differs_from_frozen_manifest")
+    if not same_digest(split.role_sha256, computed):
+        raise _fail("dataset_identity_mismatch", "declared_identity_differs_from_rows")
+    return split
 
 
 # -- the mapping ---------------------------------------------------------------------------------
@@ -633,6 +712,31 @@ _EFFECTIVE_KEYS: Final = (
 
 
 _PINNED_VERSIONS: Final = frozenset({AXOLOTL_PINNED_VERSION})
+# The pinned release's own bundled plugins (axolotl/integrations/base.py `BUILTIN_PLUGINS`, also
+# registered by the `axolotl` distribution under the `axolotl.plugins` entry-point group). Axolotl
+# loads every plugin in that group on import; any other one is refused.
+PLUGIN_ENTRY_POINT_GROUP: Final = "axolotl.plugins"
+_PLUGIN_OWNERS: Final = frozenset({AXOLOTL_DISTRIBUTION})
+PINNED_BUILTIN_PLUGINS: Final = frozenset(
+    {
+        "axolotl.integrations.context_parallel.ContextParallelPlugin",
+        "axolotl.integrations.expert_parallel.ExpertParallelPlugin",
+    }
+)
+
+
+def check_installed_plugins(builtin: Iterable[str] = ()) -> None:
+    """Every plugin the installed release would load without a `plugins` key -- the entry points
+    of the `axolotl.plugins` group (each must come from the `axolotl` distribution) and, when
+    given, the release's own `get_builtin_plugins()` -- must be one of `PINNED_BUILTIN_PLUGINS`."""
+    for point in metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP):
+        owner = point.dist.name if point.dist is not None else None
+        name = point.value.replace(":", ".")
+        if owner not in _PLUGIN_OWNERS or name not in PINNED_BUILTIN_PLUGINS:
+            raise _fail("plugin_refused", "installed_plugin_not_a_pinned_builtin")
+    for name in builtin:
+        if name not in PINNED_BUILTIN_PLUGINS:
+            raise _fail("plugin_refused", "installed_plugin_not_a_pinned_builtin")
 
 
 def installed_dependency_tuple() -> dict[str, str]:
@@ -698,6 +802,23 @@ def _same_value(emitted: object, validated: object) -> bool:
     return validated == emitted
 
 
+def _validate_offline(raw: bytes) -> Any:
+    try:
+        from axolotl.integrations.base import get_builtin_plugins, reset_plugin_entry_points_cache
+        from axolotl.utils.config import validate_config
+        from axolotl.utils.dict import DictDefault
+    except ImportError:
+        raise AxolotlConfigError(
+            "axolotl_not_installed", "axolotl_import_failed", state=STATE_BLOCKED
+        ) from None
+    reset_plugin_entry_points_cache()
+    check_installed_plugins(get_builtin_plugins())
+    try:
+        return validate_config(DictDefault(json.loads(raw)))
+    except Exception:  # noqa: BLE001  # pydantic or validator error; never echo the value
+        raise _fail("axolotl_config_rejected", "installed_axolotl_schema_refused_config") from None
+
+
 def validate_with_installed_axolotl(config_path: Path, expected_sha256: str) -> dict[str, Any]:
     """Re-reads the written config, checks its hash, and validates it with the installed Axolotl
     release's own schema (`axolotl.utils.config.validate_config`). Returns the validated config."""
@@ -709,19 +830,16 @@ def validate_with_installed_axolotl(config_path: Path, expected_sha256: str) -> 
         raise _fail("config_file_tampered", "config_file_differs_from_compiled_hash")
     emitted = json.loads(raw)
     installed_dependency_tuple()
-    for name, value in OFFLINE_ENVIRONMENT.items():
-        os.environ[name] = value
+    saved = {name: os.environ.get(name) for name in OFFLINE_ENVIRONMENT}
+    os.environ.update(OFFLINE_ENVIRONMENT)
     try:
-        from axolotl.utils.config import validate_config
-        from axolotl.utils.dict import DictDefault
-    except ImportError:
-        raise AxolotlConfigError(
-            "axolotl_not_installed", "axolotl_import_failed", state=STATE_BLOCKED
-        ) from None
-    try:
-        validated = validate_config(DictDefault(json.loads(raw)))
-    except Exception:  # noqa: BLE001  # pydantic or validator error; never echo the value
-        raise _fail("axolotl_config_rejected", "installed_axolotl_schema_refused_config") from None
+        validated = _validate_offline(raw)
+    finally:
+        for name, before in saved.items():
+            if before is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = before
     result = validated.to_dict() if hasattr(validated, "to_dict") else dict(validated)
     if _names_lm_eval(result.get("plugins")) or any(
         result[key] for key in sorted(result) if type(key) is str and _matches(key, _LM_EVAL_KEYS)

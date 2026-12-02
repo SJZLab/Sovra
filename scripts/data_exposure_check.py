@@ -9,12 +9,17 @@ policy that evaluates to allow-all.
 
 Backends are those Sovra actually uses (CLAUDE.md DATASTORE_BACKENDS):
 
-  postgres_rls  -- every `op.create_table("<name>", ...)` in an Alembic
-                   migration needs, for that same table:
+  postgres_rls  -- every `op.create_table(<name>, ...)` in an Alembic
+                   migration, with the name given as a string literal or as a
+                   module-level string constant (resolved here, also inside
+                   `{CONSTANT}` placeholders of the SQL), needs, for that same
+                   table:
                      ALTER TABLE <name> ENABLE ROW LEVEL SECURITY
                      ALTER TABLE <name> FORCE ROW LEVEL SECURITY
                      CREATE POLICY ... ON <name>
                    and no policy on it may be `USING (true)`.
+                   A `create_table` whose name cannot be resolved is itself a
+                   finding: the gate never passes a table it could not name.
   s3_identity   -- SeaweedFS/S3 identity files must not define an `anonymous`
                    identity (unauthenticated access).
 
@@ -39,6 +44,10 @@ S3_IDENTITY_GLOB = "infra/**/*s3-identity*.json"
 ESCAPE = re.compile(r"DATA-EXPOSURE-REVIEWED:\s*([\w.\-/]+)\s*--\s*\S")
 
 CREATE_TABLE = re.compile(r"op\.create_table\(\s*[\"'](\w+)[\"']", re.S)
+# The first argument of every create_table call, whatever its form.
+CREATE_TABLE_ARG = re.compile(r"op\.create_table\(\s*([^,\s)]+)", re.S)
+# A module-level constant holding one identifier-like string, e.g. TABLE = "compute_leases".
+NAME_CONSTANT = re.compile(r"^(_?[A-Za-z]\w*)\s*(?::\s*\w+\s*)?=\s*[\"'](\w+)[\"']\s*$", re.M)
 SQL_CREATE_TABLE = re.compile(r"CREATE TABLE\s+(?:IF NOT EXISTS\s+)?[\"`]?(?:\w+\.)?(\w+)", re.I)
 
 
@@ -70,19 +79,51 @@ def _expand_table_loops(text: str) -> str:
     return text + "\n" + "\n".join(extra)
 
 
+def _resolve_name_constants(text: str) -> tuple[str, list[str]]:
+    """Replace a table-name constant by its value, in `op.create_table(TABLE, ...)` and in
+    `{TABLE}` placeholders, so the per-table checks see the real name. Returns the resolved text
+    and the first arguments of create_table calls that are neither a literal nor a resolvable
+    constant (2026-12-02: four migrations named their table through a constant and the gate never
+    looked at them)."""
+    constants = dict(NAME_CONSTANT.findall(text))
+    unresolved: list[str] = []
+
+    def table_arg(m: re.Match[str]) -> str:
+        arg = m.group(1)
+        if arg[:1] in "\"'":
+            if not re.fullmatch(r"[\"']\w+[\"']", arg):
+                unresolved.append(arg)
+            return m.group(0)
+        if arg in constants:
+            return m.group(0).replace(arg, f'"{constants[arg]}"')
+        unresolved.append(arg)
+        return m.group(0)
+
+    text = CREATE_TABLE_ARG.sub(table_arg, text)
+    for name, value in constants.items():
+        text = text.replace("{" + name + "}", value)
+    return text, unresolved
+
+
 def check_postgres_rls(root: pathlib.Path) -> list[str]:
     findings: list[str] = []
     files = sorted(root.glob(MIGRATIONS_GLOB))
     if not files:
         return [f"postgres_rls: no migrations matched {MIGRATIONS_GLOB} -- nothing to check"]
     for f in files:
-        text = _expand_table_loops(f.read_text(errors="ignore"))
+        text, unresolved = _resolve_name_constants(f.read_text(errors="ignore"))
+        text = _expand_table_loops(text)
         escaped = _escaped(text)
+        rel = f.relative_to(root)
+        for arg in unresolved:
+            findings.append(
+                f"{rel}: op.create_table({arg[:40]}...) names its table in a way this gate "
+                "cannot resolve; use a string literal or a module-level string constant"
+            )
         tables = set(CREATE_TABLE.findall(text)) | set(SQL_CREATE_TABLE.findall(text))
         for t in sorted(tables):
             if t in escaped:
                 continue
-            rel = f.relative_to(root)
             if not re.search(rf"ALTER TABLE\s+{t}\s+ENABLE ROW LEVEL SECURITY", text, re.I):
                 findings.append(f"{rel}: table '{t}' has no ENABLE ROW LEVEL SECURITY")
             if not re.search(rf"ALTER TABLE\s+{t}\s+FORCE ROW LEVEL SECURITY", text, re.I):
