@@ -65,7 +65,10 @@ from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_run as tr  # noqa: E402
 from workers.training.adapters.axolotl_adapter import component_lock as lock  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
-from workers.training.adapters.axolotl_adapter import load_check  # noqa: E402
+from workers.training.adapters.axolotl_adapter import (
+    device_probe,  # noqa: E402
+    load_check,  # noqa: E402
+)
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     EnvironmentRequirements,
@@ -2287,6 +2290,47 @@ def gpu_dispatch_suite() -> None:
         sv.DEVICE_PROBE_SECONDS = saved  # type: ignore[misc]
 
 
+def device_probe_main(available: bool, devices: list[tuple[str, int]]) -> tuple[int, Any]:
+    """`device_probe.main` against a stand-in torch exposing `devices` (name, total bytes)."""
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: available,
+        device_count=lambda: len(devices),
+        get_device_properties=lambda i: types.SimpleNamespace(
+            name=devices[i][0], total_memory=devices[i][1]
+        ),
+    )
+    stdout = io.StringIO()
+    with (
+        unittest.mock.patch.dict(sys.modules, {"torch": torch}),
+        contextlib.redirect_stdout(stdout),
+    ):
+        code = device_probe.main()
+    return code, json.loads(stdout.getvalue())
+
+
+def device_probe_suite() -> None:
+    """The probe child reports what the trainer's environment exposes, device by device."""
+    code, report = device_probe_main(True, [("GPU-A", 5), ("GPU-B", 7)])
+    check(
+        "device probe: every visible device, in order, with its name and total memory",
+        code == 0
+        and report
+        == {
+            "cuda_available": True,
+            "devices": [
+                {"name": "GPU-A", "total_memory": 5},
+                {"name": "GPU-B", "total_memory": 7},
+            ],
+        },
+    )
+    code, report = device_probe_main(False, [("GPU-A", 5)])
+    check(
+        "device probe: no CUDA means no devices are listed",
+        code == 0 and report == {"cuda_available": False, "devices": []},
+    )
+
+
 def group_kill_suite() -> None:
     """(2) A trainer that exits 0 leaving a same-group background child: the child is killed when
     the trainer exits, so it can never rewrite the adapter after publication."""
@@ -2419,6 +2463,7 @@ def main() -> None:
     advisory_suite()
     review_suite()
     gpu_dispatch_suite()
+    device_probe_suite()
     group_kill_suite()
     boundary_fetch_suite()
     for line in BLOCKED:
