@@ -448,7 +448,7 @@ def validate_and_preview_s3_minio_source(
         raise S3MinioSourceValidationError("bucket must be a non-empty string")
 
     prefix = config.tenant_key_prefix
-    if not isinstance(prefix, str) or not prefix.strip("/"):
+    if not isinstance(prefix, str) or not prefix.replace("/", ""):
         raise OverlyBroadGrantError(
             f"tenant_key_prefix {prefix!r} must be a real, non-empty, non-root scoped "
             "prefix -- an empty or root prefix would grant this connection access to the "

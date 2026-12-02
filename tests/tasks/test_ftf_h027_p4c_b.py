@@ -34,6 +34,8 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c_b.py
 from __future__ import annotations
 
 import ast
+import contextlib
+import dataclasses
 import ipaddress
 import json
 import os
@@ -48,19 +50,20 @@ from collections.abc import Callable
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import packages.security.privacy_boundary as pb  # noqa: E402
+import psycopg  # noqa: E402
 from packages.integrations.argilla import client as argilla  # noqa: E402
 from packages.integrations.argilla import review_mapping  # noqa: E402
 from packages.integrations.mlflow import client as mlflow  # noqa: E402
 from packages.litellm_client import secret_manager_integration as secrets  # noqa: E402
 from packages.security import boundary_database  # noqa: E402
-from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 from app.datasets import (  # noqa: E402
@@ -269,7 +272,7 @@ def _source_refused(r: Any) -> bool:
         type(r) is trace.TraceSourceDestinationRefusedError
         and not isinstance(r, trace.SourceUnavailableError)
         and isinstance(r, OutboundPolicyError)
-        and "127.0.0.1" not in str(r)
+        and str(r) == "the source is not permitted by the connection policy or the private boundary"
     )
 
 
@@ -1690,6 +1693,395 @@ FAULTS: list[tuple[str, str, str, str]] = [
 ]
 
 
+# -- the routed functions' own contract branches -----------------------------------------
+#
+# `scripts/mutation_gate.py` judges every function this PR changes by the changed task suites
+# that reference its module, so the pre-existing contract branches of the functions routed
+# here are pinned here too, against the same stand-ins (or a scripted response / connection
+# where the branch is a reply no real stand-in would choose to give).
+
+
+def _reply(body: bytes, status: int = 200) -> GuardedResponse:
+    return GuardedResponse(status=status, headers={}, body=body, final_url=BASE)
+
+
+def _scripted_fetch(
+    replies: Callable[[int], GuardedResponse | Exception],
+) -> tuple[Callable[..., GuardedResponse], list[str]]:
+    sent: list[str] = []
+
+    def fetch(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+        sent.append(url)
+        reply = replies(len(sent))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    return fetch, sent
+
+
+def test_rest_and_preview_contracts() -> None:
+    cid = "FTF-H027-P4C-B-SOURCE"
+
+    def rest(replies: Callable[[int], Any], **changes: Any) -> tuple[Any, list[str]]:
+        fetch, sent = _scripted_fetch(replies)
+        conf = dataclasses.replace(_REST, **changes)
+        return (
+            _outcome(lambda: trace.validate_and_preview_rest_trace_source(conf, fetch=fetch)),
+            sent,
+        )
+
+    def page(n: int) -> GuardedResponse:
+        return _reply(json.dumps({"records": [{"id": n}, {"id": -n}], "next": f"c{n}"}).encode())
+
+    out, sent = rest(page, base_url="")
+    check(
+        cid,
+        f"REST source: an empty base_url is refused before any fetch ({out!r})",
+        type(out) is trace.SourceUnavailableError
+        and str(out) == "base_url must be a non-empty string"
+        and sent == [],
+    )
+    out, sent = rest(page, max_preview_records=1)
+    check(
+        cid,
+        f"REST source: max_preview_records=1 previews exactly one record ({out!r})",
+        isinstance(out, trace.RestTraceSourceValidationResult)
+        and out.records == ({"id": 1},)
+        and out.truncated
+        and len(sent) == 1,
+    )
+    out, sent = rest(page, max_preview_records=10, max_page_fetches=2)
+    check(
+        cid,
+        f"REST source: the page-fetch bound stops an endless listing ({out!r}, {len(sent)})",
+        type(out) is trace.SourceUnavailableError
+        and "exceeded max_page_fetches (2)" in str(out)
+        and len(sent) == 2,
+    )
+    out, sent = rest(lambda _n: OutboundGuardError("down"))
+    check(
+        cid,
+        f"REST source: an unreachable source is an outage, never a refusal ({out!r})",
+        type(out) is trace.SourceUnavailableError and len(sent) == 1,
+    )
+    for label, body, message in (
+        ("a non-object body", b"[1]", "the REST/trace source's response was not a JSON object"),
+        (
+            "a non-object record",
+            b'{"records": [1], "next": null}',
+            "the REST/trace source's records array contained a non-object entry",
+        ),
+    ):
+        out, _sent = rest(lambda _n, b=body: _reply(b))
+        check(
+            cid,
+            f"REST source: {label} is an unknown contract ({out!r})",
+            type(out) is trace.UnknownSourceContractError and str(out) == message,
+        )
+
+    cid = "FTF-H027-P4C-B-PREVIEW"
+
+    def listing(replies: Callable[[int], Any], **changes: Any) -> tuple[Any, list[str]]:
+        fetch, sent = _scripted_fetch(replies)
+        conf = dataclasses.replace(_S3, **changes)
+        return (
+            _outcome(
+                lambda: preview.validate_and_preview_s3_minio_source(
+                    conf, policy=POLICY, fetch=fetch
+                )
+            ),
+            sent,
+        )
+
+    def ok(_n: int) -> GuardedResponse:
+        return _reply(_LIST_VERSIONS)
+
+    for bucket in ("", 5):
+        out, sent = listing(ok, bucket=bucket)
+        check(
+            cid,
+            f"S3 preview: bucket {bucket!r} is refused before any request ({out!r})",
+            type(out) is preview.S3MinioSourceValidationError and sent == [],
+        )
+    for prefix in ("", "/", "//"):
+        out, sent = listing(ok, tenant_key_prefix=prefix)
+        check(
+            cid,
+            f"S3 preview: tenant prefix {prefix!r} is an overly broad grant ({out!r})",
+            type(out) is preview.OverlyBroadGrantError and sent == [],
+        )
+    out, sent = listing(lambda _n: _reply(b"<Error/>", status=503))
+    check(
+        cid,
+        f"S3 preview: a non-200 listing is an outage naming the status ({out!r})",
+        type(out) is preview.SourceUnavailableError
+        and str(out).startswith("unexpected HTTP 503 listing bucket"),
+    )
+
+    cid = "FTF-H027-P4C-B-REGISTRY"
+    before = SERVER.requests
+    out = _outcome(
+        lambda: mlflow.MlflowClient(BASE, POLICY, token="t\r\nX-Evil: 1").get_or_create_experiment(
+            "exp"
+        )
+    )
+    check(
+        cid,
+        f"MLflow: a token with a control character is refused before any request, without "
+        f"echoing the token ({out!r})",
+        type(out) is mlflow.TrackingRejectedError
+        and str(out) == "token contains control characters"
+        and SERVER.requests == before,
+    )
+
+
+class _ScriptedPostgres:
+    """A scripted psycopg connection for the DB-less mutation gate (Control-plane ruling,
+    2026-12-02, option (a)): the real-PostgreSQL proof of `validate_and_preview_postgres_source`
+    is tests/integration/test_ftf_0500c_database_api_trace_source.py; this double only pins
+    the function's own logic -- the statement_timeout readback, the null-key scan, the
+    watermark count, the windowed SELECT with its lookahead row, the column list, and a
+    driver error -- by the SQL it sends and the typed result it returns."""
+
+    def __init__(
+        self,
+        *,
+        timeout: object = "5s",
+        rows: tuple[tuple[object, ...], ...] = (),
+        error: Exception | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.rows = rows
+        self.error = error
+        self.sent: list[tuple[str, object]] = []
+
+    def connect(self, conninfo: str, **kwargs: Any) -> _ScriptedPostgres:
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __enter__(self) -> _ScriptedPostgres:
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        return None
+
+    def transaction(self) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()
+
+    def execute(self, query: Any, params: object = None) -> Any:
+        text = query if isinstance(query, str) else query.as_string(None)
+        self.sent.append((text, params))
+        rows: list[tuple[object, ...]] = []
+        if text == "SHOW statement_timeout":
+            rows = [(self.timeout,)]
+        elif "IS NULL" in text:
+            rows = [(False,)]
+        elif text.startswith("SELECT count(*)"):
+            rows = [(1,)]
+        elif "__tied_with_prev" in text:
+            rows = list(self.rows)
+        return types.SimpleNamespace(
+            fetchone=lambda: rows[0] if rows else None, fetchall=lambda: list(rows)
+        )
+
+    def window(self) -> tuple[str, object]:
+        return next((t, p) for t, p in self.sent if "__tied_with_prev" in t)
+
+
+def test_postgres_preview_logic() -> None:
+    cid = "FTF-H027-P4C-B-SOURCE"
+    config = trace.PostgresSourceConfig(
+        conninfo="host=127.0.0.1 port=5432 dbname=d user=u",
+        schema="s",
+        table="t",
+        columns=("ID", "body"),
+        stable_key_column="id",
+        max_preview_records=2,
+    )
+
+    def preview_rows(pg: _ScriptedPostgres, resume: object = None) -> Any:
+        return _outcome(
+            lambda: trace.validate_and_preview_postgres_source(
+                config, resume_after_key=resume, connect=pg.connect
+            )
+        )
+
+    pg = _ScriptedPostgres(rows=((1, "A", "a", False), (2, "B", "b", False)))
+    out = preview_rows(pg)
+    sql_text, params = pg.window()
+    check(
+        cid,
+        f"Postgres preview: exactly a page of rows is the whole listing, not truncated, keyed "
+        f"on its own column and every declared column ({out!r}, {sql_text})",
+        isinstance(out, trace.PostgresSourceValidationResult)
+        and [r.values for r in out.rows] == [(1, "A", "a"), (2, "B", "b")]
+        and not out.truncated
+        and out.next_watermark == 2
+        and sql_text.startswith('SELECT "id", "ID", "body", ')
+        and "WHERE" not in sql_text
+        and params == (3,),
+    )
+    pg = _ScriptedPostgres(rows=((3, "C", "c", False), (4, "D", "d", False), (5, "E", "e", False)))
+    out = preview_rows(pg, resume=2)
+    sql_text, params = pg.window()
+    check(
+        cid,
+        f"Postgres preview: a resumed preview selects after the watermark and reports the "
+        f"lookahead row as truncation ({out!r}, {sql_text}, {params})",
+        isinstance(out, trace.PostgresSourceValidationResult)
+        and [r.values[0] for r in out.rows] == [3, 4]
+        and out.truncated
+        and 'WHERE "id" > %s' in sql_text
+        and params == (2, 3),
+    )
+    for observed in ("0", " 0", "0 ", b"0", None):
+        pg = _ScriptedPostgres(timeout=observed, rows=((1, "A", "a", False),))
+        out = preview_rows(pg)
+        check(
+            cid,
+            f"Postgres preview: a statement_timeout read back as {observed!r} refuses before "
+            f"any row ({out!r})",
+            type(out) is trace.SourceUnavailableError
+            and "did not accept a real statement_timeout" in str(out)
+            and not any("__tied_with_prev" in t for t, _p in pg.sent),
+        )
+    for label, rows in (
+        ("a NULL key inside the page", ((None, "A", "a", False),)),
+        (
+            "a NULL key in the lookahead row",
+            ((1, "A", "a", False), (2, "B", "b", False), (None, "C", "c", False)),
+        ),
+        ("a key tied inside the page", ((1, "A", "a", False), (1, "B", "b", True))),
+        (
+            "a key tied across the page boundary",
+            ((1, "A", "a", False), (2, "B", "b", False), (2, "C", "c", True)),
+        ),
+    ):
+        out = preview_rows(_ScriptedPostgres(rows=rows))
+        check(
+            cid,
+            f"Postgres preview: {label} is a non-unique stable key ({out!r})",
+            type(out) is trace.NonUniqueStableKeyError,
+        )
+    out = preview_rows(_ScriptedPostgres(error=psycopg.OperationalError("server closed")))
+    check(
+        cid,
+        f"Postgres preview: a driver error is an outage ({out!r})",
+        type(out) is trace.SourceUnavailableError
+        and str(out) == "a real Postgres error occurred: server closed",
+    )
+
+
+def test_boundary_deadline_edges() -> None:
+    cid = "FTF-H027-P4C-B-DEADLINE"
+    declared = _boundary(review=[EP])
+    url = f"{BASE}/api/v1/status"
+    before = SERVER.requests
+    exc = _outcome(
+        lambda: pb.open_boundary_stream(
+            declared,
+            "review",
+            url,
+            deadline=0,
+            organization_profile="zero_egress",
+            project_profile="zero_egress",
+        )
+    )
+    check(
+        cid,
+        f"open_boundary_stream refuses a non-positive deadline before any socket ({exc!r})",
+        type(exc) is pb.InvalidBoundaryRequestError and SERVER.requests == before,
+    )
+    outcomes = []
+    with _ProcessBoundary(declared):
+        for _ in range(5):
+            outcomes.append(
+                _outcome(
+                    partial(
+                        pb.guarded_stream_fetch_in_boundary,
+                        url,
+                        POLICY,
+                        surface="review",
+                        method="GET",
+                        deadline=1e-9,
+                    )
+                )
+            )
+    check(
+        cid,
+        f"a deadline spent before the connection is built fails as a transport failure, with "
+        f"no request ({outcomes[0]!r})",
+        all(type(o) is OutboundGuardError for o in outcomes) and SERVER.requests == before,
+    )
+    conn = pb._build_connection("http", "127.0.0.1", "127.0.0.1", PORT, 5.0)
+    watchdog = pb._Watchdog(conn, 30.0)
+    fired = watchdog.finish()
+    watchdog._expire()  # a timer firing after the call finished
+    check(
+        cid,
+        "a watchdog that fires after its call finished never marks or aborts the connection",
+        fired is False and not cast(Any, conn)._deadline_expired.is_set(),
+    )
+    for label, target, policy in (
+        ("userinfo in the URL", f"http://u:p@127.0.0.1:{PORT}/api/v1/status", POLICY),
+        (
+            "a scheme the caller's policy does not allow",
+            url,
+            dataclasses.replace(POLICY, allowed_schemes=frozenset({"https"})),
+        ),
+        (
+            "a port the caller's policy does not allow",
+            url,
+            dataclasses.replace(POLICY, allowed_ports=frozenset({PORT + 1})),
+        ),
+    ):
+        with _ProcessBoundary(declared):
+            exc = _outcome(
+                partial(
+                    pb.guarded_stream_fetch_in_boundary,
+                    target,
+                    policy,
+                    surface="review",
+                    method="GET",
+                )
+            )
+        check(
+            cid,
+            f"the caller's policy shapes the URL first: {label} is refused, no request "
+            f"({exc!r})",
+            type(exc) is OutboundPolicyError and SERVER.requests == before,
+        )
+
+
+def test_migrations_refused() -> None:
+    """alembic's online migration path opens the platform database through the boundary:
+    with `data` undeclared it is refused before any connection."""
+    from alembic import command
+    from alembic.config import Config
+
+    cid = "FTF-H027-P4C-B-DATA"
+    alembic_config = Config(str(ROOT / "apps" / "api" / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(ROOT / "apps" / "api" / "alembic"))
+    os.environ["SOVRA_DATABASE_URL"] = "postgresql+psycopg://u:p@127.0.0.1:5432/d"
+    try:
+        with _ProcessBoundary(_boundary()):
+            events_before = len(pb.refusal_events())
+            out = _outcome(lambda: command.upgrade(alembic_config, "head"))
+            events = pb.refusal_events()[events_before:]
+    finally:
+        os.environ.pop("SOVRA_DATABASE_URL", None)
+    check(
+        cid,
+        f"migrations against an undeclared platform database are refused before connecting "
+        f"({out!r}, {events})",
+        type(out) is boundary_database.PlatformDatabaseNotPermittedError
+        and len(events) == 1
+        and events[0][0] == "data",
+    )
+
+
 def run_faults() -> None:
     originals = {name: path.read_text(encoding="utf-8") for name, path in TARGETS.items()}
     try:
@@ -1746,6 +2138,10 @@ def main() -> int:
     test_bindings_and_entry_points()
     test_boundary_request_validation()
     test_secret_write_is_json()
+    test_rest_and_preview_contracts()
+    test_postgres_preview_logic()
+    test_boundary_deadline_edges()
+    test_migrations_refused()
     test_sweep()
     if (
         os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1"

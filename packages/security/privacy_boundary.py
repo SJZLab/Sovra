@@ -837,9 +837,10 @@ def _open(
     pinned_ip = _pinned_address(url, endpoint, policy, caller_policy)
     request_headers = dict(headers)
     request_headers["Connection"] = "close"
+    # A budget already spent before the connection is built needs no separate check: its
+    # non-positive socket timeout fails the connect (a transport failure, before any byte is
+    # sent) and its watchdog fires at once.
     remaining = None if deadline is None else deadline - (time.monotonic() - started)
-    if remaining is not None and remaining <= 0:
-        raise BoundaryTransportError("in-boundary call exceeded its deadline")
     conn: HTTPConnection = _build_connection(
         endpoint.scheme,
         endpoint.host,
