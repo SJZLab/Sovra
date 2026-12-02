@@ -476,6 +476,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p3.py
       - name: "FTF-R006-P4 negative-test proof (review export routes - live wiring, session-only identity, contract status map, owner client, V3 rule, migration 0047, no network or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p4.py
+      - name: "FTF-R006-P5a negative-test proof (review queue, item, response, reconcile and reviewer-sync routes - live wiring, session-only reviewer, convergence branches, no network beyond loopback or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p5a.py
+      - name: "FTF-R006-P5b negative-test proof (Section 78.4 quality revalidation at export - pre-claim refusal writes nothing, in-run re-check ends the export failed, no network beyond loopback or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p5b.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1506.py
       - name: FTF-04A17 negative-test proof (DiscoveredAgentCandidate schema/API, no DB required)
@@ -608,6 +612,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1002.py
       - name: FTF-1003-P1 negative-test proof (vLLM serving configuration compiler -- default-deny keys and argv, remote code/model, telemetry, unapproved adapters, digest mismatch, bind/port/auth, engine pin; no engine required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p1.py
+      - name: FTF-1003-P2 negative-test proof (vLLM serving controller -- record store and lifecycle, approval gate, local provider lease, supervised engine lifecycle from the real process and probe, stop; no engine or DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p2.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -638,6 +644,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1803.py
       - name: FTF-1807 negative-test proof (LiteLLM outage runbook -- doc/code fidelity, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1807.py
+      - name: FTF-1808 negative-test proof (GPU capacity runbook -- every command parses with the real worker parser, every route mounted, every field and branch code real, no typed-in figures, no fake-training or unnoticed scale-reduction path, "no GPU" / BYOC no-capacity / over-budget / stop-lag branches driven against the real code, fault-injected page copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1808.py
       - name: FTF-H007 negative-test proof (source boundary -- executable hook/dangerous call/escaping symlink detection, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h007.py
       - name: FTF-0902 negative-test proof (network-policy templates -- render-time endpoint revalidation, metadata/RFC1918/IPv6 rejection, no DB required)
@@ -2664,6 +2672,11 @@ jobs:
         env:
           ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
           ARGILLA_SERVER_CONTAINER: argilla-server
+      - name: "FTF-R006-P5a: prove the review queue, item, response, reconcile and reviewer-sync routes on the live path against the same real stack"
+        run: uv run python3 tests/integration/test_argilla_review_queue_routes.py
+        env:
+          ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
+          ARGILLA_SERVER_CONTAINER: argilla-server
       - name: Argilla stack logs (on failure)
         if: failure()
         run: docker compose -f infra/docker/argilla/docker-compose.yml logs --no-color --tail 200
@@ -3441,6 +3454,20 @@ jobs:
         run: uv sync --project workers/deploy/vllm_engine --frozen
       - name: Prove the compiled serving configuration against the installed pinned release
         run: uv run --no-sync python3 tests/integration/test_ftf_1003_p1_vllm_engine.py
+      - name: Start Postgres for the serving record (FTF-1003-P2; same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1003-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1003 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003 && break
+            sleep 2
+          done
+          docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Prove the serving record, the controller entry and the real engine exit on live Postgres (FTF-1003-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_1003_p2_serving.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live

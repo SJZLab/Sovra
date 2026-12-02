@@ -1,6 +1,6 @@
 # ruff: noqa: E501
 """FTF-0802 real proof: worker heartbeats and the reaping of leases that stopped beating, on
-PostgreSQL 16 as the restricted `sovra_app` role (migration `0057_compute_lease_heartbeats`).
+PostgreSQL 16 as the restricted `sovra_app` role (migration `0056_compute_lease_heartbeats`).
 
 - migrations: upgrade head, downgrade by name to the parent, upgrade head; exactly one head with
   this revision on its chain (the chain and the revision are pinned, never "the current head");
@@ -77,8 +77,8 @@ from app.compute.lease_heartbeat_store import HeartbeatSettings  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
 
 CID = "FTF-0802"
-REVISION = "0057_compute_lease_heartbeats"
-PARENT = "0054_byoc_lease_scope"
+REVISION = "0056_compute_lease_heartbeats"
+PARENT = "0055_serving_deployments"
 TABLE = "compute_lease_heartbeats"
 FAST = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
 FAILURES: list[str] = []

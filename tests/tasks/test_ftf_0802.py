@@ -58,7 +58,7 @@ from app.compute import lease_heartbeat_store as store  # noqa: E402
 from app.compute.device_lease_store import DeviceLeaseActor  # noqa: E402
 
 CID = "FTF-0802"
-MIGRATION = ROOT / "apps/api/alembic/versions/0057_compute_lease_heartbeats.py"
+MIGRATION = ROOT / "apps/api/alembic/versions/0056_compute_lease_heartbeats.py"
 MODULE_CODEC = ROOT / "packages/component_contracts/lease_heartbeat.py"
 MODULE_STORE = ROOT / "apps/api/app/compute/lease_heartbeat_store.py"
 MODULE_WORKER = ROOT / "workers/training/worker_heartbeat.py"
@@ -2890,9 +2890,9 @@ def part_m() -> None:
     sqls = [args[0] for name, args, _ in up if name == "execute"]
     check(
         "M1",
-        "revision and parent (placeholder until the Control plane numbers it)",
+        "revision and parent pin the chain (0056 on 0055)",
         (module.revision, module.down_revision)
-        == ("0057_compute_lease_heartbeats", "0054_byoc_lease_scope"),
+        == ("0056_compute_lease_heartbeats", "0055_serving_deployments"),
     )
     check(
         "M1",

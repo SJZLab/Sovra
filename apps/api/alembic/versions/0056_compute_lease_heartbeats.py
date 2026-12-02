@@ -26,10 +26,9 @@ known state, and until when the lease counts as alive. It never touches `compute
   no DELETE grant. ENABLE + FORCE row-level security with the `tenant_isolation` policy every prior
   migration uses (Section 65.1).
 
-The revision number is a placeholder until the Control plane assigns the real one.
 
-Revision ID: 0057_compute_lease_heartbeats
-Revises: 0054_byoc_lease_scope
+Revision ID: 0056_compute_lease_heartbeats
+Revises: 0055_serving_deployments
 Create Date: 2026-12-02
 """
 
@@ -40,8 +39,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0057_compute_lease_heartbeats"
-down_revision = "0054_byoc_lease_scope"
+revision = "0056_compute_lease_heartbeats"
+down_revision = "0055_serving_deployments"
 branch_labels = None
 depends_on = None
 
