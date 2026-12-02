@@ -2721,7 +2721,7 @@ def part_m() -> None:
         "M1",
         "revision and parent (placeholder until the Control plane numbers it)",
         (module.revision, module.down_revision)
-        == ("0057_compute_lease_heartbeats", "0053_preflight_calibrations"),
+        == ("0057_compute_lease_heartbeats", "0054_byoc_lease_scope"),
     )
     check(
         "M1",

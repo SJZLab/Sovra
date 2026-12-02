@@ -524,7 +524,7 @@ controls:
     limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; the job lease of a BYOC Job removed outside the provider is released by the scope-checked read-back only when a termination runs for it (C-GPU-03's reap-expired, or terminate-verified) in the lease's own cluster and namespace; see R05.
   - id: C-GPU-03
     title: Signed worker heartbeat and reaping of stopped leases
-    areas: [device_leases, tenant_isolation_rls]
+    areas: [tenant_isolation_rls]
     status: provisional
     tasks: [FTF-0802]
     implementation:

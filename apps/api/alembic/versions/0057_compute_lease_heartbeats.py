@@ -29,7 +29,7 @@ known state, and until when the lease counts as alive. It never touches `compute
 The revision number is a placeholder until the Control plane assigns the real one.
 
 Revision ID: 0057_compute_lease_heartbeats
-Revises: 0053_preflight_calibrations
+Revises: 0054_byoc_lease_scope
 Create Date: 2026-12-02
 """
 
@@ -41,7 +41,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "0057_compute_lease_heartbeats"
-down_revision = "0053_preflight_calibrations"
+down_revision = "0054_byoc_lease_scope"
 branch_labels = None
 depends_on = None
 

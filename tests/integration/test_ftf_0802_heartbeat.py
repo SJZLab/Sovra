@@ -78,7 +78,7 @@ from app.db.tenant_context import TenantContext  # noqa: E402
 
 CID = "FTF-0802"
 REVISION = "0057_compute_lease_heartbeats"
-PARENT = "0053_preflight_calibrations"
+PARENT = "0054_byoc_lease_scope"
 TABLE = "compute_lease_heartbeats"
 FAST = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
 FAILURES: list[str] = []
