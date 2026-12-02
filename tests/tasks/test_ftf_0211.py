@@ -610,6 +610,49 @@ def test_non_object_stream_event_is_malformed_not_skipped() -> None:
     _reset_gateway()
 
 
+def test_only_a_real_model_name_and_known_finish_reason_are_recorded() -> None:
+    """An empty or non-string `model` never becomes the resolved model, and an unknown or
+    non-string `finish_reason` neither crashes the probe nor becomes its termination reason
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+
+    def events(model: object, finish: object) -> list[bytes]:
+        return [
+            _sse({"id": "c", "model": model, "choices": [{"index": 0, "delta": {"content": "x"}}]}),
+            _sse({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+            _DONE_EVENT,
+        ]
+
+    for model in ("", 5):
+        _reset_gateway()
+        _STREAM_STATE.events = events(model, "stop")
+        server = _start_https_server(_StreamGatewayHandler)
+        result = _probe(server.server_address[1])
+        check(
+            "FTF-0211",
+            f"model {model!r} is never a resolved model ({result.resolved_model!r}, "
+            f"{result.route_identity_state})",
+            result.resolved_model is None
+            and result.route_identity_state == RouteIdentityState.UNVERIFIED,
+        )
+    for finish in ("weird", ["stop"]):
+        _reset_gateway()
+        _STREAM_STATE.events = events("gpt-4o-mini-2024-07-18", finish)
+        server = _start_https_server(_StreamGatewayHandler)
+        try:
+            result = _probe(server.server_address[1])
+            outcome: object = result.termination_reason
+        except Exception as exc:  # noqa: BLE001 -- a crash is the failure under test
+            outcome = exc
+        check(
+            "FTF-0211",
+            f"finish_reason {finish!r} is ignored, not a termination reason ({outcome!r})",
+            outcome is None,
+        )
+    _reset_gateway()
+
+
 def test_stream_budget_ceiling_stops_an_unterminated_stream() -> None:
     """A gateway that never terminates (no [DONE], no connection close)
     within the bounded probe read budget must be stopped and closed, not

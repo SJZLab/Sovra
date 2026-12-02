@@ -40,6 +40,7 @@ import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -359,6 +360,46 @@ def test_discovered_lists_models_with_correct_metadata_status() -> None:
         "content_hash matches an independent recomputation over the same ids",
         result.content_hash == _hash_models(["gpt-a", "gpt-b"]),
     )
+
+
+def test_enrichment_is_read_only_from_a_well_formed_200_and_matched_exactly() -> None:
+    """Enrichment never comes from a non-200, a `data` that is not a list, or an id that only
+    matches after case or whitespace changes (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    cases = (
+        ("a 500 carrying a valid list", {"model_info_status": 500}, {"gpt-a": "limited"}),
+        (
+            "a null data field",
+            {"model_info_body": b'{"data": null}'},
+            {"gpt-a": "limited", "gpt-b": "limited"},
+        ),
+        (
+            "an id differing only by case",
+            {"models_body": b'{"data":[{"id":"GPT-A"}]}'},
+            {"GPT-A": "limited"},
+        ),
+    )
+    for label, overrides, expected in cases:
+        server = _start_https_server(_make_static_handler(**overrides))
+        port = server.server_address[1]
+        try:
+            result = discover_models(
+                base_url=f"https://127.0.0.1:{port}",
+                secret_ref=_secret_ref(),
+                secret_config=_SECRET_CONFIG,
+                policy=_policy_for(port),
+            )
+            seen = {m.id: m.metadata_status.value for m in result.models}
+            outcome: tuple[object, Any] = (result.state, seen)
+        except Exception as exc:  # noqa: BLE001 -- a crash is the failure under test
+            outcome = (None, repr(exc))
+        check(
+            "FTF-0204",
+            f"{label}: discovery still succeeds and nothing is enriched ({outcome})",
+            outcome[0] == DiscoveryState.DISCOVERED
+            and all(outcome[1].get(k) == v for k, v in expected.items()),
+        )
 
 
 def test_metadata_only_model_is_never_callable() -> None:

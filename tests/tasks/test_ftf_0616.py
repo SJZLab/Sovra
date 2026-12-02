@@ -411,6 +411,35 @@ def test_self_judging_is_refused_before_any_network_call() -> None:
     check("S1", "no secret was fetched for a self-judging attempt", _SECRET_REQUESTS[0] == 0)
 
 
+def test_self_judging_match_is_exact() -> None:
+    """A candidate id that differs from the judge only by case or whitespace is a different
+    model: the call goes ahead to the gateway, never refused as self-judging
+    (FTF-H027-P4c-A mutation gate)."""
+    if _PORT == 0:
+        return
+    for candidate in ("SAME-MODEL", " same-model"):
+        _reset_gateway()
+        try:
+            _grade(
+                _PORT,
+                judge_model_id="same-model",
+                candidate_model_id=candidate,
+                approved_judge_model_ids=frozenset({"same-model"}),
+                calibration=_calibration(judge_model_id="same-model"),
+            )
+            outcome = "graded"
+        except judge.LlmJudgeNotAuthorizedError as exc:
+            outcome = f"refused: {exc}"
+        except judge.LlmJudgeGraderError as exc:
+            outcome = f"error: {exc}"
+        check(
+            "S1",
+            f"candidate {candidate!r} is not the judge 'same-model': the gateway is called "
+            f"({outcome}, {_GATEWAY.request_count} request(s))",
+            not outcome.startswith("refused") and _GATEWAY.request_count >= 1,
+        )
+
+
 def test_unapproved_judge_model_is_refused_before_any_network_call() -> None:
     _reset_gateway()
     try:

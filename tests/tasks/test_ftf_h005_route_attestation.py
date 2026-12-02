@@ -461,6 +461,8 @@ def test_rejections_and_bodies_without_a_model_are_classified() -> None:
             RouteAttestationState.CONTENT_FILTERED,
         ),
         (200, b'{"id":"chatcmpl-real","choices":[]}', RouteAttestationState.MALFORMED_RESPONSE),
+        (401, b'{"error":{"type":"auth"}}', RouteAttestationState.INVALID_TOKEN),
+        (403, b'{"error":{"type":"auth"}}', RouteAttestationState.INVALID_TOKEN),
         (200, b"[]", RouteAttestationState.MALFORMED_RESPONSE),
     )
     for status, body, expected in cases:

@@ -57,6 +57,7 @@ sys.path.insert(0, str(ROOT))
 
 from packages.litellm_client.real_tool_call_probe import (  # noqa: E402
     ChatProbeNotAuthorizedError,
+    RouteIdentityState,
     ToolCallProbeState,
     _arguments_are_structurally_valid,
     _classify_guard_failure,
@@ -252,7 +253,7 @@ def _start_https_server(handler_cls: type[BaseHTTPRequestHandler]) -> ThreadingH
 
 def _tool_call_body(
     *,
-    model: str = "gpt-4o-mini-2024-07-18",
+    model: str | None = "gpt-4o-mini-2024-07-18",
     name: str = "get_probe_time",
     arguments: str = '{"timezone": "UTC"}',
 ) -> bytes:
@@ -344,6 +345,36 @@ def _probe(port: int, *, model_id: str = "org-agent-small", timeout: float = 10.
 
 
 # -- Tests ----------------------------------------------------------------
+
+
+def test_unexpected_status_and_route_identity_are_exact() -> None:
+    """A non-200 carrying a valid tool call is unreachable, never a tool call; identity is
+    verified only when the gateway names the resolved model (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    server = _start_https_server(_ChatGatewayHandler)
+    port = server.server_address[1]
+    _reset_gateway()
+    _CHAT_STATE.status = 500
+    result = _probe(port)
+    check(
+        "FTF-0212",
+        f"HTTP 500 with a valid tool call is unreachable ({result.state})",
+        result.state == ToolCallProbeState.UNREACHABLE
+        and result.route_identity_state == RouteIdentityState.UNVERIFIED,
+    )
+    _reset_gateway()
+    named = _probe(port)
+    _CHAT_STATE.body = _tool_call_body(model=None)
+    unnamed = _probe(port)
+    check(
+        "FTF-0212",
+        f"identity is verified with a named model, unverified without one "
+        f"({named.route_identity_state}, {unnamed.route_identity_state})",
+        named.route_identity_state == RouteIdentityState.VERIFIED
+        and unnamed.route_identity_state == RouteIdentityState.UNVERIFIED,
+    )
+    _reset_gateway()
 
 
 def test_probed_at_is_the_supplied_clock() -> None:

@@ -111,6 +111,13 @@ def _server() -> tuple[int, _State]:
                 self.wfile.write(big)
                 self.close_connection = True
                 return
+            if state.mode == "status300":
+                self.send_response(300)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                self.close_connection = True
+                return
             self.send_response(200)
             if state.mode == "badlen":
                 self.send_header("Content-Length", "64x")
@@ -333,6 +340,83 @@ def test_identity_opener_gate() -> None:
                 f"identity opener, {label}, boundary module not loaded: {want} "
                 f"({result or proc.stderr[-300:]})",
                 ok,
+            )
+    finally:
+        server.shutdown()
+
+
+def test_worker_gates() -> None:
+    """The variable half of the judge's and the object-store probe's lazy gates, each in a
+    fresh process with the boundary module not yet loaded: with SOVRA_PRIVATE_BOUNDARY naming
+    the committed manifest (neither declares this stand-in) the call is refused with no
+    request (FTF-H027-P4c-A mutation gate)."""
+    import json
+
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = _answer  # noqa: N815
+        do_POST = _answer  # noqa: N815
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    calls = {
+        "judge": (
+            "from workers.evaluation import llm_judge_grader as m\n"
+            "import ipaddress\n"
+            "from packages.security.url_policy import ConnectionPolicy\n"
+            f"policy = ConnectionPolicy(name='j', allowed_schemes=frozenset({{'http'}}), "
+            f"allowed_ports=frozenset({{{port}}}), "
+            "explicit_private_allowlist=(ipaddress.ip_network('127.0.0.1/32'),))\n"
+            f"call = lambda: m._judge_fetch('http://127.0.0.1:{port}/v1/chat', policy)\n"
+        ),
+        "object-store probe": (
+            "import urllib.request\n"
+            "from workers.training import object_store_probe as m\n"
+            f"call = lambda: m._open(urllib.request.Request('http://127.0.0.1:{port}/b'), 5.0)\n"
+        ),
+    }
+    manifest = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+    env = {
+        **{k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"},
+        "SOVRA_PRIVATE_BOUNDARY": str(manifest),
+    }
+    try:
+        for label, code in calls.items():
+            script = (
+                "import json, sys\n"
+                f"sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]\n"
+                + code
+                + "before = 'packages.security.privacy_boundary' in sys.modules\n"
+                "try:\n    call()\n    outcome = 'answered'\n"
+                "except Exception as exc:  # noqa: BLE001\n    outcome = type(exc).__name__\n"
+                "print(json.dumps({'before': before, 'outcome': outcome}))\n"
+            )
+            before = len(hits)
+            proc = subprocess.run(
+                [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+            )
+            lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+            result = json.loads(lines[-1]) if lines else {}
+            check(
+                "FTF-H027-P4C1-G",
+                f"{label}: only SOVRA_PRIVATE_BOUNDARY set, boundary module not loaded, an "
+                f"undeclared destination is refused with no request "
+                f"({result or proc.stderr[-300:]})",
+                result.get("before") is False
+                and result.get("outcome") not in (None, "answered")
+                and len(hits) == before,
             )
     finally:
         server.shutdown()
@@ -653,6 +737,68 @@ def test_error_body_bound() -> None:
         "FTF-H027-P4C1-M",
         "a non-2xx answer through the boundary keeps at most 64 KiB of its body",
         body is not None and 0 < len(body) <= 64 * 1024,
+    )
+
+
+def test_boundary_transport_edges() -> None:
+    """FTF-H027-P4c-A mutation gate on the boundary transport: a 300 is an error answer
+    (no redirect is followed off a declared endpoint), a refusal with an empty or
+    non-string code is recorded as profile_refused, and closing a guarded stream twice
+    closes the underlying stream once."""
+    import urllib.error
+    import urllib.request
+
+    STATE.mode = "status300"
+    try:
+        exc = _err(
+            lambda: pb.urlopen_in_boundary(
+                urllib.request.Request(URL),
+                boundary=_boundary(data=[_ep(PORT)]),
+                surface="data",
+                timeout=5,
+            )
+        )
+    finally:
+        STATE.mode = "ok"
+    check(
+        "FTF-H027-P4C1-M",
+        f"a 300 through the boundary is an HTTPError, never a response ({exc!r})",
+        isinstance(exc, urllib.error.HTTPError) and exc.code == 300,
+    )
+
+    class _Coded(Exception):
+        def __init__(self, code: object) -> None:
+            super().__init__("x")
+            self.code = code
+
+    for code in ("", 5, None):
+        before = len(pb.refusal_events())
+        pb._record_refusal("data", _Coded(code))
+        events = pb.refusal_events()[before:]
+        check(
+            "FTF-H027-P4C1-E",
+            f"a refusal coded {code!r} is recorded as profile_refused ({events})",
+            events == (("data", "profile_refused"),),
+        )
+
+    class _Underlying:
+        status = 200
+        headers: dict[str, str] = {}
+        _conn = None
+        _response = None
+        closes = 0
+
+        def close(self) -> None:
+            _Underlying.closes += 1
+
+    stream = pb.BoundaryGuardedStream(_Underlying(), URL)  # type: ignore[arg-type]
+    stream.close()
+    stream.close()
+    check(
+        "FTF-H027-P4C1-E",
+        f"closing a guarded stream twice closes the underlying stream once "
+        f"({_Underlying.closes})",
+        _Underlying.closes == 1,
     )
 
 
@@ -1245,6 +1391,8 @@ def main() -> int:
     pb._RUNTIME.clear()
     test_identity_startup()
     test_identity_opener_gate()
+    test_boundary_transport_edges()
+    test_worker_gates()
     test_max_bytes()
     test_truncation_with_max_bytes()
     test_caller_allowlist()
