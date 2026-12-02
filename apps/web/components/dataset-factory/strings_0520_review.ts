@@ -122,6 +122,27 @@ export const MR = {
     en: "The server's answer does not confirm this decision. The record was reloaded; check it before trying again.",
     ar: "رد الخادم لا يؤكد هذا القرار. أعيد تحميل السجل؛ تحقق منه قبل المحاولة مجددًا.",
   },
+
+  // admin (FTF-0520-P2a role read; render-only)
+  adminHeading: { en: "Administration", ar: "الإدارة" },
+  adminWhy: {
+    en: "Reconcile checks Argilla for records changed outside Sovra; a changed record cannot be exported. Sync applies current roles to the reviewers.",
+    ar: "تتحقق المطابقة من Argilla بحثًا عن سجلات تغيّرت خارج سوفرا؛ ولا يمكن تصدير سجل متغير. وتطبّق المزامنة الأدوار الحالية على المراجعين.",
+  },
+  adminHidden: {
+    en: "Administration actions are hidden because your role could not be read. Reload to try again.",
+    ar: "إجراءات الإدارة مخفية لأنه تعذرت قراءة دورك. أعد التحميل للمحاولة مجددًا.",
+  },
+  reconcile: { en: "Reconcile with Argilla", ar: "المطابقة مع Argilla" },
+  syncReviewers: { en: "Sync reviewers", ar: "مزامنة المراجعين" },
+  reconciling: { en: "Reconciling with Argilla…", ar: "جارٍ المطابقة مع Argilla…" },
+  syncing: { en: "Syncing reviewers…", ar: "جارٍ مزامنة المراجعين…" },
+  reconciledBefore: { en: "Reconciled:", ar: "تمت المطابقة:" },
+  reconciledAfter: { en: "records changed in Argilla.", ar: "سجلات تغيّرت في Argilla." },
+  syncedMembers: { en: "Reviewers synced: members", ar: "تمت مزامنة المراجعين: الأعضاء" },
+  syncedRemoved: { en: "removed", ar: "المُزالون" },
+  syncedRevoked: { en: "revoked", ar: "الملغون" },
+  failedAdmin: { en: "The action was not completed.", ar: "لم يكتمل الإجراء." },
 } satisfies Record<string, Msg>;
 
 export type MRKey = keyof typeof MR;

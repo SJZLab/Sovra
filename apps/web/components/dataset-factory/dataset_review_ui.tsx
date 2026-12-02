@@ -60,6 +60,20 @@ export const queuesUrl = (r: string, after: string | null) =>
 export const itemsUrl = (r: string, q: string, after: number | null) =>
   `${r}/${seg(q)}/items?limit=${ITEM_PAGE}${after === null ? "" : `&after_position=${after}`}`;
 export const responsesUrl = (r: string, q: string) => `${r}/${seg(q)}/responses`;
+export const reconcileUrl = (r: string, q: string) => `${r}/${seg(q)}/reconcile`;
+export const syncUrl = (r: string) => `${r}/reviewers/sync`;
+/** FTF-0520-P2a: the caller's own role, used ONLY to decide what to render. */
+export const myRoleUrl = (api: string, org: string, project: string) =>
+  `${trimBase(api)}/api/v1/organizations/${seg(org)}/projects/${seg(project)}/my-role`;
+export const ADMIN_ROLES = ["workspace_admin", "organization_admin"] as const;
+const ROLES = [
+  "organization_admin",
+  "workspace_admin",
+  "ml_engineer",
+  "evaluator",
+  "approver",
+  "viewer",
+] as const;
 
 // ---------------------------------------------------------------------------------------------
 // Strict parsing
@@ -209,6 +223,42 @@ export function responseMatches(v: unknown, sent: SentResponse, queueId: string)
   );
 }
 
+export function parseMyRole(v: unknown): string | null {
+  return isRec(v) &&
+    Object.keys(v).length === 1 &&
+    isStr(v.role) &&
+    (ROLES as readonly string[]).includes(v.role)
+    ? v.role
+    : null;
+}
+
+export interface ReconcileResult {
+  drift: number;
+}
+export function parseReconcile(v: unknown, queueId: string): ReconcileResult | null {
+  if (!isRec(v) || !isStr(v.queue_id) || !same(v.queue_id, queueId) || !Array.isArray(v.drift))
+    return null;
+  if (!v.drift.every((d) => isRec(d) && isStr(d.reason))) return null;
+  return { drift: v.drift.length };
+}
+export interface SyncResult {
+  members: number;
+  removed: number;
+  revoked: number;
+  revocations_completed: number;
+}
+export function parseSync(v: unknown): SyncResult | null {
+  if (!isRec(v)) return null;
+  const keys = ["members", "removed", "revoked", "revocations_completed"] as const;
+  if (!keys.every((k) => isCount(v[k]))) return null;
+  return {
+    members: v.members as number,
+    removed: v.removed as number,
+    revoked: v.revoked as number,
+    revocations_completed: v.revocations_completed as number,
+  };
+}
+
 /** The rationale as sent: trimmed, at most RATIONALE_MAX code points ("" means none). */
 export function sentRationale(raw: string): string | null {
   const t = raw.trim();
@@ -341,6 +391,19 @@ function ReviewInner({
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
   const [submitting, setSubmitting] = useState<string | null>(null);
   const createFlight = useSingleFlight();
+  const adminFlight = useSingleFlight();
+  // FTF-0520-P2a: render-only. Unknown, failed or non-admin -> no admin control (fail closed).
+  const [myRole, setMyRole] = useState<
+    { state: "loading" } | { state: "ok"; role: string } | { state: "failed" }
+  >({ state: "loading" });
+  const [adminOutcome, setAdminOutcome] = useState<
+    | { kind: "idle" }
+    | { kind: "pending"; action: "reconcile" | "sync" }
+    | { kind: "reconciled"; drift: number }
+    | { kind: "synced"; result: SyncResult }
+    | { kind: "refused"; refusal: Refusal }
+    | { kind: "error"; error: UiError }
+  >({ kind: "idle" });
   const respondFlight = useSingleFlight();
 
   const failure = (caught: unknown): Loaded<never> => {
@@ -401,6 +464,19 @@ function ReviewInner({
     void loadQueue(null);
   }, [loadQueue]);
 
+  useEffect(() => {
+    void (async () => {
+      try {
+        const reply = await send(myRoleUrl(apiBaseUrl, organizationId, projectId));
+        if (!alive.current) return;
+        const role = reply.ok ? parseMyRole(reply.body) : null;
+        setMyRole(role === null ? { state: "failed" } : { state: "ok", role });
+      } catch {
+        if (alive.current) setMyRole({ state: "failed" });
+      }
+    })();
+  }, []);
+
   const createQueue = async () => {
     if (!createFlight.begin()) return;
     setCreateState({ kind: "pending" });
@@ -433,6 +509,44 @@ function ReviewInner({
       }
     } finally {
       createFlight.end();
+    }
+  };
+
+  const runAdmin = async (action: "reconcile" | "sync", queue: Queue) => {
+    if (!adminFlight.begin()) return;
+    setAdminOutcome({ kind: "pending", action });
+    try {
+      const reply = await send(
+        action === "reconcile" ? reconcileUrl(reviews, queue.id) : syncUrl(reviews),
+        {
+          method: "POST",
+        },
+      );
+      if (!alive.current) return;
+      if (!reply.ok) {
+        // A role the render check let through but the API refuses is still handled (403).
+        setAdminOutcome({ kind: "refused", refusal: refusalOf(reply) });
+      } else if (action === "reconcile") {
+        const parsed = parseReconcile(reply.body, queue.id);
+        setAdminOutcome(
+          parsed
+            ? { kind: "reconciled", drift: parsed.drift }
+            : { kind: "error", error: uiError(tr("malformed"), "verify-state") },
+        );
+        void loadItems(queue, null);
+      } else {
+        const parsed = parseSync(reply.body);
+        setAdminOutcome(
+          parsed
+            ? { kind: "synced", result: parsed }
+            : { kind: "error", error: uiError(tr("malformed"), "verify-state") },
+        );
+      }
+    } catch (caught) {
+      if (alive.current)
+        setAdminOutcome({ kind: "error", error: networkError(caught, locale, { write: true }) });
+    } finally {
+      adminFlight.end();
     }
   };
 
@@ -832,6 +946,62 @@ function ReviewInner({
     );
   })();
 
+  const adminBody = (() => {
+    if (scan.state !== "ok" || scan.value.queue === null) return null;
+    const queue = scan.value.queue;
+    if (myRole.state === "loading") return null;
+    if (myRole.state === "failed")
+      return (
+        <section aria-labelledby={`${uid}-admin`} data-testid="section-admin">
+          <h2 id={`${uid}-admin`}>{tr("adminHeading")}</h2>
+          <p data-testid="admin-hidden">{tr("adminHidden")}</p>
+        </section>
+      );
+    if (!(ADMIN_ROLES as readonly string[]).includes(myRole.role)) return null;
+    const pending = adminOutcome.kind === "pending";
+    return (
+      <section aria-labelledby={`${uid}-admin`} data-testid="section-admin">
+        <h2 id={`${uid}-admin`}>{tr("adminHeading")}</h2>
+        <p>{tr("adminWhy")}</p>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+          <Button
+            data-testid="admin-reconcile"
+            disabled={pending}
+            onClick={() => void runAdmin("reconcile", queue)}
+          >
+            {tr("reconcile")}
+          </Button>
+          <Button
+            data-testid="admin-sync"
+            disabled={pending}
+            onClick={() => void runAdmin("sync", queue)}
+          >
+            {tr("syncReviewers")}
+          </Button>
+        </div>
+        {adminOutcome.kind === "pending" ? (
+          busy(adminOutcome.action === "reconcile" ? "reconciling" : "syncing", "admin-pending")
+        ) : adminOutcome.kind === "reconciled" ? (
+          <p role="status" data-testid="admin-reconciled">
+            {tr("reconciledBefore")} {num(adminOutcome.drift)} {tr("reconciledAfter")}
+          </p>
+        ) : adminOutcome.kind === "synced" ? (
+          <p role="status" data-testid="admin-synced">
+            {tr("syncedMembers")} {num(adminOutcome.result.members)}; {tr("syncedRemoved")}{" "}
+            {num(adminOutcome.result.removed)}; {tr("syncedRevoked")}{" "}
+            {num(adminOutcome.result.revoked)}
+          </p>
+        ) : adminOutcome.kind === "refused" ? (
+          blockedOrError(adminOutcome.refusal, "failedAdmin", "admin-refused", () =>
+            setAdminOutcome({ kind: "idle" }),
+          )
+        ) : adminOutcome.kind === "error" ? (
+          errorBlock(adminOutcome.error, "admin-error", () => setAdminOutcome({ kind: "idle" }))
+        ) : null}
+      </section>
+    );
+  })();
+
   const params = new URLSearchParams({ organizationId, projectId, datasetId }).toString();
   return (
     <div lang={lang} dir={dir} data-testid="dataset-review" style={rootStyle}>
@@ -850,6 +1020,7 @@ function ReviewInner({
         {queueBody}
       </section>
       {itemsBody}
+      {adminBody}
     </div>
   );
 }
