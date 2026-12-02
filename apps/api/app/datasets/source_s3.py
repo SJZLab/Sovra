@@ -44,24 +44,6 @@ from http.client import HTTPException
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from app.datasets.direct_object_storage_upload import XLSX_CONTENT_TYPE
-from app.datasets.s3_minio_source_validation_metadata_preview import (
-    CrossTenantPrefixError,
-    DuplicateObjectVersionError,
-    OverlyBroadGrantError,
-    S3MinioSourceConfig,
-    S3MinioSourceValidationError,
-    SourceChangedDuringListingError,
-    SourceUnavailableError,
-    VersioningDisabledError,
-    validate_and_preview_s3_minio_source,
-)
-from app.services.storage_semantics_client import (
-    S3Credentials,
-    S3Endpoint,
-    _uri_encode_path,
-    sign_request,
-)
 from packages.security.outbound_guard import (
     GuardedResponse,
     OutboundGuardError,
@@ -84,10 +66,29 @@ from packages.security.security_profile_enforcement import (
     SecurityProfileEnforcementError,
 )
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
-from packages.storage.source_ingestion import (
+
+from app.datasets.direct_object_storage_upload import XLSX_CONTENT_TYPE
+from app.datasets.s3_minio_source_validation_metadata_preview import (
+    CrossTenantPrefixError,
+    DuplicateObjectVersionError,
+    OverlyBroadGrantError,
+    S3MinioSourceConfig,
+    S3MinioSourceValidationError,
+    SourceChangedDuringListingError,
+    SourceUnavailableError,
+    VersioningDisabledError,
+    validate_and_preview_s3_minio_source,
+)
+from app.datasets.source_ingestion import (
     MAX_EXTRACT_BYTES,
     ExtractChunk,
     SourceIngestionError,
+)
+from app.services.storage_semantics_client import (
+    S3Credentials,
+    S3Endpoint,
+    _uri_encode_path,
+    sign_request,
 )
 
 __all__ = [

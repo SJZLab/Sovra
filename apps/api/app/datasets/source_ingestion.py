@@ -1,6 +1,10 @@
 """Shared source-ingestion contract (FTF-H012-P1; FINE_TUNING_FACTORY_RELEASE_1.md Section 8.1
 step 1, Section 67.1, Section 67.3, Section 67.5).
 
+Path refined from the packet's initial `packages/storage/source_*.py` owner paths to sit beside
+the FTF-0500B/0500C connectors it composes (`apps/api/app/datasets/`), inside the repository's
+SOURCE_ROOTS so the mutation gate and product_truth_check cover it.
+
 Every concrete connector (S3 now; PostgreSQL and REST/trace in FTF-H012-P2/P3) turns one approved
 source grant into ONE immutable, content-hashed extract in the Factory's own dataset storage, and
 that extract becomes a Dataset version through the existing FTF-0501 path. Section 67.1: "use

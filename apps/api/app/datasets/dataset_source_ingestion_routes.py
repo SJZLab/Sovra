@@ -35,7 +35,6 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from packages.litellm_client.secret_manager_integration import SecretManagerConfigurationError
-from packages.storage.source_ingestion import SourceIngestionError
 from sqlalchemy.orm import Session
 
 from app.auth.rbac_middleware import (
@@ -68,6 +67,7 @@ from app.datasets.dataset_upload_store import (
     UploadActor,
 )
 from app.datasets.direct_object_storage_upload import DEFAULT_TEXT_ENCODING
+from app.datasets.source_ingestion import SourceIngestionError
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 
 __all__ = ["build_dataset_source_ingestion_router"]

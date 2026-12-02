@@ -8,7 +8,7 @@ Runnable without a database or network. The S3 wire, the Factory's storage clien
 manager are replaced by in-memory doubles (isolated unit/fault tests only); every Factory module
 under test is the real one. Parts:
 
-K  the shared contract (`packages/storage/source_ingestion.py`): stable codes, the watermark shape,
+K  the shared contract (`apps/api/app/datasets/source_ingestion.py`): stable codes, the watermark shape,
    `advance_extract` -- fixed-size parts, a resume from every committed watermark rebuilds exactly
    the same bytes (no omission, no duplication), bounded parts per step, empty / too large / a
    source that shrank under the watermark, the source stream is closed when a step stops early
@@ -59,8 +59,6 @@ from packages.security.security_profile_enforcement import (  # noqa: E402
     RouteNotAuthorizedError,
 )
 from packages.security.url_policy import OutboundPolicyError  # noqa: E402
-from packages.storage import source_ingestion as si  # noqa: E402
-from packages.storage import source_s3 as s3  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
@@ -69,6 +67,8 @@ from app.datasets import dataset_source_ingestion_routes as routes  # noqa: E402
 from app.datasets import dataset_source_ingestion_service as service  # noqa: E402
 from app.datasets import dataset_source_ingestion_store as store  # noqa: E402
 from app.datasets import dataset_upload_store as ustore  # noqa: E402
+from app.datasets import source_ingestion as si  # noqa: E402
+from app.datasets import source_s3 as s3  # noqa: E402
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint, S3Error  # noqa: E402
 
 FAILURES: list[str] = []

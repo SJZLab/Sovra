@@ -4,8 +4,8 @@ Section 65, Section 67.1, Section 67.3, Section 67.5).
 `start_ingestion` pins an immutable snapshot of what the grant names and stores it;
 `run_ingestion_step` advances the extract by a bounded number of parts and, once the source is
 exhausted, turns it into a Dataset version. Between them a request, a worker or a process can die
-at any point: the next step resumes from the committed watermark (`packages/storage/
-source_ingestion.py`), so no source byte is omitted from or duplicated in the extract.
+at any point: the next step resumes from the committed watermark (`source_ingestion.py`), so no
+source byte is omitted from or duplicated in the extract.
 
 - The grant is the connection: its purpose is re-authorized on every step (FTF-0500), its endpoint,
   bucket and prefix are read from the secret manager (`resolve_secret_ref`, FTF-0202) and nothing
@@ -14,7 +14,7 @@ source_ingestion.py`), so no source byte is omitted from or duplicated in the ex
 - Only connectors that exist are offered: in this slice `s3`/`minio`. A `database`, `api` or trace
   connection is `connector_not_available` (FTF-H012-P2/P3), an `upload` connection is
   `not_an_ingestion_source` -- never a placeholder success.
-- Every source request goes through `packages/storage/source_s3.SourceTransport` (the private
+- Every source request goes through `app.datasets.source_s3.SourceTransport` (the private
   boundary's `source` surface when `SOVRA_PRIVATE_BOUNDARY` is set, FTF-H006 otherwise). The
   Factory's own storage is the existing upload storage (`SOVRA_UPLOAD_S3_*`), whose client already
   routes through the boundary's `data` surface.
@@ -47,22 +47,6 @@ from packages.litellm_client.secret_manager_integration import (
     resolve_secret_ref,
 )
 from packages.security.privacy_boundary import PrivateBoundary, runtime_private_boundary
-from packages.storage.source_ingestion import (
-    EXTRACT_PART_BYTES,
-    ExtractProgress,
-    SourceIngestionError,
-    advance_extract,
-)
-from packages.storage.source_s3 import (
-    S3_SOURCE_TYPES,
-    S3SourceGrant,
-    SourceTransport,
-    parse_s3_source_grant,
-    s3_extract_chunks,
-    snapshot_from_json,
-    snapshot_s3_source,
-    source_policy,
-)
 from sqlalchemy.orm import Session
 
 from app.datasets import dataset_source_ingestion_store as store
@@ -82,6 +66,22 @@ from app.datasets.direct_object_storage_upload import (
     encodings_for,
     find_upload_id,
     verify_and_complete,
+)
+from app.datasets.source_ingestion import (
+    EXTRACT_PART_BYTES,
+    ExtractProgress,
+    SourceIngestionError,
+    advance_extract,
+)
+from app.datasets.source_s3 import (
+    S3_SOURCE_TYPES,
+    S3SourceGrant,
+    SourceTransport,
+    parse_s3_source_grant,
+    s3_extract_chunks,
+    snapshot_from_json,
+    snapshot_s3_source,
+    source_policy,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.services.storage_semantics_client import S3Error
