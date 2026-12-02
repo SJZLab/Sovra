@@ -1094,6 +1094,19 @@ def main() -> None:
         and lease_row(wb.lease_id)["state"] == "active",
     )
 
+    wr = acquire(leases_w, "w-due", dev_id("wr"))
+    w_facts = SqlTrainerFacts(factory, org_a, settings=short, request_id="req-f1-w")
+    age_lease(wr.lease_id, 16)  # past the server's 10 + 5, inside the lease's 20 + 5
+    due_early = w_facts.reap_due(uuid.UUID(wr.lease_id))
+    age_lease(wr.lease_id, w_window + short.interval_seconds + 1)
+    check(
+        "W8",
+        "lease_reap_due (the no-trainer rule of terminate-verified, reconcile and the sweep) "
+        f"judges a never-beaten lease by its own window, not the server's shorter expiry "
+        f"({due_early} at 16 s; then {w_facts.reap_due(uuid.UUID(wr.lease_id))})",
+        due_early is False and w_facts.reap_due(uuid.UUID(wr.lease_id)) is True,
+    )
+
     # ============================== S: the sweep kills and verifies too ==============================
     # The fourth caller of local termination (FTF-0809-P2's `device-lease sweep`) goes through the
     # same kill-and-verify as terminate-verified, reconcile and reap-expired: a real child process
