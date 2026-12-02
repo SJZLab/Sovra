@@ -103,6 +103,14 @@ def _server() -> tuple[int, _State]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             state.requests += 1
+            if self.path in ("/redirect-to-object", "/redirect-loop"):
+                target = "/bucket/object" if self.path == "/redirect-to-object" else self.path
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.close_connection = True
+                return
             if state.mode == "bigerr":
                 big = b"e" * (200 * 1024)
                 self.send_response(404)
@@ -474,6 +482,56 @@ def test_max_bytes() -> None:
         )
         whole = guarded_fetch_in_boundary(URL, LOOPBACK, surface="registry")
         check("FTF-H027-P4C1-M", "boundary path: no limit reads the whole body", whole.body == BODY)
+
+
+def test_redirects_with_max_bytes() -> None:
+    """FTF-H027-P4c requalification of FTF-H006 `guarded_fetch` on the code this PR changed:
+    a redirect is returned as-is by default (with its own headers), followed and re-dialled
+    when the policy allows it (with the same timeout and the caller's max_bytes on the next
+    hop), and a redirect loop is bounded by policy.max_redirects."""
+    redirecting = ConnectionPolicy(
+        name="t-redirect",
+        allowed_schemes=frozenset({"http"}),
+        allowed_ports=frozenset({PORT}),
+        explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+        allow_redirects=True,
+        max_redirects=3,
+    )
+    base = f"http://127.0.0.1:{PORT}"
+    plain = guarded_fetch(f"{base}/redirect-to-object", LOOPBACK)
+    check(
+        "FTF-H027-P4C1-M",
+        "a redirect is returned as-is when the policy does not allow following it, with its "
+        "own Location header",
+        plain.status == 302 and plain.headers.get("Location") == "/bucket/object",
+    )
+    followed = guarded_fetch(f"{base}/redirect-to-object", redirecting, timeout=5.0)
+    check(
+        "FTF-H027-P4C1-M",
+        "an allowed redirect is followed and the target's body returned",
+        followed.status == 200 and followed.body == BODY,
+    )
+    too_large = _err(
+        lambda: guarded_fetch(f"{base}/redirect-to-object", redirecting, max_bytes=len(BODY) - 1)
+    )
+    check(
+        "FTF-H027-P4C1-M",
+        f"the caller's max_bytes applies to the redirected hop too ({too_large!r})",
+        isinstance(too_large, ResponseTooLargeError),
+    )
+    loop = _err(lambda: guarded_fetch(f"{base}/redirect-loop", redirecting))
+    check(
+        "FTF-H027-P4C1-M",
+        f"a redirect loop is bounded by max_redirects, as a policy refusal ({loop!r})",
+        isinstance(loop, OutboundPolicyError),
+    )
+    for bad in (-1, True, 1.5):
+        exc = _err(lambda b=bad: guarded_fetch(URL, LOOPBACK, max_bytes=b))
+        check(
+            "FTF-H027-P4C1-M",
+            f"max_bytes={bad!r} is refused before any socket ({exc!r})",
+            isinstance(exc, ValueError),
+        )
 
 
 def test_truncation_with_max_bytes() -> None:
@@ -1394,6 +1452,7 @@ def main() -> int:
     test_boundary_transport_edges()
     test_worker_gates()
     test_max_bytes()
+    test_redirects_with_max_bytes()
     test_truncation_with_max_bytes()
     test_caller_allowlist()
     test_gateway_family()
