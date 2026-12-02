@@ -12365,10 +12365,10 @@ FTF-1503:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1503.py
 FTF-1504:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: IDOR suite
-  evidence_hash: ''
+  evidence_hash: 38d54774a402e01e4ca9b386ab89dade9f9f4ede
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
@@ -12384,9 +12384,14 @@ FTF-1504:
     its positive control unless it is exactly an entry of the closed UNROUTABLE_UPSTREAM table
     (GitHub 502: resolve-ref x3, source-snapshot x4), with faults legacy-ingestion-watermark
     and github-upstream-answers RED; ingestions seeded through the store's own API; the probe
-    model_id slot driven (no NOT_EXERCISED cell). PROVISIONAL / L1-PROVEN, awaiting
-    Control-plane L2.
-  proof_state: L1-PROVEN
+    model_id slot driven (no NOT_EXERCISED cell). CERTIFIED 2026-12-02 as a whole task by an
+    independent L2 review at main 38d54774 (fix PR #1204; round 1 returned because 33 own cells
+    passed on HTTP 500): 136/136 route-verbs registered, 2943 live cells with 0 failed, all
+    seven faults RED, no cell passes on a server error outside the seven counted GitHub 502s.
+    Backlog FTF-1504-F4: role sets per route against the RBAC matrix, row-content comparison in
+    the side-effect digest, the GitHub pattern tied to the seed's ref. Not self-certified
+    (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1504.py
 FTF-1505:

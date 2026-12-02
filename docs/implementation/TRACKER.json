@@ -1727,9 +1727,11 @@
       "blockers": []
     },
     "FTF-1504": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "38d54774a402e01e4ca9b386ab89dade9f9f4ede"
+      ],
       "independent_review": null,
       "blockers": []
     },
