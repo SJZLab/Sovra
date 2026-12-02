@@ -810,6 +810,26 @@ print("IDS=" + ",".join(sorted(m.id for m in result.models)))
         )
 
 
+def test_network_calls_go_through_the_gateway_surface() -> None:
+    import ast
+
+    source = (ROOT / "packages" / "litellm_client" / "v1_models_discovery.py").read_text(
+        encoding="utf-8"
+    )
+    calls = {
+        node.func.id
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    check(
+        "FTF-0204",
+        "FTF-H027-P4c requalification: every network call this module makes goes through "
+        "the gateway boundary surface (gateway_transport), never the FTF-H006 guard directly",
+        bool(calls & {"gateway_fetch", "gateway_stream_fetch"})
+        and not calls & {"guarded_fetch", "guarded_stream_fetch"},
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
