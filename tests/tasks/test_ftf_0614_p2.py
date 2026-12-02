@@ -1368,6 +1368,11 @@ def part_u() -> None:
     )
     check(
         "UNITS",
+        "no documents for a case never seen or never invoked (no artifact for it)",
+        w.case_documents("never-seen") is None and w.case_documents("k3") is None,
+    )
+    check(
+        "UNITS",
         "a declared tool differing only in case is outside the policy",
         w.preflight(req("k4", tool="Search_Records")) is False
         and w.outcomes()["k4"] == "tool_policy_denied",
