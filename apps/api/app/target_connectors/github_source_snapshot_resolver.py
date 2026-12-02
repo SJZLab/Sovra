@@ -84,6 +84,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from packages.security.acquisition_egress import acquisition_fetch
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 
@@ -91,6 +92,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     DEFAULT_GITHUB_API_BASE_URL,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
@@ -232,11 +234,13 @@ def fetch_commit_tree_sha(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """Real `GET /repos/{owner}/{repo}/git/commits/{commit_sha}` ->
     `tree.sha`, GitHub's own canonical Git tree object id for that commit.
     """
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/commits/{commit_sha}"
     response = _get(
@@ -306,6 +310,7 @@ def list_tree_recursive(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> tuple[tuple[GitHubTreeEntry, ...], bool]:
     """Real `GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1`.
@@ -313,6 +318,7 @@ def list_tree_recursive(
     for safety before this function returns (see
     `UnsafeSourceTreeEntryError`) -- a caller never sees an unsafe entry
     at all."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/trees/{tree_sha}?recursive=1"
     response = _get(
@@ -407,6 +413,7 @@ def capture_github_source_snapshot(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> GitHubSourceCapture:
     """Real end-to-end GitHub source capture: resolve `ref` to its real,
@@ -417,6 +424,7 @@ def capture_github_source_snapshot(
     truncated, or `UnsafeSourceTreeEntryError` if any entry's path is
     unsafe -- this function never returns a capture built from partial or
     unsafe tree data."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
     active_policy = policy or default_github_connector_policy()
 
     resolved = resolve_ref_to_commit(
@@ -426,6 +434,7 @@ def capture_github_source_snapshot(
         base_url=base_url,
         policy=active_policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
 
@@ -436,6 +445,7 @@ def capture_github_source_snapshot(
         base_url=base_url,
         policy=active_policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
 
@@ -446,6 +456,7 @@ def capture_github_source_snapshot(
         base_url=base_url,
         policy=active_policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
     if truncated:

@@ -64,6 +64,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from packages.security.acquisition_egress import acquisition_fetch
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 
@@ -71,6 +72,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     DEFAULT_GITHUB_API_BASE_URL,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
@@ -300,6 +302,7 @@ def list_branches(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> GitHubBranchPage:
     """Lists the real branches of `repository_identity` that `token` (a
@@ -310,6 +313,7 @@ def list_branches(
     at selection time for that. Raises one of this module's/FTF-04A02's
     own error classes for every negative_acceptance case; never returns a
     partial or fabricated page."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
     identity = _validate_repository_identity(repository_identity)
     validated_page = _validate_page(page)
     validated_per_page = _validate_per_page(per_page)
@@ -366,6 +370,7 @@ def resolve_ref_to_commit(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> GitHubResolvedRef:
     """Resolves `ref` (a branch name, tag name, or SHA) to its real,
@@ -377,6 +382,7 @@ def resolve_ref_to_commit(
     (this task's own negative_acceptance), or one of this module's/
     FTF-04A02's own other error classes; never returns a partial or
     fabricated result."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
     identity = _validate_repository_identity(repository_identity)
     validated_ref = _validate_ref(ref)
     credential = _validate_token(token)

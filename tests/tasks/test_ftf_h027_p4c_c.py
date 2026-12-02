@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""FTF-H027-P4c-C -- acquisition-stage reads under the project's security profile.
+
+Control-plane ruling (2026-12-02, option A on condition (c) of FTF-H027-P4c-1): each
+acquisition-stage resolver reads the project's security profile and, under `zero_egress`, is
+refused -- typed, before any DNS lookup or socket -- unless its host is declared in the boundary
+manifest (on `source`); with no profile available the answer is the refusal; a declared host is
+read through the FTF-H006 guard; a non-zero-egress profile is unchanged.
+
+Against one real local stand-in HTTP server and the real boundary module, for every resolver:
+
+  github_access   validate_github_repository_access
+  github_list     list_accessible_repositories
+  github_branches list_branches
+  github_ref      resolve_ref_to_commit
+  github_commit   fetch_commit_tree_sha
+  github_tree     list_tree_recursive
+  github_capture  capture_github_source_snapshot
+  hf_snapshot     resolve_huggingface_snapshot
+  hf_artifact     resolve_and_verify_huggingface_artifact
+  hf_digest       verify_or_compute_weights_digest (HuggingFaceResolutionInputs)
+
+  zero_egress, host declared on source   -> the stand-in is reached (through H006)
+  zero_egress, nothing declared          -> the module's typed refusal, no request, one
+                                            refusal event on source, content-free
+  zero_egress, declared only on data     -> refused
+  zero_egress, no boundary loaded        -> refused
+  air_gapped, declared                   -> reached
+  standard, no boundary                  -> reached (unchanged)
+  standard inside a zero_egress boundary -> refused when undeclared (the boundary is the floor)
+  no profile / an unknown profile        -> refused
+  configured boundary that does not load -> refused
+
+plus: under a strict profile a declared host's redirect is not followed; the GitHub CRUD layer
+passes the project's own `security_profile`; the GitHub routes answer a refusal with 403 and
+its code, never as an outage.
+
+Wiring: the GitHub resolvers are live (the mounted GitHub routes, through their CRUD, which
+passes `Project.security_profile`); the Hugging Face resolvers and the digest resolver's
+Hugging Face branch have no live caller today (model import refuses `huggingface` sources, and
+training resolves `private_s3`), so their proof is this suite only.
+
+Criterion ids FTF-H027-P4C-C-<RESOLVER>, FTF-H027-P4C-C-HELPER, FTF-H027-P4C-C-WIRING.
+Self-injected faults (FAULTS) must each turn it RED.
+Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c_c.py
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+import packages.security.privacy_boundary as pb  # noqa: E402
+from packages.security import acquisition_egress  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy  # noqa: E402
+
+import app.artifacts.base_model_revision_digest_resolver as digest  # noqa: E402
+import app.artifacts.hugging_face_artifact_resolver as hf  # noqa: E402
+import app.target_connectors.github_accessible_repository_listing as listing  # noqa: E402
+import app.target_connectors.github_app_token_read_only_secret_integration as token_mod  # noqa: E402
+import app.target_connectors.github_branch_ref_resolver as branches  # noqa: E402
+import app.target_connectors.github_source_snapshot_resolver as snapshot  # noqa: E402
+from app.artifacts.artifact_schema import TrainableArtifact  # noqa: E402
+
+FAILURES: list[str] = []
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+
+
+# -- one local stand-in for GitHub and Hugging Face -------------------------------------------
+
+SHA = "a" * 40
+TREE = "b" * 40
+
+
+class _Server:
+    requests = 0
+    paths: list[str]
+
+
+def _stand_in() -> tuple[int, _Server]:
+    state = _Server()
+    state.paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            state.requests += 1
+            state.paths.append(self.path)
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/redir/"):
+                self.send_response(302)
+                self.send_header("Location", "/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path.endswith("/git/trees/" + TREE):
+                body: object = {"sha": TREE, "truncated": False, "tree": []}
+            elif "/git/commits/" in path:
+                body = {"sha": SHA, "tree": {"sha": TREE}}
+            elif "/commits/" in path:
+                body = {"sha": SHA}
+            elif path.endswith("/branches"):
+                body = [{"name": "main", "commit": {"sha": SHA}}]
+            elif path.startswith("/installation/repositories"):
+                body = {"total_count": 0, "repositories": []}
+            elif path.startswith("/api/models/"):
+                body = {"sha": SHA, "siblings": [], "config": {}}
+            else:  # GET /repos/{owner}/{repo}
+                body = {"full_name": "o/r", "private": True, "permissions": {"pull": True}}
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], state
+
+
+PORT, SERVER = _stand_in()
+BASE = f"http://127.0.0.1:{PORT}"
+EP = {"name": "acq", "scheme": "http", "host": "127.0.0.1", "port": PORT, "network": "127.0.0.1/32"}
+POLICY = ConnectionPolicy(
+    name="p4cc",
+    allowed_schemes=frozenset({"http"}),
+    allowed_ports=frozenset({PORT}),
+    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+    allow_redirects=True,
+    max_redirects=3,
+)
+
+
+def _boundary(profile: str = "zero_egress", **surfaces_in: list[dict[str, Any]]) -> Any:
+    surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
+    surfaces.update(surfaces_in)
+    return pb.parse_private_boundary(
+        {
+            "schema_version": 1,
+            "boundary_id": "p4c-c",
+            "profile": profile,
+            "deployment": {
+                "account": "a",
+                "cluster": "none",
+                "network": "lo",
+                "storage": "s",
+                "region": "r",
+                "operator_identities": ["op"],
+            },
+            "threat_model_exclusions": [
+                "authorized_operator_access",
+                "model_memorization",
+                "privileged_host_compromise",
+                "ciphertext_only_capture",
+            ],
+            "surfaces": surfaces,
+        }
+    )
+
+
+class _ProcessBoundary:
+    """Installs `boundary` as the process boundary (None: no boundary configured at all; the
+    string "broken": a configured manifest path that does not load)."""
+
+    def __init__(self, boundary: Any) -> None:
+        self.boundary = boundary
+
+    def __enter__(self) -> None:
+        pb._RUNTIME.clear()
+        if self.boundary == "broken":
+            os.environ[pb.BOUNDARY_ENV_VAR] = str(ROOT / "no-such-manifest.yaml")
+        elif self.boundary is not None:
+            os.environ[pb.BOUNDARY_ENV_VAR] = "installed-by-test"
+            pb._RUNTIME["boundary"] = self.boundary
+
+    def __exit__(self, *_a: object) -> None:
+        os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+        pb._RUNTIME.clear()
+
+
+def _outcome(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001 -- the outcome under test
+        return exc
+
+
+def _hf_artifact() -> TrainableArtifact:
+    now = datetime.now(UTC)
+    artifact = TrainableArtifact(
+        organization_id=uuid.uuid4(),
+        display_name="p4cc-hf",
+        source_type="huggingface",
+        source_uri="org/model",
+        model_family="tiny",
+        base_model_revision=SHA,
+        license_id="apache-2.0",
+        trust_remote_code_allowed=False,
+        status="registered",
+    )
+    artifact.id = uuid.uuid4()
+    artifact.created_at = now
+    artifact.updated_at = now
+    artifact.license_accepted_by = "reviewer-1"
+    artifact.license_accepted_at = now
+    return artifact
+
+
+GH: dict[str, Any] = {"base_url": BASE, "policy": POLICY}
+REPO: dict[str, Any] = {**GH, "token": "ghs_test", "repository_identity": "o/r"}
+
+# (criterion, call taking a security profile, the module's refusal class)
+RESOLVERS: list[tuple[str, Callable[[object], Any], type[Exception]]] = [
+    (
+        "GITHUB_ACCESS",
+        lambda p: token_mod.validate_github_repository_access(
+            "o/r", access_mode="read_only", token="ghs_test", security_profile=p, **GH
+        ),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_LIST",
+        lambda p: listing.list_accessible_repositories(token="ghs_test", security_profile=p, **GH),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_BRANCHES",
+        lambda p: branches.list_branches(security_profile=p, **REPO),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_REF",
+        lambda p: branches.resolve_ref_to_commit(ref="main", security_profile=p, **REPO),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_COMMIT",
+        lambda p: snapshot.fetch_commit_tree_sha(commit_sha=SHA, security_profile=p, **REPO),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_TREE",
+        lambda p: snapshot.list_tree_recursive(tree_sha=TREE, security_profile=p, **REPO),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "GITHUB_CAPTURE",
+        lambda p: snapshot.capture_github_source_snapshot(ref="main", security_profile=p, **REPO),
+        token_mod.GitHubDestinationRefusedError,
+    ),
+    (
+        "HF_SNAPSHOT",
+        lambda p: hf.resolve_huggingface_snapshot(
+            "org/model",
+            SHA,
+            trust_remote_code_allowed=False,
+            base_url=BASE,
+            policy=POLICY,
+            security_profile=p,
+        ),
+        hf.HuggingFaceDestinationRefusedError,
+    ),
+    (
+        "HF_ARTIFACT",
+        lambda p: hf.resolve_and_verify_huggingface_artifact(
+            _hf_artifact(), base_url=BASE, policy=POLICY, security_profile=p
+        ),
+        hf.HuggingFaceDestinationRefusedError,
+    ),
+    (
+        "HF_DIGEST",
+        lambda p: digest.verify_or_compute_weights_digest(
+            _hf_artifact(),
+            digest.HuggingFaceResolutionInputs(base_url=BASE, policy=POLICY, security_profile=p),
+        ),
+        hf.HuggingFaceDestinationRefusedError,
+    ),
+]
+
+# (label, process boundary, profile, refused?)
+CASES: list[tuple[str, Any, object, bool]] = [
+    ("zero_egress, host declared on source", _boundary(source=[EP]), "zero_egress", False),
+    ("zero_egress, nothing declared", _boundary(), "zero_egress", True),
+    ("zero_egress, declared only on data", _boundary(data=[EP]), "zero_egress", True),
+    ("zero_egress, no boundary loaded", None, "zero_egress", True),
+    ("air_gapped, host declared on source", _boundary(source=[EP]), "air_gapped", False),
+    ("standard, no boundary", None, "standard", False),
+    ("standard inside an undeclared zero_egress boundary", _boundary(), "standard", True),
+    (
+        "standard inside a zero_egress boundary that declares the host",
+        _boundary(source=[EP]),
+        "standard",
+        False,
+    ),
+    ("standard under a standard boundary", _boundary("standard"), "standard", False),
+    ("no profile", None, None, True),
+    ("no profile, host declared", _boundary(source=[EP]), None, True),
+    ("an unknown profile", _boundary(source=[EP]), "custom", True),
+    ("a profile that is not a string", _boundary(source=[EP]), 1, True),
+    ("standard, a configured boundary that does not load", "broken", "standard", True),
+]
+
+
+def test_resolvers() -> None:
+    for name, call, refusal in RESOLVERS:
+        cid = f"FTF-H027-P4C-C-{name}"
+        for label, boundary, profile, refused in CASES:
+            before = SERVER.requests
+            with _ProcessBoundary(boundary):
+                events_before = len(pb.refusal_events())
+                out = _outcome(partial(call, profile))
+                events = pb.refusal_events()[events_before:]
+            reached = SERVER.requests - before
+            if refused:
+                check(
+                    cid,
+                    f"{label}: the module's typed refusal, before any request, content-free, one "
+                    f"refusal event on source ({out!r}, {reached} request(s), {events})",
+                    type(out) is refusal
+                    and isinstance(out, acquisition_egress.AcquisitionDestinationRefusedError)
+                    and str(out) == acquisition_egress.ACQUISITION_REFUSAL_MESSAGE
+                    and getattr(out, "code", None) == "acquisition_destination_refused"
+                    and reached == 0
+                    and events == (("source", "acquisition_destination_refused"),),
+                )
+            else:
+                check(
+                    cid,
+                    f"{label}: read through the H006 guard, never refused ({out!r}, {reached} "
+                    f"request(s), {events})",
+                    not isinstance(out, acquisition_egress.AcquisitionDestinationRefusedError)
+                    and reached >= 1
+                    and events == (),
+                )
+
+
+def test_helper() -> None:
+    cid = "FTF-H027-P4C-C-HELPER"
+    seen: list[ConnectionPolicy] = []
+
+    def recording(url: str, policy: ConnectionPolicy, **kwargs: Any) -> str:
+        seen.append(policy)
+        return url
+
+    for label, boundary, profile, follows in (
+        ("standard", None, "standard", True),
+        ("zero_egress, declared", _boundary(source=[EP]), "zero_egress", False),
+        ("air_gapped, declared", _boundary(source=[EP]), "air_gapped", False),
+        (
+            "standard inside a declaring zero_egress boundary",
+            _boundary(source=[EP]),
+            "standard",
+            False,
+        ),
+    ):
+        seen.clear()
+        with _ProcessBoundary(boundary):
+            fetch = acquisition_egress.acquisition_fetch(
+                recording, profile, token_mod.GitHubDestinationRefusedError
+            )
+            out = fetch(f"{BASE}/x", POLICY, timeout=1.0)
+        check(
+            cid,
+            f"{label}: the request goes on, redirects {'unchanged' if follows else 'off'}",
+            out == f"{BASE}/x"
+            and len(seen) == 1
+            and (
+                seen[0] == POLICY
+                if follows
+                else (seen[0].allow_redirects, seen[0].max_redirects) == (False, 0)
+            )
+            and seen[0].allowed_ports == POLICY.allowed_ports,
+        )
+    for label, boundary, profile, expected in (
+        ("standard", None, "standard", "standard"),
+        ("zero_egress declared", _boundary(source=[EP]), "zero_egress", "zero_egress"),
+        ("air_gapped declared", _boundary(source=[EP]), "air_gapped", "air_gapped"),
+        ("standard floored by the boundary", _boundary(source=[EP]), "standard", "zero_egress"),
+        (
+            "standard floored by an air_gapped boundary",
+            _boundary("air_gapped", source=[EP]),
+            "standard",
+            "air_gapped",
+        ),
+        (
+            "zero_egress under a standard boundary",
+            _boundary("standard", source=[EP]),
+            "zero_egress",
+            "zero_egress",
+        ),
+    ):
+        with _ProcessBoundary(boundary):
+            got = _outcome(
+                partial(
+                    acquisition_egress.require_acquisition_destination,
+                    f"{BASE}/x",
+                    profile,
+                    token_mod.GitHubDestinationRefusedError,
+                )
+            )
+        check(cid, f"{label}: the effective profile is {expected} ({got!r})", got == expected)
+    with _ProcessBoundary(_boundary("standard")):
+        got = _outcome(
+            lambda: acquisition_egress.require_acquisition_destination(
+                f"{BASE}/x", "zero_egress", token_mod.GitHubDestinationRefusedError
+            )
+        )
+    check(
+        cid,
+        f"zero_egress under a standard boundary, host undeclared: refused ({got!r})",
+        type(got) is token_mod.GitHubDestinationRefusedError,
+    )
+    # A strict profile never follows a redirect, even one to the same declared host.
+    before = SERVER.requests
+    with _ProcessBoundary(_boundary(source=[EP])):
+        out = _outcome(
+            lambda: listing.list_accessible_repositories(
+                token="ghs_test",
+                base_url=f"{BASE}/redir",
+                policy=POLICY,
+                security_profile="zero_egress",
+            )
+        )
+    check(
+        cid,
+        f"zero_egress, declared: a redirect is not followed ({out!r}, {SERVER.requests - before})",
+        SERVER.requests - before == 1 and isinstance(out, token_mod.GitHubConnectionError),
+    )
+    before = SERVER.requests
+    out = _outcome(
+        lambda: listing.list_accessible_repositories(
+            token="ghs_test", base_url=f"{BASE}/redir", policy=POLICY, security_profile="standard"
+        )
+    )
+    check(
+        cid,
+        f"standard: the caller's own redirect policy is unchanged ({SERVER.requests - before})",
+        SERVER.requests - before == 2,
+    )
+
+
+def test_wiring() -> None:
+    """The GitHub CRUD layer reads the project's own profile and passes it to every resolver
+    call; the routes answer a refusal with 403 and the refusal's code, ahead of the outage
+    mapping; the profile parameter's default is the refusal (None)."""
+    import inspect
+
+    cid = "FTF-H027-P4C-C-WIRING"
+    crud = ROOT / "apps" / "api" / "app" / "target_connectors"
+    for name, calls in (
+        ("github_repository_listing_crud.py", ["list_accessible_repositories"]),
+        ("github_branch_ref_crud.py", ["list_branches", "resolve_ref_to_commit"]),
+        ("github_source_snapshot_crud.py", ["capture_github_source_snapshot"]),
+    ):
+        text = (crud / name).read_text(encoding="utf-8")
+        read = text.count(
+            "security_profile = get_project(session, context, project_id).security_profile"
+        )
+        check(
+            cid,
+            f"{name}: reads the project's own profile once per entry ({read})",
+            read == len(calls),
+        )
+        for call in calls:
+            body = text[text.index(f"= {call}(") :]
+            body = body[: body.index(")")]
+            check(
+                cid,
+                f"{name}: {call} receives the project's profile",
+                "security_profile=security_profile" in body,
+            )
+    for name, expected in (
+        ("github_repository_listing_routes.py", 1),
+        ("github_branch_ref_routes.py", 2),
+        ("github_source_snapshot_routes.py", 1),
+    ):
+        text = (crud / name).read_text(encoding="utf-8")
+        refused = [
+            m.start()
+            for m in re.finditer(
+                r"except GitHubDestinationRefusedError as exc:\n\s+#[^\n]*\n"
+                r"\s+raise HTTPException\(status_code=403, detail=exc\.code\)",
+                text,
+            )
+        ]
+        outage = [m.start() for m in re.finditer(r"except GitHubConnectionError as exc:", text)]
+        check(
+            cid,
+            f"{name}: every handler answers the refusal with 403 and its code before the outage "
+            f"mapping ({len(refused)} of {expected})",
+            len(refused) == expected
+            and len(outage) == expected
+            and all(r < o for r, o in zip(refused, outage, strict=True)),
+        )
+    for fn in (
+        token_mod.validate_github_repository_access,
+        listing.list_accessible_repositories,
+        branches.list_branches,
+        branches.resolve_ref_to_commit,
+        snapshot.fetch_commit_tree_sha,
+        snapshot.list_tree_recursive,
+        snapshot.capture_github_source_snapshot,
+        hf.resolve_huggingface_snapshot,
+        hf.resolve_and_verify_huggingface_artifact,
+    ):
+        default = inspect.signature(fn).parameters["security_profile"].default
+        check(cid, f"{fn.__name__}: no profile passed means none known (None)", default is None)
+    check(
+        cid,
+        "HuggingFaceResolutionInputs: no profile known by default, and no transport of its own",
+        digest.HuggingFaceResolutionInputs().security_profile is None
+        and digest.HuggingFaceResolutionInputs().fetch is None,
+    )
+
+
+# -- self-injected faults -----------------------------------------------------------------------
+
+HELPER = ROOT / "packages" / "security" / "acquisition_egress.py"
+TOKEN = (
+    ROOT
+    / "apps"
+    / "api"
+    / "app"
+    / "target_connectors"
+    / "github_app_token_read_only_secret_integration.py"
+)
+LISTING = (
+    ROOT / "apps" / "api" / "app" / "target_connectors" / "github_accessible_repository_listing.py"
+)
+BRANCHES = ROOT / "apps" / "api" / "app" / "target_connectors" / "github_branch_ref_resolver.py"
+SNAPSHOT = (
+    ROOT / "apps" / "api" / "app" / "target_connectors" / "github_source_snapshot_resolver.py"
+)
+HF = ROOT / "apps" / "api" / "app" / "artifacts" / "hugging_face_artifact_resolver.py"
+DIGEST = ROOT / "apps" / "api" / "app" / "artifacts" / "base_model_revision_digest_resolver.py"
+LISTING_CRUD = (
+    ROOT / "apps" / "api" / "app" / "target_connectors" / "github_repository_listing_crud.py"
+)
+BRANCH_ROUTES = ROOT / "apps" / "api" / "app" / "target_connectors" / "github_branch_ref_routes.py"
+WRAP = r"fetch = acquisition_fetch\(fetch, security_profile, {}\)"
+
+# (file, description, pattern, replacement)
+FAULTS: list[tuple[Path, str, str, str]] = [
+    (HELPER, "no profile treated as standard", r"else None\n    \)", 'else "standard"\n    )'),
+    (
+        HELPER,
+        "the boundary's floor ignored",
+        r"if _RANK\[floor\] > _RANK\[effective\]:",
+        "if False:",
+    ),
+    (HELPER, "any declared surface accepted", r"ACQUISITION_SURFACE, url\)", '"data", url)'),
+    (
+        HELPER,
+        "an undeclared host admitted under a strict profile",
+        r'if kind == "internal":',
+        "if True:",
+    ),
+    (
+        HELPER,
+        "a broken boundary treated as none",
+        r"boundary = None\n        security_profile = None",
+        "boundary = None",
+    ),
+    (HELPER, "redirects left on under a strict profile", r'!= "standard":', '== "never":'),
+    (
+        HELPER,
+        "the refusal not recorded",
+        r"    pb\._record_refusal\(ACQUISITION_SURFACE, refusal\)\n",
+        "",
+    ),
+    (
+        TOKEN,
+        "repository access validation unchecked",
+        WRAP.format("GitHubDestinationRefusedError"),
+        "pass",
+    ),
+    (
+        TOKEN,
+        "the GitHub refusal leaks the message slot",
+        r"super\(\).__init__\(ACQUISITION_REFUSAL_MESSAGE\)",
+        'super().__init__("refused: api.github.com")',
+    ),
+    (LISTING, "repository listing unchecked", WRAP.format("GitHubDestinationRefusedError"), "pass"),
+    (BRANCHES, "branch listing unchecked", WRAP.format("GitHubDestinationRefusedError"), "pass"),
+    (
+        BRANCHES,
+        "ref resolution unchecked (second)",
+        r"(?s)("
+        + WRAP.format("GitHubDestinationRefusedError")
+        + r".*?)"
+        + WRAP.format("GitHubDestinationRefusedError"),
+        r"\1pass",
+    ),
+    (SNAPSHOT, "commit tree unchecked", WRAP.format("GitHubDestinationRefusedError"), "pass"),
+    (
+        SNAPSHOT,
+        "capture drops the profile for its sub-calls",
+        r"(?s)(def capture_github_source_snapshot.*?)security_profile=security_profile,",
+        r"\1security_profile=None,",
+    ),
+    (
+        HF,
+        "Hugging Face snapshot unchecked",
+        WRAP.format("HuggingFaceDestinationRefusedError"),
+        "pass",
+    ),
+    (
+        HF,
+        "the artifact entry drops the profile",
+        r"(?s)(def resolve_and_verify_huggingface_artifact.*?)security_profile=security_profile,",
+        r"\1security_profile=\"standard\",",
+    ),
+    (
+        DIGEST,
+        "the digest resolver drops the profile",
+        r"security_profile=inputs\.security_profile,",
+        'security_profile="standard",',
+    ),
+    (LISTING_CRUD, "the listing CRUD passes no profile", r"security_profile=security_profile,", ""),
+    (
+        BRANCH_ROUTES,
+        "the branch route maps the refusal as an outage",
+        r"status_code=403, detail=exc\.code",
+        "status_code=502, detail=str(exc)",
+    ),
+]
+
+
+def run_faults() -> None:
+    originals = {path: path.read_text(encoding="utf-8") for path, *_ in FAULTS}
+    try:
+        for path, description, pattern, replacement in FAULTS:
+            mutated, count = re.subn(pattern, replacement, originals[path], count=1)
+            check("FTF-H027-P4C-C-FAULT", f"fault pattern matches once: {description}", count == 1)
+            if count != 1:
+                continue
+            path.write_text(mutated, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve())],
+                    env={**os.environ, "FTFH027P4CC_SUITE_FAULT": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            finally:
+                path.write_text(originals[path], encoding="utf-8")
+            check(
+                "FTF-H027-P4C-C-FAULT",
+                f"fault turns the suite RED: {description}",
+                proc.returncode != 0,
+            )
+            print(f"  fault -> {'RED' if proc.returncode else 'GREEN (!)'}: {description}")
+    finally:
+        for path, text in originals.items():
+            path.write_text(text, encoding="utf-8")
+    for path, text in originals.items():
+        check(
+            "FTF-H027-P4C-C-FAULT",
+            f"restored byte-identical: {path.name}",
+            path.read_text(encoding="utf-8") == text,
+        )
+
+
+def main() -> int:
+    os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+    pb._RUNTIME.clear()
+    socket.setdefaulttimeout(30)
+    test_resolvers()
+    test_helper()
+    test_wiring()
+    if (
+        os.environ.get("FTFH027P4CC_SUITE_FAULT") != "1"
+        and not FAILURES
+        and not UNDER_MUTATION_GATE
+    ):
+        run_faults()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H027-P4c-C: {len(FAILURES)} failure(s)")
+        return 1
+    print("FTF-H027-P4c-C: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

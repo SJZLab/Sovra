@@ -298,6 +298,7 @@ def test_first_page_reports_a_real_next_page() -> None:
         per_page=2,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A04",
@@ -327,6 +328,7 @@ def test_last_page_reports_no_further_page() -> None:
         per_page=2,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A04",
@@ -349,6 +351,7 @@ def test_resolve_ref_returns_the_real_current_tip_not_the_stale_list_time_sha() 
         ref="main",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A04",
@@ -372,6 +375,7 @@ def test_resolve_ref_percent_encodes_slashes_in_branch_names() -> None:
         ref="release/1.0",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A04",
@@ -391,6 +395,7 @@ def test_unknown_ref_is_blocked() -> None:
             ref="does-not-exist",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except resolver.GitHubRepositoryAccessDeniedError:
@@ -413,6 +418,7 @@ def test_ambiguous_ref_is_blocked() -> None:
             ref="ambiguous-ref",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except resolver.GitHubRepositoryAccessDeniedError:
@@ -434,6 +440,7 @@ def test_revoked_token_is_denied_for_both_operations() -> None:
             repository_identity=_REPO,
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         list_raised = False
     except resolver.GitHubCredentialRevokedError:
@@ -449,6 +456,7 @@ def test_revoked_token_is_denied_for_both_operations() -> None:
             ref="main",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         resolve_raised = False
     except resolver.GitHubCredentialRevokedError:
@@ -470,6 +478,7 @@ def test_rate_limit_is_distinguished_from_other_denials() -> None:
             ref="main",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except resolver.GitHubRateLimitExceededError:
@@ -492,6 +501,7 @@ def test_malformed_responses_are_rejected() -> None:
             ref="malformed-response",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         rejected = False
     except resolver.GitHubConnectionError:
@@ -513,6 +523,7 @@ def test_get_only_no_request_body() -> None:
         ref="main",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     last = REQUEST_LOG[-1]
     check(
@@ -530,7 +541,10 @@ def test_invalid_repository_identity_is_refused_before_any_request() -> None:
     for bad_identity in ("", "no-slash", "/leading-slash", "a/b/c", "../escape"):
         try:
             resolver.resolve_ref_to_commit(
-                token="valid-token", repository_identity=bad_identity, ref="main"
+                token="valid-token",
+                repository_identity=bad_identity,
+                ref="main",
+                security_profile="standard",
             )
             rejected = False
         except resolver.InvalidRepositoryIdentityError:
@@ -547,7 +561,10 @@ def test_invalid_ref_is_refused_before_any_request() -> None:
     for bad_ref in ("", "   ", "a" * 300, "has space", "a..b"):
         try:
             resolver.resolve_ref_to_commit(
-                token="valid-token", repository_identity=_REPO, ref=bad_ref
+                token="valid-token",
+                repository_identity=_REPO,
+                ref=bad_ref,
+                security_profile="standard",
             )
             rejected = False
         except resolver.InvalidRefError:
@@ -565,7 +582,7 @@ def test_invalid_pagination_is_refused_before_any_request() -> None:
             resolver.list_branches(
                 token="valid-token",
                 repository_identity=_REPO,
-                page=bad_page,  # type: ignore[arg-type]
+                page=bad_page,  # type: ignore[arg-type], security_profile="standard"
             )
             rejected = False
         except resolver.InvalidPaginationError:
@@ -584,6 +601,7 @@ def test_missing_token_is_refused_before_any_request() -> None:
                 token=bad_token,  # type: ignore[arg-type]
                 repository_identity=_REPO,
                 ref="main",
+                security_profile="standard",
             )
             rejected = False
         except resolver.GitHubCredentialRevokedError:
@@ -632,6 +650,7 @@ def test_fault_injection_terminal_status_guard_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             fabricated_success = True
         except resolver.GitHubConnectionError:
@@ -658,6 +677,7 @@ def test_fault_injection_terminal_status_guard_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
         except resolver.GitHubCredentialRevokedError:
             restored_raises = True
@@ -691,6 +711,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             still_succeeds = True
         except resolver.GitHubConnectionError:
@@ -718,6 +739,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             restored_succeeds = True
         except resolver.GitHubConnectionError:
