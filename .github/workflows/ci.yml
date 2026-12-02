@@ -735,7 +735,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0806.py
       - name: FTF-0808 negative-test proof (verified termination compensation -- write-ahead intent, CLEARED only on a verified terminate AND an absent provider read-back, bounded transient retry with capped back-off and deadline, unknown/unreadable outcomes RECONCILIATION_REQUIRED with an open pending charge and one alert, replay, cleanup-owner mismatch refused, over the real local_nvidia provider and the real BYOC result types)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808.py
-      - name: FTF-0808-P2 negative-test proof (durable reconciliation record -- migration 0052 pinned as the exact SQL alembic renders offline, the store and its fenced conditional update on real SQLite, the binding's generation fencing and scope digest, the closed reconciliation_alert event, the device-lease and byoc-kubernetes terminate-verified/reconcile CLI end to end with one alert per RECONCILIATION_REQUIRED; the PostgreSQL half is in the byoc-kubernetes-integration job)
+      - name: FTF-0808-P2 negative-test proof (durable reconciliation record -- migration 0054 pinned as the exact SQL alembic renders offline, the store and its fenced conditional update on real SQLite, the binding's generation fencing and scope digest, the closed reconciliation_alert event, the device-lease and byoc-kubernetes terminate-verified/reconcile CLI end to end with one alert per RECONCILIATION_REQUIRED; the PostgreSQL half is in the byoc-kubernetes-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808_p2.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_mutation_gate.py
@@ -1960,10 +1960,11 @@ jobs:
           echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
       - name: Prove the byoc_kubernetes job lease in the real lease table (Postgres)
         run: uv run python3 tests/integration/test_ftf_0804_p3c_job_leases.py
-      - name: Prove the FTF-0808-P2 reconciliation record, the 0055 lease scope and the verified-termination CLI (Postgres; simulated GPU inventory)
-        # Its own Postgres (roles are cluster-wide): the P3c proof above leaves BYOC leases that
-        # carry a 0055 scope digest, and 0055 refuses a downgrade while one exists, so this proof's
-        # down/up cycle starts on an empty cluster. Same pinned digest.
+      - name: Start a separate Postgres for the FTF-0808-P2 proof (FTF-0808-P2-F1; same pinned digest)
+        # Roles are cluster-wide, so a second database in the same container cannot migrate. The
+        # P3c proof above leaves BYOC leases that carry a 0055 scope digest, and 0055 refuses a
+        # downgrade while one exists, so the 0808-P2 down/up cycle (and everything after it in
+        # this job) runs on an empty cluster.
         run: |
           docker run -d --name ftf0808-postgres -p 5433:5432 \
             -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf0808p2 \
@@ -1973,8 +1974,9 @@ jobs:
             sleep 2
           done
           docker exec ftf0808-postgres pg_isready -U sovra_migrate -d sovra_ftf0808p2
-          SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5433/sovra_ftf0808p2 \
-            uv run python3 tests/integration/test_ftf_0808_p2_reconciliation.py
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5433/sovra_ftf0808p2" >> "$GITHUB_ENV"
+      - name: Prove the FTF-0808-P2 reconciliation record and the verified-termination CLI (Postgres; simulated GPU inventory)
+        run: uv run python3 tests/integration/test_ftf_0808_p2_reconciliation.py
       - name: Install kind
         run: |
           curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
