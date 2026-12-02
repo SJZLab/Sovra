@@ -3211,32 +3211,10 @@ jobs:
     # interpreter with the compiled clean environment; the parser step fails closed on real engine
     # behaviour. Parse-only on a CPU runner: serving on a GPU is owed on real hardware
     # (docs/certifications/gpu-owed.md).
-    # FTF-1003-P2: migration 0053 (serving_deployments) on real Postgres -- RLS forced, column-level
-    # UPDATE grants, the lifecycle trigger, the real approval gate, cross-tenant refusals -- and the
-    # real `python -m workers.deploy serving` entry end to end (stand-in engine to `ready`, stop,
-    # lease released), then the REAL pinned engine launched through the controller on this GPU-less
-    # runner, its real exit recorded `failed` (`engine_exited`).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' vllm-serving-adapter-integration ')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
-        env:
-          POSTGRES_USER: sovra_migrate
-          POSTGRES_PASSWORD: sovra_migrate_ci_only
-          POSTGRES_DB: sovra_ftf1003
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1003"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003
-      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -3250,7 +3228,19 @@ jobs:
         run: uv sync --project workers/deploy/vllm_engine --frozen
       - name: Prove the compiled serving configuration against the installed pinned release
         run: uv run --no-sync python3 tests/integration/test_ftf_1003_p1_vllm_engine.py
-      - name: Prove the serving record, the controller entry and the real engine exit on live Postgres
+      - name: Start Postgres for the serving record (FTF-1003-P2; same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1003-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1003 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003 && break
+            sleep 2
+          done
+          docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Prove the serving record, the controller entry and the real engine exit on live Postgres (FTF-1003-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_1003_p2_serving.py
 
   base-artifact-loading-integration:
