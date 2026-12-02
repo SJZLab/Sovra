@@ -4635,6 +4635,13 @@ def section_s() -> None:
         and d["admission_controls"]["findings"] == []
         and len(d["admission_controls"]["evidence_sha256"]) == 64,
     )
+    check(
+        "S1b",
+        "FTF-0804-F1: no storage declared -> validate states no workload identity requirement "
+        "and no metadata allowance (nothing implicit)",
+        "workload_identity_network" not in d["admission_controls"]
+        and "cloud_metadata_egress" not in d["admission_controls"],
+    )
     target, kubectl, pod, clock = c.calls[0]
     labels = pod["metadata"]["labels"]
     check(
