@@ -6357,6 +6357,68 @@ def section_x() -> None:
                 except lp2.LeaseStoreRefused as exc:
                     got = exc.code
                 check(tag, f"a store refusal becomes LeaseStoreRefused({code_})", got == code_)
+            for tag, fn in (
+                ("X8b", lambda: sql.get("not-a-uuid")),
+                ("X8c", lambda: sql.release("not-a-uuid")),
+            ):
+                try:
+                    fn()
+                    got = None
+                except lp2.LeaseStoreRefused as exc:
+                    got = exc.code
+                check(
+                    tag,
+                    "a lease record id that is not a UUID -> invalid_request",
+                    got == "invalid_request",
+                )
+            # Requalification of FTF-0803-P2's local mapping (`_row`, now via `_present`): the
+            # local binding still mirrors the stored row field for field, before and after release.
+            local = binding.SqlLeaseStore(lambda: w.session, t2.ORG1, request_id="req-xl")
+            gib = 1024**3
+            device = lp2.InventoryDevice(
+                3, "NVIDIA TEST-3", "GPU-x-0003", "535", 80 * gib, 79 * gib, (8, 0), True
+            )
+            lrow, _ = local.acquire("holder-xl", 10 * gib, (device,))
+            lstored = next(r for r in w.rows() if r["holder_ref"] == "holder-xl")
+            check(
+                "X8d",
+                "a local lease still maps field for field (0803-P2 requalified)",
+                (
+                    lrow.lease_id,
+                    lrow.holder_ref,
+                    lrow.state,
+                    lrow.device_index,
+                    lrow.device_uuid,
+                    lrow.device_name,
+                    lrow.device_memory_total_bytes,
+                    lrow.min_vram_bytes,
+                    lrow.fencing_epoch,
+                    lrow.released_at,
+                )
+                == (
+                    str(uuid.UUID(lstored["id"])),
+                    "holder-xl",
+                    "active",
+                    3,
+                    "GPU-x-0003",
+                    "NVIDIA TEST-3",
+                    80 * gib,
+                    10 * gib,
+                    lstored["fencing_epoch"],
+                    None,
+                )
+                and isinstance(lrow.acquired_at, str)
+                and datetime.fromisoformat(lrow.acquired_at).year >= 2026,
+            )
+            lrel, _ = local.release(uuid.UUID(lrow.lease_id))
+            check(
+                "X8e",
+                "a released local lease maps its release time",
+                lrel.state == "released"
+                and isinstance(lrel.released_at, str)
+                and datetime.fromisoformat(lrel.released_at)
+                >= datetime.fromisoformat(lrow.acquired_at),
+            )
             try:
                 binding.SqlJobLeaseStore.from_environment({}, t2.ORG1, request_id="r")
                 refused = False
