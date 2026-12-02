@@ -74,7 +74,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -346,7 +346,7 @@ def budget_policy_body() -> dict[str, Any]:
         created_at=now,
         updated_at=now,
     )
-    body: dict[str, Any] = budget_policy_routes._serialize(row)
+    body: dict[str, Any] = budget_policy_routes._serialize(cast(Any, row))
     return body
 
 
