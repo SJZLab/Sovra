@@ -949,7 +949,48 @@ def cli_suite(factory: Any) -> None:
                     rc == cli.EXIT_USAGE
                     and answer == {"status": "USAGE_ERROR", "detail": f"{name.lower()}_not_set"},
                 )
+        import tempfile
+
+        def start(config: object, key: str, extra: dict | None = None) -> tuple[int, dict]:
+            path = Path(tempfile.mkdtemp()) / "serving.json"
+            path.write_text(json.dumps(config))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(
+                    [
+                        "serving",
+                        "start",
+                        *scope,
+                        "--model-version-id",
+                        str(p2.VERSION),
+                        "--deployment-key",
+                        key,
+                        "--config",
+                        str(path),
+                    ],
+                    {**env, **(extra or {})},
+                    store=p2.MemoryStore(factory),
+                )
+            return rc, json.loads(out.getvalue().splitlines()[-1])
+
+        for index, config in enumerate(([p2.SERVING], 5, "serving", None)):
+            rc, answer = start(config, f"cli-not-object-{index}")
+            check(
+                f"cli byoc start: a config file holding {type(config).__name__} (not a JSON object) -> usage ({rc} {answer})",
+                rc == cli.EXIT_USAGE
+                and answer == {"status": "USAGE_ERROR", "detail": "ValueError"},
+            )
         check("cli byoc: nothing reached the cluster", not k.jobs and not k.objects)
+        # a JSON-object config reaches the controller: a typed controller answer (here the real
+        # admission check against this scripted cluster blocks), never a usage error
+        rc, answer = start(dict(p2.SERVING), "cli-object", {"SOVRA_SERVING_BYOC_GPU_COUNT": "0"})
+        check(
+            f"cli byoc start: a JSON-object config reaches the controller -> its typed answer ({rc} {answer.get('status')} {answer.get('code')})",
+            rc == cli.EXIT_BLOCKED
+            and (answer.get("status"), answer.get("code")) == ("BLOCKED", "admission_blocked")
+            and not k.jobs
+            and not k.objects,
+        )
     finally:
         training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved
 

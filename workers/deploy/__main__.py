@@ -186,7 +186,7 @@ def _byoc(
     from workers.training import __main__ as training
     from workers.training.byoc_kubernetes_provider import AdmissionPolicy
 
-    if args.command not in ("start", "status", "stop"):
+    if frozenset(("start", "status", "stop")).isdisjoint((args.command,)):
         _print({"status": "USAGE_ERROR", "detail": "command_not_offered_for_provider"})
         return EXIT_USAGE
     settings = ByocServingSettings.from_environment(environ)
@@ -240,10 +240,9 @@ def _byoc(
             deployment_key=args.deployment_key,
             serving=loaded,
         )
-    elif args.command == "status":
-        result = controller.status(project_id, _uuid(args.deployment_id))
     else:
-        result = controller.stop(project_id, _uuid(args.deployment_id))
+        action = {"status": controller.status, "stop": controller.stop}[args.command]
+        result = action(project_id, _uuid(args.deployment_id))
     _print(result.to_dict())
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
