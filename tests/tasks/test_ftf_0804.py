@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,operator,dict-item,list-item"
+# mypy: disable-error-code="func-returns-value,arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,operator,dict-item,list-item"
 # ruff: noqa: E501
 """FTF-0804-P1 negative-test proof (no cluster): `workers/training/byoc_kubernetes_provider.py`
 and its wired caller (`python -m workers.training byoc-kubernetes submit|status|logs|cancel`).
