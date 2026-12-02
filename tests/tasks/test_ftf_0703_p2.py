@@ -27,7 +27,7 @@ W  worker [P2-W]: `run_preflight_calibration` stops at a refused experiment, a m
    BLOCKED machine, an artifact that fails verification and a failed measurement, recording nothing;
    records exactly the measurement otherwise; removes the verified files in every case. The
    `preflight-calibration` entry: usage errors, exit 0 / 3, the wiring.
-C  contract [P2-C]: estimates with calibrations validate against `TrainingEstimate`; migration 0052
+C  contract [P2-C]: estimates with calibrations validate against `TrainingEstimate`; migration 0053
    (offline): revision chain, ENABLE + FORCE RLS, tenant policy, SELECT + INSERT grant, guard, immutability.
 F  fault-injected copies of the measurement and estimate modules, each turning this suite RED.
 
@@ -77,7 +77,7 @@ FAILURES: list[str] = []
 CHECKS = [0]
 MODULE_PC = ROOT / "workers" / "training" / "preflight_calibration.py"
 MODULE_EST = ROOT / "apps" / "api" / "app" / "training" / "training_estimate.py"
-MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0052_preflight_calibrations.py"
+MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0053_preflight_calibrations.py"
 NOW = t806.NOW
 A100 = t702.profile(81920)
 GPU = A100.gpus[0]
@@ -1431,7 +1431,7 @@ class OpRecorder:
 def migration_calls(fn: str) -> list[tuple[str, Any]]:
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("mig0052", MIGRATION)
+    spec = importlib.util.spec_from_file_location("mig0053", MIGRATION)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     recorder = OpRecorder()
@@ -1507,9 +1507,9 @@ def part_c() -> None:
     src = MIGRATION.read_text(encoding="utf-8")
     check(
         "C2",
-        "revision 0052 on 0049 (control-plane number; the chain is re-pointed when 0050/0051 land)",
-        'revision = "0052_preflight_calibrations"' in src
-        and 'down_revision = "0049_evaluation_case_artifacts"' in src,
+        "revision 0053 on 0052_compute_reconciliations (control-plane number)",
+        'revision = "0053_preflight_calibrations"' in src
+        and 'down_revision = "0052_compute_reconciliations"' in src,
     )
     for stmt in (
         "ALTER TABLE training_preflight_calibrations ENABLE ROW LEVEL SECURITY",

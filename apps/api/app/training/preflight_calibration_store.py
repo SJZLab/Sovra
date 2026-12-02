@@ -1,4 +1,4 @@
-"""Recorded preflight calibrations (FTF-0703-P2; migration 0052).
+"""Recorded preflight calibrations (FTF-0703-P2; migration 0053).
 
 The training worker measures a real preflight on one GPU for one stored experiment version
 (`workers/training/preflight_calibration.py`) and records it here, through the same tenant-scoped

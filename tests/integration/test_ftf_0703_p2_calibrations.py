@@ -4,8 +4,8 @@
 """FTF-0703-P2 real proof: recorded preflight calibrations on a live PostgreSQL 16, through the REAL
 `create_app()` and the live auth path, as the restricted `sovra_app` role.
 
-Migration 0052 runs (upgrade head, downgrade to 0049_evaluation_case_artifacts by name, upgrade
-head; exactly one head with 0052 on its chain). Then:
+Migration 0053 runs (upgrade head, downgrade to 0052_compute_reconciliations by name, upgrade
+head; exactly one head with 0053 on its chain). Then:
 
 - catalog: ENABLE + FORCE row-level security, one non-allow-all `tenant_isolation` policy, SELECT +
   INSERT only for `sovra_app`, the insert guard and the immutability trigger;
@@ -572,7 +572,7 @@ def main() -> None:
     owner = create_engine(migration_url)
     for args in (
         ["upgrade", "head"],
-        ["downgrade", "0049_evaluation_case_artifacts"],
+        ["downgrade", "0052_compute_reconciliations"],
         ["upgrade", "head"],
     ):
         result = split_proof._alembic(args, migration_url)
@@ -585,15 +585,15 @@ def main() -> None:
                 {"t": TABLE},
             ).scalar()
         check(
-            f"after alembic {' '.join(args)}: the 0052 table {'absent' if args[0] == 'downgrade' else 'present'}",
+            f"after alembic {' '.join(args)}: the 0053 table {'absent' if args[0] == 'downgrade' else 'present'}",
             present == (0 if args[0] == "downgrade" else 1),
         )
     owner.dispose()
     heads = split_proof._alembic(["heads"], migration_url).stdout
     history = split_proof._alembic(["history"], migration_url).stdout
     check(
-        f"exactly one Alembic head, with 0052 on its chain ({heads!r})",
-        heads.count("(head)") == 1 and "-> 0052_preflight_calibrations" in history,
+        f"exactly one Alembic head, with 0053 on its chain ({heads!r})",
+        heads.count("(head)") == 1 and "-> 0053_preflight_calibrations" in history,
     )
 
     env = split_proof.Env()

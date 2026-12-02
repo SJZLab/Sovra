@@ -14,8 +14,8 @@ An insert guard refuses a row whose experiment is not the caller's, is in anothe
 trigger refuses UPDATE and DELETE for every role, so a measurement is immutable. ENABLE + FORCE
 row-level security with the `tenant_isolation` policy every prior migration uses (Section 65.1).
 
-Revision ID: 0052_preflight_calibrations
-Revises: 0049_evaluation_case_artifacts
+Revision ID: 0053_preflight_calibrations
+Revises: 0052_compute_reconciliations
 Create Date: 2026-12-02
 """
 
@@ -26,8 +26,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0052_preflight_calibrations"
-down_revision = "0049_evaluation_case_artifacts"
+revision = "0053_preflight_calibrations"
+down_revision = "0052_compute_reconciliations"
 branch_labels = None
 depends_on = None
 

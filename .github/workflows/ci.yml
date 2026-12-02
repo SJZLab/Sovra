@@ -709,7 +709,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702_p2.py
       - name: FTF-0703 negative-test proof (training estimate API -- per recorded device FTF-0806's estimate_compute priced by the dated FTF-1301 rate with its id, effective date and verified flag, uncertainty named part by part, the Section 70.3 worst-case reservation; no hardware profile / BLOCKED profile (BLOCKED_EXTERNAL without an NVIDIA GPU) / missing, expired or zero rate / unknown VRAM / negative or short budget / unverified rate / unknown stop-lag headroom each block the paid start; inputs digest without time, changed inputs and changed AUTO inputs visible; the store reader, the route (roles, strict body, identical 404s), the 07 contract, main.py wiring, fault-injected module copies RED; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0703.py
-      - name: FTF-0703-P2 negative-test proof (measured preflight calibration -- the strict preflight report parser and every typed refusal, the probe request from the resolved config, BLOCKED_EXTERNAL from a recorded BLOCKED machine, the REAL probe script refusing on this GPU-less runner, the calibration store's refusals and content-free audit, the estimate using only the very device's measurement (stale on a driver or model change), the worker flow recording nothing on any refusal and removing the verified files, the preflight-calibration entry, migration 0052 text, fault-injected copies RED; simulated GPU per CLAUDE.md "GPU evidence until release"; no DB or network required)
+      - name: FTF-0703-P2 negative-test proof (measured preflight calibration -- the strict preflight report parser and every typed refusal, the probe request from the resolved config, BLOCKED_EXTERNAL from a recorded BLOCKED machine, the REAL probe script refusing on this GPU-less runner, the calibration store's refusals and content-free audit, the estimate using only the very device's measurement (stale on a driver or model change), the worker flow recording nothing on any refusal and removing the verified files, the preflight-calibration entry, migration 0053 text, fault-injected copies RED; simulated GPU per CLAUDE.md "GPU evidence until release"; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0703_p2.py
       - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0705.py
@@ -4936,8 +4936,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0701_routes.py
 
   training-preflight-calibration-integration:
-    # FTF-0703-P2: migration 0052 (training_preflight_calibrations) on real Postgres -- upgrade,
-    # downgrade to 0049 by name, upgrade, one head; RLS forced, SELECT + INSERT only, the guard and
+    # FTF-0703-P2: migration 0053 (training_preflight_calibrations) on real Postgres -- upgrade,
+    # downgrade to 0052 by name, upgrade, one head; RLS forced, SELECT + INSERT only, the guard and
     # immutability; the REAL preflight-calibration entry BLOCKED_EXTERNAL on this GPU-less runner;
     # the worker flow on a SIMULATED GPU (scripted FTF-0705 profile and preflight report, real
     # artifact verification and recording); the live estimate route measured / stale; isolation --

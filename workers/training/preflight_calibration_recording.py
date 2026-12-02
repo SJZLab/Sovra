@@ -11,7 +11,7 @@ order, and nothing is recorded unless every step passed:
 4. verify the approved base artifact into a private work directory (FTF-0706 `verify_base_artifact`:
    every digest, listing, file and header);
 5. run the real preflight probe on that device and parse its report strictly;
-6. record the measurement for the experiment (migration 0052), with this worker's identity.
+6. record the measurement for the experiment (migration 0053), with this worker's identity.
 
 The verified files are removed afterwards whatever happens. Importing this module needs `apps/api`
 on `sys.path`; `workers.training.__main__` adds it for this command only.

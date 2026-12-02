@@ -2276,7 +2276,7 @@
           "format": "date-time"
         }
       },
-      "description": "FTF-0703-P2: one recorded preflight measurement (migration 0052) of the experiment at its config_sha256, newest per device."
+      "description": "FTF-0703-P2: one recorded preflight measurement (migration 0053) of the experiment at its config_sha256, newest per device."
     }
   }
 }
