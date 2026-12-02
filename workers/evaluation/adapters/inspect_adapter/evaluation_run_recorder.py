@@ -27,13 +27,15 @@ The pattern -- a worker module calling a tenant-scoped `apps/api` store with a `
 caller's `TenantContext` -- is the one `case_adapter.load_locked_development_suite` already uses to
 read the suite and its cases.
 
-UNWIRED: no evaluation job runner exists yet; FTF-0614 owns calling this from the evaluation job.
+Wired (FTF-0614-P2): `workers.evaluation.job_runner.run_development_suite` calls this from the
+evaluation worker entry `python -m workers.evaluation run-development-suite`, with the case artifact
+references it wrote and the configured artifact bucket.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import fields
 
@@ -41,6 +43,7 @@ from sqlalchemy.orm import Session
 
 from app.db.tenant_context import TenantContext
 from app.evaluation.evaluation_run_store import (
+    ArtifactReference,
     CaseResultInput,
     EvaluationRunActor,
     EvaluationRunInput,
@@ -94,7 +97,9 @@ def run_input(
     purpose: str,
     model_version_id: uuid.UUID | None,
     baseline_catalog_entry_id: uuid.UUID | None,
+    case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
 ) -> EvaluationRunInput:
+    artifacts = case_artifacts or {}
     return EvaluationRunInput(
         project_id=project_id,
         suite_id=uuid.UUID(normalized.suite_id),
@@ -106,7 +111,11 @@ def run_input(
         blocking_codes=normalized.blocking_codes,
         compatibility_tuple=compatibility_tuple(result),
         cases=tuple(
-            CaseResultInput(case_id=uuid.UUID(case.case_id), category=case.category)
+            CaseResultInput(
+                case_id=uuid.UUID(case.case_id),
+                category=case.category,
+                **dict(artifacts.get(case.case_id, {})),
+            )
             for case in normalized.cases
         ),
     )
@@ -125,6 +134,8 @@ def record_bridge_run(
     baseline_catalog_entry_id: uuid.UUID | None = None,
     approved_judge_routes: Iterable[str] = (),
     recorder: Recorder = record_evaluation_run,
+    case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
+    artifact_bucket: str | None = None,
 ) -> RecordedRun:
     """Normalizes one P3 run (P4 refusals propagate as `ResultReaderError`; a connection open
     while it runs, as `BridgeError` `outbound_call_blocked`), then opens the session through
@@ -140,6 +151,9 @@ def record_bridge_run(
         purpose=purpose,
         model_version_id=model_version_id,
         baseline_catalog_entry_id=baseline_catalog_entry_id,
+        case_artifacts=case_artifacts,
     )
+    # FTF-0614-P2: case artifact references are recorded only against the configured bucket
+    extra = {"artifact_bucket": artifact_bucket} if case_artifacts else {}
     with open_session() as session:
-        return recorder(session, context, record, actor=actor)
+        return recorder(session, context, record, actor=actor, **extra)

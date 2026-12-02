@@ -567,7 +567,7 @@ def main() -> None:
 
     def record(data: store.EvaluationRunInput, ctx: TenantContext = ctx1) -> Any:
         with tenant_scoped_session_for(factory, ctx) as s:
-            return store.record_evaluation_run(s, ctx, data, actor=WORKER)
+            return store.record_evaluation_run(s, ctx, data, actor=WORKER, artifact_bucket=bucket)
 
     def count() -> int:
         return int(rows("SELECT count(*) AS n FROM evaluation_case_results")[0]["n"])
