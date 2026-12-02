@@ -1371,7 +1371,7 @@ def section_f() -> None:
         w.leases.rows[mine.lease_record_id].state == "released",
     )
     # 6. The two-pass rule removed: a lease absent once is released (G1 red).
-    m = _mutant("if not old or lease_id not in previously_absent:", "if not old:")
+    m = _mutant("if not old or previously_absent.isdisjoint((lease_id,)):", "if not old:")
     w = world()
     mine = job(w)
     gone(w, mine)
@@ -2200,6 +2200,113 @@ def section_j(sweeper=None) -> list[bool]:
     return outcomes
 
 
+# --- K: mutation-gate pins (exact bounds, container types, malformed inputs) ------------------------
+
+
+def section_k() -> None:
+    valid = types.SimpleNamespace(
+        lease_record_id="r", resource_id="x", state="active", scope_digest="1" * 64, acquired_at=OLD
+    )
+    for value, why in (((valid,), "a tuple"), ([object()], "a list holding a malformed row")):
+        w = world()
+        w.leases.list_active = lambda value=value: value
+        result = sweep(w)
+        check(
+            "K1",
+            f"active leases given as {why}: BLOCKED lease_store_unavailable",
+            (result.status, result.code) == ("BLOCKED", "lease_store_unavailable"),
+        )
+    w = world()
+    w.leases.list_active = lambda: [valid] * (sw.MAX_ACTIVE_LEASES + 1)
+    check("K2", "one active lease over the bound: BLOCKED", sweep(w).status == "BLOCKED")
+    w = world()
+
+    async def malformed_records(provider):
+        return [object()]
+
+    w.store.list_open = malformed_records
+    result = sweep(w)
+    check(
+        "K3",
+        "a malformed open record: BLOCKED reconciliation_store_unavailable",
+        (result.status, result.code) == ("BLOCKED", "reconciliation_store_unavailable"),
+    )
+    w = cluster_world()
+    w.leases.list_active = lambda: (valid,)
+    result = clusters(w)
+    check(
+        "K4",
+        "at the cluster level, active leases given as a tuple alert lease_store_unavailable",
+        "lease_store_unavailable" in result.alerts,
+    )
+
+    class Fixed:
+        def __init__(self, found) -> None:
+            self.found = found
+
+        def discover(self):
+            return self.found
+
+        def provider_for(self, binding, leases):
+            raise AssertionError("no scope may be visited")
+
+    good = {
+        "kube_system_uid": "ks-uid",
+        "bindings": (),
+        "invalid_namespaces": 0,
+        "unbound_job_namespaces": 0,
+        "conflicting_jobs": 0,
+    }
+    for change, why in (
+        ({"kube_system_uid": ""}, "an empty kube-system uid"),
+        ({"kube_system_uid": 5}, "a non-string uid"),
+        ({"bindings": []}, "bindings that are not a tuple"),
+        ({"invalid_namespaces": -1}, "a negative count"),
+        ({"conflicting_jobs": True}, "a boolean count"),
+        ({"unbound_job_namespaces": "1"}, "a string count"),
+    ):
+        w = cluster_world()
+        result = clusters(w, Fixed(types.SimpleNamespace(**{**good, **change})))
+        check(
+            "K5",
+            f"a discovery with {why} is BLOCKED (inventory_unreadable), no scope visited",
+            result.blocked_clusters == 1 and result.alerts == ("inventory_unreadable",),
+        )
+    w = cluster_world()
+    result = clusters(w, Fixed(types.SimpleNamespace(**good)))
+    check("K5b", "a well-formed empty discovery is read", result.blocked_clusters == 0)
+    # One lease store per organization even with several of its namespaces.
+    w = cluster_world()
+    w.k.extra_namespaces = [namespace("second", org=t4.ORG, project=t4.OTHER_PROJ)]
+    asked = []
+    result = clusters(w, leases_for=lambda org: asked.append(org) or w.leases)
+    check(
+        "K6",
+        "two namespaces of one organization: two scopes, ONE lease store",
+        len(result.scopes) == 2 and asked == [t4.ORG],
+    )
+    # The cluster-wide Job bound, exactly.
+    for size, blocked in (
+        (bk.MAX_SWEEP_CLUSTER_JOBS, False),
+        (bk.MAX_SWEEP_CLUSTER_JOBS + 1, True),
+    ):
+        k = ClusterK8s()
+        stub = {
+            "metadata": {
+                "name": "j",
+                "namespace": t4.NS,
+                "labels": {bk.ORGANIZATION_LABEL: t4.ORG, bk.PROJECT_LABEL: t4.PROJ},
+            }
+        }
+        k.fail["all-jobs"] = t4.R(0, json.dumps({"items": [stub] * size}), "")
+        got = bk.discover_sweep_scopes(k)
+        check(
+            "K7",
+            f"{size} Factory Jobs cluster-wide: {'BLOCKED' if blocked else 'read'}",
+            (getattr(got, "code", None) == "job_state_unknown") is blocked,
+        )
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -2212,6 +2319,7 @@ def main() -> None:
         section_h,
         section_i,
         section_j,
+        section_k,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

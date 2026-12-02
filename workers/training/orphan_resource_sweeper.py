@@ -139,8 +139,8 @@ _ALERTING_CLASSES: Final[Mapping[str, str]] = {
 }
 # Section 70.3 provision race: a lease younger than this with no Job is never touched.
 LEASE_GRACE_SECONDS: Final = 600.0
-# A guarded terminate attempt whose cleanup authority no longer holds (never transient).
-AUTHORITY_LOST: Final = "cleanup_authority_lost"
+# Marks an organization whose lease store has not been built yet in this pass.
+_UNSET: Final = object()
 MAX_ACTIVE_LEASES: Final = 500
 MAX_OPEN_RECORDS: Final = 500
 
@@ -218,13 +218,13 @@ class SweepResult:
     def needs_attention(self) -> bool:
         """Anything an operator must look at: a BLOCKED pass, an alert, an unresolved orphan."""
         return (
-            self.status == BLOCKED
+            (self.status,) == (BLOCKED,)
             or bool(self.alerts)
-            or any(f.classification == "orphan_unresolved" for f in self.findings)
+            or any((f.classification,) == ("orphan_unresolved",) for f in self.findings)
         )
 
     def counts(self) -> dict[str, int]:
-        return {c: sum(f.classification == c for f in self.findings) for c in CLASSES}
+        return {c: sum((f.classification,) == (c,) for f in self.findings) for c in CLASSES}
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -363,7 +363,6 @@ async def sweep_once(
     findings: list[SweepFinding] = []
     # Every lease id a listed Job carries, signed or not: such a lease is never "without its Job".
     present = {job.lease_id for job in jobs if job.lease_id is not None}
-    unverified: set[str] = set()
     for job in jobs:
         if not job.signed or job.lease_id is None or job.lease_record_id is None:
             findings.append(SweepFinding(job.lease_id, "unowned"))
@@ -372,13 +371,12 @@ async def sweep_once(
         authority = await asyncio.to_thread(
             _cleanup_authority, leases, job.lease_id, job.lease_record_id, live
         )
-        if authority == "unknown":
+        if (authority,) == ("unknown",):
             return await blocked("lease_store_unavailable", tuple(findings))
-        if authority in _ALERTING_CLASSES:
-            await alert(_ALERTING_CLASSES[authority], job.lease_id)
-        if authority == "scope_unverified":
-            unverified.add(job.lease_id)
-        if authority != "orphan":
+        alerting = _ALERTING_CLASSES.get(authority)
+        if alerting is not None:
+            await alert(alerting, job.lease_id)
+        if (authority,) != ("orphan",):
             findings.append(SweepFinding(job.lease_id, authority))
             continue
         guard = _AuthorityGuard(port, leases, job.lease_record_id, live)
@@ -402,12 +400,11 @@ async def sweep_once(
             return await blocked("lease_store_unavailable", tuple(findings))
         _record_id, resource, _state, digest = fields
         lease_id = str(resource)
-        if lease_id in present:
-            continue
+        if present.issuperset((lease_id,)):
+            continue  # its Job is listed: judged above
         if digest is None:
-            if lease_id not in unverified:
-                await alert("lease_scope_unverified", lease_id)
-                findings.append(SweepFinding(lease_id, "scope_unverified"))
+            await alert("lease_scope_unverified", lease_id)
+            findings.append(SweepFinding(lease_id, "scope_unverified"))
             continue
         if (digest,) != (live,):
             continue  # another cluster's or namespace's lease: that scope's pass judges it
@@ -417,7 +414,7 @@ async def sweep_once(
             and acquired.tzinfo is not None
             and (reference - acquired).total_seconds() >= LEASE_GRACE_SECONDS
         )
-        if not old or lease_id not in previously_absent:
+        if not old or previously_absent.isdisjoint((lease_id,)):
             absent_now.add(lease_id)
             findings.append(SweepFinding(lease_id, "lease_without_resource"))
             continue
@@ -429,10 +426,8 @@ async def sweep_once(
     # an earlier RECONCILIATION_REQUIRED) whose Job is no longer listed: worked to the end here.
     handled = {f.lease_id for f in findings}
     try:
-        lister = getattr(store, "list_open", None)
-        if lister is None:
-            raise TypeError("the reconciliation store cannot list its open records")
-        open_records = await lister(PROVIDER)
+        # FTF-0808's port has no listing; a store without one cannot be swept (AttributeError).
+        open_records = await getattr(store, "list_open")(PROVIDER)  # noqa: B009
     except Exception:  # noqa: BLE001
         return await blocked("reconciliation_store_unavailable", tuple(findings))
     if not isinstance(open_records, list) or len(open_records) > MAX_OPEN_RECORDS:
@@ -446,7 +441,7 @@ async def sweep_once(
             PROVIDER,
         ):
             continue
-        if record.lease_id in present or record.lease_id in handled:
+        if not ({record.lease_id} - present - handled):
             continue
         findings.append(
             await terminate(record.job_id, record.lease_id, "orphan_cleared", _NoDeleteGuard(port))
@@ -510,7 +505,7 @@ async def _terminate(
         return SweepFinding(lease_id, "orphan_unresolved", result.code)
     code = (
         "reconciliation_store_unavailable"
-        if result.code == "reconciliation_store_unavailable"
+        if (result.code,) == ("reconciliation_store_unavailable",)
         else "orphan_termination_refused"
     )
     await alert(code, lease_id)
@@ -522,7 +517,7 @@ class _AuthorityGuard:
     right before EVERY terminate attempt (terminate_and_verify retries with back-off): the Job's
     newest lease must still be the released record the signature names, in this scope. A holder
     that re-adopted the Job in between (a newer, active lease) keeps it: the attempt is refused
-    (`cleanup_authority_lost`, not transient) and nothing is deleted."""
+    (a non-transient refusal) and nothing is deleted."""
 
     def __init__(
         self, port: vt.ProviderPort, leases: SweepLeases, record_id: str, live: str
@@ -533,8 +528,9 @@ class _AuthorityGuard:
         authority = await asyncio.to_thread(
             _cleanup_authority, self._leases, lease_id, self._record_id, self._live
         )
-        if authority != "orphan":
-            return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED, code=AUTHORITY_LOST)
+        if (authority,) != ("orphan",):
+            # Refused, not transient: verified termination stops and records it unresolved.
+            return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED)
         return await self._port.terminate(lease_id)
 
     async def inventory(self, lease_id: str) -> vt.Inventory:
@@ -546,7 +542,7 @@ class _NoDeleteGuard:
     left without its Job, an unfinished record): it never deletes. A terminate attempt answers
     "not found" when the cluster shows no such Job (verified termination then believes it only
     with an absent read-back: the provider releases the lease only in its own scope with nothing
-    of the Job left), and refuses (`cleanup_authority_lost`) when a Job appeared meanwhile."""
+    of the Job left), and refuses (non-transient) when a Job appeared meanwhile."""
 
     def __init__(self, port: vt.ProviderPort) -> None:
         self._port = port
@@ -554,7 +550,7 @@ class _NoDeleteGuard:
     async def terminate(self, lease_id: str) -> vt.TerminationOutcome:
         reading = await self._port.inventory(lease_id)
         if reading.kind is vt.InventoryKind.PRESENT:
-            return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED, code=AUTHORITY_LOST)
+            return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED)
         return vt.TerminationOutcome(kind=vt.OutcomeKind.REFUSED, code="job_not_found")
 
     async def inventory(self, lease_id: str) -> vt.Inventory:
@@ -585,7 +581,7 @@ def _cleanup_authority(leases: SweepLeases, lease_id: str, record_id: str, live:
     try:
         signed_row = leases.get(uuid.UUID(record_id))
     except LeaseStoreRefused as refused:
-        if refused.code in _LEASE_NOT_FOUND:
+        if _LEASE_NOT_FOUND.issuperset((refused.code,)):
             return "lease_record_missing"
         return "unknown"
     except ValueError:
@@ -754,7 +750,7 @@ async def sweep_clusters(
             digest = found.scope_digest(binding)  # type: ignore[union-attr]
             org = binding.organization_id
             live_scopes.add((org, digest))
-            if org not in stores:
+            if stores.get(org, _UNSET) is _UNSET:
                 try:
                     stores[org] = leases_for(org)
                 except Exception:  # noqa: BLE001 -- sweep_once alerts lease_store_unavailable

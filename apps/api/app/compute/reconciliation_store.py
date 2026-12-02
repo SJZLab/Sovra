@@ -192,18 +192,16 @@ def list_open_records(
     """FTF-0809: this organization's records of one provider and scope that are not CLEARED
     (TERMINATING or RECONCILIATION_REQUIRED), oldest first, at most `MAX_LISTED_RECORDS` + 1 (the
     caller refuses a cut list). Read-only, under the same row-level security."""
-    if provider not in PROVIDERS or not isinstance(scope_digest, str):
+    if PROVIDERS.count(provider) != 1 or not isinstance(scope_digest, str):
         raise ReconciliationRecordError("invalid_request")
     if _DIGEST.fullmatch(scope_digest) is None:
         raise ReconciliationRecordError("invalid_request")
     statement = (
         select(ComputeReconciliationRecord)
-        .filter(
-            ComputeReconciliationRecord.organization_id == context.organization_id,
-            ComputeReconciliationRecord.provider == provider,
-            ComputeReconciliationRecord.scope_digest == scope_digest,
-            ComputeReconciliationRecord.state != "CLEARED",
+        .filter_by(
+            organization_id=context.organization_id, provider=provider, scope_digest=scope_digest
         )
+        .filter(ComputeReconciliationRecord.state != "CLEARED")
         .order_by(ComputeReconciliationRecord.created_at)
         .limit(MAX_LISTED_RECORDS + 1)
     )

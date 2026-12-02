@@ -1224,7 +1224,6 @@ class _SweepCluster:
             organization_id=cast(SweepBinding, binding).organization_id,
             project_id=cast(SweepBinding, binding).project_id,
             namespace=cast(SweepBinding, binding).namespace,
-            controls=BYOC_CONTROLS,
             events=_event_to_stderr,
             job_leases=cast("JobLeaseStore | None", leases),
             identity_key=self._identity_key,
@@ -1236,7 +1235,8 @@ def _sweep_contexts(args: argparse.Namespace, environ: Mapping[str, str]) -> tup
     (comma-separated). None configured is not an error here: the pass is BLOCKED with an alert."""
     given = list(args.context or [])
     if not given:
-        given = [c.strip() for c in environ.get(SWEEP_CONTEXTS_ENV, "").split(",") if c.strip()]
+        parts = [part.strip() for part in environ.get(SWEEP_CONTEXTS_ENV, "").split(",")]
+        given = [part for part in parts if part]
     for context in given:
         if _KUBE_CONTEXT.fullmatch(context) is None:
             raise ValueError("a kube context name is malformed")
