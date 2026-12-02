@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy | C-GPU-01, C-PROV-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, job object storage | C-GPU-01, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -103,6 +103,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
+| C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | library-only | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
 | C-REV-02 Review queue and response integrity | certified | library-only | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
 | C-REV-03 Immutable review export | not-built | none | (FTF-R006-P3, FTF-0520) |
@@ -516,6 +517,24 @@ controls:
     entry: [workers/training/__main__.py]
     proof: On kind with Calico, admission turns red naming the control when the NetworkPolicy, Pod Security level, cluster-admin binding, ResourceQuota or token automount is wrong; on kindnet it is BLOCKED.
     limits: Local kind cluster only; see R03 and R06.
+  - id: C-STO-01
+    title: Job object storage identity and private endpoint
+    areas: [private_data_path, secret_handling]
+    status: provisional
+    tasks: [FTF-0804]
+    implementation:
+      - workers/training/provisioning_security_policies.py::storage_pod_parts
+      - workers/training/provisioning_security_policies.py::ObjectStorage
+      - workers/training/provisioning_security_policies.py::admit_provisioning
+      - workers/training/byoc_kubernetes_provider.py::storage_location
+    tests:
+      - tests/tasks/test_ftf_0804_p4.py
+      - tests/tasks/test_ftf_0805.py
+      - tests/integration/test_ftf_0804_byoc_kubernetes.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A job declares workload_identity (the ServiceAccount carries exactly the declared cloud binding; one audience-bound projected token, at most an hour; automount stays off) or secret_reference (credentials only by secretKeyRef); a closed per-cloud table is all a webhook may inject; the endpoint must be the allowed egress and resolve only to private addresses (no loopback, link-local, metadata or mixed answer) in the probe pod; bucket and prefix come from organisation and project. On kind with an in-cluster S3 store, a job reads and writes its own bucket, is denied on another tenant's and another project's, and a public or undeclared endpoint is refused before any Job exists.
+    limits: Cloud IAM enforcement (EKS, GKE, AKS workload identity) is not proven on kind; the binding and token checks are. Local kind cluster only; see R03.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
