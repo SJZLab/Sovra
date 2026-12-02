@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
 
 import test_ftf_0705 as t5  # noqa: E402
-
 from workers.deploy.__main__ import main  # noqa: E402
 
 

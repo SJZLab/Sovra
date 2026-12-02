@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -90,7 +90,7 @@ class SqlServingStore:
                 source_uri=approved.artifact.source_uri,
             )
 
-    def create(self, **fields: object) -> DeploymentRow:
+    def create(self, **fields: Any) -> DeploymentRow:
         with tenant_scoped_session_for(self._session_factory, self._context) as session:
             return _row(create_deployment(session, self._context, self._actor, **fields))
 
