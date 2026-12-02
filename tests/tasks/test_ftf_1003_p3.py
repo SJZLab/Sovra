@@ -735,6 +735,180 @@ def standalone(
     return front, events, port
 
 
+class ScriptedUpstream:
+    """A loopback engine that answers one request with timed parts, then holds the connection
+    open for `hold_s` before closing it."""
+
+    def __init__(self, parts: list[tuple[float, bytes]], hold_s: float) -> None:
+        import threading
+
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+
+        def serve() -> None:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(65536)
+                for delay, data in parts:
+                    time.sleep(delay)
+                    conn.sendall(data)
+                time.sleep(hold_s)
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+def answer_completion() -> None:
+    """A Content-Length answer ends the relay at its last byte, even while the engine keeps the
+    connection open; a chunked answer is relayed to its end even when it also (wrongly) declares a
+    Content-Length (Transfer-Encoding overrides it, RFC 9112 6.3)."""
+    body = b'{"ok": true}'
+    held = ScriptedUpstream(
+        [
+            (0.0, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"),
+            # optional whitespace around the value (legal) is not part of the length
+            (0.1, f"Content-Length:  {len(body)} \r\n\r\n".encode() + body[:4]),
+            (0.1, body[4:]),
+        ],
+        hold_s=4.0,
+    )
+    front, events, port = standalone(held.port, max_response_s=6.0)
+    try:
+        began = time.monotonic()
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        took = time.monotonic() - began
+        check(
+            f"a complete Content-Length answer ends the relay at its last byte while the engine holds the connection ({status} {payload!r} {took:.2f}s)",
+            status == 200 and payload == body and took < 2.0,
+        )
+        time.sleep(0.2)
+        check(
+            f"... and is not reported as a client disconnect or a deadline ({events})",
+            not any(c in ("client_disconnected", "response_deadline_exceeded") for _, c in events),
+        )
+    finally:
+        front.close()
+        held.close()
+
+    chunks = [b"data: one\n\n", b"data: two\n\n", b"data: three\n\n"]
+    stream = ScriptedUpstream(
+        [
+            (
+                0.0,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            ),
+            *((0.1, f"{len(c):x}\r\n".encode() + c + b"\r\n") for c in chunks),
+            (0.1, b"0\r\n\r\n"),
+        ],
+        hold_s=0.0,
+    )
+    front, events, port = standalone(stream.port, max_response_s=5.0)
+    try:
+        answer = raw(port, request_bytes(port))
+        check(
+            f"a chunked answer that also declares Content-Length is relayed to its end ({answer[-60:]!r})",
+            all(c in answer for c in chunks) and answer.endswith(b"0\r\n\r\n"),
+        )
+    finally:
+        front.close()
+        stream.close()
+
+
+def escaped_fault() -> None:
+    """A fault outside the request handler's own guard (here while a connection is set up) reaches
+    the server's error hook: one content-free event, never a traceback on stderr."""
+    import contextlib
+    import io
+
+    held = ScriptedUpstream([], hold_s=0.0)
+    front, events, port = standalone(held.port)
+    try:
+        front.read_budget = lambda: (_ for _ in ()).throw(KeyError("boom"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            raw(port, request_bytes(port), timeout=3.0)
+            time.sleep(0.2)
+        check(
+            f"a fault escaping the handler -> one front_internal_error event, no traceback ({events} {err.getvalue()[:80]!r})",
+            ("error", "front_internal_error") in events and err.getvalue() == "",
+        )
+    finally:
+        front.close()
+        held.close()
+
+
+def watchdogs_released() -> None:
+    """Each connection's read watchdog ends with its connection (refused before any read too):
+    no timer outlives the answers it guarded."""
+    import threading
+
+    held = ScriptedUpstream([], hold_s=0.0)
+    front, events, port = standalone(held.port, max_response_s=5.0)
+    try:
+        before = {t for t in threading.enumerate() if isinstance(t, threading.Timer)}
+        for _ in range(20):
+            call(port, "GET", "/metrics")
+        time.sleep(0.3)
+        left = [
+            t
+            for t in threading.enumerate()
+            if isinstance(t, threading.Timer) and t not in before and t.is_alive()
+        ]
+        check(
+            f"20 refused requests leave no read watchdog running ({len(left)} left)",
+            left == [],
+        )
+    finally:
+        front.close()
+        held.close()
+
+
+def request_line_bound() -> None:
+    """A request line over 64 KiB is a typed 414; a connection closed before any byte is answered
+    with nothing (and nothing reaches the engine either way)."""
+    held = ScriptedUpstream([], hold_s=0.0)
+    front, events, port = standalone(held.port)
+    try:
+        answer = raw(port, b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n")
+        check(
+            f"a 70 KB request line -> typed 414 request_line_too_long, one answer ({answer[:60]!r})",
+            answer.startswith(b"HTTP/1.1 414")
+            and b"request_line_too_long" in answer
+            and answer.count(b"HTTP/1.") == 1,
+        )
+        # the bound is exact: a 65536-byte request line (with its CRLF) is read and answered on
+        # its merits (a path not allowed here), one byte more is the 414
+        at_bound = raw(port, b"GET /" + b"a" * 65520 + b" HTTP/1.1\r\n\r\n")
+        over = raw(port, b"GET /" + b"a" * 65521 + b" HTTP/1.1\r\n\r\n")
+        check(
+            f"request line of exactly 64 KiB is read (typed 404), one byte more is the 414 ({at_bound[:24]!r} {over[:24]!r})",
+            at_bound.startswith(b"HTTP/1.1 404") and over.startswith(b"HTTP/1.1 414"),
+        )
+        silent = raw(port, b"")
+        check(f"a connection closed before any byte -> no answer ({silent!r})", silent == b"")
+    finally:
+        front.close()
+        held.close()
+
+
+def request_bytes(port: int) -> bytes:
+    data = json.dumps(chat()).encode()
+    head = (
+        f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {KEY}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(data)}\r\n\r\n"
+    )
+    return head.encode() + data
+
+
 def front_review_findings() -> None:
     """FTF-1003-P3 review (RETURN 2026-12-02): zero retries, no unhandled refusal, and a
     deadline that covers reading the request."""
@@ -860,7 +1034,13 @@ def front_review_findings() -> None:
             malformed = raw(port, b"NOT A REQUEST\r\n\r\n")
             check(
                 f"an unparsable request line -> typed 400 ({malformed[:60]!r})",
-                malformed.startswith(b"HTTP/1.1 400") and b"request_malformed" in malformed,
+                malformed.startswith(b"HTTP/1.1 400")
+                and b"request_malformed" in malformed
+                and malformed.count(b"HTTP/1.") == 1,
+            )
+            check(
+                "... and nothing else is served on it (one answer, the engine never reached)",
+                ok.accepted == before + 5,
             )
         check(
             f"no traceback or header value reaches stderr ({err.getvalue()[:200]!r})",
@@ -1101,6 +1281,10 @@ def main() -> None:
     front_deadline_and_capacity()
     front_fails_closed()
     front_review_findings()
+    answer_completion()
+    escaped_fault()
+    watchdogs_released()
+    request_line_bound()
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))
