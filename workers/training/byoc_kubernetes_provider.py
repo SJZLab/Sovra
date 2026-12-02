@@ -1082,7 +1082,7 @@ class BYOCKubernetesProvider:
             text=text,
             byte_count=len(text.encode("utf-8")),
             limit_bytes=limit_bytes,
-            truncated=len(raw) > limit_bytes or len(redacted) > limit_bytes,
+            truncated=len(raw) > fetch or len(redacted) > limit_bytes,
             redacted=True,
         )
 

@@ -2489,6 +2489,26 @@ def section_q() -> None:
         is_blocked(r, "log_redaction_failed", "get_logs")
         and "short" not in json.dumps(r.to_dict()),
     )
+    k.logs["p"] = " AKIAIOSFODNN7EXAMPLE"
+    r = provider(k).get_logs_now(lease.lease_id, 12)
+    check(
+        "Q9b",
+        "a raw log over the limit whose redacted text fits whole is complete, not truncated",
+        r.text == " [REDACTED]" and r.truncated is False,
+    )
+    state_logs["size"] = 0
+
+    def many_keys(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, " AKIAIOSFODNN7EXAMPLE" * 1000, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(many_keys).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9c",
+        "kubectl's answer cut at the fetch bound is truncated even when the redacted text fits",
+        r.truncated is True and r.byte_count <= 6000 and "AKIA" not in r.text,
+    )
     from packages.security.log_redaction import MAX_TEXT_LENGTH
 
     check(
@@ -2556,6 +2576,14 @@ def section_q() -> None:
             f"{desc} -> namespace_changed_during_admission, no Job",
             is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
         )
+    k = FakeK8s()
+    k.namespace["metadata"]["uid"] = ""
+    r = provider(k).provision_now(request())
+    check(
+        "Q22b",
+        "a namespace with an empty uid -> BLOCKED, no admission",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(k),
+    )
     k = FakeK8s()
     k.namespace["metadata"].pop("uid")
     r = provider(k).provision_now(request())
