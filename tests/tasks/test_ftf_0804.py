@@ -5258,8 +5258,8 @@ def section_t() -> None:
     )
     check(
         "T21",
-        "the provider's default sink is none (events are opt-in by the caller)",
-        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["events"] is None
+        "the provider's default sink discards events (they are opt-in by the caller)",
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["events"](None) is None
         and worker._event_to_stderr is not None,
     )
 

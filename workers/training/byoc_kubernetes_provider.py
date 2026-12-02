@@ -1008,7 +1008,7 @@ class BYOCKubernetesProvider:
         admit: Callable[..., object] = admit_provisioning,
         gpu_toleration_keys: tuple[str, ...] = (GPU_RESOURCE,),
         controls: Callable[..., object] = validate_cluster_controls,
-        events: Callable[[TelemetryEvent], None] | None = None,
+        events: Callable[[TelemetryEvent], None] = lambda event: None,
         timer: Callable[[], float] = time.monotonic,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
@@ -1042,8 +1042,7 @@ class BYOCKubernetesProvider:
         """One FTF-0903 `span` (timing, ok/error, the typed code) and one `log` (request and job
         identity, the state or typed code) per operation: content-free by construction, never a
         detail, a log line, a name from the cluster or a count that was not measured."""
-        if self._events is None:
-            return
+        sink = self._events
         request_id = str(uuid.uuid4())
         code = getattr(result, "code", None)
         status = getattr(result, "status", None)
@@ -1061,8 +1060,8 @@ class BYOCKubernetesProvider:
         lease = getattr(result, "lease_id", None) or (args[0] if args else None)
         if _canonical_uuid(lease) is not None:
             log["job_id"] = lease
-        self._events(emit_event("span", span))
-        self._events(emit_event("log", log))
+        sink(emit_event("span", span))
+        sink(emit_event("log", log))
 
     def _now(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
