@@ -2429,6 +2429,1040 @@ def section_l() -> None:
             setattr(worker, name, value)
 
 
+# --- M: FTF-0809-P2, local device leases that never beat (migration 0057) -------------------------
+
+
+def _alembic_sql(action: str, revisions: str) -> list[str]:
+    import os
+    import subprocess
+
+    done = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"},
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    blocks = [" ".join(b.split()) for b in done.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def _migration(name: str):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "apps" / "api" / "alembic" / "versions" / f"{name}.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LocalPort:
+    """FTF-0808's provider port over one local lease: terminate releases it (like the real
+    LocalNvidiaProvider), the inventory reads its holder and state."""
+
+    def __init__(self, holders: dict, fail=None) -> None:
+        self.holders = holders  # lease_id -> [holder, state]
+        self.fail = fail
+        self.terminated: list[str] = []
+
+    async def terminate(self, lease_id):
+        self.terminated.append(lease_id)
+        if self.fail == "keep":
+            return vt.TerminationOutcome(kind=vt.OutcomeKind.BLOCKED, code="termination_unverified")
+        self.holders[lease_id][1] = "released"
+        return vt.TerminationOutcome(kind=vt.OutcomeKind.TERMINATED, verified=True)
+
+    async def inventory(self, lease_id):
+        holder, state = self.holders[lease_id]
+        kind = vt.InventoryKind.ABSENT if state == "released" else vt.InventoryKind.PRESENT
+        return vt.Inventory(kind=kind, holder_ref=holder)
+
+
+class Claims:
+    """The P2 claim store double: never-beaten leases, the claim (first commit wins), the claimed."""
+
+    def __init__(self, unbeaten=(), lost=None, holders=None) -> None:
+        self.unbeaten_ids = list(unbeaten)
+        self.lost = dict(lost or {})  # lease_id -> refusal code
+        self.holders = holders if holders is not None else {}
+        self.claimed: list[str] = []
+        self.fail: str | None = None
+
+    def unbeaten(self, provider):
+        if self.fail == "unbeaten":
+            raise RuntimeError("db down")
+        assert provider == "local_nvidia"
+        return [x for x in self.unbeaten_ids if x not in self.claimed]
+
+    def claim_unbeaten(self, lease_id, provider):
+        key = str(lease_id)
+        if key in self.lost:
+            import workers.training.worker_heartbeat as wh
+
+            raise wh.HeartbeatRefused(self.lost[key])
+        self.claimed.append(key)
+        return types.SimpleNamespace(lease_id=key, holder_ref=self.holders[key][0])
+
+    def claimed_unbeaten(self, provider):
+        if self.fail == "claimed":
+            raise RuntimeError("db down")
+        return [
+            types.SimpleNamespace(lease_id=x, holder_ref=self.holders[x][0])
+            for x in self.claimed
+            if self.holders[x][1] == "active"
+        ]
+
+
+def local(orgs, claims=None, port=None, store=None, alerts=None, **kw):
+    w = world()
+    holders = {}
+    claims = claims if claims is not None else Claims(holders=holders)
+    port = port if port is not None else LocalPort(claims.holders)
+    store = store if store is not None else w.store
+    result = asyncio.run(
+        sw.sweep_local(
+            tuple(orgs),
+            request_id="sweep-local-1",
+            claims_for=kw.get("claims_for", lambda org: claims),
+            port_for=kw.get("port_for", lambda org: port),
+            store_for=kw.get("store_for", lambda org: store),
+            alerts=alerts or w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+            max_attempts=kw.get("max_attempts", vt.DEFAULT_MAX_ATTEMPTS),
+        )
+    )
+    return result, w, claims, port, store
+
+
+def section_m() -> None:
+    import workers.training.unbeaten_claim_binding as ucb  # noqa: F401 -- the module the CLI builds
+
+    m56, m57 = _migration("0056_compute_lease_heartbeats"), _migration("0057_unbeaten_lease_claims")
+    up = _alembic_sql("upgrade", "0056_compute_lease_heartbeats:0057_unbeaten_lease_claims")
+    down = _alembic_sql("downgrade", "0057_unbeaten_lease_claims:0056_compute_lease_heartbeats")
+    expected_up = [
+        *(
+            f"ALTER TABLE compute_lease_heartbeats ALTER COLUMN {c} DROP NOT NULL;"
+            for c in m57.BEAT_COLUMNS
+        ),
+        f"ALTER TABLE compute_lease_heartbeats ADD CONSTRAINT {m57.KIND} CHECK ({m57.KIND_SQL});",
+        " ".join(m57.GUARD_0057.split()) + ";",
+    ]
+    check(
+        "M1",
+        "0056 -> 0057 renders exactly: eight DROP NOT NULL, the kind CHECK, the new guard "
+        "(the chain is pinned by name, never the current head)",
+        up[:-1] == expected_up
+        and up[-1].startswith(
+            "UPDATE alembic_version SET version_num='0057_unbeaten_lease_claims'"
+        ),
+    )
+    expected_down = [
+        "ALTER TABLE compute_lease_heartbeats NO FORCE ROW LEVEL SECURITY;",
+        " ".join(m57._REFUSE_DOWNGRADE.split()) + ";",
+        "ALTER TABLE compute_lease_heartbeats FORCE ROW LEVEL SECURITY;",
+        " ".join(m57.GUARD_0056.split()) + ";",
+        f"ALTER TABLE compute_lease_heartbeats DROP CONSTRAINT {m57.KIND};",
+        *(
+            f"ALTER TABLE compute_lease_heartbeats ALTER COLUMN {c} SET NOT NULL;"
+            for c in m57.BEAT_COLUMNS
+        ),
+    ]
+    check(
+        "M2",
+        "0057 -> 0056 renders exactly: refused while a claim row exists, then 0056's function, "
+        "the CHECK dropped, the NOT NULLs back; FORCE restored",
+        down[:-1] == expected_down,
+    )
+    check(
+        "M3",
+        "the downgrade's function is 0056's byte for byte (only CREATE -> CREATE OR REPLACE)",
+        m57.GUARD_0056 == m56.GUARD_SQL.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1),
+    )
+    body = m57.GUARD_0057
+    check(
+        "M4",
+        "the new guard: a claim INSERT only past the first-beat window, with no beat (job_id "
+        "NULL) and a request id; identity checks are IS DISTINCT FROM; no GRANT or policy here",
+        "IF NEW.reaped_at IS NOT NULL THEN IF NEW.reap_request_id IS NULL OR NEW.job_id IS NOT NULL"
+        in body
+        and "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN "
+        "RAISE EXCEPTION 'lease_heartbeat_not_expired'"
+        in body
+        and " <> OLD." not in body
+        and not any(("GRANT" in x or "POLICY" in x or "ROW LEVEL" in x) for x in up),
+    )
+    check(
+        "M5",
+        "the kind CHECK: all eight beat columns set, or all NULL with reaped_at set",
+        m57.KIND_SQL
+        == "("
+        + " AND ".join(f"{c} IS NOT NULL" for c in m57.BEAT_COLUMNS)
+        + ") OR ("
+        + " AND ".join(f"{c} IS NULL" for c in m57.BEAT_COLUMNS)
+        + " AND reaped_at IS NOT NULL)",
+    )
+
+    org = t4.ORG
+    a, b, c = (str(uuid.uuid4()) for _ in range(3))
+    claims = Claims(
+        unbeaten=[a, b, c],
+        lost={b: "lease_has_heartbeat", c: "not_expired"},
+        holders={a: ["holder-a", "active"], b: ["holder-b", "active"], c: ["holder-c", "active"]},
+    )
+    result, w, claims, port, store = local([org], claims=claims)
+    org_result = result.organizations[0][1]
+    check(
+        "M6",
+        "a never-beaten lease is claimed, then terminated through FTF-0808 (record CLEARED, "
+        "project 'unbound'); a lost claim (a beat won, inside the window) is left alone",
+        [(f.lease_id, f.classification, f.code) for f in org_result.findings]
+        == [
+            (b, "claim_lost", "lease_has_heartbeat"),
+            (c, "claim_lost", "not_expired"),
+            (a, "unbeaten_cleared", "cleared"),
+        ]
+        and port.terminated == [a]
+        and store.rows[f"{org}/{a}/{a}"].state == "CLEARED"
+        and store.rows[f"{org}/{a}/{a}"].project_id == "unbound"
+        and not result.needs_attention
+        and org_result.provider == "local_nvidia",
+    )
+    check(
+        "M7",
+        "only a CLAIMED lease is ever terminated (the lost ones are never touched)",
+        set(port.terminated) == {a} and claims.holders[b][1] == "active",
+    )
+    # A claim taken by an earlier pass whose termination did not finish is re-driven.
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort(claims.holders, fail="keep")
+    first, w, claims, port, store = local([org], claims=claims, port=port, max_attempts=1)
+    open_records = [r for r in store.rows.values() if r.lease_id == a]
+    check(
+        "M8a",
+        "FTF-0802-F1 branch (a local terminate that cannot verify the holder gone): the lease stays "
+        "active and claimed, its record RECONCILIATION_REQUIRED with the charge open",
+        claims.holders[a][1] == "active"
+        and claims.claimed == [a]
+        and [(r.state, r.pending_charges_open) for r in open_records]
+        == [("RECONCILIATION_REQUIRED", True)],
+    )
+    port.fail = None
+    again = asyncio.run(
+        sw.sweep_local(
+            (org,),
+            request_id="sweep-local-2",
+            claims_for=lambda o: claims,
+            port_for=lambda o: port,
+            store_for=lambda o: store,
+            alerts=w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+        )
+    )
+    check(
+        "M8",
+        "a claimed lease that could not be shown gone is RECONCILIATION_REQUIRED (FTF-0808 alert) "
+        "and the next pass re-drives the claim to CLEARED",
+        [f.classification for f in first.organizations[0][1].findings] == ["orphan_unresolved"]
+        and len(w.termination_alerts.raised) == 1
+        and first.needs_attention
+        and [f.classification for f in again.organizations[0][1].findings] == ["unbeaten_cleared"],
+    )
+    # The holder changed under the claim: FTF-0808 refuses (cleanup_owner_mismatch) and alerts.
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort({a: ["someone-else", "active"]})
+    result, w, *_ = local([org], claims=claims, port=port)
+    check(
+        "M9",
+        "a claimed lease whose holder no longer matches is refused, alerted, never released",
+        [f.code for f in result.organizations[0][1].findings] == ["cleanup_owner_mismatch"]
+        and "orphan_termination_refused" in result.organizations[0][1].alerts
+        and port.holders[a][1] == "active",
+    )
+    result, w, *_ = local([])
+    check(
+        "M10",
+        "no organization configured: BLOCKED with one organizations_not_configured alert",
+        result.to_dict()["status"] == "BLOCKED"
+        and result.alerts == ("organizations_not_configured",)
+        and w.alerts.raised[0].provider == "local_nvidia"
+        and w.alerts.raised[0].organization_id is None,
+    )
+    for kw, code, why in (
+        ({"claims_for": lambda o: None}, "lease_store_unavailable", "no claim store"),
+        ({"port_for": lambda o: None}, "lease_store_unavailable", "no local provider"),
+        ({"store_for": lambda o: None}, "reconciliation_store_unavailable", "no record store"),
+        (
+            {"claims_for": lambda o: 1 / 0},
+            "lease_store_unavailable",
+            "a store that cannot be built",
+        ),
+    ):
+        result, w, *_ = local([org], **kw)
+        r = result.organizations[0][1]
+        check(
+            "M11",
+            f"{why}: the organization's pass is BLOCKED {code} with its alert",
+            (r.status, r.code) == ("BLOCKED", code)
+            and r.alerts == (code,)
+            and w.alerts.raised[0].organization_id == org,
+        )
+    for fail, why in (("unbeaten", "the unbeaten list"), ("claimed", "the claimed list")):
+        claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+        claims.fail = fail
+        result, *_ = local([org], claims=claims)
+        check(
+            "M12",
+            f"{why} unreadable: BLOCKED lease_store_unavailable",
+            result.organizations[0][1].code == "lease_store_unavailable",
+        )
+    claims = Claims(unbeaten=[a], lost={a: "stale_epoch"}, holders={a: ["holder-a", "active"]})
+    result, *_ = local([org], claims=claims)
+    check(
+        "M13",
+        "a claim refusal that is not a lost race (stale_epoch) blocks the pass, nothing terminated",
+        result.organizations[0][1].code == "lease_store_unavailable",
+    )
+    for value, why in (
+        ("x", "not a list"),
+        ([str(uuid.uuid4())] * (sw.MAX_ACTIVE_LEASES + 1), "oversized"),
+    ):
+        claims = Claims()
+        claims.unbeaten = lambda provider, value=value: value
+        result, *_ = local([org], claims=claims)
+        check(
+            "M14",
+            f"an unbeaten list {why}: BLOCKED",
+            result.organizations[0][1].status == "BLOCKED",
+        )
+    claims = Claims()
+    claims.claimed_unbeaten = lambda provider: [types.SimpleNamespace(lease_id=5, holder_ref="h")]
+    result, *_ = local([org], claims=claims)
+    check("M15", "a malformed claimed row: BLOCKED", result.organizations[0][1].status == "BLOCKED")
+    claims = Claims()
+    claims.claimed_unbeaten = lambda provider: "x"
+    result, *_ = local([org], claims=claims)
+    check(
+        "M15b",
+        "a claimed list that is not a list: BLOCKED",
+        result.organizations[0][1].status == "BLOCKED",
+    )
+    org_b = t4.OTHER_ORG
+    seen = []
+    result, *_ = local([org, org_b], claims_for=lambda o: seen.append(o) or Claims())
+    check(
+        "M16",
+        "each configured organization gets its own pass and its own stores, in order",
+        seen == [org, org_b]
+        and [o for o, _r in result.organizations] == [org, org_b]
+        and set(result.to_dict())
+        == {"status", "provider", "organizations", "alerts", "alerts_undelivered"}
+        and result.to_dict()["organizations"][1]["organization_id"] == org_b,
+    )
+    result, *_ = local([], alerts=Alerts(fail=True))
+    check("M17", "an undeliverable alert is counted", result.alerts_undelivered == 1)
+
+    # The "unbound" marker (Control-plane conditions): one constant, never a real project.
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    from sqlalchemy.dialects.postgresql import UUID as PgUUID
+
+    from app.projects.project_schema import Project
+
+    try:
+        uuid.UUID(sw.UNBOUND_PROJECT)
+        parses = True
+    except ValueError:
+        parses = False
+    try:
+        bk.BYOCKubernetesProvider(
+            kubectl=t4.FakeK8s(),
+            organization_id=t4.ORG,
+            project_id=sw.UNBOUND_PROJECT,
+            namespace=t4.NS,
+        )
+        provider_accepts = True
+    except ValueError:
+        provider_accepts = False
+    try:
+        worker._canonical_uuid(sw.UNBOUND_PROJECT)
+        cli_accepts = True
+    except ValueError:
+        cli_accepts = False
+    check(
+        "M23",
+        "the 'unbound' marker can never be a project: project ids are UUIDs (projects.id is a "
+        "UUID column) and the marker is refused where a project is bound (the BYOC provider, the "
+        "worker CLI's canonical-UUID check)",
+        not parses
+        and isinstance(Project.__table__.c.id.type, PgUUID)
+        and not provider_accepts
+        and not cli_accepts
+        and sw.UNBOUND_PROJECT == "unbound",
+    )
+    # FTF-0808's local reconcile reads a record's project as given ("no project" is carried, not
+    # matched against a project): a stored "unbound" record re-drives to CLEARED.
+    key = f"{org}/{a}/{a}"
+    store = MemStore()
+    store.rows[key] = vt.ReconciliationRecord(
+        key,
+        org,
+        sw.UNBOUND_PROJECT,
+        a,
+        a,
+        "local_nvidia",
+        "RECONCILIATION_REQUIRED",
+        1,
+        "attempts_exhausted",
+        True,
+        "r",
+    )
+    saved_sleep = worker.VERIFIED_SLEEP
+    worker.VERIFIED_SLEEP = _no_sleep
+    try:
+        result = worker._verified_run(
+            LocalPort({a: ["holder-a", "active"]}),
+            store,
+            None,
+            reconcile_key=key,
+            reconcile_as=("local_nvidia", None, "holder-a"),
+        )
+    finally:
+        worker.VERIFIED_SLEEP = saved_sleep
+    check(
+        "M24",
+        "`device-lease reconcile` of an 'unbound' record: CLEARED, the marker carried unchanged",
+        result.status == "CLEARED" and store.rows[key].project_id == sw.UNBOUND_PROJECT,
+    )
+
+    # The live caller.
+    saved = {n: getattr(worker, n) for n in (*CLI_SAVED, "UNBEATEN_CLAIMS", "LEASE_STORE")}
+    try:
+        holders = {a: ["holder-a", "active"]}
+        claims = Claims(unbeaten=[a], holders=holders)
+        stores = []
+
+        class LeaseStoreDouble:
+            def __init__(self, org):
+                stores.append(org)
+
+        worker.UNBEATEN_CLAIMS = lambda environ, o: claims
+        worker.LEASE_STORE = lambda environ, o: LeaseStoreDouble(o)
+        record = MemStore()
+        worker.RECONCILIATION_STORE = lambda environ, o, scope: stores.append(scope) or record
+        worker.VERIFIED_SLEEP = _no_sleep
+        sleeps = []
+
+        async def nap(seconds):
+            sleeps.append(seconds)
+
+        worker.SWEEP_SLEEP = nap
+        real_adapt = vt.adapt_local_nvidia_provider
+        vt.adapt_local_nvidia_provider = lambda provider: LocalPort(holders)
+        try:
+
+            def run(*argv, env=None):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = worker.main(["device-lease", "sweep", *argv], env=env or {})
+                lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+                events = [json.loads(x) for x in err.getvalue().splitlines() if x.startswith("{")]
+                return rc, lines, events
+
+            rc, lines, events = run("--organization-id", org, "--passes", "2", "--every", "10")
+            check(
+                "M18",
+                "CLI: two passes; the never-beaten lease cleared on the first; exit 0; the record "
+                "store bound to the local scope; one summary line",
+                rc == 0
+                and len(lines) == 3
+                and [f["classification"] for f in lines[0]["organizations"][0]["findings"]]
+                == ["unbeaten_cleared"]
+                and sleeps == [10.0]
+                and sw.LOCAL_SCOPE in stores
+                and lines[2]["status"] == "SWEEP_RUN"
+                and lines[2]["passes"] == 2,
+            )
+            # Two organizations (pre-review round 1): every per-organization factory of the live
+            # caller is built for THAT organization, and each sweeps only its own leases.
+            other_org = t4.OTHER_ORG
+            b = str(uuid.uuid4())
+            both = {a: ["holder-a", "active"], b: ["holder-b", "active"]}
+            per_org = {
+                org: Claims(unbeaten=[a], holders=both),
+                other_org: Claims(unbeaten=[b], holders=both),
+            }
+            built: dict[str, list[str]] = {"claims": [], "leases": [], "records": []}
+
+            def claims_of(environ, o):
+                built["claims"].append(str(o))
+                return per_org[str(o)]
+
+            def leases_of(environ, o):
+                built["leases"].append(str(o))
+                return LeaseStoreDouble(o)
+
+            records_by_org = {org: MemStore(), other_org: MemStore()}
+
+            def records_of(environ, o, scope):
+                built["records"].append(str(o))
+                return records_by_org[str(o)]
+
+            worker.UNBEATEN_CLAIMS = claims_of
+            worker.LEASE_STORE = leases_of
+            worker.RECONCILIATION_STORE = records_of
+            vt.adapt_local_nvidia_provider = lambda provider: LocalPort(both)
+            rc, lines, events = run("--organization-id", other_org, "--organization-id", org)
+            found = {
+                o["organization_id"]: [(f["lease_id"], f["classification"]) for f in o["findings"]]
+                for o in lines[0]["organizations"]
+            }
+            check(
+                "M18b",
+                "two organizations: the claim, lease and record stores are each built for their "
+                "own organization, and each organization clears only its own never-beaten lease",
+                rc == 0
+                and sorted(built["claims"]) == sorted([org, other_org])
+                and sorted(built["leases"]) == sorted([org, other_org])
+                and sorted(built["records"]) == sorted([org, other_org])
+                and found == {org: [(a, "unbeaten_cleared")], other_org: [(b, "unbeaten_cleared")]}
+                and [r.lease_id for r in records_by_org[org].rows.values()] == [a]
+                and [r.lease_id for r in records_by_org[other_org].rows.values()] == [b],
+            )
+            both[a][1] = "active"
+            worker.UNBEATEN_CLAIMS = lambda environ, o: claims
+            worker.LEASE_STORE = lambda environ, o: LeaseStoreDouble(o)
+            worker.RECONCILIATION_STORE = lambda environ, o, scope: stores.append(scope) or record
+            vt.adapt_local_nvidia_provider = lambda provider: LocalPort(holders)
+            rc, lines, events = run(env={worker.SWEEP_ORGANIZATIONS_ENV: f" {org} , "})
+            check(
+                "M19",
+                "SOVRA_SWEEP_ORGANIZATIONS configures the organizations",
+                rc == 0 and lines[0]["organizations"][0]["organization_id"] == org,
+            )
+            rc, lines, events = run()
+            check(
+                "M20",
+                "no organization configured: exit 3, BLOCKED, one organizations_not_configured alert",
+                rc == 3
+                and lines[0]["status"] == "BLOCKED"
+                and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
+                == ["organizations_not_configured"],
+            )
+            for argv, why in (
+                (
+                    ("--organization-id", org.upper().replace("1", "A")),
+                    "a non-canonical organization",
+                ),
+                (("--organization-id", org, "--organization-id", org), "an organization twice"),
+                (("--organization-id", org, "--every", "9.9"), "a cadence under 10 s"),
+                (("--organization-id", org, "--passes", "0"), "zero passes"),
+                (("--organization-id", org, "--max-attempts", "4"), "raising the attempts"),
+            ):
+                rc, lines, _ = run(*argv)
+                check("M21", f"{why} is a usage error (exit 2)", rc == 2 and not lines)
+            out = Path(tempfile.mkdtemp()) / "local.json"
+            rc, lines, _ = run("--organization-id", org, "--evidence-out", str(out))
+            check(
+                "M22", "--evidence-out holds the summary", json.loads(out.read_text()) == lines[-1]
+            )
+        finally:
+            vt.adapt_local_nvidia_provider = real_adapt
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+
+# --- N: the claim store, its binding and the local sweep's edges (FTF-0809-P2) ----------------------
+
+
+class _Rows:
+    def __init__(self, value) -> None:
+        self.value = value
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self.value
+
+    def all(self):
+        return self.value
+
+    def scalar_one(self):
+        return self.value
+
+
+class ClaimDB:
+    """`execute_tenant_scoped` double: answers by statement, records the compiled SQL."""
+
+    def __init__(self, lease=None, claimed=()) -> None:
+        self.lease, self.claimed, self.calls = lease, list(claimed), []
+
+    def __call__(self, session, org, statement):
+        from sqlalchemy.dialects import postgresql
+
+        sql = str(statement.compile(dialect=postgresql.dialect()))
+        self.calls.append((org, sql))
+        if "JOIN compute_lease_heartbeats" in sql:
+            return _Rows(self.claimed)
+        return _Rows(self.lease)
+
+
+class ClaimSession:
+    NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+
+    def __init__(self, error=None) -> None:
+        self.added, self.expunged, self.error = [], [], error
+
+    def execute(self, statement):
+        return _Rows(self.NOW)
+
+    @contextlib.contextmanager
+    def begin_nested(self):
+        yield
+
+    def add(self, row):
+        self.added.append(row)
+
+    def flush(self):
+        if self.error is not None:
+            raise self.error
+
+    def __contains__(self, row):
+        return any(r is row for r in self.added)
+
+    def expunge(self, row):
+        self.expunged.append(row)
+        self.added = [r for r in self.added if r is not row]
+
+
+def _orig(message, constraint=None):
+    class Orig(Exception):
+        pass
+
+    orig = Orig(message)
+    orig.diag = types.SimpleNamespace(constraint_name=constraint)
+    return orig
+
+
+def section_n() -> None:
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    import workers.training.unbeaten_claim_binding as ucb
+    import workers.training.worker_heartbeat as wh
+    from sqlalchemy.exc import DBAPIError, IntegrityError
+
+    import app.compute.unbeaten_claim_store as ucs
+    from app.compute.device_lease_store import DeviceLeaseActor
+    from app.compute.lease_heartbeat_store import HeartbeatSettings
+
+    org = uuid.UUID(t4.ORG)
+    ctx = types.SimpleNamespace(organization_id=org)
+    lease_id = uuid.uuid4()
+    lease = types.SimpleNamespace(
+        id=lease_id, provider="local_nvidia", holder_ref="holder-1", fencing_epoch=7
+    )
+    actor = DeviceLeaseActor("worker", "orphan-sweeper", "req-n")
+    settings = HeartbeatSettings(interval_seconds=5, expiry_seconds=10)
+    saved = (ucs.execute_tenant_scoped, ucs.write_audit_event)
+    audits = []
+    try:
+        ucs.write_audit_event = lambda session, **kw: audits.append(kw)
+
+        def claim(db, session=None, **over):
+            ucs.execute_tenant_scoped = db
+            args = {"provider": "local_nvidia", "settings": settings, "actor": actor, **over}
+            target = over.pop("lease_id", lease_id) if "lease_id" in over else lease_id
+            args.pop("lease_id", None)
+            return ucs.claim_unbeaten(session or ClaimSession(), ctx, target, **args)
+
+        def code(fn):
+            try:
+                fn()
+            except ucs.UnbeatenClaimError as exc:
+                return exc.code
+            return None
+
+        session = ClaimSession()
+        db = ClaimDB(lease=lease)
+        got = claim(db, session)
+        row = session.added[0]
+        check(
+            "N1",
+            "a claim adds ONE claim row: the lease's identity, the server settings, the request "
+            "id, the database's time, and no beat column; one audit row; the claimed lease back",
+            len(session.added) == 1
+            and (row.lease_id, row.organization_id, row.provider, row.holder_ref, row.fencing_epoch)
+            == (lease_id, org, "local_nvidia", "holder-1", 7)
+            and (row.interval_seconds, row.expiry_seconds) == (5, 10)
+            and (row.reap_request_id, row.reaped_at) == ("req-n", ClaimSession.NOW)
+            and all(
+                getattr(row, c) is None
+                for c in (
+                    "project_id",
+                    "job_id",
+                    "worker_id",
+                    "seq",
+                    "last_state",
+                    "sent_at",
+                    "valid_until",
+                    "beat_sha256",
+                )
+            )
+            and got == ucs.ClaimedLease(str(lease_id), "local_nvidia", "holder-1", 7)
+            and got.to_dict()
+            == {"lease_id": str(lease_id), "provider": "local_nvidia", "fencing_epoch": 7}
+            and len(audits) == 1
+            and audits[0]["action"] == "compute_lease_heartbeat.claim_unbeaten"
+            and audits[0]["resource_id"] == str(lease_id)
+            and audits[0]["details"] == {"provider": "local_nvidia", "fencing_epoch": 7}
+            and audits[0]["organization_id"] == org,
+        )
+        check(
+            "N2",
+            "the lease is read in THIS organization by its id (row-level security + filter)",
+            db.calls[0][0] == org
+            and "compute_device_leases.organization_id = %(organization_id_1)s::UUID AND compute_device_leases.id = %(id_1)s::UUID"
+            in db.calls[0][1],
+        )
+        for over, why in (
+            ({"lease_id": str(lease_id)}, "a lease id that is not a UUID"),
+            ({"provider": "aws"}, "an unknown provider"),
+            (
+                {"settings": types.SimpleNamespace(interval_seconds=5, expiry_seconds=10)},
+                "settings of the wrong type",
+            ),
+            ({"actor": types.SimpleNamespace(request_id="r")}, "an actor of the wrong type"),
+            ({"actor": DeviceLeaseActor("worker", "w", "bad id")}, "a request id with a space"),
+        ):
+            check(
+                "N3",
+                f"{why}: invalid_request, nothing read",
+                code(lambda over=over: claim(ClaimDB(lease=lease), **over)) == "invalid_request",
+            )
+        check(
+            "N4",
+            "an unknown (or other tenant's) lease: lease_not_found",
+            code(lambda: claim(ClaimDB(lease=None))) == "lease_not_found",
+        )
+        check(
+            "N4b",
+            "a lease of another provider: lease_not_found",
+            code(
+                lambda: claim(
+                    ClaimDB(
+                        lease=types.SimpleNamespace(
+                            **{**vars(lease), "provider": "byoc_kubernetes"}
+                        )
+                    )
+                )
+            )
+            == "lease_not_found",
+        )
+        for trigger, expected in (
+            ("lease_heartbeat_not_expired", "not_expired"),
+            ("lease_heartbeat_lease_not_active", "lease_not_active"),
+            ("lease_heartbeat_stale_epoch", "stale_epoch"),
+            ("lease_heartbeat_lease_not_found", "lease_not_found"),
+        ):
+            for kind in (IntegrityError, DBAPIError):
+                session = ClaimSession(
+                    error=kind("INSERT", {}, _orig(f"{trigger}\nCONTEXT: trigger"))
+                )
+                got = code(lambda session=session: claim(ClaimDB(lease=lease), session))
+                check(
+                    "N5",
+                    f"the trigger's {trigger} ({kind.__name__}) is {expected}; the row is expunged",
+                    got == expected and not session.added and len(session.expunged) == 1,
+                )
+        session = ClaimSession(
+            error=IntegrityError(
+                "INSERT", {}, _orig("duplicate key", "compute_lease_heartbeats_pkey")
+            )
+        )
+        check(
+            "N6",
+            "the primary key (a first beat committed first): lease_has_heartbeat, row expunged",
+            code(lambda: claim(ClaimDB(lease=lease), session)) == "lease_has_heartbeat"
+            and len(session.expunged) == 1,
+        )
+        for error, why in (
+            (
+                IntegrityError(
+                    "INSERT", {}, _orig("violates check", "ck_compute_lease_heartbeats_kind")
+                ),
+                "another constraint",
+            ),
+            (DBAPIError("INSERT", {}, _orig("connection lost")), "a database fault"),
+            (
+                IntegrityError("INSERT", {}, _orig("lease_heartbeat_reaped")),
+                "an unmapped trigger code",
+            ),
+        ):
+            session = ClaimSession(error=error)
+            try:
+                claim(ClaimDB(lease=lease), session)
+                raised = None
+            except Exception as exc:  # noqa: BLE001
+                raised = exc
+            check(
+                "N7",
+                f"{why} propagates as itself (never 'a beat won')",
+                raised is error and len(session.expunged) == 1,
+            )
+        unknown = True
+        for bad in ("made_up", "NOT_EXPIRED", " not_expired"):
+            try:
+                ucs.UnbeatenClaimError(bad)
+                unknown = False
+            except ValueError:
+                pass
+        check(
+            "N8",
+            "an unknown claim error code is refused",
+            unknown and str(ucs.UnbeatenClaimError("not_expired")) == "not_expired",
+        )
+
+        claimed_lease = types.SimpleNamespace(
+            id=lease_id, provider="local_nvidia", holder_ref="holder-1", fencing_epoch=7
+        )
+        db = ClaimDB(claimed=[claimed_lease])
+        ucs.execute_tenant_scoped = db
+        listed = ucs.claimed_unbeaten(ClaimSession(), ctx, provider="local_nvidia")
+        check(
+            "N9",
+            "claimed_unbeaten: this organization's claim rows (no job) whose lease is active, oldest first",
+            listed == [ucs.ClaimedLease(str(lease_id), "local_nvidia", "holder-1", 7)]
+            and db.calls[0][1].endswith(
+                "FROM compute_device_leases JOIN compute_lease_heartbeats ON compute_lease_heartbeats.lease_id = compute_device_leases.id "
+                "\nWHERE compute_device_leases.provider = %(provider_1)s AND compute_device_leases.state = %(state_1)s "
+                "AND compute_device_leases.organization_id = %(organization_id_1)s::UUID "
+                "AND compute_lease_heartbeats.organization_id = %(organization_id_2)s::UUID "
+                "AND compute_lease_heartbeats.job_id IS NULL AND compute_lease_heartbeats.reaped_at IS NOT NULL "
+                "ORDER BY compute_lease_heartbeats.reaped_at, compute_lease_heartbeats.lease_id"
+            ),
+        )
+        check(
+            "N10",
+            "claimed_unbeaten refuses an unknown provider",
+            code(lambda: ucs.claimed_unbeaten(ClaimSession(), ctx, provider="aws"))
+            == "invalid_request",
+        )
+    finally:
+        ucs.execute_tenant_scoped, ucs.write_audit_event = saved
+
+    # The binding maps refusals to HeartbeatRefused.
+    binding = ucb.SqlUnbeatenClaims.__new__(ucb.SqlUnbeatenClaims)
+
+    def refusing(work):
+        raise ucs.UnbeatenClaimError("lease_has_heartbeat")
+
+    binding._run = refusing
+    for call in (
+        lambda: binding.claim_unbeaten(uuid.uuid4(), "local_nvidia"),
+        lambda: binding.claimed_unbeaten("local_nvidia"),
+    ):
+        try:
+            call()
+            mapped = None
+        except wh.HeartbeatRefused as exc:
+            mapped = exc.code
+        check(
+            "N11",
+            "the binding turns a claim refusal into HeartbeatRefused with the same code",
+            mapped == "lease_has_heartbeat",
+        )
+    binding._run = lambda work: ucs.ClaimedLease("l", "local_nvidia", "h", 1)
+    check(
+        "N12",
+        "the binding returns the claimed lease",
+        binding.claim_unbeaten(uuid.uuid4(), "local_nvidia").lease_id == "l",
+    )
+    binding._run = lambda work: [ucs.ClaimedLease("l", "local_nvidia", "h", 1)]
+    check(
+        "N12b",
+        "the binding returns the claimed list",
+        [c.lease_id for c in binding.claimed_unbeaten("local_nvidia")] == ["l"],
+    )
+
+    # The CLI's store factory.
+    check(
+        "N13", "no database: the claim store is None", worker._sql_unbeaten_claims({}, org) is None
+    )
+    built = worker._sql_unbeaten_claims({"SOVRA_DATABASE_URL": "sqlite://"}, org)
+    check(
+        "N14",
+        "with a database: FTF-0802's store plus the claims, for this organization, a sweep request id",
+        isinstance(built, ucb.SqlUnbeatenClaims)
+        and built._context.organization_id == org
+        and built._actor.request_id.startswith("sweep-")
+        and len(built._actor.request_id) > len("sweep-"),
+    )
+
+    # The local sweep's edges.
+    a = str(uuid.uuid4())
+    w = world()
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort(claims.holders)
+    alerts = Alerts(fail=True)
+    calls = []
+
+    def late_list(provider):
+        calls.append("list")
+        raise RuntimeError("db down")
+
+    claims.claimed_unbeaten = late_list
+    result = asyncio.run(
+        sw.sweep_local(
+            (t4.ORG,),
+            request_id="r",
+            claims_for=lambda o: claims,
+            port_for=lambda o: port,
+            store_for=lambda o: w.store,
+            alerts=alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+        )
+    )
+    r = result.organizations[0][1]
+    check(
+        "N15",
+        "a pass BLOCKED after a claim keeps its findings, its provider and the undelivered alert",
+        (r.status, r.code, r.provider, r.alerts_undelivered)
+        == ("BLOCKED", "lease_store_unavailable", "local_nvidia", 1)
+        and r.to_dict()["provider"] == "local_nvidia",
+    )
+    claims = Claims(unbeaten=[a], lost={a: "lease_has_heartbeat"}, holders={a: ["h", "active"]})
+    claims.fail = "claimed"
+    result, *_ = local([t4.ORG], claims=claims, port=LocalPort(claims.holders))
+    r = result.organizations[0][1]
+    check(
+        "N15b",
+        "a pass BLOCKED after a lost claim keeps that finding and terminated nothing",
+        r.status == "BLOCKED"
+        and [(f.lease_id, f.classification) for f in r.findings] == [(a, "claim_lost")]
+        and r.terminations == (),
+    )
+    claims = Claims(unbeaten=[a], lost={a: "lease_has_heartbeat"}, holders={a: ["h", "active"]})
+    result, w, *_ = local(
+        [t4.ORG], claims=claims, port=LocalPort(claims.holders), alerts=Alerts(fail=True)
+    )
+    r = result.organizations[0][1]
+    check(
+        "N16",
+        "a SWEPT pass: code 'swept', its findings, and nothing undelivered when nothing alerted",
+        (r.status, r.code, r.alerts_undelivered, r.terminations) == ("SWEPT", "swept", 0, ())
+        and [f.classification for f in r.findings] == ["claim_lost"],
+    )
+    claims = Claims(unbeaten=[a], holders={a: ["h", "active"]})
+    result, w, *_ = local(
+        [t4.ORG], claims=claims, port=LocalPort({a: ["other", "active"]}), alerts=Alerts(fail=True)
+    )
+    r = result.organizations[0][1]
+    check(
+        "N17",
+        "a SWEPT pass whose alert could not be delivered counts it, and keeps its termination",
+        r.status == "SWEPT" and r.alerts_undelivered == 1 and len(r.terminations) == 1,
+    )
+    for name in ("unbeaten", "claimed_unbeaten"):
+        for value, blocked in (
+            ((), True),
+            ([], False),
+            ([str(uuid.uuid4())] * sw.MAX_ACTIVE_LEASES, False),
+        ):
+            claims = Claims()
+            if name == "unbeaten":
+                claims.unbeaten = lambda provider, value=value: value
+                claims.claim_unbeaten = lambda lease_id, provider: None
+            else:
+                claims.claimed_unbeaten = lambda provider, value=value: [] if value == [] else value
+            if name == "claimed_unbeaten" and value and not isinstance(value, tuple):
+                value = [types.SimpleNamespace(lease_id=x, holder_ref="h") for x in value]
+                claims.claimed_unbeaten = lambda provider, value=value: value
+                port = LocalPort({x.lease_id: ["h", "active"] for x in value})
+            else:
+                port = LocalPort({})
+            result, *_ = local([t4.ORG], claims=claims, port=port)
+            got = result.organizations[0][1].status
+            check(
+                "N18",
+                f"{name} as {type(value).__name__} of {len(value)}: {'BLOCKED' if blocked else 'read'}",
+                (got == "BLOCKED") is blocked,
+            )
+    result, *_ = local([t4.ORG], claims_for=lambda o: None, port_for=lambda o: LocalPort({}))
+    check(
+        "N19",
+        "no claim store alone (the provider and record store exist): BLOCKED lease_store_unavailable",
+        result.organizations[0][1].code == "lease_store_unavailable",
+    )
+    check(
+        "N20",
+        "a pass that swept an organization reads SWEPT",
+        local([t4.ORG])[0].to_dict()["status"] == "SWEPT",
+    )
+    failing = Claims()
+    failing.fail = "unbeaten"
+    one_blocked = asyncio.run(
+        sw.sweep_local(
+            (t4.ORG, t4.OTHER_ORG),
+            request_id="sweep-local-n20b",
+            claims_for=lambda o: failing if o == t4.OTHER_ORG else Claims(),
+            port_for=lambda o: LocalPort({}),
+            store_for=lambda o: MemStore(),
+            alerts=Alerts(),
+            termination_alerts=Alerts(),
+            sleep=_no_sleep,
+        )
+    )
+    check(
+        "N20b",
+        "one configured organization BLOCKED makes the pass read BLOCKED (the other SWEPT)",
+        one_blocked.to_dict()["status"] == "BLOCKED"
+        and [r.status for _o, r in one_blocked.organizations] == ["SWEPT", "BLOCKED"],
+    )
+
+    # The CLI bounds, exactly.
+    saved_cli = {n: getattr(worker, n) for n in (*CLI_SAVED, "UNBEATEN_CLAIMS", "LEASE_STORE")}
+    try:
+        worker.UNBEATEN_CLAIMS = lambda environ, o: Claims()
+        worker.LEASE_STORE = lambda environ, o: object()
+        worker.RECONCILIATION_STORE = lambda environ, o, scope: MemStore()
+
+        async def nap(seconds):
+            return None
+
+        worker.SWEEP_SLEEP = nap
+
+        def rc_of(*argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return worker.main(
+                    ["device-lease", "sweep", "--organization-id", t4.ORG, *argv], env={}
+                )
+
+        saved_max = sw.MAX_PASSES
+        sw.MAX_PASSES = 2
+        try:
+            bounds = (rc_of("--passes", "2", "--every", "10"), rc_of("--passes", "3"))
+        finally:
+            sw.MAX_PASSES = saved_max
+        check(
+            "N21",
+            "the bounds are inclusive: 10 s, 3600 s, MAX_PASSES and one attempt run; one more pass does not",
+            (
+                rc_of("--every", "10"),
+                rc_of("--every", "3600"),
+                rc_of("--max-attempts", "1"),
+                *bounds,
+            )
+            == (0, 0, 0, 0, 2),
+        )
+    finally:
+        for name, value in saved_cli.items():
+            setattr(worker, name, value)
+
+
 # --- O: the deployment binds each kube context to its organizations (Control-plane ruling) ------
 
 
@@ -2948,6 +3982,8 @@ def main() -> None:
         section_j,
         section_k,
         section_l,
+        section_m,
+        section_n,
         section_o,
     ):
         section()

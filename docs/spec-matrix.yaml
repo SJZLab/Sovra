@@ -10161,8 +10161,20 @@ FTF-0809:
     (scope_org_not_bound); an unsigned Job claiming an active lease alerts; failed exec-plugin or
     token-refresh credentials alert credentials_lost; a released lease is final for its Job
     (provision never re-adopts it: lease_not_active).
-    local_nvidia waits for FTF-0802's heartbeat (P2). Proven by tests/tasks/test_ftf_0809.py and on
-    kind + Postgres (test_ftf_0809_sweeper.py, byoc-kubernetes-integration). Not self-certified
+    Proven by tests/tasks/test_ftf_0809.py and on kind + Postgres (test_ftf_0809_sweeper.py,
+    byoc-kubernetes-integration).
+    P2 (local_nvidia): device leases that NEVER beat (FTF-0802 reaps
+    the ones that stopped) are claimed first by a claim row in compute_lease_heartbeats (migration
+    0057: the primary key serializes the claim with a late first beat, the first commit wins; the
+    claim releases nothing) and only claimed leases are terminated through FTF-0808 (record project
+    "unbound": a device lease has no project; project ids are UUIDs). FTF-0802's reaper never takes
+    a claim row (expired_leases filters job_id IS NOT NULL). Live caller: `device-lease sweep
+    --organization-id ...` / SOVRA_SWEEP_ORGANIZATIONS; none configured is BLOCKED + alert. Limit:
+    an organization a host does not list is not swept by that host; the local sweep is per host,
+    a lease of a device on another host is left to that host once FTF-0802-F1 lands (until then
+    the host that sweeps an organization claims its never-beaten leases on any host). Proven by the task proof and on
+    Postgres (test_ftf_0809_p2_unbeaten.py, worker-heartbeat-integration) with both race
+    interleavings forced; simulated GPU inventory (owner rule 2026-12-02). Not self-certified
     (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once

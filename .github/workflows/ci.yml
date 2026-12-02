@@ -5856,6 +5856,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the worker heartbeat and the reaping of stopped leases against the live database
         run: uv run python3 tests/integration/test_ftf_0802_heartbeat.py
+      - name: Prove the FTF-0809-P2 claim of never-beaten leases (migration 0057, both race interleavings, device-lease sweep) against the live database
+        run: uv run python3 tests/integration/test_ftf_0809_p2_unbeaten.py
 
   zero-egress-judge-integration:
     # FTF-0617: real Postgres proof of the zero-egress judge policy's database half --
