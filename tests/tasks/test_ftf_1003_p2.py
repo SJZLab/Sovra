@@ -1926,7 +1926,15 @@ def edge_suite() -> None:
     timed = vc.ServingController(
         organization_id=ORG,
         settings=vc.ServingSettings(
-            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, probe_interval_s=0.5
+            "127.0.0.1",
+            1,
+            2,
+            3,
+            p1.SECRET_REF,
+            (Path("/srv"),),
+            Path("/run"),
+            1,
+            probe_interval_s=0.5,
         ),
         store=None,  # type: ignore[arg-type]
         secrets_source=Secret(),

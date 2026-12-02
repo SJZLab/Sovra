@@ -319,6 +319,9 @@ def _closed(client: socket.socket) -> bool:
     return data == b""
 
 
+_silent: Final = lambda *_args: None  # noqa: E731 -- http.server's log hook, silenced
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -377,7 +380,7 @@ def _handler(front: ServingFront) -> type[BaseHTTPRequestHandler]:
             # a request http.server cannot parse: a typed 400, never its HTML error page
             front.refuse(self.connection, 400, "request_malformed")
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+        # no access log: request lines never reach stderr (the CLI's event stream)
+        log_message = _silent
 
     return Handler
