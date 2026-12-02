@@ -22,6 +22,9 @@ F  cancel: foreground delete, verified absence, leftovers / errors are terminati
 G  the CLI: exit codes 0 / 3 / 2, JSON output, --evidence-out, usage errors
 H  the 08 contract block equals the module constants
 I  the pod handed to admission passes FTF-0805's REAL admit_provisioning (its scripted cluster)
+R  P3a estimate: FTF-0806's estimator on the live GPU node pool (GPU Feature Discovery labels),
+   the provider-neutral DeviceDescriptor, unknown facts, heterogeneous pools, every BLOCKED path,
+   the 08-domain ByocComputeEstimate, and the `byoc-kubernetes estimate` CLI
 
 Run: `uv run python3 tests/tasks/test_ftf_0804.py`
 """
@@ -236,6 +239,7 @@ def node(
     name: str = "n",
     taints: list | None = None,
     product: str | None = None,
+    memory: str | None = None,
 ) -> dict:
     alloc = {"cpu": "4", "memory": "8Gi"}
     if gpus is not None:
@@ -246,6 +250,8 @@ def node(
     metadata: dict = {"name": name}
     if product is not None:
         metadata["labels"] = {"nvidia.com/gpu.product": product}
+    if memory is not None:
+        metadata.setdefault("labels", {})["nvidia.com/gpu.memory"] = memory
     return {
         "metadata": metadata,
         "spec": spec,
@@ -1963,6 +1969,7 @@ def section_h() -> None:
         block.get("statuses")
         == {
             "AVAILABLE": 0,
+            "ESTIMATED": 0,
             "SUBMITTED": 0,
             "STATUS": 0,
             "LOGS": 0,
@@ -1976,7 +1983,7 @@ def section_h() -> None:
         "H10",
         "declared worker entry and commands",
         block.get("worker_entry") == "python -m workers.training byoc-kubernetes"
-        and block.get("commands") == ["validate", "submit", "status", "logs", "cancel"],
+        and block.get("commands") == ["validate", "estimate", "submit", "status", "logs", "cancel"],
     )
     check(
         "H11",
@@ -3033,6 +3040,7 @@ def section_p() -> None:
                 "name": "gpu-1",
                 "allocatable_gpus": 4,
                 "product": "NVIDIA-A100-SXM4-80GB",
+                "memory_mib": None,
                 "ready": True,
                 "schedulable": True,
                 "blocking_taints": [["nvidia.com/gpu", "present", "NoSchedule"]],
@@ -3711,6 +3719,628 @@ def section_p() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# R P3a estimate (FTF-0806's estimator on the live GPU node pool)
+# ------------------------------------------------------------------------------------------------
+
+A100 = "NVIDIA A100-SXM4-80GB"
+GFD_SOURCE = "kubernetes node labels nvidia.com/gpu.product, nvidia.com/gpu.memory"
+MIB = 1024 * 1024
+
+
+def _load_0806():
+    sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+    spec = importlib.util.spec_from_file_location(
+        "t0806", ROOT / "tests" / "tasks" / "test_ftf_0806.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    with redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def gfd_cluster(gpus: str = "4", product: str | None = A100, memory: str | None = "81920", **kw):
+    return gpu_cluster(gpus, product=product, memory=memory, **kw)
+
+
+def section_r() -> None:
+    import workers.training.compute_estimation as ce
+
+    t6 = _load_0806()
+    defs = json.loads(
+        (ROOT / "packages" / "contracts" / "jsonschema" / "08-domain.schema.json").read_text()
+    )["$defs"]
+
+    def valid(result, name: str = "EstimateResult") -> bool:
+        return t6.t3.validate(defs[name], defs, result.to_dict())
+
+    def ereq(**over):
+        return t6.request(device_uuid="", **over)
+
+    def estimate(k, gpus: int = 1, **over):
+        return provider(k).estimate_now(gpus, ereq(**over))
+
+    # One A100 node with the device plugin: ESTIMATED from the node's live labels.
+    one = estimate(gfd_cluster())
+    d = one.to_dict()
+    check(
+        "R1",
+        "a GPU pool with GPU Feature Discovery labels -> ESTIMATED by FTF-0806's estimator",
+        isinstance(one, ce.ComputeEstimate)
+        and d["status"] == "ESTIMATED"
+        and d["kind"] == "estimate"
+        and d["provider"] == "byoc_kubernetes"
+        and d["rule_version"] == "compute_estimate.v1",
+    )
+    check(
+        "R2",
+        "the device is the pool's nodes, product, per-device memory and count, with its source",
+        d["device"]
+        == {
+            "nodes": ["gpu-1"],
+            "product": A100,
+            "memory_per_device_bytes": 81920 * MIB,
+            "count": 1,
+            "source": GFD_SOURCE,
+        },
+    )
+    local = t6.est().to_dict()
+    check(
+        "R3",
+        "one BYOC GPU estimates exactly as the same local device (duration, cost, budget)",
+        d["duration"] == local["duration"]
+        and d["cost"] == local["cost"]
+        and d["budget"] == local["budget"]
+        and d["rate_profile"] == local["rate_profile"]
+        and d["config_sha256"] == local["config_sha256"],
+    )
+    check(
+        "R4",
+        "memory fit: FTF-0702's rule on the label's total; free memory is unknown (None), not assumed",
+        {k: v for k, v in d["memory_fit"].items() if k != "device_memory_free_bytes"}
+        == {k: v for k, v in local["memory_fit"].items() if k != "device_memory_free_bytes"}
+        and d["memory_fit"]["device_memory_free_bytes"] is None
+        and d["memory_fit"]["status"] == "fits",
+    )
+    check(
+        "R5",
+        "the result validates against 08-domain EstimateResult and ByocComputeEstimate, not the local shape",
+        valid(one) and valid(one, "ByocComputeEstimate") and not valid(one, "ComputeEstimate"),
+    )
+    check(
+        "R6",
+        "a local estimate does not validate as a BYOC one",
+        not t6.t3.validate(defs["ByocComputeEstimate"], defs, local),
+    )
+    # Two GPUs: priced per GPU-hour for both devices; throughput scaling is not assumed.
+    two = estimate(gfd_cluster(), 2).to_dict()
+    check(
+        "R7",
+        "2 GPUs: worst-case cost is twice the 1-GPU worst case (rate x devices x wall-clock cap)",
+        two["device"]["count"] == 2
+        and two["cost"]["max"]
+        == {
+            "amount": str(2 * __import__("decimal").Decimal(d["cost"]["max"]["amount"])),
+            "currency": "USD",
+        }
+        and two["cost"]["max"]["amount"] == "9.6000",
+    )
+    check(
+        "R8",
+        "2 GPUs: a one-device throughput gives no duration (throughput_device_count_unmodelled)",
+        two["duration"]["min_seconds"] is None
+        and two["duration"]["unknown_reason"] == "throughput_device_count_unmodelled"
+        and two["duration"]["exceeds_wall_clock_cap"] is None
+        and two["cost"]["min"] is None
+        and two["cost"]["unknown_reason"] == "throughput_device_count_unmodelled",
+    )
+    check(
+        "R9",
+        "2 GPUs: a model that fits one device fits",
+        two["memory_fit"]["status"] == "fits" and two["memory_fit"]["unknown_reason"] is None,
+    )
+    big = t6.model(parameter_count=70_000_000_000)
+    big2 = estimate(gfd_cluster(), 2, model=big).to_dict()["memory_fit"]
+    big1 = estimate(gfd_cluster(), 1, model=big).to_dict()["memory_fit"]
+    check(
+        "R10",
+        "2 GPUs, a model larger than one device: unknown (sharding is not modelled), never fits",
+        big2["status"] == "unknown"
+        and big2["unknown_reason"] == "multi_device_memory_unmodelled"
+        and big2["required_bytes"] == big1["required_bytes"] > big2["usable_bytes"],
+    )
+    check(
+        "R11",
+        "1 GPU, the same model: does_not_fit",
+        big1["status"] == "does_not_fit" and big1["unknown_reason"] is None,
+    )
+    check(
+        "R12",
+        "multi-GPU estimates validate against 08-domain",
+        valid(estimate(gfd_cluster(), 2)) and valid(estimate(gfd_cluster(), 2, model=big)),
+    )
+    # Facts the cluster does not report stay unknown.
+    nomem = estimate(gfd_cluster(memory=None))
+    nm = nomem.to_dict()
+    check(
+        "R13",
+        "no memory label: memory fit unknown (device_memory_unavailable), nothing assumed",
+        nm["memory_fit"]["status"] == "unknown"
+        and nm["memory_fit"]["unknown_reason"] == "device_memory_unavailable"
+        and nm["memory_fit"]["usable_bytes"] is None
+        and nm["memory_fit"]["device_memory_total_bytes"] is None
+        and nm["memory_fit"]["required_bytes"] is None
+        and nm["device"]["memory_per_device_bytes"] is None
+        and valid(nomem),
+    )
+    check(
+        "R14",
+        "no memory label: cost and duration still come from the dated rate and the throughput",
+        nm["cost"] == d["cost"] and nm["duration"] == d["duration"],
+    )
+    noprod = estimate(gfd_cluster(product=None))
+    npd = noprod.to_dict()
+    check(
+        "R15",
+        "no product label: product unknown, so a measured throughput cannot apply (mismatch)",
+        npd["device"]["product"] is None
+        and npd["duration"]["unknown_reason"] == "throughput_device_mismatch"
+        and npd["memory_fit"]["status"] == "fits"
+        and valid(noprod),
+    )
+    t4 = estimate(
+        gfd_cluster(product="Tesla T4", memory="15360"),
+        throughput=t6.throughput(device_name="Tesla T4"),
+    )
+    check(
+        "R16",
+        "a T4 pool: its own label memory and a T4 throughput apply",
+        t4.to_dict()["memory_fit"]["device_memory_total_bytes"] == 15360 * MIB
+        and t4.to_dict()["duration"]["unknown_reason"] is None
+        and t4.to_dict()["duration"]["min_seconds"] == d["duration"]["min_seconds"],
+    )
+    for i, label in enumerate(("", "-1", "80GB", "\u0663", "0", " 81920", "81920 ", "1e5", "+5")):
+        bad = estimate(gfd_cluster(memory=label)).to_dict()
+        check(
+            "R17",
+            f"an unreadable memory label is unknown, never parsed loosely ({i})",
+            bad["device"]["memory_per_device_bytes"] is None
+            and bad["memory_fit"]["unknown_reason"] == "device_memory_unavailable",
+        )
+    check(
+        "R18",
+        "an empty product label is unknown",
+        estimate(gfd_cluster(product="")).to_dict()["device"]["product"] is None,
+    )
+    check(
+        "R19",
+        "validate reports each GPU node's memory label (MiB)",
+        provider(gfd_cluster()).validate_now().to_dict()["gpu_pool"]["nodes"][0]["memory_mib"]
+        == 81920,
+    )
+    # Heterogeneous pools: the estimate would depend on where the job lands.
+    k = gfd_cluster()
+    k.nodes.append(node("4", name="gpu-2", product="Tesla T4", memory="15360"))
+    het = estimate(k)
+    check(
+        "R20",
+        "two eligible nodes with different products -> BLOCKED gpu_pool_heterogeneous (not external)",
+        isinstance(het, ce.BlockedEstimate)
+        and het.code == "gpu_pool_heterogeneous"
+        and het.provider == "byoc_kubernetes"
+        and het.blocked_external is False
+        and "Tesla T4/15360 MiB" in het.detail
+        and f"{A100}/81920 MiB" in het.detail
+        and valid(het),
+    )
+    k = gfd_cluster()
+    k.nodes.append(node("4", name="gpu-2", product=A100, memory="40960"))
+    check(
+        "R21",
+        "same product, different memory -> heterogeneous",
+        estimate(k).code == "gpu_pool_heterogeneous",
+    )
+    k = gfd_cluster()
+    k.nodes.append(node("4", name="gpu-2", product=A100))
+    het3 = estimate(k)
+    check(
+        "R22",
+        "one node with and one without the memory label -> heterogeneous ('unknown' named)",
+        het3.code == "gpu_pool_heterogeneous" and f"{A100}/unknown MiB" in het3.detail,
+    )
+    k = gfd_cluster()
+    k.nodes.append(node("4", name="gpu-2", product="Tesla T4", memory="15360", unschedulable=True))
+    k.nodes.append(node("1", name="gpu-3", product="Tesla T4", memory="15360"))
+    k.nodes.append(node("4", name="gpu-4", product="Tesla T4", memory="15360", ready="False"))
+    k.nodes.append(
+        node(
+            "4",
+            name="gpu-5",
+            product="Tesla T4",
+            memory="15360",
+            taints=[{"key": "dedicated", "value": "x", "effect": "NoSchedule"}],
+        )
+    )
+    only = estimate(k, 2).to_dict()
+    check(
+        "R23",
+        "only nodes that could take the job count: cordoned, too small, NotReady, untolerated ignored",
+        only["status"] == "ESTIMATED" and only["device"]["nodes"] == ["gpu-1"],
+    )
+    k = gfd_cluster()
+    k.nodes.append(node("8", name="gpu-0", product=A100, memory="81920"))
+    check(
+        "R24",
+        "identical eligible nodes are one pool (all named, sorted)",
+        estimate(k).to_dict()["device"]["nodes"] == ["gpu-0", "gpu-1"],
+    )
+    # BLOCKED paths: capacity, cluster, tenant, request.
+    k = gfd_cluster()
+    k.daemonsets = []
+    noplug = estimate(k)
+    check(
+        "R25",
+        "no ready device plugin -> gpu_capacity_unavailable, blocked_external (never an assumed device)",
+        isinstance(noplug, ce.BlockedEstimate)
+        and noplug.code == "gpu_capacity_unavailable"
+        and noplug.blocked_external is True
+        and noplug.provider == "byoc_kubernetes"
+        and "no ready NVIDIA device plugin" in noplug.detail
+        and valid(noplug),
+    )
+    small = estimate(gfd_cluster("1"), 2)
+    check(
+        "R26",
+        "too few GPUs on any eligible node -> gpu_capacity_unavailable, blocked_external",
+        small.code == "gpu_capacity_unavailable" and small.blocked_external is True,
+    )
+    check(
+        "R27",
+        "a CPU-only cluster -> gpu_capacity_unavailable, blocked_external",
+        estimate(FakeK8s()).code == "gpu_capacity_unavailable",
+    )
+    k = gfd_cluster()
+    k.fail["nodes"] = R(1, "", "Error from server (Forbidden): nodes is forbidden")
+    forbidden = estimate(k)
+    check(
+        "R28",
+        "a node list the cluster refuses -> cluster_unreachable, not external, never a guess",
+        forbidden.code == "cluster_unreachable" and forbidden.blocked_external is False,
+    )
+    k = gfd_cluster()
+    k.nodes = [{"metadata": {}, "spec": {}, "status": {}}]
+    check(
+        "R29", "a malformed node -> cluster_unreachable", estimate(k).code == "cluster_unreachable"
+    )
+    k = gfd_cluster()
+    k.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    other = estimate(k)
+    check(
+        "R30",
+        "another tenant's namespace -> namespace_not_assigned_to_tenant, no node read",
+        other.code == "namespace_not_assigned_to_tenant"
+        and other.provider == "byoc_kubernetes"
+        and not any("nodes" in c[0] for c in k.calls),
+    )
+    k = gfd_cluster()
+    del k.namespace["metadata"]["labels"][bk.PROJECT_LABEL]
+    check(
+        "R31",
+        "a namespace with no project -> namespace_project_unbound",
+        estimate(k).code == "namespace_project_unbound",
+    )
+    k = gfd_cluster()
+    k.fail["namespace"] = R(1, "", "Unable to connect to the server")
+    check(
+        "R32",
+        "an unreachable namespace read -> cluster_unreachable",
+        estimate(k).code == "cluster_unreachable",
+    )
+    k = gfd_cluster()
+    cpu = estimate(k, 0)
+    check(
+        "R33",
+        "a CPU-only job -> cpu_estimate_unsupported (no per-GPU-hour estimate), no node read",
+        cpu.code == "cpu_estimate_unsupported"
+        and cpu.blocked_external is False
+        and not any("nodes" in c[0] for c in k.calls)
+        and valid(cpu),
+    )
+    k = gfd_cluster()
+    k.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    check(
+        "R34",
+        "the tenant check comes before the CPU check",
+        estimate(k, 0).code == "namespace_not_assigned_to_tenant",
+    )
+    for i, bad in enumerate((-1, 17, True, "1", 1.0, None)):
+        k = gfd_cluster()
+        r = provider(k).estimate_now(bad, ereq())
+        check(
+            "R35",
+            f"a malformed GPU count is invalid_estimate_request before any cluster read ({i})",
+            r.code == "invalid_estimate_request" and k.calls == [],
+        )
+    check(
+        "R36",
+        "16 GPUs is accepted as a count",
+        estimate(gfd_cluster("16"), 16).status == "ESTIMATED",
+    )
+    # FTF-0806's own checks keep their codes, now on the BYOC provider.
+    for tag, over, code in (
+        ("R37", {"rate_profile": None}, "rate_profile_unavailable"),
+        ("R38", {"rate_profile": t6.rate(rate_unit="per_hour")}, "rate_profile_wrong_unit"),
+        ("R39", {"rate_profile": t6.rate(expires_at=t6.NOW)}, "rate_profile_expired"),
+        ("R40", {"model": t6.model(artifact_id="x")}, "model_facts_mismatch"),
+        ("R41", {"as_of": datetime(2026, 12, 1)}, "invalid_estimate_request"),
+    ):
+        r = estimate(gfd_cluster(), **over)
+        check(
+            tag,
+            f"{code} on BYOC, provider byoc_kubernetes",
+            r.code == code and r.provider == "byoc_kubernetes" and valid(r),
+        )
+    tampered = ce.ResolvedTrainingConfig(doc=t6.resolved().doc, config_sha256="0" * 64)
+    check(
+        "R42",
+        "a config that does not hash to its sha256 -> config_integrity_failed",
+        estimate(gfd_cluster(), config=tampered).code == "config_integrity_failed",
+    )
+    # The digest binds every input, including the live node facts.
+    base = d["inputs_sha256"]
+    check(
+        "R43",
+        "the same inputs give the same input digest",
+        estimate(gfd_cluster()).to_dict()["inputs_sha256"] == base,
+    )
+    k = gfd_cluster()
+    k.namespace["metadata"]["uid"] = "ns-uid-2"
+    changed = (
+        estimate(gfd_cluster(memory="81921")).to_dict()["inputs_sha256"],
+        estimate(gfd_cluster(gpus="8")).to_dict()["inputs_sha256"],
+        estimate(k).to_dict()["inputs_sha256"],
+        estimate(gfd_cluster(), 2).to_dict()["inputs_sha256"],
+        estimate(
+            gfd_cluster(), rate_profile=t6.rate(rate_amount=__import__("decimal").Decimal("2.41"))
+        ).to_dict()["inputs_sha256"],
+    )
+    check(
+        "R44",
+        "node memory, node size, namespace uid, GPU count and rate all bind the digest",
+        base not in changed and len(set(changed)) == 5,
+    )
+    check("R45", "the BYOC digest differs from the local one", base != local["inputs_sha256"])
+    # estimate_on_device refuses a malformed descriptor.
+    good = ce.DeviceDescriptor(
+        provider="byoc_kubernetes",
+        name=A100,
+        memory_total_bytes=81920 * MIB,
+        memory_free_bytes=None,
+        count=1,
+        source=GFD_SOURCE,
+        block={
+            "nodes": ["n"],
+            "product": A100,
+            "memory_per_device_bytes": 81920 * MIB,
+            "count": 1,
+            "source": GFD_SOURCE,
+        },
+        facts={},
+    )
+    check(
+        "R46",
+        "a well-formed descriptor estimates",
+        ce.estimate_on_device(good, ereq()).status == "ESTIMATED",
+    )
+    import dataclasses
+
+    for i, over in enumerate(
+        (
+            {"provider": "aws"},
+            {"name": ""},
+            {"name": 5},
+            {"memory_total_bytes": 0},
+            {"memory_total_bytes": True},
+            {"memory_total_bytes": 1.5},
+            {"memory_free_bytes": -1},
+            {"count": 0},
+            {"count": True},
+            {"count": "1"},
+            {"source": ""},
+            {"source": None},
+            {"block": []},
+        )
+    ):
+        r = ce.estimate_on_device(dataclasses.replace(good, **over), ereq())
+        check(
+            "R47",
+            f"a malformed descriptor is invalid_estimate_request ({i})",
+            r.code == "invalid_estimate_request",
+        )
+    check(
+        "R48",
+        "a non-descriptor is invalid_estimate_request",
+        ce.estimate_on_device(t6.device(), ereq()).code == "invalid_estimate_request",
+    )
+    r = ce.estimate_on_device(good, ereq(train_record_count=0))
+    check(
+        "R49",
+        "a malformed request on BYOC is invalid_estimate_request, provider byoc_kubernetes",
+        r.code == "invalid_estimate_request" and r.provider == "byoc_kubernetes",
+    )
+    check(
+        "R50",
+        "the local descriptor reproduces the local device block and digest input",
+        ce.DeviceDescriptor.from_inventory(t6.device()).block == local["device"]
+        and ce.DeviceDescriptor.from_inventory(t6.device()).facts == t6.device().to_dict()
+        and ce.DeviceDescriptor.from_inventory(t6.device()).count == 1,
+    )
+    check(
+        "R51",
+        "08-domain: the estimate codes, reasons and providers equal the module",
+        defs["EstimateBlockedCode"]["enum"] == list(ce.ESTIMATE_BLOCKED_CODES)
+        and defs["EstimateUnknownReason"]["enum"] == list(ce.UNKNOWN_REASONS)
+        and defs["EstimateProvider"]["enum"] == list(ce.ESTIMATE_PROVIDERS)
+        and {"$ref": "#/$defs/ByocComputeEstimate"} in defs["EstimateResult"]["oneOf"],
+    )
+    for tag, mutate in (
+        ("R52", lambda x: x["device"].update(count=0)),
+        ("R53", lambda x: x["device"].update(nodes=[])),
+        ("R54", lambda x: x["memory_fit"].update(device_memory_free_bytes=1)),
+        ("R55", lambda x: x.update(provider="local_nvidia")),
+        ("R56", lambda x: x["device"].pop("source")),
+    ):
+        bad = copy.deepcopy(d)
+        mutate(bad)
+        check(
+            tag,
+            "a tampered BYOC estimate is refused by 08-domain",
+            not t6.t3.validate(defs["EstimateResult"], defs, bad),
+        )
+    check(
+        "R57",
+        "estimate is a coroutine on the provider",
+        asyncio.iscoroutinefunction(bk.BYOCKubernetesProvider.estimate),
+    )
+    check(
+        "R58",
+        "the async estimate returns the same result",
+        asyncio.run(provider(gfd_cluster()).estimate(1, ereq())).to_dict() == d,
+    )
+    # The CLI: `python -m workers.training byoc-kubernetes estimate`.
+    seen: list = []
+
+    def loader(organization_id, **ids):
+        seen.append((organization_id, ids))
+        return worker_binding.StoredEstimateInputs(
+            config=t6.resolved(), budget=t6.budget(), rate_profile=t6.rate()
+        )
+
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    import workers.training.compute_estimate_binding as worker_binding
+
+    saved = worker._stored_inputs_loader
+    worker._stored_inputs_loader = lambda environ: loader
+    exp, cost = "33333333-3333-4333-8333-333333333333", t6.RATE_ID
+    try:
+        argv = [
+            "byoc-kubernetes",
+            "estimate",
+            *scope(),
+            "--experiment-id",
+            exp,
+            "--cost-profile-id",
+            cost,
+            "--gpu-count",
+            "1",
+        ]
+        rc, out, _ = run_cli(argv, gfd_cluster())
+        check(
+            "R59",
+            "CLI estimate -> exit 0, an ESTIMATED byoc_kubernetes JSON",
+            rc == 0
+            and out["status"] == "ESTIMATED"
+            and out["provider"] == "byoc_kubernetes"
+            and out["device"]["nodes"] == ["gpu-1"],
+        )
+        import uuid as _uuid
+
+        check(
+            "R60",
+            "the stored inputs are read under the provider's own organization and project",
+            seen[-1]
+            == (
+                _uuid.UUID(ORG),
+                {
+                    "project_id": _uuid.UUID(PROJ),
+                    "experiment_id": _uuid.UUID(exp),
+                    "cost_profile_id": _uuid.UUID(cost),
+                },
+            ),
+        )
+        check(
+            "R61",
+            "without declared facts the model and throughput are unknown",
+            out["memory_fit"]["unknown_reason"] == "model_facts_unavailable"
+            and out["duration"]["unknown_reason"] == "throughput_unavailable",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = Path(tmp) / "facts.json"
+            facts.write_text(
+                json.dumps(
+                    {
+                        "model": {
+                            **{
+                                f: getattr(t6.model(), f)
+                                for f in (
+                                    "artifact_id",
+                                    "weights_digest",
+                                    "model_family",
+                                    "parameter_count",
+                                    "max_context_tokens",
+                                    "supports_gradient_checkpointing",
+                                )
+                            },
+                            "method_support": ["lora", "qlora"],
+                            "quantization_support": ["nf4"],
+                        },
+                        "train_record_count": 1200,
+                        "throughput": {
+                            "tokens_per_second": 2048,
+                            "device_name": A100,
+                            "source": "fixture",
+                            "measured_at": "2026-11-29T12:00:00+00:00",
+                        },
+                    }
+                )
+            )
+            rc2, out2, _ = run_cli([*argv, "--declared-facts", str(facts)], gfd_cluster())
+        check(
+            "R62",
+            "declared facts reach the estimate (fit and duration known)",
+            rc2 == 0
+            and out2["memory_fit"]["status"] == "fits"
+            and out2["duration"]["min_seconds"] == d["duration"]["min_seconds"],
+        )
+        k = gfd_cluster()
+        k.daemonsets = []
+        rc3, out3, _ = run_cli(argv, k)
+        check(
+            "R63",
+            "CLI: no GPU pool -> exit 3, BLOCKED gpu_capacity_unavailable, blocked_external",
+            rc3 == 3
+            and out3["code"] == "gpu_capacity_unavailable"
+            and out3["blocked_external"] is True,
+        )
+        rc4, _, err4 = run_cli([*argv[:-1], "-2"], gfd_cluster())
+        check(
+            "R64",
+            "CLI: a negative GPU count is BLOCKED invalid_estimate_request (exit 3)",
+            rc4 == 3,
+        )
+        rc5, _, err5 = run_cli([("not-a-uuid" if a == exp else a) for a in argv], gfd_cluster())
+        check(
+            "R65",
+            "CLI: a malformed experiment id is a usage error (exit 2)",
+            rc5 == 2 and "USAGE_ERROR" in err5,
+        )
+
+        def refusing(organization_id, **ids):
+            raise ValueError("training experiment refused: experiment_not_found")
+
+        worker._stored_inputs_loader = lambda environ: refusing
+        rc6, _, err6 = run_cli(argv, gfd_cluster())
+        check(
+            "R66",
+            "CLI: an experiment the tenant cannot see is a usage error naming the code",
+            rc6 == 2 and "experiment_not_found" in err6,
+        )
+        rc7, _, _ = run_cli([a for a in argv if a not in ("--gpu-count", "1")], gfd_cluster())
+        check("R67", "CLI: --gpu-count is required", rc7 == 2)
+    finally:
+        worker._stored_inputs_loader = saved
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -3728,6 +4358,7 @@ def main() -> None:
         section_l,
         section_p,
         section_q,
+        section_r,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

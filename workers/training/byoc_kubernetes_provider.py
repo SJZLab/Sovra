@@ -72,6 +72,13 @@ from typing import Literal, cast
 
 from packages.security.log_redaction import LogRedactionError, redact_text
 
+from workers.training.compute_estimation import (
+    BlockedEstimate,
+    ComputeEstimate,
+    DeviceDescriptor,
+    EstimateRequest,
+    estimate_on_device,
+)
 from workers.training.provisioning_security_policies import (
     GPU_RESOURCE,
     Endpoint,
@@ -110,7 +117,14 @@ __all__ = [
 ]
 
 PROVIDER_KIND = "byoc_kubernetes"
-OPERATIONS: tuple[str, ...] = ("validate", "provision", "get_status", "get_logs", "terminate")
+OPERATIONS: tuple[str, ...] = (
+    "validate",
+    "estimate",
+    "provision",
+    "get_status",
+    "get_logs",
+    "terminate",
+)
 JOB_STATES: tuple[str, ...] = (
     "pending",
     "running",
@@ -180,6 +194,10 @@ _DEVICE_PLUGIN_IMAGE = re.compile(r"(^|/)nvidia/k8s-device-plugin([:@]|$)")
 _TAINT_EFFECTS_BLOCKING = ("NoSchedule", "NoExecute")
 _LABEL_KEY = re.compile(r"([a-z0-9.-]{1,253}/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
 GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
+# NVIDIA GPU Feature Discovery's per-device memory label, in MiB (total memory; no free memory).
+GPU_MEMORY_LABEL = "nvidia.com/gpu.memory"
+MIB = 1024 * 1024
+MAX_GPUS_PER_JOB = 16
 # Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
 _DECISIVE_CONDITIONS = (
     "Complete",
@@ -277,7 +295,7 @@ def _request_valid(request: object) -> bool:
         and _int_in(request.cpu_millicores, 10, 256_000)
         and _int_in(request.memory_mib, 16, 4 * 1024 * 1024)
         and _int_in(request.ephemeral_storage_mib, 1, 4 * 1024 * 1024)
-        and _int_in(request.gpu_count, 0, 16)
+        and _int_in(request.gpu_count, 0, MAX_GPUS_PER_JOB)
         and _int_in(request.active_deadline_seconds, 1, 7 * 24 * 3600)
     )
 
@@ -527,6 +545,15 @@ LogsResult = KubernetesJobLogs | Unsuccessful
 TerminateResult = KubernetesJobCancelled | Unsuccessful
 
 
+def _estimate_blocked(code: str, detail: str, external: bool = False) -> BlockedEstimate:
+    return BlockedEstimate(
+        provider="byoc_kubernetes",
+        code=code,
+        detail=detail[:MAX_DETAIL_CHARS],
+        blocked_external=external,
+    )
+
+
 def _refused(operation: str, code: str, detail: str) -> KubernetesJobRefused:
     return KubernetesJobRefused(
         "byoc_kubernetes", "REFUSED", operation, code, detail[:MAX_DETAIL_CHARS]
@@ -592,6 +619,7 @@ class GpuNode:
     name: str
     allocatable_gpus: int
     product: str | None
+    memory_mib: int | None
     ready: bool
     schedulable: bool
     blocking_taints: tuple[tuple[str, str, str], ...]
@@ -606,6 +634,7 @@ class GpuNode:
             "name": self.name,
             "allocatable_gpus": self.allocatable_gpus,
             "product": self.product,
+            "memory_mib": self.memory_mib,
             "ready": self.ready,
             "schedulable": self.schedulable,
             "blocking_taints": [list(t) for t in self.blocking_taints],
@@ -643,6 +672,10 @@ class GpuPool:
     def max_eligible_gpus(self) -> int:
         return max([n.allocatable_gpus for n in self.nodes if n.eligible], default=0)
 
+    def fitting(self, gpu_count: int) -> tuple[GpuNode, ...]:
+        """The eligible nodes large enough to take a job of `gpu_count` GPUs."""
+        return tuple(n for n in self.nodes if n.eligible and n.allocatable_gpus >= gpu_count)
+
     @property
     def plugin_ready(self) -> bool:
         return any(d.ready > 0 for d in self.device_plugins)
@@ -664,14 +697,7 @@ class GpuPool:
     def tolerations(self, gpu_count: int) -> list[dict[str, str]]:
         """Exactly the blocking taints of the nodes that could take this job, all of them on
         operator-approved keys (an untolerated taint already made its node ineligible)."""
-        seen = sorted(
-            {
-                t
-                for n in self.nodes
-                if n.eligible and n.allocatable_gpus >= gpu_count
-                for t in n.blocking_taints
-            }
-        )
+        seen = sorted({t for n in self.fitting(gpu_count) for t in n.blocking_taints})
         out = []
         for key, value, effect in seen:
             tol = {"key": key, "operator": "Equal", "value": value, "effect": effect}
@@ -738,16 +764,26 @@ def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
             taints.append((key, value, effect))
     if gpus == 0:
         return None
-    product = _object(metadata, "labels").get(GPU_PRODUCT_LABEL)
+    labels = _object(metadata, "labels")
+    product = labels.get(GPU_PRODUCT_LABEL)
     return GpuNode(
         name=name,
         allocatable_gpus=gpus,
-        product=product if isinstance(product, str) else None,
+        product=product if isinstance(product, str) and product else None,
+        memory_mib=_memory_mib(labels.get(GPU_MEMORY_LABEL)),
         ready=ready,
         schedulable=spec.get("unschedulable") is not True,
         blocking_taints=tuple(sorted(taints)),
         untolerated_taints=tuple(sorted({k for k, _, _ in taints if k not in tolerated})),
     )
+
+
+def _memory_mib(label: object) -> int | None:
+    """GPU Feature Discovery's memory label as a positive number of MiB; anything else (absent,
+    empty, signed, non-ASCII digits) is not a readable fact and stays unknown."""
+    if not isinstance(label, str) or re.fullmatch(r"[0-9]+", label) is None:
+        return None
+    return int(label) or None
 
 
 def _device_plugin(daemonset: object) -> DevicePlugin | None:
@@ -1020,14 +1056,14 @@ class BYOCKubernetesProvider:
         except _Malformed as exc:
             return _blocked(operation, "cluster_unreachable", f"malformed node list: {exc}")
 
-    def _gpu_capacity(self, gpu_count: int) -> GpuPool | Unsuccessful:
-        pool = self._discover_gpu_pool("provision")
+    def _gpu_capacity(self, gpu_count: int, operation: str) -> GpuPool | Unsuccessful:
+        pool = self._discover_gpu_pool(operation)
         if not isinstance(pool, GpuPool):
             return pool
         blocker = pool.blocker(gpu_count)
         if blocker is not None:
             return _blocked(
-                "provision",
+                operation,
                 "gpu_capacity_unavailable",
                 blocker,
                 blocked_external=True,
@@ -1209,6 +1245,68 @@ class BYOCKubernetesProvider:
             observed_at=self._now(),
         )
 
+    async def estimate(
+        self, gpu_count: int, request: EstimateRequest
+    ) -> ComputeEstimate | BlockedEstimate:
+        """Section 18 `estimate` (FTF-0806's estimator on this cluster's live GPU node pool)."""
+        return await asyncio.to_thread(self.estimate_now, gpu_count, request)
+
+    def estimate_now(
+        self, gpu_count: int, request: EstimateRequest
+    ) -> ComputeEstimate | BlockedEstimate:
+        """Estimate a job of `gpu_count` GPUs on the nodes that could take it. Every device fact
+        comes from live node objects (GPU Feature Discovery's product and memory labels); what no
+        node reports stays unknown. A pool that cannot take the job is `gpu_capacity_unavailable`
+        (`blocked_external`), exactly as `provision` would find it; nodes that differ in product or
+        memory are `gpu_pool_heterogeneous` (the estimate would depend on where the job lands)."""
+        if not _int_in(gpu_count, 0, MAX_GPUS_PER_JOB):
+            return _estimate_blocked("invalid_estimate_request", "the GPU count is malformed")
+        checked = self._assigned_namespace("estimate")
+        if not isinstance(checked, str):
+            return _estimate_blocked(checked.code, checked.detail)
+        if gpu_count == 0:
+            return _estimate_blocked(
+                "cpu_estimate_unsupported", "a CPU-only job has no per-GPU-hour estimate"
+            )
+        pool = self._gpu_capacity(gpu_count, "estimate")
+        if not isinstance(pool, GpuPool):
+            external = isinstance(pool, KubernetesJobBlocked) and pool.blocked_external
+            return _estimate_blocked(pool.code, pool.detail, external)
+        nodes = pool.fitting(gpu_count)
+        kinds = sorted({(n.product or "", n.memory_mib or 0) for n in nodes})
+        if len(kinds) != 1:
+            return _estimate_blocked(
+                "gpu_pool_heterogeneous",
+                "the nodes that could take the job differ: "
+                + ", ".join(f"{p or 'unknown'}/{m or 'unknown'} MiB" for p, m in kinds),
+            )
+        node = nodes[0]
+        memory = None if node.memory_mib is None else node.memory_mib * MIB
+        source = f"kubernetes node labels {GPU_PRODUCT_LABEL}, {GPU_MEMORY_LABEL}"
+        device = DeviceDescriptor(
+            provider="byoc_kubernetes",
+            name=node.product,
+            memory_total_bytes=memory,
+            memory_free_bytes=None,
+            count=gpu_count,
+            source=source,
+            block={
+                "nodes": [n.name for n in nodes],
+                "product": node.product,
+                "memory_per_device_bytes": memory,
+                "count": gpu_count,
+                "source": source,
+            },
+            facts={
+                "namespace": self._namespace,
+                "namespace_uid": checked,
+                "gpu_count": gpu_count,
+                "nodes": [n.to_dict() for n in nodes],
+                "device_plugins": [d.to_dict() for d in pool.device_plugins],
+            },
+        )
+        return estimate_on_device(device, request)
+
     async def provision(self, request: KubernetesJobRequest) -> ProvisionResult:
         """Section 18 `provision`: admit the namespace, then submit one Job, or a typed result."""
         return await asyncio.to_thread(self.provision_now, request)
@@ -1233,7 +1331,7 @@ class BYOCKubernetesProvider:
             )
         pool = None
         if request.gpu_count:
-            found = self._gpu_capacity(request.gpu_count)
+            found = self._gpu_capacity(request.gpu_count, "provision")
             if not isinstance(found, GpuPool):
                 return found
             pool = found
