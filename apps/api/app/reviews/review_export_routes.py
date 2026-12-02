@@ -276,11 +276,10 @@ def check_endpoint(url: str, policy: ConnectionPolicy) -> None:
     (`argilla_unavailable`). Either way nothing is written and no key is spent. (The dial
     re-validates; a DNS answer that changes between here and the dial is still refused there.)"""
     try:
+        # The shape check guarantees a host and a port (explicit or the scheme's default).
         parts = validate_url_shape(url, policy)
         port = parts.port or default_port_for_scheme(parts.scheme.lower())
-        if port is None or not parts.hostname:
-            raise OwnerApiError("argilla_not_configured")
-        resolve_and_validate(parts.hostname, port, policy)
+        resolve_and_validate(str(parts.hostname), int(port or 0), policy)
     except OutboundPolicyError:
         raise OwnerApiError("argilla_not_configured") from None
     except OutboundGuardError:

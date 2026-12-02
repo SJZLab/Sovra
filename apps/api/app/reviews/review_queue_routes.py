@@ -276,14 +276,14 @@ def _scope_record(session: Session, context: TenantContext, scope_id: uuid.UUID)
     )
 
 
-def _parse_int(request: Request, name: str, default: int | None, low: int, high: int) -> Any:
+def _parse_int(
+    request: Request, name: str, default: int | None, low: int, high: int, code: str
+) -> Any:
     raw = request.query_params.get(name)
     if raw is None:
         return default
     if not (raw.isascii() and raw.isdigit()) or not low <= int(raw) <= high:
-        raise HTTPException(
-            status_code=400, detail="invalid_limit" if name == "limit" else "invalid_after"
-        )
+        raise HTTPException(status_code=400, detail=code)
     return int(raw)
 
 
@@ -459,7 +459,7 @@ def build_review_queue_router(
         ctx: AuthorizedContext = data_dependency,
     ) -> JSONResponse:
         del organization_id
-        limit = _parse_int(request, "limit", _DEFAULT_LIMIT, 1, _MAX_LIMIT)
+        limit = _parse_int(request, "limit", _DEFAULT_LIMIT, 1, _MAX_LIMIT, "invalid_limit")
         after = _parse_after(request)
         context = TenantContext.from_authorized_context(ctx)
         clause = "" if after is None else "AND id > :after "
@@ -507,8 +507,8 @@ def build_review_queue_router(
         ctx: AuthorizedContext = data_dependency,
     ) -> JSONResponse:
         del organization_id
-        limit = _parse_int(request, "limit", _MAX_ITEMS_LIMIT, 1, _MAX_ITEMS_LIMIT)
-        after = _parse_int(request, "after_position", -1, 0, 10**9)
+        limit = _parse_int(request, "limit", _MAX_ITEMS_LIMIT, 1, _MAX_ITEMS_LIMIT, "invalid_limit")
+        after = _parse_int(request, "after_position", -1, 0, 10**9, "invalid_after")
         context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, context) as session:

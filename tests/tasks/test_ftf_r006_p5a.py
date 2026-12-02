@@ -1166,6 +1166,12 @@ def test_h_reconcile_and_sync() -> None:
         # reviewer sync: ml stays, admin2 narrowed to viewer is removed, a revoked identity with a
         # pending revocation is finished, a revoked one without is only counted
         ROLES["admin2"] = Role.VIEWER
+        ROLES["third"] = Role.ML_ENGINEER
+        h.post(
+            "third",
+            h.url(qid, "responses"),
+            {"record_id": f"{env.dataset_id}:2", "decision": "accept", "expected_version": 0},
+        )
         env.reviewer("gone")
         env.sql("UPDATE argilla_reviewer_identities SET status = 'revoked' WHERE subject = 'gone'")
         h.pending.add("gone")
@@ -1181,7 +1187,7 @@ def test_h_reconcile_and_sync() -> None:
                 200,
                 {
                     "scope_id": str(env.scope_id),
-                    "members": 1,
+                    "members": 2,
                     "removed": 1,
                     "revocations_completed": 1,
                     "revoked": 1,
@@ -1326,6 +1332,221 @@ def test_h_converge_never_provisions_the_unentitled() -> None:
         )
 
 
+# ----------------------------------------------------------------------- I exactness pins
+
+
+def test_i_pins() -> None:
+    import os
+
+    import app.reviews.review_export_routes as xr
+
+    # the owner endpoint and client carry the binding's key and the bounded timeout
+    endpoint = ArgillaEndpoint(
+        uuid.uuid4(), "http://127.0.0.1:6900", xr._default_policy(), "owner-key-XYZ"
+    )
+    transport = endpoint.transport()
+    check(
+        "I",
+        "the owner transport carries the owner key and a 30 s timeout",
+        transport._api_key == "owner-key-XYZ" and transport._timeout == 30.0,
+    )
+    check(
+        "I",
+        "a reviewer transport carries the reviewer key",
+        endpoint.transport("rev-key")._api_key == "rev-key",
+    )
+    check("I", "the endpoint repr never shows the key", "owner-key-XYZ" not in repr(endpoint))
+    client = qr._owner_client(endpoint)
+    check(
+        "I",
+        "the owner client carries the owner key and a 30 s timeout",
+        client.transport._api_key == "owner-key-XYZ"
+        and client.transport._timeout == 30.0
+        and client.transport._base == "http://127.0.0.1:6900",
+    )
+
+    # resolve_org_endpoint reads the organization's one Argilla binding
+    seen: dict[str, Any] = {}
+    row = (
+        uuid.UUID(int=5),
+        "internal_service",
+        "https://argilla.internal:6900",
+        "openbao://secret/a/key",
+    )
+
+    def fake_execute(session: Any, org: Any, statement: Any, params: Any) -> Any:
+        seen["sql"], seen["params"], seen["org"] = " ".join(str(statement).split()), params, org
+        return SimpleNamespace(first=lambda: row)
+
+    saved = (xr.execute_tenant_scoped, xr.resolve_secret_ref, xr.resolve_and_validate)
+    xr.execute_tenant_scoped = fake_execute
+    xr.resolve_secret_ref = lambda ref, *, config: "k-" + ref[-3:]
+    xr.resolve_and_validate = lambda host, port, pol: seen.setdefault("dns", (host, port))
+    try:
+        got = xr.resolve_org_endpoint(
+            object(),
+            SimpleNamespace(organization_id=ORG),
+            openbao_config=SimpleNamespace(),
+            policy=xr._default_policy(),
+        )
+    finally:
+        xr.execute_tenant_scoped, xr.resolve_secret_ref, xr.resolve_and_validate = saved
+    check(
+        "I",
+        f"the org binding: its id, endpoint and key, after the resolve-time check ({got!r})",
+        isinstance(got, ArgillaEndpoint)
+        and (got.binding_id, got.url, got.api_key)
+        == (uuid.UUID(int=5), "https://argilla.internal:6900", "k-key")
+        and seen["dns"] == ("argilla.internal", 6900),
+    )
+    check(
+        "I",
+        "... read as the organization's one Argilla binding",
+        seen["sql"]
+        == "SELECT id, deployment_mode, approved_endpoint, secret_reference FROM component_bindings WHERE organization_id = :org AND component_key = 'argilla'"
+        and seen["params"] == {"org": ORG}
+        and seen["org"] == ORG,
+    )
+    xr.resolve_and_validate = lambda host, port, pol: seen.setdefault("dns2", (host, port))
+    try:
+        xr._endpoint_of(
+            (uuid.UUID(int=6), "internal_service", "https://a.internal", "openbao://x/y/z"),
+            SimpleNamespace(),
+            xr._default_policy(),
+        ) if False else None
+        xr.check_endpoint("https://a.internal", xr._default_policy())
+    finally:
+        xr.resolve_and_validate = saved[2]
+    check(
+        "I",
+        "an endpoint with no explicit port is checked on the scheme's default port",
+        seen.get("dns2") == ("a.internal", 443),
+    )
+
+    # the router's own defaults
+    check(
+        "I",
+        "the default dial policy is https-only and named for this router",
+        qr._default_policy().name == "argilla-review-queue"
+        and qr._default_policy().allowed_schemes == frozenset({"https"}),
+    )
+    keys = (
+        "SOVRA_OPENBAO_ADDR",
+        "SOVRA_OPENBAO_TOKEN",
+        "SOVRA_UPLOAD_S3_ENDPOINT",
+        "SOVRA_UPLOAD_S3_BUCKET",
+        "SOVRA_UPLOAD_S3_ACCESS_KEY",
+        "SOVRA_UPLOAD_S3_SECRET_KEY",
+    )
+    old = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        check(
+            "I",
+            "no OpenBao / storage configured -> None",
+            qr._default_openbao() is None and qr._default_storage() is None,
+        )
+        os.environ.update(
+            dict(
+                zip(
+                    keys,
+                    (
+                        "https://bao.internal:8200",
+                        "t",
+                        "https://s3.internal:9000",
+                        "datasets",
+                        "a",
+                        "b",
+                    ),
+                    strict=True,
+                )
+            )
+        )
+        bao, st = qr._default_openbao(), qr._default_storage()
+        check(
+            "I",
+            "configured OpenBao and storage are read from the environment",
+            bao is not None
+            and bao.address.startswith("https://bao.internal")
+            and st is not None
+            and st.bucket == "datasets",
+        )
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # exact column-name matching in the serializer
+    row = SimpleNamespace(
+        _mapping={
+            "ID": uuid.UUID(int=1),
+            "Created_At": datetime(2026, 1, 1),
+            "id": uuid.UUID(int=2),
+            "created_at": datetime(2026, 1, 2),
+        }
+    )
+    body = qr._serialize_queue(row)
+    check(
+        "I",
+        "only the exact id / time names are converted",
+        body["ID"] == uuid.UUID(int=1)
+        and body["Created_At"] == datetime(2026, 1, 1)
+        and body["id"] == str(uuid.UUID(int=2))
+        and body["created_at"] == "2026-01-02T00:00:00",
+    )
+
+    # exact role / status matching in the convergence
+    with harness(records=2) as (env, h):
+        scope = SimpleNamespace(id=env.scope_id)
+        ctx = SimpleNamespace(organization_id=env.org)
+        refused = qr._converge_reviewer(
+            env.factory,
+            context=ctx,
+            issuer=ISSUER,
+            subject="x1",
+            role=" ml_engineer",
+            scope=scope,
+            client=None,
+            openbao_config=None,
+        )
+        check(
+            "I",
+            "a role that is not exactly an entitled Role is not entitled",
+            refused == "reviewer_not_authorized" and h.named("ensure_identity") == [],
+        )
+        env.reviewer("x2")
+        env.sql("UPDATE argilla_reviewer_identities SET status = 'ACTIVE' WHERE subject = 'x2'")
+        refused = qr._converge_reviewer(
+            env.factory,
+            context=ctx,
+            issuer=ISSUER,
+            subject="x2",
+            role=None,
+            scope=scope,
+            client=None,
+            openbao_config=None,
+        )
+        check(
+            "I",
+            "an identity status that is not exactly 'active' is never converged",
+            refused == "reviewer_not_authorized" and h.named("sync") == [],
+        )
+        # reviewer sync: an identity status that is not exactly 'active' is not converged either
+        qid = _queue(env, h)
+        del qid
+        h.calls.clear()
+        r = h.post("admin", h.url("reviewers", "sync"), {})
+        check(
+            "I",
+            f"sync treats a non-exact status as revoked ({r.json()})",
+            r.json().get("revoked") == 1
+            and not any(kw["subject"] == "x2" for n, kw in h.calls if n == "sync"),
+        )
+
+
 def main() -> None:
     for test in (
         test_a_wiring,
@@ -1336,6 +1557,7 @@ def main() -> None:
         test_h_responses,
         test_h_reconcile_and_sync,
         test_h_converge_never_provisions_the_unentitled,
+        test_i_pins,
     ):
         try:
             test()
