@@ -530,7 +530,14 @@ class ServingController:
         self._store = store
         self._secrets = secrets_source
         self._provider = provider
-        self._probe = probe or HttpEngineProbe()
+        if probe is None:
+            # FTF-1005's liveness/readiness adapter (imported here: it imports this module)
+            from workers.deploy.adapters.vllm_adapter.serving_health_checks import (
+                ServingHealthChecks,
+            )
+
+            probe = ServingHealthChecks()
+        self._probe = probe
         self._engine_command = tuple(engine_command or (str(ENGINE_PYTHON), *ENGINE_MODULE))
         self._validate = validate
         self._clock = clock

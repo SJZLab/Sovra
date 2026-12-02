@@ -63,6 +63,7 @@ A call site's `route` is computed from the transports it uses:
 | `boundary` | Always through the private boundary (`*_in_boundary`, `boundary_fetch`, `open_boundary_stream`). |
 | `boundary_or_guard` | Through the boundary when `SOVRA_PRIVATE_BOUNDARY` names a manifest. Otherwise through the FTF-H006 guard only (risk R15 in the security architecture). |
 | `guard` | Through the FTF-H006 guard only. The boundary never sees it. |
+| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`, and a permitted read follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
 | `raw` | A raw socket or `urlopen` with neither guard nor boundary. |
 | `database` | A SQLAlchemy engine to Postgres. The manifest declares Postgres on the `data` surface (FTF-H027-P3a). Through `create_platform_engine` (FTF-H027-P4c-B), with the boundary enforced, the engine is refused before connecting unless its host and port are declared on `data`, and is then pinned to the validated address; a bare `create_engine` is not policed. |
 | `transport` | The implementation of a transport itself. It has no flow of its own. |
@@ -186,17 +187,13 @@ the claim. The test shows this both ways:
   - a new unguarded call site;
   - a judge flow documented as leaving the deployment.
 
-Today the claim is **blocked**. The 14 blockers in section 6 are the call sites that do not go
-through the boundary. They fall into three groups:
+Today the claim is **blocked**. The 4 blockers in section 6 are the call sites that do not go
+through the boundary. They fall into two groups:
 
 - **FTF-H027-P4c-B2 follow-up.** These are the two component-binding health checks. FTF-H027-P4c-B
   moved MLflow, Argilla, the OpenBao secret lookup, the S3/MinIO source preview and the REST trace
   source onto the boundary, on the `registry`, `review`, `secrets`, `preview` and `source`
   surfaces.
-- **Acquisition-stage reads.** These are the GitHub and Hugging Face reads. A Control-plane ruling
-  allows them outside the boundary because they read by reference and stay behind the FTF-H006
-  guard. They are still outbound, and they are not refused under `zero_egress`; that refusal is
-  still open as ruling (c) of FTF-H027-P4c-1.
 - **Two local probes, not proven loopback.** A raw call site does not block the claim when the
   test proves, statically, that it is loopback to a process this caller started: every destination
   is a loopback literal constant (never configuration), no proxy is used and no redirect is
@@ -205,6 +202,11 @@ through the boundary. They fall into three groups:
   - the local-stack readiness check opens raw TCP connections to hosts set by `SOVRA_STACK_*`;
   - the serving controller's engine probe uses no proxy, but follows redirects, and its host is
     `SOVRA_SERVING_BIND_HOST`.
+
+The acquisition-stage reads (GitHub and Hugging Face) are no longer blockers: FTF-H027-P4c-C puts
+the project's security-profile check in front of each one (`profile_checked`). They still leave
+the deployment under a `standard` profile, so their flows stay TB5, but under the deployed
+`zero_egress` profile none of them can reach a host the boundary does not declare.
 
 ## 5. Limits
 
@@ -395,9 +397,8 @@ entry_points:
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
   - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
 call_sites:
-  - {module: app.artifacts.base_model_revision_digest_resolver, symbol: HuggingFaceResolutionInputs, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
+  - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.private_s3_artifact_resolver, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F15, wiring: live}
   - {module: app.auth.membership_admin_cli, symbol: main, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
@@ -410,13 +411,13 @@ call_sites:
   - {module: app.datasets.upload_sweeper, symbol: _database_expiry_lookup, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.main, symbol: create_app, transports: [create_platform_engine], route: database, surface: null, flow: F03, wiring: live}
   - {module: app.services.storage_semantics_client, symbol: S3Client, transports: [urlopen_in_boundary], route: boundary, surface: data, flow: [F04, F20, F26], wiring: live}
-  - {module: app.target_connectors.github_accessible_repository_listing, symbol: list_accessible_repositories, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_app_token_read_only_secret_integration, symbol: validate_github_repository_access, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_branch_ref_resolver, symbol: list_branches, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_branch_ref_resolver, symbol: resolve_ref_to_commit, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: capture_github_source_snapshot, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: fetch_commit_tree_sha, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
-  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: list_tree_recursive, transports: [guarded_fetch], route: guard, surface: null, flow: F07, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
+  - {module: app.target_connectors.github_accessible_repository_listing, symbol: list_accessible_repositories, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_app_token_read_only_secret_integration, symbol: validate_github_repository_access, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_branch_ref_resolver, symbol: list_branches, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_branch_ref_resolver, symbol: resolve_ref_to_commit, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: capture_github_source_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: fetch_commit_tree_sha, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
+  - {module: app.target_connectors.github_source_snapshot_resolver, symbol: list_tree_recursive, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
   - {module: packages.integrations.argilla.client, symbol: _review_stream_fetch, transports: [guarded_stream_fetch, guarded_stream_fetch_in_boundary], route: boundary_or_guard, surface: review, flow: F13, wiring: live}
   - {module: packages.integrations.mlflow.client, symbol: _registry_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: registry, flow: F14, wiring: library-only}
   - {module: packages.litellm_client.connection_validation, symbol: _check_management, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
@@ -469,18 +470,8 @@ temporal_clients: []
 strict_privacy:
   verdict: blocked
   blockers:
-    - outside_boundary:app.artifacts.base_model_revision_digest_resolver::HuggingFaceResolutionInputs
-    - outside_boundary:app.artifacts.hugging_face_artifact_resolver::resolve_and_verify_huggingface_artifact
-    - outside_boundary:app.artifacts.hugging_face_artifact_resolver::resolve_huggingface_snapshot
     - outside_boundary:app.component_bindings.component_binding_crud::compute_health
     - outside_boundary:app.component_bindings.component_binding_crud::validate_component_binding
     - outside_boundary:app.config.docker_local_stack::check_tcp_reachable
-    - outside_boundary:app.target_connectors.github_accessible_repository_listing::list_accessible_repositories
-    - outside_boundary:app.target_connectors.github_app_token_read_only_secret_integration::validate_github_repository_access
-    - outside_boundary:app.target_connectors.github_branch_ref_resolver::list_branches
-    - outside_boundary:app.target_connectors.github_branch_ref_resolver::resolve_ref_to_commit
-    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::capture_github_source_snapshot
-    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::fetch_commit_tree_sha
-    - outside_boundary:app.target_connectors.github_source_snapshot_resolver::list_tree_recursive
     - outside_boundary:workers.deploy.adapters.vllm_adapter.vllm_serving_controller::_no_proxy_opener
 ```
