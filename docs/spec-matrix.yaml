@@ -10032,14 +10032,14 @@ FTF-0807:
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Verified termination compensation and reconciliation
-  evidence_hash: ''
+  evidence_hash: 4390b594d6b21b4b279c7188c5d257e4ceff4f37
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
-    PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
+    workers/training/verified_termination.py (the activity, over injected provider,
     reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
     ENABLE + FORCE, column grants without DELETE, a fenced trigger keeping CLEARED final),
     app/compute/reconciliation_store.py and workers/training/reconciliation_binding.py (generation-
@@ -10053,7 +10053,15 @@ FTF-0808:
     the live scope and refuses another scope before any record write or delete; "job not found" is
     believed only when the shared lease is released (the provider releases it itself only in the
     matching scope with nothing of the Job left); no database is the typed refusal on both paths.
-  proof_state: L1-PROVEN
+    CERTIFIED 2026-12-02 as a whole task by an independent L2 review at main 4390b594 (round 2; PRs
+    #1190, #1199, #1207): a run from another cluster or namespace is refused before any record or
+    delete, a pre-0054 lease is unverified, the application role cannot change a digest, retries are
+    bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
+    control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
+    path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
+    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
+    (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
