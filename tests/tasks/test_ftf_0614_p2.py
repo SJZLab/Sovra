@@ -990,17 +990,16 @@ def part_l() -> None:
 
     from anyio._backends._asyncio import WorkerThread
 
+    class LookAlike(WorkerThread):  # a subclass of the real class: not the class itself
+        pass
+
     check(
         "LIMITS",
         "only the bridge's own AnyIO worker class is exempt, never a thread by its name",
         jr._is_pool_worker(WorkerThread.__new__(WorkerThread))
         and not jr._is_pool_worker(threading.Thread(name="AnyIO worker thread"))
         and not jr._is_pool_worker(type("WorkerThread", (threading.Thread,), {})())
-        and not jr._is_pool_worker(
-            type("WorkerThread", (WorkerThread,), {}).__new__(
-                type("WorkerThread", (WorkerThread,), {})
-            )
-        )
+        and not jr._is_pool_worker(LookAlike.__new__(LookAlike))
         and not jr._is_pool_worker(threading.Thread()),
     )
     check(
