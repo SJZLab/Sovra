@@ -8927,16 +8927,39 @@ FTF-0519:
     tests/integration/test_ftf_0519_p1_split_manifests.py,
     tests/integration/test_ftf_0519_routes_postgres.py
 FTF-0520:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset report and integrated Argilla review/export UI
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-30; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515,
-    FTF-0519, FTF-R006
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: da9ac8ccdf27a8c9a9b53edce8989bedc5232633
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-30; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515,
+    FTF-0519, FTF-R006. Five slices: P1 dataset report (DatasetReport, PR #1218, merge bab7e471),
+    P2a the caller's own role read route (PR #1221, merge ce241a18), P2 review queue (DatasetReview,
+    PR #1224, merge 83d30c97), P3 export of approved records (ExportSection, PR #1227, merge
+    e8e20353), P4 the certifier's findings (PR #1234, merge da9ac8cc). CERTIFIED 2026-12-02 as a
+    whole task by an independent L2 review at main da9ac8cc: every packet clause mapped to a proof
+    and the live journey from "/" (report: real counts, hashes, lineage, quality findings, purpose
+    grants and split statistics; review, provenance and export through the FTF-R006 routes on a
+    real Argilla server; no hardcoded ready, count or leakage badge, a capped scan reads Partial;
+    no vendor UI, iframe or Argilla URL). The reviewer's own faults: P1/P2 35 (30 RED), P3 22 (18
+    RED), P4 22 (21 RED), own-role 13 (12 RED); every GREEN one is equivalent or advisory and was
+    pinned in P4 where required. Authorization: admin controls and the export form are shown only
+    to the two admin roles and hidden when the role read fails; the live matrix (3132 cells, 0
+    failed) ran on P4's previous head, which differs from the merged head by one unit-test line;
+    a held-out purpose is never offered (Law 12). Heuristic evaluation with no severity 3 or 4
+    finding; 168 accessibility runs with 0 violations; English and Arabic from the front door
+    (through FTF-H029-P0). FTF-0103, FTF-0103A, FTF-1504, FTF-R006, FTF-1803 and FTF-1804
+    requalified. Open and not blocking: in-app links drop the language parameter (N1, to
+    FTF-H029); focus after Discard by Enter can land on the empty outcome region (severity 1); the
+    real screen-reader run belongs to FTF-H029; scenarios Q08, Q09 and Q31 belong to the release
+    gate. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: DatasetReview
+  proving_test: apps/web/tests/ftf_0520.spec.ts, apps/web/tests/ftf_0520_p2.spec.ts, apps/web/tests/ftf_0520_p3.spec.ts,
+    apps/web/tests/ftf_wire_pages.spec.ts, tests/tasks/test_ftf_0520_p1.py, tests/tasks/test_ftf_0520_p2.py,
+    tests/tasks/test_ftf_0520_p2a.py, tests/tasks/test_ftf_0520_p3.py, tests/integration/test_ftf_0520_ui_real_api.py,
+    tests/integration/test_ftf_0520_p2_ui_real_api.py
 FTF-0601:
   certification_state: CERTIFIED
   criticality: MUST
