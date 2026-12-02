@@ -1945,9 +1945,11 @@
       "blockers": []
     },
     "FTF-1803": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "4e9c13c8c72c7371ea1042ad7fb8a48dea873e78"
+      ],
       "independent_review": null,
       "blockers": []
     },
