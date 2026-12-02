@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any, Final
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -88,7 +88,7 @@ class SqlServingStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 

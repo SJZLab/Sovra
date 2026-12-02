@@ -98,7 +98,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -107,8 +109,9 @@ from urllib.parse import quote
 
 import psycopg
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
-from packages.security.url_policy import ConnectionPolicy
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import UndefinedColumn, UndefinedTable
 
 __all__ = [
@@ -169,6 +172,81 @@ class SourceUnavailableError(ValueError):
     previewing a `database`/`api`/`agent_traces`/`production_conversations`
     dataset source -- never caught and silently converted to a fabricated
     success anywhere in this module."""
+
+
+class TraceSourceDestinationRefusedError(ValueError, OutboundPolicyError):
+    """The connection policy or the declared private boundary refused the source before any
+    connection (FTF-H027-P4c-B): a refusal, deliberately NOT a `SourceUnavailableError`
+    (an outage), and never retried. Content-free: names no host, port, database or URL."""
+
+    code = "destination_refused"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the source is not permitted by the connection policy or the private boundary"
+        )
+
+
+SOURCE_SURFACE = "source"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+
+
+def _boundary_may_apply() -> bool:
+    return "packages.security.privacy_boundary" in sys.modules or _BOUNDARY_ENV_VAR in os.environ
+
+
+def trace_source_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
+    """The REST/trace source's default transport (FTF-H027-P4c-B): `guarded_fetch` with no
+    private boundary; through it on `source` with one. A refusal is `OutboundPolicyError`."""
+    if not _boundary_may_apply():
+        return guarded_fetch(url, policy, **kwargs)  # type: ignore[arg-type]
+    from packages.security.privacy_boundary import guarded_fetch_in_boundary
+
+    return guarded_fetch_in_boundary(url, policy, surface=SOURCE_SURFACE, **kwargs)  # type: ignore[arg-type]
+
+
+def postgres_source_pin(conninfo: str) -> dict[str, str]:
+    """Refuse-before-connect for the Postgres source (FTF-H027-P4c-B). No private boundary:
+    nothing (`{}`). With one: the conninfo must name exactly one TCP host and port declared
+    on the `source` surface (no socket path, no host list, no `hostaddr` or `service` of its
+    own); the declared endpoint's validated address and port are returned as `hostaddr` and
+    `port`, so the driver dials
+    exactly that address. A refusal is `TraceSourceDestinationRefusedError` before any
+    connection; a declared endpoint that does not resolve is `SourceUnavailableError`."""
+    if not _boundary_may_apply():
+        return {}
+    from packages.security.privacy_boundary import (
+        BOUNDARY_REFUSALS,
+        BoundaryTransportError,
+        admit_tcp_destination,
+        runtime_private_boundary,
+    )
+
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        return {}
+    try:
+        params = conninfo_to_dict(conninfo)
+    except psycopg.Error:
+        raise SourceUnavailableError("the Postgres conninfo is malformed") from None
+    host = params.get("host")
+    port_text = str(params.get("port") or "5432")
+    # A socket path or a host list is never a declared `tcp` endpoint, so the boundary's own
+    # admission refuses it; only an address or service of the conninfo's own is checked here.
+    host_or_none = host
+    port = int(port_text) if port_text.isdigit() else None
+    try:
+        if any(params.get(key) is not None for key in ("hostaddr", "service")):
+            # An address or service of its own would let the driver dial past the declared
+            # name and port.
+            host_or_none = None
+        pinned = admit_tcp_destination(boundary, SOURCE_SURFACE, host_or_none, port)
+    except BoundaryTransportError:
+        raise SourceUnavailableError("the declared Postgres source did not resolve") from None
+    except BOUNDARY_REFUSALS:
+        raise TraceSourceDestinationRefusedError() from None
+    # Both pinned explicitly: libpq's own PGPORT / PGSERVICE defaults never apply.
+    return {"hostaddr": pinned, "port": str(port)}
 
 
 class UnknownSourceContractError(SourceUnavailableError):
@@ -433,8 +511,9 @@ def validate_and_preview_postgres_source(
     columns = tuple(_validate_identifier(column, field_name="columns") for column in config.columns)
     all_columns = (stable_key_column, *(c for c in columns if c != stable_key_column))
 
+    pin = postgres_source_pin(config.conninfo)
     try:
-        with connect(config.conninfo, autocommit=False) as conn:
+        with connect(config.conninfo, autocommit=False, **pin) as conn:
             with conn.transaction():
                 # Section 67.1: "no user SQL or writes" -- and, at the exact
                 # same time, "repeatable snapshot/export strategy": one
@@ -692,7 +771,7 @@ def validate_and_preview_rest_trace_source(
     config: RestTraceSourceConfig,
     *,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = trace_source_fetch,
     cancellation_check: Callable[[], bool] | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
@@ -750,6 +829,8 @@ def validate_and_preview_rest_trace_source(
                 response = fetch(
                     url, active_policy, method="GET", headers=dict(config.headers), timeout=timeout
                 )
+            except OutboundPolicyError:
+                raise TraceSourceDestinationRefusedError() from None
             except OutboundGuardError as exc:
                 raise SourceUnavailableError(
                     f"could not reach the REST/trace source at {config.base_url!r}: {exc}"
