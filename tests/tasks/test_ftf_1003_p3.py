@@ -853,10 +853,10 @@ def front_review_findings() -> None:
                     answer.startswith(status_line) and want in answer,
                 )
             before = ok.accepted
-            for extra in ({"n": 1}, {"n": None}, {"best_of": 1}, {"MAX_TOKENS": 99999}):
+            for extra in ({"n": 1}, {"n": None}, {"best_of": 1}, {"MAX_TOKENS": 99999}, {"N": 4}):
                 status, payload = call(port, "POST", "/v1/chat/completions", chat(**extra))
                 check(f"admitted: {extra} ({status})", status == 200)
-            check("admitted requests reached the engine once each", ok.accepted == before + 4)
+            check("admitted requests reached the engine once each", ok.accepted == before + 5)
             malformed = raw(port, b"NOT A REQUEST\r\n\r\n")
             check(
                 f"an unparsable request line -> typed 400 ({malformed[:60]!r})",
@@ -989,6 +989,20 @@ def front_review_findings() -> None:
         finally:
             front.close()
             slow.close()
+
+    # close() ends the listener: the serving port refuses connections afterwards
+    front, events, port = standalone(p2.free_port())
+    status, _ = call(port, "GET", "/health/live", auth=False)
+    front.close()
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        closed = False
+    except ConnectionRefusedError:
+        closed = True
+    check(
+        f"close: the front answered ({status}) and its port refuses connections once closed",
+        status == 200 and closed,
+    )
 
     # (3) the deadline covers reading the request: slow headers and slow bodies are closed
     front, events, port = standalone(ok.port, max_response_s=1.0)
