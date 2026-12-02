@@ -130,11 +130,16 @@ describe.concurrent("[H029-P0-BROWSER] real-Chromium §72.5 evidence", () => {
       ["dataset-report", "ar"],
       ["dataset-report", "en"],
       ["dataset-review", "ar"],
-    ] as Array<["dataset-report" | "dataset-review", Locale]>) {
+      // FTF-0516-F1: the issues screen is bilingual now; its page-level checks run through the shell.
+      ["dataset-issues", "ar"],
+    ] as Array<["dataset-report" | "dataset-review" | "dataset-issues", Locale]>) {
       test(`${slug} lang=${locale} ${scheme}: html lang/dir, direction, axe, viewports, zoom`, async () => {
         const p = await open(slug, { ...IDS, lang: locale }, scheme);
         try {
-          await p.waitForSelector(`[data-testid="${slug}"]`, { timeout: 10_000 });
+          await p.waitForSelector(
+            slug === "dataset-issues" ? "main section[lang]" : `[data-testid="${slug}"]`,
+            { timeout: 10_000 },
+          );
           expect(await html(p)).toEqual({
             lang: locale,
             dir: locale === "ar" ? "rtl" : "ltr",

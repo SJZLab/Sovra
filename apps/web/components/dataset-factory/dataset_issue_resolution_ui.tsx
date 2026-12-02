@@ -153,7 +153,15 @@ export function resolveUrl(base: string): string {
  * a server code (known: its message; unknown: the localized "unexpected answer" with the code once,
  * in <bdi>), or one of the screen's own messages.
  */
-type ErrorView = { code: string } | { key: M0516Key; vars?: Record<string, string> };
+// `cause` (network errors only): what kind of failure it was, so Arabic can say it in Arabic --
+// never the browser's or the JSON parser's English text (that is shown under English only).
+type ErrorView =
+  | { code: string }
+  | {
+      key: M0516Key;
+      vars?: Record<string, string>;
+      cause?: "unreachable" | "unreadable" | "other";
+    };
 
 async function readErrorDetail(response: Response): Promise<ErrorView> {
   try {
@@ -166,9 +174,15 @@ async function readErrorDetail(response: Response): Promise<ErrorView> {
 }
 
 function networkError(caught: unknown): ErrorView {
+  const cause =
+    caught instanceof SyntaxError
+      ? "unreadable"
+      : caught instanceof TypeError
+        ? "unreachable"
+        : "other";
   return caught instanceof Error && caught.message
-    ? { key: "networkError", vars: { reason: caught.message } }
-    : { key: "networkError" };
+    ? { key: "networkError", vars: { reason: caught.message }, cause }
+    : { key: "networkError", cause };
 }
 
 /** `{name}` placeholders filled with nodes (data stays isolated in <bdi> where the caller says). */
@@ -538,6 +552,14 @@ export function DatasetIssueResolutionUI({
       return lang === "en"
         ? e.code
         : fill(`${tr("unexpectedAnswer")} ({code})`, { code: data(e.code) });
+    }
+    // FTF-0516-F1 r1: under Arabic a network failure is described in Arabic (unreachable, an
+    // unreadable reply, or unknown), the way ui/errors.ts networkError does; English is unchanged.
+    if (lang !== "en" && e.key === "networkError") {
+      if (e.cause === "unreadable") return tr("unreadableReply");
+      return fill(tr("networkError"), {
+        reason: tr(e.cause === "unreachable" ? "unreachable" : "unknownError"),
+      });
     }
     const vars: Record<string, ReactNode> = {};
     for (const [k, v] of Object.entries(e.vars ?? {})) vars[k] = data(v);

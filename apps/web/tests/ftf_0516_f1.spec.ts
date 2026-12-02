@@ -100,7 +100,13 @@ const ISSUES = [
   issue(ISSUE_DONE, { state: "resolved", resolution: resolution() }),
 ];
 
-type Reply = { ok: boolean; status: number; body: unknown } | "network";
+type Reply =
+  | { ok: boolean; status: number; body: unknown }
+  | "network"
+  | "unreachable"
+  | "html"
+  | "non-error"
+  | "hold";
 
 // The server's echo of the default exclude flow below (ISSUE_OPEN, position 0, reason "because"
 // against resolution_version 3): every field matches what the UI sent, so a test overrides only
@@ -160,6 +166,15 @@ beforeEach(() => {
       const reply = replies[`${init.method} ${routeOf(url)}`];
       if (reply === undefined) throw new Error(`unmocked ${init.method} ${url}`);
       if (reply === "network") throw new Error("connection reset");
+      if (reply === "unreachable") throw new TypeError("Failed to fetch");
+      if (reply === "non-error") throw "boom";
+      if (reply === "hold") return new Promise(() => undefined);
+      if (reply === "html")
+        return {
+          ok: true,
+          status: 200,
+          json: async () => JSON.parse("<!doctype html>"),
+        };
       return { ok: reply.ok, status: reply.status, json: async () => reply.body };
     }),
   );
@@ -334,8 +349,23 @@ test("AR-5 the screen's own errors (no body, network, malformed, mismatch) read 
   replies = defaults();
   replies["GET quality-report"] = "network";
   await loaded();
-  expect(screen.getByRole("alert").textContent).toBe("خطأ في الشبكة: connection reset");
-  expect(screen.getByRole("alert").querySelector("bdi")?.textContent).toBe("connection reset");
+  // r1: never the browser's English exception text under Arabic.
+  expect(screen.getByRole("alert").textContent).toBe("خطأ في الشبكة: خطأ غير معروف");
+  cleanup();
+  replies = defaults();
+  replies["GET quality-report"] = "unreachable";
+  await loaded();
+  expect(screen.getByRole("alert").textContent).toBe("خطأ في الشبكة: تعذّر الوصول إلى الخادم");
+  cleanup();
+  replies = defaults();
+  replies["GET quality-report"] = "html";
+  await loaded();
+  expect(screen.getByRole("alert").textContent).toBe(M0516.unreadableReply.ar);
+  cleanup();
+  replies = defaults();
+  replies["GET quality-report"] = "non-error";
+  await loaded();
+  expect(screen.getByRole("alert").textContent).toBe("خطأ في الشبكة: خطأ غير معروف");
   cleanup();
   replies = defaults();
   replies["GET quality-report"] = { ok: true, status: 200, body: {} };
@@ -374,5 +404,45 @@ test("AR-7 the catalogue is complete: every message and code has en and ar, with
     // a message with words of its own (beyond placeholders and punctuation) is Arabic
     if (/[A-Za-z]/.test(m.en.replace(/\{\w+\}/g, ""))) expect(ARABIC.test(m.ar), k).toBe(true);
     expect(holes(m.ar), k).toEqual(holes(m.en));
+  }
+});
+
+test("AR-8 (r1 pins) not recorded, Load more, Submitting and the Recent decisions list name are Arabic", async () => {
+  replies["GET issues"] = {
+    ok: true,
+    status: 200,
+    body: { items: ISSUES, next_after: "a".repeat(64) },
+  };
+  replies["GET issue-resolutions"] = {
+    ok: true,
+    status: 200,
+    body: { items: [resolution({ after_evidence_sha256: null })] },
+  };
+  await loaded();
+  expect(screen.getByRole("button", { name: M0516.loadMore.ar })).toBeTruthy();
+  const recent = screen.getByRole("list", { name: M0516.recentDecisions.ar });
+  expect(recent.textContent).toContain(M0516.notRecorded.ar);
+  review(ISSUE_OPEN);
+  type(reasonBox(), "because");
+  fireEvent.click(screen.getByLabelText(`الموضع ${ar(0)}`));
+  replies["POST resolve-issue"] = "hold";
+  await act(async () => {
+    fireEvent.click(submitButton());
+  });
+  expect(submitButton().textContent).toBe(M0516.submitting.ar);
+});
+
+test("EN-r1 English network errors are unchanged: the raw message as data", async () => {
+  for (const [reply, want] of [
+    ["network", "network error: connection reset"],
+    ["unreachable", "network error: Failed to fetch"],
+    ["non-error", "network error: unknown error"],
+  ] as const) {
+    cleanup();
+    replies = defaults();
+    replies["GET quality-report"] = reply;
+    mount({ locale: "en" });
+    fireEvent.click(screen.getByRole("button", { name: M0516.loadReport.en }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(want));
   }
 });

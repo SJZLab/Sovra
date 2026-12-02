@@ -33,7 +33,7 @@ export const M0516 = {
   issues: { en: "Issues", ar: "المشكلات" },
   issueCounts: {
     en: "{total} ({blocking} blocking, {warning} warning)",
-    ar: "{total} ({blocking} حاجبة، {warning} تحذير)",
+    ar: "{total} ({blocking} مانعة، {warning} تحذيرات)",
   },
   blocksSplit: { en: "Blocks split", ar: "يمنع التقسيم" },
   blocksTraining: { en: "Blocks training", ar: "يمنع التدريب" },
@@ -100,6 +100,11 @@ export const M0516 = {
   requestFailed: { en: "request failed ({status})", ar: "فشل الطلب ({status})" },
   networkError: { en: "network error: {reason}", ar: "خطأ في الشبكة: {reason}" },
   unknownError: { en: "unknown error", ar: "خطأ غير معروف" },
+  unreachable: { en: "could not reach the server", ar: "تعذّر الوصول إلى الخادم" },
+  unreadableReply: {
+    en: "The server sent a response this page cannot read. Nothing was changed.",
+    ar: "أرسل الخادم استجابة لا تستطيع هذه الصفحة قراءتها. لم يتم تغيير أي شيء.",
+  },
   malformed: { en: "malformed quality response", ar: "تعذّرت قراءة رد الجودة" },
   qualityMismatch: {
     en: "quality response does not match the request",
@@ -154,7 +159,7 @@ export const ERRORS_0516: Record<string, Msg> = {
   },
   waiver_not_allowed_for_blocking: {
     en: "A blocking issue cannot be waived.",
-    ar: "لا يمكن التنازل عن مشكلة حاجبة.",
+    ar: "لا يمكن التنازل عن مشكلة مانعة.",
   },
   detector_failure_requires_rerun: {
     en: "A detector failure requires a rerun, not a decision.",
@@ -191,7 +196,7 @@ export const VOCAB_0516: Record<string, Msg> = {
   resolved: { en: "resolved", ar: "محلولة" },
   waived: { en: "waived", ar: "متنازل عنها" },
   // severity
-  blocking: { en: "blocking", ar: "حاجبة" },
+  blocking: { en: "blocking", ar: "مانعة" },
   warning: { en: "warning", ar: "تحذير" },
   // roles
   ml_engineer: { en: "ml_engineer", ar: "مهندس تعلم آلي" },
