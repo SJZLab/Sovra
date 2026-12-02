@@ -87,6 +87,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
+    StorageDeclaration,
 )
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -276,6 +277,14 @@ def _byoc_policy(op: argparse.ArgumentParser) -> None:
     op.add_argument("--probe-image", required=True)
     op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
     op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    # FTF-0804-P4: the job's private object storage, declared or absent (nothing implicit).
+    op.add_argument("--storage-endpoint", default=None, metavar="HOST:PORT")
+    op.add_argument(
+        "--storage-identity", default=None, choices=("workload_identity", "secret_reference")
+    )
+    op.add_argument("--storage-cloud", default=None, choices=("eks", "gke", "aks"))
+    op.add_argument("--storage-binding", default=None)
+    op.add_argument("--storage-secret", default=None, metavar="SECRET_NAME")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -318,6 +327,29 @@ def _provisioning_security(
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _storage_declaration(args: argparse.Namespace) -> StorageDeclaration | None:
+    """The declared storage, or None when no storage flag is given; a partial declaration is a
+    usage error (ValueError), never a default."""
+    given = (
+        args.storage_endpoint,
+        args.storage_identity,
+        args.storage_cloud,
+        args.storage_binding,
+        args.storage_secret,
+    )
+    if all(value is None for value in given):
+        return None
+    if args.storage_endpoint is None or args.storage_identity is None:
+        raise ValueError("--storage-endpoint and --storage-identity are declared together")
+    return StorageDeclaration(
+        endpoint=_endpoint(args.storage_endpoint),
+        mode=args.storage_identity,
+        cloud=args.storage_cloud,
+        binding=args.storage_binding,
+        secret_name=args.storage_secret,
+    )
 
 
 def _job_labels(items: Sequence[str]) -> dict[str, str]:
@@ -463,6 +495,7 @@ def _byoc_kubernetes(
                 probe_image=args.probe_image,
                 allowed_egress=_endpoint(args.allowed_egress),
                 denied_egress=_endpoint(args.denied_egress),
+                storage=_storage_declaration(args),
             )
         provider = BYOCKubernetesProvider(
             kubectl=KUBECTL_FACTORY(args.context),

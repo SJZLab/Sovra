@@ -95,6 +95,7 @@ from workers.training.provisioning_security_policies import (
     Endpoint,
     Kubectl,
     KubectlResult,
+    ObjectStorage,
     ProvisioningAdmitted,
     ProvisioningBlocked,
     ProvisioningTarget,
@@ -104,6 +105,8 @@ from workers.training.provisioning_security_policies import (
 )
 
 __all__ = [
+    "StorageDeclaration",
+    "storage_location",
     "BLOCKED_CODES",
     "JOB_STATES",
     "OPERATIONS",
@@ -330,6 +333,43 @@ def _request_valid(request: object) -> bool:
     )
 
 
+def storage_location(organization_id: str, project_id: str) -> tuple[str, str]:
+    """(bucket, prefix) of one organisation's project: derived from the two ids, never taken from
+    a request. The bucket is per (organisation, project), so a storage identity scoped to it
+    cannot reach another tenant's or another project's objects; the prefix names both again."""
+    digest = hashlib.sha256(f"{organization_id}\n{project_id}".encode()).hexdigest()[:24]
+    return f"sovra-{digest}", f"org-{organization_id}/project-{project_id}/"
+
+
+@dataclass(frozen=True)
+class StorageDeclaration:
+    """The tenant's declared object storage (FTF-0804-P4): the private endpoint (it must be the
+    policy's allowed egress) and one identity mode. The bucket and prefix are not declared: the
+    provider derives them from its organisation and project (`storage_location`)."""
+
+    endpoint: Endpoint
+    mode: str
+    cloud: str | None = None
+    binding: str | None = None
+    secret_name: str | None = None
+
+    def bound(self, organization_id: str, project_id: str) -> ObjectStorage:
+        bucket, prefix = storage_location(organization_id, project_id)
+        return ObjectStorage(
+            endpoint=self.endpoint,
+            bucket=bucket,
+            prefix=prefix,
+            mode=self.mode,
+            cloud=self.cloud,
+            binding=self.binding,
+            secret_name=self.secret_name,
+        )
+
+    def __post_init__(self) -> None:
+        # FTF-0805's own ObjectStorage validation, at configuration time (ValueError otherwise).
+        self.bound(str(uuid.UUID(int=0)), str(uuid.UUID(int=0)))
+
+
 @dataclass(frozen=True)
 class AdmissionPolicy:
     """How FTF-0805 proves the namespace before each submission: the job's ServiceAccount and the
@@ -341,8 +381,11 @@ class AdmissionPolicy:
     probe_image: str
     allowed_egress: Endpoint
     denied_egress: Endpoint
+    storage: StorageDeclaration | None = None
 
     def __post_init__(self) -> None:
+        if self.storage is not None and not isinstance(self.storage, StorageDeclaration):
+            raise ValueError("storage must be a StorageDeclaration")
         # FTF-0805's own target validation, at configuration time: the ServiceAccount, the job
         # labels, the probe image's digest, the endpoints and the flag (ValueError otherwise).
         ProvisioningTarget(
@@ -1468,11 +1511,15 @@ class BYOCKubernetesProvider:
             denied_egress=policy.denied_egress,
             gpu_count=request.gpu_count,
             read_only_root_filesystem=True,
+            storage=(
+                None if policy.storage is None else policy.storage.bound(self._org, self._project)
+            ),
         )
         pod = build_job_pod_manifest(target, name)
         metadata = cast(dict, pod["metadata"])
         spec = cast(dict, pod["spec"])
-        metadata["labels"] = dict(labels)
+        # The policy, tenant and lease labels plus any the declared storage identity needs.
+        metadata["labels"] = {**cast(dict, metadata.get("labels") or {}), **labels}
         amounts = {
             "cpu": f"{request.cpu_millicores}m",
             "memory": f"{request.memory_mib}Mi",
@@ -1483,9 +1530,16 @@ class BYOCKubernetesProvider:
         container = spec["containers"][0]
         container["command"] = list(request.command)
         container["resources"] = {"requests": dict(amounts), "limits": dict(amounts)}
-        container["volumeMounts"] = [{"name": SCRATCH_VOLUME, "mountPath": SCRATCH_MOUNT}]
+        # Scratch beside the declared storage token mount (if any), never instead of it.
+        container["volumeMounts"] = [
+            {"name": SCRATCH_VOLUME, "mountPath": SCRATCH_MOUNT},
+            *cast(list, container.get("volumeMounts") or []),
+        ]
         scratch = {"sizeLimit": f"{request.ephemeral_storage_mib}Mi"}
-        spec["volumes"] = [{"name": SCRATCH_VOLUME, "emptyDir": scratch}]
+        spec["volumes"] = [
+            {"name": SCRATCH_VOLUME, "emptyDir": scratch},
+            *cast(list, spec.get("volumes") or []),
+        ]
         if pool is not None:
             # Only the taints of the eligible GPU nodes, on operator-approved keys.
             tolerations = pool.tolerations(request.gpu_count)
