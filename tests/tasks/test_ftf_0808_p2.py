@@ -2032,6 +2032,18 @@ def section_g() -> None:
             "all clear in the right scope: released by the provider",
             state(k, lease) == "released" and row(k, lease).state == "released",
         )
+        k = t4.FakeK8s()
+        lease = t4.provider(k).provision_now(t4.request())
+        k.jobs.clear()
+        before = len(k.calls)
+        released = state(k, lease)
+        lists = [c[0][3] for c in k.calls[before:] if "-l" in c[0] and c[0][3] in ("jobs", "pods")]
+        check(
+            "G17b",
+            "FTF-0808-F1: jobs and pods are listed before AND after the release (a create that "
+            f"raced the release is never believed cleared) ({released} {lists})",
+            released == "released" and lists == ["jobs", "pods", "jobs", "pods"],
+        )
         check(
             "G18",
             "an unknown Job: absent; no store: unknown",
