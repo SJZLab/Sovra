@@ -59,7 +59,6 @@ __all__ = [
 ACTUAL_KIND: Final = "actual"
 SETTLED: Final = "SETTLED"
 PENDING: Final = "PENDING"
-RATE_UNIT: Final = "per_gpu_hour"
 MONEY_PLACES: Final = Decimal("0.0001")
 MAX_GPU_COUNT: Final = 4096
 BLOCKED_CODES: Final = (
@@ -253,8 +252,8 @@ def _well_formed(request: object) -> str | None:
 def _check_rate(rate: RateProfile | None, started_at: datetime) -> RateProfile | BlockedCost:
     if rate is None:
         return _blocked("rate_profile_unavailable", "no dated rate profile was found")
-    if rate.rate_unit != RATE_UNIT:
-        return _blocked("rate_profile_wrong_unit", f"rate {rate.profile_id} is not {RATE_UNIT}")
+    if rate.rate_unit != "per_gpu_hour":
+        return _blocked("rate_profile_wrong_unit", f"rate {rate.profile_id} is not per_gpu_hour")
     if type(rate.rate_amount) is not Decimal or not rate.rate_amount.is_finite():
         return _blocked("rate_profile_invalid", f"rate {rate.profile_id} is not a finite amount")
     if rate.rate_amount <= 0:
