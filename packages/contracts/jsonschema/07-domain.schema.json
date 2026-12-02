@@ -1770,7 +1770,8 @@
       "additionalProperties": false,
       "required": [
         "estimate",
-        "paid_start"
+        "paid_start",
+        "calibration"
       ],
       "properties": {
         "estimate": {
@@ -1835,9 +1836,82 @@
               }
             }
           }
+        },
+        "calibration": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "calibration_id",
+                "tokens_per_second",
+                "peak_memory_bytes",
+                "measured_at"
+              ],
+              "properties": {
+                "status": {
+                  "const": "measured"
+                },
+                "calibration_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "tokens_per_second": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "peak_memory_bytes": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "measured_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "unknown_reason"
+              ],
+              "properties": {
+                "status": {
+                  "const": "unknown"
+                },
+                "unknown_reason": {
+                  "const": "calibration_unavailable"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "unknown_reason",
+                "calibration_id"
+              ],
+              "properties": {
+                "status": {
+                  "const": "unknown"
+                },
+                "unknown_reason": {
+                  "const": "calibration_stale"
+                },
+                "calibration_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            }
+          ]
         }
       },
-      "description": "One device of the recorded inventory: FTF-0806's estimate (or its typed BLOCKED answer), this device's paid-start verdict, and, for an estimate, every part that is not a number with its reason and the Section 70.3 reservation it would need."
+      "description": "One device of the recorded inventory: FTF-0806's estimate (or its typed BLOCKED answer), this device's paid-start verdict, and, for an estimate, every part that is not a number with its reason and the Section 70.3 reservation it would need. FTF-0703-P2: calibration is the recorded preflight measurement of this very device (same UUID, same model and driver) used as its throughput, or unknown with its reason."
     },
     "TrainingEstimate": {
       "type": "object",
@@ -1918,7 +1992,7 @@
             "hardware_profile_sha256",
             "rate_profile",
             "budget_policy",
-            "throughput"
+            "calibrations"
           ],
           "properties": {
             "experiment_id": {
@@ -2036,8 +2110,11 @@
                 }
               ]
             },
-            "throughput": {
-              "type": "null"
+            "calibrations": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PreflightCalibrationFact"
+              }
             }
           }
         },
@@ -2099,16 +2176,25 @@
           "additionalProperties": false,
           "required": [
             "status",
-            "unknown_reason"
+            "measured_devices",
+            "devices"
           ],
           "properties": {
             "status": {
               "type": "string",
-              "const": "unknown"
+              "enum": [
+                "measured",
+                "partial",
+                "unknown"
+              ]
             },
-            "unknown_reason": {
-              "type": "string",
-              "const": "measured_preflight_calibration_unavailable"
+            "measured_devices": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "devices": {
+              "type": "integer",
+              "minimum": 0
             }
           }
         },
@@ -2146,7 +2232,51 @@
           }
         }
       },
-      "description": "FTF-0703: an estimate, never a settlement or a commitment. inputs is what it was computed from (no time); inputs_sha256 is their digest, so the same stored inputs give the same digest and a changed one another. BLOCKED carries the typed code (blocked_external true when the recorded machine has no NVIDIA GPU)."
+      "description": "FTF-0703: an estimate, never a settlement or a commitment. inputs is what it was computed from (no time); inputs_sha256 is their digest, so the same stored inputs give the same digest and a changed one another. BLOCKED carries the typed code (blocked_external true when the recorded machine has no NVIDIA GPU). FTF-0703-P2: inputs.calibrations are the recorded preflight measurements the duration and cost minimum come from; calibration summarises how many devices are measured."
+    },
+    "PreflightCalibrationFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calibration_id",
+        "device_uuid",
+        "device_name",
+        "driver_version",
+        "tokens_per_second",
+        "peak_memory_bytes",
+        "measured_at"
+      ],
+      "properties": {
+        "calibration_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "device_uuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "device_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "driver_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tokens_per_second": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "peak_memory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "measured_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "description": "FTF-0703-P2: one recorded preflight measurement (migration 0053) of the experiment at its config_sha256, newest per device."
     }
   }
 }

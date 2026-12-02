@@ -57,6 +57,7 @@ from workers.training.compute_estimation import (
     ComputeEstimate,
     EstimateRequest,
     RateProfile,
+    ThroughputObservation,
     estimate_compute,
     recorded_inventory,
     recorded_profile_blocked,
@@ -72,6 +73,7 @@ from app.budget.budget_policy_crud import BudgetPolicyNotFoundError, get_budget_
 from app.costs.cost_profile_crud import CostProfileNotFoundError, get_cost_profile
 from app.db.tenant_context import TenantContext
 from app.training.auto_inputs_store import RecordedAutoInputs
+from app.training.preflight_calibration_store import CalibrationFact, current_calibrations
 from app.training.training_experiment_store import (
     TrainingExperimentError,
     get_training_experiment,
@@ -129,6 +131,7 @@ class StoredInputs:
     rate: RateProfile | None
     rate_row_version: int | None
     budget: BudgetFacts | None
+    calibrations: tuple[CalibrationFact, ...] = ()
 
 
 # ------------------------------------------------------------------ reading the stores
@@ -202,6 +205,14 @@ def load_stored_inputs(
         rate=None if row is None else RateProfile.from_record(row),
         rate_row_version=None if row is None else row.row_version,
         budget=_budget(session, context, project_id),
+        calibrations=tuple(
+            current_calibrations(
+                session,
+                context,
+                experiment_id=experiment.id,
+                config_sha256=experiment.config_sha256,
+            )
+        ),
     )
 
 
@@ -399,6 +410,46 @@ def _device_entry(estimate: ComputeEstimate | BlockedEstimate) -> dict[str, Any]
     return entry
 
 
+def _calibration_for(
+    device: Any, facts: tuple[CalibrationFact, ...]
+) -> tuple[dict[str, Any], ThroughputObservation | None]:
+    """The recorded measurement of this very device (same UUID) at this experiment's config, used
+    only while the device still has the model and driver it was measured with (Law 15)."""
+    fact = next((f for f in facts if f.device_uuid == device.uuid), None)
+    if fact is None:
+        return {"status": "unknown", "unknown_reason": "calibration_unavailable"}, None
+    if fact.device_name != device.name or fact.driver_version != device.driver_version:
+        return {
+            "status": "unknown",
+            "unknown_reason": "calibration_stale",
+            "calibration_id": fact.calibration_id,
+        }, None
+    throughput = ThroughputObservation(
+        tokens_per_second=fact.tokens_per_second,
+        device_name=fact.device_name,
+        source=f"preflight_calibration:{fact.calibration_id}",
+        measured_at=fact.measured_at,
+    )
+    return {
+        "status": "measured",
+        "calibration_id": fact.calibration_id,
+        "tokens_per_second": fact.tokens_per_second,
+        "peak_memory_bytes": fact.peak_memory_bytes,
+        "measured_at": fact.measured_at.isoformat(),
+    }, throughput
+
+
+def _calibration_summary(devices: list[dict[str, Any]]) -> dict[str, Any]:
+    measured = sum(1 for entry in devices if entry["calibration"]["status"] == "measured")
+    if measured == 0:
+        status = "unknown"
+    elif measured == len(devices):
+        status = "measured"
+    else:
+        status = "partial"
+    return {"status": status, "measured_devices": measured, "devices": len(devices)}
+
+
 def build_training_estimate(
     stored: StoredInputs,
     *,
@@ -424,7 +475,7 @@ def build_training_estimate(
         "hardware_profile_sha256": _hardware_sha256(auto.hardware),
         "rate_profile": _rate_view(stored),
         "budget_policy": _budget_view(stored.budget),
-        "throughput": None,
+        "calibrations": [fact.to_dict() for fact in stored.calibrations],
     }
     inputs_sha256 = _digest({"estimator_version": ESTIMATOR_VERSION, **inputs})
     matches = (
@@ -446,6 +497,7 @@ def build_training_estimate(
         inventory = recorded_inventory(auto.hardware)
         tokens = auto.tokens
         for device in inventory:
+            calibration, throughput = _calibration_for(device, stored.calibrations)
             request = EstimateRequest(
                 device_uuid=device.uuid,
                 config=stored.config,
@@ -454,9 +506,10 @@ def build_training_estimate(
                 as_of=as_of,
                 model=auto.model,
                 train_record_count=None if tokens is None else tokens.record_count,
-                throughput=None,
+                throughput=throughput,
             )
-            devices.append(_device_entry(estimate_compute(inventory, request)))
+            entry = _device_entry(estimate_compute(inventory, request))
+            devices.append({**entry, "calibration": calibration})
     allowed = [
         entry["estimate"]["device"]["uuid"] for entry in devices if entry["paid_start"]["allowed"]
     ]
@@ -474,10 +527,7 @@ def build_training_estimate(
         "matches_expected": matches,
         "auto_inputs": auto_state,
         "rate_verified": None if stored.rate is None else stored.rate.verified_at is not None,
-        "calibration": {
-            "status": "unknown",
-            "unknown_reason": "measured_preflight_calibration_unavailable",
-        },
+        "calibration": _calibration_summary(devices),
         "devices": devices,
         "paid_start": {
             "allowed": bool(admitted),
