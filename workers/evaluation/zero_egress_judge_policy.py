@@ -353,7 +353,8 @@ def load_profiles_in_force(
         session,
         organization_id,
         text(
-            "SELECT security_profile FROM projects WHERE organization_id = :org AND id = :project"
+            "SELECT security_profile FROM projects "
+            "WHERE organization_id = :org AND id = :project"
         ),
         {"org": organization_id, "project": project_id},
     ).first()

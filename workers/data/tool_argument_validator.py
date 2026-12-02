@@ -218,7 +218,8 @@ def _validate_one(
                 tool_name=name,
                 code="unmapped_tool",
                 message=(
-                    f"tool {name!r} is not in the locked manifest -- refusing to guess its contract"
+                    f"tool {name!r} is not in the locked manifest -- refusing to guess its "
+                    "contract"
                 ),
             )
         )
