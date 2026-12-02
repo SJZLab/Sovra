@@ -5535,6 +5535,28 @@ def section_u() -> None:
         and not k.jobs
         and "deleted and verified" in t.detail,
     )
+    from packages.component_contracts import job_identity as ji_u
+
+    def resign(kk, ll, record):
+        """Point the Job at `record` and re-sign its identity to match: what only a holder of
+        the identity key could do."""
+        ann = kk.jobs[ll.job_name]["metadata"]["annotations"]
+        ann[bk.LEASE_RECORD_ANNOTATION] = record
+        ann[bk.IDENTITY_ANNOTATION] = ji_u.sign_worker_job_identity(
+            ji_u.mint_worker_job_identity(
+                organization_id=uuid.UUID(ORG),
+                project_id=uuid.UUID(PROJ),
+                job_id=uuid.UUID(ll.lease_id),
+                component_key=bk.IDENTITY_COMPONENT,
+                policy_version=bk.IDENTITY_POLICY_VERSION,
+                allowed_object_refs=frozenset({bk.LEASE_REF_PREFIX + record}),
+                issued_at=datetime(2026, 12, 1, 11, 59, tzinfo=UTC),
+                ttl_seconds=7200,
+                fencing_epoch=ll.fencing_epoch,
+            ),
+            signing_key=IDENTITY_KEY,
+        )
+
     k = FakeK8s()
     st = leases_of(k)
     lease = provider(k).provision_now(request())
@@ -5542,10 +5564,26 @@ def section_u() -> None:
     k.jobs[lease.job_name]["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION] = (
         other.lease_record_id
     )
+    before = len(st.calls)
     t = provider(k).terminate_now(lease.lease_id)
     check(
         "U13",
-        "a Job whose annotation names another job's lease: deleted, that lease is NOT released",
+        "a Job whose record annotation is swapped for another lease: the signed identity no "
+        "longer holds -> job_not_found, the Job untouched, no store call",
+        is_refused(t, "job_not_found", "terminate")
+        and lease.job_name in k.jobs
+        and st.rows[other.lease_record_id].state == "active"
+        and len(st.calls) == before,
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    lease = provider(k).provision_now(request())
+    other = st.acquire("other-holder", str(uuid.uuid4()))[0]
+    resign(k, lease, other.lease_record_id)
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U13b",
+        "even a validly signed record of another job's lease: deleted, that lease is NOT released",
         is_blocked(t, "lease_store_unavailable", "terminate")
         and st.rows[other.lease_record_id].state == "active"
         and not k.jobs,
@@ -5553,16 +5591,14 @@ def section_u() -> None:
     k = FakeK8s()
     st = leases_of(k)
     lease = provider(k).provision_now(request())
-    for key in (bk.LEASE_RECORD_ANNOTATION,):
-        del k.jobs[lease.job_name]["metadata"]["annotations"][key]
+    del k.jobs[lease.job_name]["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION]
     before = len(st.calls)
     t = provider(k).terminate_now(lease.lease_id)
     check(
         "U14",
-        "a Job with no lease record (submitted before leases) -> TERMINATED, no store call",
-        isinstance(t, bk.KubernetesJobCancelled)
-        and t.lease_record_id == ""
-        and t.lease_released is False
+        "a Job with no lease record annotation -> job_not_found, the Job untouched, no store call",
+        is_refused(t, "job_not_found", "terminate")
+        and lease.job_name in k.jobs
         and len(st.calls) == before,
     )
     k = FakeK8s()
@@ -5581,7 +5617,16 @@ def section_u() -> None:
     t = provider(k).terminate_now(lease.lease_id)
     check(
         "U16",
-        "a malformed lease record -> BLOCKED after the deletion",
+        "a malformed, unsigned lease record -> job_not_found, the Job untouched",
+        is_refused(t, "job_not_found", "terminate") and lease.job_name in k.jobs,
+    )
+    k = FakeK8s()
+    lease = provider(k).provision_now(request())
+    resign(k, lease, "not-a-uuid")
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U16b",
+        "a malformed record even when signed -> BLOCKED after the deletion",
         is_blocked(t, "lease_store_unavailable", "terminate") and not k.jobs,
     )
     import inspect
@@ -5590,6 +5635,21 @@ def section_u() -> None:
         "U17",
         "the provider never supplies a fencing epoch: acquire takes only holder and Job",
         list(inspect.signature(bk.JobLeaseStore.acquire).parameters)
+        == ["self", "holder_ref", "resource_id"],
+    )
+    if str(ROOT / "apps" / "api") not in sys.path:
+        sys.path.insert(0, str(ROOT / "apps" / "api"))
+    import workers.training.device_lease_binding as binding_mod
+
+    import app.compute.device_lease_store as lease_store_mod
+
+    check(
+        "U17b",
+        "no epoch can be supplied anywhere down the BYOC acquire path: store and binding take "
+        "only holder and Job",
+        list(inspect.signature(lease_store_mod.acquire_job_lease).parameters)
+        == ["session", "context", "actor", "holder_ref", "resource_id"]
+        and list(inspect.signature(binding_mod.SqlJobLeaseStore.acquire).parameters)
         == ["self", "holder_ref", "resource_id"],
     )
     k = FakeK8s()
@@ -5662,7 +5722,7 @@ def section_v() -> None:
         == (uuid.UUID(ORG), uuid.UUID(PROJ), uuid.UUID(lease.lease_id), lease.fencing_epoch)
         and (ident.component_key, ident.policy_version)
         == (bk.IDENTITY_COMPONENT, bk.IDENTITY_POLICY_VERSION)
-        and ident.allowed_object_refs == frozenset()
+        and ident.allowed_object_refs == frozenset({"compute-lease:" + lease.lease_record_id})
         and (ident.expires_at - ident.issued_at).total_seconds()
         == request().active_deadline_seconds + 3600,
     )
@@ -5683,7 +5743,7 @@ def section_v() -> None:
             "job_id": uuid.UUID(ll.lease_id),
             "component_key": bk.IDENTITY_COMPONENT,
             "policy_version": bk.IDENTITY_POLICY_VERSION,
-            "allowed_object_refs": frozenset(),
+            "allowed_object_refs": frozenset({bk.LEASE_REF_PREFIX + ll.lease_record_id}),
             "issued_at": dt(2026, 12, 1, 11, 59, tzinfo=UTC),
             "ttl_seconds": 7200,
             "fencing_epoch": ll.fencing_epoch,
@@ -5712,6 +5772,23 @@ def section_v() -> None:
         ),
         ("V6f", "signed for another component", lambda ll: forged(ll, component_key="vllm")),
         ("V6g", "signed under another policy version", lambda ll: forged(ll, policy_version="v0")),
+        (
+            "V6h",
+            "signed for another lease record",
+            lambda ll: forged(
+                ll, allowed_object_refs=frozenset({bk.LEASE_REF_PREFIX + str(uuid.uuid4())})
+            ),
+        ),
+        (
+            "V6i",
+            "signing an extra object ref beside the record",
+            lambda ll: forged(
+                ll,
+                allowed_object_refs=frozenset(
+                    {bk.LEASE_REF_PREFIX + ll.lease_record_id, "bucket:x"}
+                ),
+            ),
+        ),
         (
             "V7",
             "already expired when the Job was created",
@@ -5857,16 +5934,18 @@ def section_v() -> None:
             "SOVRA_OPENBAO_ADDR": "https://bao.example",
             "SOVRA_OPENBAO_TOKEN": "t",
         }
+        got, said = silent_resolve(env)
         check(
             "V18",
-            "a resolved reference -> its value is the key",
-            worker._resolve_identity_key(env) == secret.encode(),
+            "a resolved reference -> its value is the key, never printed or logged",
+            got == secret.encode() and secret not in said,
         )
-        smi.resolve_secret_ref = lambda ref, *, config, now=None: "too-short"
+        smi.resolve_secret_ref = lambda ref, *, config, now=None: "too-short-key"
+        got, said = silent_resolve(env)
         check(
             "V19",
-            "a resolved key shorter than 32 bytes -> no key",
-            worker._resolve_identity_key(env) is None,
+            "a resolved key shorter than 32 bytes -> no key, never printed or logged",
+            got is None and "too-short-key" not in said,
         )
 
         def boom(ref, *, config, now=None):
@@ -6398,10 +6477,12 @@ def section_z() -> None:
             "SOVRA_OPENBAO_ADDR": "https://bao.example",
             "SOVRA_OPENBAO_TOKEN": "t",
         }
+        got, said = silent_resolve(env)
         check(
             "Z2",
-            "a 32-byte key is accepted (the bound is inclusive)",
-            worker._resolve_identity_key(env) == b"k" * 32
+            "a 32-byte key is accepted (the bound is inclusive), never printed or logged",
+            got == b"k" * 32
+            and "k" * 32 not in said
             and calls == [env["SOVRA_JOB_IDENTITY_KEY_REF"]],
         )
         smi.resolve_secret_ref = lambda ref, *, config, now=None: "k" * 31
@@ -6465,6 +6546,31 @@ def section_z() -> None:
         and r.lease_id == wl.lease_id
         and [x.resource_id for x in st.active()] == [wl.lease_id],
     )
+
+
+def silent_resolve(env):
+    """Resolve the identity key while capturing stdout, stderr and every log record; returns the
+    key and everything said."""
+    import logging
+
+    records: list[str] = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            records.append(self.format(record))
+
+    handler, root = Grab(level=logging.DEBUG), logging.getLogger()
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            got = worker._resolve_identity_key(env)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    return got, out.getvalue() + err.getvalue() + "\n".join(records)
 
 
 def main() -> None:

@@ -186,6 +186,7 @@ EPOCH_ANNOTATION = "sovra.io/fencing-epoch"
 IDENTITY_ANNOTATION = "sovra.io/job-identity"
 IDENTITY_COMPONENT = "axolotl"
 IDENTITY_POLICY_VERSION = "ftf-0804-byoc-kubernetes.v1"
+LEASE_REF_PREFIX = "compute-lease:"
 # sha256 of the Pod spec the API server returned for the server-side dry run (defaults applied).
 ADMISSION_ANNOTATION = "sovra.io/server-defaulted-pod-spec-digest"
 JOB_NAME_PREFIX = "sovra-job-"
@@ -1197,7 +1198,8 @@ class BYOCKubernetesProvider:
             job_id=uuid.UUID(lease_id),
             component_key=IDENTITY_COMPONENT,
             policy_version=IDENTITY_POLICY_VERSION,
-            allowed_object_refs=frozenset(),
+            # The durable lease record is signed too: its annotation cannot be swapped.
+            allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id}),
             issued_at=self._clock(),
             ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
             fencing_epoch=held.fencing_epoch,
@@ -1212,6 +1214,7 @@ class BYOCKubernetesProvider:
         metadata = _dict(job.get("metadata"))
         annotations = _dict(metadata.get("annotations"))
         token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
+        record = annotations.get(LEASE_RECORD_ANNOTATION)
         try:
             created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
             # A missing or non-string token, or a naive creation time, is refused by the verifier.
@@ -1227,6 +1230,7 @@ class BYOCKubernetesProvider:
             str(identity.fencing_epoch),
             identity.component_key,
             identity.policy_version,
+            identity.allowed_object_refs,
         )
         return claimed == (
             uuid.UUID(self._org),
@@ -1235,6 +1239,7 @@ class BYOCKubernetesProvider:
             epoch,
             IDENTITY_COMPONENT,
             IDENTITY_POLICY_VERSION,
+            frozenset({f"{LEASE_REF_PREFIX}{record}"}),
         )
 
     def _job_name(self, holder_ref: str) -> str:
@@ -1996,12 +2001,10 @@ class BYOCKubernetesProvider:
         unverified = self._delete_and_verify(name, lease_id)
         if unverified is not None:
             return _blocked("terminate", "termination_unverified", unverified)
-        released = False
-        if record is not None:
-            failure = self._release_job_lease(record, lease_id)
-            if failure is not None:
-                return failure
-            released = True
+        # The record is signed into the verified identity, so it is this Job's own lease.
+        failure = self._release_job_lease(record, lease_id)
+        if failure is not None:
+            return failure
         return KubernetesJobCancelled(
             provider="byoc_kubernetes",
             status="TERMINATED",
@@ -2010,8 +2013,8 @@ class BYOCKubernetesProvider:
             job_uid=uid,
             verified=True,
             terminated_at=self._now(),
-            lease_record_id="" if record is None else str(record),
-            lease_released=released,
+            lease_record_id=str(record),
+            lease_released=True,
         )
 
     def _release_job_lease(self, record: object, lease_id: str) -> KubernetesJobBlocked | None:
