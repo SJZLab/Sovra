@@ -13,10 +13,12 @@ tests/integration/test_ftf_1003_p4_byoc_serving.py.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import sys
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ def _load(name: str, path: str) -> Any:
 p2 = _load("ftf1003p2_for_p4byoc", "tests/tasks/test_ftf_1003_p2.py")
 t804 = _load("ftf0804_for_1003p4", "tests/tasks/test_ftf_0804.py")
 
+from packages.component_contracts.job_identity import verify_worker_job_identity  # noqa: E402
 from workers.deploy import byoc_serving as bs  # noqa: E402
 from workers.deploy import byoc_serving_manifests as bm  # noqa: E402
 from workers.deploy import serving_pod as sp  # noqa: E402
@@ -544,6 +547,101 @@ def refusals(factory: Any) -> None:
         w.start(key="host-net").code == "serving_pod_exposed",
     )
 
+    def container(pod: dict) -> dict:
+        return pod["spec"]["containers"][0]
+
+    probe_cases = (
+        (
+            "a livenessProbe",
+            lambda p: container(p).__setitem__(
+                "livenessProbe", {"httpGet": {"path": "/health/ready", "port": 8100}}
+            ),
+        ),
+        (
+            "a startupProbe",
+            lambda p: container(p).__setitem__("startupProbe", {"tcpSocket": {"port": 8100}}),
+        ),
+        (
+            "an exec readiness handler",
+            lambda p: container(p)["readinessProbe"].__setitem__("exec", {"command": ["true"]}),
+        ),
+        (
+            "a tcpSocket readiness probe",
+            lambda p: container(p).__setitem__("readinessProbe", {"tcpSocket": {"port": 8100}}),
+        ),
+        (
+            "a grpc readiness probe",
+            lambda p: container(p).__setitem__("readinessProbe", {"grpc": {"port": 8100}}),
+        ),
+        (
+            "readiness on the engine port",
+            lambda p: container(p)["readinessProbe"]["httpGet"].__setitem__("port", 8000),
+        ),
+        (
+            "readiness on another path",
+            lambda p: container(p)["readinessProbe"]["httpGet"].__setitem__("path", "/health"),
+        ),
+        (
+            "readiness to another host",
+            lambda p: container(p)["readinessProbe"]["httpGet"].__setitem__("host", "10.0.0.9"),
+        ),
+        (
+            "readiness with headers",
+            lambda p: container(p)["readinessProbe"]["httpGet"].__setitem__(
+                "httpHeaders", [{"name": "Authorization", "value": "x"}]
+            ),
+        ),
+        (
+            "readiness over HTTPS",
+            lambda p: container(p)["readinessProbe"]["httpGet"].__setitem__("scheme", "HTTPS"),
+        ),
+        ("no readiness probe", lambda p: container(p).pop("readinessProbe")),
+        (
+            "a second container's readiness probe",
+            lambda p: p["spec"]["containers"].append(
+                {"name": "side", "readinessProbe": container(p)["readinessProbe"]}
+            ),
+        ),
+    )
+    for index, (label, mutate) in enumerate(probe_cases):
+        w = World(factory)
+        w.k.dry_mutate["Pod"] = mutate
+        result = w.start(key=f"probe-dry-{index}")
+        check(
+            f"preflight (dry-run re-check): {label} -> REFUSED serving_pod_exposed, nothing created ({result})",
+            result.status == "REFUSED"
+            and result.code == "serving_pod_exposed"
+            and not w.k.jobs
+            and not w.leases.calls,
+        )
+    admitted_default = {"path": "/health/ready", "port": 8100, "scheme": "HTTP"}
+    probe = {"httpGet": admitted_default, "periodSeconds": 5, "successThreshold": 1}
+    check(
+        "probe shape: the API server's defaulted scheme HTTP is the declared probe",
+        bm.probe_findings([{"readinessProbe": probe}], DECLARATION) == [],
+    )
+    original = bs.pod_exposure
+    for index, (label, mutate) in enumerate(probe_cases[:3]):
+
+        def built_with(pod: dict, declaration: Any, mutate: Any = mutate) -> list[str]:
+            changed = copy.deepcopy(pod)
+            mutate(changed)
+            return original(changed, declaration)
+
+        w = World(factory)
+        bs.pod_exposure = built_with
+        try:
+            result = w.start(key=f"probe-built-{index}")
+        finally:
+            bs.pod_exposure = original
+        check(
+            f"builder: {label} in the built pod -> REFUSED before any dry run ({result})",
+            result.status == "REFUSED"
+            and result.code == "serving_pod_exposed"
+            and "Pod" not in w.k.dry_runs
+            and not w.k.jobs,
+        )
+
     for kind, mutate, label in (
         ("Service", lambda s: s["spec"].__setitem__("type", "NodePort"), "a NodePort Service"),
         (
@@ -727,11 +825,62 @@ def cli_suite(factory: Any) -> None:
         training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved
 
 
+def plan_binding(factory: Any) -> None:
+    """The plan travels in `--plan-part` chunks; the digest of the whole command is signed into
+    the Job's identity envelope, so a Job handed any other plan never verifies."""
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="plan-bound").deployment
+    job = w.k.job()
+    command = job["spec"]["template"]["spec"]["containers"][0]["command"]
+    identity = verify_worker_job_identity(
+        job["metadata"]["annotations"][bk.IDENTITY_ANNOTATION],
+        signing_key=t804.IDENTITY_KEY,
+        now=datetime.fromisoformat(job["metadata"]["creationTimestamp"]),
+    )
+    digest = hashlib.sha256(json.dumps(command, separators=(",", ":")).encode()).hexdigest()
+    record = job["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION]
+    check(
+        f"identity: signs the lease record and the digest of the whole command ({identity.allowed_object_refs})",
+        identity.allowed_object_refs
+        == frozenset({bk.LEASE_REF_PREFIX + record, bs.COMMAND_REF_PREFIX + digest}),
+    )
+    observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(f"untouched command: the Job verifies ({observed})", observed.observed_state == "ready")
+
+    def swap_part(cmd: list) -> None:
+        plan = json.loads("".join(cmd[6::2]))
+        plan["serving_config_sha256"] = "0" * 64
+        cmd[5:] = sp.plan_arguments(sp.parse_plan(json.dumps(plan)))
+
+    for index, (label, tamper) in enumerate(
+        (
+            ("a different plan in the chunks", swap_part),
+            ("one chunk dropped", lambda cmd: cmd.__delitem__(slice(-2, None))),
+            ("a different entry", lambda cmd: cmd.__setitem__(4, "train")),
+        )
+    ):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"plan-tamper-{index}").deployment
+        job = w.k.job()
+        tamper(job["spec"]["template"]["spec"]["containers"][0]["command"])
+        observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"{label}: the Job does not verify -> failed serving_job_missing, never ready ({observed} {final})",
+            observed.observation == "serving_job_missing"
+            and final.state == "failed"
+            and final.failure_code == "serving_job_missing",
+        )
+
+
 def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
         happy(factory)
         lifetimes(factory)
+        plan_binding(factory)
         refusals(factory)
         cli_suite(factory)
     failures = FAILURES + p2.FAILURES

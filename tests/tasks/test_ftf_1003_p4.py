@@ -24,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -43,6 +44,7 @@ from workers.deploy import __main__ as cli  # noqa: E402
 from workers.deploy import byoc_serving_manifests as bm  # noqa: E402
 from workers.deploy import serving_pod as sp  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import serving_config_compiler as sc  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
 CID = "FTF-1003-P4"
 FAILURES: list[str] = []
@@ -244,6 +246,7 @@ def manifest_suite() -> None:
                     "name": "job",
                     "ports": additions["ports"],
                     "env": additions["env"],
+                    "readinessProbe": additions["readinessProbe"],
                     "volumeMounts": [
                         {"name": "scratch", "mountPath": "/tmp"},
                         additions["volumeMount"],
@@ -673,8 +676,8 @@ def pod_suite(fx: Any) -> None:
         check("pod: ready through the front (engine /health + key check + inference probe)", ready)
         status, body = get(pod.front_port, "/health/ready")
         check(
-            f"pod: /health/ready names the deployment ({status} {body!r})",
-            json.loads(body or b"{}").get("deployment_id") == DEPLOYMENT,
+            f"pod: /health/ready is unauthenticated and a status only ({status} {body!r})",
+            status == 200 and json.loads(body or b"{}") == {"status": "ok"},
         )
         check(
             "pod: /v1/models without the key -> the engine's 401",
@@ -764,12 +767,82 @@ def pod_suite(fx: Any) -> None:
     )
 
 
+def health_burst(fx: Any) -> None:
+    """A burst of /health/ready calls is answered from the last bounded-cadence probe: no engine
+    request of any kind beyond the probe's own cadence; stale answers turn not-ready."""
+    entry = _load_entry()
+    pod = Pod(fx)
+    plan = pod.plan()
+    engine_requests: list[str] = []
+
+    def counted(method: str, url: str, **kwargs: Any) -> tuple[int, bytes]:
+        engine_requests.append(url)
+        return vc._http(method, url, **kwargs)
+
+    stop = threading.Event()
+    run_dir = Path(pod.fx.base) / f"burst-{uuid.uuid4().hex[:6]}"
+    result: list[int] = []
+    runner = threading.Thread(
+        target=lambda: result.append(
+            sp.run_pod(
+                plan,
+                api_key="sk-pod-key",
+                validate=lambda compiled: None,
+                launch=entry.stand_in_launcher("serve"),
+                probe=vc.HttpEngineProbe(counted),
+                stop=stop,
+                run_dir=run_dir,
+                events=lambda event: None,
+                emit=lambda document: None,
+                probe_interval_s=4.0,
+                startup_timeout_s=30.0,
+                stop_grace_s=2.0,
+            )
+        ),
+        daemon=True,
+    )
+    runner.start()
+    try:
+        ready = wait_ready(pod.front_port)
+        check("burst: the pod is ready", ready)
+        before = len(engine_requests)
+        began = time.monotonic()
+        answers = [get(pod.front_port, "/health/ready") for _ in range(300)]
+        elapsed = time.monotonic() - began
+        after = len(engine_requests)
+        per_probe = 5  # engine /health, /v1/models x2, one inference, its own check
+        cadence = per_probe * (int(elapsed / 4.0) + 1)
+        check(
+            f"burst: 300 /health/ready answers, all 200 status-only ({set(answers)})",
+            all(a == (200, b'{"status": "ok"}') for a in answers),
+        )
+        check(
+            f"burst: no engine request beyond the probe's own cadence ({after - before} in {elapsed:.1f}s, cadence bound {cadence})",
+            after - before <= cadence,
+        )
+    finally:
+        stop.set()
+        runner.join(30)
+    check(f"burst: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
+
+
+def _load_entry() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ftf1003_pod_entry_for_burst", ENTRY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> None:
     manifest_suite()
     fx = p1.Fixture()
     try:
         plan_suite(fx)
         pod_suite(fx)
+        health_burst(fx)
     finally:
         fx.close()
     failures = FAILURES + p1.FAILURES

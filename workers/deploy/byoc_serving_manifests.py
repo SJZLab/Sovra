@@ -30,6 +30,8 @@ from packages.security.network_policy_templates import (
 
 from workers.deploy.serving_pod import API_KEY_ENV
 
+READINESS_PATH: Final = "/health/ready"
+READINESS_PERIOD_S: Final = 5
 _DNS_LABEL: Final = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _LABEL_KEY: Final = re.compile(
     r"([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?"
@@ -118,6 +120,13 @@ def serving_container_additions(declaration: ServingPodDeclaration) -> dict[str,
             "name": WEIGHTS_VOLUME,
             "persistentVolumeClaim": {"claimName": declaration.weights_claim, "readOnly": True},
         },
+        # The only readiness signal: the kubelet's httpGet of the pod's own /health/ready.
+        "readinessProbe": {
+            "httpGet": {"path": READINESS_PATH, "port": declaration.front_port},
+            "periodSeconds": READINESS_PERIOD_S,
+            "timeoutSeconds": 3,
+            "failureThreshold": 1,
+        },
     }
 
 
@@ -160,6 +169,33 @@ def pod_exposure(pod: Mapping[str, object], declaration: ServingPodDeclaration) 
         "value" in e for c in containers for e in c.get("env") or [] if e.get("name") == API_KEY_ENV
     ):
         findings.append("api_key_inline")
+    return findings + probe_findings(containers, declaration)
+
+
+def probe_findings(containers: list, declaration: ServingPodDeclaration) -> list[str]:
+    """The only readiness signal is the kubelet's httpGet of /health/ready on the front port: no
+    liveness or startup probe anywhere, no exec / tcpSocket / grpc readiness, no other host,
+    scheme, path, port or header, and exactly one readiness probe in the pod."""
+    findings = [
+        kind
+        for container in containers
+        for kind in ("livenessProbe", "startupProbe")
+        if container.get(kind) is not None
+    ]
+    probes = [c.get("readinessProbe") for c in containers if c.get("readinessProbe") is not None]
+    if len(probes) != 1 or not isinstance(probes[0], Mapping):
+        return [*findings, "readiness_probe"]
+    (probe,) = probes
+    if any(key in probe for key in ("exec", "tcpSocket", "grpc")):
+        findings.append("readiness_probe_handler")
+    get = probe.get("httpGet")
+    target = {"path": READINESS_PATH, "port": declaration.front_port}
+    if (
+        not isinstance(get, Mapping)
+        or {key: value for key, value in get.items() if key != "scheme"} != target
+        or get.get("scheme", "HTTP") != "HTTP"
+    ):
+        findings.append("readiness_probe_target")
     return findings
 
 

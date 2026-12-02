@@ -215,6 +215,51 @@ SMALL = {
 }
 
 
+COPY = "import shutil; shutil.copytree('/fixture/models', '/weights/models')"
+# the approved files, and the same files with one byte appended to the first weight file: a claim
+# whose content no longer reproduces the planned (registry) digest
+WEIGHT_CLAIMS = {
+    "sovra-weights": COPY,
+    "sovra-weights-drift": COPY
+    + "; import pathlib; f = sorted(p for p in pathlib.Path('/weights/models').rglob('*')"
+    " if p.is_file())[0]; f.write_bytes(f.read_bytes() + b'x')",
+}
+
+
+def weights_manifests(image: str, claim: str, script: str) -> list[dict]:
+    return [
+        {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": claim, "namespace": NS},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+            },
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": f"{claim}-writer", "namespace": NS},
+            "spec": {
+                "restartPolicy": "Never",
+                "automountServiceAccountToken": False,
+                "containers": [
+                    {
+                        "name": "w",
+                        "image": image,
+                        "command": ["python", "-c", script],
+                        "securityContext": RESTRICTED,
+                        "resources": SMALL,
+                        "volumeMounts": [{"name": "w", "mountPath": "/weights"}],
+                    }
+                ],
+                "volumes": [{"name": "w", "persistentVolumeClaim": {"claimName": claim}}],
+            },
+        },
+    ]
+
+
 def prepare(image: str) -> tuple[str, str]:
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     k(
@@ -227,39 +272,11 @@ def prepare(image: str) -> tuple[str, str]:
     )
     k("-n", NS, "create", "secret", "generic", "serving-key", f"--from-literal=api-key={KEY}")
     manifests = [
-        {
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": {"name": "sovra-weights", "namespace": NS},
-            "spec": {
-                "accessModes": ["ReadWriteOnce"],
-                "resources": {"requests": {"storage": "1Gi"}},
-            },
-        },
-        {
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": {"name": "weights-writer", "namespace": NS},
-            "spec": {
-                "restartPolicy": "Never",
-                "automountServiceAccountToken": False,
-                "containers": [
-                    {
-                        "name": "w",
-                        "image": image,
-                        "command": [
-                            "python",
-                            "-c",
-                            "import shutil; shutil.copytree('/fixture/models', '/weights/models')",
-                        ],
-                        "securityContext": RESTRICTED,
-                        "resources": SMALL,
-                        "volumeMounts": [{"name": "w", "mountPath": "/weights"}],
-                    }
-                ],
-                "volumes": [{"name": "w", "persistentVolumeClaim": {"claimName": "sovra-weights"}}],
-            },
-        },
+        *(
+            manifest
+            for claim, script in WEIGHT_CLAIMS.items()
+            for manifest in weights_manifests(image, claim, script)
+        ),
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": CLIENT_NS}},
     ]
     for manifest in manifests:
@@ -287,16 +304,17 @@ def prepare(image: str) -> tuple[str, str]:
                 }
             ),
         )
-    k(
-        "-n",
-        NS,
-        "wait",
-        "--for=jsonpath={.status.phase}=Succeeded",
-        "pod/weights-writer",
-        "--timeout=300s",
-        timeout=330,
-    )
-    k("-n", NS, "delete", "pod", "weights-writer", "--wait=true")
+    for claim in WEIGHT_CLAIMS:
+        k(
+            "-n",
+            NS,
+            "wait",
+            "--for=jsonpath={.status.phase}=Succeeded",
+            f"pod/{claim}-writer",
+            "--timeout=300s",
+            timeout=330,
+        )
+        k("-n", NS, "delete", "pod", f"{claim}-writer", "--wait=true")
     for name in ("client", "intruder"):
         k(
             "-n",
@@ -331,7 +349,7 @@ def call_from(pod: str, url: str, key: str | None = None) -> tuple[int, str]:
 ORG = PROJECT = VERSION = ""
 
 
-def settings(image: str, max_seconds: int = 3600) -> Any:
+def settings(image: str, max_seconds: int = 3600, claim: str = "sovra-weights") -> Any:
     from workers.deploy.byoc_serving import ByocServingSettings
     from workers.deploy.byoc_serving_manifests import ClientSelector, ServingPodDeclaration
 
@@ -339,7 +357,7 @@ def settings(image: str, max_seconds: int = 3600) -> Any:
         image=image,
         engine_port=8000,
         serving=ServingPodDeclaration(
-            weights_claim="sovra-weights",
+            weights_claim=claim,
             weights_mount="/weights",
             api_key_secret="serving-key",
             api_key_secret_key="api-key",
@@ -358,13 +376,25 @@ def settings(image: str, max_seconds: int = 3600) -> Any:
     )
 
 
-def controller(env: dict[str, str], cfg: Any, allowed: str, denied: str) -> Any:
+def controller(
+    env: dict[str, str],
+    cfg: Any,
+    allowed: str,
+    denied: str,
+    mode: str = "serve",
+    events: list | None = None,
+) -> Any:
     from workers.deploy.byoc_serving import ByocServingController, ServingKubernetesProvider
     from workers.deploy.serving_store_binding import SqlServingStore
     from workers.training import __main__ as training
     from workers.training.byoc_kubernetes_provider import AdmissionPolicy
     from workers.training.device_lease_binding import SqlJobLeaseStore
     from workers.training.provisioning_security_policies import SubprocessKubectl
+
+    def emit(event: dict) -> None:
+        print(json.dumps(event), flush=True)
+        if events is not None:
+            events.append(event)
 
     org = uuid.UUID(ORG)
     provider = ServingKubernetesProvider(
@@ -389,8 +419,8 @@ def controller(env: dict[str, str], cfg: Any, allowed: str, denied: str) -> Any:
         store=SqlServingStore.from_environment(env, org, request_id="ftf1003p4"),
         provider=provider,
         namespace=NS,
-        pod_entry=STAND_IN_ENTRY,
-        emit=lambda event: print(json.dumps(event), flush=True),
+        pod_entry=(*STAND_IN_ENTRY, "--mode", mode),
+        emit=emit,
     )
 
 
@@ -489,6 +519,170 @@ def serve_and_stop(owner: Any, env: dict[str, str], image: str, allowed: str, de
         objects_for(lease) == [],
     )
     check("stop", "the lease is released in Postgres", lease_released(owner, lease))
+
+
+def pod_of(lease: str) -> str:
+    return k(
+        "-n", NS, "get", "pods", "-l", f"sovra.io/lease-id={lease}", "-o", "name", check_rc=False
+    ).stdout.strip()
+
+
+def pod_ready(lease: str) -> str:
+    """The kubelet's Ready condition on the lease's pod ("True" / "False" / "" when gone)."""
+    return k(
+        "-n",
+        NS,
+        "get",
+        "pods",
+        "-l",
+        f"sovra.io/lease-id={lease}",
+        "-o",
+        "jsonpath={.items[0].status.conditions[?(@.type=='Ready')].status}",
+        check_rc=False,
+    ).stdout.strip()
+
+
+def in_pod(lease: str, script: str) -> None:
+    """Run python inside the serving pod (the stand-in's run directory is where its record is)."""
+    k("-n", NS, "exec", pod_of(lease), "--", "python", "-c", script, check_rc=False)
+
+
+# the stand-in entry's run directory: $TMPDIR (unset in the pod) or the /tmp scratch mount
+FIND_RUN_DIR = "import pathlib; d = pathlib.Path('/tmp/serving')"
+
+
+def wait_for(predicate: Any, timeout: float) -> tuple[bool, float]:
+    began = time.monotonic()
+    while time.monotonic() - began < timeout:
+        if predicate():
+            return True, time.monotonic() - began
+        time.sleep(1)
+    return False, time.monotonic() - began
+
+
+def flap(owner: Any, env: dict[str, str], image: str, allowed: str, denied: str) -> None:
+    """Readiness follows the engine: ready -> the engine's /health fails -> Ready False and the
+    record leaves ready -> the engine recovers -> Ready True and ready again; the front's own
+    /health/ready answers from the controller's last probe, so nothing restarts the pod."""
+    c = controller(env, settings(image), allowed, denied, mode="toggle")
+    result = c.start(
+        project_id=uuid.UUID(PROJECT),
+        model_version_id=uuid.UUID(VERSION),
+        deployment_key="byoc-flap",
+        serving=dict(p2i.SERVING),
+    )
+    row = result.deployment
+    check("flap", f"started ready ({result.to_dict()})", result.status == "STARTED")
+    if row is None:
+        return
+    lease, ids = row.provider_ref, (uuid.UUID(PROJECT), uuid.UUID(row.id))
+    pod = pod_of(lease)
+    for round_ in (1, 2):
+        in_pod(lease, FIND_RUN_DIR + "; (d / 'engine-down').touch()")
+        down, took = wait_for(lambda: pod_ready(lease) == "False", 60)
+        observed = c.status(*ids)
+        check(
+            "flap",
+            f"round {round_}: engine /health down -> pod Ready False in {took:.0f}s, record not ready ({observed.observed_state})",
+            down and observed.observed_state != "ready",
+        )
+        status, _ = call_from("client", f"http://{row.endpoint}/health/ready")
+        check("flap", f"round {round_}: the front's /health/ready -> 503 ({status})", status == 503)
+        in_pod(lease, FIND_RUN_DIR + "; (d / 'engine-down').unlink()")
+        up, took = wait_for(lambda: pod_ready(lease) == "True", 60)
+        observed = c.status(*ids)
+        check(
+            "flap",
+            f"round {round_}: engine back -> pod Ready True in {took:.0f}s, record ready ({observed.observed_state})",
+            up and observed.observed_state == "ready",
+        )
+    check("flap", "the same pod throughout (no restart)", pod_of(lease) == pod)
+    stopped = c.stop(*ids)
+    check("flap", f"stop -> TERMINATED ({stopped.to_dict()})", stopped.status == "TERMINATED")
+    check(
+        "flap",
+        "objects gone, lease released",
+        objects_for(lease) == [] and lease_released(owner, lease),
+    )
+
+
+def engine_dies(owner: Any, env: dict[str, str], image: str, allowed: str, denied: str) -> None:
+    """The engine process is killed inside a ready pod: Ready False at once (the pod ends:
+    restartPolicy Never, backoffLimit 0), the record failed engine_exited, never ready again."""
+    c = controller(env, settings(image), allowed, denied)
+    result = c.start(
+        project_id=uuid.UUID(PROJECT),
+        model_version_id=uuid.UUID(VERSION),
+        deployment_key="byoc-engine-dies",
+        serving=dict(p2i.SERVING),
+    )
+    row = result.deployment
+    check("engine-dies", f"started ready ({result.to_dict()})", result.status == "STARTED")
+    if row is None:
+        return
+    lease, ids = row.provider_ref, (uuid.UUID(PROJECT), uuid.UUID(row.id))
+    in_pod(
+        lease,
+        "import os, signal\n"
+        "for p in filter(str.isdigit, os.listdir('/proc')):\n"
+        "    try:\n"
+        "        if b'stand_in_engine' in open(f'/proc/{p}/cmdline', 'rb').read():\n"
+        "            os.kill(int(p), signal.SIGKILL)\n"
+        "    except OSError:\n"
+        "        pass\n",
+    )
+    gone, took = wait_for(lambda: pod_ready(lease) != "True", 30)
+    check(
+        "engine-dies",
+        f"pod Ready False within {took:.0f}s of the engine dying",
+        gone and took <= 15,
+    )
+    final = None
+    for _ in range(40):
+        final = c.status(*ids)
+        if final.deployment.state in ("terminated", "failed"):
+            break
+        time.sleep(3)
+    record = c._store.get(*ids)
+    check(
+        "engine-dies",
+        f"record failed engine_exited, then terminated; objects gone, lease released ({record})",
+        record.failure_code == "engine_exited"
+        and record.state == "terminated"
+        and objects_for(lease) == []
+        and lease_released(owner, lease),
+    )
+
+
+def weights_drift(owner: Any, env: dict[str, str], image: str, allowed: str, denied: str) -> None:
+    """The declared claim holds files that do not reproduce the planned registry digest: the pod
+    refuses before any engine starts, the Job fails, the record is failed, it is never ready."""
+    events: list = []
+    c = controller(
+        env, settings(image, claim="sovra-weights-drift"), allowed, denied, events=events
+    )
+    result = c.start(
+        project_id=uuid.UUID(PROJECT),
+        model_version_id=uuid.UUID(VERSION),
+        deployment_key="byoc-weights-drift",
+        serving=dict(p2i.SERVING),
+    )
+    row = result.deployment
+    check(
+        "drift",
+        f"start -> not STARTED, failed artifact_digest_mismatch ({result.to_dict()})",
+        result.status != "STARTED"
+        and row is not None
+        and row.failure_code == "artifact_digest_mismatch"
+        and row.state in ("terminated", "failed"),
+    )
+    check("drift", "never ready", not any(e.get("event") == "ready" for e in events))
+    if row is not None:
+        check(
+            "drift",
+            "objects gone, lease released",
+            objects_for(row.provider_ref) == [] and lease_released(owner, row.provider_ref),
+        )
 
 
 def deadline(owner: Any, env: dict[str, str], image: str, allowed: str, denied: str) -> None:
@@ -629,6 +823,9 @@ def main() -> int:
         image = build_image(fx)
         allowed, denied = prepare(image)
         serve_and_stop(owner, env, image, allowed, denied)
+        flap(owner, env, image, allowed, denied)
+        engine_dies(owner, env, image, allowed, denied)
+        weights_drift(owner, env, image, allowed, denied)
         deadline(owner, env, image, allowed, denied)
         identity_refused(owner, env, image, allowed, denied)
     finally:

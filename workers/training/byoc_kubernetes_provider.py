@@ -1250,7 +1250,8 @@ class BYOCKubernetesProvider:
             component_key=IDENTITY_COMPONENT,
             policy_version=IDENTITY_POLICY_VERSION,
             # The durable lease record is signed too: its annotation cannot be swapped.
-            allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id}),
+            allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id})
+            | self._command_refs(request.command),
             issued_at=self._clock(),
             ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
             fencing_epoch=held.fencing_epoch,
@@ -1266,6 +1267,13 @@ class BYOCKubernetesProvider:
         annotations = _dict(metadata.get("annotations"))
         token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
         record = annotations.get(LEASE_RECORD_ANNOTATION)
+        template = _dict(_dict(_dict(job.get("spec")).get("template")).get("spec"))
+        containers = template.get("containers")
+        command = (
+            _dict(containers[0]).get("command")
+            if isinstance(containers, list) and containers
+            else None
+        )
         try:
             created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
             # A missing or non-string token, or a naive creation time, is refused by the verifier.
@@ -1290,8 +1298,15 @@ class BYOCKubernetesProvider:
             epoch,
             IDENTITY_COMPONENT,
             IDENTITY_POLICY_VERSION,
-            frozenset({f"{LEASE_REF_PREFIX}{record}"}),
+            frozenset({f"{LEASE_REF_PREFIX}{record}"})
+            | self._command_refs(tuple(command) if isinstance(command, list) else ()),
         )
+
+    def _command_refs(self, command: tuple[str, ...]) -> frozenset[str]:
+        """Object refs that bind the Job's container command into its signed identity. None
+        here; a subclass whose command carries state the record depends on (the serving pod's
+        plan) binds a digest of it, so a Job whose command differs never verifies."""
+        return frozenset()
 
     def _job_name(self, holder_ref: str) -> str:
         digest = hashlib.sha256(f"{self._org}\n{self._project}\n{holder_ref}".encode()).hexdigest()

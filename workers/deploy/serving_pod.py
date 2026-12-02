@@ -263,10 +263,10 @@ def run_pod(
             and clock() - state.last_ready_at <= 2 * probe_interval_s
         )
         ok = state.live if which == "live" else state.live and state.ready and fresh
-        body = json.dumps(
-            {"status": "ok" if ok else "unavailable", "deployment_id": plan.deployment_id}
-        ).encode()
-        return (200 if ok else 503), body
+        # Unauthenticated (the kubelet's probe): a status only -- no model name, path, digest,
+        # identity or key -- and never an engine request: it reads the last answer of the
+        # bounded-cadence authenticated probe (`_supervise`), stale after two intervals.
+        return (200 if ok else 503), json.dumps({"status": "ok" if ok else "unavailable"}).encode()
 
     limits = compiled.front_limits
     front = ServingFront(

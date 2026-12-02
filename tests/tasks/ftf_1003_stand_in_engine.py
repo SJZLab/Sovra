@@ -85,7 +85,12 @@ def main() -> None:
             save()
             if self.path == "/health":
                 health_calls[0] += 1
-                down = mode == "never_ready" or (mode == "flap" and health_calls[0] > 3)
+                down = (
+                    mode == "never_ready"
+                    or (mode == "flap" and health_calls[0] > 3)
+                    # toggled from outside (the kind proof execs `touch engine-down` / `rm`)
+                    or (mode == "toggle" and Path("engine-down").exists())
+                )
                 self._send(503 if down else 200, {})
             elif self.path == "/v1/models":
                 if not self._authorized() and mode != "no_auth":

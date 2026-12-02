@@ -28,6 +28,7 @@ Everything around it is reused, not rebuilt:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -85,7 +86,15 @@ _DIGEST_IMAGE: Final = re.compile(r"[a-z0-9./_:-]{1,255}@sha256:[0-9a-f]{64}")
 # what each Job reading means for a live record
 _LIVE: Final = frozenset({"starting", "ready", "unknown"})
 _CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
-READINESS_PERIOD_S: Final = 5
+COMMAND_REF_PREFIX: Final = "serving-command:sha256:"
+
+
+class ServingPodRefused(ValueError):
+    """The built serving pod has an exposure or probe finding (see `pod_exposure`)."""
+
+    def __init__(self, findings: list[str]) -> None:
+        super().__init__(",".join(findings))
+        self.findings = tuple(findings)
 
 
 class ServingKubernetesProvider(BYOCKubernetesProvider):
@@ -95,6 +104,15 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         super().__init__(**kwargs)
         self._serving = serving
 
+    def _command_refs(self, command: tuple[str, ...]) -> frozenset[str]:
+        # The pod's plan travels in the command as `--plan-part` chunks; the digest of the whole
+        # command is signed into the Job's identity, so a Job carrying any other plan (or entry)
+        # than the one the controller signed never verifies and reads as no Job at all.
+        digest = hashlib.sha256(
+            json.dumps(list(command), separators=(",", ":")).encode()
+        ).hexdigest()
+        return frozenset({COMMAND_REF_PREFIX + digest})
+
     def _pod_manifest(self, policy: Any, request: Any, name: str, lease_id: str, pool: Any) -> Any:
         target, pod = super()._pod_manifest(policy, request, name, lease_id, pool)
         additions = serving_container_additions(self._serving)
@@ -103,13 +121,12 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         container["ports"] = additions["ports"]
         container["env"] = additions["env"]
         container["volumeMounts"] = [*container["volumeMounts"], additions["volumeMount"]]
-        container["readinessProbe"] = {
-            "httpGet": {"path": "/health/ready", "port": self._serving.front_port},
-            "periodSeconds": READINESS_PERIOD_S,
-            "timeoutSeconds": 3,
-            "failureThreshold": 1,
-        }
+        container["readinessProbe"] = additions["readinessProbe"]
         spec["volumes"] = [*spec["volumes"], additions["volume"]]
+        findings = pod_exposure(pod, self._serving)
+        if findings:
+            # The builder never hands the API server a pod it would itself refuse.
+            raise ServingPodRefused(findings)
         return target, pod
 
     # -- before anything exists ----------------------------------------------------------------
@@ -123,6 +140,8 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
             _target, pod = self._pod_manifest(
                 self._admission, request, "sovra-serving-preflight", str(uuid.uuid4()), None
             )
+        except ServingPodRefused as exc:
+            return list(exc.findings)
         except ValueError:
             return "invalid_request"
         admitted = self._dry_run(pod)
