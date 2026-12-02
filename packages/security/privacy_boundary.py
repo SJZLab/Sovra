@@ -86,6 +86,7 @@ from packages.security.outbound_guard import (
     _build_connection,
     check_max_bytes,
     guarded_fetch,
+    guarded_stream_fetch,
     read_capped,
     resolve_and_validate,
 )
@@ -142,6 +143,8 @@ __all__ = [
     "BoundaryURLResponse",
     "urlopen_in_boundary",
     "guarded_fetch_in_boundary",
+    "guarded_stream_fetch_in_boundary",
+    "BoundaryGuardedStream",
 ]
 
 # The goal's surfaces (source, previews, data, embeddings, training, judge,
@@ -1160,6 +1163,90 @@ def urlopen_in_boundary(
             request.full_url, stream.status, stream.reason, stream.headers, io.BytesIO(body)
         )
     return BoundaryURLResponse(stream)
+
+
+class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
+    """`GuardedStreamResponse`'s interface over an in-boundary stream (FTF-H027-P4c):
+    `status`, `headers`, `final_url`, incremental `read_chunk`, idempotent `close`. A
+    chunk read that fails, or a stream that ends while declared bytes are still owed, is
+    an `OutboundGuardError` (a failed fetch), never a quiet end of data."""
+
+    def __init__(self, stream: BoundaryStream, url: str) -> None:
+        self._stream = stream
+        self.status = stream.status
+        self.headers = dict(stream.headers.items())
+        self.final_url = url
+        self._closed = False
+
+    def read_chunk(self, size: int = 4096) -> bytes:
+        if self._closed:
+            return b""
+        response = self._stream._response
+        try:
+            data = response.read1(size)
+        except (OSError, HTTPException, ValueError):
+            raise OutboundGuardError("in-boundary stream read failed") from None
+        if not data and size != 0 and (response.length or 0) > 0:
+            raise OutboundGuardError("in-boundary stream ended before its declared length")
+        return data
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stream.close()
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
+
+
+def guarded_stream_fetch_in_boundary(
+    url: str,
+    policy: ConnectionPolicy,
+    *,
+    surface: str,
+    method: str = "POST",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+    deadline: float | None = None,
+) -> Any:
+    """FTF-H006 `guarded_stream_fetch` through the process boundary (FTF-H027-P4c). No
+    boundary: `guarded_stream_fetch` itself, unchanged. With one: the caller's H006 policy
+    shapes the URL and must admit the pinned address, the request goes through
+    `open_boundary_stream` on `surface` (no redirect is ever followed), and the open
+    response is handed back as a `BoundaryGuardedStream`. A refusal is H006's
+    `OutboundPolicyError`, a failed connection `OutboundGuardError`."""
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        return guarded_stream_fetch(
+            url,
+            policy,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            deadline=deadline,
+        )
+    validate_url_shape(url, policy)
+    budget = timeout if deadline is None else min(timeout, deadline)
+    try:
+        stream = open_boundary_stream(
+            boundary,
+            surface,
+            url,
+            method=method,
+            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            body=body,
+            timeout=budget,
+            caller_policy=policy,
+            **boundary_profiles(boundary),
+        )
+    except BoundaryTransportError:
+        raise OutboundGuardError("in-boundary connection failed") from None
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+    return BoundaryGuardedStream(stream, url)
 
 
 def guarded_fetch_in_boundary(
