@@ -41,7 +41,13 @@ _spec.loader.exec_module(p2)
 
 from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E402
 
-cli, vc, p1 = p2.cli, p2.vc, p2.p1
+# imported by name so the mutation gate judges these modules with this suite as well
+from workers.deploy import __main__ as cli  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_front  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
+
+p1 = p2.p1
+assert cli is p2.cli and vc is p2.vc and serving_front.ServingFront is vc.ServingFront
 CID = "FTF-1003-P3"
 FAILURES: list[str] = []
 
