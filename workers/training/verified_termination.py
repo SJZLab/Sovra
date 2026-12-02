@@ -182,7 +182,8 @@ class TerminationRequest:
         # request may carry the epoch (the CLI always does; the port then refuses a Job whose
         # lease is at another epoch); the sweeper's BYOC paths name no epoch, their authority is
         # the signed identity plus the newest-lease check (FTF-0809).
-        if (self.fencing_epoch is None and self.provider == "local_nvidia") or (
+        # (`needs_holder` is True exactly for a local lease: the provider is one of the two keys.)
+        if (self.fencing_epoch is None and needs_holder) or (
             self.fencing_epoch is not None
             and (
                 type(self.fencing_epoch) is not int

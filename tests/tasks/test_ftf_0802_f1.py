@@ -2357,6 +2357,108 @@ def part_kb(hb: Any) -> None:
             setattr(hb, n, v)
 
 
+def part_k2() -> None:
+    """Survivors of the CI-sized gate: constructor bounds, a release read-back, the pidfd
+    re-check and an unreadable group."""
+    for bad in (0, -1, True, "1", 1.0):
+        try:
+            lnp.LocalNvidiaProvider(
+                approved_paths=lnp.ApprovedLocalPaths(()),
+                work_dir="",
+                min_free_storage_bytes=cast(Any, bad),
+                object_store=None,
+            )
+            refused = False
+        except ValueError:
+            refused = True
+        check("K14", f"the provider refuses min_free_storage_bytes={bad!r}", refused)
+
+    class _Lying(Store):
+        def __init__(self, state: str, released_at: Any) -> None:
+            super().__init__()
+            self.answer = (state, released_at)
+
+        def release(self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int) -> Any:
+            row = self.row()
+            state, released_at = self.answer
+            return lnp.LeaseRow(**{**vars(row), "state": state, "released_at": released_at}), False
+
+    for label, state, released_at in (
+        ("released with no release time", "released", None),
+        ("a release time but still active", "active", "2026-12-02T00:01:00+00:00"),
+    ):
+        got = term(provider(_Lying(state, released_at), Host(), Facts()))
+        check(
+            "K15",
+            f"a store answering {label} never reads as released",
+            outcome(got) == ("REFUSED", "lease_not_found"),
+        )
+
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        real = pi.read_stat(child.pid)
+        assert real is not None
+        for label, member, proc in (
+            (
+                "a member whose start ticks no longer match",
+                pi.ProcStat(
+                    pid=child.pid, state="S", pgrp=real.pgrp, start_ticks=real.start_ticks + 1
+                ),
+                "/proc",
+            ),
+            (
+                "a member in another group",
+                pi.ProcStat(
+                    pid=child.pid, state="S", pgrp=real.pgrp + 1, start_ticks=real.start_ticks
+                ),
+                "/proc",
+            ),
+            ("a member whose stat cannot be re-read", real, "/nonexistent-proc"),
+        ):
+            pi._signal_one(member, signal.SIGTERM, proc)
+            time.sleep(0.2)
+            check("K16", f"the pidfd re-check signals nothing for {label}", child.poll() is None)
+        pi._signal_one(real, signal.SIGTERM, "/proc")
+        check(
+            "K16",
+            "...and signals the member it still is",
+            wait_until(lambda: child.poll() is not None, 5),
+        )
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+    pim: Any = pi
+    saved = (pim.signal_members, pim.members)
+    pim.signal_members = lambda identity, sig, proc="": True
+    pim.members = lambda identity, proc="": None
+    try:
+        verdict = pi.kill_group_and_verify(
+            ident(), grace_seconds=0, host_id=lambda: HOST, boot_id=lambda: BOOT
+        )
+    finally:
+        pim.signal_members, pim.members = saved
+    check(
+        "K17",
+        "a group whose members cannot be read after the signal is unverified, never gone",
+        verdict == pi.UNVERIFIED,
+    )
+    for epoch, holder, provider_name, ok in (
+        (None, "holder-1", "local_nvidia", False),
+        (None, None, "byoc_kubernetes", True),
+        (7, "holder-1", "local_nvidia", True),
+    ):
+        valid_request = valid(
+            request(provider=provider_name, holder_ref=holder, fencing_epoch=epoch)
+        )
+        check(
+            "K18",
+            f"a {provider_name} request with epoch {epoch} is {'valid' if ok else 'invalid_request'}",
+            valid_request is ok,
+        )
+
+
 def note(into: list[Any], item: Any, result: Any) -> Any:
     into.append(item)
     return result
@@ -2384,6 +2486,7 @@ def main() -> int:
     part_m()
     part_e()
     part_k()
+    part_k2()
     if FAILURES:
         print(f"{CID} local trainer kill-and-verify proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:

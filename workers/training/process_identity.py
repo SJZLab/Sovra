@@ -85,17 +85,15 @@ def _read(path: str) -> str | None:
 
 def current_host_id() -> str | None:
     """sha256 of /etc/machine-id (never the raw id), or None when it cannot be read."""
-    raw = _read(MACHINE_ID_PATH)
-    if raw is None or not raw.strip():
+    text = (_read(MACHINE_ID_PATH) or "").strip()
+    if not text:
         return None
-    return hashlib.sha256(raw.strip().encode("ascii")).hexdigest()
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def current_boot_id() -> str | None:
-    raw = _read(BOOT_ID_PATH)
-    if raw is None or not raw.strip():
-        return None
-    return raw.strip()
+    text = (_read(BOOT_ID_PATH) or "").strip()
+    return text or None
 
 
 def read_stat(pid: int, *, proc: str = PROC) -> ProcStat | None:
