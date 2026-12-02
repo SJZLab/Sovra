@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats | C-GPU-01, C-GPU-02, C-GPU-03, C-PROV-01, C-STO-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -104,6 +104,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
 | C-GPU-02 Verified termination with a durable reconciliation record | provisional | operator-cli | `apps/api/app/compute/reconciliation_store.py` :: `update_record` |
 | C-GPU-03 Signed worker heartbeat and reaping of stopped leases | provisional | operator-cli | `apps/api/app/compute/lease_heartbeat_store.py` :: `record_heartbeat` |
+| C-GPU-04 Orphan-resource sweeper (signed, leased, in-scope cleanup only) | provisional | operator-cli | `workers/training/orphan_resource_sweeper.py` :: `sweep_once` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | live | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
@@ -395,7 +396,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: Bounded schemas refuse snippets, tracebacks and prompt text.
-    limits: Emitted by the private boundary module, by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b) and by the verified-termination commands (the closed `reconciliation_alert` kind, FTF-0808-P2); no HTTP route emits through it; see R02.
+    limits: Emitted by the private boundary module, by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b) by the verified-termination commands (the closed `reconciliation_alert` kind, FTF-0808-P2) and by the orphan sweeper (the closed `sweeper_alert` kind, FTF-0809); no HTTP route emits through it; see R02.
   - id: C-EGR-01
     title: Canary secrets and egress capture verification
     areas: [zero_egress_qualification, zero_egress_canary, secret_leakage]
@@ -543,6 +544,24 @@ controls:
     entry: [workers/training/__main__.py]
     proof: A beat is an HMAC-signed message under a per-lease key derived from the job identity key and is accepted only for an active lease of the caller's organization at its stored holder and fencing epoch, from the worker that started beating it, with a higher sequence; the database's guard trigger enforces the same and computes the expiry itself; a beat and a reap claim serialize on one row, and a late beat cannot revive an expired lease; row-level security, column grants without DELETE and the race run on real Postgres in CI; reaping goes only through verified termination, also on a real kind cluster.
     limits: The supervisor's wait loop beats and stops a trainer whose lease is lost, but no dispatcher yet runs a job under a lease (FTF-0801); the 60 s sweep and leases that never beat are FTF-0809; the BYOC beat proves the submitting worker is alive and sees its own Job (the pod cannot beat), so a healthy Job whose worker died is reaped by design; local leases on a simulated GPU inventory only (docs/certifications/gpu-owed.md); see R05.
+  - id: C-GPU-04
+    title: Orphan-resource sweeper (signed, leased, in-scope cleanup only)
+    areas: [tenant_isolation_rls]
+    status: provisional
+    tasks: [FTF-0809]
+    implementation:
+      - workers/training/orphan_resource_sweeper.py::sweep_once
+      - workers/training/orphan_resource_sweeper.py::sweep_clusters
+      - workers/training/byoc_kubernetes_provider.py::BYOCKubernetesProvider
+      - apps/api/app/compute/device_lease_store.py::list_active_job_leases
+      - apps/api/app/compute/reconciliation_store.py::list_open_records
+    tests:
+      - tests/tasks/test_ftf_0809.py
+      - tests/integration/test_ftf_0809_sweeper.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A Job is cleaned only when its FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, that lease's 0054 scope digest equals the live cluster scope and the lease is released; cleanup goes through FTF-0808's verified path; another organization's Job, an unsigned or foreign-key lookalike with the Factory name prefix, another scope's or an unscoped lease are never touched; an active lease with no Job is released only after two consecutive passes and a 10-minute grace; lost credentials, an unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert event; on a real kind cluster and Postgres in CI.
+    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one `sweep --every` run; local_nvidia device leases wait for FTF-0802's heartbeat (P2); see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]

@@ -68,6 +68,7 @@ __all__ = [
     "acquire_device_lease",
     "acquire_job_lease",
     "find_job_lease",
+    "list_active_job_leases",
     "get_device_lease",
     "get_job_lease",
     "release_device_lease",
@@ -506,3 +507,19 @@ def find_job_lease(
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
     )
     return found
+
+
+MAX_LISTED_JOB_LEASES: Final = 500
+
+
+def list_active_job_leases(session: Session, context: TenantContext) -> list[ComputeDeviceLease]:
+    """FTF-0809: this organization's active `byoc_kubernetes` leases, oldest first, at most
+    `MAX_LISTED_JOB_LEASES` + 1 (the caller refuses a cut list). Read-only; row-level security
+    decides what is visible, exactly as for every other read here."""
+    statement = (
+        select(ComputeDeviceLease)
+        .filter_by(organization_id=context.organization_id, provider=BYOC_PROVIDER, state=ACTIVE)
+        .order_by(ComputeDeviceLease.fencing_epoch)
+        .limit(MAX_LISTED_JOB_LEASES + 1)
+    )
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
