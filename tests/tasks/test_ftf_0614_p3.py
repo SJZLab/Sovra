@@ -388,13 +388,22 @@ def part_g_direct(route: rb.AdmittedRoute, port: int, log: Path) -> None:
             attempts == 0,
         )
 
-        for label, kind in (
-            ("a UDP socket", socket.SOCK_DGRAM),
-            ("a raw-type socket request", socket.SOCK_RAW),
+        for label, family, kind, proto in (
+            ("a UDP socket", socket.AF_INET, socket.SOCK_DGRAM, 0),
+            ("a raw-type socket request", socket.AF_INET, socket.SOCK_RAW, 0),
+            (
+                "a stream socket of a non-TCP protocol (SCTP)",
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                132,
+            ),
+            ("a stream socket of a non-INET family (netlink)", 16, socket.SOCK_STREAM, 0),
         ):
 
-            def make(r: Any, b: Any, kind: int = kind) -> Any:
-                socket.socket(socket.AF_INET, kind).close()
+            def make(
+                r: Any, b: Any, family: int = family, kind: int = kind, proto: int = proto
+            ) -> Any:
+                socket.socket(family, kind, proto).close()
                 return {}
 
             _, code, attempts = run_in_guard(
