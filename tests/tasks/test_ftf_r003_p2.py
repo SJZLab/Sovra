@@ -335,6 +335,7 @@ def supervisor_suite() -> None:
         "PYTHONHASHSEED",
         "PYTHONDONTWRITEBYTECODE",
         "TOKENIZERS_PARALLELISM",
+        "CUDA_DEVICE_ORDER",
         "CUDA_VISIBLE_DEVICES",
         *cc.OFFLINE_ENVIRONMENT,
     }
@@ -345,6 +346,10 @@ def supervisor_suite() -> None:
     for key, value in cc.OFFLINE_ENVIRONMENT.items():
         check(f"child sees {key}={value}", env.get(key) == value)
     check("no GPU for the CPU device", env.get("CUDA_VISIBLE_DEVICES") == "")
+    check(
+        "CUDA numbers devices in PCI bus order, as nvidia-smi does",
+        env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID",
+    )
     check("private HOME under the job", env.get("HOME", "").startswith(str(job / "run")))
     check("TMPDIR short (AF_UNIX limit)", len(env.get("TMPDIR", "x" * 200)) < 40)
     check(
@@ -2085,6 +2090,38 @@ def gpu_dispatch_suite() -> None:
         "(b) the receipt names the qualified GPU",
         done.receipt.device == "cuda" and done.receipt.gpu_indices == (1,),
     )
+    # Two qualified A100s: the trainer sees both, in order, and the receipt names both.
+    pair = fix.build()
+    pair_out = pair.root / pair.config.config_sha256 / "output"
+    for name in ("trainer-env", "launched"):
+        (record / name).unlink(missing_ok=True)
+    probed = validate_nvidia_environment(
+        gpu_requirements(pair.root), scripted_gpu_host(pair.root, gpus=(A100, A100))
+    )
+    check(
+        "the 2xA100 host qualifies both GPUs",
+        isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (0, 1),
+    )
+    done = run(
+        pair,
+        "gpu",
+        environment=gpu_requirements(pair.root),
+        host=scripted_gpu_host(pair.root, gpus=(A100, A100)),
+        interpreter=gpu_host_interpreter(
+            record, pair_out, {"0,1": probe_verdict(A100, A100)}, source
+        ),
+    )
+    pair_env = env_of(record / "trainer-env")
+    check(
+        "2xA100: the trainer sees both qualified GPUs, in order, in PCI bus numbering",
+        pair_env.get("CUDA_VISIBLE_DEVICES") == "0,1"
+        and pair_env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID",
+    )
+    check(
+        "2xA100: the receipt names both GPUs",
+        done.receipt.device == "cuda" and done.receipt.gpu_indices == (0, 1),
+    )
+
     # (b') the environment exposes the 16 GiB card under the qualified index: blocked.
     for name in ("trainer-env", "launched"):
         (record / name).unlink(missing_ok=True)

@@ -241,7 +241,10 @@ def child_environment(
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
         "TOKENIZERS_PARALLELISM": "false",
-        # Exactly the qualified GPUs, by host index; none at all for the CPU device.
+        # Exactly the qualified GPUs, by host index; none at all for the CPU device. The
+        # indices are nvidia-smi's (PCI bus order): CUDA must number devices the same way, not
+        # by its default fastest-first order.
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "CUDA_VISIBLE_DEVICES": ",".join(str(index) for index in gpu_indices),
         **OFFLINE_ENVIRONMENT,
     }
