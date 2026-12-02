@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import importlib.util
 import io
@@ -1468,7 +1469,9 @@ def section_f() -> None:
         n: getattr(worker, n)
         for n in ("KUBECTL_FACTORY", "BYOC_CONTROLS", "BYOC_JOB_LEASES", "BYOC_IDENTITY_KEY")
     }
-    byoc_scope = rb.scope_digest("byoc_kubernetes", "kind-x", t4.NS)
+    # FTF-0808-P2-F1: the scope is the cluster's kube-system UID (FakeK8s: "ks-uid") and the
+    # namespace, read live -- never the CLI's context name.
+    byoc_scope = rb.scope_digest("byoc_kubernetes", "ks-uid", t4.NS)
 
     def cli(k, *argv):
         rc, payload, err = t4.run_cli(list(argv), k)
@@ -1504,29 +1507,48 @@ def section_f() -> None:
             row = w.rows()[0]
             check(
                 "F3",
-                "the record is CLEARED in the BYOC scope of this context and namespace",
+                "the record is CLEARED in the BYOC scope of this cluster (kube-system UID) and "
+                "namespace",
                 (row["state"], row["provider"], row["scope_digest"], row["project_id"])
                 == ("CLEARED", "byoc_kubernetes", byoc_scope, t4.PROJ),
             )
             key = row["record_key"]
-            kube_calls = len(k.calls) if hasattr(k, "calls") else None
+            kube_calls = len(k.calls)
             rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
             check(
                 "F4",
-                "BYOC reconcile of a CLEARED key replays, exit 0, no cluster call",
+                "BYOC reconcile of a CLEARED key replays, exit 0; its only cluster call is the "
+                "kube-system identity read",
                 rc == 0
                 and out.get("replayed") is True
-                and (kube_calls is None or len(k.calls) == kube_calls),
+                and [c[0] for c in k.calls[kube_calls:]]
+                == [("get", "namespace", "kube-system", "-o", "json")],
             )
             other_ctx = [
                 "--context" if a == "--context" else ("kind-y" if a == "kind-x" else a)
                 for a in t4.scope()
             ]
+            k.fail["kube-system"] = t4.R(
+                0, json.dumps({"metadata": {"name": "kube-system", "uid": "other-uid"}}), ""
+            )
             rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key)
             check(
                 "F5",
-                "another cluster context: reconciliation_scope_mismatch",
+                "another cluster (another kube-system UID): reconciliation_scope_mismatch",
                 (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
+            )
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            check(
+                "F5b",
+                "the SAME context name reused for another cluster: reconciliation_scope_mismatch",
+                (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
+            )
+            del k.fail["kube-system"]
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key)
+            check(
+                "F5c",
+                "another context NAME for the same cluster (same UID) is the same scope: replays",
+                rc == 0 and out.get("replayed") is True,
             )
             other_proj = [
                 "66666666-6666-4666-8666-666666666666" if a == t4.PROJ else a for a in t4.scope()
@@ -1595,6 +1617,485 @@ def section_f() -> None:
         restore()
 
 
+# --- G: FTF-0808-P2-F1 (certifier return B1/B2): scope from the lease, not the CLI ---------------
+
+
+def section_g() -> None:
+    t4 = _load_0804()
+    saved = {
+        n: getattr(worker, n)
+        for n in ("KUBECTL_FACTORY", "BYOC_CONTROLS", "BYOC_JOB_LEASES", "BYOC_IDENTITY_KEY")
+    }
+    right = rb.scope_digest("byoc_kubernetes", "ks-uid", t4.NS)
+
+    def cli(k, *argv):
+        rc, payload, err = t4.run_cli(list(argv), k)
+        return rc, payload, err
+
+    def other_cluster(k, uid="other-uid"):
+        """Another cluster: its own kube-system UID, no Job, the SAME shared lease store."""
+        k2 = t4.FakeK8s()
+        k2.job_leases = t4.leases_of(k)
+        k2.fail["kube-system"] = t4.R(
+            0, json.dumps({"metadata": {"name": "kube-system", "uid": uid}}), ""
+        )
+        return k2
+
+    def terminate(k, lease, *scope_args):
+        return cli(
+            k,
+            "byoc-kubernetes",
+            "terminate-verified",
+            *(scope_args or t4.scope()),
+            "--job-id",
+            JOB,
+            "--lease-id",
+            lease.lease_id,
+        )
+
+    def ctx(name):
+        return [
+            "--context" if a == "--context" else (name if a == "kind-x" else a) for a in t4.scope()
+        ]
+
+    def ns(name):
+        return [name if a == t4.NS else a for a in t4.scope()]
+
+    def no_store(k):
+        p = t4.provider(k)
+        p._job_leases = None
+        return p
+
+    def row(k, lease):
+        return t4.leases_of(k).rows[lease.lease_record_id]
+
+    try:
+        # G1: provision writes the live cluster scope into the lease row.
+        k = t4.FakeK8s()
+        lease = t4.provider(k).provision_now(t4.request())
+        check(
+            "G1",
+            "provision stores sha256(byoc_kubernetes, kube-system UID, namespace) on the lease",
+            row(k, lease).scope_digest == right,
+        )
+        k0 = t4.FakeK8s()
+        k0.fail["kube-system"] = t4.R(1, "", "Error from server (Forbidden): nope")
+        blocked = t4.provider(k0).provision_now(t4.request())
+        check(
+            "G2",
+            "kube-system unreadable at provision: BLOCKED cluster_unreachable, no lease, " "no Job",
+            (blocked.status, blocked.code) == ("BLOCKED", "cluster_unreachable")
+            and not t4.leases_of(k0).rows
+            and not k0.jobs,
+        )
+
+        # G3-G9: the certifier's repro -- a wrong-cluster FIRST run, then the right one.
+        for tag, label, wrong in (
+            (
+                "G3",
+                "another context (another cluster)",
+                lambda k, ls: terminate(other_cluster(k), ls, *ctx("kind-y")),
+            ),
+            (
+                "G4",
+                "the same context name reused for another cluster",
+                lambda k, ls: terminate(other_cluster(k), ls),
+            ),
+            (
+                "G5",
+                "another namespace of the right cluster",
+                lambda k, ls: terminate(k, ls, *ns("other-ns")),
+            ),
+        ):
+            with world() as w:
+                CLI(w)
+                k = t4.FakeK8s()
+                lease = t4.provider(k).provision_now(t4.request())
+                before = len(k.calls)
+                rc, out, _ = wrong(k, lease)
+                own = [c[0][:3] for c in k.calls[before:]]
+                check(
+                    tag,
+                    f"{label} FIRST: REFUSED reconciliation_scope_mismatch, exit 3, no record, "
+                    f"the charge open, the Job untouched ({rc} {out.get('code')})",
+                    (rc, out.get("status"), out.get("code"))
+                    == (3, "REFUSED", "reconciliation_scope_mismatch")
+                    and w.rows() == []
+                    and row(k, lease).state == "active"
+                    and lease.job_name in k.jobs
+                    and all(c[0] != "delete" for c in own),
+                )
+                rc, out, _ = terminate(k, lease)
+                check(
+                    tag + "b",
+                    f"...then the right scope: CLEARED, exit 0, the lease released, the Job gone ({rc})",
+                    (rc, out.get("status")) == (0, "CLEARED")
+                    and row(k, lease).state == "released"
+                    and lease.job_name not in k.jobs
+                    and w.rows()[0]["scope_digest"] == right,
+                )
+
+        # G6: a Job removed out of band in the RIGHT cluster is verified absent; the provider
+        # releases its own lease and the record clears (what the no-column variant could not decide).
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            k.jobs.clear()
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G6",
+                f"Job deleted out of band in the right cluster: CLEARED, lease released ({rc} {out.get('code')})",
+                (rc, out.get("status")) == (0, "CLEARED")
+                and row(k, lease).state == "released"
+                and w.rows()[0]["state"] == "CLEARED",
+            )
+
+        # G7: the same out-of-band removal, but a wrong-cluster reconcile cannot clear it.
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            k.delete_keeps = True
+            terminate(k, lease)
+            key = w.rows()[0]["record_key"]
+            k.delete_keeps = False
+            k.jobs.clear()
+            rc, out, _ = cli(
+                other_cluster(k), "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key
+            )
+            check(
+                "G7",
+                "reconcile from another cluster under the same context name: "
+                "reconciliation_scope_mismatch, the record and the lease untouched",
+                (rc, out.get("code")) == (3, "reconciliation_scope_mismatch")
+                and w.rows()[0]["state"] == "RECONCILIATION_REQUIRED"
+                and row(k, lease).state == "active",
+            )
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            check(
+                "G7b",
+                "...the right cluster's reconcile: verified absent, lease released, CLEARED",
+                (rc, out.get("status")) == (0, "CLEARED") and row(k, lease).state == "released",
+            )
+
+            # Certifier advisory: a local `device-lease reconcile` of this BYOC record reads it in
+            # the local scope, so the answer is the scope mismatch (no cluster or GPU call).
+            rc, out, _ = CLI(w)(*local("reconcile", "--key", key))
+            check(
+                "G7c",
+                "device-lease reconcile of a BYOC record: reconciliation_scope_mismatch, exit 3",
+                (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
+            )
+
+        # G8-G11: unverifiable scopes fail closed before anything is written or deleted.
+        def unscoped(k, lease, state="active"):
+            leases = t4.leases_of(k)
+            leases.rows[lease.lease_record_id] = dataclasses.replace(
+                row(k, lease), scope_digest=None, state=state
+            )
+
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            unscoped(k, lease)
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G8",
+                "an active lease with NULL scope (before 0055): REFUSED "
+                "reconciliation_scope_unverified, nothing written, the Job untouched",
+                (rc, out.get("code")) == (3, "reconciliation_scope_unverified")
+                and w.rows() == []
+                and lease.job_name in k.jobs,
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            k.fail["kube-system"] = t4.R(1, "", "Unable to connect to the server")
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G9",
+                "the kube-system UID unreadable: REFUSED cluster_identity_unavailable, nothing "
+                "written, the Job untouched",
+                (rc, out.get("code")) == (3, "cluster_identity_unavailable")
+                and w.rows() == []
+                and lease.job_name in k.jobs,
+            )
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", "a/b/c")
+            check(
+                "G9b",
+                "...and the same for reconcile, before any record is read",
+                (rc, out.get("code")) == (3, "cluster_identity_unavailable"),
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+
+            def broken(_resource_id):
+                raise RuntimeError("store down")
+
+            t4.leases_of(k).find = broken
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G10",
+                "the lease store unreadable: REFUSED lease_store_unavailable, nothing written",
+                (rc, out.get("code")) == (3, "lease_store_unavailable")
+                and w.rows() == []
+                and lease.job_name in k.jobs,
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            t4.provider(k).terminate_now(lease.lease_id)
+            unscoped(k, lease, state="released")
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G11",
+                "a RELEASED lease with NULL scope: the store is authoritative, already absent, "
+                f"CLEARED ({rc} {out.get('code')})",
+                (rc, out.get("status")) == (0, "CLEARED"),
+            )
+
+        # G12-G18: the provider's "not found" read-back, branch by branch.
+        def state(k, lease):
+            return t4.provider(k).job_lease_state_now(lease.lease_id)
+
+        k = t4.FakeK8s()
+        lease = t4.provider(k).provision_now(t4.request())
+        k.jobs.clear()
+        k.pods.append({"metadata": {"name": "p1", "labels": dict(lease_labels(k, lease, t4))}})
+        check(
+            "G12",
+            "right scope, no Job but a pod of the lease left: active, the lease kept",
+            state(k, lease) == "active" and row(k, lease).state == "active",
+        )
+        k.pods.clear()
+        k.fail["pods"] = t4.R(1, "", "connection refused")
+        check(
+            "G13",
+            "pods unreadable: unknown, the lease kept",
+            state(k, lease) == "unknown" and row(k, lease).state == "active",
+        )
+        k.fail.pop("pods")
+        check(
+            "G14",
+            "another cluster: active (the Job may run there), the lease kept",
+            t4.provider(other_cluster(k)).job_lease_state_now(lease.lease_id) == "active"
+            and row(k, lease).state == "active",
+        )
+        k.fail["kube-system"] = t4.R(1, "", "Unable to connect")
+        check("G15", "cluster identity unreadable: unknown", state(k, lease) == "unknown")
+        k.fail.pop("kube-system")
+        t4.leases_of(k).release_fails = RuntimeError("down")
+        check(
+            "G16",
+            "the release fails: unknown, nothing cleared",
+            state(k, lease) == "unknown" and row(k, lease).state == "active",
+        )
+        t4.leases_of(k).release_fails = None
+        check(
+            "G17",
+            "all clear in the right scope: released by the provider",
+            state(k, lease) == "released" and row(k, lease).state == "released",
+        )
+        check(
+            "G18",
+            "an unknown Job: absent; no store: unknown",
+            t4.provider(k).job_lease_state_now(str(uuid.uuid4())) == "absent"
+            and no_store(k).job_lease_state_now(lease.lease_id) == "unknown",
+        )
+        k = t4.FakeK8s()
+        lease = t4.provider(k).provision_now(t4.request())
+        unscoped(k, lease)
+        k.jobs.clear()
+        check(
+            "G19",
+            "an active NULL-scope lease is unverified and never released",
+            state(k, lease) == "unverified" and row(k, lease).state == "active",
+        )
+        check(
+            "G20",
+            "lease_scope_now: unverified (active, NULL) / absent / unknown (no store)",
+            [
+                t4.provider(k).lease_scope_now(lease.lease_id, right),
+                t4.provider(k).lease_scope_now(str(uuid.uuid4()), right),
+                no_store(k).lease_scope_now(lease.lease_id, right),
+            ]
+            == ["unverified", "absent", "unknown"],
+        )
+        k = t4.FakeK8s()
+        lease = t4.provider(k).provision_now(t4.request())
+        other = rb.scope_digest("byoc_kubernetes", "other-uid", t4.NS)
+        check(
+            "G21",
+            "lease_scope_now: the stored scope against the live one",
+            (
+                t4.provider(k).lease_scope_now(lease.lease_id, right),
+                t4.provider(k).lease_scope_now(lease.lease_id, other),
+            )
+            == ("match", "mismatch"),
+        )
+        unscoped(k, lease, state="released")
+        check(
+            "G22",
+            "a released NULL-scope lease is released_unscoped",
+            t4.provider(k).lease_scope_now(lease.lease_id, right) == "released_unscoped",
+        )
+
+        # G23: the store refuses a replay in another scope and never rewrites the stored scope.
+        t2 = t4._load_0803_p2()
+        store = t2.store
+        actor = store.DeviceLeaseActor("worker", "training-worker", "req-g")
+        res = str(uuid.uuid4())
+        with t4.job_world(t2) as jw:
+            got = store.acquire_job_lease(
+                jw.session, jw.ctx1, actor, holder_ref="h-g", resource_id=res, scope_digest=right
+            )
+            again = store.acquire_job_lease(
+                jw.session, jw.ctx1, actor, holder_ref="h-g", resource_id=res, scope_digest=right
+            )
+            try:
+                store.acquire_job_lease(
+                    jw.session,
+                    jw.ctx1,
+                    actor,
+                    holder_ref="h-g",
+                    resource_id=res,
+                    scope_digest=other,
+                )
+                moved = None
+            except store.DeviceLeaseError as exc:
+                moved = exc.code
+            codes = []
+            for bad in ("A" * 64, "a" * 63, "g" * 64, 7):
+                try:
+                    store.acquire_job_lease(
+                        jw.session,
+                        jw.ctx1,
+                        actor,
+                        holder_ref="h-bad",
+                        resource_id=str(uuid.uuid4()),
+                        scope_digest=bad,
+                    )
+                    codes.append(None)
+                except store.DeviceLeaseError as exc:
+                    codes.append(exc.code)
+            check(
+                "G23",
+                "store: the digest is stored in the INSERT; the same scope replays; another scope "
+                "is holder_conflict; a malformed digest is invalid_request",
+                got.lease.scope_digest == right
+                and again.replayed is True
+                and moved == "holder_conflict"
+                and codes == ["invalid_request"] * 4
+                and jw.rows()[0]["scope_digest"] == right,
+            )
+    finally:
+        for n, v in saved.items():
+            setattr(worker, n, v)
+        restore()
+
+
+def lease_labels(k, lease, t4) -> dict:
+    return dict(k.jobs.get(lease.job_name, {}).get("metadata", {}).get("labels") or {}) or {
+        t4.bk.LEASE_LABEL: lease.lease_id,
+        **t4.provider(k)._tenant_labels(),
+    }
+
+
+# --- H: B2 -- no database answers the typed refusal, in a clean interpreter -------------------
+
+
+def section_h() -> None:
+    cases = (
+        (
+            "H1",
+            "device-lease reconcile",
+            [
+                "device-lease",
+                "reconcile",
+                "--organization-id",
+                str(ORG),
+                "--key",
+                "a/b/c",
+                "--holder-ref",
+                "h",
+            ],
+        ),
+        ("H2", "device-lease terminate-verified", local("terminate-verified")),
+        (
+            "H3",
+            "byoc-kubernetes reconcile",
+            [
+                "byoc-kubernetes",
+                "reconcile",
+                "--context",
+                "c",
+                "--namespace",
+                "n",
+                "--organization-id",
+                str(ORG),
+                "--project-id",
+                PROJ,
+                "--key",
+                "a/b/c",
+            ],
+        ),
+        (
+            "H4",
+            "byoc-kubernetes terminate-verified",
+            [
+                "byoc-kubernetes",
+                "terminate-verified",
+                "--context",
+                "c",
+                "--namespace",
+                "n",
+                "--organization-id",
+                str(ORG),
+                "--project-id",
+                PROJ,
+                "--job-id",
+                JOB,
+                "--lease-id",
+                LEASE,
+            ],
+        ),
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("SOVRA_DATABASE_URL", "PYTHONPATH")}
+    env["PATH"] = "/nonexistent"  # no kubectl, no nvidia-smi: nothing below may need one
+    for tag, label, argv in cases:
+        code = (
+            "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
+            "sys.argv = ['workers.training', *sys.argv[2:]]; "
+            "runpy.run_module('workers.training', run_name='__main__')"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(ROOT), *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd="/",
+            timeout=120,
+        )
+        try:
+            out = json.loads(done.stdout)
+        except ValueError:
+            out = {}
+        check(
+            tag,
+            f"{label} with no database, apps/api NOT on sys.path: REFUSED "
+            f"reconciliation_store_not_configured, exit 3 ({done.returncode} {done.stderr[-200:]!r})",
+            (done.returncode, out.get("status"), out.get("code"))
+            == (3, "REFUSED", "reconciliation_store_not_configured")
+            and "ModuleNotFoundError" not in done.stderr,
+        )
+
+
 def main() -> None:
     section_a()
     section_b()
@@ -1602,6 +2103,8 @@ def main() -> None:
     section_d()
     section_e()
     section_f()
+    section_g()
+    section_h()
     if FAILURES:
         for failure in FAILURES[:120]:
             print(failure, file=sys.stderr)

@@ -67,6 +67,7 @@ __all__ = [
     "ReleasedLease",
     "acquire_device_lease",
     "acquire_job_lease",
+    "find_job_lease",
     "get_device_lease",
     "get_job_lease",
     "release_device_lease",
@@ -76,6 +77,7 @@ __all__ = [
 PROVIDER: Final = "local_nvidia"
 BYOC_PROVIDER: Final = "byoc_kubernetes"
 _RESOURCE_ID: Final = re.compile(r"[\x21-\x7e]{1,128}")
+_SCOPE_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 _RESOURCE_INDEXES: Final = frozenset({"uq_compute_device_leases_active_resource"})
 ACTIVE: Final = "active"
 RELEASED: Final = "released"
@@ -141,6 +143,8 @@ class ComputeDeviceLease(Base):
     device_memory_total_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 0055: where a BYOC Job lives (sha256: provider, kube-system UID, namespace); never rewritten.
+    scope_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     min_vram_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     fencing_epoch: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=func.nextval("compute_device_lease_epoch_seq")
@@ -388,15 +392,26 @@ def _audit_details(lease: ComputeDeviceLease) -> dict[str, object]:
     return {"provider": lease.provider, "fencing_epoch": lease.fencing_epoch}
 
 
-def _check_job(holder_ref: object, resource_id: object) -> None:
+def _check_job(holder_ref: object, resource_id: object, scope_digest: object) -> None:
     if not isinstance(holder_ref, str) or _HOLDER_REF.fullmatch(holder_ref) is None:
         raise DeviceLeaseError("invalid_request")
     if not isinstance(resource_id, str) or _RESOURCE_ID.fullmatch(resource_id) is None:
         raise DeviceLeaseError("invalid_request")
+    if scope_digest is not None and (
+        not isinstance(scope_digest, str) or _SCOPE_DIGEST.fullmatch(scope_digest) is None
+    ):
+        raise DeviceLeaseError("invalid_request")
 
 
-def _job_replay(existing: ComputeDeviceLease, resource_id: str) -> AcquiredLease:
-    if (existing.provider, existing.resource_id) != (BYOC_PROVIDER, resource_id):
+def _job_replay(
+    existing: ComputeDeviceLease, resource_id: str, scope_digest: str | None
+) -> AcquiredLease:
+    # A replay is the same Job in the same scope; the stored scope is never rewritten.
+    if (existing.provider, existing.resource_id, existing.scope_digest) != (
+        BYOC_PROVIDER,
+        resource_id,
+        scope_digest,
+    ):
         raise DeviceLeaseError("holder_conflict")
     return AcquiredLease(lease=existing, replayed=True)
 
@@ -408,21 +423,27 @@ def acquire_job_lease(
     *,
     holder_ref: str,
     resource_id: str,
+    scope_digest: str | None = None,
 ) -> AcquiredLease:
     """One active `byoc_kubernetes` lease for one Kubernetes Job (its resource id). The same holder
     asking again for the same Job replays it; for another Job, or holding a local device lease, it
     is `holder_conflict`, and so is a Job already leased to another holder. The fencing
-    epoch comes from the sequence default only: nothing here can set it."""
-    _check_job(holder_ref, resource_id)
+    epoch comes from the sequence default only: nothing here can set it.
+
+    `scope_digest` (0055) is where the Job lives, written in the same INSERT. The worker binding
+    always passes it; a row without one is unverified and verified termination fails closed on
+    it. A replay in another scope is `holder_conflict`."""
+    _check_job(holder_ref, resource_id, scope_digest)
     existing = _find_active_for_holder(session, context, holder_ref)
     if existing is not None:
-        return _job_replay(existing, resource_id)
+        return _job_replay(existing, resource_id, scope_digest)
     lease = ComputeDeviceLease(
         id=uuid.uuid4(),
         organization_id=context.organization_id,
         provider=BYOC_PROVIDER,
         holder_ref=holder_ref,
         resource_id=resource_id,
+        scope_digest=scope_digest,
         state=ACTIVE,
         created_by=actor.actor_id,
     )
@@ -436,7 +457,7 @@ def acquire_job_lease(
             raise
         raced = _find_active_for_holder(session, context, holder_ref)
         if raced is not None:
-            return _job_replay(raced, resource_id)
+            return _job_replay(raced, resource_id, scope_digest)
         raise DeviceLeaseError("holder_conflict") from None
     write_audit_event(
         session,
@@ -462,3 +483,25 @@ def release_job_lease(
     session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
 ) -> ReleasedLease:
     return _release_lease(session, context, actor, lease_id, BYOC_PROVIDER)
+
+
+def find_job_lease(
+    session: Session, context: TenantContext, resource_id: str
+) -> ComputeDeviceLease | None:
+    """The `byoc_kubernetes` lease of one Job (its resource id) in this organization, or None
+    (FTF-0808-P2-F1: the shared, authoritative answer to "does this Job's lease still hold")."""
+    if not isinstance(resource_id, str) or _RESOURCE_ID.fullmatch(resource_id) is None:
+        raise DeviceLeaseError("invalid_request")
+    statement = (
+        select(ComputeDeviceLease)
+        .filter_by(
+            organization_id=context.organization_id,
+            provider=BYOC_PROVIDER,
+            resource_id=resource_id,
+        )
+        .order_by(ComputeDeviceLease.acquired_at.desc())
+    )
+    found: ComputeDeviceLease | None = (
+        execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
+    )
+    return found

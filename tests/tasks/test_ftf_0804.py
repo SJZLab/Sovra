@@ -389,7 +389,7 @@ class JobLeases:
         self.release_fails = release_fails
         self.calls: list[tuple] = []
 
-    def acquire(self, holder_ref, resource_id):
+    def acquire(self, holder_ref, resource_id, scope_digest=None):
         self.calls.append(("acquire", holder_ref, resource_id))
         if self.fail is not None:
             raise self.fail
@@ -399,7 +399,9 @@ class JobLeases:
                     raise lp.LeaseStoreRefused("holder_conflict")
                 return row, True
         self.epoch += 1
-        row = bk.JobLeaseRow(str(uuid.uuid4()), holder_ref, resource_id, "active", self.epoch)
+        row = bk.JobLeaseRow(
+            str(uuid.uuid4()), holder_ref, resource_id, "active", self.epoch, scope_digest
+        )
         self.rows[row.lease_record_id] = row
         return row, False
 
@@ -409,6 +411,12 @@ class JobLeases:
         if row is None:
             raise lp.LeaseStoreRefused("lease_not_found")
         return row
+
+    def find(self, resource_id):
+        # FTF-0808-P2-F1: the newest lease of one Job (the store orders by acquired_at).
+        self.calls.append(("find", resource_id))
+        found = [row for row in self.rows.values() if row.resource_id == resource_id]
+        return found[-1] if found else None
 
     def release(self, lease_record_id):
         self.calls.append(("release", lease_record_id))
@@ -5447,11 +5455,13 @@ def section_u() -> None:
                 winner_lease.lease_id,
                 "active",
                 7,
+                # FTF-0808-P2-F1: the winner's lease was written in this same cluster (0055).
+                bk.scope_digest("byoc_kubernetes", "ks-uid", NS),
             )
 
-        def acquire(self, holder_ref, resource_id):
+        def acquire(self, holder_ref, resource_id, scope_digest=None):
             self.kk.jobs[self.winner_job["metadata"]["name"]] = self.winner_job
-            return super().acquire(holder_ref, resource_id)
+            return super().acquire(holder_ref, resource_id, scope_digest)
 
     kw = FakeK8s()
     wl = submitted(kw)
@@ -5470,8 +5480,8 @@ def section_u() -> None:
     )
 
     class Wrong(JobLeases):
-        def acquire(self, holder_ref, resource_id):
-            row, replayed = super().acquire(holder_ref, resource_id)
+        def acquire(self, holder_ref, resource_id, scope_digest=None):
+            row, replayed = super().acquire(holder_ref, resource_id, scope_digest)
             return dataclasses.replace(row, resource_id=str(uuid.uuid4())), replayed
 
     kk = FakeK8s()
@@ -5634,9 +5644,10 @@ def section_u() -> None:
 
     check(
         "U17",
-        "the provider never supplies a fencing epoch: acquire takes only holder and Job",
+        "the provider never supplies a fencing epoch: acquire takes only holder, Job and (FTF-0808-"
+        "P2-F1, 0055) the scope digest",
         list(inspect.signature(bk.JobLeaseStore.acquire).parameters)
-        == ["self", "holder_ref", "resource_id"],
+        == ["self", "holder_ref", "resource_id", "scope_digest"],
     )
     if str(ROOT / "apps" / "api") not in sys.path:
         sys.path.insert(0, str(ROOT / "apps" / "api"))
@@ -5649,9 +5660,10 @@ def section_u() -> None:
         "no epoch can be supplied anywhere down the BYOC acquire path: store and binding take "
         "only holder and Job",
         list(inspect.signature(lease_store_mod.acquire_job_lease).parameters)
-        == ["session", "context", "actor", "holder_ref", "resource_id"]
+        # FTF-0808-P2-F1 (0055) adds only the scope digest; still no epoch parameter.
+        == ["session", "context", "actor", "holder_ref", "resource_id", "scope_digest"]
         and list(inspect.signature(binding_mod.SqlJobLeaseStore.acquire).parameters)
-        == ["self", "holder_ref", "resource_id"],
+        == ["self", "holder_ref", "resource_id", "scope_digest"],
     )
     k = FakeK8s()
     st = leases_of(k)

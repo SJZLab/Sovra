@@ -30,6 +30,7 @@ from app.compute.device_lease_store import (
     DeviceLeaseError,
     acquire_device_lease,
     acquire_job_lease,
+    find_job_lease,
     get_device_lease,
     get_job_lease,
     release_device_lease,
@@ -156,6 +157,7 @@ def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
         resource_id=_present(lease.resource_id),
         state=lease.state,
         fencing_epoch=lease.fencing_epoch,
+        scope_digest=lease.scope_digest,
     )
 
 
@@ -187,7 +189,11 @@ class SqlJobLeaseStore:
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
 
-    def acquire(self, holder_ref: str, resource_id: str) -> tuple[JobLeaseRow, bool]:
+    def acquire(
+        self, holder_ref: str, resource_id: str, scope_digest: str | None = None
+    ) -> tuple[JobLeaseRow, bool]:
+        # The provider always passes the live scope (0055); without one the row is unverified
+        # and verified termination refuses it (`reconciliation_scope_unverified`).
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
                 acquired = acquire_job_lease(
@@ -196,8 +202,17 @@ class SqlJobLeaseStore:
                     self._actor,
                     holder_ref=holder_ref,
                     resource_id=resource_id,
+                    scope_digest=scope_digest,
                 )
                 return _job_row(acquired.lease), acquired.replayed
+        except DeviceLeaseError as refused:
+            raise LeaseStoreRefused(refused.code) from None
+
+    def find(self, resource_id: str) -> JobLeaseRow | None:
+        try:
+            with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                found = find_job_lease(session, self._context, resource_id)
+                return None if found is None else _job_row(found)
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 

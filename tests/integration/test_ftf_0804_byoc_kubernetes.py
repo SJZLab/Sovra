@@ -226,7 +226,13 @@ def policy_flags(allowed: str, denied: str) -> list[str]:
 
 
 def worker(
-    case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
+    case: str,
+    op: str,
+    *args: str,
+    org: str = ORG,
+    project: str = PROJ,
+    context: str = "",
+    namespace: str = NS,
 ) -> tuple[int, dict]:
     if op == "validate":
         args = (*POLICY, *args)
@@ -240,7 +246,7 @@ def worker(
         "--context",
         context or f"kind-{CLUSTER}",
         "--namespace",
-        NS,
+        namespace,
         "--organization-id",
         org,
         "--project-id",
@@ -961,13 +967,24 @@ def run_0808(owner: Any) -> None:
         and reconciliation_record(owner, job_id) == stored,
         again,
     )
+    # FTF-0808-P2-F1: the scope is the live kube-system UID, not the context name. A context
+    # that reaches no cluster cannot prove its identity (typed refusal, nothing read or written);
+    # another namespace of this cluster is another scope.
     rc, other = worker("0808-clear", "reconcile", "--key", key, context="kind-does-not-exist")
     check(
         "0808-clear",
-        "the same key from another cluster context is reconciliation_scope_mismatch",
+        "the same key from a context that reaches no cluster: cluster_identity_unavailable",
+        rc == 3 and other.get("code") == "cluster_identity_unavailable",
+        other,
+    )
+    rc, other = worker("0808-clear", "reconcile", "--key", key, namespace="default")
+    check(
+        "0808-clear",
+        "the same key from another namespace of this cluster is reconciliation_scope_mismatch",
         rc == 3 and other.get("code") == "reconciliation_scope_mismatch",
         other,
     )
+    run_0808_scope(owner, allowed, denied, sleeper)
 
     rc, sub = submit("0808-stuck", allowed, denied, "holder-0808-stuck", sleeper)
     lease, name = str(sub.get("lease_id")), str(sub.get("job_name"))
@@ -1060,6 +1077,87 @@ def run_0808(owner: Any) -> None:
         and alerts == []
         and not jobs_named(name),
         cleared,
+    )
+
+
+def lease_scope(owner: Any, record: str) -> str | None:
+    from sqlalchemy import text
+
+    with owner.connect() as conn:
+        row = conn.execute(
+            text("SELECT scope_digest FROM compute_device_leases WHERE id = CAST(:i AS uuid)"),
+            {"i": record},
+        ).first()
+    return None if row is None else row[0]
+
+
+def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) -> None:
+    """FTF-0808-P2-F1 (certifier return B1), on the real cluster: the lease records the live
+    cluster scope; a terminate-verified in the WRONG scope first changes nothing; a Job removed
+    out of band in the RIGHT scope is verified absent and its lease released by the provider."""
+    import hashlib
+    import uuid as uuidlib
+
+    uid = k("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").stdout.strip()
+    right = hashlib.sha256(f"byoc_kubernetes\n{uid}\n{NS}".encode()).hexdigest()
+    rc, sub = submit("0808-scope", allowed, denied, "holder-0808-scope", sleeper)
+    lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    check(
+        "0808-scope",
+        "the lease row carries sha256(byoc_kubernetes, kube-system UID, namespace)",
+        rc == 0 and lease_scope(owner, record) == right,
+        sub,
+    )
+    job_id = str(uuidlib.uuid4())
+    rc, wrong = worker(
+        "0808-scope-wrong",
+        "terminate-verified",
+        "--job-id",
+        job_id,
+        "--lease-id",
+        lease,
+        namespace="default",
+    )
+    check(
+        "0808-scope",
+        "terminate-verified in another namespace FIRST: REFUSED reconciliation_scope_mismatch, "
+        "no record, the charge open, the Job untouched",
+        (rc, wrong.get("code")) == (3, "reconciliation_scope_mismatch")
+        and reconciliation_record(owner, job_id) is None
+        and lease_state(owner, record) == "active"
+        and bool(jobs_for(lease)),
+        wrong,
+    )
+    rc, done = worker("0808-scope", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    check(
+        "0808-scope",
+        "...then the right scope: CLEARED, the lease released, nothing of the Job remains",
+        rc == 0
+        and done.get("status") == "CLEARED"
+        and lease_state(owner, record) == "released"
+        and not jobs_for(lease),
+        done,
+    )
+
+    rc, sub = submit("0808-oob", allowed, denied, "holder-0808-oob", sleeper)
+    lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    k("-n", NS, "delete", "job", str(sub.get("job_name")), "--cascade=foreground", "--wait=true")
+    deadline = time.monotonic() + 180
+    while jobs_for(lease) and time.monotonic() < deadline:
+        time.sleep(3)
+    job_id = str(uuidlib.uuid4())
+    rc, done = worker("0808-oob", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    stored = reconciliation_record(owner, job_id)
+    check(
+        "0808-oob",
+        "a Job deleted out of band in the right cluster: verified absent, the lease released by "
+        "the provider, CLEARED",
+        rc == 0
+        and done.get("status") == "CLEARED"
+        and lease_state(owner, record) == "released"
+        and stored is not None
+        and stored["state"] == "CLEARED",
+        done,
     )
 
 

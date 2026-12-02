@@ -10014,6 +10014,11 @@ FTF-0808:
     reconciliation_alert event; proven on live Postgres (test_ftf_0808_p2_reconciliation.py) and on
     kind (byoc-kubernetes-integration). The local path ran on a simulated GPU inventory (owner rule
     2026-12-02, docs/certifications/gpu-owed.md). The Temporal activity registration is FTF-0801.
+    F1 (certifier return): migration 0055_byoc_lease_scope stores each BYOC lease's scope (sha256 of
+    provider, live kube-system UID, namespace; immutable); a BYOC terminate-verified/reconcile reads
+    the live scope and refuses another scope before any record write or delete; "job not found" is
+    believed only when the shared lease is released (the provider releases it itself only in the
+    matching scope with nothing of the Job left); no database is the typed refusal on both paths.
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
