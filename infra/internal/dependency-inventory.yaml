@@ -1,0 +1,309 @@
+# FTF-R008 -- dependency inventory of the INTERNAL_COMPACT placement (Section 79.1). Validated against
+# dependency-inventory.schema.json and checked against infra/internal/compose.yaml by
+# tests/integration/test_internal_placement.py: a compose service missing from this file, or an
+# entry marked deployed that compose does not run, is RED.
+#
+# provision: deployed (compose runs it), provided (the organization's existing service, named by the
+# listed settings, never deployed here), deferred (built by the named task; never reported as
+# deployed until then).
+schema_version: 1
+placement_profile: INTERNAL_COMPACT
+host_count: 1
+entries:
+  # -- The seven reused components (Section 77.3) ---------------------------------------------------
+  - id: axolotl
+    kind: component_package
+    owner: axolotl
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: not_applicable
+    auth: {method: not_a_network_service}
+    backup: none (a pinned package inside the training-worker image; no state of its own)
+    license: Apache-2.0
+    notes: Pinned worker package in the training-worker image (ADR 0004); never a service.
+  - id: inspect-ai
+    kind: component_package
+    owner: inspect_ai
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: not_applicable
+    auth: {method: not_a_network_service}
+    backup: none (a pinned package inside the evaluation-worker image; no state of its own)
+    license: MIT
+    notes: Pinned evaluation worker package (runtime bridge); never a service.
+  - id: mlflow
+    kind: component_service
+    owner: mlflow
+    provision: deployed
+    placement: isolated
+    compose_services: [mlflow]
+    image: build:infra/internal/mlflow
+    auth: {method: http_basic, principals: [sovra-admin], tls: false}
+    database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 10}}
+    backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
+    license: Apache-2.0
+    notes: >-
+      Built-in basic-auth app, default permission NO_PERMISSIONS. The Factory's MLflow client sends
+      a Bearer token, which this server refuses; the client change is a follow-up (recorded in the
+      PR), so the Factory cannot reach this server until then (fail closed).
+  - id: vllm
+    kind: component_service
+    owner: vllm
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: isolated
+    auth: {method: api_key}
+    backup: none (serves verified artifacts from private storage)
+    license: Apache-2.0
+    notes: Private serving behind the organization's LiteLLM routes; compose profile `gpu` (P1b).
+  - id: temporal
+    kind: component_service
+    owner: temporal
+    provision: deployed
+    placement: isolated
+    compose_services: [temporal]
+    image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
+    auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
+    database: {databases: [temporal, temporal_visibility], roles: {temporal: 40}}
+    backup: Postgres databases temporal and temporal_visibility
+    license: MIT
+    notes: Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
+  - id: litellm
+    kind: model_gateway
+    owner: litellm
+    provision: provided
+    declared_by: [SOVRA_LITELLM_GATEWAY_URL, SOVRA_LITELLM_API_KEY_SECRET_REF]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization (the existing gateway is not deployed or replaced here)
+    license: MIT
+    notes: The organization's existing gateway (Section 77.3); compose must not run a LiteLLM service.
+  - id: argilla
+    kind: component_service
+    owner: argilla
+    provision: deployed
+    placement: isolated
+    compose_services: [argilla-server, argilla-worker]
+    image: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
+    auth: {method: api_key, principals: [sovra-owner], tls: false}
+    database: {databases: [argilla], roles: {argilla: 20}}
+    backup: Postgres database argilla (the search index is rebuilt with `search-engine reindex`)
+    license: Apache-2.0
+
+  # -- The Factory's own processes -----------------------------------------------------------------
+  - id: factory-api
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: isolated
+    auth: {method: organization_managed}
+    database: {databases: [factory], roles: {factory_migrate: 5, factory_app: 40}}
+    backup: Postgres database factory
+    license: proprietary
+    notes: The only published front door; its database roles already exist in the shared cluster.
+  - id: factory-web
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: isolated
+    auth: {method: organization_managed}
+    backup: none (static build; state is in the API)
+    license: proprietary
+  - id: training-worker
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: isolated
+    auth: {method: not_a_network_service}
+    backup: none (state is in Postgres and object storage)
+    license: proprietary
+  - id: evaluation-worker
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-R008-P1b
+    placement: isolated
+    auth: {method: not_a_network_service}
+    backup: none (state is in Postgres and object storage)
+    license: proprietary
+
+  # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
+  - id: postgres
+    kind: relational_store
+    owner: platform
+    provision: deployed
+    placement: shared
+    compose_services: [postgres]
+    image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+    auth: {method: scram_password, principals: [factory_migrate, factory_app, temporal, mlflow, argilla], tls: false}
+    backup: scripts/postgres_backup.py (FTF-1601) per database
+    license: PostgreSQL
+    notes: >-
+      One cluster, one database and one least-privilege role per component, each database REVOKEd
+      from PUBLIC, SCRAM only over TCP, default reject (infra/internal/postgres).
+  - id: seaweedfs
+    kind: object_store
+    owner: platform
+    provision: deployed
+    placement: shared
+    compose_services: [seaweedfs]
+    image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
+    auth: {method: s3_signature, principals: [mlflow, factory], tls: false}
+    backup: scripts/object_storage_backup.py (FTF-1601) per bucket
+    license: Apache-2.0
+    notes: One identity per component, each limited to its own buckets; no anonymous identity.
+  - id: mlflow-bucket
+    kind: one_shot_job
+    owner: mlflow
+    provision: deployed
+    placement: not_applicable
+    compose_services: [mlflow-bucket]
+    image: build:infra/internal/mlflow
+    auth: {method: not_a_network_service}
+    backup: none (creates the mlflow-artifacts bucket and exits)
+    license: Apache-2.0
+  - id: opensearch
+    kind: search_engine
+    owner: argilla
+    provision: deployed
+    placement: isolated
+    compose_services: [opensearch]
+    image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
+    auth: {method: http_basic, principals: [admin, argilla], tls: true}
+    backup: none (Argilla rebuilds its indices from Postgres with `search-engine reindex`)
+    license: Apache-2.0
+    notes: Owner-ruled licence (OpenSearch 2.19.x, not Elasticsearch). Security plugin on, no demo config.
+  - id: opensearch-tls-volume
+    kind: one_shot_job
+    owner: argilla
+    provision: deployed
+    placement: not_applicable
+    compose_services: [opensearch-tls-volume]
+    image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
+    auth: {method: not_a_network_service}
+    backup: none (sets volume ownership and exits)
+    license: Apache-2.0
+  - id: redis
+    kind: job_queue
+    owner: argilla
+    provision: deployed
+    placement: isolated
+    compose_services: [redis]
+    image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
+    auth: {method: acl_password, principals: [argilla], tls: false}
+    backup: none (Argilla's transient job queue)
+    license: BSD-3-Clause
+    notes: Owner-ruled licence (Redis 7.2.x). Serves Argilla only; never a Factory job engine.
+  - id: openbao
+    kind: secret_store
+    owner: platform
+    provision: deployed
+    placement: shared
+    compose_services: [openbao]
+    image: build:infra/internal/openbao
+    auth: {method: vault_token, tls: false}
+    backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
+    license: MPL-2.0
+    notes: Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused.
+  - id: temporal-tls
+    kind: certificate_authority
+    owner: temporal
+    provision: deployed
+    placement: not_applicable
+    compose_services: [temporal-tls]
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72
+    auth: {method: not_a_network_service}
+    backup: none (the CA key never leaves the one-shot container; reissue on rotation)
+    license: Apache-2.0
+    notes: One-shot; issues Temporal's server and Factory client certificates.
+  - id: temporal-schema
+    kind: one_shot_job
+    owner: temporal
+    provision: deployed
+    placement: not_applicable
+    compose_services: [temporal-schema]
+    image: temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820
+    auth: {method: not_a_network_service}
+    backup: none (creates or upgrades the schema and exits)
+    license: MIT
+  - id: identity-provider
+    kind: identity_provider
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_OIDC_ISSUER, SOVRA_OIDC_TOKEN_ENDPOINT, SOVRA_OIDC_JWKS_URI]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: Not deployed (a new component would be an owner hard stop; Control-plane ruling GAP D).
+  - id: internal-dns
+    kind: dns
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_INTERNAL_DNS_SERVERS]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: The compact host's resolver; compose services resolve each other on Docker's internal DNS.
+  - id: time-source
+    kind: time
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_INTERNAL_NTP_SERVERS]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+  - id: organization-ca
+    kind: certificate_authority
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_INTERNAL_CA_BUNDLE_REF]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: Trust for the front door and the organization's services; P1a's internal TLS uses its own CAs.
+  - id: observability
+    kind: observability
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_TELEMETRY_COLLECTOR_URL]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: Content-free FTF-0903 events only (the boundary's telemetry surface).
+  - id: image-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_CONTAINER_MIRROR]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: Every image is pulled by digest, so a mirror serves the same bytes.
+  - id: package-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_PACKAGE_MIRROR]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization
+    notes: Hash-locked requirements (the MLflow image) install the same bytes from any mirror.
+  - id: model-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [SOVRA_MODEL_MIRROR]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organization
+    license: organization

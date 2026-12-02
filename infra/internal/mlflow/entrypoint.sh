@@ -1,0 +1,46 @@
+#!/bin/sh
+# FTF-R008 -- start MLflow with its own database role, its own object-store identity and its
+# built-in authentication on, every credential read from a Docker secret file (never the
+# environment, the compose file or this repository). A missing or empty secret stops the start.
+set -eu
+
+secret() {
+	value=$(cat "/run/secrets/$1")
+	[ -n "$value" ] || { echo "secret $1 is empty" >&2; exit 1; }
+	printf '%s' "$value"
+}
+urlpart() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+
+db_password=$(urlpart "$(secret sovra_db_mlflow)")
+backend="postgresql://mlflow:${db_password}@postgres:5432/mlflow"
+
+# Object storage: the mlflow identity, allowed only on the mlflow-artifacts bucket (seaweedfs).
+AWS_ACCESS_KEY_ID=$(secret sovra_s3_mlflow_access_key)
+AWS_SECRET_ACCESS_KEY=$(secret sovra_s3_mlflow_secret_key)
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+export MLFLOW_S3_ENDPOINT_URL=http://seaweedfs:8333 AWS_DEFAULT_REGION=us-east-1
+
+# Built-in authentication: no anonymous access, an admin from a secret, permissions in Postgres.
+admin_password=$(secret sovra_mlflow_admin_password)
+umask 077
+cat > /tmp/mlflow-auth.ini <<INI
+[mlflow]
+default_permission = NO_PERMISSIONS
+database_uri = postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth
+admin_username = sovra-admin
+admin_password = ${admin_password}
+authorization_function = mlflow.server.auth:authenticate_request_basic_auth
+INI
+export MLFLOW_AUTH_CONFIG_PATH=/tmp/mlflow-auth.ini
+# The auth app's CSRF key; MLflow reads it only from the environment.
+MLFLOW_FLASK_SERVER_SECRET_KEY=$(secret sovra_mlflow_flask_secret_key)
+export MLFLOW_FLASK_SERVER_SECRET_KEY
+unset admin_password
+
+unset db_password
+exec mlflow server \
+	--app-name basic-auth \
+	--backend-store-uri "$backend" \
+	--artifacts-destination s3://mlflow-artifacts \
+	--serve-artifacts \
+	--host 0.0.0.0 --port 5000
