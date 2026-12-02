@@ -54,6 +54,15 @@ export const SPLIT_PAGE = 50;
 export const QUEUE_PAGE = 200;
 export const MAPPING_PAGE = 200;
 const MAX_MAPPING_PAGES = 50;
+/**
+ * Stated scan caps (Control-plane ruling on FTF-0520, 2026-12-02): the report follows the list
+ * pages itself until the list is exhausted, up to this many pages per pass. Reaching the cap is an
+ * explicit partial state ("first N scanned, more exist"), never "none" and never a complete badge;
+ * a page that fails mid-scan puts the whole section in its error state, never a shorter list.
+ */
+export const SPLIT_SCAN_PAGES = 4;
+export const QUEUE_SCAN_PAGES = 5;
+export const EXPORT_SCAN_PAGES = 5;
 
 const trimBase = (b: string) => b.replace(/\/$/, "");
 const seg = encodeURIComponent;
@@ -71,7 +80,9 @@ export const splitsUrl = (p: string, after: string | null) =>
 export const splitUrl = (p: string, m: string) => `${p}/dataset-splits/${seg(m)}`;
 export const queuesUrl = (p: string, after: string | null) =>
   `${p}/reviews?limit=${QUEUE_PAGE}${after ? `&after=${seg(after)}` : ""}`;
-export const exportsUrl = (p: string, q: string) => `${p}/reviews/${seg(q)}/exports?limit=200`;
+export const EXPORT_PAGE = 200;
+export const exportsUrl = (p: string, q: string, after: string | null = null) =>
+  `${p}/reviews/${seg(q)}/exports?limit=${EXPORT_PAGE}${after ? `&after=${seg(after)}` : ""}`;
 
 // ---------------------------------------------------------------------------------------------
 // Strict parsing: required fields with exact types; anything else is malformed, never a guess.
@@ -441,8 +452,11 @@ export interface ExportItem {
   source_changed_since_export: boolean | null;
 }
 
-export function parseExportPage(v: unknown, queueId: string): ExportItem[] | null {
-  if (!isRec(v) || !Array.isArray(v.items)) return null;
+export function parseExportPage(
+  v: unknown,
+  queueId: string,
+): { items: ExportItem[]; next: string | null } | null {
+  if (!isRec(v) || !Array.isArray(v.items) || !orNull(isUuid)(v.next_after)) return null;
   const out: ExportItem[] = [];
   for (const e of v.items) {
     const ok =
@@ -475,7 +489,7 @@ export function parseExportPage(v: unknown, queueId: string): ExportItem[] | nul
       source_changed_since_export: e.source_changed_since_export as boolean | null,
     });
   }
-  return out;
+  return { items: out, next: v.next_after as string | null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,6 +598,8 @@ interface Review {
   queue: QueueItem | null;
   next: string | null;
   exports: ExportItem[];
+  /** Non-null when the export scan reached its cap with more exports remaining. */
+  exportsNext: string | null;
 }
 
 function journeyHref(slug: string, params: Record<string, string>): string {
@@ -719,27 +735,31 @@ function ReportInner({
 
   const loadSplits = useCallback(async (from: Splits | null) => {
     const latest = guard("splits");
-    if (from === null) setSplits({ state: "loading" });
+    setSplits({ state: "loading" });
     try {
-      const page = parseIdPage(await must(splitsUrl(base, from?.next ?? null)));
-      if (page === null) throw new Malformed(t0520("malformed", locale));
-      const details = await Promise.all(
-        page.ids.map(async (id) => {
-          const m = parseManifest(await must(splitUrl(base, id)), id);
-          if (m === null) throw new Malformed(t0520("malformed", locale));
-          return m;
-        }),
-      );
-      const matches = details.filter((m) => m.sources.some((s) => same(s.dataset_id, datasetId)));
-      if (latest())
-        setSplits({
-          state: "ok",
-          value: {
-            checked: (from?.checked ?? 0) + page.ids.length,
-            matches: [...(from?.matches ?? []), ...matches],
-            next: page.next,
-          },
-        });
+      let checked = from?.checked ?? 0;
+      let matches = [...(from?.matches ?? [])];
+      let next = from?.next ?? null;
+      // Follow the pages until the list is exhausted or this pass reaches its cap.
+      for (let page = 0; page < SPLIT_SCAN_PAGES; page++) {
+        const parsed = parseIdPage(await must(splitsUrl(base, next)));
+        if (parsed === null) throw new Malformed(t0520("malformed", locale));
+        const details = await Promise.all(
+          parsed.ids.map(async (id) => {
+            const m = parseManifest(await must(splitUrl(base, id)), id);
+            if (m === null) throw new Malformed(t0520("malformed", locale));
+            return m;
+          }),
+        );
+        checked += parsed.ids.length;
+        matches = [
+          ...matches,
+          ...details.filter((m) => m.sources.some((s) => same(s.dataset_id, datasetId))),
+        ];
+        next = parsed.next;
+        if (next === null) break;
+      }
+      if (latest()) setSplits({ state: "ok", value: { checked, matches, next } });
     } catch (caught) {
       if (latest()) setSplits(failure(caught, "failedSplits", locale));
     }
@@ -747,26 +767,37 @@ function ReportInner({
 
   const loadReview = useCallback(async (from: Review | null) => {
     const latest = guard("review");
-    if (from === null) setReview({ state: "loading" });
+    setReview({ state: "loading" });
     try {
-      const page = parseQueuePage(await must(queuesUrl(base, from?.next ?? null)), projectId);
-      if (page === null) throw new Malformed(t0520("malformed", locale));
-      const queue = page.items.find((q) => same(q.dataset_id, datasetId)) ?? null;
-      let exports: ExportItem[] = [];
-      if (queue) {
-        const parsed = parseExportPage(await must(exportsUrl(base, queue.id)), queue.id);
+      let checked = from?.checked ?? 0;
+      let next = from?.next ?? null;
+      let queue: QueueItem | null = null;
+      for (let page = 0; page < QUEUE_SCAN_PAGES && queue === null; page++) {
+        const parsed = parseQueuePage(await must(queuesUrl(base, next)), projectId);
         if (parsed === null) throw new Malformed(t0520("malformed", locale));
-        exports = parsed;
+        checked += parsed.items.length;
+        queue = parsed.items.find((q) => same(q.dataset_id, datasetId)) ?? null;
+        next = parsed.next;
+        if (next === null) break;
+      }
+      let exports: ExportItem[] = [];
+      let exportsNext: string | null = null;
+      if (queue) {
+        for (let page = 0; page < EXPORT_SCAN_PAGES; page++) {
+          const parsed = parseExportPage(
+            await must(exportsUrl(base, queue.id, exportsNext)),
+            queue.id,
+          );
+          if (parsed === null) throw new Malformed(t0520("malformed", locale));
+          exports = [...exports, ...parsed.items];
+          exportsNext = parsed.next;
+          if (exportsNext === null) break;
+        }
       }
       if (latest())
         setReview({
           state: "ok",
-          value: {
-            checked: (from?.checked ?? 0) + page.items.length,
-            queue,
-            next: queue ? null : page.next,
-            exports,
-          },
+          value: { checked, queue, next: queue ? null : next, exports, exportsNext },
         });
     } catch (caught) {
       if (latest()) setReview(failure(caught, "failedReview", locale));
@@ -812,6 +843,12 @@ function ReportInner({
   const loading = (key: M0520Key, testId: string) => (
     <p role="status" aria-busy="true" data-testid={testId}>
       {tr(key)}
+    </p>
+  );
+  /** A capped scan: says what was scanned and that more exist; never "none", never complete. */
+  const partial = (message: string, testId: string) => (
+    <p data-testid={testId} data-status="partial">
+      <StatusBadge state="validation_required" locale={locale} /> — {message}
     </p>
   );
   const errorBlock = (error: UiError, testId: string, reload: () => void) => (
@@ -901,6 +938,11 @@ function ReportInner({
             <StatusBadge state="blocked" detail={tr(grant.reason)} locale={locale} />
           )}
         </p>
+        {grant !== null && !grant.granted ? (
+          <p data-testid="grant-next">
+            {tr(grant.reason === "grantRevoked" ? "nextRevoked" : "nextMissing")}
+          </p>
+        ) : null}
       </>
     );
   })();
@@ -937,6 +979,9 @@ function ReportInner({
             <span data-status="clear">{tr("qualityClear")}</span>
           )}
         </p>
+        {q.blocks_training || q.blocks_split ? (
+          <p data-testid="quality-next">{tr("nextBlocking")}</p>
+        ) : null}
         <dl style={dlStyle} data-testid="quality-facts">
           {fact("report", `#${num(q.report_seq)}`, "quality-seq")}
           {fact("reportSha", hash(q.report_sha256), "quality-sha")}
@@ -1038,6 +1083,7 @@ function ReportInner({
             ) : (
               <>
                 <StatusBadge state="validation_required" locale={locale} /> — {tr("splitProposed")}
+                <span data-testid={`manifest-next-${m.id}`}> {tr("nextProposed")}</span>
               </>
             )}
           </span>
@@ -1127,9 +1173,15 @@ function ReportInner({
           s.matches.map(manifestBlock)
         )}
         {s.next !== null ? (
-          <Button data-testid="splits-more" onClick={() => void loadSplits(s)}>
-            {tr("checkMore")}
-          </Button>
+          <>
+            {partial(
+              `${tr("partialBefore")} ${num(s.checked)} ${tr("splitsPartialAfter")}`,
+              "splits-partial",
+            )}
+            <Button data-testid="splits-more" onClick={() => void loadSplits(s)}>
+              {tr("checkMore")}
+            </Button>
+          </>
         ) : null}
       </>
     );
@@ -1173,12 +1225,22 @@ function ReportInner({
           </p>
           {r.next === null ? (
             <div data-testid="review-none">
-              <EmptyState title={tr("noQueueTitle")} why={tr("noQueueWhy")} action={null} />
+              <EmptyState
+                title={tr("noQueueTitle")}
+                why={tr("noQueueWhy")}
+                action={tr("noQueueAction")}
+              />
             </div>
           ) : (
-            <Button data-testid="queues-more" onClick={() => void loadReview(r)}>
-              {tr("checkMoreQueues")}
-            </Button>
+            <>
+              {partial(
+                `${tr("partialBefore")} ${num(r.checked)} ${tr("queuesPartialAfter")}`,
+                "queues-partial",
+              )}
+              <Button data-testid="queues-more" onClick={() => void loadReview(r)}>
+                {tr("checkMoreQueues")}
+              </Button>
+            </>
           )}
         </>
       );
@@ -1215,7 +1277,11 @@ function ReportInner({
           rowKey={(e) => e.id}
           empty={
             <div data-testid="exports-none">
-              <EmptyState title={tr("noExportsTitle")} why={tr("noExportsWhy")} action={null} />
+              <EmptyState
+                title={tr("noExportsTitle")}
+                why={tr("noExportsWhy")}
+                action={tr("noExportsAction")}
+              />
             </div>
           }
           columns={[
@@ -1281,6 +1347,15 @@ function ReportInner({
             },
           ]}
         />
+        {r.exportsNext !== null
+          ? partial(
+              `${tr("partialBefore")} ${num(r.exports.length)} ${tr("exportsPartialAfter")}`,
+              "exports-partial",
+            )
+          : null}
+        {r.exports.some((e) => e.source_changed_since_export === true) ? (
+          <p data-testid="exports-next">{tr("nextSourceChanged")}</p>
+        ) : null}
       </>
     );
   })();

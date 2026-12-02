@@ -12,6 +12,10 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import {
+  QUEUE_SCAN_PAGES,
+  SPLIT_SCAN_PAGES,
+} from "../components/dataset-factory/dataset_report_ui";
 import type { Route } from "./browser/ftf_0520_entry";
 import {
   axeProblems,
@@ -28,7 +32,6 @@ import {
   DATASET,
   MANIFEST,
   ORG,
-  OTHER_QUEUE,
   OTHER_DATASET,
   PROJECT,
   URLS,
@@ -73,6 +76,25 @@ interface UiState {
   steps?: string[];
 }
 
+const mid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+/** More split and queue pages than one pass scans: the first manifest is this dataset's (as seen by
+ * ml_engineer: held-out group count withheld), no queue is. */
+function cappedScans(): RouteTable {
+  const t: RouteTable = { ...fullRoutes() };
+  for (let i = 0; i < SPLIT_SCAN_PAGES; i++) {
+    const id = i === 0 ? MANIFEST : mid(i);
+    const url = i === 0 ? URLS.splits : `${URLS.splits}&after=${i === 1 ? MANIFEST : mid(i - 1)}`;
+    t[url] = [200, { items: [manifestSummary(id)], next_after: id }];
+    t[URLS.split(id)] = [200, manifestDetail(id, i === 0 ? DATASET : OTHER_DATASET, {}, false)];
+  }
+  for (let i = 0; i < QUEUE_SCAN_PAGES; i++) {
+    const url = i === 0 ? URLS.queues : `${URLS.queues}&after=${mid(100 + i - 1)}`;
+    t[url] = [200, { items: [queue(mid(100 + i), OTHER_DATASET)], next_after: mid(100 + i) }];
+  }
+  return t;
+}
+
 const ALL_PENDING: RouteTable = Object.fromEntries(
   [URLS.dataset, URLS.quality, URLS.mappings, URLS.splits, URLS.queues].map((u) => [u, [-2, null]]),
 );
@@ -112,14 +134,9 @@ const STATES: UiState[] = [
     ready: '[data-testid="review-error"]',
   },
   {
-    id: "more to check, held-out counts hidden",
-    routes: toRoutes({
-      ...fullRoutes(),
-      [URLS.splits]: [200, { items: [manifestSummary(MANIFEST)], next_after: MANIFEST }],
-      [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, {}, false)],
-      [URLS.queues]: [200, { items: [queue(OTHER_QUEUE, OTHER_DATASET)], next_after: OTHER_QUEUE }],
-    }),
-    ready: '[data-testid="queues-more"]',
+    id: "scans capped, held-out counts hidden",
+    routes: toRoutes(cappedScans()),
+    ready: '[data-testid="queues-partial"]',
   },
 ];
 
@@ -308,7 +325,7 @@ describe("[F0520-BROWSER] states, headings and bilingual behaviour in a real bro
   }, 60_000);
 
   test("Check more is a real button that reads the next page (keyboard Enter)", async () => {
-    const page = await openState(find("more to check, held-out counts hidden"), "en", "light");
+    const page = await openState(find("scans capped, held-out counts hidden"), "en", "light");
     try {
       expect(await page.getByTestId(`groups-${MANIFEST}-final_qualification`).innerText()).toBe(
         "Hidden for your role",
@@ -328,10 +345,67 @@ describe("[F0520-BROWSER] states, headings and bilingual behaviour in a real bro
       await page.waitForFunction(
         (m) =>
           (window as unknown as { __seen: string[] }).__seen.some((u) => u.includes(`after=${m}`)),
-        MANIFEST,
+        mid(SPLIT_SCAN_PAGES - 1),
       );
     } finally {
       await page.close();
+    }
+  }, 60_000);
+  test("ar RTL: tables, badges and lists lay out right-to-left; Tab and Shift+Tab walk the same order both ways", async () => {
+    for (const id of ["populated with long values", "scans capped, held-out counts hidden"]) {
+      const page = await openState(find(id), "ar", "light");
+      try {
+        const dirs = await page.evaluate(() =>
+          Array.from(
+            document.querySelectorAll<HTMLElement>(
+              '[data-testid="dataset-report"] table, [data-testid="dataset-report"] [data-status], [data-testid="dataset-report"] dl',
+            ),
+          ).map((el) => getComputedStyle(el).direction),
+        );
+        expect(dirs.length, id).toBeGreaterThan(3);
+        expect(new Set(dirs), id).toEqual(new Set(["rtl"]));
+        // The first column of a table starts at the right edge under rtl.
+        const firstCellRightAligned = await page.evaluate(() => {
+          const table = document.querySelector('[data-testid="dataset-report"] table')!;
+          // The first header in DOM order is the rightmost one, within the border spacing.
+          const rights = Array.from(table.querySelectorAll("th")).map(
+            (th) => th.getBoundingClientRect().right,
+          );
+          return (
+            rights[0] === Math.max(...rights) &&
+            table.getBoundingClientRect().right - rights[0]! <= 4
+          );
+        });
+        expect(firstCellRightAligned, id).toBe(true);
+        // Forward and reverse keyboard order are mirror images of each other.
+        const walk = async (key: string, n: number) => {
+          const seen: string[] = [];
+          for (let i = 0; i < n; i++) {
+            await page.keyboard.press(key);
+            seen.push(
+              await page.evaluate(() => {
+                const el = document.activeElement as HTMLElement;
+                return `${el.tagName}|${el.getAttribute("data-testid") ?? ""}|${el.textContent?.slice(0, 20) ?? ""}`;
+              }),
+            );
+          }
+          return seen;
+        };
+        const count = await page.evaluate(
+          () =>
+            Array.from(
+              document.querySelectorAll(
+                '[data-testid="dataset-report"] button, [data-testid="dataset-report"] a[href], [data-testid="dataset-report"] [tabindex="0"]',
+              ),
+            ).length,
+        );
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        const forward = await walk("Tab", count);
+        const backward = await walk("Shift+Tab", count - 1);
+        expect(backward, id).toEqual(forward.slice(0, -1).reverse());
+      } finally {
+        await page.close();
+      }
     }
   }, 60_000);
 });

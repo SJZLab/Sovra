@@ -189,6 +189,51 @@ export const M0520 = {
   exportFailed: { en: "Failed", ar: "فشل" },
   openReport: { en: "Open its report", ar: "فتح تقريرها" },
   notApplicable: { en: "Not applicable", ar: "لا ينطبق" },
+
+  // capped scans (Control-plane ruling 2026-12-02: complete or honest, never silently partial)
+  partialBefore: { en: "Partial: the first", ar: "جزئي: تم فحص أول" },
+  splitsPartialAfter: {
+    en: "split manifests were scanned and more exist, so this list may be incomplete.",
+    ar: "من بيانات التقسيم وتوجد المزيد، لذا قد تكون هذه القائمة غير مكتملة.",
+  },
+  queuesPartialAfter: {
+    en: "review queues were scanned without finding this dataset, and more exist.",
+    ar: "من قوائم المراجعة دون العثور على هذه المجموعة، وتوجد المزيد.",
+  },
+  exportsPartialAfter: {
+    en: "exports are shown and more exist, so this list may be incomplete.",
+    ar: "من التصديرات معروضة وتوجد المزيد، لذا قد تكون هذه القائمة غير مكتملة.",
+  },
+
+  // what to do next (UX_STANDARD error rule; Control-plane addition 4)
+  nextRevoked: {
+    en: "Ask an administrator to restore the source connection, or upload the data again under an active connection.",
+    ar: "اطلب من المسؤول استعادة اتصال المصدر، أو ارفع البيانات مجددًا عبر اتصال نشط.",
+  },
+  nextMissing: {
+    en: "Ask an administrator to grant this purpose on the source connection, or upload the data again for a granted purpose.",
+    ar: "اطلب من المسؤول تفويض هذا الغرض على اتصال المصدر، أو ارفع البيانات مجددًا لغرض مفوَّض.",
+  },
+  nextBlocking: {
+    en: "Resolve or exclude the blocking issues, then reload this report.",
+    ar: "عالج المشكلات المانعة أو استبعدها، ثم أعد تحميل هذا التقرير.",
+  },
+  nextProposed: {
+    en: "An administrator reviews the leakage findings and locks or rejects the split.",
+    ar: "يراجع المسؤول نتائج التسرب ثم يقفل التقسيم أو يرفضه.",
+  },
+  nextSourceChanged: {
+    en: "An export marked as changed no longer matches the current approvals; export again to use them.",
+    ar: "التصدير المعلَّم بالتغير لم يعد يطابق الموافقات الحالية؛ صدِّر مجددًا لاستخدامها.",
+  },
+  noQueueAction: {
+    en: "A dataset with an approved field mapping and no blocking quality issue can be queued for review.",
+    ar: "يمكن إدراج مجموعة بيانات للمراجعة إذا كان لها ربط حقول معتمد ولا توجد بها مشكلة جودة مانعة.",
+  },
+  noExportsAction: {
+    en: "An administrator exports the approved records once reviewers have finished.",
+    ar: "يصدّر المسؤول السجلات المعتمدة بعد أن ينتهي المراجعون.",
+  },
 } satisfies Record<string, Msg>;
 
 export type M0520Key = keyof typeof M0520;

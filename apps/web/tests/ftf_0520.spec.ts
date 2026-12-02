@@ -24,6 +24,9 @@ import {
   parseExportPage,
   parseManifest,
   parseQueuePage,
+  EXPORT_SCAN_PAGES,
+  QUEUE_SCAN_PAGES,
+  SPLIT_SCAN_PAGES,
 } from "../components/dataset-factory/dataset_report_ui";
 import { M0520, REPORT_ERRORS } from "../components/dataset-factory/strings_0520";
 import {
@@ -89,6 +92,7 @@ function mount(locale: "en" | "ar" = "en", datasetId = DATASET) {
   );
 }
 
+const text = (id: string) => screen.getByTestId(id).textContent;
 const sectionEl = (key: string) => screen.getByTestId(`section-${key}`);
 const settled = async () =>
   waitFor(() => {
@@ -316,24 +320,6 @@ test("NEG1 a proposed split reads Validation required; a rejected one Rejected; 
   expect(screen.getByTestId(`manifest-frozen-${MANIFEST}`).textContent).toBe("Not recorded");
 });
 
-test("AC1 split scan is honest about what it checked: more pages -> no 'Not split yet', a button instead", async () => {
-  const page2 = `${URLS.splits}&after=${OTHER_MANIFEST}`;
-  install({
-    ...fullRoutes(),
-    [URLS.splits]: [200, { items: [manifestSummary(OTHER_MANIFEST)], next_after: OTHER_MANIFEST }],
-    [page2]: [200, { items: [manifestSummary(MANIFEST)], next_after: null }],
-  });
-  mount();
-  await settled();
-  expect(screen.queryByTestId("splits-none")).toBeNull();
-  expect(screen.getByTestId("splits-checked").textContent).toBe("Split manifests checked: 1");
-  fireEvent.click(screen.getByTestId("splits-more"));
-  await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
-  expect(calls).toContain(page2);
-  expect(screen.getByTestId("splits-checked").textContent).toBe("Split manifests checked: 2");
-  expect(screen.queryByTestId("splits-more")).toBeNull();
-});
-
 test("AC3 review + export: this dataset's queue, its exports and their provenance are the server's", async () => {
   mount();
   await settled();
@@ -360,23 +346,6 @@ test("AC3 review + export: this dataset's queue, its exports and their provenanc
     `/dataset-report?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${RESULT_DATASET}`,
   );
   expect(result.textContent).toBe("Open its report (v1)");
-});
-
-test("AC3 queue scan: not on the first page -> a 'check more' button, then the queue", async () => {
-  const page2 = `${URLS.queues}&after=${OTHER_QUEUE}`;
-  install({
-    ...fullRoutes(),
-    [URLS.queues]: [200, { items: [queue(OTHER_QUEUE, OTHER_DATASET)], next_after: OTHER_QUEUE }],
-    [page2]: [200, { items: [queue(QUEUE, DATASET, { status: "building" })], next_after: null }],
-  });
-  mount();
-  await settled();
-  expect(screen.queryByTestId("review-none")).toBeNull();
-  fireEvent.click(screen.getByTestId("queues-more"));
-  await waitFor(() => expect(screen.getByTestId("queue-status")).toBeTruthy());
-  expect(screen.getByTestId("queue-status").textContent).toContain(
-    "still being built in Argilla, not ready for review",
-  );
 });
 
 test("NEG2 the report never links to, frames or embeds the Argilla UI", async () => {
@@ -530,7 +499,10 @@ test("parsers reject the shapes they must: queue of another project, export of a
     ),
   ).toBeNull();
   expect(
-    parseExportPage({ items: [exportRow(EXPORT_DONE, "completed", { record_count: -1 })] }, QUEUE),
+    parseExportPage(
+      { items: [exportRow(EXPORT_DONE, "completed", { record_count: -1 })], next_after: null },
+      QUEUE,
+    ),
   ).toBeNull();
   const bad = manifestDetail(MANIFEST, DATASET);
   (bad.roles[0] as Record<string, unknown>).record_count = "800";
@@ -656,4 +628,182 @@ test("MALFORMED-200: a non-JSON 200, a {} 200 and a list with a null item are ea
   expect(screen.queryByTestId("quality-none")).toBeNull();
   expect(screen.queryByTestId("review-none")).toBeNull();
   expect(screen.getByTestId("dataset-report")).toBeTruthy();
+});
+
+// ---- Control-plane ruling (2026-12-02): scans are complete or honest, never silently partial ----
+const mid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+/** A split list of `pages` pages, one manifest each; the LAST page holds this dataset's manifest. */
+function splitPages(pages: number, failAt: number | null = null): RouteTable {
+  const t: RouteTable = { ...fullRoutes() };
+  for (let i = 0; i < pages; i++) {
+    const url = i === 0 ? URLS.splits : `${URLS.splits}&after=${mid(i - 1)}`;
+    const id = i === pages - 1 ? MANIFEST : mid(i);
+    t[url] =
+      i === failAt
+        ? [500, { detail: "internal_error" }]
+        : [
+            200,
+            {
+              items: [manifestSummary(id)],
+              next_after: i === pages - 1 ? null : id === MANIFEST ? null : mid(i),
+            },
+          ];
+    t[URLS.split(id)] = [200, manifestDetail(id, i === pages - 1 ? DATASET : OTHER_DATASET)];
+  }
+  return t;
+}
+
+test("SCAN splits exhausted: the report follows every page itself and finds the match on the last one", async () => {
+  install(splitPages(SPLIT_SCAN_PAGES));
+  mount();
+  await settled();
+  expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy();
+  expect(text("splits-checked")).toBe(`Split manifests checked: ${SPLIT_SCAN_PAGES}`);
+  expect(screen.queryByTestId("splits-partial")).toBeNull();
+  expect(screen.queryByTestId("splits-more")).toBeNull();
+});
+
+test("SCAN splits capped: the cap reached reads Partial (first N scanned, more exist), never 'Not split yet'", async () => {
+  install(splitPages(SPLIT_SCAN_PAGES + 1));
+  mount();
+  await settled();
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.queryByTestId(`manifest-${MANIFEST}`)).toBeNull();
+  const partial = screen.getByTestId("splits-partial");
+  expect(partial.textContent).toContain(
+    `Partial: the first ${SPLIT_SCAN_PAGES} split manifests were scanned and more exist`,
+  );
+  expect(partial.querySelector('[data-status="validation_required"]')).not.toBeNull();
+  // continuing scans the rest and the honest result replaces the partial state
+  fireEvent.click(screen.getByTestId("splits-more"));
+  await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
+  expect(screen.queryByTestId("splits-partial")).toBeNull();
+  expect(text("splits-checked")).toBe(`Split manifests checked: ${SPLIT_SCAN_PAGES + 1}`);
+});
+
+test("SCAN splits mid-scan failure: a failing page puts the section in error, never a shorter list", async () => {
+  install(splitPages(3, 1));
+  mount();
+  await settled();
+  expect(screen.getByTestId("splits-error").textContent).toContain("(internal_error)");
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.queryByTestId("splits-checked")).toBeNull();
+  expect(screen.queryByTestId(`manifest-${mid(0)}`)).toBeNull();
+});
+
+/** A queue list of `pages` pages; the last page holds this dataset's queue. */
+function queuePages(pages: number, failAt: number | null = null): RouteTable {
+  const t: RouteTable = { ...fullRoutes() };
+  for (let i = 0; i < pages; i++) {
+    const url = i === 0 ? URLS.queues : `${URLS.queues}&after=${mid(i - 1)}`;
+    const last = i === pages - 1;
+    t[url] =
+      i === failAt
+        ? [503, { detail: "internal_error" }]
+        : [
+            200,
+            {
+              items: [last ? queue(QUEUE, DATASET) : queue(mid(i), OTHER_DATASET)],
+              next_after: last ? null : mid(i),
+            },
+          ];
+  }
+  return t;
+}
+
+test("SCAN queues exhausted: the queue on the last page is found without any click", async () => {
+  install(queuePages(QUEUE_SCAN_PAGES));
+  mount();
+  await settled();
+  expect(text("queue-records")).toBe("43");
+  expect(screen.queryByTestId("queues-partial")).toBeNull();
+});
+
+test("SCAN queues capped: Partial with the count scanned, never 'Not queued'", async () => {
+  install(queuePages(QUEUE_SCAN_PAGES + 1));
+  mount();
+  await settled();
+  expect(screen.queryByTestId("review-none")).toBeNull();
+  expect(text("queues-partial")).toContain(
+    `Partial: the first ${QUEUE_SCAN_PAGES} review queues were scanned without finding this dataset, and more exist`,
+  );
+  fireEvent.click(screen.getByTestId("queues-more"));
+  await waitFor(() => expect(text("queue-records")).toBe("43"));
+});
+
+test("SCAN queues mid-scan failure: section error, never 'Not queued'", async () => {
+  install(queuePages(3, 1));
+  mount();
+  await settled();
+  expect(screen.getByTestId("review-error")).toBeTruthy();
+  expect(screen.queryByTestId("review-none")).toBeNull();
+});
+
+test("SCAN exports: every export page is followed; a failing page is a section error", async () => {
+  const page2 = `${URLS.exports(QUEUE)}&after=${EXPORT_DONE}`;
+  install({
+    ...fullRoutes(),
+    [URLS.exports(QUEUE)]: [
+      200,
+      { items: [exportRow(EXPORT_DONE, "completed")], next_after: EXPORT_DONE },
+    ],
+    [page2]: [200, { items: [exportRow(EXPORT_FAILED, "failed")], next_after: null }],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId(`export-status-${EXPORT_FAILED}`)).toBeTruthy();
+  expect(screen.queryByTestId("exports-partial")).toBeNull();
+  cleanup();
+  install({
+    ...fullRoutes(),
+    [URLS.exports(QUEUE)]: [
+      200,
+      { items: [exportRow(EXPORT_DONE, "completed")], next_after: EXPORT_DONE },
+    ],
+    [page2]: [500, { detail: "internal_error" }],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId("review-error")).toBeTruthy();
+  expect(screen.queryByTestId(`export-status-${EXPORT_DONE}`)).toBeNull();
+});
+
+test("BLOCKED states name the next step (UX_STANDARD error rule)", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.source]: [
+      200,
+      source({ connection_status: "revoked", revoked_at: "2026-11-25T00:00:00+00:00" }),
+    ],
+    [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, { status: "proposed" })],
+  });
+  mount();
+  await settled();
+  expect(text("grant-next")).toContain("Ask an administrator to restore the source connection");
+  expect(text("quality-next")).toBe(
+    "Resolve or exclude the blocking issues, then reload this report.",
+  );
+  expect(text(`manifest-next-${MANIFEST}`)).toContain("locks or rejects the split");
+  expect(text("exports-next")).toContain("export again");
+  cleanup();
+  install({ ...fullRoutes(), [URLS.source]: [200, source({ allowed_purposes: ["validation"] })] });
+  mount();
+  await settled();
+  expect(text("grant-next")).toContain("Ask an administrator to grant this purpose");
+});
+
+test("SCAN exports capped: more export pages than the cap read Partial with the count shown", async () => {
+  const t: RouteTable = { ...fullRoutes() };
+  for (let i = 0; i <= EXPORT_SCAN_PAGES; i++) {
+    const url = i === 0 ? URLS.exports(QUEUE) : `${URLS.exports(QUEUE)}&after=${mid(i - 1)}`;
+    t[url] = [200, { items: [exportRow(mid(i), "pending")], next_after: mid(i) }];
+  }
+  install(t);
+  mount();
+  await settled();
+  expect(text("exports-partial")).toContain(
+    `Partial: the first ${EXPORT_SCAN_PAGES} exports are shown and more exist`,
+  );
+  expect(screen.getByTestId(`export-status-${mid(EXPORT_SCAN_PAGES - 1)}`)).toBeTruthy();
 });
