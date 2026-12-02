@@ -357,7 +357,7 @@ def parse_calibration_report(
         report["tokens_per_step"] != expected_tokens
         or report["measured_steps"] != args["measured_steps"]
         or report["tokens_per_second"] != rate
-        or report["input_kind"] != INPUT_KIND
+        or report["input_kind"] not in (INPUT_KIND,)
     ):
         return _blocked("calibration_inconsistent", "the report does not match the requested shape")
     return MeasuredCalibration(

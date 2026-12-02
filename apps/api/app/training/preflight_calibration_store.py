@@ -17,6 +17,7 @@ Every refusal is a `PreflightCalibrationError` whose text is its stable code onl
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -129,7 +130,8 @@ def _measured_ok(m: object) -> bool:
         all(type(n) is int and n > 0 for n in (*numbers, m.peak_memory_bytes))
         and _hex64(m.config_sha256)
         and _hex64(m.report_sha256)
-        and m.probe_sha256 == CALIBRATION_PROBE_SHA256
+        and _hex64(m.probe_sha256)
+        and hmac.compare_digest(m.probe_sha256, CALIBRATION_PROBE_SHA256)
         and _text_ok(m.device_uuid, 128)
         and _text_ok(m.device_name, _MAX_TEXT)
         and all(_text_ok(v, 64) for v in (m.driver_version, m.cuda_version, m.torch_version))
@@ -163,7 +165,7 @@ def record_preflight_calibration(
         experiment = get_training_experiment(session, context, project_id, experiment_id)
     except TrainingExperimentError as refused:
         raise _fail(refused.code) from None
-    if measured.config_sha256 != experiment.config_sha256:
+    if not hmac.compare_digest(measured.config_sha256, experiment.config_sha256):
         raise _fail("calibration_config_mismatch")
     row = TrainingPreflightCalibration(
         organization_id=context.organization_id,

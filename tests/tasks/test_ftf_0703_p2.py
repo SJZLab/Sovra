@@ -186,6 +186,54 @@ def part_r(m: Any = pc) -> None:
     )
     check(
         "R1",
+        "the measurement's own record is every field, exactly",
+        got.to_dict()
+        == {
+            "status": "MEASURED",
+            "config_sha256": SHA,
+            "device_uuid": GPU.uuid,
+            "device_name": GPU.name,
+            "driver_version": GPU.driver_version,
+            "cuda_version": "12.4",
+            "torch_version": "2.4.0",
+            "tokens_per_second": 8192,
+            "tokens_per_step": 4096,
+            "measured_steps": pc.MEASURED_STEPS,
+            "elapsed_ns": 4_000_000_000,
+            "peak_memory_bytes": 30 * 1024**3,
+            "probe_sha256": pc.CALIBRATION_PROBE_SHA256,
+            "report_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            "measured_at": NOW.isoformat(),
+        },
+    )
+    padded = raw[:-1] + " " * (pc.MAX_REPORT_CHARS - len(raw)) + "}"
+    check(
+        "R1",
+        "a valid report of exactly the size limit is read",
+        len(padded) == pc.MAX_REPORT_CHARS and code(parsed(m, padded)) is None,
+    )
+    over = raw[:-1] + " " * (pc.MAX_REPORT_CHARS + 1 - len(raw)) + "}"
+    check(
+        "R1",
+        "a valid report one character over the limit is refused",
+        len(over) == pc.MAX_REPORT_CHARS + 1
+        and code(parsed(m, over)) == "calibration_probe_unparseable",
+    )
+    empty = parsed(m, "")
+    check(
+        "R1",
+        "a refusal carries its own detail",
+        getattr(empty, "detail", None) == "the probe did not print one JSON object"
+        and empty.to_dict()
+        == {
+            "status": "BLOCKED",
+            "code": "calibration_probe_unparseable",
+            "detail": "the probe did not print one JSON object",
+            "blocked_external": False,
+        },
+    )
+    check(
+        "R1",
         "the probe digest is the script's sha256",
         pc.CALIBRATION_PROBE_SHA256
         == hashlib.sha256(pc.CALIBRATION_PROBE_SCRIPT.encode()).hexdigest(),
@@ -193,12 +241,33 @@ def part_r(m: Any = pc) -> None:
     check(
         "R1",
         "surrounding white space is tolerated, the digest is of the stripped text",
-        code(parsed(m, "  " + raw + "\n")) is None,
+        getattr(parsed(m, "  " + raw + "\n"), "report_sha256", None)
+        == hashlib.sha256(raw.encode()).hexdigest(),
     )
     cases: list[tuple[str, Any, str]] = [
         ("empty", "", "calibration_probe_unparseable"),
         ("two lines", raw + "\n" + raw, "calibration_probe_unparseable"),
         ("too long", " " * 10 + "x" * (pc.MAX_REPORT_CHARS + 1), "calibration_probe_unparseable"),
+        (
+            "a padded failure name",
+            text({"ok": False, "error": " calibration_oom"}),
+            "calibration_probe_unparseable",
+        ),
+        (
+            "an upper-case failure name",
+            text({"ok": False, "error": "CALIBRATION_OOM"}),
+            "calibration_probe_unparseable",
+        ),
+        (
+            "a padded input kind",
+            text(report(input_kind=" " + pc.INPUT_KIND)),
+            "calibration_inconsistent",
+        ),
+        (
+            "an upper-case input kind",
+            text(report(input_kind=pc.INPUT_KIND.upper())),
+            "calibration_inconsistent",
+        ),
         ("not JSON", "{", "calibration_probe_unparseable"),
         ("a list", "[1]", "calibration_probe_unparseable"),
         (
@@ -327,7 +396,9 @@ def part_q(m: Any = pc) -> None:
     check(
         "Q1",
         "the chosen device's own identity",
-        getattr(q, "device_uuid", None) == two.gpus[1].uuid and q.args["device_index"] == 1,
+        getattr(q, "device_uuid", None) == two.gpus[1].uuid
+        and q.args["device_index"] == 1
+        and q.device_index == 1,
     )
     for c, external in (
         ("nvidia_smi_not_found", True),
@@ -620,6 +691,8 @@ def part_s(m: Any = store) -> None:
             ("config_sha256", "c" * 63),
             ("report_sha256", "x" * 64),
             ("probe_sha256", "0" * 64),
+            ("probe_sha256", pc.CALIBRATION_PROBE_SHA256.upper()),
+            ("probe_sha256", " " + pc.CALIBRATION_PROBE_SHA256[1:]),
             ("device_uuid", ""),
             ("device_name", "a" * 201),
             ("device_uuid", "u" * 129),
@@ -649,6 +722,26 @@ def part_s(m: Any = store) -> None:
                 got == refused and session.added == [],
             )
         check("S2", "no refusal wrote an audit event", len(audits) == before)
+        state["experiment"] = SimpleNamespace(id=EXP, project_id=PROJECT, config_sha256=SHA)
+        _, row = record(worker_id="w" * 200, actor=RecordingActor("a" * 200, "r" * 200))
+        check(
+            "S2",
+            "ids of exactly 200 characters are accepted",
+            isinstance(row, m.TrainingPreflightCalibration),
+        )
+        _, row = record(
+            measured=measured(
+                config_sha256=SHA,
+                device_uuid="u" * 128,
+                device_name="n" * 200,
+                driver_version="d" * 64,
+            )
+        )
+        check(
+            "S2",
+            "device identity at exactly its column sizes is accepted",
+            isinstance(row, m.TrainingPreflightCalibration),
+        )
 
     t0 = NOW
     rows = [
@@ -690,6 +783,7 @@ def part_s(m: Any = store) -> None:
 
     with t703.patched(m, {"execute_tenant_scoped": scoped}):
         facts = m.current_calibrations("s", ctx, experiment_id=EXP, config_sha256=SHA)
+        m.current_calibrations("s", ctx, experiment_id=EXP, config_sha256="C" * 64)
     check(
         "S3",
         "the newest measurement of each device, sorted by device, times made aware",
@@ -716,10 +810,18 @@ def part_s(m: Any = store) -> None:
         and "organization_id" in sql
         and ORG.hex in sql.replace("-", ""),
     )
+    table = "training_preflight_calibrations"
     check(
         "S3",
-        "...the experiment and the config hash are filtered",
-        "experiment_id" in sql and SHA in sql and "ORDER BY" in sql and "measured_at DESC" in sql,
+        f"exactly the organization, experiment and config predicates, newest first ({sql})",
+        sql.split("WHERE", 1)[-1].strip()
+        == f"{table}.organization_id = '{ORG.hex}' AND {table}.experiment_id = '{EXP.hex}' "
+        f"AND {table}.config_sha256 = '{SHA}' ORDER BY {table}.measured_at DESC, {table}.id DESC",
+    )
+    check(
+        "S3",
+        "the config hash is matched byte for byte",
+        len(seen) == 2 and f"config_sha256 = '{'C' * 64}'" in seen[1][1],
     )
 
 
@@ -1186,6 +1288,14 @@ def part_w() -> None:
         and req.storage_path == str(tmp)
         and req.allow_development_host is False,
     )
+    state["result"], state["id"] = measured(config_sha256=SHA), uuid.UUID(int=5)
+    seen.clear()
+    call([*argv, "--allow-development-host"], env)
+    check(
+        "W4",
+        "--allow-development-host reaches the requirements",
+        len(seen) == 2 and seen[1].allow_development_host is True,
+    )
     state["result"], state["id"] = (
         pc.CalibrationBlocked("nvidia_smi_not_found", "no gpu", True),
         None,
@@ -1226,6 +1336,30 @@ def part_w() -> None:
             f"{label}: usage error, exit 2, nothing run ({rc} {err[-120:]})",
             rc == 2 and seen == [] and json.loads(err)["status"] == "USAGE_ERROR",
         )
+    # The parser this task extended: its existing branches parse exactly as before.
+    scope = [
+        "--context",
+        "c",
+        "--namespace",
+        "n",
+        "--organization-id",
+        str(ORG),
+        "--project-id",
+        str(PROJECT),
+        "--lease-id",
+        "l",
+    ]
+    logs = entry._parser().parse_args(["byoc-kubernetes", "logs", *scope, "--limit-bytes", "10"])
+    check("W6", "byoc logs keeps --limit-bytes", logs.limit_bytes == 10)
+    for op in ("status", "cancel"):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                entry._parser().parse_args(["byoc-kubernetes", op, *scope, "--limit-bytes", "10"])
+        except SystemExit:
+            refused = True
+        else:
+            refused = False
+        check("W6", f"byoc {op} has no --limit-bytes", refused)
     main_src = (ROOT / "workers" / "training" / "__main__.py").read_text(encoding="utf-8")
     check(
         "W6",
@@ -1240,7 +1374,66 @@ def part_w() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+class OpRecorder:
+    """Records what the migration asks Alembic to do (offline; the real DDL is the integration
+    proof)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda *args, **kwargs: self.calls.append((name, args))
+
+
+def migration_calls(fn: str) -> list[tuple[str, Any]]:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mig0052", MIGRATION)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    recorder = OpRecorder()
+    module.op = recorder
+    getattr(module, fn)()
+    return recorder.calls
+
+
 def part_c() -> None:
+    up = migration_calls("upgrade")
+    sqls = [args[0] for name, args in up if name == "execute"]
+    check(
+        "C3",
+        "upgrade creates the one table",
+        [args[0] for name, args in up if name == "create_table"]
+        == ["training_preflight_calibrations"],
+    )
+    check(
+        "C3",
+        f"upgrade runs the guard, immutability, grant, RLS and policy statements ({len(sqls)})",
+        len(sqls) == 8
+        and any(
+            q.startswith("CREATE FUNCTION training_preflight_calibrations_insert_guard()")
+            for q in sqls
+        )
+        and 'GRANT SELECT, INSERT ON training_preflight_calibrations TO "sovra_app"' in sqls
+        and "ALTER TABLE training_preflight_calibrations FORCE ROW LEVEL SECURITY" in sqls
+        and any(
+            q.startswith("CREATE POLICY tenant_isolation ON training_preflight_calibrations")
+            for q in sqls
+        ),
+    )
+    down = migration_calls("downgrade")
+    check(
+        "C3",
+        "downgrade removes the policy, grant, triggers, functions, indexes and the table",
+        [name for name, _ in down].count("execute") == 6
+        and ("drop_table", ("training_preflight_calibrations",)) in down
+        and sum(1 for name, _ in down if name == "drop_index") == 2
+        and (
+            "execute",
+            ("DROP POLICY IF EXISTS tenant_isolation ON training_preflight_calibrations",),
+        )
+        in down,
+    )
     two = t702.profile(81920, devices=(t702.gpu(81920, index=0), t702.gpu(40960, index=1)))
     for label, body in (
         ("measured", t703.build(s=t703.stored(calibrations=(fact(),)))),
