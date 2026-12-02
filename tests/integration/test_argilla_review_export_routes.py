@@ -92,8 +92,8 @@ CID = "FTF-R006-P4"
 FAILURES: list[str] = []
 ISSUER = P2.ISSUER
 SIGNING_KEY = b"ftf-r006-p4-integration-signing-key"
-REVISION = "0047_review_export_binding"
-PREVIOUS = "0046_review_exports"
+REVISION = "0048_review_export_binding"
+PREVIOUS = "0047_auto_config_inputs"
 MAPPING_DOCUMENT = {
     "shape": "prompt_completion",
     "prompt": {"key": "prompt"},

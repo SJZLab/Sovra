@@ -107,6 +107,7 @@ ISSUER = "http://idp.internal.example"
 SIGNING_KEY = b"ftf-r004-p5-signing-key-not-a-real-secret"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-p5")
 TABLES = ("evaluation_runs", "evaluation_case_results")
+ARTIFACT_KEYS = ("raw_output_uri", "raw_output_sha256", "tool_trace_uri", "tool_trace_sha256")
 
 
 def check(description: str, condition: bool) -> None:
@@ -958,7 +959,15 @@ def main() -> None:
                     body["independent_group_count"],
                 )
                 == (4, 2, 1, 3)
-                and body["cases"] == expected_cases
+                and body["cases"]
+                == (
+                    # FTF-0614-P1: artifact reader roles also get the (here null) references
+                    [{**c, **dict.fromkeys(ARTIFACT_KEYS)} for c in expected_cases]
+                    if role.value in store.ARTIFACT_READ_ROLES
+                    else expected_cases
+                )
+                and body["case_artifacts_restricted"]
+                is (role.value not in store.ARTIFACT_READ_ROLES)
                 and body["compatibility_tuple"] == run_row["compatibility_tuple"],
             )
         for label, url, who in (

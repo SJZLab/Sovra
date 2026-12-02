@@ -452,6 +452,18 @@ def fetch_open_prs(repo: str, token: str) -> list[dict]:
         page += 1
 
 
+def ci_yml_base_text(base: str) -> str:
+    """ci.yml as it was at the merge base of `base` and the checked-out commit.
+
+    The checked-out commit is GitHub's test merge of the PR, and that merge can be older than the
+    freshly fetched base branch. Compared with the tip of the base, a job another PR added in the
+    meantime then reads as "removed" by this PR. What this PR changes is its diff against the
+    merge base (the same `base...HEAD` rule `changed_files` uses), so that is the text it must
+    only add to."""
+    fork = git("merge-base", base, "HEAD").strip()
+    return git("show", f"{fork}:{CI_WORKFLOW}")
+
+
 def cmd_relay_policy(args: argparse.Namespace) -> int:
     if not is_relay_title(args.title):
         print("relay-policy: not a [relay] PR; nothing to check.")
@@ -464,7 +476,7 @@ def cmd_relay_policy(args: argparse.Namespace) -> int:
         return 1
     ci_yml = None
     if CI_WORKFLOW in files:
-        ci_yml = (git("show", f"{args.base}:{CI_WORKFLOW}"), Path(CI_WORKFLOW).read_text())
+        ci_yml = (ci_yml_base_text(args.base), Path(CI_WORKFLOW).read_text())
     problems = relay_violations(
         args.title, args.number, files, spec_diff, fetch_open_prs(args.repo, token), ci_yml
     )
