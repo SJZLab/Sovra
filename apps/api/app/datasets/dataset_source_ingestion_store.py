@@ -20,12 +20,22 @@ The persistence half of ingesting an approved, non-upload dataset source. Rules:
 
 from __future__ import annotations
 
+import hmac
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, UniqueConstraint, select
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Integer,
+    Select,
+    String,
+    UniqueConstraint,
+    select,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -50,6 +60,7 @@ __all__ = [
     "INGESTION_TTL",
     "LEASE_TTL",
     "DatasetSourceIngestion",
+    "IngestionKeyConflict",
     "IngestionStoreError",
     "claim_step",
     "commit_progress",
@@ -69,6 +80,7 @@ MAX_PAGE_SIZE = 200
 _KEY = re.compile(r"[A-Za-z0-9._:\-]{1,128}")
 _RESOURCE = "dataset_source_ingestion"
 _FINAL = frozenset({"completed", "failed"})
+_HELD_OUT = frozenset({HELD_OUT_PURPOSE})
 _JSON = JSON().with_variant(JSONB(), "postgresql")
 
 
@@ -78,6 +90,13 @@ class IngestionStoreError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class IngestionKeyConflict(IngestionStoreError):
+    """A concurrent create inserted the same idempotency key first."""
+
+    def __init__(self) -> None:
+        super().__init__("idempotency_key_conflict")
 
 
 class DatasetSourceIngestion(Base):
@@ -180,11 +199,15 @@ def _fetch(
     ingestion_id: uuid.UUID,
     *,
     for_update: bool,
+    include_held_out: bool,
 ) -> DatasetSourceIngestion:
-    statement = select(DatasetSourceIngestion).where(
-        DatasetSourceIngestion.id == ingestion_id,
-        DatasetSourceIngestion.project_id == project_id,
-        DatasetSourceIngestion.dataset_source_connection_id == connection_id,
+    statement = _hide_held_out(
+        select(DatasetSourceIngestion).where(
+            DatasetSourceIngestion.id == ingestion_id,
+            DatasetSourceIngestion.project_id == project_id,
+            DatasetSourceIngestion.dataset_source_connection_id == connection_id,
+        ),
+        include_held_out,
     )
     if for_update:
         statement = statement.with_for_update()
@@ -194,10 +217,14 @@ def _fetch(
     return row
 
 
-def _visible(row: DatasetSourceIngestion, include_held_out: bool) -> DatasetSourceIngestion:
-    if row.purpose == HELD_OUT_PURPOSE and not include_held_out:
-        raise IngestionStoreError("not_found")
-    return row
+def _hide_held_out(
+    statement: Select[tuple[DatasetSourceIngestion]], include_held_out: bool
+) -> Select[tuple[DatasetSourceIngestion]]:
+    """A caller without held-out access never reads a held-out row (Law 12): it is filtered in
+    SQL, so to that caller the row does not exist."""
+    if include_held_out:
+        return statement
+    return statement.where(DatasetSourceIngestion.purpose.not_in(_HELD_OUT))
 
 
 def get_ingestion(
@@ -209,8 +236,15 @@ def get_ingestion(
     ingestion_id: uuid.UUID,
     include_held_out: bool,
 ) -> DatasetSourceIngestion:
-    row = _fetch(session, context, project_id, connection_id, ingestion_id, for_update=False)
-    return _visible(row, include_held_out)
+    return _fetch(
+        session,
+        context,
+        project_id,
+        connection_id,
+        ingestion_id,
+        for_update=False,
+        include_held_out=include_held_out,
+    )
 
 
 def list_ingestions(
@@ -232,8 +266,7 @@ def list_ingestions(
         )
         .order_by(DatasetSourceIngestion.created_at.desc(), DatasetSourceIngestion.id)
     )
-    if not include_held_out:
-        statement = statement.where(DatasetSourceIngestion.purpose != HELD_OUT_PURPOSE)
+    statement = _hide_held_out(statement, include_held_out)
     rows = execute_tenant_scoped(session, context.organization_id, statement.limit(limit))
     return list(rows.scalars())
 
@@ -255,7 +288,7 @@ def find_ingestion_by_key(
         DatasetSourceIngestion.idempotency_key == idempotency_key,
     )
     row = execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
-    if row is not None and row.request_sha256 != request_sha256:
+    if row is not None and not hmac.compare_digest(row.request_sha256, request_sha256):
         raise IngestionStoreError("idempotency_key_reused")
     return row
 
@@ -336,7 +369,7 @@ def create_ingestion(
     except IntegrityError:
         # A concurrent create with the same key won; the caller's transaction rolls back and the
         # caller replays it through `find_ingestion_by_key`.
-        raise IngestionStoreError("idempotency_key_conflict") from None
+        raise IngestionKeyConflict() from None
     _audit(
         session,
         context,
@@ -353,9 +386,9 @@ def create_ingestion(
     return row
 
 
-def _finish(row: DatasetSourceIngestion, now: datetime, status: str, code: str) -> None:
-    row.status = status
-    if status == "failed":
+def _finish(row: DatasetSourceIngestion, now: datetime, *, failed: bool, code: str) -> None:
+    row.status = "failed" if failed else "blocked"
+    if failed:
         row.failure_code, row.last_error = code, None
     else:
         row.last_error = code
@@ -377,9 +410,14 @@ def claim_step(
 ) -> tuple[DatasetSourceIngestion, uuid.UUID | None]:
     """Locks the row and takes the lease. Returns `(row, token)`; `token` is None when there is
     nothing to run (the row is final, or this claim just failed it: expired or revoked)."""
-    row = _visible(
-        _fetch(session, context, project_id, connection_id, ingestion_id, for_update=True),
-        include_held_out,
+    row = _fetch(
+        session,
+        context,
+        project_id,
+        connection_id,
+        ingestion_id,
+        for_update=True,
+        include_held_out=include_held_out,
     )
     if row.status in _FINAL:
         return row, None
@@ -396,7 +434,7 @@ def claim_step(
         except DatasetSourceAuthorizationError:
             verdict = "source_revoked"
     if verdict is not None:
-        _finish(row, now, "failed", verdict)
+        _finish(row, now, failed=True, code=verdict)
         _audit(session, context, actor, "dataset_source_ingestion.fail", row, code=verdict)
         session.flush()
         return row, None
@@ -415,7 +453,15 @@ def _fenced(
     token: uuid.UUID,
 ) -> DatasetSourceIngestion:
     project_id, connection_id, ingestion_id = row_ids
-    row = _fetch(session, context, project_id, connection_id, ingestion_id, for_update=True)
+    row = _fetch(
+        session,
+        context,
+        project_id,
+        connection_id,
+        ingestion_id,
+        for_update=True,
+        include_held_out=True,
+    )
     if row.lease_token != token or row.status in _FINAL:
         raise IngestionStoreError("lease_lost")
     return row
@@ -456,7 +502,7 @@ def record_outcome(
     """Ends the step: `blocked` with `last_error` (resumable) or `failed` with `failure_code`
     (final), releasing the lease. Fenced by `token`."""
     row = _fenced(session, context, row_ids, token)
-    _finish(row, now, "blocked" if transient else "failed", code)
+    _finish(row, now, failed=not transient, code=code)
     _audit(
         session,
         context,

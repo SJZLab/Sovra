@@ -81,6 +81,7 @@ _RUN_PATH = _ITEM_PATH + "/run"
 _MAX_BODY_BYTES = 16 * 1024
 _FIELDS = frozenset({"purpose", "dataset_name"})
 _OPTIONAL = frozenset({"encoding"})
+_HELD_OUT = frozenset({HELD_OUT_PURPOSE})
 _REFUSAL_STATUS = {
     "connector_not_available": 409,
     "not_an_ingestion_source": 409,
@@ -180,7 +181,7 @@ def build_dataset_source_ingestion_router(
         if key is None:
             raise HTTPException(status_code=400, detail="idempotency_key_required")
         body = await _body(request)
-        if body["purpose"] == HELD_OUT_PURPOSE and not _may_see_held_out(ctx):
+        if body["purpose"] in _HELD_OUT and not _may_see_held_out(ctx):
             raise HTTPException(status_code=403, detail="purpose_forbidden")
         runtime = _runtime(runtime_factory)
         try:

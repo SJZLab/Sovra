@@ -3316,9 +3316,7 @@ def part_v() -> None:
             return None if seen["finds"] == 1 else saved_find(*args, **kwargs)
 
         store.find_ingestion_by_key = first_miss
-        store.create_ingestion = lambda *a, **k: (_ for _ in ()).throw(
-            store.IngestionStoreError("idempotency_key_conflict")
-        )
+        store.create_ingestion = lambda *a, **k: (_ for _ in ()).throw(store.IngestionKeyConflict())
         try:
             replayed, created = w.start(connection, "k-race", name="race")
         finally:
@@ -3329,9 +3327,7 @@ def part_v() -> None:
             (replayed["id"], created) == (winner["id"], False),
         )
         store.find_ingestion_by_key = lambda *a, **k: None
-        store.create_ingestion = lambda *a, **k: (_ for _ in ()).throw(
-            store.IngestionStoreError("idempotency_key_conflict")
-        )
+        store.create_ingestion = lambda *a, **k: (_ for _ in ()).throw(store.IngestionKeyConflict())
         try:
             check(
                 "V-RACE",
@@ -4534,6 +4530,72 @@ def part_x() -> None:
             code_of(lambda value=value: s3.snapshot_from_json(value, digest(value), "t"))
             == "snapshot_invalid",
         )
+    check(
+        "X-ENDPOINT",
+        "an endpoint path of '/ ' (hidden behind an empty query) is refused, not normalised",
+        code_of(
+            lambda: s3.parse_s3_source_grant(
+                {**CONFIG, "endpoint": "https://s3.customer.example:9443/ ?"}, CREDENTIAL
+            )
+        )
+        == "source_config_invalid",
+    )
+    with sqlite_world() as w:
+        connection = w.connect()
+
+        def odd_status(name: str, status: str) -> uuid.UUID:
+            with w.scoped(None, w.ctx) as session:
+                row = store.create_ingestion(
+                    session,
+                    w.ctx,
+                    project_id=PROJECT,
+                    connection_id=connection,
+                    purpose="training",
+                    dataset_name=name,
+                    idempotency_key=f"k-{name}",
+                    request_sha256="f" * 64,
+                    snapshot=snapshot_record(),
+                    part_size_bytes=PART,
+                    now=NOW,
+                    actor=ACTOR,
+                )
+                row.status = status
+                return row.id
+
+        def claim(rid: uuid.UUID) -> Any:
+            with w.scoped(None, w.ctx) as session:
+                return store.claim_step(
+                    session,
+                    w.ctx,
+                    project_id=PROJECT,
+                    connection_id=connection,
+                    ingestion_id=rid,
+                    include_held_out=True,
+                    now=NOW,
+                    actor=ACTOR,
+                )
+
+        rid = odd_status("odd-claim", "COMPLETED")
+        check(
+            "X-STATUS",
+            "only the exact final statuses end a claim ('COMPLETED' is not 'completed')",
+            claim(rid)[1] is not None,
+        )
+        rid = odd_status("odd-fence", "capturing")
+        _, token = claim(rid)
+        with w.scoped(None, w.ctx) as session:
+            session.get(store.DatasetSourceIngestion, rid).status = "Failed"
+        with w.scoped(None, w.ctx) as session:
+            check(
+                "X-STATUS",
+                "the lease fence matches final statuses exactly ('Failed' keeps the lease)",
+                code_of(
+                    lambda: store.release(
+                        session, w.ctx, row_ids=(PROJECT, connection, rid), token=token, now=NOW
+                    )
+                )
+                is None,
+            )
     with sqlite_world() as w:
         w.source.put("teams/a/x.jsonl", b"{}\n")
         for variant in ("UTF-8", " utf-8"):

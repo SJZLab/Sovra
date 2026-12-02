@@ -464,7 +464,8 @@ def _window(grant: S3SourceGrant, pin: S3ObjectPin, first: int, last: int) -> tu
     # The signature covers the encoded path; send exactly that path on the wire.
     query = signed.url.split("?", 1)[1]
     url = f"{grant.endpoint.base_url}{_uri_encode_path(f'/{grant.bucket}/{pin.key}')}?{query}"
-    headers = {k: v for k, v in signed.headers.items() if k != "host"}
+    headers = dict(signed.headers)
+    del headers["host"]
     return url, headers
 
 

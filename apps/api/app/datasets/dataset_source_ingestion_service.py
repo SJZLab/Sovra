@@ -295,14 +295,13 @@ def start_ingestion(
                 actor=actor,
             )
             return ingestion_view(row), True
-    except store.IngestionStoreError as exc:
-        if exc.code != "idempotency_key_conflict":
-            raise
+    except store.IngestionKeyConflict:
+        pass
     # A concurrent create with this key won: replay it (or refuse a different request).
     with tenant_scoped_session_for(session_factory, context) as session:
         earlier = replay(session)
         if earlier is None:
-            raise store.IngestionStoreError("idempotency_key_conflict")
+            raise store.IngestionKeyConflict()
         return ingestion_view(earlier), False
 
 
