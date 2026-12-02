@@ -416,6 +416,69 @@ def test_not_authorized_raises_before_any_network_call() -> None:
     )
 
 
+def test_approval_is_exact_never_normalised() -> None:
+    """An approved id matched exactly: a case or whitespace variant is not approved
+    (FTF-H027-P4c-A mutation gate)."""
+    _reset_gateway()
+    for variant in ("ORG-AGENT-SMALL", " org-agent-small", "org-agent-small "):
+        raised = False
+        try:
+            attest_route(
+                base_url="https://127.0.0.1:1",
+                model_id=variant,
+                approved_model_ids=frozenset({"org-agent-small"}),
+                secret_ref=_SECRET_REF,
+                secret_config=_SECRET_CONFIG,
+                policy=_policy_for(1),
+                timeout=1.0,
+            )
+        except RouteAttestationNotAuthorizedError:
+            raised = True
+        check(
+            "FTF-H005",
+            f"model id {variant!r} is not the approved 'org-agent-small'",
+            raised and _CHAT_STATE.last_request_body is None,
+        )
+
+
+def test_rejections_and_bodies_without_a_model_are_classified() -> None:
+    """A 400 rejection is classified from its error body, never reported as an unreachable
+    gateway; a 200 that names no resolved model is malformed, never attested
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    server = _start_https_server(_ChatGatewayHandler)
+    port = server.server_address[1]
+    cases = (
+        (
+            400,
+            b'{"error":{"type":"invalid_request_error","param":"cache","message":"no"}}',
+            RouteAttestationState.UNSUPPORTED_PARAMETER,
+        ),
+        (
+            400,
+            b'{"error":{"code":"content_filter","type":"invalid_request_error"}}',
+            RouteAttestationState.CONTENT_FILTERED,
+        ),
+        (200, b'{"id":"chatcmpl-real","choices":[]}', RouteAttestationState.MALFORMED_RESPONSE),
+        (200, b"[]", RouteAttestationState.MALFORMED_RESPONSE),
+    )
+    for status, body, expected in cases:
+        _reset_gateway()
+        _CHAT_STATE.status = status
+        _CHAT_STATE.body = body
+        result = _attest(port)
+        check(
+            "FTF-H005",
+            f"HTTP {status} with body {body[:40]!r} is {expected.value} ({result.state}), "
+            "identity unverified",
+            result.state == expected
+            and result.route_identity_state == RouteIdentityState.UNVERIFIED
+            and result.resolved_model is None,
+        )
+    _reset_gateway()
+
+
 def test_invalid_token_is_normalized_not_fabricated() -> None:
     """A real 401 from the gateway is a normalized, distinct
     RouteAttestationState -- never an exception, never a fabricated

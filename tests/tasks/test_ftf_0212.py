@@ -50,6 +50,7 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -343,6 +344,35 @@ def _probe(port: int, *, model_id: str = "org-agent-small", timeout: float = 10.
 
 
 # -- Tests ----------------------------------------------------------------
+
+
+def test_probed_at_is_the_supplied_clock() -> None:
+    """A caller-supplied `now` is the result's timestamp; with none, a real timezone-aware
+    current time (FTF-H027-P4c-A mutation gate). Uses the secret-not-found path, which
+    returns before any gateway call."""
+    from datetime import UTC, datetime
+
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    common: dict[str, Any] = {
+        "base_url": "https://127.0.0.1:1",
+        "model_id": "org-agent-small",
+        "approved_model_ids": frozenset({"org-agent-small"}),
+        "secret_ref": "openbao://secret/does/not/exist/api_key",
+        "secret_config": _SECRET_CONFIG,
+        "policy": _policy_for(1),
+        "timeout": 1.0,
+    }
+    pinned = probe_tool_call(**common, now=fixed)
+    current = probe_tool_call(**common)
+    check(
+        "FTF-0212",
+        f"probed_at is the supplied clock, else a real aware now ({pinned.probed_at}, "
+        f"{current.probed_at})",
+        pinned.probed_at == fixed
+        and isinstance(current.probed_at, datetime)
+        and current.probed_at.tzinfo is not None
+        and current.probed_at != fixed,
+    )
 
 
 def test_probe_succeeds_and_records_advertised_vs_observed() -> None:

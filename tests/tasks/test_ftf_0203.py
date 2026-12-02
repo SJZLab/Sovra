@@ -492,6 +492,33 @@ def test_management_not_found_is_distinct_from_forbidden() -> None:
     )
 
 
+def test_management_server_error_is_unavailable_even_with_a_json_body() -> None:
+    """A non-200 enrichment answer is never read as availability, whatever its body says
+    (FTF-H027-P4c-A mutation gate: the `status != 200` branch)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    for status in (500, 201, 302):
+        handler = _make_gateway_handler(
+            valid_token=_SECRET_VALUE,
+            model_info_status=status,
+            model_info_body=b'{"data":[{"id":"gpt-a"}]}',
+        )
+        server = _start_https_server(handler, _TRUSTED_LEAF, _TRUSTED_KEY)
+        port = server.server_address[1]
+        result = validate_connection(
+            base_url=f"https://127.0.0.1:{port}",
+            secret_ref=_secret_ref(),
+            secret_config=_SECRET_CONFIG,
+            policy=_policy_for(port),
+        )
+        check(
+            "FTF-0203",
+            f"a real {status} on enrichment with a JSON object body is unavailable, never "
+            f"available ({result.management_state})",
+            result.management_state == ManagementCheckState.UNAVAILABLE,
+        )
+
+
 def test_malformed_models_response_never_invents_a_count() -> None:
     if not _UPDATE_CA_AVAILABLE:
         return

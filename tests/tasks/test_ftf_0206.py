@@ -327,6 +327,64 @@ def test_visible_group_gets_allowlisted_fields() -> None:
     )
 
 
+def test_group_lookup_is_exact_never_normalised() -> None:
+    """A visible id that differs from a returned model_group only by case or surrounding
+    whitespace never borrows that group's metadata (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    handler = _make_static_handler(
+        group_info_body=json.dumps(
+            {"data": [{"model_group": "gpt-a", "mode": "chat", "max_tokens": 4096}]}
+        ).encode("utf-8"),
+    )
+    server = _start_https_server(handler)
+    port = server.server_address[1]
+    visible = ("GPT-A", " gpt-a", "gpt-a ")
+    result = enrich_visible_model_groups(
+        base_url=f"https://127.0.0.1:{port}",
+        secret_ref=_secret_ref(),
+        secret_config=_SECRET_CONFIG,
+        policy=_policy_for(port),
+        visible_model_ids=visible,
+        capability_supported=True,
+    )
+    check(
+        "FTF-0206",
+        f"case and whitespace variants keep their own ids and stay limited ({result.entries})",
+        tuple(e.id for e in result.entries) == visible
+        and all(
+            e.metadata_status == ModelMetadataStatus.LIMITED and not e.fields
+            for e in result.entries
+        ),
+    )
+    both = _make_static_handler(
+        group_info_body=json.dumps(
+            {
+                "data": [
+                    {"model_group": "GPT-A", "mode": "completion"},
+                    {"model_group": "gpt-a", "mode": "chat"},
+                ]
+            }
+        ).encode("utf-8"),
+    )
+    server = _start_https_server(both)
+    port = server.server_address[1]
+    result = enrich_visible_model_groups(
+        base_url=f"https://127.0.0.1:{port}",
+        secret_ref=_secret_ref(),
+        secret_config=_SECRET_CONFIG,
+        policy=_policy_for(port),
+        visible_model_ids=("GPT-A", "gpt-a"),
+        capability_supported=True,
+    )
+    check(
+        "FTF-0206",
+        f"two groups differing only by case each keep their own metadata ({result.entries})",
+        [(e.id, dict(e.fields).get("mode")) for e in result.entries]
+        == [("GPT-A", "completion"), ("gpt-a", "chat")],
+    )
+
+
 def test_capability_not_declared_never_calls_the_gateway() -> None:
     """This task's own acceptance clause: "Optional enrichment runs only
     with explicit supported capability..." -- proves the network call is

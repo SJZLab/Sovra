@@ -588,6 +588,28 @@ def test_malformed_stream_event_is_never_fabricated_into_a_success() -> None:
     )
 
 
+def test_non_object_stream_event_is_malformed_not_skipped() -> None:
+    """A stream event that is valid JSON but not an object (an array, a number, a string) is
+    a malformed response with its own detail, never read as a chunk or skipped
+    (FTF-H027-P4c-A mutation gate)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    for event in (b"data: [1, 2]\n\n", b"data: 7\n\n", b'data: "chunk"\n\n'):
+        _reset_gateway()
+        _STREAM_STATE.events = [event, _DONE_EVENT]
+        server = _start_https_server(_StreamGatewayHandler)
+        port = server.server_address[1]
+        result = _probe(port)
+        check(
+            "FTF-0211",
+            f"stream event {event!r} is malformed_response: not a JSON object "
+            f"({result.state}, {result.detail!r})",
+            result.state == StreamProbeState.MALFORMED_RESPONSE
+            and result.detail == "a stream event was not a JSON object",
+        )
+    _reset_gateway()
+
+
 def test_stream_budget_ceiling_stops_an_unterminated_stream() -> None:
     """A gateway that never terminates (no [DONE], no connection close)
     within the bounded probe read budget must be stopped and closed, not
