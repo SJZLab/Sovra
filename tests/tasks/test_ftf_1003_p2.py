@@ -935,6 +935,22 @@ def get_status(url: str) -> int:
     return vc._http("GET", url)[0]
 
 
+def eventually(probe: Any, timeout: float = 5.0) -> bool:
+    """True once `probe()` is truthy, polled for at most `timeout` seconds.
+
+    For waits that are genuinely about startup. Readiness itself is asserted at the sampled
+    instant: since FTF-1003-P2-F1 the controller stays ready for one whole probe round
+    (`readiness_window_s`), so a healthy engine never lapses between probes.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if probe():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def controller_suite() -> None:
     fx = p1.Fixture()
     try:
@@ -1051,23 +1067,14 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     del requests
     base_url = f"http://127.0.0.1:{case.health_port}"
 
-    # The race: readiness is fresh for two probe intervals (2 x 0.05 s here) after the last full
-    # probe, and one probe cycle (engine /health, two /v1/models, one completion) can take longer
-    # on a loaded runner, so a single read right after `ready` could see it stale. Every readiness
-    # read below waits on the condition itself, bounded at 5 s; a stale answer still fails.
-    def eventually(read: Callable[[], object], expected: object) -> object:
-        value = read()
-        for _ in range(100):
-            if value == expected:
-                break
-            time.sleep(0.05)
-            value = read()
-        return value
-
+    # Readiness is fresh for one whole probe round after the last good probe (readiness_window_s:
+    # 0.05 s + 40 s here), so every read below is an assertion at the sampled instant -- the
+    # P2-F1 window fix, not a wait, is what keeps a healthy engine ready on a loaded runner
+    # (readiness_window: ready on every read while each probe takes 3 x the interval).
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
     check(
         "happy: /health/ready 200",
-        eventually(lambda: get_status(f"{base_url}/health/ready"), 200) == 200,
+        get_status(f"{base_url}/health/ready") == 200,
     )
     check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
     for path in ("/HEALTH/LIVE", "/health/ready/", "/health/live ", "/Health/Ready"):
@@ -1075,15 +1082,9 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
             f"happy: {path!r} is not a health path",
             get_status(f"{base_url}{path.replace(' ', '%20')}") == 404,
         )
-    # readiness is fresh for two probe intervals (0.1 s here): on a loaded runner one cycle can run
-    # longer, so wait (bounded) for a fresh ready answer -- staleness is reported, never hidden
-    for _ in range(100):
-        live, ready = case.controller.health()
-        status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
-        if live and ready and getattr(status, "observed_state", None) == "ready":
-            break
-        time.sleep(0.05)
+    live, ready = case.controller.health()
     check("happy: health() live and ready", live and ready)
+    status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: status observes the controller",
         isinstance(status, vc.ServingStatus)
@@ -1120,13 +1121,7 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and row.model_version_id
         and row.deployment_key,
     )
-    # readiness is fresh for two probe intervals (0.1 s here): on a loaded runner one cycle can run
-    # longer, so wait (bounded) for a fresh ready answer -- staleness is reported, never hidden
-    for _ in range(50):
-        health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
-        if isinstance(health, vc.ServingHealth) and health.ready_status == 200:
-            break
-        time.sleep(0.05)
+    health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: observe_health",
         isinstance(health, vc.ServingHealth)
