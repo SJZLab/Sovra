@@ -1377,6 +1377,12 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
         "excluded: local-stack operator readiness probe (P3b local stack)"
     ),
+    # FTF-1003-P3: the serving controller's bounded front relays a client's request to the
+    # engine it supervises on loopback (ENGINE_HOST = "127.0.0.1", a literal; FTF-1804 map:
+    # flow F29, loopback proven) -- not an egress, no boundary surface applies.
+    ("workers/deploy/adapters/vllm_adapter/serving_front.py", "_relay"): (
+        "excluded: loopback relay to the controller's own engine (FTF-1003-P3)"
+    ),
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
