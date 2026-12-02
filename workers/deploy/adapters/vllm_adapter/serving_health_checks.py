@@ -105,6 +105,7 @@ class ServingHealthChecks:
         self._native = native_health_path(engine_version)
         self._http = http
         self._clock = clock
+        self._discriminating: set[str] = set()
 
     def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult:
         report = self.check(endpoint, served_model_name, api_key)
@@ -155,11 +156,15 @@ class ServingHealthChecks:
         code = self._smoke_code(_json(body) if status == 200 else None, served_model_name)
         if code is not None:
             return report(True, False, code)
-        # last: a "health" route that answers 200 for a route the engine does not have is no proof
-        absent = f"{base}/{self._native.strip('/')}-{secrets.token_hex(8)}"
-        status, _ = timed("native_health_discrimination", "GET", absent)
-        if status != 404:  # 200 = catch-all; 0 = no answer: neither proves the route is real
-            return report(False, False, "native_health_not_discriminating")
+        # once per endpoint (it describes the endpoint, not a probe; the controller's freshness
+        # window is two probe intervals): a "health" route that answers 200 for a route the
+        # engine does not have is no proof
+        if endpoint not in self._discriminating:
+            absent = f"{base}/{self._native.strip('/')}-{secrets.token_hex(8)}"
+            status, _ = timed("native_health_discrimination", "GET", absent)
+            if status != 404:  # 200 = catch-all; 0 = no answer: neither proves the route is real
+                return report(False, False, "native_health_not_discriminating")
+            self._discriminating.add(endpoint)
         return report(True, True, "ready")
 
     @staticmethod

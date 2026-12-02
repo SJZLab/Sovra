@@ -364,6 +364,31 @@ def main() -> int:
         (mixed_report.ready, mixed_report.code) == (True, "ready"),
     )
 
+    # the absent-route check runs once per endpoint, then steady-state probes stay at four requests
+    server, endpoint, seen3 = serve()
+    server2, endpoint2, _ = serve(catch_all=True)
+    try:
+        once = shc.ServingHealthChecks()
+        first = once.check(endpoint, SERVED, KEY)
+        second = once.check(endpoint, SERVED, KEY)
+        other = once.check(endpoint2, SERVED, KEY)
+    finally:
+        for srv in (server, server2):
+            srv.shutdown()
+            srv.server_close()
+    check(
+        "first probe of an endpoint runs the absent-route check",
+        [n for n, _ in first.steps][-1] == "native_health_discrimination" and first.ready,
+    )
+    check(
+        "a later probe of the same endpoint does not repeat it",
+        len(second.steps) == 4 and second.ready and len(seen3) == 9,
+    )
+    check(
+        "another endpoint is checked afresh (a catch-all there is not live)",
+        (other.live, other.code) == (False, "native_health_not_discriminating"),
+    )
+
     # the discrimination probe must get a real "no such route" (404); silence proves nothing
     def silent_absent(method: str, url: str, **kw: Any) -> tuple[int, bytes]:
         if method == "GET" and url.rsplit("/", 1)[-1].startswith("health-"):
