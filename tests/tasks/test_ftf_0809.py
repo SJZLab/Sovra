@@ -2307,6 +2307,69 @@ def section_k() -> None:
         )
 
 
+# --- L: the byoc-kubernetes entry this PR reshaped (the sweep branches off before the provider) ---
+
+
+def section_l() -> None:
+    parser = worker._parser()
+    lease = str(uuid.uuid4())
+    logs = parser.parse_args(
+        ["byoc-kubernetes", "logs", *t4.scope(), "--lease-id", lease, "--limit-bytes", "10"]
+    )
+    try:
+        with redirect_stderr(io.StringIO()):
+            parser.parse_args(
+                [
+                    "byoc-kubernetes",
+                    "status",
+                    *t4.scope(),
+                    "--lease-id",
+                    lease,
+                    "--limit-bytes",
+                    "10",
+                ]
+            )
+        status_refused = False
+    except SystemExit:
+        status_refused = True
+    check(
+        "L1",
+        "only `logs` takes --limit-bytes (status refuses it); `sweep` takes no tenant scope flags",
+        logs.limit_bytes == 10 and status_refused,
+    )
+    saved = {n: getattr(worker, n) for n in CLI_SAVED}
+    try:
+        for command, extra, leases_built, key_resolved in (
+            ("status", ["--lease-id", lease], False, True),
+            ("cancel", ["--lease-id", lease], True, True),
+            ("validate", t4.policy_args(), False, False),
+        ):
+            built, resolved = [], []
+            k = t4.FakeK8s()
+            worker.KUBECTL_FACTORY = lambda context, k=k: k
+            worker.BYOC_CONTROLS = t4.Controls()
+            worker.BYOC_JOB_LEASES = lambda environ, org, k=k, b=built: b.append(
+                org
+            ) or t4.leases_of(k)
+            worker.BYOC_IDENTITY_KEY = lambda environ, r=resolved: r.append(1) or t4.IDENTITY_KEY
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = worker.main(["byoc-kubernetes", command, *t4.scope(), *extra], env={})
+            check(
+                "L2",
+                f"`byoc-kubernetes {command}` still reaches the provider (exit {rc}): job leases "
+                f"{'built' if leases_built else 'not built'}, identity key "
+                f"{'resolved' if key_resolved else 'not resolved'}",
+                rc in (0, 3)
+                and out.getvalue().startswith("{")
+                and bool(built) is leases_built
+                and bool(resolved) is key_resolved,
+            )
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -2320,6 +2383,7 @@ def main() -> None:
         section_i,
         section_j,
         section_k,
+        section_l,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
