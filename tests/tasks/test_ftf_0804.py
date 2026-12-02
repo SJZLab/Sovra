@@ -6649,6 +6649,50 @@ def silent_resolve(env):
     return got, out.getvalue() + err.getvalue() + "\n".join(records)
 
 
+def section_p4() -> None:
+    """FTF-0804-P4 (provider half; the full proof is tests/tasks/test_ftf_0804_p4.py): the CLI's
+    storage declaration reaches admission bound to this organisation and project, validate's
+    control check sees it too, and no flag means no storage."""
+    store = {
+        "--storage-endpoint": "10.0.0.5:8080",
+        "--storage-identity": "secret_reference",
+        "--storage-secret": "tenant-store",
+    }
+    bucket, prefix = bk.storage_location(ORG, PROJ)
+    expected = psp.ObjectStorage(
+        endpoint=psp.Endpoint("10.0.0.5", 8080),
+        bucket=bucket,
+        prefix=prefix,
+        mode="secret_reference",
+        secret_name="tenant-store",
+    )
+    saved_admit = bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"]
+    for tag, extra, want in (("P4-1", store, expected), ("P4-2", {}, None)):
+        admit = Admit()
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = admit
+        try:
+            rc, out, _ = run_cli(submit_argv(**extra), FakeK8s())
+        finally:
+            bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+        seen = admit.calls[0][0].storage if admit.calls else "no call"
+        check(
+            tag,
+            f"CLI submit hands admission {'the bound storage' if want else 'no storage'}",
+            rc == 0 and seen == want,
+        )
+    controls = Controls()
+    flags = [a for key, value in store.items() for a in (key, value)]
+    rc, out, _ = run_cli(
+        ["byoc-kubernetes", "validate", *scope(), *policy_args(), *flags], FakeK8s(), controls
+    )
+    seen = controls.calls[0][0].storage if controls.calls else "no call"
+    check(
+        "P4-3", "CLI validate's control check sees the bound storage", rc == 0 and seen == expected
+    )
+    rc, out, err = run_cli(submit_argv(**{"--storage-endpoint": "10.0.0.5:8080"}), FakeK8s())
+    check("P4-4", "a partial storage declaration is a usage error", rc == 2 and out == {})
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -6675,6 +6719,7 @@ def main() -> None:
         section_x,
         section_y,
         section_z,
+        section_p4,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
