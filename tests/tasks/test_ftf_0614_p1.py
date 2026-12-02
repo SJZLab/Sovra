@@ -1116,6 +1116,27 @@ def part_w_write() -> None:
         writer.CaseArtifactStorage.client = original
 
 
+def part_p5_regression() -> None:
+    """Law 15: this slice changes `record_evaluation_run` (references, bucket pin), so the
+    certified FTF-R004-P5 store proofs are re-run here, as part of this file, against the changed
+    store: CI's mutation gate re-runs only the task tests a PR changes, and these are the proofs
+    that pin the store's authorization, accounting, scoring and race handling."""
+    before = len(P5.FAILURES)
+    for part in (
+        P5.part_s_constants,
+        P5.part_s_record,
+        P5.part_s_refusals,
+        P5.part_s_race,
+        P5.part_s_reads,
+        P5.part_s_hash_properties,
+    ):
+        part()
+    new = P5.FAILURES[before:]
+    check(
+        "P5", f"the certified R004-P5 store proofs pass on the changed store: {new[:5]}", new == []
+    )
+
+
 def main() -> None:
     part_m()
     part_m_sql()
@@ -1125,6 +1146,7 @@ def main() -> None:
     part_r()
     part_w_config()
     part_w_write()
+    part_p5_regression()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
