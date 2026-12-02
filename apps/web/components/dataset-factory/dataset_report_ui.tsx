@@ -631,6 +631,8 @@ function ReportInner({
   const base = projectUrl(apiBaseUrl, organizationId, projectId);
   const tr = (k: M0520Key) => t0520(k, locale);
   const num = (n: number) => new Intl.NumberFormat(lang).format(n);
+  // FTF-H029-P0-F1 (7): "v3" under English, exactly as certified; a word, not a Latin "v", under ar.
+  const ver = (n: number): string => (lang === "ar" ? `${tr("version")} ${num(n)}` : `v${num(n)}`);
   const when = (iso: string) => (
     <bdi>
       {`${new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(iso))} UTC`}
@@ -1121,10 +1123,10 @@ function ReportInner({
       <article
         key={m.id}
         data-testid={`manifest-${m.id}`}
-        aria-label={`${tr("manifest")} ${m.name} v${m.version}`}
+        aria-label={`${tr("manifest")} ${m.name} ${lang === "ar" ? ver(m.version) : `v${m.version}`}`}
       >
         <h3>
-          {tr("manifest")} <bdi>{m.name}</bdi> v{num(m.version)}{" "}
+          {tr("manifest")} <bdi>{m.name}</bdi> {ver(m.version)}{" "}
           <span data-testid={`manifest-state-${m.id}`}>
             {m.status === "locked" ? (
               <StatusBadge state="approved" locale={locale} />
@@ -1461,7 +1463,7 @@ function ReportInner({
       {dataset.state === "ok" ? (
         <p style={{ fontSize: "var(--font-title, 1.25rem)", fontWeight: 600 }}>
           <bdi data-testid="report-dataset-label">
-            {dataset.value.name} v{num(dataset.value.version)}
+            {dataset.value.name} {ver(dataset.value.version)}
           </bdi>
         </p>
       ) : null}

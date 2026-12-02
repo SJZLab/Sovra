@@ -1096,3 +1096,23 @@ test("N1 under ar every link from the report to another journey carries lang=ar;
     cleanup();
   }
 });
+
+test("(7) under ar the dataset and manifest versions read as a word, not a Latin v; English keeps v3", async () => {
+  for (const locale of ["ar", "en"] as const) {
+    cleanup();
+    routes = fullRoutes();
+    mount(locale);
+    await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
+    const heading = screen.getByTestId(`manifest-${MANIFEST}`).querySelector("h3")!.textContent!;
+    const label = screen.getByTestId("report-dataset-label").textContent!;
+    if (locale === "ar") {
+      expect(heading).not.toMatch(/\bv\d|v[٠-٩]/);
+      expect(heading).toContain("الإصدار");
+      expect(label).toContain("الإصدار");
+      expect(label).not.toMatch(/ v/);
+    } else {
+      expect(heading).toMatch(/ v\d/);
+      expect(label).toMatch(/ v\d+$/);
+    }
+  }
+});

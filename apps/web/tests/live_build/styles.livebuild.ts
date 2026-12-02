@@ -10,6 +10,7 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
@@ -17,6 +18,7 @@ import { resolve } from "node:path";
 import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { browserLaunchOptions } from "../support/browser_launch";
 import {
   DATASET,
@@ -274,4 +276,141 @@ test('walk: "/" -> report (ar) -> review -> back to the report stays Arabic', as
   await page.waitForSelector('[data-testid="link-review"]');
   await arabic("back to report");
   await page.context().close();
+});
+
+// (5) axe (WCAG 2.0/2.1/2.2 A + AA) on the real build, every journey, en and ar, light and dark,
+// with the stylesheet loaded. The stub API answers unknown routes 404, so most journeys show their
+// refused / blocked state; report and review show their loaded state.
+const AXE_SOURCE = readFileSync(resolve(WEB, "node_modules/axe-core/axe.min.js"), "utf8");
+const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const sample = (name: string, i: number): string =>
+  name === "modelName"
+    ? "model-x"
+    : name === "securityProfile"
+      ? "strict"
+      : name === "datasetId"
+        ? DATASET
+        : name === "organizationId"
+          ? ORG
+          : name === "projectId"
+            ? PROJECT
+            : `0000000${i}-0000-4000-8000-00000000000${i}`.slice(-36);
+
+async function axeOn(page: Page): Promise<string[]> {
+  await page.addScriptTag({ content: AXE_SOURCE });
+  return page.evaluate(async (tags) => {
+    const axe = (
+      window as unknown as {
+        axe: {
+          run: (
+            c: unknown,
+            o: unknown,
+          ) => Promise<{ violations: Array<{ id: string; nodes: Array<{ target: string[] }> }> }>;
+        };
+      }
+    ).axe;
+    const r = await axe.run(document, { runOnly: { type: "tag", values: tags } });
+    return r.violations.map((v) => `${v.id} ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+  }, AXE_TAGS);
+}
+
+test("(5) axe on the real build: every journey, en and ar, light and dark", async () => {
+  const rows: string[] = [];
+  const all: string[] = [];
+  for (const j of JOURNEYS) {
+    for (const locale of ["en", "ar"] as const) {
+      for (const scheme of ["light", "dark"] as const) {
+        const query = new URLSearchParams(j.params.map((p, i) => [p.name, sample(p.name, i + 1)]));
+        query.set(LANG_PARAM, locale);
+        const context = await browser.newContext({
+          colorScheme: scheme,
+          viewport: { width: 1280, height: 900 },
+        });
+        const page = await context.newPage();
+        await page.goto(`${base}/${j.slug}?${query.toString()}`, { waitUntil: "networkidle" });
+        const found = await axeOn(page);
+        await context.close();
+        const shown = journeyLocales(j).includes(locale) ? locale : `${locale}→en`;
+        rows.push(
+          `| ${j.slug} | ${shown} | ${scheme} | ${found.length === 0 ? "0" : found.join("<br>")} |`,
+        );
+        for (const f of found) all.push(`${j.slug} ${locale} ${scheme}: ${f}`);
+      }
+    }
+  }
+  const table = [
+    "| Journey | Locale | Scheme | axe violations |",
+    "|---|---|---|---|",
+    ...rows,
+  ].join("\n");
+  if (process.env.SOVRA_AXE_TABLE) writeFileSync(process.env.SOVRA_AXE_TABLE, table);
+  // Owned elsewhere, not fixed here: dataset-upload's unlabelled file input (axe `label`) is
+  // FTF-0501-F1, which adds its own real-build pin. Nothing else may remain.
+  const owned = (f: string) => /^dataset-upload (en|ar) (light|dark): label input$/.test(f);
+  expect(all.filter((f) => !owned(f))).toEqual([]);
+}, 600_000);
+
+async function size(page: Page, selector: string) {
+  return page
+    .locator(selector)
+    .first()
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { w: r.width, h: r.height };
+    });
+}
+
+test("(5) the GitHub credential field and the mapping format radios measure >= 24 px (--target-min)", async () => {
+  for (const slug of ["github-repositories", "github-branch"]) {
+    const page = await open(
+      "light",
+      `/${slug}?${q(DATASET, `&targetApplicationConnectionId=${QUEUE}`)}`,
+      "main",
+    );
+    await page.waitForLoadState("networkidle");
+    expect(
+      await page.locator("#github-credential").count(),
+      await page.locator("main").innerText(),
+    ).toBe(1);
+    const box = await size(page, "#github-credential");
+    expect(box.h, `${slug} credential height`).toBeGreaterThanOrEqual(24);
+    await page.context().close();
+  }
+  const page = await open(
+    "light",
+    `/dataset-mapping?${q(DATASET)}`,
+    '[data-testid="mapping-step-format"]',
+  );
+  const radios = page.locator('[data-testid="mapping-step-format"] input[type="radio"]');
+  expect(await radios.count()).toBeGreaterThan(0);
+  for (let i = 0; i < (await radios.count()); i++) {
+    const r = await radios.nth(i).evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect);
+    expect(r.width, `format radio ${i} width`).toBeGreaterThanOrEqual(24);
+    expect(r.height, `format radio ${i} height`).toBeGreaterThanOrEqual(24);
+  }
+  await page.context().close();
+});
+
+test("(6) confirm dialogs: the danger Sync confirm differs from Cancel and from the primary; export confirm differs from Cancel", async () => {
+  for (const scheme of ["light", "dark"] as const) {
+    const t = TOKENS[scheme];
+    const page = await open(scheme, `/dataset-review?${q(DATASET)}`, '[data-testid="admin-sync"]');
+    await page.getByTestId("admin-sync").click();
+    await page.waitForSelector('[data-testid="sync-confirm"]');
+    const confirm = await fill(page, "sync-confirm");
+    const cancel = await fill(page, "sync-cancel");
+    expect(confirm.bg, `${scheme} sync confirm`).toBe(t.danger);
+    expect(cancel.bg, `${scheme} sync cancel`).toBe("rgba(0, 0, 0, 0)");
+    expect(confirm.bg).not.toBe(t.action);
+    await page.getByTestId("sync-cancel").click();
+    // The export confirm (a non-destructive create: primary) beside its Cancel.
+    await page.getByTestId("export-name").fill("approved-records");
+    await page.getByTestId("export-open").click();
+    await page.waitForSelector('[data-testid="export-confirm"]');
+    const exportConfirm = await fill(page, "export-confirm");
+    const exportCancel = await fill(page, "export-cancel");
+    expect(exportConfirm.bg, `${scheme} export confirm`).toBe(t.action);
+    expect(exportCancel.bg, `${scheme} export cancel`).toBe("rgba(0, 0, 0, 0)");
+    await page.context().close();
+  }
 });
