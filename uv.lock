@@ -4,9 +4,12 @@ requires-python = ">=3.11.5"
 resolution-markers = [
     "python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version < '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
@@ -368,9 +371,12 @@ name = "anyio"
 version = "4.14.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -556,8 +562,8 @@ dependencies = [
     { name = "torchao", marker = "python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform != 'darwin'" },
     { name = "trackio", marker = "python_full_version >= '3.12'" },
     { name = "transformers", marker = "python_full_version >= '3.12'" },
-    { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version < '3.12' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'darwin' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "triton", version = "3.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and python_full_version < '3.15' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version < '3.12' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'darwin' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "triton", version = "3.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.15' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (sys_platform == 'darwin' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
     { name = "trl", marker = "python_full_version >= '3.12'" },
     { name = "typer", marker = "python_full_version >= '3.12'" },
     { name = "typing-extensions", version = "4.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -1245,7 +1251,7 @@ name = "cuda-bindings"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-pathfinder", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "cuda-pathfinder", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/12/09/74e159fbe67b081cca842871addce6d2b493f9bb48ce85124f023eb5f1c9/cuda_bindings-13.5.0-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:71c15ed97099a8ef416515d80ddd10770e0f6339234e16855a526d2896516631", size = 7434875, upload-time = "2026-11-05T12:05:50.666Z" },
@@ -1296,43 +1302,43 @@ wheels = [
 
 [package.optional-dependencies]
 cublas = [
-    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-cuda-nvrtc", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cuda-nvrtc", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cudart = [
-    { name = "nvidia-cuda-runtime", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cuda-runtime", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cufft = [
-    { name = "nvidia-cufft", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cufft", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cufile = [
     { name = "nvidia-cufile", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cupti = [
-    { name = "nvidia-cuda-cupti", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cuda-cupti", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 curand = [
-    { name = "nvidia-curand", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-curand", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cusolver = [
-    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-cusolver", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-cusparse", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cusolver", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cusparse", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cusparse = [
-    { name = "nvidia-cusparse", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cusparse", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 nvjitlink = [
-    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 nvrtc = [
-    { name = "nvidia-cuda-nvrtc", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cuda-nvrtc", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 nvtx = [
-    { name = "nvidia-nvtx", marker = "(python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-nvtx", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 
 [[package]]
@@ -2342,17 +2348,18 @@ name = "huggingface-hub"
 version = "0.36.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
+    "python_full_version >= '3.12'",
     "python_full_version < '3.12'",
 ]
 dependencies = [
-    { name = "filelock", marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "fsspec", marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "hf-xet", marker = "(python_full_version < '3.12' and platform_machine == 'aarch64') or (python_full_version < '3.12' and platform_machine == 'amd64') or (python_full_version < '3.12' and platform_machine == 'arm64') or (python_full_version < '3.12' and platform_machine == 'x86_64') or (platform_machine != 'aarch64' and platform_machine != 'amd64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'aarch64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'amd64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'arm64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "packaging", version = "26.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "pyyaml", marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "requests", marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "tqdm", marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "filelock", marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "fsspec", marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "hf-xet", marker = "(python_full_version < '3.12' and platform_machine == 'aarch64') or (python_full_version < '3.12' and platform_machine == 'amd64') or (python_full_version < '3.12' and platform_machine == 'arm64') or (python_full_version < '3.12' and platform_machine == 'x86_64') or (platform_machine != 'aarch64' and platform_machine != 'amd64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'aarch64' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'amd64' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'arm64' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'x86_64' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "packaging", version = "26.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "pyyaml", marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "requests", marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "tqdm", marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7c/b7/8cb61d2eece5fb05a83271da168186721c450eb74e3c31f7ef3169fa475b/huggingface_hub-0.36.2.tar.gz", hash = "sha256:1934304d2fb224f8afa3b87007d58501acfda9215b334eed53072dd5e815ff7a", size = 649782, upload-time = "2026-02-06T09:24:13.098Z" }
 wheels = [
@@ -2364,10 +2371,12 @@ name = "huggingface-hub"
 version = "1.33.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
@@ -2377,17 +2386,17 @@ resolution-markers = [
     "python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
 ]
 dependencies = [
-    { name = "click", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "filelock", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "fsspec", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "hf-xet", marker = "(python_full_version >= '3.12' and platform_machine == 'AMD64') or (python_full_version >= '3.12' and platform_machine == 'aarch64') or (python_full_version >= '3.12' and platform_machine == 'amd64') or (python_full_version >= '3.12' and platform_machine == 'arm64') or (python_full_version >= '3.12' and platform_machine == 'x86_64') or (platform_machine != 'AMD64' and platform_machine != 'aarch64' and platform_machine != 'amd64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'AMD64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'aarch64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'amd64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'arm64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "httpx", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "click", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "filelock", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "fsspec", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "hf-xet", marker = "(python_full_version >= '3.12' and platform_machine == 'AMD64' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and platform_machine == 'AMD64' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and platform_machine == 'aarch64' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.12' and platform_machine == 'amd64' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and platform_machine == 'amd64' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.12' and platform_machine == 'arm64' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and platform_machine == 'arm64' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and platform_machine == 'x86_64' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine != 'AMD64' and platform_machine != 'aarch64' and platform_machine != 'amd64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'AMD64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'aarch64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'amd64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'arm64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (platform_machine == 'x86_64' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "httpx", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
     { name = "packaging", version = "26.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "packaging", version = "26.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "pyyaml", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "tqdm", marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "packaging", version = "26.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "pyyaml", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "tqdm", marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
     { name = "typing-extensions", version = "4.15.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/25/2a/484d112c0d8fc5f665d7b65137ac9cdb2953c982391598c3597968a12ee7/huggingface_hub-1.33.0.tar.gz", hash = "sha256:367be21a201db9523eddf8aeac7048f2602c1b308691c97640d5e72ed188007e", size = 1043548, upload-time = "2026-09-24T09:49:29.971Z" }
 wheels = [
@@ -2746,14 +2755,14 @@ wheels = [
 
 [[package]]
 name = "joserfc"
-version = "1.8.0"
+version = "1.7.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/74/31/5c3f27e82c92a7bbe1f028033ff19e0251540395c9be244c01a50de42bdb/joserfc-1.8.0.tar.gz", hash = "sha256:cbf03cb2c6db8cc5289f1ef8718842e53dba244b4c0de5fefa0c0eaee4bde8db", size = 241023, upload-time = "2026-11-03T10:45:57.948Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/15/48ff246732232d35ee234228def22b52455fcc55577f06146602399a29b0/joserfc-1.7.7.tar.gz", hash = "sha256:471d0fd12a5a0d1c0942de280f39efe6f597878315033270b504d4d006d25510", size = 237446, upload-time = "2026-10-19T00:30:29.974Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/7e/7ffaae13415e8f51c8e8d5d1845f2de7a27ebf2717e97a38d7e7446d6030/joserfc-1.8.0-py3-none-any.whl", hash = "sha256:176b836ac7ed9a46a88629e24076314b475f33a75d0bad7f26146e572eed7c79", size = 73147, upload-time = "2026-11-03T10:45:56.531Z" },
+    { url = "https://files.pythonhosted.org/packages/df/9f/934db284aa22f37af59708e382903860d4b81329c137b1b0ed2745daeb65/joserfc-1.7.7-py3-none-any.whl", hash = "sha256:06979cfbab78bc802f14c0358f32969826cc26720e13cb38926ffdc86bc0cb2c", size = 71758, upload-time = "2026-10-19T00:30:28.498Z" },
 ]
 
 [[package]]
@@ -2893,8 +2902,8 @@ version = "0.8.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", marker = "python_full_version >= '3.12'" },
-    { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version < '3.12' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "triton", version = "3.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and python_full_version < '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version < '3.12' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "triton", version = "3.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl') or (sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/3c/4e/98697a67e4e45f9faad58fe478e5f877137bf7a6ad1068179ff77e9efed6/liger_kernel-0.8.5.tar.gz", hash = "sha256:4e8f8f611a8ad735c37c989410d09820bb08881f131851a3967c34baa7889d66", size = 6832492, upload-time = "2026-10-21T00:35:33.161Z" }
 wheels = [
@@ -3738,9 +3747,12 @@ version = "2.5.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-21-sovra-worker-training-axolotl' and extra != 'extra-21-sovra-worker-training-no-axolotl'",
@@ -3820,7 +3832,7 @@ name = "nvidia-cublas"
 version = "13.1.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-nvrtc", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "nvidia-cuda-nvrtc", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/a1/0bd24ee8c8d03adac032fd2909426a00c88f8c57961b1277ded97f91119f/nvidia_cublas-13.1.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b7a210458267ac818974c53038fbec2e969d5c99f305ab15c72522fa9f001dd5", size = 542848918, upload-time = "2026-04-08T18:46:22.985Z" },
@@ -3863,7 +3875,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.24.0.43"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ca/30/7c257e3d5cb4fecb147b93895c66e29c93f8e76d74b45bb418ff0587c4ec/nvidia_cudnn_cu13-9.24.0.43-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:a6812a554a1ff0413e9c52b84c26c050380649ab9615f9c16bded368ce9f421f", size = 650976863, upload-time = "2026-07-02T16:23:39.248Z" },
@@ -3876,7 +3888,7 @@ name = "nvidia-cufft"
 version = "12.0.0.61"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8b/ae/f417a75c0259e85c1d2f83ca4e960289a5f814ed0cea74d18c353d3e989d/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:2708c852ef8cd89d1d2068bdbece0aa188813a0c934db3779b9b1faa8442e5f5", size = 214053554, upload-time = "2025-09-04T08:31:38.196Z" },
@@ -3908,9 +3920,9 @@ name = "nvidia-cusolver"
 version = "12.0.4.66"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "nvidia-cusparse", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "nvidia-nvjitlink", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "nvidia-cublas", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
+    { name = "nvidia-cusparse", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c8/c3/b30c9e935fc01e3da443ec0116ed1b2a009bb867f5324d3f2d7e533e776b/nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:02c2457eaa9e39de20f880f4bd8820e6a1cfb9f9a34f820eb12a155aa5bc92d2", size = 223467760, upload-time = "2025-09-04T08:33:04.222Z" },
@@ -3923,7 +3935,7 @@ name = "nvidia-cusparse"
 version = "12.6.3.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "nvidia-nvjitlink", marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32') or (python_full_version >= '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f8/94/5c26f33738ae35276672f12615a64bd008ed5be6d1ebcb23579285d960a9/nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:80bcc4662f23f1054ee334a15c72b8940402975e0eab63178fc7e670aa59472c", size = 162155568, upload-time = "2025-09-04T08:33:42.864Z" },
@@ -4036,7 +4048,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "3.61.0"
+version = "3.62.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio", version = "4.14.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -4046,9 +4058,9 @@ dependencies = [
     { name = "sniffio", marker = "python_full_version >= '3.12'" },
     { name = "typing-extensions", version = "4.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/f9/782171a4e15424c02df5de4bd1beb57363887065c3bc5b58b2086b8ae10f/openai-3.61.0.tar.gz", hash = "sha256:8a43220fd5c0325a2d1bd1dcfc5dd30898313cf6e889dfb57d5467fb000421d0", size = 2443165, upload-time = "2026-11-30T21:22:30.971Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fa/2c/30b6c0bd65fc6626428ed4a0d7a8638747f6fec99d9454b432d55cea870c/openai-3.62.0.tar.gz", hash = "sha256:1d694949f52bd0283ceca2fe1ed94f4f9b570d29f48dd066e61314f523ba56fe", size = 2404172, upload-time = "2026-12-01T22:57:46.751Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a8/11/2a454666d336b0e35f58e552aa45edc03a6f9e18012465b9e39aa0314418/openai-3.61.0-py3-none-any.whl", hash = "sha256:4a89e02f1076c46b95c8e8c7ab86626b9c4f4ab4fa326943c49d1f764947ada1", size = 2457885, upload-time = "2026-11-30T21:22:27.848Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/d7/41ace87c74b8fbb18342c516da3bbcf0fd7f6051a2707fc3f1adcc0a06ff/openai-3.62.0-py3-none-any.whl", hash = "sha256:000166b58f08593bafde74f7d0359e64fe66bc8001584a78fff486d8873e0d58", size = 2482541, upload-time = "2026-12-01T22:57:44.769Z" },
 ]
 
 [[package]]
@@ -4220,9 +4232,12 @@ name = "packaging"
 version = "26.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -5327,9 +5342,12 @@ name = "responses"
 version = "0.18.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -6210,8 +6228,8 @@ name = "tokenizers"
 version = "0.23.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub", version = "0.36.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
-    { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "huggingface-hub", version = "0.36.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or extra == 'extra-21-sovra-worker-training-no-axolotl'" },
+    { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version >= '3.12' and extra != 'extra-21-sovra-worker-training-no-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e0/7c/2cabb2174e772636683008f2c5621949b645da7d303c596589e84516a184/tokenizers-0.23.3.tar.gz", hash = "sha256:cded33237c77caeef62944d32aa9a7ef42bdce2b3497e18d137e072a8c4be438", size = 385286, upload-time = "2026-10-09T10:16:55.759Z" }
 wheels = [
@@ -6446,7 +6464,7 @@ name = "triton"
 version = "3.8.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -6472,8 +6490,11 @@ name = "triton"
 version = "3.9.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4a/0e/a2176f4ddc2a0c77796d7834cd9bb088cdba4d89e080716b36970dce4ad0/triton-3.9.0-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:feaaec13578ca84301d561d034cb08b3ae293d7f0b7ab6b8ddbb2d6796363716", size = 263373771, upload-time = "2026-10-27T18:38:49.077Z" },
@@ -6553,9 +6574,12 @@ name = "typing-extensions"
 version = "4.15.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
@@ -7366,7 +7390,7 @@ name = "zipfile-zstd"
 version = "0.0.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zstandard", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'extra-21-sovra-worker-training-axolotl') or (python_full_version < '3.12' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl') or (python_full_version >= '3.14' and extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
+    { name = "zstandard", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-21-sovra-worker-training-axolotl') or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
     { name = "zstandard", version = "0.25.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or extra != 'extra-21-sovra-worker-training-axolotl' or (extra == 'extra-21-sovra-worker-training-axolotl' and extra == 'extra-21-sovra-worker-training-no-axolotl')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f7/2a/2e0941bc0058d10ab37d8c578b94a19f611f6ae54f124140f2fb451f0932/zipfile-zstd-0.0.4.tar.gz", hash = "sha256:c1498e15b7922a3d1af0ea55df8b11b2af4e8f7e0e80e414e25d66899f7def89", size = 4603, upload-time = "2021-12-08T07:38:16.245Z" }
@@ -7388,9 +7412,12 @@ name = "zstandard"
 version = "0.22.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'emscripten'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",

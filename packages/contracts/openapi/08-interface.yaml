@@ -97,6 +97,7 @@ x-provisioning-security:
     - network_policy_egress_missing
     - network_policy_ingress_missing
     - network_policy_egress_open
+    - network_policy_ingress_open
     - service_account_missing
     - service_account_token_automount
     - rbac_binding_grants_job_identity
@@ -120,6 +121,44 @@ x-provisioning-security:
     - positive_egress_control_failed
     - egress_probe_escaped
     - probe_cleanup_failed
+x-byoc-kubernetes:
+  # FTF-0804-P1 (Sections 18 and 20): the byoc_kubernetes ComputeProvider. Every submission is
+  # admitted by FTF-0805's admit_provisioning first; only an ADMITTED namespace gets a Job, and the
+  # Job's pod template is the admitted pod spec. Bound to one organization, project and namespace;
+  # every lookup selects on lease id + organization + project. Internal worker contract only (no
+  # HTTP path). tests/tasks/test_ftf_0804.py compares this block with the module constants.
+  module: workers/training/byoc_kubernetes_provider.py
+  class: BYOCKubernetesProvider
+  provider: byoc_kubernetes
+  admission: workers/training/provisioning_security_policies.py#admit_provisioning
+  worker_entry: python -m workers.training byoc-kubernetes
+  commands: [submit, status, logs, cancel]
+  operations: [provision, get_status, get_logs, terminate]
+  statuses:
+    SUBMITTED: 0
+    STATUS: 0
+    LOGS: 0
+    TERMINATED: 0
+    REFUSED: 3
+    BLOCKED: 3
+    USAGE_ERROR: 2
+  job_states: [pending, running, succeeded, failed, terminating]
+  tenant_labels: [sovra.io/organization-id, sovra.io/project-id, sovra.io/lease-id]
+  refusal_codes:
+    - invalid_request
+    - namespace_not_assigned_to_tenant
+    - namespace_project_unbound
+    - holder_conflict
+    - job_not_found
+    - logs_not_available
+  blocked_codes:
+    - admission_not_configured
+    - admission_blocked
+    - gpu_capacity_unavailable
+    - cluster_unreachable
+    - job_create_failed
+    - job_state_unknown
+    - termination_unverified
 components:
   schemas:
     ProviderValidation:

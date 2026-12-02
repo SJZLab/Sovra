@@ -242,6 +242,8 @@ class _QueueItem:
     record_sha256: str
     fields_sha256: str
     payload: Mapping[str, object]
+    # FTF-R006-P3: the FTF-0506 canonical content, kept only when the export re-reads the source.
+    content: Mapping[str, object] | None = None
 
 
 _QUEUE_COLUMNS = (
@@ -385,6 +387,7 @@ def _read_queue_items(
     mapping: ImportMapping,
     storage: DatasetObjectStorage,
     excluded: frozenset[int],
+    keep_content: bool = False,
 ) -> list[_QueueItem]:
     try:
         source = open_dataset_source(
@@ -478,6 +481,7 @@ def _read_queue_items(
                     record_sha256=normalized,
                     fields_sha256=fields_sha256(text_value),
                     payload=payload,
+                    content=content if keep_content else None,
                 )
             )
         for _ in reader:  # drain: size and sha256 are verified when the stream ends
@@ -956,7 +960,12 @@ def submit_review_response(
                 "SELECT 1 FROM argilla_workspace_members m JOIN argilla_reviewer_identities i "
                 "ON i.organization_id = m.organization_id AND i.id = m.identity_id "
                 "WHERE m.scope_id = :scope AND m.identity_id = :identity "
-                "AND m.status = 'active' AND i.status = 'active'"
+                "AND m.status = 'active' AND i.status = 'active' "
+                # FTF-R006-P3 (P2 certifier advisory): the identity and membership rows stay
+                # share-locked until this response commits, so a concurrent revoke (its first
+                # step UPDATEs the identity row) waits for it: a response can never be recorded
+                # after the revocation that should have refused it.
+                "FOR SHARE OF m, i"
             ),
             {"scope": queue.scope_id, "identity": identity_id},
         ).first()
