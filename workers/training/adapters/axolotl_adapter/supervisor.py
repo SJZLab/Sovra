@@ -100,6 +100,7 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     check_installed_plugins,
     same_digest,
 )
+from workers.training.worker_heartbeat import RUN_HEARTBEAT
 
 __all__ = [
     "AXOLOTL_RUN_ERROR_CODES",
@@ -263,6 +264,26 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> int:
+    """The trainer's exit code. With FTF-0802's heartbeat set (`worker_heartbeat.beating`), the
+    wait wakes every beat period to beat; a lost lease ends the run `lease_lost` (the caller kills
+    the whole process group). The wall-clock budget is the same either way."""
+    hook = RUN_HEARTBEAT.get()
+    if hook is None:
+        return process.wait(timeout=seconds)
+    beat, period = hook
+    deadline = started + seconds
+    while True:
+        timeout = min(period, deadline - time.monotonic())
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if timeout < period:
+                raise  # the wait ran into the wall-clock budget, not a beat period
+            if not beat():
+                raise _fail("lease_lost", "the_worker_no_longer_holds_its_lease") from None
+
+
 def _run_child(
     argv: Sequence[str],
     *,
@@ -285,7 +306,11 @@ def _run_child(
             preexec_fn=_limit_child,  # noqa: PLW1509  # single-threaded worker; limits only
         )
         try:
-            code = process.wait(timeout=seconds)
+            code = _wait(process, seconds, started)
+        except AxolotlRunError:
+            _kill_group(process)
+            process.wait()
+            raise
         except subprocess.TimeoutExpired:
             _kill_group(process)
             process.wait()

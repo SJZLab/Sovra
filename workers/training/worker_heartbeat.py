@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
@@ -56,9 +58,11 @@ __all__ = [
     "Heartbeater",
     "LeaseBinding",
     "LeaseLost",
+    "RUN_HEARTBEAT",
     "ReapEntry",
     "ReapReport",
     "ReaperPort",
+    "beating",
     "byoc_beat_state",
     "reap_expired",
 ]
@@ -176,6 +180,7 @@ class Heartbeater:
         self._key = lease_key
         self._port = port
         self._interval = interval_seconds
+        self.interval_seconds = interval_seconds
         self._expiry = expiry_seconds
         self._monotonic = monotonic
         self._wall = wall
@@ -229,6 +234,34 @@ class Heartbeater:
         if now - self._confirmed >= self._expiry:
             raise LeaseLost("heartbeat_unconfirmed")
         return BeatOutcome(status="MISSED", lease_id=self._binding.lease_id, seq=seq, code=code)
+
+
+# The supervisor's wait loop (workers/training/adapters/axolotl_adapter/supervisor.py `_run_child`)
+# beats through this: (beat, period seconds). Unset, the supervisor waits exactly as before.
+RUN_HEARTBEAT: ContextVar[tuple[Callable[[], bool], float] | None] = ContextVar(
+    "axolotl_run_heartbeat", default=None
+)
+
+
+@contextmanager
+def beating(heartbeater: Heartbeater, state: str = "running") -> Iterator[None]:
+    """Beat `heartbeater` on its interval while a supervised trainer runs inside this block. The
+    supervisor calls `beat()` each period; False (the lease is lost: fenced, expired, reaped or
+    unconfirmed for a whole expiry) makes it kill the trainer's whole process group and end the
+    run failed `lease_lost`. A missed beat is True (keep running) until the deadline."""
+
+    def beat() -> bool:
+        try:
+            heartbeater.beat(state)
+        except LeaseLost:
+            return False
+        return True
+
+    token = RUN_HEARTBEAT.set((beat, float(heartbeater.interval_seconds)))
+    try:
+        yield
+    finally:
+        RUN_HEARTBEAT.reset(token)
 
 
 def byoc_beat_state(job_state: object) -> str | None:

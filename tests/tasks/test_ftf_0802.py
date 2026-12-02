@@ -30,7 +30,10 @@ import hmac
 import importlib.util
 import io
 import json
+import os
 import sys
+import tempfile
+import time
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -48,6 +51,7 @@ from workers.training import __main__ as cli  # noqa: E402
 from workers.training import heartbeat_binding as binding_mod  # noqa: E402
 from workers.training import verified_termination as vt  # noqa: E402
 from workers.training import worker_heartbeat as wh  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sup  # noqa: E402
 from workers.training.byoc_kubernetes_provider import KubernetesJobStatus  # noqa: E402
 
 from app.compute import lease_heartbeat_store as store  # noqa: E402
@@ -2691,6 +2695,173 @@ def part_c() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# H: the supervisor hook (real child processes, no GPU)
+# ---------------------------------------------------------------------------------------------
+
+
+def run_child(argv: list[str], seconds: float, hook: Any = None) -> tuple[Any, float]:
+    """`supervisor._run_child` on a real process group, with or without the heartbeat set."""
+    work = Path(tempfile.mkdtemp(prefix="ftf0802-h-"))
+    token = wh.RUN_HEARTBEAT.set(hook)
+    started = time.monotonic()
+    try:
+        result: Any = sup._run_child(
+            argv,
+            environment={"PATH": os.environ.get("PATH", "")},
+            cwd=work,
+            log_path=work / "log",
+            seconds=seconds,
+        )
+    except sup.AxolotlRunError as exc:
+        result = exc
+    finally:
+        wh.RUN_HEARTBEAT.reset(token)
+    return result, time.monotonic() - started
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie is dead for our purposes
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def part_h(m: Any = wh) -> None:
+    result, took = run_child(["sh", "-c", "exit 3"], 30.0)
+    check(
+        "H1",
+        "without the heartbeat the supervisor waits as before (exit code, no beat)",
+        isinstance(result, tuple) and result[0] == 3 and took < 5,
+    )
+    beats: list[float] = []
+
+    def ok() -> bool:
+        beats.append(time.monotonic())
+        return True
+
+    result, took = run_child(["sh", "-c", "sleep 1.1; exit 0"], 30.0, (ok, 0.25))
+    check(
+        "H2",
+        f"with the heartbeat the trainer runs to its exit and is beaten every period ({len(beats)} beats)",
+        isinstance(result, tuple) and result[0] == 0 and 3 <= len(beats) <= 5 and took < 5,
+    )
+    pidfile = Path(tempfile.mkdtemp(prefix="ftf0802-pid-")) / "grandchild"
+    calls: list[int] = []
+
+    def lost() -> bool:
+        calls.append(1)
+        return len(calls) < 2
+
+    result, took = run_child(
+        ["sh", "-c", f"sleep 30 & echo $! > {pidfile}; sleep 30"], 60.0, (lost, 0.2)
+    )
+    grandchild = int(pidfile.read_text().strip()) if pidfile.exists() else -1
+    check(
+        "H3",
+        f"a lost lease ends the run failed lease_lost, at the second beat ({result!r}, {len(calls)} beats, {took:.1f}s)",
+        isinstance(result, sup.AxolotlRunError)
+        and (result.code, result.state) == ("lease_lost", sup.STATE_FAILED)
+        and len(calls) == 2
+        and took < 5,
+    )
+    time.sleep(0.2)
+    check(
+        "H3",
+        "...and the whole process group is killed (the trainer's own child too)",
+        grandchild > 0 and not alive(grandchild),
+    )
+    beats.clear()
+    result, took = run_child(["sh", "-c", "sleep 30"], 0.7, (ok, 0.25))
+    check(
+        "H4",
+        f"the wall-clock budget still holds with the heartbeat ({result!r}, {took:.1f}s)",
+        isinstance(result, sup.AxolotlRunError)
+        and result.code == "time_limit_exceeded"
+        and 0.6 <= took < 3
+        and 1 <= len(beats) <= 3,
+    )
+    beats.clear()
+    result, took = run_child(["sh", "-c", "sleep 30"], 0.5, (ok, 10.0))
+    check(
+        "H4",
+        f"a beat period longer than the budget does not stretch it ({took:.1f}s)",
+        isinstance(result, sup.AxolotlRunError)
+        and result.code == "time_limit_exceeded"
+        and took < 3
+        and beats == [],
+    )
+    result, took = run_child(["sh", "-c", "sleep 30"], 0.0, (ok, 0.25))
+    check(
+        "H4",
+        "a spent budget times out at once",
+        isinstance(result, sup.AxolotlRunError)
+        and result.code == "time_limit_exceeded"
+        and took < 2,
+    )
+
+    # beating(): the heartbeater's beats through the supervisor's hook
+    port = Port("ok", RuntimeError("down"), wh.HeartbeatRefused("lease_reaped"))
+    hb = m.Heartbeater(
+        lb(),
+        lease_key(),
+        port,
+        interval_seconds=7,
+        expiry_seconds=90,
+        monotonic=Clock(0.0),
+        wall=lambda: T0,
+    )
+    check("H5", "outside beating() no heartbeat is set", m.RUN_HEARTBEAT.get() is None)
+    with m.beating(hb, "checkpointing"):
+        hook = m.RUN_HEARTBEAT.get()
+        answers = [hook[0](), hook[0](), hook[0]()] if hook else []
+    check(
+        "H5",
+        "inside beating() the hook beats on the heartbeater's interval",
+        hook is not None and hook[1] == 7.0 and type(hook[1]) is float,
+    )
+    check(
+        "H5",
+        "accepted and missed beats keep the trainer running; a lost lease stops it",
+        answers == [True, True, False],
+    )
+    check(
+        "H5",
+        "the beats carry the given state",
+        [codec.verify_heartbeat(t, KEY).last_state for t in port.tokens] == ["checkpointing"] * 3,
+    )
+    check("H5", "after the block the hook is unset again", m.RUN_HEARTBEAT.get() is None)
+    try:
+        with m.beating(hb):
+            raise KeyError("boom")
+    except KeyError:
+        pass
+    check("H5", "...also when the block raises", m.RUN_HEARTBEAT.get() is None)
+    port2 = Port()
+    hb2 = m.Heartbeater(
+        lb(),
+        lease_key(),
+        port2,
+        interval_seconds=30,
+        expiry_seconds=90,
+        monotonic=Clock(0.0),
+        wall=lambda: T0,
+    )
+    with m.beating(hb2):
+        m.RUN_HEARTBEAT.get()[0]()
+    check(
+        "H5",
+        "the default state is running",
+        codec.verify_heartbeat(port2.tokens[0], KEY).last_state == "running"
+        and hb2.interval_seconds == 30,
+    )
+
+
+# ---------------------------------------------------------------------------------------------
 # M: the migration (offline)
 # ---------------------------------------------------------------------------------------------
 
@@ -2925,6 +3096,7 @@ def main() -> None:
     part_b()
     part_w()
     part_c()
+    part_h()
     part_m()
     part_f()
     if FAILURES:
