@@ -37,7 +37,8 @@ reference and the sha256 of an object the evaluation worker already wrote (encry
 organization's FTF-H003 key prefix, never the content. The store refuses (`invalid_evaluation_run`)
 a reference that is not exactly `s3://<bucket>/organizations/<this organization>/
 evaluation-case-artifacts/<this case>/<file>`, a digest that is not hex sha256, and any reference
-on a `not_run` case; the case-artifact migration enforces the same in the database. A reference
+on a `not_run` case, and (FTF-0614-P2) a reference outside the configured `artifact_bucket`
+the caller passes; the case-artifact migration enforces the rest in the database. A reference
 is part of the case's `result_document` entry only when present, so runs recorded before that
 migration keep their `result_sha256`.
 
@@ -466,13 +467,21 @@ def _case_categories(
 
 
 def _require_artifact_tenant(
-    context: TenantContext, artifacts: Mapping[uuid.UUID, _Artifacts]
+    context: TenantContext,
+    artifacts: Mapping[uuid.UUID, _Artifacts],
+    artifact_bucket: object,
 ) -> None:
-    """Every reference is under the caller's own organization prefix (FTF-H003 key policy)."""
+    """Every reference is under the caller's own organization prefix (FTF-H003 key policy) in the
+    configured evaluation artifact bucket (FTF-0614-P2). A reference recorded without a configured
+    bucket is refused: there is no bucket it could be checked against."""
     for refs in artifacts.values():
         for ref in refs.values():
             if ref is None:
                 continue
+            if type(artifact_bucket) is not str or not ref[0].startswith(
+                f"s3://{artifact_bucket}/"
+            ):
+                raise _fail("invalid_evaluation_run")
             match = ARTIFACT_URI_PATTERN.fullmatch(ref[0])
             if match is None or not validate_object_key_belongs_to_tenant(
                 match.group("key"), context.organization_id
@@ -650,12 +659,13 @@ def record_evaluation_run(
     record: EvaluationRunInput,
     *,
     actor: EvaluationRunActor,
+    artifact_bucket: str | None = None,
 ) -> RecordedRun:
     """Persists one normalized run, or replays it, or refuses. See the module docstring."""
     if actor.role not in WRITER_ROLES:
         raise _fail("actor_not_permitted")
     record, checked = _checked(record)
-    _require_artifact_tenant(context, checked.artifacts)
+    _require_artifact_tenant(context, checked.artifacts, artifact_bucket)
     _require_project(session, context, record.project_id)
     suite_sha256 = _locked_suite_sha256(session, context, record, checked.purpose)
     _require_target(session, context, record)
