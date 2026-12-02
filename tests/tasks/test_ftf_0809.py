@@ -2375,6 +2375,419 @@ def section_l() -> None:
             setattr(worker, name, value)
 
 
+# --- M: FTF-0809-P2, local device leases that never beat (migration 0057) -------------------------
+
+
+def _alembic_sql(action: str, revisions: str) -> list[str]:
+    import os
+    import subprocess
+
+    done = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"},
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    blocks = [" ".join(b.split()) for b in done.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def _migration(name: str):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "apps" / "api" / "alembic" / "versions" / f"{name}.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LocalPort:
+    """FTF-0808's provider port over one local lease: terminate releases it (like the real
+    LocalNvidiaProvider), the inventory reads its holder and state."""
+
+    def __init__(self, holders: dict, fail=None) -> None:
+        self.holders = holders  # lease_id -> [holder, state]
+        self.fail = fail
+        self.terminated: list[str] = []
+
+    async def terminate(self, lease_id):
+        self.terminated.append(lease_id)
+        if self.fail == "keep":
+            return vt.TerminationOutcome(kind=vt.OutcomeKind.BLOCKED, code="termination_unverified")
+        self.holders[lease_id][1] = "released"
+        return vt.TerminationOutcome(kind=vt.OutcomeKind.TERMINATED, verified=True)
+
+    async def inventory(self, lease_id):
+        holder, state = self.holders[lease_id]
+        kind = vt.InventoryKind.ABSENT if state == "released" else vt.InventoryKind.PRESENT
+        return vt.Inventory(kind=kind, holder_ref=holder)
+
+
+class Claims:
+    """The P2 claim store double: never-beaten leases, the claim (first commit wins), the claimed."""
+
+    def __init__(self, unbeaten=(), lost=None, holders=None) -> None:
+        self.unbeaten_ids = list(unbeaten)
+        self.lost = dict(lost or {})  # lease_id -> refusal code
+        self.holders = holders if holders is not None else {}
+        self.claimed: list[str] = []
+        self.fail: str | None = None
+
+    def unbeaten(self, provider):
+        if self.fail == "unbeaten":
+            raise RuntimeError("db down")
+        assert provider == "local_nvidia"
+        return [x for x in self.unbeaten_ids if x not in self.claimed]
+
+    def claim_unbeaten(self, lease_id, provider):
+        key = str(lease_id)
+        if key in self.lost:
+            import workers.training.worker_heartbeat as wh
+
+            raise wh.HeartbeatRefused(self.lost[key])
+        self.claimed.append(key)
+        return types.SimpleNamespace(lease_id=key, holder_ref=self.holders[key][0])
+
+    def claimed_unbeaten(self, provider):
+        if self.fail == "claimed":
+            raise RuntimeError("db down")
+        return [
+            types.SimpleNamespace(lease_id=x, holder_ref=self.holders[x][0])
+            for x in self.claimed
+            if self.holders[x][1] == "active"
+        ]
+
+
+def local(orgs, claims=None, port=None, store=None, alerts=None, **kw):
+    w = world()
+    holders = {}
+    claims = claims if claims is not None else Claims(holders=holders)
+    port = port if port is not None else LocalPort(claims.holders)
+    store = store if store is not None else w.store
+    result = asyncio.run(
+        sw.sweep_local(
+            tuple(orgs),
+            request_id="sweep-local-1",
+            claims_for=kw.get("claims_for", lambda org: claims),
+            port_for=kw.get("port_for", lambda org: port),
+            store_for=kw.get("store_for", lambda org: store),
+            alerts=alerts or w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+            max_attempts=kw.get("max_attempts", vt.DEFAULT_MAX_ATTEMPTS),
+        )
+    )
+    return result, w, claims, port, store
+
+
+def section_m() -> None:
+    import workers.training.unbeaten_claim_binding as ucb  # noqa: F401 -- the module the CLI builds
+
+    m56, m57 = _migration("0056_compute_lease_heartbeats"), _migration("0057_unbeaten_lease_claims")
+    up = _alembic_sql("upgrade", "0056_compute_lease_heartbeats:0057_unbeaten_lease_claims")
+    down = _alembic_sql("downgrade", "0057_unbeaten_lease_claims:0056_compute_lease_heartbeats")
+    expected_up = [
+        *(
+            f"ALTER TABLE compute_lease_heartbeats ALTER COLUMN {c} DROP NOT NULL;"
+            for c in m57.BEAT_COLUMNS
+        ),
+        f"ALTER TABLE compute_lease_heartbeats ADD CONSTRAINT {m57.KIND} CHECK ({m57.KIND_SQL});",
+        " ".join(m57.GUARD_0057.split()) + ";",
+    ]
+    check(
+        "M1",
+        "0056 -> 0057 renders exactly: eight DROP NOT NULL, the kind CHECK, the new guard "
+        "(the chain is pinned by name, never the current head)",
+        up[:-1] == expected_up
+        and up[-1].startswith(
+            "UPDATE alembic_version SET version_num='0057_unbeaten_lease_claims'"
+        ),
+    )
+    expected_down = [
+        "ALTER TABLE compute_lease_heartbeats NO FORCE ROW LEVEL SECURITY;",
+        " ".join(m57._REFUSE_DOWNGRADE.split()) + ";",
+        "ALTER TABLE compute_lease_heartbeats FORCE ROW LEVEL SECURITY;",
+        " ".join(m57.GUARD_0056.split()) + ";",
+        f"ALTER TABLE compute_lease_heartbeats DROP CONSTRAINT {m57.KIND};",
+        *(
+            f"ALTER TABLE compute_lease_heartbeats ALTER COLUMN {c} SET NOT NULL;"
+            for c in m57.BEAT_COLUMNS
+        ),
+    ]
+    check(
+        "M2",
+        "0057 -> 0056 renders exactly: refused while a claim row exists, then 0056's function, "
+        "the CHECK dropped, the NOT NULLs back; FORCE restored",
+        down[:-1] == expected_down,
+    )
+    check(
+        "M3",
+        "the downgrade's function is 0056's byte for byte (only CREATE -> CREATE OR REPLACE)",
+        m57.GUARD_0056 == m56.GUARD_SQL.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1),
+    )
+    body = m57.GUARD_0057
+    check(
+        "M4",
+        "the new guard: a claim INSERT only past the first-beat window, with no beat (job_id "
+        "NULL) and a request id; identity checks are IS DISTINCT FROM; no GRANT or policy here",
+        "IF NEW.reaped_at IS NOT NULL THEN IF NEW.reap_request_id IS NULL OR NEW.job_id IS NOT NULL"
+        in body
+        and "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN "
+        "RAISE EXCEPTION 'lease_heartbeat_not_expired'"
+        in body
+        and " <> OLD." not in body
+        and not any(("GRANT" in x or "POLICY" in x or "ROW LEVEL" in x) for x in up),
+    )
+    check(
+        "M5",
+        "the kind CHECK: all eight beat columns set, or all NULL with reaped_at set",
+        m57.KIND_SQL
+        == "("
+        + " AND ".join(f"{c} IS NOT NULL" for c in m57.BEAT_COLUMNS)
+        + ") OR ("
+        + " AND ".join(f"{c} IS NULL" for c in m57.BEAT_COLUMNS)
+        + " AND reaped_at IS NOT NULL)",
+    )
+
+    org = t4.ORG
+    a, b, c = (str(uuid.uuid4()) for _ in range(3))
+    claims = Claims(
+        unbeaten=[a, b, c],
+        lost={b: "lease_has_heartbeat", c: "not_expired"},
+        holders={a: ["holder-a", "active"], b: ["holder-b", "active"], c: ["holder-c", "active"]},
+    )
+    result, w, claims, port, store = local([org], claims=claims)
+    org_result = result.organizations[0][1]
+    check(
+        "M6",
+        "a never-beaten lease is claimed, then terminated through FTF-0808 (record CLEARED, "
+        "project 'unbound'); a lost claim (a beat won, inside the window) is left alone",
+        [(f.lease_id, f.classification, f.code) for f in org_result.findings]
+        == [
+            (b, "claim_lost", "lease_has_heartbeat"),
+            (c, "claim_lost", "not_expired"),
+            (a, "unbeaten_cleared", "cleared"),
+        ]
+        and port.terminated == [a]
+        and store.rows[f"{org}/{a}/{a}"].state == "CLEARED"
+        and store.rows[f"{org}/{a}/{a}"].project_id == "unbound"
+        and not result.needs_attention
+        and org_result.provider == "local_nvidia",
+    )
+    check(
+        "M7",
+        "only a CLAIMED lease is ever terminated (the lost ones are never touched)",
+        set(port.terminated) == {a} and claims.holders[b][1] == "active",
+    )
+    # A claim taken by an earlier pass whose termination did not finish is re-driven.
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort(claims.holders, fail="keep")
+    first, w, claims, port, store = local([org], claims=claims, port=port, max_attempts=1)
+    port.fail = None
+    again = asyncio.run(
+        sw.sweep_local(
+            (org,),
+            request_id="sweep-local-2",
+            claims_for=lambda o: claims,
+            port_for=lambda o: port,
+            store_for=lambda o: store,
+            alerts=w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+        )
+    )
+    check(
+        "M8",
+        "a claimed lease that could not be shown gone is RECONCILIATION_REQUIRED (FTF-0808 alert) "
+        "and the next pass re-drives the claim to CLEARED",
+        [f.classification for f in first.organizations[0][1].findings] == ["orphan_unresolved"]
+        and len(w.termination_alerts.raised) == 1
+        and first.needs_attention
+        and [f.classification for f in again.organizations[0][1].findings] == ["unbeaten_cleared"],
+    )
+    # The holder changed under the claim: FTF-0808 refuses (cleanup_owner_mismatch) and alerts.
+    claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+    port = LocalPort({a: ["someone-else", "active"]})
+    result, w, *_ = local([org], claims=claims, port=port)
+    check(
+        "M9",
+        "a claimed lease whose holder no longer matches is refused, alerted, never released",
+        [f.code for f in result.organizations[0][1].findings] == ["cleanup_owner_mismatch"]
+        and "orphan_termination_refused" in result.organizations[0][1].alerts
+        and port.holders[a][1] == "active",
+    )
+    result, w, *_ = local([])
+    check(
+        "M10",
+        "no organization configured: BLOCKED with one organizations_not_configured alert",
+        result.to_dict()["status"] == "BLOCKED"
+        and result.alerts == ("organizations_not_configured",)
+        and w.alerts.raised[0].provider == "local_nvidia"
+        and w.alerts.raised[0].organization_id is None,
+    )
+    for kw, code, why in (
+        ({"claims_for": lambda o: None}, "lease_store_unavailable", "no claim store"),
+        ({"port_for": lambda o: None}, "lease_store_unavailable", "no local provider"),
+        ({"store_for": lambda o: None}, "reconciliation_store_unavailable", "no record store"),
+        (
+            {"claims_for": lambda o: 1 / 0},
+            "lease_store_unavailable",
+            "a store that cannot be built",
+        ),
+    ):
+        result, w, *_ = local([org], **kw)
+        r = result.organizations[0][1]
+        check(
+            "M11",
+            f"{why}: the organization's pass is BLOCKED {code} with its alert",
+            (r.status, r.code) == ("BLOCKED", code)
+            and r.alerts == (code,)
+            and w.alerts.raised[0].organization_id == org,
+        )
+    for fail, why in (("unbeaten", "the unbeaten list"), ("claimed", "the claimed list")):
+        claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
+        claims.fail = fail
+        result, *_ = local([org], claims=claims)
+        check(
+            "M12",
+            f"{why} unreadable: BLOCKED lease_store_unavailable",
+            result.organizations[0][1].code == "lease_store_unavailable",
+        )
+    claims = Claims(unbeaten=[a], lost={a: "stale_epoch"}, holders={a: ["holder-a", "active"]})
+    result, *_ = local([org], claims=claims)
+    check(
+        "M13",
+        "a claim refusal that is not a lost race (stale_epoch) blocks the pass, nothing terminated",
+        result.organizations[0][1].code == "lease_store_unavailable",
+    )
+    for value, why in (
+        ("x", "not a list"),
+        ([str(uuid.uuid4())] * (sw.MAX_ACTIVE_LEASES + 1), "oversized"),
+    ):
+        claims = Claims()
+        claims.unbeaten = lambda provider, value=value: value
+        result, *_ = local([org], claims=claims)
+        check(
+            "M14",
+            f"an unbeaten list {why}: BLOCKED",
+            result.organizations[0][1].status == "BLOCKED",
+        )
+    claims = Claims()
+    claims.claimed_unbeaten = lambda provider: [types.SimpleNamespace(lease_id=5, holder_ref="h")]
+    result, *_ = local([org], claims=claims)
+    check("M15", "a malformed claimed row: BLOCKED", result.organizations[0][1].status == "BLOCKED")
+    claims = Claims()
+    claims.claimed_unbeaten = lambda provider: "x"
+    result, *_ = local([org], claims=claims)
+    check(
+        "M15b",
+        "a claimed list that is not a list: BLOCKED",
+        result.organizations[0][1].status == "BLOCKED",
+    )
+    org_b = t4.OTHER_ORG
+    seen = []
+    result, *_ = local([org, org_b], claims_for=lambda o: seen.append(o) or Claims())
+    check(
+        "M16",
+        "each configured organization gets its own pass and its own stores, in order",
+        seen == [org, org_b]
+        and [o for o, _r in result.organizations] == [org, org_b]
+        and set(result.to_dict())
+        == {"status", "provider", "organizations", "alerts", "alerts_undelivered"}
+        and result.to_dict()["organizations"][1]["organization_id"] == org_b,
+    )
+    result, *_ = local([], alerts=Alerts(fail=True))
+    check("M17", "an undeliverable alert is counted", result.alerts_undelivered == 1)
+
+    # The live caller.
+    saved = {n: getattr(worker, n) for n in (*CLI_SAVED, "UNBEATEN_CLAIMS", "LEASE_STORE")}
+    try:
+        holders = {a: ["holder-a", "active"]}
+        claims = Claims(unbeaten=[a], holders=holders)
+        stores = []
+
+        class LeaseStoreDouble:
+            def __init__(self, org):
+                stores.append(org)
+
+        worker.UNBEATEN_CLAIMS = lambda environ, o: claims
+        worker.LEASE_STORE = lambda environ, o: LeaseStoreDouble(o)
+        record = MemStore()
+        worker.RECONCILIATION_STORE = lambda environ, o, scope: stores.append(scope) or record
+        worker.VERIFIED_SLEEP = _no_sleep
+        sleeps = []
+
+        async def nap(seconds):
+            sleeps.append(seconds)
+
+        worker.SWEEP_SLEEP = nap
+        real_adapt = vt.adapt_local_nvidia_provider
+        vt.adapt_local_nvidia_provider = lambda provider: LocalPort(holders)
+        try:
+
+            def run(*argv, env=None):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = worker.main(["device-lease", "sweep", *argv], env=env or {})
+                lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+                events = [json.loads(x) for x in err.getvalue().splitlines() if x.startswith("{")]
+                return rc, lines, events
+
+            rc, lines, events = run("--organization-id", org, "--passes", "2", "--every", "10")
+            check(
+                "M18",
+                "CLI: two passes; the never-beaten lease cleared on the first; exit 0; the record "
+                "store bound to the local scope; one summary line",
+                rc == 0
+                and len(lines) == 3
+                and [f["classification"] for f in lines[0]["organizations"][0]["findings"]]
+                == ["unbeaten_cleared"]
+                and sleeps == [10.0]
+                and sw.LOCAL_SCOPE in stores
+                and lines[2]["status"] == "SWEEP_RUN"
+                and lines[2]["passes"] == 2,
+            )
+            rc, lines, events = run(env={worker.SWEEP_ORGANIZATIONS_ENV: f" {org} , "})
+            check(
+                "M19",
+                "SOVRA_SWEEP_ORGANIZATIONS configures the organizations",
+                rc == 0 and lines[0]["organizations"][0]["organization_id"] == org,
+            )
+            rc, lines, events = run()
+            check(
+                "M20",
+                "no organization configured: exit 3, BLOCKED, one organizations_not_configured alert",
+                rc == 3
+                and lines[0]["status"] == "BLOCKED"
+                and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
+                == ["organizations_not_configured"],
+            )
+            for argv, why in (
+                (
+                    ("--organization-id", org.upper().replace("1", "A")),
+                    "a non-canonical organization",
+                ),
+                (("--organization-id", org, "--organization-id", org), "an organization twice"),
+                (("--organization-id", org, "--every", "9.9"), "a cadence under 10 s"),
+                (("--organization-id", org, "--passes", "0"), "zero passes"),
+                (("--organization-id", org, "--max-attempts", "4"), "raising the attempts"),
+            ):
+                rc, lines, _ = run(*argv)
+                check("M21", f"{why} is a usage error (exit 2)", rc == 2 and not lines)
+            out = Path(tempfile.mkdtemp()) / "local.json"
+            rc, lines, _ = run("--organization-id", org, "--evidence-out", str(out))
+            check(
+                "M22", "--evidence-out holds the summary", json.loads(out.read_text()) == lines[-1]
+            )
+        finally:
+            vt.adapt_local_nvidia_provider = real_adapt
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+
 def main() -> None:
     for section in (
         section_a,
@@ -2389,6 +2802,7 @@ def main() -> None:
         section_j,
         section_k,
         section_l,
+        section_m,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
