@@ -510,6 +510,109 @@ def test_interrupt_restores_tree(repo: Path) -> None:
     _interrupt(repo, signal.SIGTERM)
 
 
+INDIRECT_STRONG = f"{PY} tests/test_indirect_strong.py"
+_DIRECT_IMPORT = "from guard import AccessError, Result, _validate_name, check_access, normalize\n"
+_INDIRECT_IMPORT = (
+    "import importlib\n"
+    '_m = importlib.import_module("gu" + "ard")\n'
+    "AccessError, Result, _validate_name = _m.AccessError, _m.Result, _m._validate_name\n"
+    "check_access, normalize = _m.check_access, _m.normalize\n"
+)
+
+
+def _write_indirect_strong(repo: Path) -> Path:
+    """The strong test, loading the module without ever naming it."""
+    check(CID, "fixture: the direct import is in the strong test", _DIRECT_IMPORT in STRONG_TEST)
+    path = repo / "tests" / "test_indirect_strong.py"
+    path.write_text(STRONG_TEST.replace(_DIRECT_IMPORT, _INDIRECT_IMPORT), encoding="utf-8")
+    return path
+
+
+def test_a_mutant_runs_against_the_tests_that_reference_its_module(repo: Path) -> None:
+    # A pull request touching many modules must not run every suite against every mutant, and a
+    # suite that never references a module is not evidence for it. Narrowing may only ADD
+    # survivors: here the indirect strong test kills everything but never names guard.py, while
+    # the weak test imports it by name.
+    indirect = _write_indirect_strong(repo)
+    try:
+        code, out, data = run_gate(repo, *FILES, "--test", INDIRECT_STRONG, "--test", WEAK)
+        survivors = [m for m in data.get("mutants", []) if m["status"] == "SURVIVED"]
+        check(
+            CID,
+            f"selection: only the referencing test judges the mutant, so survivors remain (got "
+            f"{code}, {len(survivors)} survivor(s))",
+            code == 1 and bool(survivors) and "tests      1/2 for apps/api/guard.py" in out,
+        )
+        check(
+            CID,
+            "selection: no mutant is credited to the test that does not reference the module",
+            all(m.get("killed_by") != INDIRECT_STRONG for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", INDIRECT_STRONG, "--test", WEAK, "--all-tests-per-mutant"
+        )
+        statuses = {m["status"] for m in data.get("mutants", [])}
+        check(
+            CID,
+            f"--all-tests-per-mutant runs every test again: all KILLED (got {code}, {statuses})",
+            code == 0 and statuses == {"KILLED"},
+        )
+        check(
+            CID, "selection runs leave guard.py byte-identical", guard_bytes(repo) == GUARD.encode()
+        )
+    finally:
+        indirect.unlink()
+
+    ref = mg.references_module
+    api = "apps/api/app/datasets/source_s3.py"
+    cases = [
+        ("repository path", 'P = ROOT / "apps/api/app/datasets/source_s3.py"', api, True),
+        ("dotted path", "import apps.api.app.datasets.source_s3 as s", api, True),
+        ("API import path", "from app.datasets.source_s3 import X", api, True),
+        ("from-package import", "from app.datasets import a, source_s3", api, True),
+        (
+            "parenthesised import",
+            "from app.datasets import (\n    a,\n    source_s3,\n)",
+            api,
+            True,
+        ),
+        ("bare name at the API root", "from guard import X", "apps/api/guard.py", True),
+        (
+            "package path for __init__",
+            "import packages.security",
+            "packages/security/__init__.py",
+            True,
+        ),
+        ("a longer module name", "import app.datasets.source_s3x", api, False),
+        ("another module of the package", "from app.datasets import a", api, False),
+    ]
+    for label, text, rel, expected in cases:
+        check(CID, f"reference rule: {label} -> {expected}", ref(text, rel) is expected)
+    check(
+        CID,
+        "test file read from a command",
+        mg.test_file_of("uv run python3 tests/tasks/t.py -x") == "tests/tasks/t.py",
+    )
+    check(CID, "a command naming no test file has none", mg.test_file_of("make check") is None)
+    texts: dict[str, str | None] = {
+        "slow": "import pkg.mod",
+        "fast": "import pkg.mod",
+        "other": "import pkg.x",
+        "raw": None,
+    }
+    secs = {"slow": 9.0, "fast": 1.0, "other": 0.5, "raw": 3.0}
+    check(
+        CID,
+        "referencing tests run fastest first; a command with no test file always runs",
+        mg.tests_for("pkg/mod.py", list(texts), texts, secs) == ["fast", "raw", "slow"],
+    )
+    check(
+        CID,
+        "no test references the module: every command runs",
+        mg.tests_for("pkg/none.py", ["slow", "other"], texts, secs) == ["other", "slow"],
+    )
+
+
 def _broken_gate(base: Path, old: str, new: str) -> Path:
     """A copy of the real gate with one fault injected (Law 1 on the gate)."""
     scripts = base / "scripts"
@@ -541,6 +644,24 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
     )
     _git(repo, "checkout", "--", "apps/api/guard.py")
     check(CID, "fixture repaired after fault injection", guard_bytes(repo) == GUARD.encode())
+    # A gate that credits a mutant to a test which does not reference its module.
+    indirect = _write_indirect_strong(repo)
+    try:
+        any_test = _broken_gate(
+            base / "fi3",
+            'if texts.get(cmd) is None or references_module(texts[cmd] or "", rel)',
+            "if True",
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", INDIRECT_STRONG, "--test", WEAK, gate=any_test
+        )
+        check(
+            CID,
+            "fault injection: a gate that ignores references is caught (it reports no survivor)",
+            code == 0 and not [m for m in data.get("mutants", []) if m["status"] == "SURVIVED"],
+        )
+    finally:
+        indirect.unlink()
 
 
 def test_mutation_roots_cover_every_production_python_tree() -> None:
@@ -576,6 +697,7 @@ def main() -> None:
         test_refusals_and_usage_errors(repo)
         test_timeout_counts_as_killed_and_restores(repo)
         test_interrupt_restores_tree(repo)
+        test_a_mutant_runs_against_the_tests_that_reference_its_module(repo)
         test_fault_injection_this_test_rejects_a_broken_gate(repo, base)
 
     if FAILURES:
