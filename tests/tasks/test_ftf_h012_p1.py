@@ -78,6 +78,10 @@ MIB = 1024**2
 PART = 5 * MIB
 
 
+class WorkerDied(BaseException):
+    """A process death in a test: not an `Exception`, so nothing in the runner catches it."""
+
+
 def check(criterion: str, description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [FTF-H012-P1 {criterion}] {description}")
@@ -2854,7 +2858,7 @@ def part_v() -> None:
 
         def crashing(*args: Any, **kwargs: Any) -> None:
             state["n"] += 1
-            raise RuntimeError("worker died")
+            raise WorkerDied("worker died")
 
         store.commit_progress = crashing
         try:
@@ -2863,8 +2867,8 @@ def part_v() -> None:
             store.commit_progress = saved_commit
         check(
             "V-CRASH",
-            "a crash after uploading part 2 propagates (the lease is left to expire)",
-            crashed == "RuntimeError: worker died" and state["n"] == 1,
+            "a process death after uploading part 2 propagates (the lease is left to expire)",
+            crashed == "WorkerDied: worker died" and state["n"] == 1,
         )
         check(
             "V-CRASH",
@@ -2934,17 +2938,37 @@ def part_v() -> None:
         cid4 = w.connect()
         fourth, _ = w.start(cid4, "key-done", name="done")
         saved_complete = store.complete_ingestion
-        store.complete_ingestion = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db gone"))
+        store.complete_ingestion = lambda *a, **k: (_ for _ in ()).throw(WorkerDied("db gone"))
         try:
             check(
                 "V-DONE",
-                "a crash after the upload completed propagates",
-                code_of(lambda: w.run(cid4, fourth["id"])) == "RuntimeError: db gone",
+                "a process death after the upload completed propagates",
+                code_of(lambda: w.run(cid4, fourth["id"])) == "WorkerDied: db gone",
             )
         finally:
             store.complete_ingestion = saved_complete
         w.clock[0] = NOW + timedelta(minutes=30)
         done = w.run(cid4, fourth["id"])
+        # An ordinary unexpected exception mid-step is recorded, never left leased without a code.
+        cid5 = w.connect()
+        fifth, _ = w.start(cid5, "key-internal", name="internal")
+        saved_commit = store.commit_progress
+        store.commit_progress = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+        try:
+            hurt = w.run(cid5, fifth["id"])
+        finally:
+            store.commit_progress = saved_commit
+        check(
+            "V-INTERNAL",
+            f"an unexpected exception is blocked / internal_error with the lease released ({hurt['status']}, {hurt['last_error']})",
+            (hurt["status"], hurt["last_error"]) == ("blocked", "internal_error")
+            and next(r for r in w.rows() if str(r.id) == fifth["id"]).lease_token is None,
+        )
+        check(
+            "V-INTERNAL",
+            "and the next step resumes to completion",
+            w.run_to_end(cid5, fifth["id"])[-1]["status"] == "completed",
+        )
         check(
             "V-DONE",
             "the next step finds the completed upload (404) and finishes from the stored object",

@@ -188,7 +188,16 @@ def part_g() -> None:
         "SECRET" not in repr(g) and "Bearer" not in repr(g),
     )
     check("G-PORT", "a default https port", grant(endpoint="https://api.example/v1").port == 443)
-    check("G-PORT", "a default http port", grant(endpoint="http://api.example/v1").port == 80)
+    for endpoint in (
+        "http://api.example/v1",
+        "http://10.1.2.3:8080/v1/items",
+        "HTTP://api.example/v1",
+    ):
+        check(
+            "G-TLS",
+            f"a plain http endpoint ({endpoint}) is never accepted (control-plane TLS ruling)",
+            code_of(lambda endpoint=endpoint: grant(endpoint=endpoint)) == "source_config_invalid",
+        )
     bad: dict[str, Any] = {
         "not a mapping": ["x"],
         "a missing key": {k: v for k, v in CONFIG.items() if k != "fields"},
@@ -285,9 +294,9 @@ def part_g() -> None:
         "a single field": ("agent_traces", {"fields": ["id"]}),
         "a 512-char param value": ("agent_traces", {"params": {"from": "a" * 512}}),
         "a 4096-char credential": ("agent_traces", {}),
-        "an http endpoint with a path": (
+        "an https endpoint on a private address with a path": (
             "agent_traces",
-            {"endpoint": "http://10.1.2.3:8080/v1/items"},
+            {"endpoint": "https://10.1.2.3:8443/v1/items"},
         ),
     }.items():
         credential = json.dumps({"value": "a" * 4096}) if "4096" in label else CREDENTIAL
@@ -421,7 +430,15 @@ def part_s() -> None:
         "two retries, three requests at most",
         rest.RATE_LIMIT_RETRIES == 2 and rest.MAX_RETRY_SECONDS == 5.0,
     )
+    import ssl as _ssl
+
+    unverified = h1.OutboundGuardError("certificate")
+    unverified.__cause__ = _ssl.SSLCertVerificationError("certificate verify failed")
+    other_ssl = h1.OutboundGuardError("tls")
+    other_ssl.__cause__ = _ssl.SSLError("handshake")
     for exc, want in {
+        unverified: "source_tls_unverified",
+        other_ssl: "source_unavailable~",
         h1.OutboundGuardError("x"): "source_unavailable~",
         h1.OutboundPolicyError("x"): "source_refused_by_policy",
         OSError("x"): "source_unavailable~",

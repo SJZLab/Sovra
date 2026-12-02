@@ -41,10 +41,12 @@ import http.client
 import importlib.util
 import ipaddress
 import json
+import os
 import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,6 +100,7 @@ p1 = _load("test_ftf_0501_p1_dataset_uploads.py")
 s3lab = _load("test_ftf_0501_direct_upload_s3.py")
 bao = _load("test_ftf_0500_dataset_source_connection.py")
 h1 = _load("test_ftf_h012_p1_s3_ingestion.py")
+tls = _load("h012_tls_fixture.py")
 
 
 def check(description: str, condition: bool) -> None:
@@ -120,7 +123,7 @@ class Api:
     """The controlled API: `/v1/<collection>` pages through `after`/`limit`, declares
     `X-Snapshot-Id`, requires `Authorization: Bearer <token>`."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, context: Any = None) -> None:
         self.token = token
         self.collections: dict[str, list[dict[str, Any]]] = {}
         self.version = "snap-1"
@@ -188,6 +191,9 @@ class Api:
                 self.wfile.write(body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if context is not None:
+            # https: the Control-plane TLS ruling admits only verified https REST sources.
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -249,7 +255,15 @@ def _run(migration_url: str, app_password: str) -> None:
     storage = dos.UploadStorageSettings(endpoint, credentials, factory_bucket)
     secret_config = OpenBaoConfig(address=BAO_ADDRESS, token=BAO_TOKEN)
     token = secrets.token_urlsafe(24)
-    api = Api(token)
+    # A throwaway CA the process trusts (FTF-H006 verifies with the default context, which reads
+    # SSL_CERT_FILE), a server certificate for 127.0.0.1 it signed, and a rogue self-signed one.
+    certs = tls.make_ca(Path(tempfile.mkdtemp(prefix="h012p3-tls-")))
+    os.environ["SSL_CERT_FILE"] = str(certs["ca"])
+    api = Api(token, tls.server_context(certs["cert"], certs["key"]))
+    rogue = Api(token, tls.server_context(certs["rogue_cert"], certs["rogue_key"]))
+    rogue.collections["traces"] = [trace(i) for i in range(1, 5)]
+    plain = Api(token)
+    plain.collections["traces"] = [trace(i) for i in range(1, 5)]
     traces = [trace(i) for i in range(1, 20001)]
     api.collections["traces"] = traces
     api.collections["conversations"] = traces[:2500]
@@ -362,7 +376,7 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def grant(collection: str = "traces", **changes: Any) -> dict[str, Any]:
             config: dict[str, Any] = {
-                "endpoint": f"http://127.0.0.1:{api.port}/v1/{collection}",
+                "endpoint": f"https://127.0.0.1:{api.port}/v1/{collection}",
                 "params": {"from": "2026-11-01", "to": "2026-11-30"},
                 "records_field": "items",
                 "cursor_field": "next",
@@ -465,6 +479,8 @@ def _run(migration_url: str, app_password: str) -> None:
             and created["source_type"] == "agent_traces"
             and created["snapshot_object_count"] == 500,
         )
+        if status != 201:
+            return  # reported above; nothing later can run without the ingestion
         steps = run_to_end(conn1, created["id"])
         final = steps[-1][1]
         check(
@@ -592,7 +608,7 @@ def _run(migration_url: str, app_password: str) -> None:
             ),
             (
                 "an endpoint with a query",
-                connect(grant(endpoint=f"http://127.0.0.1:{api.port}/v1/traces?admin=1")),
+                connect(grant(endpoint=f"https://127.0.0.1:{api.port}/v1/traces?admin=1")),
                 422,
                 "source_config_invalid",
                 [],
@@ -600,9 +616,25 @@ def _run(migration_url: str, app_password: str) -> None:
             ),
             (
                 "a closed port",
-                connect(grant(endpoint="http://127.0.0.1:1/v1/traces")),
+                connect(grant(endpoint="https://127.0.0.1:1/v1/traces")),
                 503,
                 "source_unavailable",
+                [],
+                {},
+            ),
+            (
+                "a plain http endpoint (never accepted)",
+                connect(grant(endpoint=f"http://127.0.0.1:{plain.port}/v1/traces")),
+                422,
+                "source_config_invalid",
+                [],
+                {},
+            ),
+            (
+                "a certificate the trust store does not verify",
+                connect(grant(endpoint=f"https://127.0.0.1:{rogue.port}/v1/traces")),
+                422,
+                "source_tls_unverified",
                 [],
                 {},
             ),
@@ -646,7 +678,7 @@ def _run(migration_url: str, app_password: str) -> None:
         boundary_doc["surfaces"]["source"] = [
             {
                 "name": "traces-api",
-                "scheme": "http",
+                "scheme": "https",
                 "host": "127.0.0.1",
                 "port": api.port,
                 "network": "127.0.0.1/32",

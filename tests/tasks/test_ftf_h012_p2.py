@@ -133,7 +133,11 @@ class FakeCursor:
         params = list(params or ())
         self.db.statements.append((text, params))
         self.db.tick(text)
-        if text == "SHOW server_encoding":
+        if text == "SHOW transaction_read_only":
+            self.result = [(self.db.read_only_state,)]
+        elif "has_table_privilege" in text:
+            self.result = [(self.db.can_write,)] if params == ["app", "tickets"] else []
+        elif text == "SHOW server_encoding":
             self.result = [(self.db.encoding,)]
         elif "information_schema.columns" in text:
             self.result = list(self.db.columns.items()) if params == ["app", "tickets"] else []
@@ -174,8 +178,8 @@ class FakeCursor:
         columns = re.findall(r't\."(\w+)"', names)
         return jsonb_text({c: row[c] for c in columns})
 
-    def fetchone(self) -> tuple[Any, ...]:
-        return self.result[0]
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self.result[0] if self.result else None
 
     def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self.result)
@@ -210,6 +214,8 @@ class FakeConn:
 class FakePG:
     def __init__(self, rows: int = 25) -> None:
         self.encoding = "UTF8"
+        self.read_only_state = "on"
+        self.can_write = False
         self.columns = {"id": "bigint", "subject": "text", "team": "text", "body": "text"}
         self.key = "id"
         self.rows = [
@@ -357,6 +363,8 @@ def part_g() -> None:
             "filters": [{"column": "team", "op": " eq", "value": "a"}],
         },
         "sslmode prefer": {**CONFIG, "sslmode": "prefer"},
+        "sslmode disable (never plaintext)": {**CONFIG, "sslmode": "disable"},
+        "sslmode verify-ca (no declared CA reference)": {**CONFIG, "sslmode": "verify-ca"},
         "sslmode upper": {**CONFIG, "sslmode": "REQUIRE"},
     }
     for label, config in bad_configs.items():
@@ -405,7 +413,6 @@ def part_g() -> None:
             "filters": [{"column": "team", "op": "eq", "value": "a" * 1024}]
         },
         "sslmode require": {"sslmode": "require"},
-        "sslmode disable": {"sslmode": "disable"},
         "a 63-char table": {"table": "t" * 63},
         "a key outside the columns": {"key_column": "rowid"},
     }.items():
@@ -689,7 +696,7 @@ def part_c() -> None:
         and all(t == (True, psycopg.IsolationLevel.REPEATABLE_READ) for t in db.transactions),
     )
     check("C-CLOSE", "the capture connection is closed", db.conns[-1].closed)
-    for mode in ("require", "disable"):
+    for mode in ("require",):
         db = FakePG()
         pg.snapshot_postgres_source(grant(sslmode=mode), "10.20.0.5", connect=db.connect)
         check(
@@ -753,6 +760,8 @@ def part_c() -> None:
         "Connection refused": "source_unavailable~",
         "FATAL:  sorry, too many clients already": "source_unavailable~",
         "timeout expired": "source_unavailable~",
+        "SSL error: certificate verify failed": "source_tls_unverified",
+        'server certificate for "db" does not match host name "crm"': "source_tls_unverified",
     }.items():
         db = FakePG()
         db.connect_error = psycopg.OperationalError(f"connection failed: {message}")
@@ -767,6 +776,87 @@ def part_c() -> None:
         "a connect failure with a SQLSTATE uses its class even if the text matches",
         code_of(lambda: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect))
         == "source_unavailable~",
+    )
+
+
+def part_r() -> None:
+    """The control-plane TLS ruling and the read-only defences."""
+    public = "93.184.216.34"
+    for mode, host, nets, want in (
+        ("verify-full", public, (), None),
+        ("require", public, (), "source_config_invalid"),
+        ("require", "10.20.0.5", NETS, None),
+        ("verify-full", "10.20.0.5", NETS, None),
+    ):
+        got = code_of(
+            lambda mode=mode, host=host, nets=nets: pg.resolve_source_address(
+                grant(sslmode=mode, host=host), nets, None
+            )
+        )
+        check(
+            "R-TLS",
+            f"sslmode {mode} to {host} with allowlist {nets}: {want} (got {got})",
+            got == want,
+        )
+    inside = boundary_with(
+        [
+            {
+                "name": "crm",
+                "scheme": "tcp",
+                "host": "10.20.0.5",
+                "port": 5432,
+                "network": "10.20.0.5/32",
+            }
+        ]
+    )
+    check(
+        "R-TLS",
+        "require to a declared boundary endpoint is inside a declared private network",
+        code_of(lambda: pg.resolve_source_address(grant(sslmode="require"), (), inside)) is None,
+    )
+    check(
+        "R-TLS",
+        "verify-full and require are the only accepted modes; verify-full flags verification",
+        pg._SSLMODES == frozenset({"verify-full", "require"})
+        and grant().verify_server is True
+        and grant(sslmode="require").verify_server is False,
+    )
+    for state in ("off", "", "ON"):
+        db = FakePG()
+        db.read_only_state = state
+        got = code_of(
+            lambda db=db: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect)
+        )
+        check(
+            "R-READONLY",
+            f"transaction_read_only {state!r} after connecting is source_not_read_only (got {got})",
+            got == "source_not_read_only" and db.conns[-1].closed,
+        )
+    db = FakePG()
+    pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect)
+    check(
+        "R-READONLY",
+        "the read-only state is read right after connecting, before anything else",
+        db.statements[0][0] == "SHOW transaction_read_only",
+    )
+    db = FakePG()
+    db.can_write = True
+    check(
+        "R-WRITE",
+        "a role that can write to the granted relation is source_role_can_write",
+        code_of(lambda: pg.snapshot_postgres_source(grant(), "10.20.0.5", connect=db.connect))
+        == "source_role_can_write"
+        and db.conns[-1].closed,
+    )
+    check(
+        "R-WRITE",
+        "the privilege check names the granted schema and table as parameters",
+        any(
+            "has_table_privilege" in t
+            and "has_any_column_privilege" in t
+            and ps == ["app", "tickets"]
+            for t, ps in db.statements
+        ),
     )
 
 
@@ -1374,6 +1464,7 @@ def main() -> None:
     part_a()
     part_q()
     part_c()
+    part_r()
     part_p()
     part_e()
     part_v()

@@ -94,7 +94,10 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _DATABASE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
 _USERNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,62}")
-_SSLMODES = frozenset({"verify-full", "require", "disable"})
+# Control-plane TLS ruling (2026-12-02): never plaintext; `verify-full` (the server is verified
+# against the system trust store) anywhere, `require` (encrypted, not verified) only for an address
+# inside a declared private network.
+_SSLMODES = frozenset({"verify-full", "require"})
 _OPERATORS = {"eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
 # The key types this module pages by, and how a key value is kept in the watermark.
 _KEY_TYPES = {
@@ -122,6 +125,8 @@ _TLS = {"verify-full": {"sslrootcert": "system"}}
 # every server whatever its default collation).
 _WATERMARK_TYPES: dict[str, type] = {"int": int, "text": str, "uuid": str}
 _ORDER_SUFFIX = {"int": "", "text": ' COLLATE "C"', "uuid": ""}
+# A server certificate libpq could not verify (client-side text, so not localized by the server).
+_TLS_REFUSED = re.compile("certificate verify failed|does not match host name")
 _BAD_FILTER = frozenset({"22P02", "42883", "42804", "22003", "22007", "22008"})
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -148,6 +153,7 @@ class PostgresSourceGrant:
     key_column: str
     filters: tuple[SourceFilter, ...]
     sslmode: str
+    verify_server: bool
     username: str
     password: str
 
@@ -224,6 +230,7 @@ def parse_postgres_source_grant(config: object, credential: object) -> PostgresS
         key_column=key,
         filters=tuple(_filter(item, allowed) for item in filters),
         sslmode=config["sslmode"],
+        verify_server=config["sslmode"] == "verify-full",
         username=username,
         password=password,
     )
@@ -264,6 +271,11 @@ def resolve_source_address(
         raise SourceIngestionError("source_unavailable", transient=True) from None
     if boundary is not None and not all(address in networks[0] for address in addresses):
         raise SourceIngestionError("source_outside_boundary")
+    if not grant.verify_server and not all(
+        any(address in network for network in networks) for address in addresses
+    ):
+        # An unverified (`require`) connection only to a declared private network.
+        raise SourceIngestionError("source_config_invalid")
     return str(addresses[0])
 
 
@@ -311,11 +323,24 @@ def connect_source(
         )
     except psycopg.Error as exc:
         message = str(exc)
+        if exc.sqlstate is None and _TLS_REFUSED.search(message) is not None:
+            raise SourceIngestionError("source_tls_unverified") from None
         if exc.sqlstate is None and _LOGIN_REFUSED.search(message) is not None:
             raise SourceIngestionError("source_access_denied") from None
         raise _verdict(exc) from None
     conn.read_only = True
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    try:
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute("SHOW transaction_read_only")
+            state = cur.fetchone()
+    except psycopg.Error as exc:
+        conn.close()
+        raise _verdict(exc) from None
+    if state is None or state[0] != "on":
+        # Defence in depth: the session must really be read-only before anything is read.
+        conn.close()
+        raise SourceIngestionError("source_not_read_only")
     return conn
 
 
@@ -423,6 +448,17 @@ def snapshot_postgres_source(
     conn = connect_source(grant, address, timeout_ms=CAPTURE_TIMEOUT_MS, connect=connect)
     try:
         with conn.transaction(), conn.cursor() as cur:
+            # A role that could write to the granted relation is not a read-only grant.
+            cur.execute(
+                "SELECT has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE') "
+                "OR has_any_column_privilege(c.oid, 'INSERT, UPDATE') "
+                "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                "ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname = %s",
+                (grant.schema, grant.table),
+            )
+            writable = cur.fetchone()
+            if writable is not None and writable[0]:
+                raise SourceIngestionError("source_role_can_write")
             cur.execute("SHOW server_encoding")
             if cur.fetchone()[0] != "UTF8":
                 raise SourceIngestionError("source_encoding_unsupported")

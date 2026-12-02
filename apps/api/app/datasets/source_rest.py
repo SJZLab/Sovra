@@ -43,6 +43,7 @@ import hmac
 import ipaddress
 import json
 import re
+import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -104,7 +105,9 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}")
 # A record, records or cursor field is one top-level JSON key: no dots, so it never reads as a path.
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{0,63}")
 _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,63}")
-_PORTS = {"http": 80, "https": 443}
+# Control-plane TLS ruling (2026-12-02): https with the server verified (the system trust store,
+# FTF-H006's default context); plain http never.
+_PORTS = {"https": 443}
 # Hop-by-hop, transport or request headers a grant may not set or read as its version (`accept`
 # is the connector's own; a `proxy-*` header would address an intermediary, not the source).
 _RESERVED_HEADERS = frozenset(
@@ -339,9 +342,13 @@ def _fetch_page(
     for attempt in range(RATE_LIMIT_RETRIES + 1):
         try:
             stream = transport.open(url, headers)
+        except OutboundGuardError as exc:
+            if isinstance(exc.__cause__, ssl.SSLCertVerificationError):
+                # A certificate the trust store does not verify: a verdict, never retried.
+                raise SourceIngestionError("source_tls_unverified") from None
+            raise _refusal(exc) from None
         except (
             OutboundPolicyError,
-            OutboundGuardError,
             PrivacyBoundaryError,
             SecurityProfileEnforcementError,
             OSError,

@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -123,6 +124,7 @@ __all__ = [
 ]
 
 PRIVATE_NETWORKS_ENV = "SOVRA_DATASET_SOURCE_PRIVATE_NETWORKS"
+_log = logging.getLogger(__name__)
 MAX_PARTS_PER_STEP = 16
 _INITIAL_POSITION: dict[str, object] = {"s3": [0, 0], "database": None, "rest": None}
 _HASH_CHUNK = 1024**2
@@ -741,6 +743,10 @@ def run_ingestion_step(
         code, transient = "source_revoked", False
     except DatasetVersionConflictError:
         code, transient = "dataset_version_conflict", True
+    except Exception as exc:  # noqa: BLE001 -- a row is never left leased without a code (Law 17)
+        # Only the exception's type is logged: its text may carry source content.
+        _log.error("dataset source ingestion step failed: %s", type(exc).__name__)
+        code, transient = "internal_error", True
     if not transient:
         try:
             abort_upload(runtime.storage.client(), runtime.storage, _target(plan, 1, "0" * 64))
