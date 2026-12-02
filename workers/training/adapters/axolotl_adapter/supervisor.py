@@ -31,7 +31,8 @@ complete, loadable artifact. In order:
      directories under `<job>/run/`, a short private `TMPDIR` (removed after the run), the
      offline and telemetry-off flags (`HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE`,
      `TRANSFORMERS_OFFLINE`, `AXOLOTL_DO_NOT_TRACK`, `DO_NOT_TRACK`, ...),
-     and `CUDA_VISIBLE_DEVICES` (empty for the CPU device); an empty working directory
+     and `CUDA_VISIBLE_DEVICES` (exactly the FTF-0705-qualified GPU indices; empty for the CPU
+     device); an empty working directory
      `<job>/run/cwd`; a new session (its own process group); stdin closed; output to
      `<job>/run/axolotl.log`; resource limits in the child (no core files, bounded open files);
   4. supervision: the wall-clock limit from the job's budget (`max_wall_clock_seconds`); on expiry
@@ -57,7 +58,9 @@ heartbeat and fencing epoch (FTF-0802) and the durable workflow (FTF-0801) are n
 supervisor enforces the job's own wall-clock budget and returns measured wall-clock time; it holds
 no lease and writes no workflow state. The `EngineRunReceipt` is what those owners will record.
 
-The run is local: `device="cuda"` launches with the GPUs the worker validated (FTF-0705) and is
+The run is local: `device="cuda"` launches with exactly the GPUs the worker validated (FTF-0705),
+and only after a probe child in the trainer's own environment observed those GPUs
+(`device_probe.py`; a CPU fallback or another card is `gpu_unavailable`, blocked); it is
 BLOCKED_EXTERNAL until a GPU worker exists; `device="cpu"` is the explicit tiny CPU proof profile
 (`workers/training/training_run.py` decides which a job may use).
 """
@@ -104,6 +107,7 @@ __all__ = [
     "AxolotlRunError",
     "EngineRunReceipt",
     "PublishedFiles",
+    "QualifiedGpu",
     "child_environment",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
@@ -115,6 +119,11 @@ STATE_BLOCKED: Final = "blocked"
 ENTRY_MODULE: Final = "axolotl.cli.train"
 LOAD_CHECK: Final = Path(__file__).resolve().with_name("load_check.py")
 LOAD_CHECK_SECONDS: Final = 600
+DEVICE_PROBE: Final = Path(__file__).resolve().with_name("device_probe.py")
+DEVICE_PROBE_SECONDS: Final = 120
+# The observed total memory of a visible GPU may differ from FTF-0705's reading (driver-reserved
+# memory, MiB rounding) by at most this fraction; a different card is far outside it.
+GPU_MEMORY_TOLERANCE: Final = 0.1
 MAX_OPEN_FILES: Final = 4096
 
 AXOLOTL_RUN_ERROR_CODES: Final = (
@@ -129,6 +138,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "config_url_refused",
     "dataset_file_tampered",
     "device_invalid",
+    "gpu_unavailable",
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
@@ -149,8 +159,8 @@ REQUIRED_CHECKPOINT_FILES: Final = (
 REQUIRED_ARTIFACT_FILES: Final = ("adapter_config.json", "adapter_model.safetensors")
 # trainer_state log keys that must be finite numbers wherever they are logged
 _LOGGED_VALUES: Final = frozenset({"loss", "grad_norm", "eval_loss"})
-# device -> CUDA_VISIBLE_DEVICES for the child
-_VISIBLE_DEVICES: Final = MappingProxyType({"cpu": "", "cuda": "0"})
+# device -> whether it runs on the qualified GPUs
+_ON_GPU: Final = MappingProxyType({"cpu": False, "cuda": True})
 _CHECKPOINT = re.compile(r"checkpoint-([1-9][0-9]{0,9})")
 
 
@@ -179,6 +189,15 @@ class PublishedFiles:
 
 
 @dataclass(frozen=True)
+class QualifiedGpu:
+    """One GPU FTF-0705 qualified for the job: its host index, name and total memory."""
+
+    index: int
+    name: str
+    memory_total_bytes: int
+
+
+@dataclass(frozen=True)
 class EngineRunReceipt:
     status: Literal["completed"]
     training_config_sha256: str
@@ -186,6 +205,7 @@ class EngineRunReceipt:
     component_lock_sha256: str
     dependency_tuple: Mapping[str, str]
     device: str
+    gpu_indices: tuple[int, ...]
     exit_code: int
     wall_clock_seconds: float
     global_step: int
@@ -201,7 +221,7 @@ class EngineRunReceipt:
 
 
 def child_environment(
-    run_directory: Path, *, interpreter: str, device: str, temporary: Path
+    run_directory: Path, *, interpreter: str, gpu_indices: Sequence[int], temporary: Path
 ) -> dict[str, str]:
     """The trainer's whole environment, built from nothing (nothing of the worker is inherited).
     `temporary` is a short private directory: the trainer's dataset workers bind AF_UNIX sockets
@@ -221,7 +241,11 @@ def child_environment(
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
         "TOKENIZERS_PARALLELISM": "false",
-        "CUDA_VISIBLE_DEVICES": _VISIBLE_DEVICES[device],
+        # Exactly the qualified GPUs, by host index; none at all for the CPU device. The
+        # indices are nvidia-smi's (PCI bus order): CUDA must number devices the same way, not
+        # by its default fastest-first order.
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "CUDA_VISIBLE_DEVICES": ",".join(str(index) for index in gpu_indices),
         **OFFLINE_ENVIRONMENT,
     }
     return environment
@@ -392,6 +416,59 @@ def _load_back(
     return delta
 
 
+def _gpu_unavailable(reason: str) -> AxolotlRunError:
+    return AxolotlRunError("gpu_unavailable", reason, state=STATE_BLOCKED)
+
+
+def _observe_devices(
+    *,
+    interpreter: str,
+    gpus: Sequence[QualifiedGpu],
+    environment: Mapping[str, str],
+    run_directory: Path,
+) -> None:
+    """Before a GPU launch: a probe child in the trainer's exact environment must see exactly the
+    qualified GPUs (same count, order, names, and total memory within the tolerance). Anything
+    else -- CUDA unavailable (a silent CPU fallback), another card, a missing or extra device, a
+    probe that fails or prints no verdict -- is `gpu_unavailable` (blocked), never a launch."""
+    report = run_directory / "device_probe.log"
+    report.unlink(missing_ok=True)  # never read an earlier probe's verdict as this one's
+    try:
+        code, _seconds = _run_child(
+            [interpreter, "-I", str(DEVICE_PROBE)],
+            environment=environment,
+            cwd=run_directory / "cwd",
+            log_path=report,
+            seconds=DEVICE_PROBE_SECONDS,
+        )
+    except AxolotlRunError:
+        raise _gpu_unavailable("device_probe_timed_out") from None
+    result: Any = None
+    for line in reversed(report.read_text("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                result = json.loads(line)
+            except ValueError:
+                result = None
+            break
+    if code != 0 or type(result) is not dict:
+        raise _gpu_unavailable("device_probe_gave_no_verdict")
+    if result.get("cuda_available") is not True:
+        raise _gpu_unavailable("trainer_environment_has_no_cuda_device")
+    seen = result.get("devices")
+    if type(seen) is not list or len(seen) != len(gpus):
+        raise _gpu_unavailable("trainer_environment_sees_other_gpus")
+    for observed, qualified in zip(seen, gpus, strict=True):
+        memory = observed.get("total_memory") if type(observed) is dict else None
+        if (
+            type(memory) is not int
+            or observed.get("name") != qualified.name
+            or abs(memory - qualified.memory_total_bytes)
+            > qualified.memory_total_bytes * GPU_MEMORY_TOLERANCE
+        ):
+            raise _gpu_unavailable("trainer_environment_sees_other_gpus")
+
+
 def trusted_resume_checkpoint(
     job_directory: Path, checkpoint: Path, training_config_sha256: str
 ) -> Path:
@@ -470,10 +547,16 @@ def supervise_axolotl_run(
     wall_clock_seconds: float,
     interpreter: str = sys.executable,
     lock_path: Path | None = None,
+    gpus: Sequence[QualifiedGpu] = (),
 ) -> EngineRunReceipt:
-    """Runs the pinned Axolotl release on one compiled job; see the module docstring."""
-    if device not in _VISIBLE_DEVICES:
+    """Runs the pinned Axolotl release on one compiled job; see the module docstring. `gpus` are
+    the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`."""
+    if device not in _ON_GPU:
         raise _fail("device_invalid", "device_must_be_cpu_or_cuda")
+    gpus = tuple(gpus)
+    indices = tuple(gpu.index for gpu in gpus)
+    if _ON_GPU[device] != bool(gpus) or len(set(indices)) != len(indices):
+        raise _fail("device_invalid", "cuda_runs_on_its_qualified_gpus_and_cpu_on_none")
     config_text = str(compiled.config_path)
     inputs = job_directory / COMPILE_DIRECTORY
     if (
@@ -509,10 +592,17 @@ def supervise_axolotl_run(
         (run_directory / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix="sovra-axl-"))
     environment = child_environment(
-        run_directory, interpreter=interpreter, device=device, temporary=temporary
+        run_directory, interpreter=interpreter, gpu_indices=indices, temporary=temporary
     )
     argv = [interpreter, "-I", "-m", ENTRY_MODULE, str(compiled.config_path)]
     try:
+        if gpus:
+            _observe_devices(
+                interpreter=interpreter,
+                gpus=gpus,
+                environment=environment,
+                run_directory=run_directory,
+            )
         return _launch_and_publish(
             compiled,
             config,
@@ -523,6 +613,7 @@ def supervise_axolotl_run(
             environment=environment,
             interpreter=interpreter,
             device=device,
+            gpu_indices=indices,
             wall_clock_seconds=wall_clock_seconds,
             lock_sha256=lock_sha256,
         )
@@ -544,6 +635,7 @@ def _launch_and_publish(
     environment: Mapping[str, str],
     interpreter: str,
     device: str,
+    gpu_indices: tuple[int, ...],
     wall_clock_seconds: float,
     lock_sha256: str,
 ) -> EngineRunReceipt:
@@ -605,6 +697,7 @@ def _launch_and_publish(
         component_lock_sha256=lock_sha256,
         dependency_tuple=MappingProxyType(dict(compiled.dependency_tuple)),
         device=device,
+        gpu_indices=gpu_indices,
         exit_code=code,
         wall_clock_seconds=seconds,
         global_step=step,
