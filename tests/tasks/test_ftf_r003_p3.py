@@ -240,7 +240,7 @@ def judge_suite() -> None:
         ),
         (
             "batch column not a list",
-            lambda r: r["batch"].__setitem__("labels", "x"),
+            lambda r: r["batch"].__setitem__("labels", tuple(r["batch"]["labels"])),
             "trainer_batch_malformed",
         ),
         (

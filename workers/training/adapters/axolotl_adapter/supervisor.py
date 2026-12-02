@@ -500,7 +500,7 @@ def _preflight_refused(reason: str) -> AxolotlRunError:
     return _fail("preflight_failed", reason)
 
 
-def _check_batch(batch: object, known: frozenset[str]) -> None:
+def _check_batch(batch: object, known: frozenset[tuple[tuple[int, ...], tuple[int, ...]]]) -> None:
     if type(batch) is not dict:
         raise _preflight_refused("trainer_batch_missing")
     columns: list[list[Any]] = []
@@ -513,7 +513,7 @@ def _check_batch(batch: object, known: frozenset[str]) -> None:
         raise _preflight_refused("trainer_batch_malformed")
     for ids, labels, mask in zip(*columns, strict=True):
         length = sum(mask)
-        row = json.dumps([ids[:length], labels[:length]], separators=(",", ":"))
+        row = (tuple(ids[:length]), tuple(labels[:length]))
         if row not in known or set(labels[length:]) - {IGNORE_INDEX}:
             raise _preflight_refused("trainer_batch_is_not_the_compiled_rows")
 
@@ -522,8 +522,9 @@ def check_preflight_report(
     report: object, compiled_rows: Sequence[str]
 ) -> tuple[float, dict[str, float]]:
     """Judges the preflight child's report (`preflight_step.py`): the trainer's dataset rows are
-    exactly the compiled rows (FTF-0707 tensors, -100 exactly where the assistant mask is 0),
-    every row keeps a supervised token, the first collated batch is made of those rows with no
+    exactly the compiled rows (FTF-0707 tensors, -100 exactly where the assistant mask is 0; the
+    compiler refuses a row without a supervised token, `token_mask_missing`, so an unsupervised
+    trainer row differs from them), the first collated batch is made of those rows with no
     label on padding, the loss is finite, every LoRA weight trains with a finite gradient (every
     `lora_B` one non-zero; `lora_A` is exactly zero on the first step because `lora_B` starts at
     zero) and no base parameter trains or gets a gradient. Returns the loss and the adapter
@@ -536,10 +537,7 @@ def check_preflight_report(
     trainer_rows = sorted(json.dumps(row, separators=(",", ":")) for row in rows)
     if trainer_rows != list(compiled_rows):
         raise _preflight_refused("trainer_rows_differ_from_compiled_rows")
-    for _ids, labels in rows:
-        if not set(labels) - {IGNORE_INDEX}:
-            raise _preflight_refused("trainer_row_has_no_supervised_token")
-    _check_batch(report.get("batch"), frozenset(trainer_rows))
+    _check_batch(report.get("batch"), frozenset((tuple(i), tuple(lab)) for i, lab in rows))
     loss = report.get("loss")
     if type(loss) is not float or not math.isfinite(loss):
         raise _preflight_refused("preflight_loss_not_finite")
