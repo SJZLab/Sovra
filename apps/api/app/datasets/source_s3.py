@@ -17,8 +17,11 @@ the wire, never as a content digest: the extract's SHA-256 is computed from the 
 the Factory (`dataset_source_ingestion_service`).
 
 `s3_extract_chunks` reads only those pinned versions, as bounded HTTP Range windows of at most
-`WINDOW_BYTES`, each sent with `versionId=` and `If-Match: <etag>`, and each answer must name the
-same ETag, the same total size and exactly the requested range: a deleted or replaced version is
+`WINDOW_BYTES`, each sent with `versionId=` (no `If-Match`: SeaweedFS 3.99, the repository's pinned
+S3 stand-in, answers 412 to If-Match on a versioned bucket even for the right ETag), and each answer
+must name the pinned ETag, the pinned version id when it names one, the same total size and exactly
+the requested range. A server that ignored `versionId` and served another version is caught by its
+ETag or version id, a deleted or replaced version is
 `source_changed` (drift is refused, never silently mixed), a body that ends early is
 `source_truncated`, an outage is `source_unavailable` (both transient). Several objects become
 one JSONL extract only when every one of them is JSONL; a newline is inserted between two shards
@@ -171,9 +174,13 @@ def parse_s3_source_grant(config: object, credential: object) -> S3SourceGrant:
     ):
         raise SourceIngestionError("source_config_invalid")
     try:
-        port = parts.port or default_port
+        explicit = parts.port
     except ValueError:
         raise SourceIngestionError("source_config_invalid") from None
+    if explicit == 0:
+        # An explicit `:0` is not "the default port".
+        raise SourceIngestionError("source_config_invalid")
+    port = explicit or default_port
     prefix = _text(config["prefix"])
     # Never the bucket root and never a traversal: `_text` already refused a blank prefix.
     if prefix.startswith("/") or ".." in prefix.split("/"):
@@ -459,7 +466,7 @@ def _window(grant: S3SourceGrant, pin: S3ObjectPin, first: int, last: int) -> tu
         credentials=grant.credentials,
         canonical_uri=f"/{grant.bucket}/{pin.key}",
         query={"versionId": pin.version_id},
-        headers={"range": f"bytes={first}-{last}", "if-match": f'"{pin.etag}"'},
+        headers={"range": f"bytes={first}-{last}"},
     )
     # The signature covers the encoded path; send exactly that path on the wire.
     query = signed.url.split("?", 1)[1]
