@@ -3966,10 +3966,11 @@ def part_r() -> None:
                 "teams/a",
                 "AKIDEXAMPLE",
                 "SECRETEXAMPLE",
-                "9443",
+                "s3.customer.example",
+                ":9443",
                 "tenants/",
                 "openbao://",
-                "up-",
+                '"up-',
             )
         )
     ]
