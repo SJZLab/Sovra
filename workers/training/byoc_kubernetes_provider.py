@@ -871,12 +871,15 @@ def _device_plugin(daemonset: object) -> DevicePlugin | None:
 def _plugin_ready_nodes(plugin: DevicePlugin, pods: object) -> tuple[str, ...]:
     """The nodes where a pod OWNED by this DaemonSet (its uid, as controller) runs the device
     plugin image and is Ready. A look-alike pod, or one that is not Ready, does not count."""
+    uid = plugin.uid
+    if not uid:
+        return ()
     nodes = set()
     for pod in _items(pods):
         metadata, spec, status = (_object(pod, k) for k in ("metadata", "spec", "status"))
         owners = _list_of_objects(metadata, "ownerReferences")
-        owned = plugin.uid != "" and any(
-            (o.get("kind"), o.get("uid"), o.get("controller")) == ("DaemonSet", plugin.uid, True)
+        owned = any(
+            (o.get("kind"), o.get("uid"), o.get("controller")) == ("DaemonSet", uid, True)
             for o in owners
         )
         images = [c.get("image") for c in _list_of_objects(spec, "containers")]

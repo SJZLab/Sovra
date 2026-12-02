@@ -4948,7 +4948,8 @@ def section_s() -> None:
         check(
             "S45",
             f"a JSON answer that is not an object -> cluster_unreachable ({i})",
-            is_blocked(provider(kk).validate_now(), "cluster_unreachable", "validate"),
+            is_blocked(provider(kk).provision_now(request()), "cluster_unreachable", "provision")
+            and not creates(kk),
         )
     # P3a L2 advisory: the memory label has a plausibility ceiling and every device fact its provenance.
     t6 = _load_0806()
