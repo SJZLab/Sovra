@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,call-arg,return-value"
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,call-arg,return-value,type-var,func-returns-value"
 # ruff: noqa: E501
 """FTF-0807 negative-test proof (no network, no cluster, no GPU): actual compute cost.
 
@@ -893,7 +893,6 @@ def part_m_survivors() -> None:
     import argparse
     import contextlib
     import io
-    import json
     import uuid
 
     sys.path.insert(0, str(ROOT / "apps" / "api"))

@@ -356,9 +356,9 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
     accrued = max(lifetime_cost, meter_amount)
     final = invoice is not None and invoice.final
     partial = invoice is not None and not invoice.final
-    if final:
+    if invoice is not None and final:
         base = invoice.amount
-    elif partial:
+    elif invoice is not None and partial:
         base = max(accrued, invoice.amount)
     elif started:
         base = accrued
