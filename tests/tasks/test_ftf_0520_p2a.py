@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -71,8 +71,8 @@ class World:
             self.memberships[(ISSUER, f"u-{role.value}", ORG1)] = role
         self.memberships[(ISSUER, "u-org2-admin", ORG2)] = Role.ORGANIZATION_ADMIN
         # A lookup that ever returned a value outside the six roles must still be refused.
-        self.memberships[(ISSUER, "u-stray", ORG1)] = "superuser"
-        self.memberships[(ISSUER, "u-stray-case", ORG1)] = " VIEWER "
+        self.memberships[(ISSUER, "u-stray", ORG1)] = cast(Role, "superuser")
+        self.memberships[(ISSUER, "u-stray-case", ORG1)] = cast(Role, " VIEWER ")
 
     def resolve(self, request: Any) -> AuthenticatedPrincipal | None:
         subject = request.headers.get("x-test-subject")
