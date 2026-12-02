@@ -15,6 +15,8 @@ PA  binding configured, connection internal:
     UA2 accept with a rationale is recorded
     UA3 a decision changed elsewhere first: the screen's stale submit is 409, the conflict is shown
         and the stored decision is reloaded, nothing overwritten
+    UE1 (phase PE) a workspace_admin exports the approved record from the screen: a new dataset
+        version with one record, listed as completed with a link to its report
     UA4 the role is read from the real my-role route: ml_engineer sees no administration controls;
         a workspace_admin reconciles against the real server (no drift)
 PB  the source connection reclassified confidential (FTF-H011 rule: values masked for ml_engineer):
@@ -145,6 +147,7 @@ def scenarios(live: Any) -> None:
             "FTF_0520_P2_COOKIE_ADMIN": f"{SESSION_COOKIE_NAME}={c.cookies['admin']}",
         }
         run_phase("PA", base, ("UA1", "UA2", "UA3", "UA4"))
+        run_phase("PE", base, ("UE1",))
 
         env.execute(
             "UPDATE dataset_source_connections SET security_classification = 'confidential' WHERE id = :c",
@@ -157,6 +160,26 @@ def scenarios(live: Any) -> None:
         live.bind_argilla()
 
     # ---- independent verification -------------------------------------------------------------
+    exports = env.rows(
+        "SELECT status, target_purpose, target_dataset_name, record_count, dataset_id, created_by "
+        "FROM review_exports WHERE queue_id = (SELECT id FROM review_queues WHERE dataset_id = :d)",
+        d=data.id,
+    )
+    check(
+        f"UE1: exactly one export, completed, 1 record, by the admin session ({exports})",
+        len(exports) == 1
+        and exports[0][0] == "completed"
+        and exports[0][1] == "training"
+        and exports[0][2] == "ui0520p2-reviewed"
+        and exports[0][3] == 1
+        and exports[0][5] == live.subjects["admin"],
+    )
+    if exports:
+        made = env.rows("SELECT name, purpose FROM datasets WHERE id = :i", i=exports[0][4])
+        check(
+            f"UE1: the new dataset version exists with the name and purpose sent ({made})",
+            made == [("ui0520p2-reviewed", "training")],
+        )
     queue_id = env.scalar("SELECT id FROM review_queues WHERE dataset_id = :d", d=data.id)
     check("a queue exists for the dataset, created through the screen", queue_id is not None)
     check(
