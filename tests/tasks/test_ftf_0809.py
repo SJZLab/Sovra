@@ -2613,6 +2613,11 @@ def section_o() -> None:
             (("--bind", f"kind-x={t4.ORG.replace('-', '')}"), "a non-canonical organization id"),
             (("--bind", f"kind-x={t4.ORG},{t4.ORG}"), "an organization bound twice"),
             (("--bind", "kind-x="), "an empty organization list"),
+            (
+                ("--bind", f"kind-x={t4.ORG}, {t4.OTHER_ORG}"),
+                "an organization id padded with a space",
+            ),
+            (("--bind", f"kind-x={t4.ORG} "), "an organization id with a trailing space"),
         ):
             rc, lines, *_ = run_sweep_cli(ClusterK8s(), *flags, bind=None)
             check("O7", f"{why} is a usage error", rc == 2 and not lines)
@@ -2625,6 +2630,31 @@ def section_o() -> None:
             "O8",
             "SOVRA_SWEEP_BINDINGS binds when no --bind is given (here: not the scope's org)",
             rc == 3 and lines[0]["unbound_org_scopes"] == 1 and not lines[0]["scopes"],
+        )
+        for padded in (f" kind-x={t4.ORG};", f"kind-x={t4.ORG} ;"):
+            w = cluster_world()
+            job(w)
+            rc, lines, *_ = run_sweep_cli(w.k, bind=None, env={worker.SWEEP_BINDINGS_ENV: padded})
+            check(
+                "O8c",
+                f"a SOVRA_SWEEP_BINDINGS entry is trimmed on both sides ({padded!r})",
+                rc == 0 and scope_counts(lines[0])["in_use"] == 1,
+            )
+        w = cluster_world()
+        job(w)
+        rc, lines, *_ = run_sweep_cli(
+            w.k,
+            "--bind",
+            f"kind-x={t4.ORG}",
+            "--bind",
+            f"Kind-x={t4.ORG}",
+            contexts=("kind-x", "Kind-x"),
+            bind=None,
+        )
+        check(
+            "O8d",
+            "context names are exact: kind-x and Kind-x are two contexts, each bound once",
+            rc == 0 and lines[0]["blocked_clusters"] == 0,
         )
         w = cluster_world()
         job(w)

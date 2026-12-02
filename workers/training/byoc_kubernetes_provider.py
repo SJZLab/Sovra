@@ -1077,6 +1077,7 @@ _CREDENTIAL_FRAGMENTS: tuple[str, ...] = (
     "failed to refresh token",
     "cannot fetch token",
 )
+_CREDENTIAL_FRAGMENT = re.compile("|".join(re.escape(f) for f in _CREDENTIAL_FRAGMENTS))
 
 
 @dataclass(frozen=True)
@@ -1100,7 +1101,7 @@ def _sweep_read(kubectl: Kubectl, args: Sequence[str]) -> dict:
     if result.returncode != 0:
         lines = (result.stderr or "").splitlines()
         if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines) or any(
-            fragment in line for line in lines for fragment in _CREDENTIAL_FRAGMENTS
+            _CREDENTIAL_FRAGMENT.search(line) for line in lines
         ):
             raise _ClusterForbidden(_first_line(result))
         raise _ClusterUnreadable(_first_line(result))
