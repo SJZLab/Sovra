@@ -391,6 +391,8 @@ _ROWS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
     ("GET", _PP + "/model-versions/{model_version_id}/roles", (), (), ()),
     ("POST", _PP + "/model-versions/{model_version_id}/roles", (), (), ()),
     ("POST", _PP + "/model-versions/{model_version_id}/roles/{role}/revoke", (), (), ()),
+    # FTF-0520-P2a: the caller's own role (all six roles; no membership / foreign = 404).
+    ("GET", _PP + "/my-role", (), (), ()),
     ("GET", _PP + "/dataset-splits", (), ("after",), ()),
     ("GET", _PP + "/dataset-splits/{manifest_id}", (), (), ()),
     (
