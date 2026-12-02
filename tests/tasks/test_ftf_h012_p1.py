@@ -4581,6 +4581,32 @@ def part_x() -> None:
             "only the exact final statuses end a claim ('COMPLETED' is not 'completed')",
             claim(rid)[1] is not None,
         )
+        locks: list[bool] = []
+
+        def recording(session: Session, organization_id: uuid.UUID, statement: Any) -> Any:
+            locks.append(statement._for_update_arg is not None)
+            return passthrough(session, organization_id, statement)
+
+        rid = odd_status("read-only", "capturing")
+        store.execute_tenant_scoped = recording
+        try:
+            with w.scoped(None, w.ctx) as session:
+                store.get_ingestion(
+                    session,
+                    w.ctx,
+                    project_id=PROJECT,
+                    connection_id=connection,
+                    ingestion_id=rid,
+                    include_held_out=True,
+                )
+            claim(rid)
+        finally:
+            store.execute_tenant_scoped = passthrough
+        check(
+            "X-LOCK",
+            "a read takes no row lock; a claim locks the row it fences",
+            locks[0] is False and locks[1] is True,
+        )
         rid = odd_status("odd-fence", "capturing")
         _, token = claim(rid)
         with w.scoped(None, w.ctx) as session:
