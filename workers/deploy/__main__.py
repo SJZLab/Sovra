@@ -10,7 +10,8 @@
 one JSON line per lifecycle event (`starting`, `ready`, `unknown`, `failed`, `terminated`) and a
 final JSON result, and returns on stop (SIGTERM/SIGINT, or `serving stop`) or failure. The other
 commands print one JSON object. Exit codes: 0 ok (started-and-stopped cleanly, status, health
-answered), 3 blocked / refused / failed, 2 usage.
+answered), 3 blocked / refused / failed (a database that cannot be reached is BLOCKED
+`store_unavailable`), 2 usage.
 
 Configuration (environment): `SOVRA_DATABASE_URL` (app role), `SOVRA_SERVING_BIND_HOST`,
 `SOVRA_SERVING_PORT`, `SOVRA_SERVING_HEALTH_PORT`, `SOVRA_SERVING_API_KEY_REF`
@@ -42,6 +43,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # no
     ServingOutcome,
     ServingSettings,
     ServingStatus,
+    StoreUnavailable,
 )
 
 EXIT_OK = 0
@@ -111,6 +113,37 @@ def main(
     secrets_source: Any = None,
     object_store: Any = None,
     controller_options: Mapping[str, Any] | None = None,
+) -> int:
+    """Every command answers one typed JSON result: a database that cannot be reached is BLOCKED
+    `store_unavailable` (exit 3), never a driver traceback."""
+    from sqlalchemy.exc import InterfaceError, OperationalError
+
+    try:
+        return _main(
+            argv,
+            env,
+            host=host,
+            lease_store=lease_store,
+            store=store,
+            secrets_source=secrets_source,
+            object_store=object_store,
+            controller_options=controller_options,
+        )
+    except (StoreUnavailable, OperationalError, InterfaceError):
+        _print({"status": "BLOCKED", "code": "store_unavailable"})
+        return EXIT_BLOCKED
+
+
+def _main(
+    argv: Sequence[str] | None,
+    env: Mapping[str, str] | None,
+    *,
+    host: Any,
+    lease_store: Any,
+    store: Any,
+    secrets_source: Any,
+    object_store: Any,
+    controller_options: Mapping[str, Any] | None,
 ) -> int:
     environ = os.environ if env is None else env
     try:

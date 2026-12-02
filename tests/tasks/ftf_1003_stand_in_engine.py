@@ -14,6 +14,10 @@ directory, then behaves per <mode>:
   flap         ready for the first 3 health probes, then /health 503
   exit         exits with status 7 after 0.3 s
   ignore_term  as serve, but ignores SIGTERM (needs SIGKILL)
+  orphan_exit  starts a worker in its own process group (like vLLM's EngineCore), then the leader
+               exits with status 9 after 0.3 s while the worker keeps running
+  worker_ignores_term  as serve, plus a same-group worker that ignores SIGTERM: the leader exits
+               on TERM, the worker needs the group's KILL
 """
 
 from __future__ import annotations
@@ -46,6 +50,21 @@ def main() -> None:
         path.write_text(json.dumps(record))
 
     save()
+    if mode in ("orphan_exit", "worker_ignores_term"):
+        import subprocess
+
+        ignore = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " * (
+            mode == "worker_ignores_term"
+        )
+        worker = subprocess.Popen(  # noqa: S603 -- the test's own interpreter
+            [sys.executable, "-c", ignore + "import time; time.sleep(120)"],
+            stdin=subprocess.DEVNULL,
+        )
+        record["workers"] = [worker.pid]
+        save()
+        if mode == "orphan_exit":
+            time.sleep(0.3)
+            os._exit(9)
     if mode == "exit":
         time.sleep(0.3)
         sys.exit(7)
