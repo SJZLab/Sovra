@@ -204,7 +204,11 @@ OUTCOMES: Final[Mapping[str, bool]] = {
 }
 _MAX_STEPS_CEILING: Final = 1000
 # a route refusal caused by something outside the factory (the gateway's key, its DNS)
-_EXTERNAL_ROUTE_CODES: Final = frozenset({CODE_GATEWAY_KEY_NOT_CONFIGURED, CODE_GATEWAY_UNRESOLVED})
+# a route that cannot be used for a reason outside the factory is blocked_external; else blocked
+_ROUTE_BLOCK_STATUS: Final = {
+    CODE_GATEWAY_KEY_NOT_CONFIGURED: "blocked_external",
+    CODE_GATEWAY_UNRESOLVED: "blocked_external",
+}
 # total time the bridge's own AnyIO pool workers get to finish shutting down after the run
 _POOL_WORKER_GRACE_SECONDS: Final = 2.0
 _MAX_SECONDS_CEILING: Final = 24 * 3600.0
@@ -331,8 +335,7 @@ def _resolve_route(
                 policy=route_policy,
             )
     except GatewayRouteBlocked as exc:
-        status = "blocked_external" if exc.code in _EXTERNAL_ROUTE_CODES else "blocked"
-        return JobResult(status=status, code=exc.code)
+        return JobResult(status=_ROUTE_BLOCK_STATUS.get(exc.code, "blocked"), code=exc.code)
 
 
 def _jsonable(value: object) -> Any:

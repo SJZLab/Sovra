@@ -89,6 +89,9 @@ class GatewayCallError(Exception):
         self.code = code
 
 
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
 class GatewayRouteBlocked(Exception):
     """The route cannot be used. The text is the stable code only."""
 
@@ -169,9 +172,11 @@ def resolve_gateway_route(
     ):
         raise GatewayRouteBlocked(CODE_GATEWAY_ROUTE_INVALID)
     try:
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        port = parts.port or _DEFAULT_PORTS.get(parts.scheme)
     except ValueError:
         raise GatewayRouteBlocked(CODE_GATEWAY_ROUTE_INVALID) from None
+    if port is None:
+        raise GatewayRouteBlocked(CODE_GATEWAY_ROUTE_INVALID)
     try:
         addresses = resolver(parts.hostname, port, policy)
     except (OutboundGuardError, OutboundPolicyError):
@@ -179,7 +184,7 @@ def resolve_gateway_route(
     if not addresses:
         raise GatewayRouteBlocked(CODE_GATEWAY_UNRESOLVED)
     credential = credential_resolver(connection.secret_ref)
-    if type(credential) is not str or not credential.strip():
+    if type(credential) is not str or not credential or credential.isspace():
         raise GatewayRouteBlocked(CODE_GATEWAY_KEY_NOT_CONFIGURED)
     return GatewayRoute(
         alias=alias,

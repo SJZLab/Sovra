@@ -25,6 +25,7 @@ Run: `uv run python3 tests/tasks/test_ftf_0614_p3.py`
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import http.client
 import importlib.util
 import io
@@ -652,6 +653,23 @@ def part_r() -> None:
         "default port 443 for https",
         getattr(resolve("https://gateway.example", resolver=pinned), "port", None) == 443,
     )
+    check(
+        "ROUTE",
+        "default port 80 for http where a policy allows http",
+        getattr(
+            resolve("http://gateway.example", resolver=pinned, policy=loopback_policy(80)),
+            "port",
+            None,
+        )
+        == 80,
+    )
+    other_scheme = dataclasses.replace(gr.DEFAULT_ROUTE_POLICY, allowed_schemes=frozenset({"gw"}))
+    check(
+        "ROUTE",
+        "a scheme the policy allows but with no default port and no explicit port -> invalid",
+        resolve("gw://gateway.example", resolver=pinned, policy=other_scheme)
+        == gr.CODE_GATEWAY_ROUTE_INVALID,
+    )
     for cred, label in (
         (None, "no secret"),
         ("", "an empty secret"),
@@ -790,7 +808,6 @@ def part_r() -> None:
         "with a secret manager the OpenBao resolver returns the secret for exactly that reference",
         resolved == secret and seen_refs == ["openbao://secret/litellm/p3/key"],
     )
-    del seen_refs
 
 
 # --------------------------------------------------------------- T: the chat transport (#1182)
