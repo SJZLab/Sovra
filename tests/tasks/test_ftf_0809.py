@@ -2339,10 +2339,14 @@ def section_l() -> None:
     )
     saved = {n: getattr(worker, n) for n in CLI_SAVED}
     try:
-        for command, extra, leases_built, key_resolved in (
-            ("status", ["--lease-id", lease], False, True),
-            ("cancel", ["--lease-id", lease], True, True),
-            ("validate", t4.policy_args(), False, False),
+        job = str(uuid.uuid4())
+        for command, extra, leases_built, key_resolved, exit_code in (
+            # an unknown job: a typed refusal from the provider -> exit 3
+            ("status", ["--lease-id", lease], False, True, 3),
+            ("cancel", ["--lease-id", lease], True, True, 3),
+            ("validate", t4.policy_args(), False, False, 0),
+            # no database: the verified termination's own REFUSED result -> exit 3
+            ("terminate-verified", ["--job-id", job, "--lease-id", lease], True, True, 3),
         ):
             built, resolved = [], []
             k = t4.FakeK8s()
@@ -2357,10 +2361,11 @@ def section_l() -> None:
                 rc = worker.main(["byoc-kubernetes", command, *t4.scope(), *extra], env={})
             check(
                 "L2",
-                f"`byoc-kubernetes {command}` still reaches the provider (exit {rc}): job leases "
+                f"`byoc-kubernetes {command}` still reaches the provider (exit {rc} == {exit_code}): "
+                f"job leases "
                 f"{'built' if leases_built else 'not built'}, identity key "
                 f"{'resolved' if key_resolved else 'not resolved'}",
-                rc in (0, 3)
+                rc == exit_code
                 and out.getvalue().startswith("{")
                 and bool(built) is leases_built
                 and bool(resolved) is key_resolved,
