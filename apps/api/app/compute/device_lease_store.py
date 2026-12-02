@@ -347,7 +347,13 @@ def release_device_lease(
     fencing_epoch: int,
 ) -> ReleasedLease:
     return _release_lease(
-        session, context, actor, lease_id, PROVIDER, holder_ref=holder_ref, fencing_epoch=fencing_epoch
+        session,
+        context,
+        actor,
+        lease_id,
+        PROVIDER,
+        holder_ref=holder_ref,
+        fencing_epoch=fencing_epoch,
     )
 
 

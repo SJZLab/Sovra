@@ -105,6 +105,47 @@ def _function_body(sql: str) -> str:
     return sql.split("$$")[1]
 
 
+# FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): a local terminate kills and verifies the
+# lease's trainers and the device free on THIS host before it releases. The GPU is simulated here:
+# nvidia-smi is a scripted HostAccess and the trainer facts are a fake (no trainer recorded, reap
+# due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
+GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class ScriptedHost:
+    """A simulated host: `gpus` is nvidia-smi's device list, `apps` its compute-apps listing."""
+
+    def __init__(self, gpus: str, apps: str = "") -> None:
+        self.answers = {GPU_LIST_ARGV: gpus, GPU_APPS_ARGV: apps}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        argv = tuple(argv)
+        self.calls.append(argv)
+        out = self.answers.get(argv)
+        if out is None:
+            return CommandResult(returncode=9, stdout="", stderr="simulated failure")
+        return CommandResult(returncode=0, stdout=out, stderr="")
+
+
+class NoTrainerFacts:
+    """Fake termination facts: no trainer recorded for any lease; reap-due as scripted."""
+
+    def __init__(self, reap_due: bool) -> None:
+        self.due = reap_due
+        self.asked: list[str] = []
+
+    def trainers(self, lease_id: uuid.UUID) -> list[Any]:
+        self.asked.append(str(lease_id))
+        return []
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        return self.due
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
@@ -504,15 +545,53 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
+    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(6)))
+    facts = NoTrainerFacts(reap_due=True)
+
     def cli(
         *argv: str, environ: dict[str, str] = cli_env
     ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = cli_module.main(["device-lease", "sweep", *argv], environ)
+        saved_facts = cli_module.TRAINER_FACTS
+        cli_module.TRAINER_FACTS = lambda environ, org: facts
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli_module.main(["device-lease", "sweep", *argv], environ, host=host)
+        finally:
+            cli_module.TRAINER_FACTS = saved_facts
         lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
         events = [json.loads(x) for x in err.getvalue().splitlines() if x.startswith("{")]
         return rc, lines, events
+
+    def record_of(lease_id: str) -> list[dict[str, Any]]:
+        return env.rows(
+            "SELECT lease_id, state, project_id, pending_charges_open FROM "
+            "compute_reconciliation_records WHERE lease_id = :l",
+            l=lease_id,
+        )
+
+    # FTF-0802-F1: a claimed lease whose device cannot be verified free (a compute process still
+    # on it) is NOT released: RECONCILIATION_REQUIRED with the charge open, the lease still active.
+    host.answers[GPU_APPS_ARGV] = f"{device(0).uuid}, 4242\n{device(2).uuid}, 4343\n"
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {
+        f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
+    }
+    unverified = record_of(young.lease_id)
+    check(
+        f"FTF-0802-F1: the device still in use -> the claimed lease is not released, its record "
+        f"RECONCILIATION_REQUIRED with the charge open ({rc} {by_lease} {unverified})",
+        by_lease.get(young.lease_id, ("",))[0] == "orphan_unresolved"
+        and by_lease.get(claim_lease.lease_id, ("",))[0] == "orphan_unresolved"
+        and lease_state(young.lease_id) == "active"
+        and lease_state(claim_lease.lease_id) == "active"
+        and [(r["state"], r["pending_charges_open"]) for r in unverified]
+        == [("RECONCILIATION_REQUIRED", True)]
+        and young.lease_id in facts.asked
+        and GPU_APPS_ARGV in host.calls,
+    )
+    host.answers[GPU_APPS_ARGV] = ""
 
     rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
     org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
@@ -531,13 +610,9 @@ def main() -> None:
         and lease_state(racer_lease.lease_id) == "active"
         and lease_state(other.lease_id) == "active",
     )
-    records = env.rows(
-        "SELECT lease_id, state, project_id, pending_charges_open FROM compute_reconciliation_records "
-        "WHERE lease_id = :l",
-        l=young.lease_id,
-    )
+    records = record_of(young.lease_id)
     check(
-        f"...through FTF-0808: the record is CLEARED, project 'unbound', no charge open ({records})",
+        f"...through FTF-0808 (the same record re-driven): the record is CLEARED, project 'unbound', no charge open ({records})",
         len(records) == 1
         and records[0]["state"] == "CLEARED"
         and records[0]["project_id"] == "unbound"

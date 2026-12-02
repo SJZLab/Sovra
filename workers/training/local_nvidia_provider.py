@@ -53,12 +53,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from workers.training.process_identity import (
-    ANOTHER_HOST,
-    GONE,
-    TrainerIdentity,
-    kill_group_and_verify,
-)
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
@@ -67,14 +61,20 @@ from workers.training.compute_estimation import (
 )
 from workers.training.nvidia_environment_validation import (
     PROBE_ORDER,
-    RealHostAccess,
     BlockedEnvironment,
     EnvironmentRequirements,
     HostAccess,
     ObjectStoreProbe,
+    RealHostAccess,
     SupportedNvidiaProfile,
     blocked_by_gpu_absence,
     validate_nvidia_environment,
+)
+from workers.training.process_identity import (
+    ANOTHER_HOST,
+    GONE,
+    TrainerIdentity,
+    kill_group_and_verify,
 )
 
 __all__ = [

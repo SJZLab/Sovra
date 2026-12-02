@@ -2435,7 +2435,9 @@ class BYOCKubernetesProvider:
             scope=scope_digest(PROVIDER_KIND, uid, self._namespace), jobs=tuple(jobs)
         )
 
-    async def terminate(self, lease_id: str, *, fencing_epoch: int | None = None) -> TerminateResult:
+    async def terminate(
+        self, lease_id: str, *, fencing_epoch: int | None = None
+    ) -> TerminateResult:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains. With
         `fencing_epoch` (FTF-0802-F1, verified termination always passes it), a Job whose lease
         is at another epoch is refused `stale_epoch` before anything is deleted."""

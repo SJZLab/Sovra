@@ -1291,9 +1291,20 @@ def run_0808(owner: Any) -> None:
 
     rc, sub = submit("0808-clear", allowed, denied, "holder-0808-clear", sleeper)
     lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    # FTF-0802-F1: terminate-verified and reconcile name the fencing epoch the lease is at.
+    epoch = str(sub.get("fencing_epoch"))
     check("0808-clear", "a long-running Job is submitted", rc == 0 and bool(jobs_for(lease)), sub)
     job_id = str(uuidlib.uuid4())
-    rc, done = worker("0808-clear", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    rc, done = worker(
+        "0808-clear",
+        "terminate-verified",
+        "--job-id",
+        job_id,
+        "--lease-id",
+        lease,
+        "--fencing-epoch",
+        epoch,
+    )
     stored = reconciliation_record(owner, job_id)
     check(
         "0808-clear",
@@ -1324,7 +1335,7 @@ def run_0808(owner: Any) -> None:
     ]
     check("0808-clear", "a verified clearance raises no alert", alerts == [], alerts)
     key = str(stored["record_key"]) if stored else ""
-    rc, again = worker("0808-clear", "reconcile", "--key", key)
+    rc, again = worker("0808-clear", "reconcile", "--key", key, "--fencing-epoch", epoch)
     check(
         "0808-clear",
         "reconcile of the CLEARED key replays with exit 0 and leaves the record as it was",
@@ -1336,14 +1347,24 @@ def run_0808(owner: Any) -> None:
     # FTF-0808-P2-F1: the scope is the live kube-system UID, not the context name. A context
     # that reaches no cluster cannot prove its identity (typed refusal, nothing read or written);
     # another namespace of this cluster is another scope.
-    rc, other = worker("0808-clear", "reconcile", "--key", key, context="kind-does-not-exist")
+    rc, other = worker(
+        "0808-clear",
+        "reconcile",
+        "--key",
+        key,
+        "--fencing-epoch",
+        epoch,
+        context="kind-does-not-exist",
+    )
     check(
         "0808-clear",
         "the same key from a context that reaches no cluster: cluster_identity_unavailable",
         rc == 3 and other.get("code") == "cluster_identity_unavailable",
         other,
     )
-    rc, other = worker("0808-clear", "reconcile", "--key", key, namespace="default")
+    rc, other = worker(
+        "0808-clear", "reconcile", "--key", key, "--fencing-epoch", epoch, namespace="default"
+    )
     check(
         "0808-clear",
         "the same key from another namespace of this cluster is reconciliation_scope_mismatch",
@@ -1354,6 +1375,7 @@ def run_0808(owner: Any) -> None:
 
     rc, sub = submit("0808-stuck", allowed, denied, "holder-0808-stuck", sleeper)
     lease, name = str(sub.get("lease_id")), str(sub.get("job_name"))
+    epoch = str(sub.get("fencing_epoch"))
     check("0808-stuck", "a second long-running Job is submitted", rc == 0 and jobs_named(name), sub)
     k(
         "-n",
@@ -1374,6 +1396,8 @@ def run_0808(owner: Any) -> None:
         job_id,
         "--lease-id",
         lease,
+        "--fencing-epoch",
+        epoch,
         "--max-attempts",
         "1",
     )
@@ -1426,7 +1450,7 @@ def run_0808(owner: Any) -> None:
     while jobs_named(name) and time.monotonic() < deadline:
         time.sleep(3)
     key = str(stored["record_key"]) if stored else ""
-    rc, cleared = worker("0808-stuck", "reconcile", "--key", key)
+    rc, cleared = worker("0808-stuck", "reconcile", "--key", key, "--fencing-epoch", epoch)
     after = reconciliation_record(owner, job_id)
     alerts = [
         e
@@ -1552,6 +1576,7 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
     right = hashlib.sha256(f"byoc_kubernetes\n{uid}\n{NS}".encode()).hexdigest()
     rc, sub = submit("0808-scope", allowed, denied, "holder-0808-scope", sleeper)
     lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    epoch = str(sub.get("fencing_epoch"))  # FTF-0802-F1: the epoch the lease is at
     check(
         "0808-scope",
         "the lease row carries sha256(byoc_kubernetes, kube-system UID, namespace)",
@@ -1566,6 +1591,8 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
         job_id,
         "--lease-id",
         lease,
+        "--fencing-epoch",
+        epoch,
         namespace="default",
     )
     check(
@@ -1578,7 +1605,16 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
         and bool(jobs_for(lease)),
         wrong,
     )
-    rc, done = worker("0808-scope", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    rc, done = worker(
+        "0808-scope",
+        "terminate-verified",
+        "--job-id",
+        job_id,
+        "--lease-id",
+        lease,
+        "--fencing-epoch",
+        epoch,
+    )
     check(
         "0808-scope",
         "...then the right scope: CLEARED, the lease released, nothing of the Job remains",
@@ -1591,12 +1627,22 @@ def run_0808_scope(owner: Any, allowed: str, denied: str, sleeper: list[str]) ->
 
     rc, sub = submit("0808-oob", allowed, denied, "holder-0808-oob", sleeper)
     lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    epoch = str(sub.get("fencing_epoch"))
     k("-n", NS, "delete", "job", str(sub.get("job_name")), "--cascade=foreground", "--wait=true")
     deadline = time.monotonic() + 180
     while jobs_for(lease) and time.monotonic() < deadline:
         time.sleep(3)
     job_id = str(uuidlib.uuid4())
-    rc, done = worker("0808-oob", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    rc, done = worker(
+        "0808-oob",
+        "terminate-verified",
+        "--job-id",
+        job_id,
+        "--lease-id",
+        lease,
+        "--fencing-epoch",
+        epoch,
+    )
     stored = reconciliation_record(owner, job_id)
     check(
         "0808-oob",
@@ -1650,6 +1696,9 @@ def run_0808_f1(owner: Any) -> None:
                     ran["job"],
                     "--lease-id",
                     resource_id,
+                    # FTF-0802-F1: the epoch of the lease just acquired
+                    "--fencing-epoch",
+                    str(row[0].fencing_epoch),
                 )
             return row
 

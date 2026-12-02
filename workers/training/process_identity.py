@@ -112,9 +112,7 @@ def read_stat(pid: int, *, proc: str = PROC) -> ProcStat | None:
     if len(fields) < 20:
         return None
     try:
-        return ProcStat(
-            pid=pid, state=fields[0], pgrp=int(fields[2]), start_ticks=int(fields[19])
-        )
+        return ProcStat(pid=pid, state=fields[0], pgrp=int(fields[2]), start_ticks=int(fields[19]))
     except ValueError:
         return None
 

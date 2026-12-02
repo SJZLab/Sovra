@@ -227,7 +227,9 @@
         "no_device_with_capacity",
         "device_busy",
         "holder_conflict",
-        "lease_not_found"
+        "lease_not_found",
+        "lease_holder_mismatch",
+        "stale_epoch"
       ]
     },
     "HolderRef": {

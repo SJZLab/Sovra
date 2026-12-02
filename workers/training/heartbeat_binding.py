@@ -179,7 +179,9 @@ class SqlTrainerFacts:
             raise ValueError(refused.code) from None
         engine = create_engine(url, connect_args=STORE_CONNECT_ARGS)
         install_tenant_pool_reset_guard(engine)
-        return cls(sessionmaker(bind=engine), organization_id, settings=settings, request_id=request_id)
+        return cls(
+            sessionmaker(bind=engine), organization_id, settings=settings, request_id=request_id
+        )
 
     def trainers(self, lease_id: uuid.UUID) -> list[TrainerIdentity]:
         with tenant_scoped_session_for(self._session_factory, self._context) as session:

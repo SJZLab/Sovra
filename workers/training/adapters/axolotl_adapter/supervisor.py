@@ -74,9 +74,9 @@ import math
 import os
 import re
 import resource
+import select
 import shutil
 import signal
-import select
 import subprocess
 import sys
 import tempfile
@@ -130,7 +130,8 @@ DEVICE_PROBE_SECONDS: Final = 120
 GPU_MEMORY_TOLERANCE: Final = 0.1
 MAX_OPEN_FILES: Final = 4096
 # FTF-0802-F1: every child runs under the parent-death guard (`trainer_guard.py`); the guard must
-# report `ready` within this many seconds, and stops its group with this grace on its parent's death.
+# report `ready` within this many seconds, and stops its group with this grace when its parent
+# dies.
 TRAINER_GUARD: Final = Path(__file__).resolve().with_name("trainer_guard.py")
 GUARD_READY_SECONDS: Final = 30.0
 GUARD_GRACE_SECONDS: Final = 10.0

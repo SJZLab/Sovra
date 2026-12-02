@@ -82,9 +82,7 @@ GUARD_0057: str = _previous().GUARD_0057
 
 # The two claim conditions, each moved one interval later.
 _BEAT_CLAIM = "IF now() < OLD.expires_at THEN "
-_BEAT_CLAIM_0058 = (
-    "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN "
-)
+_BEAT_CLAIM_0058 = "IF now() < OLD.expires_at + make_interval(secs => OLD.interval_seconds) THEN "
 _FIRST_CLAIM = "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) THEN "
 _FIRST_CLAIM_0058 = (
     "IF now() < l.acquired_at + make_interval(secs => NEW.expiry_seconds) "

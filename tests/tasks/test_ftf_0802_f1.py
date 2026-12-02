@@ -181,12 +181,20 @@ def part_p() -> None:
         and real.leader_start_ticks == pi.read_stat(p.pid).start_ticks,  # type: ignore[union-attr]
     )
     child = subprocess.Popen(["sleep", "60"])  # noqa: S603  # not a group leader
-    check("P3", "a process that is not its own group leader has no trainer identity", pi.identity_of(child.pid) is None)
+    check(
+        "P3",
+        "a process that is not its own group leader has no trainer identity",
+        pi.identity_of(child.pid) is None,
+    )
     child.kill()
     child.wait()
     members = pi.members(real) if real else None
     kids = [m.pid for m in members or [] if m.pid != p.pid]
-    check("P3", "the live group lists its leader and its children", bool(members) and len(kids) >= 1 and p.pid in [m.pid for m in members or []])
+    check(
+        "P3",
+        "the live group lists its leader and its children",
+        bool(members) and len(kids) >= 1 and p.pid in [m.pid for m in members or []],
+    )
 
     stranger_ticks = real.leader_start_ticks + 1 if real else 0
     verdict = pi.kill_group_and_verify(
@@ -201,7 +209,9 @@ def part_p() -> None:
         verdict == pi.GONE and alive(p.pid) and all(alive(k) for k in kids),
     )
     other_host = pi.kill_group_and_verify(
-        pi.TrainerIdentity("b" * 64, real.boot_id, real.pgid, real.leader_pid, real.leader_start_ticks)  # type: ignore[union-attr]
+        pi.TrainerIdentity(
+            "b" * 64, real.boot_id, real.pgid, real.leader_pid, real.leader_start_ticks
+        )  # type: ignore[union-attr]
         if real
         else ident(),
         grace_seconds=0.3,
@@ -212,7 +222,9 @@ def part_p() -> None:
         other_host == pi.ANOTHER_HOST and alive(p.pid),
     )
     old_boot = pi.kill_group_and_verify(
-        pi.TrainerIdentity(real.host_id, "f" * 8 + BOOT[8:], real.pgid, real.leader_pid, real.leader_start_ticks)  # type: ignore[union-attr]
+        pi.TrainerIdentity(
+            real.host_id, "f" * 8 + BOOT[8:], real.pgid, real.leader_pid, real.leader_start_ticks
+        )  # type: ignore[union-attr]
         if real
         else ident(),
         grace_seconds=0.3,
@@ -357,9 +369,7 @@ def part_g() -> None:
     )
 
     fake_guard = Path(tempfile.mkdtemp(prefix="ftf0802f1-g-")) / "noguard.py"
-    fake_guard.write_text(
-        "import os, sys\nos.write(int(sys.argv[1]), b'noguard')\nsys.exit(70)\n"
-    )
+    fake_guard.write_text("import os, sys\nos.write(int(sys.argv[1]), b'noguard')\nsys.exit(70)\n")
     real_guard = sup.TRAINER_GUARD
     sup.TRAINER_GUARD = fake_guard  # type: ignore[misc]
     try:
@@ -386,9 +396,18 @@ def part_g() -> None:
         f"a guard that never reports ready is unavailable within the bound ({took:.1f}s)",
         code(result) == "trainer_guard_unavailable" and took < 5 and not marker.exists(),
     )
-    check("G3", "the declared run codes include both new refusals", {"trainer_guard_unavailable", "trainer_identity_unrecorded"} <= set(sup.AXOLOTL_RUN_ERROR_CODES))
+    check(
+        "G3",
+        "the declared run codes include both new refusals",
+        {"trainer_guard_unavailable", "trainer_identity_unrecorded"}
+        <= set(sup.AXOLOTL_RUN_ERROR_CODES),
+    )
     usage = subprocess.run([sys.executable, "-I", str(GUARD), "x"], check=False)  # noqa: S603
-    check("G3", "the guard refuses malformed arguments (exit 64) and runs nothing", usage.returncode == 64)
+    check(
+        "G3",
+        "the guard refuses malformed arguments (exit 64) and runs nothing",
+        usage.returncode == 64,
+    )
 
     result, _, _ = run_child(["sh", "-c", "kill -TERM $$"], 30.0)
     check(
@@ -446,7 +465,11 @@ def part_g() -> None:
         f"a beat that hangs past the lease deadline: lease_lost at the deadline, not after the beat ({took:.1f}s)",
         code(result) == "lease_lost" and 0.7 <= took < 3,
     )
-    check("G6", "...and the whole group is killed", grand > 0 and wait_until(lambda: not alive(grand), 3))
+    check(
+        "G6",
+        "...and the whole group is killed",
+        grand > 0 and wait_until(lambda: not alive(grand), 3),
+    )
     beats: list[float] = []
 
     def ok() -> bool:
@@ -460,7 +483,9 @@ def part_g() -> None:
         f"the wait never sleeps past the lease deadline even with a long beat period ({took:.1f}s)",
         code(result) == "lease_lost" and 0.5 <= took < 3 and beats == [],
     )
-    result, took, _ = run_child(["sh", "-c", "sleep 30"], 60.0, (ok, 0.2, lambda: time.monotonic() - 1))
+    result, took, _ = run_child(
+        ["sh", "-c", "sleep 30"], 60.0, (ok, 0.2, lambda: time.monotonic() - 1)
+    )
     check(
         "G6",
         "a deadline already passed stops the trainer at once, without beating",
@@ -472,7 +497,9 @@ def part_g() -> None:
         moving[0] = time.monotonic() + 0.5
         return True
 
-    result, took, _ = run_child(["sh", "-c", "sleep 1.2; exit 0"], 60.0, (extend, 0.2, lambda: moving[0]))
+    result, took, _ = run_child(
+        ["sh", "-c", "sleep 1.2; exit 0"], 60.0, (extend, 0.2, lambda: moving[0])
+    )
     check(
         "G6",
         "accepted beats move the deadline: the trainer runs to its exit",
@@ -582,19 +609,110 @@ def outcome(result: Any) -> tuple[str, str | None]:
 def part_l() -> None:
     trainer = ident()
     cases = [
-        ("no trainer facts configured", Store(), Host(), None, None, ("BLOCKED", "trainer_store_not_configured")),
-        ("nvidia-smi unreadable", Store(), Host(gpus=None), Facts([trainer]), None, ("BLOCKED", "gpu_probe_unreadable")),
-        ("the device is not on this host (i)", Store(), Host(gpus=[OTHER_DEVICE]), Facts([trainer]), None, ("BLOCKED", "lease_on_another_host")),
-        ("an empty GPU list is not 'empty': another host", Store(), Host(gpus=[]), Facts(), None, ("BLOCKED", "lease_on_another_host")),
-        ("the trainer cannot be verified gone", Store(), Host(), Facts([trainer]), lambda i: pi.UNVERIFIED, ("BLOCKED", "trainer_unverified")),
-        ("the trainer was recorded on another host", Store(), Host(), Facts([trainer]), lambda i: pi.ANOTHER_HOST, ("BLOCKED", "lease_on_another_host")),
-        ("no trainer and not past expiry + grace (ii)", Store(), Host(), Facts([], due=False), None, ("BLOCKED", "lease_not_expired")),
-        ("reap_due answering anything but True", Store(), Host(), Facts([], due=1), None, ("BLOCKED", "lease_not_expired")),
-        ("unreadable trainer facts", Store(), Host(), Facts(RuntimeError("db")), None, ("BLOCKED", "trainer_store_unavailable")),
-        ("unreadable reap-due", Store(), Host(), Facts([], due=RuntimeError("db")), None, ("BLOCKED", "trainer_store_unavailable")),
-        ("a compute process still on the device", Store(), Host(apps=[f"{DEVICE}, 4242"]), Facts([trainer]), None, ("BLOCKED", "device_still_in_use")),
-        ("compute-apps unreadable", Store(), Host(apps=None), Facts([trainer]), None, ("BLOCKED", "gpu_probe_unreadable")),
-        ("compute-apps malformed", Store(), Host(apps="garbage-without-comma\n"), Facts([trainer]), None, ("BLOCKED", "gpu_probe_unreadable")),
+        (
+            "no trainer facts configured",
+            Store(),
+            Host(),
+            None,
+            None,
+            ("BLOCKED", "trainer_store_not_configured"),
+        ),
+        (
+            "nvidia-smi unreadable",
+            Store(),
+            Host(gpus=None),
+            Facts([trainer]),
+            None,
+            ("BLOCKED", "gpu_probe_unreadable"),
+        ),
+        (
+            "the device is not on this host (i)",
+            Store(),
+            Host(gpus=[OTHER_DEVICE]),
+            Facts([trainer]),
+            None,
+            ("BLOCKED", "lease_on_another_host"),
+        ),
+        (
+            "an empty GPU list is not 'empty': another host",
+            Store(),
+            Host(gpus=[]),
+            Facts(),
+            None,
+            ("BLOCKED", "lease_on_another_host"),
+        ),
+        (
+            "the trainer cannot be verified gone",
+            Store(),
+            Host(),
+            Facts([trainer]),
+            lambda i: pi.UNVERIFIED,
+            ("BLOCKED", "trainer_unverified"),
+        ),
+        (
+            "the trainer was recorded on another host",
+            Store(),
+            Host(),
+            Facts([trainer]),
+            lambda i: pi.ANOTHER_HOST,
+            ("BLOCKED", "lease_on_another_host"),
+        ),
+        (
+            "no trainer and not past expiry + grace (ii)",
+            Store(),
+            Host(),
+            Facts([], due=False),
+            None,
+            ("BLOCKED", "lease_not_expired"),
+        ),
+        (
+            "reap_due answering anything but True",
+            Store(),
+            Host(),
+            Facts([], due=1),
+            None,
+            ("BLOCKED", "lease_not_expired"),
+        ),
+        (
+            "unreadable trainer facts",
+            Store(),
+            Host(),
+            Facts(RuntimeError("db")),
+            None,
+            ("BLOCKED", "trainer_store_unavailable"),
+        ),
+        (
+            "unreadable reap-due",
+            Store(),
+            Host(),
+            Facts([], due=RuntimeError("db")),
+            None,
+            ("BLOCKED", "trainer_store_unavailable"),
+        ),
+        (
+            "a compute process still on the device",
+            Store(),
+            Host(apps=[f"{DEVICE}, 4242"]),
+            Facts([trainer]),
+            None,
+            ("BLOCKED", "device_still_in_use"),
+        ),
+        (
+            "compute-apps unreadable",
+            Store(),
+            Host(apps=None),
+            Facts([trainer]),
+            None,
+            ("BLOCKED", "gpu_probe_unreadable"),
+        ),
+        (
+            "compute-apps malformed",
+            Store(),
+            Host(apps="garbage-without-comma\n"),
+            Facts([trainer]),
+            None,
+            ("BLOCKED", "gpu_probe_unreadable"),
+        ),
     ]
     for label, store, host, facts, kill, expected in cases:
         result = term(provider(store, host, facts, kill))
@@ -645,8 +763,7 @@ def part_l() -> None:
     check(
         "L2",
         "...the probes asked this host's nvidia-smi for its GPUs, then for the device's compute apps",
-        [c[1] for c in host.calls]
-        == ["--query-gpu=uuid", "--query-compute-apps=gpu_uuid,pid"],
+        [c[1] for c in host.calls] == ["--query-gpu=uuid", "--query-compute-apps=gpu_uuid,pid"],
     )
     store = Store()
     result = term(provider(store, Host(apps=[f"{OTHER_DEVICE}, 7"]), Facts([], due=True)))
@@ -666,7 +783,7 @@ def part_l() -> None:
         facts = Facts([trainer])
         killed: list[Any] = []
         result = term(
-            provider(store, Host(), facts, lambda i: killed.append(i) or pi.GONE), **kwargs
+            provider(store, Host(), facts, lambda i, k=killed: k.append(i) or pi.GONE), **kwargs
         )
         check(
             "L3",
@@ -686,8 +803,14 @@ def part_l() -> None:
         and result.already_released is True
         and facts.calls == [],
     )
-    result = provider(Store(), Host(), Facts()).terminate_now("not-a-uuid", holder_ref="h", fencing_epoch=1)
-    check("L3", "a malformed lease id is invalid_request", outcome(result) == ("REFUSED", "invalid_request"))
+    result = provider(Store(), Host(), Facts()).terminate_now(
+        "not-a-uuid", holder_ref="h", fencing_epoch=1
+    )
+    check(
+        "L3",
+        "a malformed lease id is invalid_request",
+        outcome(result) == ("REFUSED", "invalid_request"),
+    )
 
     # A real trainer that is still running: killed and verified gone, then released.
     trainer_proc = group("sleep 600 & wait")
@@ -726,7 +849,9 @@ def part_l() -> None:
     check(
         "L4",
         "a trainer that cannot be verified gone keeps the lease (BLOCKED trainer_unverified), its group untouched",
-        outcome(result) == ("BLOCKED", "trainer_unverified") and store.released == [] and alive(survivor.pid),
+        outcome(result) == ("BLOCKED", "trainer_unverified")
+        and store.released == []
+        and alive(survivor.pid),
     )
     os.killpg(survivor.pid, signal.SIGKILL)
     survivor.wait()
@@ -809,7 +934,11 @@ async def no_sleep(_: float) -> None:
 
 def part_v() -> None:
     check("V1", "a local request with its epoch is valid", valid(request()))
-    check("V1", "a local request without an epoch is invalid (B1/B3)", not valid(request(fencing_epoch=None)))
+    check(
+        "V1",
+        "a local request without an epoch is invalid (B1/B3)",
+        not valid(request(fencing_epoch=None)),
+    )
     for bad in (0, -1, True, 1.0, "7", 2**63):
         check("V1", f"a local epoch {bad!r} is invalid", not valid(request(fencing_epoch=bad)))
     check("V1", "the largest epoch is valid", valid(request(fencing_epoch=2**63 - 1)))
@@ -826,7 +955,9 @@ def part_v() -> None:
     check(
         "V2",
         "an UNBOUND local port refuses invalid_request and never calls the provider",
-        unbound.kind is vt.OutcomeKind.REFUSED and unbound.code == "invalid_request" and seen.calls == [],
+        unbound.kind is vt.OutcomeKind.REFUSED
+        and unbound.code == "invalid_request"
+        and seen.calls == [],
     )
     bound = vt.bind_port(port, request(holder_ref="holder-9", fencing_epoch=42))
     asyncio.run(bound.terminate(LEASE))
@@ -924,7 +1055,11 @@ def run_cli(argv: list[str], env: dict[str, str] | None = None) -> tuple[int, An
 def part_c() -> None:
     base = ["device-lease", "terminate", "--organization-id", ORG, "--lease-id", LEASE]
     rc, _, _ = run_cli(base)
-    check("C1", "`device-lease terminate` without --holder-ref/--fencing-epoch is a usage error", rc == cli.EXIT_USAGE)
+    check(
+        "C1",
+        "`device-lease terminate` without --holder-ref/--fencing-epoch is a usage error",
+        rc == cli.EXIT_USAGE,
+    )
     for bad in ("0", "-1", "1.0", "x", " 1", "٣", "9223372036854775808", "99999999999999999999"):
         rc, _, _ = run_cli([*base, "--holder-ref", "h", "--fencing-epoch", bad])
         check("C1", f"--fencing-epoch {bad!r} is a usage error", rc == cli.EXIT_USAGE)
@@ -939,7 +1074,6 @@ def part_c() -> None:
 
     cli.TRAINER_FACTS = fake_facts  # type: ignore[assignment]
     try:
-        out, err = os.dup(1), os.dup(2)
         rc = cli.main(
             [*base, "--holder-ref", "holder-1", "--fencing-epoch", "7"],
             {},
@@ -961,7 +1095,11 @@ def part_c() -> None:
         and store.released == [(uuid.UUID(LEASE), "holder-1", 7)]
         and [str(o) for o in built[:1]] == [ORG],
     )
-    check("C2", "...a stale --fencing-epoch is refused (exit 3) and releases nothing", rc_stale == cli.EXIT_BLOCKED)
+    check(
+        "C2",
+        "...a stale --fencing-epoch is refused (exit 3) and releases nothing",
+        rc_stale == cli.EXIT_BLOCKED,
+    )
     check(
         "C3",
         "with no database the trainer facts are None: the terminate is BLOCKED, never a release",
@@ -974,9 +1112,26 @@ def part_c() -> None:
         host=Host(),  # type: ignore[arg-type]
         lease_store=store,  # type: ignore[arg-type]
     )
-    check("C3", "...end to end: exit 3 and the lease kept", rc == cli.EXIT_BLOCKED and store.released == [])
+    check(
+        "C3",
+        "...end to end: exit 3 and the lease kept",
+        rc == cli.EXIT_BLOCKED and store.released == [],
+    )
     for verb in (
-        ["device-lease", "terminate-verified", "--organization-id", ORG, "--project-id", ORG, "--job-id", LEASE, "--lease-id", LEASE, "--holder-ref", "h"],
+        [
+            "device-lease",
+            "terminate-verified",
+            "--organization-id",
+            ORG,
+            "--project-id",
+            ORG,
+            "--job-id",
+            LEASE,
+            "--lease-id",
+            LEASE,
+            "--holder-ref",
+            "h",
+        ],
         ["device-lease", "reconcile", "--organization-id", ORG, "--key", "k", "--holder-ref", "h"],
     ):
         rc, _, _ = run_cli(verb)

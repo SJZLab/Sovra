@@ -2863,10 +2863,7 @@ def part_h(m: Any = wh) -> None:
     check(
         "H5",
         "inside beating() the hook beats on the heartbeater's interval",
-        hook is not None
-        and hook[1] == 7.0
-        and type(hook[1]) is float
-        and hook[2] == hb.deadline,
+        hook is not None and hook[1] == 7.0 and type(hook[1]) is float and hook[2] == hb.deadline,
     )
     check(
         "H5",
@@ -3072,8 +3069,8 @@ WORKER_FAULTS = [
         "beats_past_the_deadline",
         [
             (
-                "        if now >= self.deadline():\n            raise LeaseLost(\"heartbeat_unconfirmed\")\n        sent_at",
-                "        if False:\n            raise LeaseLost(\"heartbeat_unconfirmed\")\n        sent_at",
+                '        if now >= self.deadline():\n            raise LeaseLost("heartbeat_unconfirmed")\n        sent_at',
+                '        if False:\n            raise LeaseLost("heartbeat_unconfirmed")\n        sent_at',
             )
         ],
     ),
