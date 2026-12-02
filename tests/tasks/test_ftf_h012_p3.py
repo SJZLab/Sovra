@@ -121,6 +121,8 @@ class FakeAPI:
         self.version_header = "X-Snapshot-Id"
         self.cursor_override: dict[str, Any] = {}
         self.body_override: bytes | None = None
+        # The version served for the page starting at a given offset (overrides `version`).
+        self.version_at: dict[str, str] = {}
 
     def handle(self, url: str, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
         self.requests.append((url, dict(headers)))
@@ -135,7 +137,8 @@ class FakeAPI:
         if str(start) in self.cursor_override:
             following = self.cursor_override[str(start)]
         body = self.body_override or json.dumps({"items": chunk, "next": following}).encode()
-        h = {self.version_header: self.version} if self.version is not None else {}
+        version = self.version_at.get(str(start), self.version)
+        h = {self.version_header: version} if version is not None else {}
         return 200, h, body
 
 
@@ -224,6 +227,9 @@ def part_g() -> None:
         "version header with a colon": {**CONFIG, "version_header": "X-A: b"},
         "version header equal to the auth header": {**CONFIG, "version_header": "authorization"},
         "auth header Cookie": {**CONFIG, "auth_header": "Cookie"},
+        "auth header Accept": {**CONFIG, "auth_header": "Accept"},
+        "auth header Proxy-Authorization": {**CONFIG, "auth_header": "Proxy-Authorization"},
+        "auth header proxy-anything": {**CONFIG, "auth_header": "proxy-x"},
         "auth header Content-Length": {**CONFIG, "auth_header": "Content-Length"},
         "auth header a number": {**CONFIG, "auth_header": 1},
         "fields null for a trace export": {**CONFIG, "fields": None},
@@ -251,6 +257,8 @@ def part_g() -> None:
         "an extra key": json.dumps({"value": "x", "header": "y"}),
         "a blank value": json.dumps({"value": ""}),
         "a value with a newline": json.dumps({"value": "a\r\nX-Injected: 1"}),
+        "a value that is not latin-1": json.dumps({"value": "Bearer \u4e2d"}),
+        "a value with U+2028": json.dumps({"value": "Bearer a\u2028b"}),
         "a value a number": json.dumps({"value": 5}),
         "a value over 4096 chars": json.dumps({"value": "a" * 4097}),
     }.items():
@@ -486,6 +494,33 @@ def part_b() -> None:
         finally:
             h1.s3.guarded_stream_fetch = saved_stream
         check("B-LENGTH", f"{label}: {want} (got {got})", got == want)
+    import http.client as _http
+
+    for exc in (
+        _http.BadStatusLine("garbage"),
+        _http.LineTooLong("header line"),
+        _http.HTTPException("got more than 100 headers"),
+        _http.RemoteDisconnected("closed"),
+    ):
+        with h1.wire(FakeAPI(), stream_error=exc):
+            got = code_of(
+                lambda: rest.snapshot_rest_source(grant(), transport(), sleep=lambda s: None)
+            )
+        check(
+            "B-MALFORMED",
+            f"a malformed answer ({type(exc).__name__}) is a transient source_unavailable, never a raw error (got {got})",
+            got == "source_unavailable~",
+        )
+    check(
+        "B-LATIN1",
+        "a latin-1 credential is accepted",
+        code_of(
+            lambda: rest.parse_rest_source_grant(
+                CONFIG, json.dumps({"value": "Bearer caf\u00e9"}), source_type="api"
+            )
+        )
+        is None,
+    )
 
 
 def part_p() -> None:
@@ -635,6 +670,39 @@ def part_e() -> None:
         "E-DRIFT", "a page served under another version is source_changed", got == "source_changed"
     )
     api.version = "snap-1"
+    for label, served in {
+        "another version": "snap-2",
+        "an upper-cased version": "SNAP-1",
+        "a version with a trailing space": "snap-1 ",
+        "a version with a leading space": " snap-1",
+        "a version with a suffix": "snap-1x",
+        "a prefix of the version": "snap-",
+    }.items():
+        api.version_at = {"50": served}
+        with h1.wire(api):
+            got = code_of(
+                lambda: list(
+                    rest.rest_extract_chunks(g, snap, transport(), None, sleep=lambda s: None)
+                )
+            )
+        check(
+            "E-DRIFT",
+            f"page 2 of one step served under {label} ({served!r}) is source_changed (got {got})",
+            got == "source_changed",
+        )
+        api.version_at = {"100": served}
+        with h1.wire(api):
+            got = code_of(
+                lambda: list(
+                    rest.rest_extract_chunks(g, snap, transport(), "100", sleep=lambda s: None)
+                )
+            )
+        check(
+            "E-DRIFT",
+            f"the first page a resumed step reads, served under {label}, is source_changed (got {got})",
+            got == "source_changed",
+        )
+    api.version_at = {}
     for label, override in {
         "a cursor pointing back to the same page": {"50": "50"},
         "a cursor cycle": {"50": "100", "100": "50"},

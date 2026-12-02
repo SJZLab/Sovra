@@ -67,7 +67,9 @@ info:
     count, size and fingerprint pinned at create, so a source that changed while it was read is
     `source_changed`), and `api` / `agent_traces` / `production_conversations` (REST JSON,
     FTF-H012-P3: bounded cursor pages with 429 backoff, the source's declared snapshot id pinned on
-    every page, a trace export carries only its approved fields); any other source type is 409
+    every page, a trace export carries only its approved fields; for these the snapshot's
+    `snapshot_object_count` is the first page's record count and `snapshot_source_bytes` is 0 --
+    estimates until the export completes, Section 67.1); any other source type is 409
     `connector_not_available` and an `upload` connection is 409 `not_an_ingestion_source`. Responses carry identifiers, digests, counts,
     stable codes and times; never a bucket, a prefix, a source key, an endpoint, a host, a
     database, a table, a storage key or a credential.

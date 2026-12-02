@@ -105,9 +105,18 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}")
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{0,63}")
 _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,63}")
 _PORTS = {"http": 80, "https": 443}
-# Hop-by-hop or transport headers a grant may not set or read as its version.
+# Hop-by-hop, transport or request headers a grant may not set or read as its version (`accept`
+# is the connector's own; a `proxy-*` header would address an intermediary, not the source).
 _RESERVED_HEADERS = frozenset(
-    {"host", "content-length", "transfer-encoding", "connection", "cookie", "set-cookie"}
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "cookie",
+        "set-cookie",
+        "accept",
+    }
 )
 _SHA = re.compile(r"[0-9a-f]{64}")
 
@@ -155,6 +164,7 @@ def _header(value: object) -> str:
         not isinstance(value, str)
         or _HEADER.fullmatch(value) is None
         or value.lower() in _RESERVED_HEADERS
+        or value.lower().startswith("proxy-")
     ):
         raise SourceIngestionError("source_config_invalid")
     return value.lower()
@@ -186,6 +196,11 @@ def parse_rest_source_grant(
     if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
         raise SourceIngestionError("source_config_invalid")
     value = _text(secret["value"], 4096)
+    try:
+        # An HTTP header value travels as latin-1: anything else cannot be sent at all.
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        raise SourceIngestionError("source_config_invalid") from None
     if not value:
         raise SourceIngestionError("source_config_invalid")
     endpoint = _text(config["endpoint"], 2048)
@@ -327,6 +342,9 @@ def _fetch_page(
             PrivacyBoundaryError,
             SecurityProfileEnforcementError,
             OSError,
+            # A malformed answer (status line, header line, header count) is the source's
+            # outage, never an unhandled error that would leave the step leased.
+            HTTPException,
         ) as exc:
             raise _refusal(exc) from None
         try:
