@@ -662,3 +662,24 @@ test("P4 severity 1: a pending export never says 'Nothing was changed'; the name
   await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
   expect(posts().length).toBe(0);
 });
+
+test("P4-F4 an unknown code on a failed (409 + row) or pending (503 + row) export is shown once, in its own <bdi>", async () => {
+  for (const [status, row, box] of [
+    [409, exportRow(EXPORT_FAILED, "failed"), "export-failed"],
+    [503, exportRow(EXPORT_DONE, "pending"), "export-resumable"],
+  ] as const) {
+    install(base(), [[status, { detail: "brand_new_code_x", export: row }]]);
+    mount("ar");
+    await settled();
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId(box)).toBeTruthy());
+    const el = screen.getByTestId(box);
+    expect((el.textContent ?? "").split("brand_new_code_x").length - 1, box).toBe(1);
+    const bdis = Array.from(el.querySelectorAll("bdi")).filter(
+      (b) => b.textContent === "brand_new_code_x",
+    );
+    expect(bdis.length, box).toBe(1);
+    expect(el.textContent, box).not.toContain("Nothing was changed");
+    cleanup();
+  }
+});

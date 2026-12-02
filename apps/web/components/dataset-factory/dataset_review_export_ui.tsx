@@ -440,7 +440,7 @@ export function ExportSection({
         <div data-testid="export-failed">
           <p role="alert">
             <StatusBadge state="failed" locale={locale} /> {tr("failedExport")} {r.reason}
-            {outcome.code ? (
+            {r.known && outcome.code ? (
               <>
                 {" "}
                 (<bdi>{outcome.code}</bdi>)
