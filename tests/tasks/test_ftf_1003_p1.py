@@ -1702,6 +1702,11 @@ def probe_suite() -> None:
 
     validated: list[object] = []
     plugin_groups: list[str] = []
+
+    def load_plugins_by_group(group: str) -> dict[str, object]:
+        plugin_groups.append(group)
+        return {}
+
     stubs = {
         "vllm": types.ModuleType("vllm"),
         "vllm.envs": types.SimpleNamespace(
@@ -1715,9 +1720,7 @@ def probe_suite() -> None:
             make_arg_parser=make_arg_parser, validate_parsed_serve_args=validated.append
         ),
         "vllm.utils.argparse_utils": types.SimpleNamespace(FlexibleArgumentParser=Flexible),
-        "vllm.plugins": types.SimpleNamespace(
-            load_plugins_by_group=lambda group: plugin_groups.append(group) or {}
-        ),
+        "vllm.plugins": types.SimpleNamespace(load_plugins_by_group=load_plugins_by_group),
     }
     versions = {"vllm": "0.34.0", "setuptools": "84.2.1"}
 
