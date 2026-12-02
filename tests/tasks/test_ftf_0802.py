@@ -706,7 +706,8 @@ EXPIRED_TAIL = (
     "AND compute_device_leases.state IN (__[POSTCOMPILE_state_1]) AND compute_lease_heartbeats.provider = %(provider_1)s "
     # FTF-0809-P2: a claim row of a lease that never beat (no job) is the orphan sweep's, never the reaper's.
     "AND compute_lease_heartbeats.job_id IS NOT NULL "
-    "AND (compute_lease_heartbeats.reaped_at IS NOT NULL OR compute_lease_heartbeats.expires_at <= now()) "
+    # FTF-0802-F1: a further grace of one interval (the row's own) past the expiry.
+    "AND (compute_lease_heartbeats.reaped_at IS NOT NULL OR compute_lease_heartbeats.expires_at + make_interval(%(make_interval_1)s, %(make_interval_2)s, %(make_interval_3)s, %(make_interval_4)s, %(make_interval_5)s, %(make_interval_6)s, compute_lease_heartbeats.interval_seconds) <= now()) "
     "ORDER BY compute_lease_heartbeats.expires_at, compute_lease_heartbeats.lease_id"
 )
 UNBEATEN_SQL = (
@@ -1159,6 +1160,7 @@ def part_s(m: Any = store) -> None:
                 "organization_id_2": ORG,
                 "state_1": ["active"],
                 "provider_1": "Local_NVIDIA ",
+                **{f"make_interval_{i}": 0 for i in range(1, 7)},
             }
             and h.db.calls[0][0] == ORG,
         )
@@ -1213,12 +1215,13 @@ def part_s(m: Any = store) -> None:
         sql, params = h.db.calls[1][1], h.db.calls[1][2]
         check(
             "S7",
-            "the unbeaten query is pinned (no heartbeat row, past acquired_at + expiry)",
+            "the unbeaten query is pinned (no heartbeat row, past acquired_at + expiry + grace)",
             sql == UNBEATEN_SQL,
         )
         check(
             "S7",
-            "...its parameters carry the provider as given and the server expiry",
+            "F1: ...its parameters carry the provider as given and the server expiry plus one "
+            "interval of grace (25 + 10)",
             params
             == {
                 "organization_id_1": ORG,
@@ -1230,7 +1233,7 @@ def part_s(m: Any = store) -> None:
                 "make_interval_4": 0,
                 "make_interval_5": 0,
                 "make_interval_6": 0,
-                "make_interval_7": 25,
+                "make_interval_7": 35,
             },
         )
         check("S7", "...and returns the ids as text", ids == [str(LEASE), str(JOB)])
@@ -1769,15 +1772,31 @@ def part_w(m: Any = wh) -> None:
         a.to_dict()
         == {"status": "MISSED", "lease_id": str(LEASE), "seq": base, "code": "stale_seq"},
     )
-    hb = heartbeater(m, Port(RuntimeError(), RuntimeError()), Clock(0.0, 89.999, 90.0))
+    hb = heartbeater(m, Port(RuntimeError(), RuntimeError()), Clock(0.0, 59.999, 60.0))
     first_miss = hb.beat("running")
     check(
         "W4",
-        "misses are tolerated until the last confirmation is one expiry old",
+        "F1: misses are tolerated until the worker deadline: last confirmation + expiry - interval "
+        "(90 - 30 = 60 s), strictly before the server expiry",
         first_miss.status == "MISSED"
         and code_of(lambda: hb.beat("running")) == "LOST:heartbeat_unconfirmed",
     )
-    hb = heartbeater(m, Port("ok", RuntimeError(), RuntimeError()), Clock(0.0, 100.0, 189.0, 190.0))
+    port = Port()
+    hb = heartbeater(m, port, Clock(0.0, 60.0))
+    check(
+        "W4",
+        "F1: at the deadline the worker stops BEFORE sending (no beat is signed or stored)",
+        code_of(lambda: hb.beat("running")) == "LOST:heartbeat_unconfirmed" and port.tokens == [],
+    )
+    hb = heartbeater(m, Port(), Clock(10.0), granted_at=4.0)
+    check(
+        "W4",
+        "F1: the first deadline counts from the grant (granted_at), never from later: 4 + 90 - 30",
+        hb.deadline() == 64.0,
+    )
+    hb = heartbeater(m, Port(), Clock(10.0), granted_at=99.0)
+    check("W4", "F1: a grant time in the future is clamped to now", hb.deadline() == 70.0)
+    hb = heartbeater(m, Port("ok", RuntimeError(), RuntimeError()), Clock(0.0, 50.0, 109.0, 110.0))
     hb.beat("running")
     check(
         "W4",
@@ -2384,6 +2403,7 @@ def part_c() -> None:
             project_id=str(PROJECT),
             job_id=str(JOB),
             holder_ref="holder-1",
+            fencing_epoch=7,
             resource_id=None,
             claimed=False,
         )
@@ -2429,8 +2449,9 @@ def part_c() -> None:
             req.lease_id,
             req.provider,
             req.holder_ref,
+            req.fencing_epoch,
         )
-        == (str(ORG), str(PROJECT), str(JOB), str(LEASE), "local_nvidia", "holder-1")
+        == (str(ORG), str(PROJECT), str(JOB), str(LEASE), "local_nvidia", "holder-1", 7)
         and (req.max_attempts, req.deadline_seconds) == (2, 30.0)
         and req.request_id.startswith("reap-")
         and len(req.request_id) == 5 + 36
@@ -2574,6 +2595,7 @@ def part_c() -> None:
         project_id=str(PROJECT),
         job_id=str(JOB),
         holder_ref="holder-b",
+        fencing_epoch=11,
         resource_id=KUBE,
         claimed=True,
     )
@@ -2582,6 +2604,7 @@ def part_c() -> None:
         project_id=str(ORG_B),
         job_id=str(JOB),
         holder_ref="h",
+        fencing_epoch=12,
         resource_id="kube-2",
         claimed=True,
     )
@@ -2667,6 +2690,7 @@ def part_c() -> None:
                     project_id=str(PROJECT),
                     job_id=str(JOB),
                     holder_ref="holder-1",
+                    fencing_epoch=7,
                     resource_id=None,
                     claimed=True,
                 )
@@ -2701,10 +2725,19 @@ def part_c() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def run_child(argv: list[str], seconds: float, hook: Any = None) -> tuple[Any, float]:
+def far() -> float:
+    return time.monotonic() + 3600.0
+
+
+def run_child(
+    argv: list[str], seconds: float, hook: Any = None, record: Any = None
+) -> tuple[Any, float]:
     """`supervisor._run_child` on a real process group, with or without the heartbeat set."""
     work = Path(tempfile.mkdtemp(prefix="ftf0802-h-"))
+    if hook is not None and len(hook) == 2:
+        hook = (*hook, far)
     token = wh.RUN_HEARTBEAT.set(hook)
+    recorded = wh.RUN_TRAINER_RECORD.set(record)
     started = time.monotonic()
     try:
         result: Any = sup._run_child(
@@ -2717,6 +2750,7 @@ def run_child(argv: list[str], seconds: float, hook: Any = None) -> tuple[Any, f
     except sup.AxolotlRunError as exc:
         result = exc
     finally:
+        wh.RUN_TRAINER_RECORD.reset(recorded)
         wh.RUN_HEARTBEAT.reset(token)
     return result, time.monotonic() - started
 
@@ -2829,7 +2863,10 @@ def part_h(m: Any = wh) -> None:
     check(
         "H5",
         "inside beating() the hook beats on the heartbeater's interval",
-        hook is not None and hook[1] == 7.0 and type(hook[1]) is float,
+        hook is not None
+        and hook[1] == 7.0
+        and type(hook[1]) is float
+        and hook[2] == hb.deadline,
     )
     check(
         "H5",
@@ -3032,8 +3069,22 @@ WORKER_FAULTS = [
         [("            if refused.code in FENCED_CODES:\n", "            if False:\n")],
     ),
     (
-        "never_unconfirmed",
-        [("        if now - self._confirmed >= self._expiry:\n", "        if False:\n")],
+        "beats_past_the_deadline",
+        [
+            (
+                "        if now >= self.deadline():\n            raise LeaseLost(\"heartbeat_unconfirmed\")\n        sent_at",
+                "        if False:\n            raise LeaseLost(\"heartbeat_unconfirmed\")\n        sent_at",
+            )
+        ],
+    ),
+    (
+        "no_deadline_margin",
+        [
+            (
+                "        return self._confirmed + self._expiry - self._interval\n",
+                "        return self._confirmed + self._expiry\n",
+            )
+        ],
     ),
     (
         "other_project_reaped",

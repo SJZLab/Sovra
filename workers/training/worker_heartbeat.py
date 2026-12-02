@@ -255,8 +255,8 @@ class Heartbeater:
         return BeatOutcome(status="ACCEPTED", lease_id=b.lease_id, seq=seq)
 
     def _missed(self, now: float, seq: int, code: str) -> BeatOutcome:
-        if now >= self.deadline():
-            raise LeaseLost("heartbeat_unconfirmed")
+        # `beat` refused to send at or past the deadline, so a miss is always before it; the next
+        # beat at the deadline raises `LeaseLost("heartbeat_unconfirmed")`.
         return BeatOutcome(status="MISSED", lease_id=self._binding.lease_id, seq=seq, code=code)
 
 
