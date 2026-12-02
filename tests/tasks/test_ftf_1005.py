@@ -389,6 +389,30 @@ def main() -> int:
         (other.live, other.code) == (False, "native_health_not_discriminating"),
     )
 
+    # the per-endpoint memory is exact: endpoints differing only by case are different endpoints
+    def scripted(method: str, url: str, **kw: Any) -> tuple[int, bytes]:
+        path = url.split("/", 3)[3]
+        catch_all = "host-a" in url  # only the lower-case spelling is a catch-all front
+        if path == "health":
+            return 200, b""
+        if path.startswith("health-"):
+            return (200 if catch_all else 404), b""
+        if path == "v1/models":
+            auth = kw.get("headers") or {}
+            return (200, json.dumps({"data": [{"id": SERVED}]}).encode()) if auth else (401, b"")
+        return 200, json.dumps(good_answer(json.loads(kw["body"]))).encode()
+
+    memory = shc.ServingHealthChecks(http=scripted)
+    check(
+        "exact-case endpoint passes the absent-route check",
+        memory.check("Host-A:1", SERVED, KEY).ready,
+    )
+    lowered = memory.check("host-a:1", SERVED, KEY)
+    check(
+        "a differently-cased endpoint is not covered by that memory",
+        (lowered.live, lowered.code) == (False, "native_health_not_discriminating"),
+    )
+
     # the discrimination probe must get a real "no such route" (404); silence proves nothing
     def silent_absent(method: str, url: str, **kw: Any) -> tuple[int, bytes]:
         if method == "GET" and url.rsplit("/", 1)[-1].startswith("health-"):
