@@ -89,6 +89,7 @@ x-provisioning-security:
     - admission_probe
     - egress_probe
     - probe_cleanup
+    - object_storage
   finding_codes:
     - kubernetes_api_unavailable
     - namespace_missing
@@ -121,6 +122,20 @@ x-provisioning-security:
     - positive_egress_control_failed
     - egress_probe_escaped
     - probe_cleanup_failed
+    - storage_identity_binding_missing
+    - storage_identity_binding_mismatch
+    - storage_identity_foreign_binding
+    - storage_secret_missing
+    - storage_secret_literal
+    - storage_token_missing
+    - storage_token_undeclared
+    - storage_token_audience_invalid
+    - storage_token_expiry_too_long
+    - storage_token_duplicate
+    - storage_injection_unexpected
+    - storage_endpoint_not_allowed_egress
+    - storage_endpoint_not_private
+    - storage_endpoint_unresolved
 x-byoc-kubernetes:
   # FTF-0804-P1/P2/P3a/P3b (Sections 18 and 20): the byoc_kubernetes ComputeProvider (P2: validate
   # and the GPU qualification path; P3a: estimate, FTF-0806's estimator on the live GPU node pool,
