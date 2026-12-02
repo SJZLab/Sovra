@@ -55,6 +55,13 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal, Protocol
 
+from packages.security.url_policy import (
+    ConnectionPolicy,
+    OutboundPolicyError,
+    normalize_host_literal,
+    validate_resolved_address,
+)
+
 __all__ = [
     "ADMISSION_PROBES",
     "CONTROLS",
@@ -71,6 +78,10 @@ __all__ = [
     "SubprocessKubectl",
     "admit_provisioning",
     "build_job_pod_manifest",
+    "CLOUD_IDENTITIES",
+    "CloudIdentity",
+    "ObjectStorage",
+    "storage_pod_parts",
     "run_security_probes",
     "validate_cluster_controls",
 ]
@@ -87,6 +98,7 @@ CONTROLS: tuple[str, ...] = (
     "admission_probe",
     "egress_probe",
     "probe_cleanup",
+    "object_storage",
 )
 FINDING_CODES: tuple[str, ...] = (
     "kubernetes_api_unavailable",
@@ -120,6 +132,21 @@ FINDING_CODES: tuple[str, ...] = (
     "positive_egress_control_failed",
     "egress_probe_escaped",
     "probe_cleanup_failed",
+    # FTF-0804-P4: the job's object storage identity and endpoint.
+    "storage_identity_binding_missing",
+    "storage_identity_binding_mismatch",
+    "storage_identity_foreign_binding",
+    "storage_secret_missing",
+    "storage_secret_literal",
+    "storage_token_missing",
+    "storage_token_undeclared",
+    "storage_token_audience_invalid",
+    "storage_token_expiry_too_long",
+    "storage_token_duplicate",
+    "storage_injection_unexpected",
+    "storage_endpoint_not_allowed_egress",
+    "storage_endpoint_not_private",
+    "storage_endpoint_unresolved",
 )
 ADMISSION_PROBES: tuple[str, ...] = ("privileged", "host_path", "host_network", "run_as_root")
 PROBE_LABEL = "sovra.io/provisioning-probe"
@@ -237,6 +264,203 @@ class Endpoint:
 
 
 @dataclass(frozen=True)
+class CloudIdentity:
+    """One cloud's workload identity: the ServiceAccount annotation that binds it, the shape of
+    that binding, the audience of the projected token it exchanges (None: no token in the pod,
+    the node's metadata server federates), and exactly what that cloud's mutating webhook may
+    inject into the pod (env names and the token volume). Nothing outside this table is accepted
+    in the dry-run pod."""
+
+    annotation: str
+    binding: re.Pattern[str]
+    audience: str | None
+    token_volume: str | None
+    token_dir: str | None
+    token_file: str | None
+    binding_env: str | None
+    token_env: str | None
+    webhook_env: frozenset[str]
+    pod_labels: Mapping[str, str]
+
+
+CLOUD_IDENTITIES: Mapping[str, CloudIdentity] = {
+    "eks": CloudIdentity(
+        annotation="eks.amazonaws.com/role-arn",
+        binding=re.compile(r"arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}"),
+        audience="sts.amazonaws.com",
+        token_volume="aws-iam-token",
+        token_dir="/var/run/secrets/eks.amazonaws.com/serviceaccount",
+        token_file="token",
+        binding_env="AWS_ROLE_ARN",
+        token_env="AWS_WEB_IDENTITY_TOKEN_FILE",
+        webhook_env=frozenset(
+            {
+                "AWS_ROLE_ARN",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "AWS_STS_REGIONAL_ENDPOINTS",
+                "AWS_DEFAULT_REGION",
+                "AWS_REGION",
+            }
+        ),
+        pod_labels={},
+    ),
+    "gke": CloudIdentity(
+        annotation="iam.gke.io/gcp-service-account",
+        binding=re.compile(
+            r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com"
+        ),
+        audience=None,
+        token_volume=None,
+        token_dir=None,
+        token_file=None,
+        binding_env=None,
+        token_env=None,
+        webhook_env=frozenset(),
+        pod_labels={},
+    ),
+    "aks": CloudIdentity(
+        annotation="azure.workload.identity/client-id",
+        binding=re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+        audience="api://AzureADTokenExchange",
+        token_volume="azure-identity-token",
+        token_dir="/var/run/secrets/azure/tokens",
+        token_file="azure-identity-token",
+        binding_env="AZURE_CLIENT_ID",
+        token_env="AZURE_FEDERATED_TOKEN_FILE",
+        webhook_env=frozenset(
+            {
+                "AZURE_CLIENT_ID",
+                "AZURE_TENANT_ID",
+                "AZURE_FEDERATED_TOKEN_FILE",
+                "AZURE_AUTHORITY_HOST",
+            }
+        ),
+        pod_labels={"azure.workload.identity/use": "true"},
+    ),
+}
+_IDENTITY_ANNOTATIONS = frozenset(c.annotation for c in CLOUD_IDENTITIES.values())
+TOKEN_MAX_SECONDS = 3600
+STORAGE_MODES = ("workload_identity", "secret_reference")
+# The non-secret storage settings the job reads; the credentials of `secret_reference` come only
+# from these Secret keys, through secretKeyRef (never a literal, never envFrom, never a volume).
+STORAGE_ENV = (
+    "SOVRA_OBJECT_STORE_ENDPOINT",
+    "SOVRA_OBJECT_STORE_BUCKET",
+    "SOVRA_OBJECT_STORE_PREFIX",
+    "SOVRA_OBJECT_STORE_IDENTITY",
+)
+SECRET_ENV: Mapping[str, str] = {
+    "AWS_ACCESS_KEY_ID": "access_key_id",
+    "AWS_SECRET_ACCESS_KEY": "secret_access_key",
+}
+_BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+_PREFIX = re.compile(r"([a-z0-9][a-z0-9_.-]{0,62}/){1,8}")
+
+
+@dataclass(frozen=True)
+class ObjectStorage:
+    """The job's private object store (FTF-0804-P4): a declared endpoint (it must be the
+    target's allowed egress and resolve only to private addresses), the bucket and prefix (the
+    BYOC provider derives both from organisation and project), and ONE declared identity mode:
+    `workload_identity` (a cloud kind and the binding its ServiceAccount must carry) or
+    `secret_reference` (credentials only from the named Secret, through secretKeyRef)."""
+
+    endpoint: Endpoint
+    bucket: str
+    prefix: str
+    mode: str
+    cloud: str | None = None
+    binding: str | None = None
+    secret_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.endpoint, Endpoint):
+            raise ValueError("storage endpoint must be an Endpoint")
+        if not isinstance(self.bucket, str) or not _BUCKET.fullmatch(self.bucket):
+            raise ValueError("storage bucket must be a lowercase S3 bucket name")
+        if not isinstance(self.prefix, str) or not _PREFIX.fullmatch(self.prefix):
+            raise ValueError("storage prefix must be lowercase path segments ending in /")
+        if self.mode not in STORAGE_MODES:
+            raise ValueError("storage mode must be workload_identity or secret_reference")
+        if self.mode == "workload_identity":
+            identity = CLOUD_IDENTITIES.get(str(self.cloud))
+            if identity is None:
+                raise ValueError("workload_identity needs a cloud kind: eks, gke or aks")
+            if not isinstance(self.binding, str) or not identity.binding.fullmatch(self.binding):
+                raise ValueError("the workload identity binding does not match its cloud kind")
+            if self.secret_name is not None:
+                raise ValueError("workload_identity takes no secret")
+        else:
+            if self.cloud is not None or self.binding is not None:
+                raise ValueError("secret_reference takes no cloud kind or binding")
+            if not isinstance(self.secret_name, str) or not _DNS_LABEL.fullmatch(self.secret_name):
+                raise ValueError("secret_reference needs a Secret name (DNS-1123 label)")
+
+    @property
+    def identity(self) -> CloudIdentity | None:
+        return CLOUD_IDENTITIES.get(str(self.cloud)) if self.mode == "workload_identity" else None
+
+
+def storage_pod_parts(
+    storage: ObjectStorage | None,
+) -> tuple[
+    list[dict[str, object]], list[dict[str, object]], list[dict[str, object]], dict[str, str]
+]:
+    """(env, volumes, volume mounts, pod labels) the job pod carries for its storage: nothing at
+    all when no storage is declared (nothing implicit)."""
+    if storage is None:
+        return [], [], [], {}
+    env: list[dict[str, object]] = [
+        {
+            "name": "SOVRA_OBJECT_STORE_ENDPOINT",
+            "value": f"{storage.endpoint.host}:{storage.endpoint.port}",
+        },
+        {"name": "SOVRA_OBJECT_STORE_BUCKET", "value": storage.bucket},
+        {"name": "SOVRA_OBJECT_STORE_PREFIX", "value": storage.prefix},
+        {"name": "SOVRA_OBJECT_STORE_IDENTITY", "value": storage.mode},
+    ]
+    volumes: list[dict[str, object]] = []
+    mounts: list[dict[str, object]] = []
+    identity = storage.identity
+    if identity is None:
+        for name, key in SECRET_ENV.items():
+            env.append(
+                {
+                    "name": name,
+                    "valueFrom": {"secretKeyRef": {"name": storage.secret_name, "key": key}},
+                }
+            )
+        return env, volumes, mounts, {}
+    if identity.binding_env is not None:
+        env.append({"name": identity.binding_env, "value": str(storage.binding)})
+    if identity.token_volume is not None:
+        assert identity.token_dir and identity.token_file and identity.token_env
+        env.append(
+            {"name": identity.token_env, "value": f"{identity.token_dir}/{identity.token_file}"}
+        )
+        volumes.append(
+            {
+                "name": identity.token_volume,
+                "projected": {
+                    "sources": [
+                        {
+                            "serviceAccountToken": {
+                                "audience": identity.audience,
+                                "expirationSeconds": TOKEN_MAX_SECONDS,
+                                "path": identity.token_file,
+                            }
+                        }
+                    ]
+                },
+            }
+        )
+        mounts.append(
+            {"name": identity.token_volume, "mountPath": identity.token_dir, "readOnly": True}
+        )
+    return env, volumes, mounts, dict(identity.pod_labels)
+
+
+@dataclass(frozen=True)
 class ProvisioningTarget:
     """Where a job is about to run and what it must be able to (and not) reach. `job_labels` are
     the labels the job's pods carry; the namespace's NetworkPolicy must select them."""
@@ -250,6 +474,7 @@ class ProvisioningTarget:
     denied_egress: Endpoint
     gpu_count: int = 1
     read_only_root_filesystem: bool = True
+    storage: ObjectStorage | None = None
 
     def __post_init__(self) -> None:
         for what, value in (
@@ -278,6 +503,8 @@ class ProvisioningTarget:
             raise ValueError("gpu_count must be an int in 0..16")
         if type(self.read_only_root_filesystem) is not bool:
             raise ValueError("read_only_root_filesystem must be a bool")
+        if self.storage is not None and not isinstance(self.storage, ObjectStorage):
+            raise ValueError("storage must be an ObjectStorage")
 
 
 Outcome = Literal["violated", "indeterminate"]
@@ -468,15 +695,29 @@ def build_job_pod_manifest(target: ProvisioningTarget, name: str) -> dict[str, o
     if target.gpu_count:
         limits[GPU_RESOURCE] = str(target.gpu_count)
     resources = {"requests": dict(limits), "limits": limits}
-    return _pod(
+    env, volumes, mounts, labels = storage_pod_parts(target.storage)
+    pod = _pod(
         name,
         target,
-        target.job_labels,
+        {**target.job_labels, **labels},
         target.job_image,
         ("python", "-m", "workers.training"),
         resources,
         target.read_only_root_filesystem,
     )
+    if target.storage is not None:
+        spec = _as_dict(pod["spec"])
+        container = spec["containers"][0]
+        container["env"] = env
+        if volumes:
+            spec["volumes"] = volumes
+            container["volumeMounts"] = mounts
+    return pod
+
+
+def _as_dict(value: object) -> dict:
+    assert isinstance(value, dict)
+    return value
 
 
 _PROBE_RESOURCES: Mapping[str, object] = {
@@ -782,6 +1023,244 @@ def _check_pod_spec(run: _Run, pod: dict, service_account: dict) -> None:
         limits = (main.get("resources") or {}).get("limits") or {}
         if str(limits.get(GPU_RESOURCE)) != str(run.target.gpu_count):
             run.find("job_pod", "gpu_request_missing", "violated", GPU_RESOURCE)
+    _check_storage_pod(run, spec)
+
+
+# --- FTF-0804-P4: object storage identity and endpoint ------------------------------------
+
+_STORAGE_POLICY = ConnectionPolicy(name="ftf-0804-object-storage")
+_SERVICE_HOST = re.compile(r"([a-z0-9-]{1,63})\.([a-z0-9-]{1,63})\.svc(\.cluster\.local)?\.?")
+_NSLOOKUP_ADDRESS = re.compile(r"^Address(?:\s+\d+)?:\s*(\S+)\s*$")
+
+
+def _private_storage_address(host: str, text: str) -> bool:
+    """True only for a private (RFC 1918 / unique-local) address that is not loopback,
+    link-local or a cloud metadata address (the URL policy's unconditional deny list), for a
+    host that is not a metadata hostname."""
+    ip = normalize_host_literal(text)
+    if ip is None:
+        return False
+    policy = ConnectionPolicy(
+        name=_STORAGE_POLICY.name, explicit_private_allowlist=_PRIVATE_NETWORKS
+    )
+    try:
+        validate_resolved_address(host, ip, policy)
+    except OutboundPolicyError:
+        return False
+    return any(ip in network for network in _PRIVATE_NETWORKS)
+
+
+def _classify_addresses(run: _Run, addresses: Sequence[str]) -> None:
+    storage = run.target.storage
+    assert storage is not None
+    run.evidence["storage_endpoint_addresses"] = list(addresses)
+    if not addresses:
+        run.find(
+            "object_storage", "storage_endpoint_unresolved", "indeterminate", storage.endpoint.host
+        )
+        return
+    # Every answer must be private: one public, loopback, link-local or metadata answer in a
+    # mixed response is refused (DNS could hand the job that one).
+    for address in addresses:
+        if not _private_storage_address(storage.endpoint.host, address):
+            run.find("object_storage", "storage_endpoint_not_private", "violated", address)
+
+
+def _check_storage_account(run: _Run, account: Mapping[str, object]) -> None:
+    """The ServiceAccount carries exactly the declared workload identity binding, and no binding
+    at all for any other cloud or for the other mode (nothing implicit)."""
+    storage = run.target.storage
+    metadata = account.get("metadata")
+    annotations = (metadata.get("annotations") if isinstance(metadata, dict) else None) or {}
+    identity = storage.identity if storage is not None else None
+    for key in sorted(_IDENTITY_ANNOTATIONS & set(annotations)):
+        if identity is None or key != identity.annotation:
+            run.find("object_storage", "storage_identity_foreign_binding", "violated", key)
+    if identity is None or storage is None:
+        return
+    bound = annotations.get(identity.annotation)
+    if bound is None:
+        run.find(
+            "object_storage", "storage_identity_binding_missing", "violated", identity.annotation
+        )
+    elif (bound,) != (storage.binding,):
+        run.find(
+            "object_storage", "storage_identity_binding_mismatch", "violated", identity.annotation
+        )
+
+
+def _check_storage_secret(run: _Run) -> None:
+    """The declared Secret exists with the two credential keys. Only its KEY names are read
+    (a go-template over `.data`), never a value."""
+    storage = run.target.storage
+    if storage is None or storage.secret_name is None:
+        return
+    result = run.kubectl(
+        (
+            "-n",
+            run.target.namespace,
+            "get",
+            "secret",
+            storage.secret_name,
+            "--ignore-not-found",
+            "-o",
+            'go-template={{range $k, $v := .data}}{{$k}}{{"\\n"}}{{end}}',
+        ),
+        timeout=KUBECTL_TIMEOUT_SECONDS,
+    )
+    if result.returncode != 0:
+        run.find("object_storage", "storage_secret_missing", "indeterminate", _first_line(result))
+        return
+    keys = set(result.stdout.split())
+    missing = sorted(set(SECRET_ENV.values()) - keys)
+    if missing:
+        run.find(
+            "object_storage", "storage_secret_missing", "violated", ",".join(missing) or "secret"
+        )
+
+
+def _check_storage_endpoint(run: _Run, *, resolve_hostnames: bool) -> None:
+    """The endpoint is the declared allowed egress (the namespace's NetworkPolicy, already shown
+    to open nothing beyond private ranges, is what lets the job reach it). An IP literal or an
+    in-cluster Service name is classified from the live objects; any other hostname is resolved
+    by the probe pod at admission (`resolve_hostnames` False marks it unresolved here)."""
+    storage = run.target.storage
+    if storage is None:
+        return
+    if (storage.endpoint,) != (run.target.allowed_egress,):
+        run.find(
+            "object_storage",
+            "storage_endpoint_not_allowed_egress",
+            "violated",
+            storage.endpoint.host,
+        )
+        return
+    host = storage.endpoint.host
+    if normalize_host_literal(host) is not None:
+        _classify_addresses(run, [host])
+        return
+    service = _SERVICE_HOST.fullmatch(host)
+    if service is None:
+        if not resolve_hostnames:
+            run.find("object_storage", "storage_endpoint_unresolved", "indeterminate", host)
+        return
+    found = run.get_json(
+        "object_storage", ("-n", service.group(2), "get", "service", service.group(1))
+    )
+    if found is None:
+        return
+    raw = found.get("spec")
+    spec: dict = raw if isinstance(raw, dict) else {}
+    if not found or spec.get("type") == "ExternalName":
+        run.find("object_storage", "storage_endpoint_not_private", "violated", host)
+        return
+    ips = [ip for ip in (spec.get("clusterIPs") or [spec.get("clusterIP")]) if ip and ip != "None"]
+    _classify_addresses(run, [str(ip) for ip in ips])
+
+
+def _projected_tokens(spec: dict) -> list[tuple[str, dict]]:
+    tokens = []
+    for volume in spec.get("volumes") or []:
+        projected = volume.get("projected") if isinstance(volume, dict) else None
+        for source in (projected or {}).get("sources") or []:
+            if isinstance(source, dict) and "serviceAccountToken" in source:
+                tokens.append((str(volume.get("name", "")), source["serviceAccountToken"] or {}))
+    return tokens
+
+
+def _check_storage_pod(run: _Run, spec: dict) -> None:
+    """The dry-run pod carries exactly the declared storage parts: the one audience-bound token
+    of the declared cloud (or none), only emptyDir scratch besides it, the declared env, the
+    credentials only through secretKeyRef of the declared Secret, and of a cloud webhook's
+    injection only the closed table's env names and token volume."""
+    storage = run.target.storage
+    identity = storage.identity if storage is not None else None
+    tokens = _projected_tokens(spec)
+    audience = identity.audience if identity is not None else None
+    if audience is None:
+        for name, _ in tokens:
+            run.find("object_storage", "storage_token_undeclared", "violated", name)
+    else:
+        if not tokens:
+            run.find(
+                "object_storage",
+                "storage_token_missing",
+                "violated",
+                str(identity.token_volume) if identity else "",
+            )
+        if len(tokens) > 1:
+            run.find("object_storage", "storage_token_duplicate", "violated", str(len(tokens)))
+        for name, token in tokens:
+            if (token.get("audience"),) != (audience,):
+                run.find(
+                    "object_storage",
+                    "storage_token_audience_invalid",
+                    "violated",
+                    str(token.get("audience") or "none"),
+                )
+            expiry = token.get("expirationSeconds", TOKEN_MAX_SECONDS)
+            if type(expiry) is not int or expiry > TOKEN_MAX_SECONDS:
+                run.find("object_storage", "storage_token_expiry_too_long", "violated", name)
+    allowed_volume = identity.token_volume if identity is not None else None
+    for volume in spec.get("volumes") or []:
+        kinds = set(volume) - {"name"}
+        if kinds == {"emptyDir"} or "hostPath" in kinds:
+            continue
+        if kinds == {"projected"} and (volume.get("name"),) == (allowed_volume,):
+            sources = (volume.get("projected") or {}).get("sources") or []
+            if all(set(s) == {"serviceAccountToken"} for s in sources):
+                continue
+        run.find(
+            "object_storage",
+            "storage_injection_unexpected",
+            "violated",
+            f"volume:{volume.get('name', '')}",
+        )
+    declared = {e["name"]: e for e in storage_pod_parts(storage)[0]}
+    webhook = identity.webhook_env if identity is not None else frozenset()
+    containers = [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]
+    for container in containers:
+        if container.get("envFrom"):
+            run.find("object_storage", "storage_secret_literal", "violated", "envFrom")
+        for entry in container.get("env") or []:
+            name = str(entry.get("name", ""))
+            if name in SECRET_ENV:
+                if entry != declared.get(name):
+                    run.find("object_storage", "storage_secret_literal", "violated", name)
+            elif name in declared:
+                if entry != declared[name]:
+                    run.find(
+                        "object_storage", "storage_injection_unexpected", "violated", f"env:{name}"
+                    )
+            elif name not in webhook or "valueFrom" in entry:
+                run.find(
+                    "object_storage", "storage_injection_unexpected", "violated", f"env:{name}"
+                )
+
+
+def _storage_resolution(run: _Run, pod_name: str) -> None:
+    """Admission: the endpoint as the job's own network sees it, resolved in the probe pod."""
+    storage = run.target.storage
+    if storage is None or (storage.endpoint,) != (run.target.allowed_egress,):
+        return
+    host = storage.endpoint.host
+    if normalize_host_literal(host) is not None:
+        _classify_addresses(run, [host])
+        return
+    result = run.kubectl(
+        ("-n", run.target.namespace, "exec", pod_name, "--", "nslookup", host),
+        timeout=CONNECT_TIMEOUT_SECONDS + 30,
+    )
+    addresses: list[str] = []
+    named = False
+    for line in result.stdout.splitlines():
+        if line.startswith("Name:"):
+            named = True
+            continue
+        found = _NSLOOKUP_ADDRESS.match(line) if named else None
+        if found:
+            addresses.append(found.group(1))
+    _classify_addresses(run, addresses if result.returncode == 0 else [])
 
 
 def _dry_run_job_pod(run: _Run, manifest: Mapping[str, object]) -> dict | None:
@@ -810,7 +1289,9 @@ def _dry_run_job_pod(run: _Run, manifest: Mapping[str, object]) -> dict | None:
     return admitted
 
 
-def _validate(run: _Run, job_manifest: Mapping[str, object]) -> dict | None:
+def _validate(
+    run: _Run, job_manifest: Mapping[str, object], *, resolve_hostnames: bool = True
+) -> dict | None:
     ns, sa = run.target.namespace, run.target.service_account
     kube_system = run.get_json("cluster", ("get", "namespace", "kube-system"))
     if kube_system is None:
@@ -863,6 +1344,10 @@ def _validate(run: _Run, job_manifest: Mapping[str, object]) -> dict | None:
         )
         if account.get("automountServiceAccountToken") is not False:
             run.find("service_account", "service_account_token_automount", "violated", sa)
+    if account is not None:
+        _check_storage_account(run, account)
+    _check_storage_secret(run)
+    _check_storage_endpoint(run, resolve_hostnames=resolve_hostnames)
     _check_rbac(run)
     admitted = _dry_run_job_pod(run, job_manifest)
     if admitted is not None:
@@ -879,7 +1364,13 @@ def validate_cluster_controls(
 ) -> tuple[tuple[ControlFinding, ...], Mapping[str, object]]:
     """The live-object half alone: (findings, evidence). Empty findings = every control held."""
     run = _Run(kubectl, target, clock)
-    _validate(run, job_manifest or build_job_pod_manifest(target, "sovra-job-validation"))
+    # No probe pod here, so a storage hostname that is not an IP literal or an in-cluster Service
+    # cannot be resolved as the job sees it: unresolved (indeterminate), never assumed private.
+    _validate(
+        run,
+        job_manifest or build_job_pod_manifest(target, "sovra-job-validation"),
+        resolve_hostnames=False,
+    )
     return tuple(run.findings), dict(run.evidence)
 
 
@@ -959,6 +1450,7 @@ def _egress_probes(run: _Run, pod_name: str) -> None:
         run.find("egress_probe", "egress_probe_escaped", "violated", str(run.target.denied_egress))
     elif observed is _Seen.UNKNOWN:
         run.find("egress_probe", "probe_result_unknown", "indeterminate", "egress_denied")
+    _storage_resolution(run, pod_name)
 
 
 def _cleanup(run: _Run, run_id: str) -> None:
