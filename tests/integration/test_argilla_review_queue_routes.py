@@ -419,6 +419,7 @@ def section_queue_and_responses(live: Any) -> None:
         )
         check(f"Z4: the restored reviewer can respond again ({r.status})", r.status == 201)
         # A reviewer of ANOTHER project's scope in the same organization is never synced here.
+        baseline = c.call("POST", qpath(org, project, "reviewers", "sync"), "admin", {}).json
         other_scope = identity_store.ensure_review_scope(
             env.factory,
             organization_id=org,
@@ -445,7 +446,20 @@ def section_queue_and_responses(live: Any) -> None:
             client=world.client,
         )
         outsider_name = world.server.users[str(outsider.argilla_user_id)]["username"]
+        with Session(env.owner) as session:
+            grant_membership(
+                session,
+                organization_id=org,
+                issuer=P2.ISSUER,
+                subject="p5-outsider",
+                role="ml_engineer",
+            )
+            session.commit()
         r = c.call("POST", qpath(org, project, "reviewers", "sync"), "admin", {})
+        check(
+            f"Z4: the outsider does not change this project's sync counts ({baseline} -> {r.json})",
+            r.json == baseline,
+        )
         check(
             f"Z4: a reviewer of another project's scope is never synced into this workspace ({r.json})",
             r.status == 200 and outsider_name not in workspace_users(live),
