@@ -1259,9 +1259,17 @@ function ReportInner({
         void loadReview(null);
       });
     const r = review.value;
+    const reviewLink = (
+      <p>
+        <a href={journeyHref("dataset-review", params)} data-testid="link-review">
+          {tr("openReview")}
+        </a>
+      </p>
+    );
     if (r.queue === null)
       return (
         <>
+          {reviewLink}
           <p data-testid="queues-checked">
             {tr("checkedQueuesBefore")} {num(r.checked)}
           </p>
@@ -1295,6 +1303,7 @@ function ReportInner({
     const q = r.queue;
     return (
       <>
+        {reviewLink}
         <dl style={dlStyle} data-testid="queue-facts">
           {fact(
             "queueStatus",
