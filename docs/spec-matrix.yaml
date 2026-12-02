@@ -10057,10 +10057,10 @@ FTF-0807:
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Verified termination compensation and reconciliation
-  evidence_hash: 4390b594d6b21b4b279c7188c5d257e4ceff4f37
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
@@ -10090,7 +10090,15 @@ FTF-0808:
     nothing created; a lease released during the create is caught at the read-back and its Job
     deleted; and the termination lists again after its own release, so a create that landed between
     its list and its release is never believed cleared (UNKNOWN, the charge stays open).
-  proof_state: L2-CERTIFIED
+    DECERTIFIED 2026-12-02 (Law 2 and Law 15; earlier evidence 4390b594): on the local_nvidia path
+    terminate-verified releases the lease row and reads that same row back as its "inventory"; no
+    process, process group or device compute-process check exists, so an active lease whose trainer
+    still runs is answered CLEARED with the charge closed and the device grantable again (found by
+    the FTF-0802 review, confirmed by this task's own certifier). The BYOC path is not affected.
+    Fix in slice FTF-0802-F1 (kill and verify the holder's process group, check the device for
+    compute processes before release, unverifiable -> RECONCILIATION_REQUIRED, on terminate, reap
+    and reconcile); requalification by the same certifier after it merges.
+  proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
@@ -11195,15 +11203,23 @@ FTF-1003:
   proving_symbol: ServingController
   proving_test: tests/tasks/test_ftf_1003_p2.py
 FTF-1004:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LoRA loading
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1002, FTF-1003
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1002, FTF-1003.
+    workers/deploy/adapters/vllm_adapter/lora_loading.py: verify_lora_loading (wrong rank, base,
+    template, tokenizer additions, non-LoRA and cross-tenant adapters refused before launch) and
+    LoraEngineProbe (readiness lists exactly the base and approved adapters, each adapter a child of
+    the base, each route answering the approved output and not the base's). UNWIRED, disclosed:
+    ServingController does not yet serve adapters or take this probe (FTF-1003-P3 owns that wiring), so
+    there is no proving_symbol. Real vLLM output parity on a GPU is proven against a simulated engine
+    and owed on real hardware (the Control plane records the gpu-owed row at certification; text in PR #1226).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1004.py
 FTF-1004A:
   certification_state: NONE
   criticality: MUST
@@ -13563,15 +13579,28 @@ FTF-1803:
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Data-flow diagrams
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-H001, FTF-H027
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-H001, FTF-H027.
+    PROVISIONAL: docs/operations/data_flow_diagrams.md, with no production code (its `files` name
+    only the page and its proof). The map is derived from the code and checked against it: the 12
+    boundary surfaces and the committed manifest's endpoints, profile and digest; the 39 routers
+    mounted on the real app; the 11 process entry points and their commands; the 65 outbound call
+    sites (import-resolved, with their computed route, boundary surface and live or library-only
+    wiring); the cluster and Temporal clients. Every flow is drawn once in Mermaid with its trust
+    boundary (security architecture TB table) and what crosses it. The strict-privacy statement is
+    computed, not asserted: today BLOCKED by 19 call sites outside the boundary (FTF-H027-P4c-B
+    follow-ups, acquisition-stage GitHub and Hugging Face reads under open ruling (c), the
+    local-stack readiness check, the serving controller's engine probes). Negative acceptance: an undocumented content path or an external
+    judge or provider route (settings, manifest or documented flow) turns it RED, shown on an
+    all-bounded copy where it holds. `proving_symbol` stays blank (documentation, no new symbol).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1804.py
 FTF-1805:
   certification_state: NONE
   criticality: MUST
