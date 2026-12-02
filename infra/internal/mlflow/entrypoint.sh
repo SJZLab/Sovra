@@ -11,16 +11,10 @@ secret() {
 }
 
 # `bucket` (the mlflow-bucket one-shot): create MLflow's artifact bucket on its own SeaweedFS
-# instance with its own identity, then exit. The keys are read here, never written into the
-# compose file (FTF-0803 refuses a shell substitution in a service definition).
+# instance with its own identity, waiting (bounded) until the storage answers a signed request;
+# bucket.py reads the keys from the secret files itself and prints every attempt's reason.
 if [ "${1:-}" = bucket ]; then
-	AWS_ACCESS_KEY_ID=$(secret sovra_s3_mlflow_access_key)
-	AWS_SECRET_ACCESS_KEY=$(secret sovra_s3_mlflow_secret_key)
-	export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-	exec python3 -c "import boto3
-s3 = boto3.client('s3', endpoint_url='http://seaweedfs-mlflow:8333', region_name='us-east-1')
-names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])]
-'mlflow-artifacts' in names or s3.create_bucket(Bucket='mlflow-artifacts')"
+	exec python3 /opt/mlflow/bucket.py
 fi
 urlpart() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 

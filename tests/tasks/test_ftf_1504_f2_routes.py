@@ -465,6 +465,8 @@ def test_resolve_ref_crud() -> None:
     github.result = SimpleNamespace(ref="main", resolved_commit_sha="e" * 40)
     for name, value in (
         ("_authorize_project_or_raise", authorize),
+        # FTF-H027-P4c-C: the CRUD reads the project's own security profile.
+        ("get_project", Fake(SimpleNamespace(security_profile="standard"))),
         ("get_target_application_connection", connection),
         ("resolve_ref_to_commit", github),
         ("update_target_application_connection", update),
