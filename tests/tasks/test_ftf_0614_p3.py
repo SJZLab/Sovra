@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import importlib.util
+import io
 import ipaddress
 import json
 import socket
@@ -840,11 +841,104 @@ def _p2() -> Any:
     return module
 
 
+# ------------------------------------------------------------------- C: the worker command
+
+
+def part_c() -> None:
+    from workers.evaluation import __main__ as entry
+
+    p2 = _p2()
+    captured: list[Any] = []
+    status = ["blocked_external"]
+    saved = jr.run_development_suite
+
+    def fake(req_: Any, **kw: Any) -> Any:
+        captured.append((req_, kw))
+        return jr.JobResult(
+            status[0], "gateway_key_not_configured" if status[0] != "recorded" else None
+        )
+
+    base = [
+        "run-development-suite",
+        "--organization-id",
+        str(p2.ORG),
+        "--project-id",
+        str(p2.PROJECT),
+        "--suite-id",
+        str(p2.SUITE),
+        "--model-version-id",
+        str(p2.VERSION),
+        "--adapter",
+        "reference_tool_backend",
+        "--expected-source-fingerprint",
+        p2.FINGERPRINT,
+        "--tenant-namespace",
+        "tenant-a",
+        "--bridge-run-id",
+        "r1",
+        "--max-steps",
+        "1",
+        "--case-seconds",
+        "5",
+        "--run-seconds",
+        "60",
+        "--allowed-tool",
+        "search_records",
+    ]
+    env = {
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/x",
+        "SOVRA_EVALUATION_WORKER_ID": "w1",
+    }
+    jr.run_development_suite = fake
+    try:
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc = entry.main(
+                [*base, "--model-route", "eval-route", "--gateway-connection-id", str(CONN)], env
+            )
+        req_, kw = captured[-1]
+        check(
+            "CLI",
+            f"--model-route and --gateway-connection-id reach the job request (exit {rc})",
+            (req_.model_route, req_.gateway_connection_id) == ("eval-route", CONN),
+        )
+        check(
+            "CLI",
+            "blocked_external exits 3 and prints the typed result",
+            rc == 3
+            and json.loads(out.getvalue())["status"] == "blocked_external"
+            and json.loads(out.getvalue())["code"] == "gateway_key_not_configured",
+        )
+        resolver = kw.get("credential_resolver")
+        check(
+            "CLI",
+            "the command passes the OpenBao secret resolver (unconfigured -> no key)",
+            callable(resolver) and resolver("openbao://secret/litellm/p3/key") is None,
+        )
+        status[0] = "recorded"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = entry.main(base, env)
+        req_, kw = captured[-1]
+        check(
+            "CLI",
+            "without the options the run is model-less (no route), exit 0",
+            rc == 0 and (req_.model_route, req_.gateway_connection_id) == (None, None),
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            bad = entry.main([*base, "--gateway-connection-id", str(CONN).upper()], env)
+        check("CLI", "a non-canonical connection id is a usage error (exit 2)", bad == 2)
+    finally:
+        jr.run_development_suite = saved
+
+
 def main() -> None:
     part_g()
     part_r()
     part_t()
     part_e()
+    part_c()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

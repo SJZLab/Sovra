@@ -74,6 +74,17 @@ code=...)`, never a run and never a partial record:
    business-state recheck runs before any tenant session opens) and the configured bucket, which
    the store pins.
 
+FTF-0614-P3, the model route (`model_route` + `gateway_connection_id`, both or neither): the
+organization's LiteLLM connection is resolved BEFORE the guard is armed (`resolve_gateway_route`)
+to one host, port and validated address plus the route's key; no key, or a gateway that does not
+resolve under the H006 policy -> `JobResult(status="blocked_external")` (exit 3), nothing built,
+nothing run, nothing answered in the gateway's place. The hook then carries that one admitted
+route and the runner's transport (`chat_transport`, #1182's `gateway` surface); the adapter
+reaches its model only through `BridgeHook.model_request`, which the run's guard admits for one
+lookup and one connection per screened request. The binding names the alias, so the bridge
+refuses an adapter that cannot receive the hook (`bridge_hook_unbindable`): the registered
+reference backend runs no model, and model-driven adapters arrive with FTF-1702..1715.
+
 Model turns and token counts: the registered adapter reports neither (the FTF-04A26 backend runs
 one declared tool call and calls no model). Each trace records `model_turns` as
 `blocked_dependency` on the reference agent runtime (FTF-1702..1715); no turn is invented.
@@ -413,9 +424,9 @@ _STEPS_VERDICT: Final = _Verdict(
 
 class LimitedRuntimeAdapter:
     """`RuntimeAdapterProtocol` around any registered adapter, enforcing `RunLimits` at the
-    protocol boundary (see the module docstring). It deliberately has no `bind_bridge_hook`: the
-    runner drives only model-less bindings, and a binding naming a model is refused by the bridge
-    (`bridge_hook_unbindable`)."""
+    protocol boundary (see the module docstring). It has `bind_bridge_hook` only when the wrapped
+    adapter has one (FTF-0614-P3): a binding naming a model is refused by the bridge for an
+    adapter that cannot receive the hook (`bridge_hook_unbindable`)."""
 
     def __init__(
         self,
