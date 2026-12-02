@@ -983,7 +983,11 @@ components:
         Section 6.19, content-free. score is 1 for pass, 0 for a scored
         failure and null for cancelled/not_run; failure_reason is the
         category for every non-pass case and null for pass. Measurements
-        not carried by the run are null.
+        not carried by the run are null. The four case-artifact fields
+        (FTF-0614-P1) are present only for a reader role allowed to see them
+        (evaluator, ml_engineer, workspace_admin, organization_admin): the
+        s3 reference of the encrypted raw model output / tool trace under the
+        organization's prefix and the sha256 of its plaintext, never content.
       properties:
         case_id:
           type: string
@@ -1006,6 +1010,20 @@ components:
           minimum: 0
         inference_cost:
           type: [string, 'null']
+        raw_output_uri:
+          type: [string, 'null']
+          maxLength: 512
+          pattern: '^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/organizations/[0-9a-f-]{36}/evaluation-case-artifacts/[0-9a-f-]{36}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+        raw_output_sha256:
+          type: [string, 'null']
+          pattern: '^[0-9a-f]{64}$'
+        tool_trace_uri:
+          type: [string, 'null']
+          maxLength: 512
+          pattern: '^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/organizations/[0-9a-f-]{36}/evaluation-case-artifacts/[0-9a-f-]{36}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+        tool_trace_sha256:
+          type: [string, 'null']
+          pattern: '^[0-9a-f]{64}$'
       required:
         - case_id
         - status
@@ -1090,6 +1108,8 @@ components:
           pattern: '^[0-9a-f]{64}$'
         final_test_restricted:
           const: false
+        case_artifacts_restricted:
+          type: boolean
         model_version_id:
           type: [string, 'null']
           format: uuid
@@ -1164,6 +1184,7 @@ components:
         - log_sha256
         - suite_sha256
         - final_test_restricted
+        - case_artifacts_restricted
         - model_version_id
         - baseline_catalog_entry_id
         - bridge_run_id

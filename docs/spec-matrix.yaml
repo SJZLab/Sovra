@@ -9659,11 +9659,15 @@ FTF-0702:
   description: AUTO config rule engine
   evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
-    PR #1126 (merge ae87b741). On the live path AUTO returns a typed blocked answer until model facts, a
-    hardware profile and token statistics are recorded where the API can read them. Independent L2 review
-    2026-12-01: no blocking finding, FTF-0701 requalified. Stays PROVISIONAL and uncounted until the live
-    path can resolve AUTO (slice FTF-0702-P2 records the three inputs; a real-GPU profile is BLOCKED_EXTERNAL).'
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
+    PR #1126 (merge ae87b741) and slice P2, PR #1149 (merge 16fed647, migration 0047_auto_config_inputs):
+    model facts, token statistics and a hardware profile are recorded where the API reads them, and the
+    live route (create_training_experiment on the real create_app) now resolves AUTO from them and
+    refuses with a typed error when an input is missing, expired, blocked or of another tenant.
+    Independent L2 review 2026-12-02: P2 CERTIFIED, no blocking finding; every buildable clause met.
+    NOT COUNTED: the clause "uses actual hardware" is proven with a typed fixture profile only; a real
+    SUPPORTED profile is written by validate-environment on a GPU host (Owner actions). Stays PROVISIONAL.
   proof_state: L1-PROVEN
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
@@ -9913,37 +9917,59 @@ FTF-0803:
   proving_symbol: LocalNvidiaProvider
   proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: BYOCKubernetesProvider
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
+    FTF-0803, FTF-0805. P1 (PR #1161, round 2 PR #1166, merge bf814fb4): BYOCKubernetesProvider submit,
+    status, logs and cancel for a CPU job on a real kind and Calico cluster (byoc-kubernetes-integration),
+    every submission behind FTF-0805 admit_provisioning with the full pod label set, namespace bound to
+    organisation and project and re-checked before create, live Job read back against the admitted
+    template, logs redacted and bounded. P1 CERTIFIED 2026-12-02 by an independent L2 reviewer on round
+    2. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on
+    the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
+    qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
+    eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
+    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run.
+  proof_state: L1-PROVEN
+  proving_symbol: BYOCKubernetesProvider
+  proving_test: tests/tasks/test_ftf_0804.py
 FTF-0805:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Provisioning security policies
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0005, FTF-0803,
-    FTF-0902
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 36d8ad45a820e6402497b19aa670c818d934d968
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0005,
+    FTF-0803, FTF-0902. PR #1145 (merge e2f6238f) and round 2 PR #1156 (merge 36d8ad45):
+    admit_provisioning validates namespace, admission, network policy, service account and RBAC and
+    pod security live on a real cluster, called by the worker entry provisioning-security admit.
+    CERTIFIED 2026-12-01 by an independent L2 reviewer on round 2: the three round-1 gaps (a
+    binding to the job identity written as a User subject, an allow-all ingress rule, an all-pods
+    egress peer) are refused and pinned by unit and kind-cluster cases. No clause needs a GPU.
+    Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: admit_provisioning
+  proving_test: tests/tasks/test_ftf_0805.py
 FTF-0806:
   certification_state: PROVISIONAL
   criticality: MUST
   description: Compute estimation
   evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403, FTF-0705,
-    FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by LocalNvidiaProvider.estimate_now and the
-    worker entry compute-estimate. An estimate under a live GPU is BLOCKED_EXTERNAL. PROVISIONAL;
-    independent L2 pending.'
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403,
+    FTF-0705, FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by
+    LocalNvidiaProvider.estimate_now and the worker entry compute-estimate. Independent L2 review
+    2026-12-01: no blocking finding on the built clauses (dated rate profile from the FTF-1301
+    store, unknown never read as zero or free, estimate kept apart from settlement). NOT COUNTED:
+    the first acceptance clause (estimate on the selected real GPU, memory fit) is proven on
+    fixtures only; on the live path it returns BLOCKED nvidia_smi_not_found until a real NVIDIA
+    host exists (Owner actions). Stays PROVISIONAL so dependents can start.
   proof_state: L1-PROVEN
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
@@ -10795,16 +10821,17 @@ FTF-0908:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0908.py
 FTF-0909:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Zero-egress qualification report
-  evidence_hash: 5fe581e941d51386e567bc03ffacf0923166f0c8
+  evidence_hash: ad60b999229f50fafa775c32052a190e4bae5479
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=CAP-14; scenarios=Q23, Q25; deps=FTF-0902, FTF-0906, FTF-0907,
     FTF-0908. PR #1137 (merge 5fe581e9): packages/security/zero_egress_qualification_report.py, called by
-    apps/api/app/services/zero_egress_qualification.py main. Independent L2 review 2026-12-01: RETURNED (round 1 -> 2): evidence
-    with required checks missing or no raw files is accepted as passed.'
-  proof_state: L1-PROVEN
+    apps/api/app/services/zero_egress_qualification.py main. CERTIFIED 2026-12-01 by an independent L2 reviewer on
+    round 2 (PR #1148, merge ad60b999): every probe carries pinned required checks and re-hashed raw evidence.
+    The real report today reads not_qualified, honestly: five probes cannot run yet.'
+  proof_state: L2-CERTIFIED
   proving_symbol: build_qualification_report
   proving_test: tests/tasks/test_ftf_0909.py
 FTF-1001:
@@ -13372,15 +13399,25 @@ FTF-1802:
   proving_symbol: ''
   proving_test: ''
 FTF-1803:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Security architecture
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001
-  proof_state: UNPROVEN
+  evidence_hash: 4e9c13c8c72c7371ea1042ad7fb8a48dea873e78
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001.
+    PR #1155 and round 2 PR #1162. docs/operations/security_architecture.md (trust boundaries, threat
+    model, control map, residual risk register) plus its machine-checked `security-controls` block;
+    documentation only, no production code. Proof tests/documentation/test_ftf_1803.py (packet path):
+    every cited path::symbol and test exists, a status above the tracker fails (a page behind the
+    tracker warns), live / operator-cli / library-only wiring checked on a reverse call graph,
+    required areas covered, no absolute no-leak claim, risks R01..Rn each with a row; the built-in
+    faults run against a tracker built inside the test. CERTIFIED 2026-12-01 by an independent L2
+    reviewer on round 2. proving_symbol blank (a document has no live caller; FTF-1807 precedent), so
+    the product-true count is unchanged. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
   certification_state: NONE
   criticality: MUST
@@ -14068,16 +14105,23 @@ FTF-H010:
   proving_symbol: ModelVersionPanel
   proving_test: tests/tasks/test_ftf_h010_p1.py, tests/tasks/test_ftf_h010_p2.py, tests/tasks/test_ftf_h010_p3a.py, tests/tasks/test_ftf_h010_p3.py, tests/tasks/test_ftf_h010_p4.py, tests/tasks/test_ftf_h010_p5.py, tests/tasks/test_ftf_h010_p6.py, tests/integration/test_ftf_h010_p1_model_import.py, tests/integration/test_ftf_h010_p2_import_validation.py, tests/integration/test_ftf_h010_p3_weights_import.py, tests/integration/test_ftf_h010_p4_model_roles.py, tests/integration/test_ftf_h010_p5_ui_real_api.py, tests/integration/test_ftf_h010_p6_ui_real_api.py, apps/web/tests/ftf_h010_p5.spec.ts, apps/web/tests/ftf_h010_p5_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p5_ui_real_api.realapi.ts, apps/web/tests/ftf_h010_p6.spec.ts, apps/web/tests/ftf_h010_p6_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p6_ui_real_api.realapi.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-H011:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset preview, field mapping and purpose approval UI
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-15; scenarios=Q08; deps=FTF-0500, FTF-0500A, FTF-0506,
-    FTF-0507, FTF-0516, FTF-H003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 60a8bf2ae7940f3ee83f8ce1baf83b62dd69a875
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=audit_hardening; requirements=AF-15; scenarios=Q08; deps=FTF-0500, FTF-0500A, FTF-0506,
+    FTF-0507, FTF-0516, FTF-H003. Built in slices P1 to P7 (each certified; P7a PR #1124, P7b PR
+    #1132). CERTIFIED 2026-12-01 by an independent L2 reviewer: every acceptance and negative
+    clause is met by a slice and a proving test. The wizard is mounted by
+    apps/web/pages/dataset-mapping.tsx (journey dataset-mapping from /) and is also proven against
+    the real API in tests/integration/test_ftf_h011_ui_real_api.py and in
+    apps/web/tests/ftf_wire_pages.spec.ts. Scenario Q08 and the exact-revision release evidence
+    belong to the release gate, as for FTF-0603. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
+  proving_symbol: DatasetMappingWizard
+  proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:
   certification_state: NONE
   criticality: MUST
@@ -14459,8 +14503,13 @@ FTF-R003:
   description: Integrate Axolotl behind the real training worker
   evidence_hash: ''
   implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
-    FTF-0701, FTF-0707
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
+    FTF-0701, FTF-0707. Slice P1 (PR #1141, merge 69afddc9) CERTIFIED 2026-12-02: compile_axolotl_inputs
+    compiles an approved configuration into inputs the pinned Axolotl 0.21.1 release validates, and
+    refuses plugins, custom code, remote references, telemetry and held-out data. Library-only until
+    slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
+    QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
   proof_state: UNPROVEN
   proving_symbol: ''
   proving_test: ''
@@ -14633,16 +14682,25 @@ FTF-R005:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_r005.py
 FTF-R006:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Integrate internal Argilla review, reviewer identity and immutable export
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
-    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
+    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a, P1b, P2 and P3 certified (client, identity
+    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168, in review):
+    the Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
+    and cross-project 404, typed errors in 05-interface.yaml), migration 0048_review_export_binding
+    (renumbered from 0047 by PR #1170) binding each export approval to the item and reviewer of its
+    response, read-time source_changed_since_export; real-stack proof
+    tests/integration/test_argilla_review_export_routes.py in argilla-review-export-integration. Parent
+    still open: queue and response routes with live callers for reconcile and revocation (slice P5), the
+    reviewer UI and the Section 78.4 lifecycle record. PROVISIONAL.
+  proof_state: L1-PROVEN
+  proving_symbol: build_review_export_router
+  proving_test: tests/tasks/test_ftf_r006_p4.py
 FTF-R007:
   certification_state: NONE
   criticality: MUST

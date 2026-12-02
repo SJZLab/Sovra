@@ -8,7 +8,9 @@ array, never a shell; no Kubernetes client package is added):
 
 1. `validate_cluster_controls` reads the ACTUAL cluster objects: the namespace and its Pod Security
    Admission `enforce` level (must be `restricted`), a ResourceQuota, the NetworkPolicy objects that
-   select the job's pods (ingress and egress restricted, no open egress rule), the job's
+   select the job's pods (ingress and egress restricted) and EVERY NetworkPolicy in the namespace,
+   whatever it selects (no open egress or ingress rule: controller-added pod labels cannot be
+   enumerated, FTF-0804-P1 round 2), the job's
    ServiceAccount (exists, token automount off) and every RoleBinding / ClusterRoleBinding (none may
    grant that account, its namespace's service-account group, or a non-default authenticated
    group anything). The job pod itself is sent to the API server as a server-side dry run, and the
@@ -42,6 +44,7 @@ is the job-admission stage for a Kubernetes namespace; FTF-0804's BYOC provider 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import subprocess
@@ -93,6 +96,7 @@ FINDING_CODES: tuple[str, ...] = (
     "network_policy_egress_missing",
     "network_policy_ingress_missing",
     "network_policy_egress_open",
+    "network_policy_ingress_open",
     "service_account_missing",
     "service_account_token_automount",
     "rbac_binding_grants_job_identity",
@@ -560,15 +564,79 @@ def _policy_types(spec: dict) -> set[str]:
     return {"Ingress", "Egress"} if "egress" in spec else {"Ingress"}
 
 
-def _egress_rule_open(rule: object) -> bool:
-    """True when one egress rule reaches every destination: no `to`, or an ipBlock /0."""
-    if not isinstance(rule, dict) or not rule.get("to"):
+# The only address space a NetworkPolicy peer may name by CIDR: private IPv4 (RFC 1918) and IPv6
+# unique-local. Anything wider -- /0, split halves such as 0.0.0.0/1 + 128.0.0.0/1, public or
+# link-local (cloud metadata) ranges -- reaches beyond the cluster and is open.
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+_SELECTOR_KEYS = frozenset({"matchLabels", "matchExpressions"})
+
+
+def _selector_empty_or_bad(selector: object) -> bool:
+    """True unless the selector provably narrows the set: it needs at least one positive clause
+    (a matchLabels pair, or an `In` expression with values -- clauses are ANDed, so one positive
+    clause bounds the set). `{}`, only-empty clauses and purely negative or existence clauses
+    (`Exists` on kubernetes.io/metadata.name, which every namespace carries; `NotIn`;
+    `DoesNotExist`) can match every namespace, so they are open; an unknown shape is too."""
+    if not isinstance(selector, dict) or not set(selector) <= _SELECTOR_KEYS:
         return True
-    for peer in rule["to"]:
-        cidr = (peer.get("ipBlock") or {}).get("cidr", "")
-        if cidr.endswith("/0"):
-            return True
-    return False
+    labels, exprs = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
+    if not isinstance(labels, dict) or not isinstance(exprs, list):
+        return True
+    if not all(isinstance(e, dict) for e in exprs):
+        return True
+    positive = [e for e in exprs if e.get("operator") == "In" and e.get("values")]
+    return not labels and not positive
+
+
+def _cidr_open(block: object) -> bool:
+    if not isinstance(block, dict) or not isinstance(block.get("cidr"), str):
+        return True
+    try:
+        net = ipaddress.ip_network(block["cidr"], strict=False)
+    except ValueError:
+        return True
+    return not any(
+        net.version == private.version and net.subnet_of(private)  # type: ignore[arg-type]
+        for private in _PRIVATE_NETWORKS
+    )
+
+
+def _peer_open(peer: object) -> bool:
+    """One `to` / `from` peer. Recognised shapes only: an ipBlock alone (private CIDR), or a
+    podSelector and/or a namespaceSelector with a positive clause. A namespaceSelector that can
+    match every namespace is open; any other shape is refused rather than guessed at. A podSelector
+    alone (even `{}`) stays inside the job's own namespace and is accepted."""
+    if not isinstance(peer, dict) or not peer:
+        return True
+    keys = set(peer)
+    if keys == {"ipBlock"}:
+        return _cidr_open(peer["ipBlock"])
+    if not keys <= {"namespaceSelector", "podSelector"}:
+        return True
+    if "namespaceSelector" in peer and _selector_empty_or_bad(peer["namespaceSelector"]):
+        return True
+    return "podSelector" in peer and not isinstance(peer["podSelector"], dict)
+
+
+def _rule_open(rule: object, peers_key: str) -> bool:
+    """True when one egress (`to`) or ingress (`from`) rule reaches more than the cluster's own
+    explicitly selected peers: no peers at all (every address), or any open peer."""
+    if not isinstance(rule, dict):
+        return True
+    peers = rule.get(peers_key)
+    if not isinstance(peers, list) or not peers:
+        return True
+    return any(_peer_open(peer) for peer in peers)
+
+
+def _egress_rule_open(rule: object) -> bool:
+    return _rule_open(rule, "to")
+
+
+def _ingress_rule_open(rule: object) -> bool:
+    return _rule_open(rule, "from")
 
 
 def _check_network_policies(run: _Run) -> None:
@@ -589,14 +657,17 @@ def _check_network_policies(run: _Run) -> None:
         run.find("network_policy", "network_policy_egress_missing", "violated", ns)
     if "Ingress" not in types:
         run.find("network_policy", "network_policy_ingress_missing", "violated", ns)
-    for policy in selecting:
-        if any(_egress_rule_open(r) for r in (policy.get("spec") or {}).get("egress") or []):
-            run.find(
-                "network_policy",
-                "network_policy_egress_open",
-                "violated",
-                policy["metadata"]["name"],
-            )
+    # Every policy in the namespace, not only those selecting `job_labels`: controllers add
+    # labels to the job's pods (job-name, controller-uid, batch.kubernetes.io/*) that cannot be
+    # enumerated in advance, so a policy that selects only them would never be seen otherwise.
+    for policy in listing.get("items") or []:
+        spec = policy.get("spec") or {}
+        for key, is_open, code in (
+            ("egress", _egress_rule_open, "network_policy_egress_open"),
+            ("ingress", _ingress_rule_open, "network_policy_ingress_open"),
+        ):
+            if any(is_open(r) for r in spec.get(key) or []):
+                run.find("network_policy", code, "violated", policy["metadata"]["name"])
 
 
 def _grants_job_identity(subject: dict, ns: str, sa: str, default_binding: bool) -> bool:
@@ -606,6 +677,8 @@ def _grants_job_identity(subject: dict, ns: str, sa: str, default_binding: bool)
     kind, name = subject.get("kind"), subject.get("name")
     if kind == "ServiceAccount":
         return (name, subject.get("namespace")) == (sa, ns)
+    if (kind, name) == ("User", f"system:serviceaccount:{ns}:{sa}"):
+        return True  # RBAC's own username for that ServiceAccount: the same identity
     groups = (
         "system:serviceaccounts",
         f"system:serviceaccounts:{ns}",

@@ -4,7 +4,7 @@
 """FTF-R004-P5 real proof: evaluation runs, case results and the engine-evidence view on a live
 PostgreSQL 16.
 
-Migration 0041 runs (upgrade head, downgrade -1, upgrade head). Everything below runs as the
+Migration 0041 runs (upgrade head, downgrade to 0040 by name, upgrade head). Everything below runs as the
 restricted `sovra_app` role unless it says "as the owner":
 
 - catalog: both tables ENABLE + FORCE row-level security, one `tenant_isolation` policy each,
@@ -107,6 +107,7 @@ ISSUER = "http://idp.internal.example"
 SIGNING_KEY = b"ftf-r004-p5-signing-key-not-a-real-secret"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-p5")
 TABLES = ("evaluation_runs", "evaluation_case_results")
+ARTIFACT_KEYS = ("raw_output_uri", "raw_output_sha256", "tool_trace_uri", "tool_trace_sha256")
 
 
 def check(description: str, condition: bool) -> None:
@@ -377,16 +378,23 @@ def check_catalog(env: Env) -> None:
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
-    for args in (["upgrade", "head"], ["downgrade", "-1"], ["upgrade", "head"]):
+    # Downgrade by name, not "-1": later migrations sit on top of 0041, and the round trip must
+    # still drop and restore the two evaluation tables (FTF-0603-F1 precedent).
+    for args in (
+        ["upgrade", "head"],
+        ["downgrade", "0040_training_experiments"],
+        ["upgrade", "head"],
+    ):
         done = _alembic(args, migration_url)
         check(
             f"alembic {' '.join(args)} runs cleanly\n{done.stdout}\n{done.stderr}",
             done.returncode == 0,
         )
     heads = _alembic(["heads"], migration_url)
+    history = _alembic(["history"], migration_url)
     check(
-        f"exactly one head, 0041 ({heads.stdout.strip()})",
-        heads.stdout.split() == ["0041_evaluation_runs", "(head)"],
+        f"exactly one head, with 0041 on its chain ({heads.stdout.strip()})",
+        heads.stdout.count("(head)") == 1 and "0041_evaluation_runs" in history.stdout,
     )
     if FAILURES:
         _finish()
@@ -619,6 +627,10 @@ def main() -> None:
         ),
         approved_settings={},
     )
+    # The bridge refuses to start while any connected non-local socket is open (its
+    # OS descriptor scan sees the pool's idle libpq connections): close them first.
+    for engine in (owner, app_engine):
+        engine.dispose()
     bridge = run_suite_through_runtime(
         adapter,
         case_set,
@@ -631,18 +643,69 @@ def main() -> None:
         run_id=f"p5-run-{suffix}",
     )
     before = env.counts()
-    recorded, error = env.run(
-        ctx1,
-        lambda s: record_bridge_run(
-            s,
-            ctx1,
-            bridge,
-            case_set,
-            adapter,
-            purpose="development",
-            actor=WORKER,
-            model_version_id=versions[p_main],
-        ),
+
+    def compose(opener: Any) -> tuple[Any, BaseException | None]:
+        # The composer normalizes under the network guard BEFORE it opens its tenant session,
+        # so the caller holds no database connection when it calls it (the bridge's caller
+        # contract): close the pools' idle connections first.
+        for engine in (owner, app_engine):
+            engine.dispose()
+        try:
+            return (
+                record_bridge_run(
+                    opener,
+                    ctx1,
+                    bridge,
+                    case_set,
+                    adapter,
+                    purpose="development",
+                    actor=WORKER,
+                    model_version_id=versions[p_main],
+                ),
+                None,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            return None, exc
+
+    # fail closed: a tenant session already open (a live database connection) when the composer
+    # is called is refused by the guard; the composer's own session is never opened, nothing
+    # is written
+    opened: list[int] = []
+
+    def counting_opener() -> Any:
+        opened.append(1)
+        return tenant_scoped_session_for(env.factory, ctx1)
+
+    for engine in (owner, app_engine):
+        engine.dispose()
+    with tenant_scoped_session_for(env.factory, ctx1) as held:
+        held.execute(text("SELECT 1"))
+        try:
+            record_bridge_run(
+                counting_opener,
+                ctx1,
+                bridge,
+                case_set,
+                adapter,
+                purpose="development",
+                actor=WORKER,
+                model_version_id=versions[p_main],
+            )
+            held_error: BaseException | None = None
+        except BaseException as exc:  # noqa: BLE001
+            held_error = exc
+    check(
+        f"called while a tenant session holds a database connection -> outbound_call_blocked, "
+        f"its session never opened, nothing written ({code_of(held_error)})",
+        getattr(held_error, "code", None) == "outbound_call_blocked"
+        and opened == []
+        and env.counts() == before,
+    )
+
+    recorded, error = compose(counting_opener)
+    check(
+        "the composer opened its own tenant session exactly once, after normalization",
+        opened == [1],
     )
     check(
         f"the composer records the real P3 run through the real store: {code_of(error)}",
@@ -715,19 +778,7 @@ def main() -> None:
     )
 
     # ---- direct store calls: replay, conflict, a complete run, refusals -----------------------
-    replay, error = env.run(
-        ctx1,
-        lambda s: record_bridge_run(
-            s,
-            ctx1,
-            bridge,
-            case_set,
-            adapter,
-            purpose="development",
-            actor=WORKER,
-            model_version_id=versions[p_main],
-        ),
-    )
+    replay, error = compose(lambda: tenant_scoped_session_for(env.factory, ctx1))
     check(
         f"the same run again replays ({code_of(error)})",
         error is None
@@ -951,7 +1002,15 @@ def main() -> None:
                     body["independent_group_count"],
                 )
                 == (4, 2, 1, 3)
-                and body["cases"] == expected_cases
+                and body["cases"]
+                == (
+                    # FTF-0614-P1: artifact reader roles also get the (here null) references
+                    [{**c, **dict.fromkeys(ARTIFACT_KEYS)} for c in expected_cases]
+                    if role.value in store.ARTIFACT_READ_ROLES
+                    else expected_cases
+                )
+                and body["case_artifacts_restricted"]
+                is (role.value not in store.ARTIFACT_READ_ROLES)
                 and body["compatibility_tuple"] == run_row["compatibility_tuple"],
             )
         for label, url, who in (

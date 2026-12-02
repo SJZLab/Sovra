@@ -68,13 +68,14 @@ def constraint(env: p2.Env, name: str) -> str | None:
 def migrations(env: p2.Env, url: str) -> None:
     for args, label in (
         (["upgrade", "head"], "upgrade head"),
-        (["downgrade", "-1"], "downgrade -1"),
+        # By name, not "-1": later migrations may sit on top of 0045 (FTF-0603-F1 precedent).
+        (["downgrade", "0044_compute_device_leases"], "downgrade to 0044"),
     ):
         done = p2._alembic(args, url)
         check(f"{label} runs cleanly\n{done.stderr[-600:]}", done.returncode == 0)
     current = p2._alembic(["current"], url).stdout
     check(
-        f"downgrade -1 lands on 0044_compute_device_leases ({current.strip()!r})",
+        f"the downgrade lands on 0044_compute_device_leases ({current.strip()!r})",
         "0044_compute_device_leases" in current,
     )
     before = constraint(env, "ck_dataset_mappings_importer") or ""
@@ -90,9 +91,10 @@ def migrations(env: p2.Env, url: str) -> None:
     done = p2._alembic(["upgrade", "head"], url)
     check(f"upgrade head again runs cleanly\n{done.stderr[-600:]}", done.returncode == 0)
     heads = p2._alembic(["heads"], url).stdout
+    history = p2._alembic(["history"], url).stdout
     check(
-        f"exactly one head, 0045 ({heads!r})",
-        heads.count("(head)") == 1 and "0045_dataset_mappings_p7" in heads,
+        f"exactly one head, with 0045 on its chain ({heads!r})",
+        heads.count("(head)") == 1 and "0045_dataset_mappings_p7" in history,
     )
     after = constraint(env, "ck_dataset_mappings_importer") or ""
     check(
@@ -528,13 +530,20 @@ def section_raw(env: p2.Env, xlsx: dict[str, Any]) -> None:
 
 
 def downgrade_fails_closed(url: str) -> None:
-    done = p2._alembic(["downgrade", "-1"], url)
+    # The refused downgrade rolls back as a whole, so the database must stay exactly where it was.
+    # That is the head of main, which is 0045 only until a later migration lands (0046 did on
+    # 2026-12-01), so compare with the revision read before the attempt, never with a literal.
+    before = p2._alembic(["current"], url).stdout.strip()
+    done = p2._alembic(["downgrade", "0044_compute_device_leases"], url)
     check(
         f"downgrade fails closed while an XLSX row exists (exit {done.returncode})",
         done.returncode != 0 and "ck_dataset_mappings_importer" in (done.stderr + done.stdout),
     )
-    heads = p2._alembic(["current"], url).stdout
-    check(f"the database stays at 0045 ({heads.strip()!r})", "0045_dataset_mappings_p7" in heads)
+    after = p2._alembic(["current"], url).stdout.strip()
+    check(
+        f"the database does not move: {before!r} before, {after!r} after",
+        bool(before) and after == before,
+    )
 
 
 def main() -> None:

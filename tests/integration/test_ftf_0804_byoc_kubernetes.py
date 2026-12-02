@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""FTF-0804-P1 -- the byoc_kubernetes provider on a REAL cluster.
+
+Runs the training worker's real commands (`python -m workers.training byoc-kubernetes
+submit|status|logs|cancel`, the wired callers of `BYOCKubernetesProvider`) as subprocesses with the
+real `kubectl` against a disposable kind + Calico cluster built by FTF-0902's own bootstrap
+(`create_cluster` in tests/integration/test_ftf_0902_network_policy_enforcement.py, imported), with
+the namespace FTF-0805's integration test builds (`setup_namespace` in
+tests/integration/test_ftf_0805_provisioning_security.py, imported): Pod Security `restricted`,
+a ResourceQuota, a default-deny NetworkPolicy allowing one sink, a ServiceAccount with no token.
+The namespace is then assigned to one organization and project by its `sovra.io/organization-id`
+and `sovra.io/project-id` labels.
+
+  submit-cpu        a CPU job is ADMITTED by FTF-0805's live admission and runs as a real Job:
+                    its pod template is the hardened spec, the job's OWN egress to the allowed
+                    sink connects and to the denied sink is blocked (from inside the job)
+  status            pending/running -> succeeded, read from the real Job conditions
+  logs              the job's real output, bounded
+  replay/conflict   the same holder + request replays the same lease (no second Job); a changed
+                    request for the same holder is holder_conflict
+  cross-tenant      another organization's status / logs / cancel are job_not_found and the Job
+                    is untouched; another organization's submit to this namespace is refused
+  cross-project     another project of the same organization: status / logs / cancel are
+                    job_not_found, its submit is refused; a namespace with no project label is
+                    namespace_project_unbound
+  cancel            a long job is deleted in the foreground; no Job and no pod remains
+  gpu               a GPU request on a GPU-less cluster is BLOCKED_EXTERNAL, no Job
+  psa-privileged    the namespace relabelled privileged -> admission_blocked, no Job
+  no-cluster        an unknown kube context -> cluster_unreachable
+  tenant-open       (round 2, B1) a NetworkPolicy selecting only the tenant label with open egress
+                    -> admission_blocked naming it, no Job
+  logs (round 2)    a secret the job prints is redacted in the provider's result
+  validate (P2)     AVAILABLE with the real server version and kube-system UID; a GPU-less cluster
+                    reports no GPU node and no device plugin (gpu_pool.ready false, both named)
+  gpu-advertised    the node's status patched to advertise nvidia.com/gpu: the node is discovered
+                    and eligible, but with no NVIDIA device plugin a GPU submit stays
+                    gpu_capacity_unavailable and makes no Job (capacity alone is not a GPU)
+  gpu-taint         a foreign NoSchedule taint on that node makes it ineligible; approving the
+                    taint key with --gpu-toleration-key makes it eligible again; taint removed
+
+Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
+same pinned versions as `provisioning-security-integration`).
+
+Run: `uv run python3 tests/integration/test_ftf_0804_byoc_kubernetes.py`
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def _load(name: str, rel: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+npt = _load("ftf0902_cluster", "tests/integration/test_ftf_0902_network_policy_enforcement.py")
+psi = _load("ftf0805_integration", "tests/integration/test_ftf_0805_provisioning_security.py")
+
+CLUSTER = "byoc-enforcing"
+NS = psi.NS
+SA = psi.SA
+IMAGE = psi.IMAGE
+ORG = "0b0c0d0e-1111-4111-8111-0804aaaaaaaa"
+PROJ = "0b0c0d0e-2222-4222-8222-0804bbbbbbbb"
+OTHER_ORG = "0b0c0d0e-3333-4333-8333-0804cccccccc"
+OTHER_PROJ = "0b0c0d0e-4444-4444-8444-0804dddddddd"
+PROJ_LABEL = "sovra.io/project-id"
+ORG_LABEL = "sovra.io/organization-id"
+LEASE_LABEL = "sovra.io/lease-id"
+EVIDENCE_DIR = ROOT / "reports" / "ftf-0804"
+
+_failures: list[str] = []
+
+
+def check(case: str, description: str, ok: bool, detail: object = "") -> None:
+    print(
+        f"[{'PASS' if ok else 'FAIL'}] {case}: {description}" + (f" -- {detail}" if not ok else "")
+    )
+    if not ok:
+        _failures.append(f"{case}: {description}")
+
+
+def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
+    return npt.kubectl(CLUSTER, *args, check=check_rc)
+
+
+def worker(
+    case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
+) -> tuple[int, dict]:
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    argv = [
+        sys.executable,
+        "-m",
+        "workers.training",
+        "byoc-kubernetes",
+        op,
+        "--context",
+        context or f"kind-{CLUSTER}",
+        "--namespace",
+        NS,
+        "--organization-id",
+        org,
+        "--project-id",
+        project,
+        *args,
+    ]
+    print("+", " ".join(argv), flush=True)
+    done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=900)
+    print(done.stdout[-3000:])
+    if done.stderr.strip():
+        print(done.stderr[-2000:], file=sys.stderr)
+    try:
+        result = json.loads(done.stdout)
+    except ValueError:
+        result = {}
+    (EVIDENCE_DIR / f"{case}-{op}.json").write_text(json.dumps(result, indent=2) + "\n")
+    return done.returncode, result
+
+
+def submit(
+    case: str, allowed: str, denied: str, holder: str, command: list[str], **over: str
+) -> tuple[int, dict]:
+    flags = {
+        "--service-account": SA,
+        "--probe-image": IMAGE,
+        "--allowed-egress": allowed,
+        "--denied-egress": denied,
+        "--holder-ref": holder,
+        "--image": IMAGE,
+        "--command-json": json.dumps(command),
+        "--cpu-millicores": "100",
+        "--memory-mib": "64",
+        "--ephemeral-storage-mib": "32",
+        "--gpu-count": "0",
+        "--active-deadline-seconds": "900",
+    }
+    flags.update(over)
+    org = flags.pop("--org", ORG)
+    project = flags.pop("--project", PROJ)
+    args = [a for key, value in flags.items() for a in (key, value)]
+    for key, value in psi.JOB_LABELS.items():
+        args += ["--job-label", f"{key}={value}"]
+    return worker(case, "submit", *args, org=org, project=project)
+
+
+def wait_state(case: str, lease: str, wanted: set[str], timeout: float = 300) -> tuple[str, set]:
+    seen: set[str] = set()
+    deadline = time.monotonic() + timeout
+    state = ""
+    while time.monotonic() < deadline:
+        rc, result = worker(case, "status", "--lease-id", lease)
+        state = str(result.get("state"))
+        seen.add(state)
+        if rc != 0 or state in wanted:
+            break
+        time.sleep(3)
+    return state, seen
+
+
+def jobs_for(lease: str) -> list[str]:
+    out = k("-n", NS, "get", "jobs,pods", "-l", f"{LEASE_LABEL}={lease}", "-o", "name")
+    return out.stdout.split()
+
+
+def jobs_named(name: str) -> bool:
+    out = k("-n", NS, "get", "job", name, "--ignore-not-found", "-o", "name")
+    return bool(out.stdout.strip())
+
+
+def run() -> None:
+    npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
+    allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
+    allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
+    k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
+
+    # The job's own command proves its own egress: the allowed sink connects, the denied one not.
+    probe = (
+        "echo sovra-byoc-ok; "
+        "echo password=hunter2-sovra-secret; "
+        f"nc -z -w 3 {allowed_ip} 8080 </dev/null >/dev/null 2>&1; echo allowed-exit=$?; "
+        f"nc -z -w 3 {denied_ip} 8080 </dev/null >/dev/null 2>&1; echo denied-exit=$?; "
+        "touch /tmp/scratch-ok && echo scratch-writable; "
+        "touch /root-write 2>/dev/null; echo root-write-exit=$?"
+    )
+    rc, lease = submit("submit-cpu", allowed, denied, "cpu-job-1", ["sh", "-c", probe])
+    check("submit-cpu", "exit 0, SUBMITTED", rc == 0 and lease.get("status") == "SUBMITTED", lease)
+    lease_id = str(lease.get("lease_id"))
+    ev = lease.get("admission_evidence", {})
+    probes = {p["probe"]: p["observed"] for p in ev.get("probes", [])}
+    check(
+        "submit-cpu",
+        "FTF-0805's live admission ran first: every denial probe refused/blocked",
+        probes.get("egress_denied") == "blocked"
+        and probes.get("egress_allowed_control") == "connected"
+        and all(probes.get(f"admission_{p}") == "refused" for p in psi_probes()),
+        probes,
+    )
+    check(
+        "submit-cpu",
+        "the lease names the real Job (uid) and the admitted pod digest",
+        bool(lease.get("job_uid"))
+        and len(str(lease.get("server_defaulted_pod_spec_digest"))) == 64,
+    )
+    job = json.loads(k("-n", NS, "get", "job", str(lease.get("job_name")), "-o", "json").stdout)
+    labels = job["metadata"]["labels"]
+    tmpl = job["spec"]["template"]["spec"]
+    c = tmpl["containers"][0]
+    check(
+        "submit-cpu",
+        "the live Job carries the tenant labels and backoffLimit 0",
+        labels.get(ORG_LABEL) == ORG
+        and labels.get("sovra.io/project-id") == PROJ
+        and labels.get(LEASE_LABEL) == lease_id
+        and job["spec"]["backoffLimit"] == 0,
+        labels,
+    )
+    check(
+        "submit-cpu",
+        "the live pod template: job SA, no token, no host namespaces, no hostPath, pinned image",
+        tmpl.get("serviceAccountName") == SA
+        and tmpl.get("automountServiceAccountToken") is False
+        and not any(tmpl.get(x) for x in ("hostNetwork", "hostPID", "hostIPC"))
+        and not any("hostPath" in v for v in tmpl.get("volumes", []))
+        and c["image"] == IMAGE,
+        tmpl,
+    )
+    check(
+        "submit-cpu",
+        "the live container: non-root, no escalation, caps dropped, RO root, seccomp, quotas",
+        c["securityContext"].get("allowPrivilegeEscalation") is False
+        and c["securityContext"].get("readOnlyRootFilesystem") is True
+        and c["securityContext"].get("capabilities", {}).get("drop") == ["ALL"]
+        and c["securityContext"].get("seccompProfile", {}).get("type") == "RuntimeDefault"
+        and c["resources"]["limits"]
+        == {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "32Mi"}
+        and c["resources"]["requests"] == c["resources"]["limits"],
+        c,
+    )
+    state, seen = wait_state("submit-cpu", lease_id, {"succeeded", "failed"})
+    check(
+        "status", "the job reached succeeded (read from the real Job)", state == "succeeded", seen
+    )
+    rc, logs = worker("submit-cpu", "logs", "--lease-id", lease_id)
+    text = str(logs.get("text", ""))
+    check("logs", "exit 0, the job's real output", rc == 0 and "sovra-byoc-ok" in text, logs)
+    check(
+        "logs",
+        "a secret the job printed is redacted before it leaves the provider",
+        "hunter2-sovra-secret" not in text
+        and "[REDACTED]" in text
+        and logs.get("redacted") is True,
+        text,
+    )
+    check("logs", "from inside the job: the allowed sink connects", "allowed-exit=0" in text, text)
+    check(
+        "logs",
+        "from inside the job: the denied sink is blocked",
+        "denied-exit=" in text and "denied-exit=0" not in text,
+        text,
+    )
+    check(
+        "logs",
+        "scratch is writable, the root filesystem is not",
+        "scratch-writable" in text and "root-write-exit=0" not in text,
+        text,
+    )
+    rc, small = worker("submit-cpu", "logs", "--lease-id", lease_id, "--limit-bytes", "5")
+    check("logs", "a 5-byte limit is truncated", rc == 0 and small.get("truncated") is True, small)
+
+    rc, again = submit("replay", allowed, denied, "cpu-job-1", ["sh", "-c", probe])
+    check(
+        "replay",
+        "same holder + request -> the same lease replayed, no second admission",
+        rc == 0
+        and again.get("replayed") is True
+        and again.get("lease_id") == lease_id
+        and again.get("admission_evidence") == {},
+        again,
+    )
+    rc, conflict = submit("conflict", allowed, denied, "cpu-job-1", ["sh", "-c", "echo other"])
+    check(
+        "conflict",
+        "a changed request -> holder_conflict",
+        rc == 3 and conflict.get("code") == "holder_conflict",
+        conflict,
+    )
+    check(
+        "replay",
+        "still exactly one Job for the lease",
+        len([n for n in jobs_for(lease_id) if n.startswith("job")]) == 1,
+        jobs_for(lease_id),
+    )
+
+    for op, extra in (("status", ()), ("logs", ()), ("cancel", ())):
+        rc, other = worker("cross-tenant", op, "--lease-id", lease_id, *extra, org=OTHER_ORG)
+        check(
+            "cross-tenant",
+            f"another organization's {op} -> job_not_found",
+            rc == 3 and other.get("code") == "job_not_found",
+            other,
+        )
+    check(
+        "cross-tenant",
+        "the Job is untouched by the foreign cancel",
+        jobs_named(str(lease.get("job_name"))),
+    )
+    rc, foreign = submit(
+        "cross-tenant",
+        allowed,
+        denied,
+        "foreign-job",
+        ["sh", "-c", "echo x"],
+        **{"--org": OTHER_ORG},
+    )
+    check(
+        "cross-tenant",
+        "another organization's submit to this namespace is refused",
+        rc == 3 and foreign.get("code") == "namespace_not_assigned_to_tenant",
+        foreign,
+    )
+
+    # Cross-project (same organization, other project): every lookup and the submit are refused.
+    for op in ("status", "logs", "cancel"):
+        rc, other = worker("cross-project", op, "--lease-id", lease_id, project=OTHER_PROJ)
+        check(
+            "cross-project",
+            f"another project's {op} -> job_not_found",
+            rc == 3 and other.get("code") == "job_not_found",
+            other,
+        )
+    check("cross-project", "the Job is untouched", jobs_named(str(lease.get("job_name"))))
+    rc, foreign = submit(
+        "cross-project",
+        allowed,
+        denied,
+        "proj-job",
+        ["sh", "-c", "echo x"],
+        **{"--project": OTHER_PROJ},
+    )
+    check(
+        "cross-project",
+        "another project's submit to this namespace is refused",
+        rc == 3 and foreign.get("code") == "namespace_not_assigned_to_tenant",
+        foreign,
+    )
+    # A namespace with no project label is bound to no project: default deny.
+    k("label", "namespace", NS, f"{PROJ_LABEL}-")
+    rc, unbound = submit("unbound", allowed, denied, "unbound-job", ["sh", "-c", "echo x"])
+    check(
+        "unbound",
+        "a namespace without the project label -> namespace_project_unbound, no Job",
+        rc == 3 and unbound.get("code") == "namespace_project_unbound",
+        unbound,
+    )
+    k("label", "namespace", NS, f"{PROJ_LABEL}={PROJ}", "--overwrite")
+
+    rc, long_lease = submit(
+        "cancel", allowed, denied, "long-job", ["sh", "-c", "echo started; sleep 600"]
+    )
+    check("cancel", "a long job is submitted", rc == 0, long_lease)
+    long_id = str(long_lease.get("lease_id"))
+    state, seen = wait_state("cancel", long_id, {"running", "failed", "succeeded"})
+    check("cancel", "the long job is running", state == "running", seen)
+    rc, cancelled = worker("cancel", "cancel", "--lease-id", long_id)
+    check(
+        "cancel",
+        "exit 0, TERMINATED and verified",
+        rc == 0 and cancelled.get("verified") is True,
+        cancelled,
+    )
+    check(
+        "cancel",
+        "no Job and no pod of the lease remains (read independently)",
+        jobs_for(long_id) == [],
+        jobs_for(long_id),
+    )
+    rc, after = worker("cancel", "status", "--lease-id", long_id)
+    check(
+        "cancel",
+        "status after cancel -> job_not_found",
+        rc == 3 and after.get("code") == "job_not_found",
+        after,
+    )
+    check("cancel", "the other job was not touched", jobs_named(str(lease.get("job_name"))))
+
+    # Round 2 (B1): a NetworkPolicy selecting only a tenant label (never a job label FTF-0805 used
+    # to look at) with open egress. Admission must refuse it and no Job may be created.
+    npt.apply_manifest(
+        CLUSTER,
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"
+        f"metadata: {{name: tenant-open, namespace: {NS}}}\n"
+        f"spec:\n  podSelector: {{matchLabels: {{{ORG_LABEL}: {ORG}}}}}\n"
+        "  policyTypes: [Egress]\n  egress:\n    - {}\n",
+    )
+    rc, opened = submit("tenant-open", allowed, denied, "tenant-open-job", ["sh", "-c", "echo x"])
+    check(
+        "tenant-open",
+        "an open-egress policy selecting only the tenant label -> admission_blocked, no Job",
+        rc == 3
+        and opened.get("code") == "admission_blocked"
+        and any(
+            f.get("code") == "network_policy_egress_open" and f.get("detail") == "tenant-open"
+            for f in opened.get("findings", [])
+        ),
+        opened,
+    )
+    k("-n", NS, "delete", "networkpolicy", "tenant-open")
+
+    rc, gpu = submit(
+        "gpu", allowed, denied, "gpu-job", ["sh", "-c", "echo x"], **{"--gpu-count": "1"}
+    )
+    check(
+        "gpu",
+        "a GPU job on a GPU-less cluster -> BLOCKED_EXTERNAL gpu_capacity_unavailable, no Job",
+        rc == 3
+        and gpu.get("code") == "gpu_capacity_unavailable"
+        and gpu.get("blocked_external") is True,
+        gpu,
+    )
+
+    k("label", "namespace", NS, "pod-security.kubernetes.io/enforce=privileged", "--overwrite")
+    rc, psa = submit("psa-privileged", allowed, denied, "psa-job", ["sh", "-c", "echo x"])
+    codes = {f.get("code") for f in psa.get("findings", [])}
+    check(
+        "psa-privileged",
+        "a privileged namespace -> admission_blocked naming psa_enforce_not_restricted, no Job",
+        rc == 3
+        and psa.get("code") == "admission_blocked"
+        and "psa_enforce_not_restricted" in codes,
+        psa,
+    )
+    k("label", "namespace", NS, "pod-security.kubernetes.io/enforce=restricted", "--overwrite")
+    rc, none = worker("no-cluster", "status", "--lease-id", lease_id, context="kind-does-not-exist")
+    check(
+        "no-cluster",
+        "an unknown context -> cluster_unreachable",
+        rc == 3 and none.get("code") == "cluster_unreachable",
+        none,
+    )
+    names = k("-n", NS, "get", "jobs", "-o", "name").stdout.split()
+    check(
+        "no-job",
+        "no refused submission (gpu, psa, open policy, conflict, foreign, project) made a Job",
+        names == [f"job.batch/{lease.get('job_name')}"],
+        names,
+    )
+
+    run_gpu_pool(allowed, denied, str(lease.get("job_name")))
+
+    rc, done = worker("cleanup", "cancel", "--lease-id", lease_id)
+    check(
+        "cleanup",
+        "the finished job cancels and verifies",
+        rc == 0 and done.get("verified") is True,
+        done,
+    )
+
+
+def node_name() -> str:
+    return k("get", "nodes", "-o", "jsonpath={.items[0].metadata.name}").stdout.strip()
+
+
+def pool_of(case: str, *extra: str) -> tuple[int, dict]:
+    rc, result = worker(case, "validate", *extra)
+    return rc, result.get("gpu_pool", {})
+
+
+def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
+    """FTF-0804-P2 on the real cluster: validate and GPU discovery from live objects."""
+    rc, v = worker("validate", "validate")
+    pool = v.get("gpu_pool", {})
+    check(
+        "validate",
+        "exit 0, AVAILABLE, the real server version and kube-system UID",
+        rc == 0
+        and v.get("status") == "AVAILABLE"
+        and str(v.get("server_version", "")).startswith("v1.31")
+        and bool(v.get("kube_system_uid")),
+        v,
+    )
+    check(
+        "validate",
+        "a GPU-less cluster: no GPU node, no device plugin, not ready, both named",
+        pool.get("nodes") == []
+        and pool.get("device_plugins") == []
+        and pool.get("ready") is False
+        and "no ready NVIDIA device plugin" in str(pool.get("blocker"))
+        and "no eligible node" in str(pool.get("blocker")),
+        pool,
+    )
+    rc, other = worker("validate", "validate", project=OTHER_PROJ)
+    check(
+        "validate",
+        "another project's validate -> namespace_not_assigned_to_tenant",
+        rc == 3 and other.get("code") == "namespace_not_assigned_to_tenant",
+        other,
+    )
+
+    name = node_name()
+    patch = json.dumps(
+        [
+            {"op": "add", "path": "/status/capacity/nvidia.com~1gpu", "value": "1"},
+            {"op": "add", "path": "/status/allocatable/nvidia.com~1gpu", "value": "1"},
+        ]
+    )
+    k("patch", "node", name, "--subresource=status", "--type=json", "-p", patch)
+    deadline = time.monotonic() + 90
+    pool = {}
+    while time.monotonic() < deadline:
+        rc, pool = pool_of("gpu-advertised")
+        if pool.get("nodes"):
+            break
+        time.sleep(3)
+    node = (pool.get("nodes") or [{}])[0]
+    check(
+        "gpu-advertised",
+        "the patched node is discovered from its live object, eligible, with 1 GPU",
+        node.get("name") == name and node.get("allocatable_gpus") == 1 and node.get("eligible"),
+        pool,
+    )
+    check(
+        "gpu-advertised",
+        "no device plugin -> pool not ready, the blocker names only the plugin",
+        pool.get("ready") is False
+        and "no ready NVIDIA device plugin" in str(pool.get("blocker"))
+        and "no eligible node" not in str(pool.get("blocker")),
+        pool,
+    )
+    rc, gpu = submit(
+        "gpu-advertised",
+        allowed,
+        denied,
+        "gpu-adv-job",
+        ["sh", "-c", "echo x"],
+        **{"--gpu-count": "1"},
+    )
+    check(
+        "gpu-advertised",
+        "a GPU submit -> BLOCKED_EXTERNAL gpu_capacity_unavailable naming the plugin, no Job",
+        rc == 3
+        and gpu.get("code") == "gpu_capacity_unavailable"
+        and gpu.get("blocked_external") is True
+        and "device plugin" in str(gpu.get("detail"))
+        and gpu.get("evidence", {}).get("gpu_pool", {}).get("nodes", [{}])[0].get("name") == name,
+        gpu,
+    )
+
+    k("taint", "nodes", name, "dedicated=ml:NoSchedule")
+    try:
+        rc, pool = pool_of("gpu-taint")
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-taint",
+            "a foreign NoSchedule taint makes the GPU node ineligible, named",
+            node.get("eligible") is False
+            and node.get("untolerated_taints") == ["dedicated"]
+            and ["dedicated", "ml", "NoSchedule"] in node.get("blocking_taints", []),
+            pool,
+        )
+        rc, pool = pool_of(
+            "gpu-taint",
+            "--gpu-toleration-key",
+            "nvidia.com/gpu",
+            "--gpu-toleration-key",
+            "dedicated",
+        )
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-taint",
+            "approving the taint key makes the node eligible again",
+            node.get("eligible") is True and node.get("untolerated_taints") == [],
+            pool,
+        )
+    finally:
+        k("taint", "nodes", name, "dedicated=ml:NoSchedule-")
+    names = k("-n", NS, "get", "jobs", "-o", "name").stdout.split()
+    check(
+        "gpu-advertised",
+        "no GPU Job was created (the only Job is the first CPU job)",
+        names == [f"job.batch/{only_job}"],
+        names,
+    )
+
+
+def psi_probes() -> tuple[str, ...]:
+    from workers.training.provisioning_security_policies import ADMISSION_PROBES
+
+    return ADMISSION_PROBES
+
+
+def main() -> int:
+    try:
+        run()
+    finally:
+        npt.delete_cluster(CLUSTER)
+    if _failures:
+        print(f"\nFTF-0804 integration: {len(_failures)} FAILED")
+        for f in _failures:
+            print("  -", f)
+        return 1
+    print("\nFTF-0804 integration: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

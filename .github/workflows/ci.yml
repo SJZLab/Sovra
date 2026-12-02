@@ -464,6 +464,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p1b.py
       - name: "FTF-R006-P2 negative-test proof (Argilla review queue and responses - refusals, row_version, drift, no network or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p2.py
+      - name: "FTF-R006-P3 negative-test proof (approved immutable export - approval rule, canonical line round trip, read digest, split rules, migration 0046, no network or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p3.py
+      - name: "FTF-R006-P4 negative-test proof (review export routes - live wiring, session-only identity, contract status map, owner client, V3 rule, migration 0047, no network or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p4.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1506.py
       - name: FTF-04A17 negative-test proof (DiscoveredAgentCandidate schema/API, no DB required)
@@ -542,6 +546,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0612.py
       - name: FTF-0613 negative-test proof (Cost grader, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0613.py
+      - name: FTF-0614-P1 negative-test proof (evaluation case artifact references -- reference and digest rules, tenant and case prefix, not_run cases carry none, store validation and result hash, engine-evidence view roles and final redaction, 06 contract; the real-service half is the evaluation-case-artifact-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0614_p1.py
       - name: FTF-0517 negative-test proof (Group-aware split engine, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0517.py
       - name: FTF-0518 negative-test proof (Split leakage detector, no DB required)
@@ -616,6 +622,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0516_p1.py
       - name: FTF-0103A negative-test proof (live session principal + Membership -- every /api/v1 route wired to the real resolver/role lookup, fail-closed resolver, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0103a.py
+      - name: FTF-1803 negative-test proof (security architecture -- every cited file, symbol and test exists, status never above the tracker, live/library-only wiring checked on the import graph, required control areas covered, no absolute no-leak claim, fault-injected page copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1803.py
       - name: FTF-1807 negative-test proof (LiteLLM outage runbook -- doc/code fidelity, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/documentation/test_ftf_1807.py
       - name: FTF-H007 negative-test proof (source boundary -- executable hook/dangerous call/escaping symlink detection, no DB required)
@@ -649,6 +657,10 @@ jobs:
           python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H027-P2 negative-test proof (metadata-only Temporal histories -- declared workflow contracts, HTTP API request builders through the payload codec, sanitized terminate reasons, history audit over both payload JSON forms, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p2.py
+      - name: FTF-H027-P3a negative-test proof (private boundary rendered into cluster enforcement -- one deny-by-default NetworkPolicy per surface workload through the FTF-0902 renderer, declared endpoint and port only, kube-dns only, IPv6 and loopback endpoints refused, no service-account token, fault-injected module copies, no cluster required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3a.py
+      - name: FTF-H027-P4a negative-test proof (streamed private data path through the declared boundary -- open_boundary_stream admission, no redirect followed, truncation is a coded failure, S3Client routed with urllib-equivalent errors, SOVRA_PRIVATE_BOUNDARY loaded once and fail closed, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4a.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -687,6 +699,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0701.py
       - name: FTF-0702 negative-test proof (AUTO config rule engine -- versioned rule table, deterministic resolution with stored rule-set version and inputs digest, real FTF-0510 token statistics and the real FTF-0705 validator BLOCKED on this GPU-less runner, no scattered defaults (AST scan + every table leaf perturbed), no reserved method, no truncation, OOM ladder, the real router and store showing the resolved settings, fault-injected engine copies RED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702.py
+      - name: FTF-0702-P2 negative-test proof (recorded AUTO inputs -- job-free FTF-0706 verification, model_facts.v1 facts from verified bytes only (real tensor shapes, max_position_embeddings, method support from the target-module weights), refusals never defaults, the exact FTF-0510 analysis tokenizer, the FTF-0705 result round-trip, worker CLI usage errors, wiring of the recorded production provider, fault-injected derivation copies RED; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702_p2.py
       - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0705.py
       - name: FTF-0706 negative-test proof (base artifact loading -- exact approved revision and digests, manifest/file/listing consistency, remote code and pickle refusals, tokenizer/model consistency, fail-closed blocked state, datasets mounted only after the verified base; no network required)
@@ -697,6 +711,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803.py
       - name: FTF-0803-P2 negative-test proof (durable exclusive device lease -- request validation, eligibility and index-order selection, the real SQLite unique indexes refusing a second active lease, every race branch (rival takes the device, same holder wins on either index, all devices taken, unrelated integrity error propagates), one-way release by a conditional UPDATE with replay, the SQL binding, the worker entry wiring, and migration 0043 pinned as the exact SQL alembic renders offline; the PostgreSQL half -- cross-tenant exclusivity, RLS, trigger, real concurrency -- is the device-lease-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803_p2.py
+      - name: FTF-0804 negative-test proof (byoc_kubernetes provider -- request and scope validation, namespace tenant assignment, FTF-0805 admission before any Job and the Job template equal to the admitted pod spec, replay / holder_conflict / create race, GPU capacity BLOCKED_EXTERNAL, every unreadable cluster answer BLOCKED, status condition mapping, bounded logs, verified cancel, cross-tenant job_not_found with the selector ignored, CLI exit codes, 08 contract parity, the pod admitted by FTF-0805's real admit_provisioning; the real-cluster half is the byoc-kubernetes-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0804.py
       - name: FTF-0805 negative-test proof (provisioning security policies -- live-object validator decisions over a scripted kubectl, probes with positive controls, cleanup, CLI exit codes, 08 contract parity; the real-cluster half is the provisioning-security-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0805.py
       - name: FTF-0806 negative-test proof (compute estimation -- memory fit by FTF-0702's rule on a selected real inventory device, duration and cost ranges priced by the dated FTF-1301 rate with its id and effective date, missing/zero/expired/not-yet-effective rates BLOCKED, unknown model/throughput/budget/currency never zero or within, budget headroom exceeded and not clipped, estimates refused at the settlement boundary, the provider and worker entry wiring, 08 contract parity, injected faults RED)
@@ -830,6 +846,22 @@ jobs:
               with out.open("a") as fh:
                   fh.write(f"skip=false\nlist={lst}\n")
           PY
+      - name: Install the optional axolotl extra when a selected test declares it (FTF-R003)
+        # A task test that needs the pinned Axolotl release (workers/training's optional `axolotl`
+        # extra) carries the line `# ci-extra: axolotl`; without the extra it is red on the
+        # unmutated tree, which this gate would report as a failure, not a pass.
+        if: steps.select.outputs.skip == 'false'
+        env:
+          TEST_LIST: ${{ steps.select.outputs.list }}
+        run: |
+          set -euo pipefail
+          needs_extra=false
+          while IFS= read -r t; do
+            if grep -qx '# ci-extra: axolotl' "$t"; then needs_extra=true; fi
+          done < "$TEST_LIST"
+          if [ "$needs_extra" = true ]; then
+            uv sync --all-packages --frozen --extra axolotl
+          fi
       - name: Mutation gate (every surviving mutant fails the job)
         if: steps.select.outputs.skip == 'false'
         env:
@@ -839,10 +871,10 @@ jobs:
           set -euo pipefail
           args=()
           while IFS= read -r t; do
-            args+=(--test "uv run python3 $t")
+            args+=(--test "uv run --no-sync python3 $t")
           done < "$TEST_LIST"
           mkdir -p reports
-          uv run python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
+          uv run --no-sync python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
             --timeout 300 --max-mutants 200 --json reports/mutation-gate.json
       - name: Scan mutation report for secrets
         if: always() && steps.select.outputs.skip == 'false'
@@ -951,6 +983,43 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real append-only/tenant-isolation/atomicity evidence against the live database
         run: uv run python3 tests/integration/test_audit_event_writer.py
+
+  auto-config-inputs-integration:
+    # FTF-0702-P2: migration 0047 (auto_model_facts, auto_token_statistics, worker_hardware_profiles)
+    # on real Postgres -- RLS forced, SELECT + INSERT only, insert guards and immutability; the
+    # worker records model facts from a verified base artifact, the FTF-0510 token report of a
+    # locked manifest and (the real validate-environment entry) its BLOCKED profile; the live
+    # create_app() route resolves AUTO from the recorded inputs and names each missing one with
+    # its 409; cross-organization isolation and fault-injected provider copies RED --
+    # tests/integration/test_ftf_0702_p2_auto_inputs.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' auto-config-inputs-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0702p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0702p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0702p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the recorded AUTO inputs on the live route against the live database
+        run: uv run python3 tests/integration/test_ftf_0702_p2_auto_inputs.py
 
   tenant-isolation-query-guards-integration:
     # FTF-0105: real Postgres connection-pool-reuse/raw-SQL/background-job
@@ -1418,6 +1487,15 @@ jobs:
         run: pip install pyyaml --quiet
       - name: Prove the real storage semantics against the live S3 fixture
         run: python3 tests/integration/test_storage_semantics.py
+      - name: Requalify FTF-R017 storage semantics through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_storage_semantics.py
+      - name: Prove the storage client is routed through the declared boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+        run: python3 tests/integration/test_ftf_h027_p4a_storage_boundary.py
 
   s3-minio-versioned-source-integration:
     # FTF-0500B: real versioned-bucket S3/MinIO source validation +
@@ -1465,6 +1543,11 @@ jobs:
             echo "== consecutive run $run of 10"
             python3 tests/integration/test_ftf_0501_direct_upload_s3.py
           done
+      - name: Requalify the direct-upload evidence through the declared private boundary (FTF-H027-P4a)
+        env:
+          SOVRA_PRIVATE_BOUNDARY: infra/policies/private_data_plane.yaml
+          SOVRA_STORAGE_S3_HOST: 127.0.0.1
+        run: python3 tests/integration/test_ftf_0501_direct_upload_s3.py
 
   nvidia-environment-object-store-integration:
     # FTF-0705: the NVIDIA environment validator's object-store probe against the live SeaweedFS
@@ -1810,6 +1893,33 @@ jobs:
       - name: Prove the real Budget policy evidence against the live database
         run: uv run python3 tests/integration/test_ftf_0403_budget_policy.py
 
+
+  byoc-kubernetes-integration:
+    # FTF-0804-P1: the BYOC Kubernetes provider proven on a real kind cluster: submit behind
+    # FTF-0805 admission, status, logs and verified cancel for a CPU Job, with tenant scoping.
+    # Same pinned kind/kubectl as provisioning-security-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' byoc-kubernetes-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove the BYOC Kubernetes provider submit/status/logs/cancel on a real cluster
+        run: uv run python3 tests/integration/test_ftf_0804_byoc_kubernetes.py
 
   cost-profile-integration:
     # FTF-1301: real Postgres CostProfile evidence. Two real organizations,
@@ -2288,6 +2398,83 @@ jobs:
           ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
       - name: Prove the review-scope / reviewer-identity / workspace-membership store against the real Argilla server
         run: uv run python3 tests/integration/test_argilla_real_store.py
+        env:
+          ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
+          ARGILLA_SERVER_CONTAINER: argilla-server
+      - name: Argilla stack logs (on failure)
+        if: failure()
+        run: docker compose -f infra/docker/argilla/docker-compose.yml logs --no-color --tail 200
+
+  argilla-review-export-integration:
+    # FTF-R006-P3: the approved immutable export (apps/api/app/reviews/review_export_store.py,
+    # packages/integrations/argilla/export.py, migration 0046) on the REAL argilla-server v2.8.0
+    # stack from infra/docker/argilla/docker-compose.yml, a real Postgres 16 (Sovra's own, migrated,
+    # run as the restricted sovra_app role), the live SeaweedFS S3 API (the compose `s3` service,
+    # booted by the test) and a real OpenBao built from the pinned commit --
+    # tests/integration/test_argilla_review_export.py: approved responses read from the real
+    # server become a new dataset version written only through the existing upload store and
+    # verified in SeaweedFS, canonical (re-imported through the real JSONL importer), with reviewer
+    # provenance on every record; idempotent replay, duplicate refusal and an 8-thread same-key
+    # race; a revoked reviewer kept in the earlier export and excluded from later ones unless
+    # re-approved; target / grant / Law 12 refusals against a real locked FTF-0519 manifest; a
+    # really stopped server (`docker stop`), a record changed between read and write and a deleted
+    # response leave a pending or failed export and no dataset; RLS / trigger / cross-tenant
+    # refusals; and the P2 advisories (identity share-lock vs a concurrent revoke, real
+    # record replacement, foreign record, discarded response, crash adoption).
+    # Its own job (own Postgres service): the migration chain creates the cluster-wide sovra_app role.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' argilla-review-export-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job pins; Sovra's own database, unrelated to Argilla's own
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf_r006_p3
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf_r006_p3"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf_r006_p3
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+      ARGILLA_BASE_URL: http://127.0.0.1:6900
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Generate the Argilla bootstrap credentials (never committed)
+        run: |
+          for name in ARGILLA_OWNER_API_KEY ARGILLA_OWNER_PASSWORD ARGILLA_AUTH_SECRET_KEY ARGILLA_DB_PASSWORD; do
+            value="$(openssl rand -hex 24)"
+            echo "::add-mask::${value}"
+            echo "${name}=${value}" >> "$GITHUB_ENV"
+          done
+      - name: Start the real Argilla stack (OpenSearch 2.19.x, Redis 7.2.x, server, worker)
+        run: docker compose -f infra/docker/argilla/docker-compose.yml up -d --wait --wait-timeout 300
+      - name: Prove the approved immutable export against the real Argilla server, live Postgres, live SeaweedFS and live OpenBao
+        run: uv run python3 tests/integration/test_argilla_review_export.py
+        env:
+          ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
+          ARGILLA_SERVER_CONTAINER: argilla-server
+      - name: "FTF-R006-P4: prove the export routes on the live path (real uvicorn, session resolver, membership lookup, binding + OpenBao owner key) against the same real stack"
+        run: uv run python3 tests/integration/test_argilla_review_export_routes.py
         env:
           ARGILLA_OWNER_API_KEY: ${{ env.ARGILLA_OWNER_API_KEY }}
           ARGILLA_SERVER_CONTAINER: argilla-server
@@ -2979,6 +3166,29 @@ jobs:
       - name: Prove the real ManifestEvidence evidence against the live database
         run: uv run python3 tests/integration/test_ftf_04a20_manifest_evidence.py
 
+  axolotl-training-adapter-integration:
+    # FTF-R003: the training worker's Axolotl adapter against the INSTALLED pinned release
+    # (axolotl==0.21.1, the optional `axolotl` extra of workers/training; the default
+    # `uv sync --all-packages` every other job runs never installs it or torch). P1: the config
+    # compiler on a real FTF-0706/0707 prepared job -- pre-tokenized rows from the one FTF-0707
+    # renderer, the config validated by Axolotl's own schema, the default-deny guard refusals.
+    # `uv run --no-sync` keeps the extra's resolution fork exactly as installed.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' axolotl-training-adapter-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Prove the Axolotl config compiler against the installed release
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p1.py
+
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
     # SeaweedFS S3-API container -- a real versioned bucket, a small real
@@ -3104,6 +3314,43 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real Postgres source-connector evidence against the live database
         run: uv run python3 tests/integration/test_ftf_0500c_database_api_trace_source.py
+
+  evaluation-case-artifact-integration:
+    # FTF-0614-P1: evaluation case artifact references on real services -- the migration on real
+    # Postgres (reversible by revision name, one head, RLS still forced, sovra_app SELECT+INSERT
+    # only), raw output and tool trace written to the SeaweedFS S3 API (the compose `s3` service,
+    # booted by the test) with SSE-C through the FTF-R017 S3Client, references and digests recorded
+    # by the store under the tenant context, the database refusing foreign prefixes and malformed
+    # references, and the engine-evidence view serving them only to permitted roles --
+    # tests/integration/test_ftf_0614_p1_case_artifacts.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' evaluation-case-artifact-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0614p1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0614p1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0614p1
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members, incl. the pinned inspect_ai)
+        run: uv sync --all-packages
+      - name: Prove evaluation case artifact references against real Postgres and the real S3 API
+        run: uv run python3 tests/integration/test_ftf_0614_p1_case_artifacts.py
 
   evaluation-run-integration:
     # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --
@@ -4904,6 +5151,37 @@ jobs:
       - name: Prove metadata-only workflow histories against a real Temporal server
         run: uv run python3 tests/integration/test_ftf_h027_p2_temporal_history.py
 
+
+  private-boundary-cluster-integration:
+    # FTF-H027-P3a: the private boundary enforced by a real CNI (Section 12). One disposable
+    # dual-stack kind cluster with Calico (same pins as network-policy-enforcement-integration,
+    # Calico patched for IPv6). A boundary declaring one in-cluster store is loaded through
+    # load_private_boundary, rendered by render_boundary_policies and applied; every probe runs
+    # before (must be reachable) and after (declared store only; undeclared port, IPv6, other
+    # pods, a non-kube-dns resolver, the API server and metadata denied; no token). A cluster
+    # that never becomes ready FAILS the job, never skips it.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-boundary-cluster-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove the rendered private boundary is enforced by Calico on a dual-stack cluster
+        run: uv run python3 tests/integration/test_ftf_h027_p3a_cluster.py
   development-suite-import-integration:
     # FTF-1704: real Postgres evidence that the 300 generated development
     # cases import through the real evaluation-case routes under the restricted
@@ -5161,6 +5439,7 @@ jobs:
       - docker-local-stack-integration
       - organization-workspace-schema-integration
       - audit-event-writer-integration
+      - auto-config-inputs-integration
       - tenant-isolation-query-guards-integration
       - ftf-h003-cross-layer-isolation-integration
       - rbac-idor-security-integration
@@ -5184,6 +5463,7 @@ jobs:
       - tool-schema-crud-integration
       - critical-behavior-requirements-integration
       - budget-policy-integration
+      - byoc-kubernetes-integration
       - cost-profile-integration
       - secret-manager-integration
       - tenant-isolation-suite-integration
@@ -5192,6 +5472,7 @@ jobs:
       - dataset-source-connection-integration
       - argilla-identity-scope-integration
       - argilla-real-server-integration
+      - argilla-review-export-integration
       - argilla-review-queue-integration
       - target-application-connection-integration
       - target-connection-project-scoping-integration
@@ -5207,9 +5488,11 @@ jobs:
       - discovered-agent-candidate-integration
       - agent-manifest-integration
       - manifest-evidence-integration
+      - axolotl-training-adapter-integration
       - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration
+      - evaluation-case-artifact-integration
       - evaluation-run-integration
       - evaluation-suite-integration
       - organization-gateway-policy-integration
@@ -5252,6 +5535,7 @@ jobs:
       - egress-verification-integration
       - private-data-path-integration
       - temporal-history-integration
+      - private-boundary-cluster-integration
       - development-suite-import-integration
       - device-lease-integration
       - evaluation-suite-lock-gate-integration

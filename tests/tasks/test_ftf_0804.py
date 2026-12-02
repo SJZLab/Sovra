@@ -1,0 +1,3741 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,operator,dict-item,list-item"
+# ruff: noqa: E501
+"""FTF-0804-P1 negative-test proof (no cluster): `workers/training/byoc_kubernetes_provider.py`
+and its wired caller (`python -m workers.training byoc-kubernetes submit|status|logs|cancel`).
+
+The real cluster half is `tests/integration/test_ftf_0804_byoc_kubernetes.py` (CI job
+`byoc-kubernetes-integration`, a real kind + Calico cluster). Here a scripted `kubectl` double
+answers like the API server does (JSON objects, NotFound / AlreadyExists worded as kubectl words
+them, label selectors applied), so every branch is reachable:
+
+A  request and constructor validation (digest image, bounded command and resources, UUID scope)
+B  submit: namespace tenant check, admission FIRST, Job built from the admitted pod spec, labels,
+   annotations, quotas, scratch volume, no Job when admission is BLOCKED / not configured
+C  submit replay and conflict (same holder: same fingerprint replays, different one refused,
+   another tenant's labels refused, a create race replays), GPU capacity BLOCKED_EXTERNAL,
+   every unreadable cluster answer BLOCKED (never success)
+D  status: every Job condition mapped, cross-tenant and unknown ids are job_not_found, two
+   jobs under one lease and unreadable counts are job_state_unknown
+E  logs: newest pod, not-started, bounded and truncated, limit validation, API errors
+F  cancel: foreground delete, verified absence, leftovers / errors are termination_unverified
+G  the CLI: exit codes 0 / 3 / 2, JSON output, --evidence-out, usage errors
+H  the 08 contract block equals the module constants
+I  the pod handed to admission passes FTF-0805's REAL admit_provisioning (its scripted cluster)
+
+Run: `uv run python3 tests/tasks/test_ftf_0804.py`
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+
+import workers.training.__main__ as worker  # noqa: E402
+import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
+import workers.training.provisioning_security_policies as psp  # noqa: E402
+import yaml  # noqa: E402
+
+_failures: list[str] = []
+_count = 0
+
+
+def check(tag: str, description: str, condition: object) -> None:
+    global _count
+    _count += 1
+    print(f"[{'PASS' if condition else 'FAIL'}] {tag}: {description}")
+    if not condition:
+        _failures.append(f"{tag}: {description}")
+
+
+ORG = "11111111-1111-4111-8111-111111111111"
+PROJ = "22222222-2222-4222-8222-222222222222"
+OTHER_ORG = "33333333-3333-4333-8333-333333333333"
+OTHER_PROJ = "44444444-4444-4444-8444-444444444444"
+NS = "sovra-jobs"
+SA = "sovra-job"
+JOB_LABELS = {"app": "sovra-training-job"}
+IMG = "registry.local/sovra/train@sha256:" + "a" * 64
+PROBE_IMG = "busybox@sha256:" + "b" * 64
+R = psp.KubectlResult
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        self.t += timedelta(seconds=1)
+        return self.t
+
+
+def request(**over) -> bk.KubernetesJobRequest:
+    kw = dict(
+        holder_ref="job-ref-1",
+        image=IMG,
+        command=("python", "-m", "train"),
+        cpu_millicores=500,
+        memory_mib=256,
+        ephemeral_storage_mib=128,
+        gpu_count=0,
+        active_deadline_seconds=600,
+    )
+    kw.update(over)
+    return bk.KubernetesJobRequest(**kw)
+
+
+def policy(**over) -> bk.AdmissionPolicy:
+    kw = dict(
+        service_account=SA,
+        job_labels=dict(JOB_LABELS),
+        probe_image=PROBE_IMG,
+        allowed_egress=psp.Endpoint("10.0.0.5", 8080),
+        denied_egress=psp.Endpoint("10.0.0.6", 8080),
+    )
+    kw.update(over)
+    return bk.AdmissionPolicy(**kw)
+
+
+def _selector_match(selector: str, labels: dict) -> bool:
+    for term in selector.split(","):
+        k, _, v = term.partition("=")
+        if labels.get(k) != v:
+            return False
+    return True
+
+
+class FakeK8s:
+    """A scripted kubectl for the Job half. Defaults: a namespace assigned to ORG/PROJ, one ready
+    CPU node, no jobs."""
+
+    def __init__(self) -> None:
+        self.namespace: dict | None = {
+            "metadata": {
+                "name": NS,
+                "uid": "ns-uid-1",
+                "labels": {
+                    bk.ORGANIZATION_LABEL: ORG,
+                    bk.PROJECT_LABEL: PROJ,
+                    "pod-security.kubernetes.io/enforce": "restricted",
+                },
+            }
+        }
+        self.jobs: dict[str, dict] = {}
+        self.pods: list[dict] = []
+        self.nodes: list[dict] = [node(gpus=None)]
+        self.daemonsets: list[dict] = []
+        self.fail: dict[str, R] = {}
+        self.ignore_selector = False
+        self.logs: dict[str, str] = {}
+        self.delete_keeps = False
+        self.create_stdout: str | None = None
+        self.race: dict | None = None
+        self.create_mutate = None  # a Job-level mutating webhook: changes the stored Job
+        self.calls: list[tuple] = []
+        self.uid = 0
+
+    def _items(self, items: list[dict], selector: str | None) -> R:
+        if selector and not self.ignore_selector:
+            items = [i for i in items if _selector_match(selector, i["metadata"].get("labels", {}))]
+        return R(0, json.dumps({"items": items}), "")
+
+    def __call__(self, args, *, stdin=None, timeout=60.0):
+        args = list(args)
+        self.calls.append((tuple(args), stdin, timeout))
+        if args[:1] == ["version"]:
+            if "version" in self.fail:
+                return self.fail["version"]
+            return R(0, json.dumps({"serverVersion": {"gitVersion": "v1.31.2"}}), "")
+        verb = next(a for a in args if a in ("get", "create", "logs", "delete"))
+        what = args[args.index(verb) + 1] if verb != "create" else "create"
+        key = what if verb == "get" else verb
+        if key in self.fail:
+            return self.fail[key]
+        if verb == "get":
+            selector = args[args.index("-l") + 1] if "-l" in args else None
+            if what == "namespace" and args[args.index("namespace") + 1] == "kube-system":
+                if "kube-system" in self.fail:
+                    return self.fail["kube-system"]
+                return R(0, json.dumps({"metadata": {"name": "kube-system", "uid": "ks-uid"}}), "")
+            if what == "namespace":
+                obj = self.namespace if args[args.index("namespace") + 1] == NS else None
+                if obj is None:
+                    return R(1, "", 'Error from server (NotFound): namespaces "x" not found')
+                return R(0, json.dumps(obj), "")
+            if what == "job":
+                name = args[args.index("job") + 1]
+                if name not in self.jobs:
+                    return R(1, "", f'Error from server (NotFound): jobs.batch "{name}" not found')
+                return R(0, json.dumps(self.jobs[name]), "")
+            if what == "jobs":
+                return self._items(list(self.jobs.values()), selector)
+            if what == "pods":
+                return self._items(self.pods, selector)
+            if what == "nodes":
+                return R(0, json.dumps({"items": self.nodes}), "")
+            if what == "daemonsets":
+                return R(0, json.dumps({"items": self.daemonsets}), "")
+            raise AssertionError(args)
+        if verb == "create":
+            job = json.loads(stdin)
+            name = job["metadata"]["name"]
+            if self.race is not None:
+                self.jobs[name] = self.race
+                return R(
+                    1, "", f'Error from server (AlreadyExists): jobs.batch "{name}" already exists'
+                )
+            self.uid += 1
+            job["metadata"]["uid"] = f"job-uid-{self.uid}"
+            # Like the real API server: the Job controller's selector labels go on the template.
+            for key, field in bk._CONTROLLER_LABELS.items():
+                job["spec"]["template"]["metadata"]["labels"][key] = job["metadata"][field]
+            job["spec"]["selector"] = {
+                "matchLabels": {"batch.kubernetes.io/controller-uid": job["metadata"]["uid"]}
+            }
+            if self.create_mutate is not None:
+                self.create_mutate(job)
+            job["metadata"]["creationTimestamp"] = "2026-12-01T12:00:00Z"
+            self.jobs[name] = job
+            return R(
+                0, self.create_stdout if self.create_stdout is not None else json.dumps(job), ""
+            )
+        if verb == "logs":
+            pod = args[args.index("logs") + 1]
+            limit = int(next(a for a in args if a.startswith("--limit-bytes=")).split("=")[1])
+            return R(0, self.logs.get(pod, "")[:limit], "")
+        if verb == "delete":
+            name = args[args.index("job") + 1]
+            if name not in self.jobs:
+                return R(1, "", f'Error from server (NotFound): jobs.batch "{name}" not found')
+            if not self.delete_keeps:
+                job = self.jobs.pop(name)
+                lease = job["metadata"]["labels"][bk.LEASE_LABEL]
+                self.pods = [
+                    p for p in self.pods if p["metadata"]["labels"].get(bk.LEASE_LABEL) != lease
+                ]
+            return R(0, f'job.batch "{name}" deleted', "")
+        raise AssertionError(args)
+
+
+def node(
+    gpus: str | None,
+    ready: str = "True",
+    unschedulable: bool = False,
+    name: str = "n",
+    taints: list | None = None,
+    product: str | None = None,
+) -> dict:
+    alloc = {"cpu": "4", "memory": "8Gi"}
+    if gpus is not None:
+        alloc[psp.GPU_RESOURCE] = gpus
+    spec: dict = {"unschedulable": True} if unschedulable else {}
+    if taints is not None:
+        spec["taints"] = taints
+    metadata: dict = {"name": name}
+    if product is not None:
+        metadata["labels"] = {"nvidia.com/gpu.product": product}
+    return {
+        "metadata": metadata,
+        "spec": spec,
+        "status": {"allocatable": alloc, "conditions": [{"type": "Ready", "status": ready}]},
+    }
+
+
+PLUGIN_IMAGE = "nvcr.io/nvidia/k8s-device-plugin:v0.17.0"
+
+
+def plugin(ready: int = 1, image: str = PLUGIN_IMAGE, name: str = "nvidia-device-plugin") -> dict:
+    return {
+        "metadata": {"namespace": "kube-system", "name": name},
+        "spec": {"template": {"spec": {"containers": [{"name": "p", "image": image}]}}},
+        "status": {"desiredNumberScheduled": 1, "numberReady": ready},
+    }
+
+
+def gpu_cluster(gpus: str = "2", **node_kw) -> FakeK8s:
+    k = FakeK8s()
+    k.nodes = [node(gpus, name="gpu-1", **node_kw)]
+    k.daemonsets = [plugin()]
+    return k
+
+
+class Admit:
+    """Records what the provider handed to admission and answers ADMITTED or BLOCKED."""
+
+    def __init__(self, admitted: bool = True, during=None, evidence=None, mutate=None) -> None:
+        self.admitted = admitted
+        self.mutate = mutate  # a mutating webhook: changes the object the API server returns
+        self.during = during  # something that happens to the cluster while admission runs
+        self.evidence = evidence
+        self.calls: list[tuple] = []
+
+    def __call__(self, target, kubectl, *, job_manifest=None, clock=None):
+        self.calls.append((target, kubectl, job_manifest, clock))
+        if self.during is not None:
+            self.during()
+        evidence = self.evidence or {
+            "job_pod_admitted_digest": "d" * 64,
+            "probe_run_id": "run1",
+            "namespace": {"uid": "ns-uid-1"},
+        }
+        if self.admitted:
+            returned = copy.deepcopy(job_manifest)
+            if self.mutate is not None:
+                self.mutate(returned)
+            return psp.ProvisioningAdmitted("ADMITTED", target.namespace, returned, evidence)
+        finding = psp.ControlFinding(
+            "egress_probe", "egress_probe_escaped", "violated", "10.0.0.6:8080"
+        )
+        return psp.ProvisioningBlocked("BLOCKED", target.namespace, (finding,), evidence)
+
+
+def provider(k: FakeK8s, admit: Admit | None = None, org=ORG, proj=PROJ, adm="default"):
+    return bk.BYOCKubernetesProvider(
+        kubectl=k,
+        organization_id=org,
+        project_id=proj,
+        namespace=NS,
+        admission=policy() if adm == "default" else adm,
+        clock=Clock(),
+        admit=admit or Admit(),
+    )
+
+
+def submitted(k: FakeK8s, admit: Admit | None = None, **over) -> bk.KubernetesJobLease:
+    result = provider(k, admit).provision_now(request(**over))
+    assert isinstance(result, bk.KubernetesJobLease), result
+    return result
+
+
+def add_pod(
+    k: FakeK8s,
+    lease: bk.KubernetesJobLease,
+    name: str,
+    created: str,
+    phase: str = "Running",
+    org=ORG,
+) -> None:
+    k.pods.append(
+        {
+            "metadata": {
+                "name": name,
+                "creationTimestamp": created,
+                "labels": {
+                    bk.ORGANIZATION_LABEL: org,
+                    bk.PROJECT_LABEL: PROJ,
+                    bk.LEASE_LABEL: lease.lease_id,
+                },
+            },
+            "status": {"phase": phase},
+        }
+    )
+
+
+def _without_controller(labels: dict) -> dict:
+    return {k: v for k, v in labels.items() if k not in bk._CONTROLLER_LABELS}
+
+
+def is_refused(result, code: str, op: str) -> bool:
+    return (
+        isinstance(result, bk.KubernetesJobRefused)
+        and result.code == code
+        and result.operation == op
+        and result.status == "REFUSED"
+        and result.provider == "byoc_kubernetes"
+    )
+
+
+def is_blocked(result, code: str, op: str, external: bool = False) -> bool:
+    return (
+        isinstance(result, bk.KubernetesJobBlocked)
+        and result.code == code
+        and result.operation == op
+        and result.status == "BLOCKED"
+        and result.provider == "byoc_kubernetes"
+        and result.blocked_external is external
+    )
+
+
+def creates(k: FakeK8s) -> list:
+    return [c for c in k.calls if "create" in c[0]]
+
+
+# ------------------------------------------------------------------------------------------------
+# A request and constructor validation
+# ------------------------------------------------------------------------------------------------
+
+
+def section_a() -> None:
+    k = FakeK8s()
+    p = provider(k)
+    check("A1", "a well-formed request is valid", bk._request_valid(request()))
+    for tag, desc, over in (
+        ("A2", "empty holder_ref", dict(holder_ref="")),
+        ("A3", "holder_ref over 128 chars", dict(holder_ref="x" * 129)),
+        ("A4", "holder_ref with a space", dict(holder_ref="a b")),
+        ("A5", "holder_ref not a str", dict(holder_ref=5)),
+        ("A6", "command a list, not a tuple", dict(command=["a"])),
+        ("A7", "empty command", dict(command=())),
+        ("A8", "65 command args", dict(command=("a",) * 65)),
+        ("A9", "an arg over 1024 chars", dict(command=("a" * 1025,))),
+        ("A10", "an arg with NUL", dict(command=("a\x00b",))),
+        ("A11", "a non-str arg", dict(command=(1,))),
+        ("A12", "cpu below 10m", dict(cpu_millicores=9)),
+        ("A13", "cpu above the cap", dict(cpu_millicores=256_001)),
+        ("A14", "memory below 16Mi", dict(memory_mib=15)),
+        ("A15", "memory above the cap", dict(memory_mib=4 * 1024 * 1024 + 1)),
+        ("A16", "ephemeral storage 0", dict(ephemeral_storage_mib=0)),
+        ("A17", "ephemeral storage above the cap", dict(ephemeral_storage_mib=4 * 1024 * 1024 + 1)),
+        ("A18", "gpu_count -1", dict(gpu_count=-1)),
+        ("A19", "gpu_count 17", dict(gpu_count=17)),
+        ("A20", "gpu_count bool", dict(gpu_count=True)),
+        ("A21", "deadline 0", dict(active_deadline_seconds=0)),
+        ("A22", "deadline over 7 days", dict(active_deadline_seconds=7 * 24 * 3600 + 1)),
+        ("A23", "cpu as float", dict(cpu_millicores=500.0)),
+    ):
+        r = p.provision_now(request(**over))
+        check(
+            tag,
+            f"{desc} -> invalid_request, nothing touched",
+            is_refused(r, "invalid_request", "provision") and not k.calls,
+        )
+    for tag, over in (
+        (
+            "A24",
+            dict(
+                cpu_millicores=10,
+                memory_mib=16,
+                ephemeral_storage_mib=1,
+                gpu_count=0,
+                active_deadline_seconds=1,
+                holder_ref="x" * 128,
+                command=("a" * 1024,) * 64,
+            ),
+        ),
+        (
+            "A25",
+            dict(
+                cpu_millicores=256_000,
+                memory_mib=4 * 1024 * 1024,
+                ephemeral_storage_mib=4 * 1024 * 1024,
+                gpu_count=16,
+                active_deadline_seconds=7 * 24 * 3600,
+            ),
+        ),
+    ):
+        check(tag, "boundary values are valid", bk._request_valid(request(**over)))
+    check("A26", "a non-request object is invalid", not bk._request_valid({"holder_ref": "x"}))
+    r = p.provision_now(request(image="busybox:1.36"))
+    check(
+        "A27",
+        "a tag-only image is refused at manifest build (invalid_request), no create",
+        is_refused(r, "invalid_request", "provision") and not creates(k),
+    )
+    for tag, kw in (
+        ("A28", dict(organization_id="not-a-uuid", project_id=PROJ, namespace=NS)),
+        (
+            "A29",
+            dict(
+                organization_id=ORG, project_id="AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", namespace=NS
+            ),
+        ),
+        ("A30", dict(organization_id=ORG, project_id=PROJ, namespace="Bad_NS")),
+        ("A31", dict(organization_id=ORG, project_id=PROJ, namespace=5)),
+        ("A32", dict(organization_id=5, project_id=PROJ, namespace=NS)),
+        ("A33", dict(organization_id=ORG, project_id="{" + PROJ[1:] + "}", namespace=NS)),
+        (
+            "A33b",
+            dict(organization_id=ORG, project_id=PROJ.replace("-", "") + "xxxx", namespace=NS),
+        ),
+    ):
+        try:
+            bk.BYOCKubernetesProvider(kubectl=k, **kw)
+        except ValueError:
+            check(tag, "a malformed scope is refused at construction", True)
+        else:
+            check(tag, "a malformed scope is refused at construction", False)
+    try:
+        bk.KubernetesJobRefused("byoc_kubernetes", "REFUSED", "provision", "made_up", "")
+        check("A34", "an unknown refusal code cannot be built", False)
+    except ValueError:
+        check("A34", "an unknown refusal code cannot be built", True)
+    try:
+        bk.KubernetesJobBlocked(
+            "byoc_kubernetes", "BLOCKED", "fly", "cluster_unreachable", "", False
+        )
+        check("A35", "an unknown operation cannot be built", False)
+    except ValueError:
+        check("A35", "an unknown operation cannot be built", True)
+    try:
+        bk.KubernetesJobBlocked(
+            "byoc_kubernetes", "BLOCKED", "provision", "job_not_found", "", False
+        )
+        check("A36", "a refusal code is not a blocked code", False)
+    except ValueError:
+        check("A36", "a refusal code is not a blocked code", True)
+    try:
+        bk.KubernetesJobRefused("byoc_kubernetes", "REFUSED", "nope", "job_not_found", "")
+        check("A37", "a refusal with an unknown operation cannot be built", False)
+    except ValueError:
+        check("A37", "a refusal with an unknown operation cannot be built", True)
+    f1 = request().fingerprint(ORG, PROJ)
+    check("A38", "the fingerprint is a sha256 hex", len(f1) == 64 and int(f1, 16) >= 0)
+    changed = [
+        request(holder_ref="other").fingerprint(ORG, PROJ),
+        request(image="r@sha256:" + "c" * 64).fingerprint(ORG, PROJ),
+        request(command=("x",)).fingerprint(ORG, PROJ),
+        request(cpu_millicores=501).fingerprint(ORG, PROJ),
+        request(memory_mib=257).fingerprint(ORG, PROJ),
+        request(ephemeral_storage_mib=129).fingerprint(ORG, PROJ),
+        request(gpu_count=1).fingerprint(ORG, PROJ),
+        request(active_deadline_seconds=601).fingerprint(ORG, PROJ),
+        request().fingerprint(OTHER_ORG, PROJ),
+        request().fingerprint(ORG, OTHER_PROJ),
+    ]
+    check(
+        "A39",
+        "every request field and the tenant scope change the fingerprint",
+        f1 not in changed and len(set(changed)) == len(changed),
+    )
+    check("A40", "the fingerprint is stable", request().fingerprint(ORG, PROJ) == f1)
+    check(
+        "A41",
+        "detail is bounded",
+        len(bk._refused("provision", "invalid_request", "x" * 999).detail) == bk.MAX_DETAIL_CHARS,
+    )
+    check(
+        "A42",
+        "blocked detail is bounded",
+        len(bk._blocked("provision", "cluster_unreachable", "x" * 999).detail)
+        == bk.MAX_DETAIL_CHARS,
+    )
+    for tag, desc, over in (
+        ("A43", "a tag-only probe image", dict(probe_image="busybox:1.36")),
+        ("A44", "an empty job label set", dict(job_labels={})),
+        ("A45", "a bad service account", dict(service_account="Bad_SA")),
+        (
+            "A46",
+            "identical allowed and denied endpoints",
+            dict(denied_egress=psp.Endpoint("10.0.0.5", 8080)),
+        ),
+    ):
+        try:
+            policy(**over)
+        except ValueError:
+            check(tag, f"{desc} is refused when the admission policy is configured", True)
+        else:
+            check(tag, f"{desc} is refused when the admission policy is configured", False)
+
+
+# ------------------------------------------------------------------------------------------------
+# B submit: the happy path and admission first
+# ------------------------------------------------------------------------------------------------
+
+
+def section_b() -> None:
+    k, admit = FakeK8s(), Admit()
+    lease = submitted(k, admit)
+    check(
+        "B1",
+        "status SUBMITTED, not a replay",
+        lease.status == "SUBMITTED"
+        and lease.replayed is False
+        and lease.provider == "byoc_kubernetes",
+    )
+    check(
+        "B2",
+        "admission ran exactly once, before the Job create",
+        len(admit.calls) == 1 and len(creates(k)) == 1,
+    )
+    target, kc, pod, clock = admit.calls[0]
+    check("B3", "admission got the provider's own kubectl and clock", kc is k and callable(clock))
+    check(
+        "B4",
+        "the admission target carries the namespace, SA, labels, request image, gpu count and endpoints",
+        target.namespace == NS
+        and target.service_account == SA
+        and dict(target.job_labels)
+        == {
+            **JOB_LABELS,
+            bk.ORGANIZATION_LABEL: ORG,
+            bk.PROJECT_LABEL: PROJ,
+            bk.LEASE_LABEL: lease.lease_id,
+        }
+        and target.job_image == IMG
+        and target.probe_image == PROBE_IMG
+        and target.gpu_count == 0
+        and target.allowed_egress == psp.Endpoint("10.0.0.5", 8080)
+        and target.denied_egress == psp.Endpoint("10.0.0.6", 8080)
+        and target.read_only_root_filesystem is True,
+    )
+    job = k.jobs[lease.job_name]
+    tmpl = job["spec"]["template"]
+    check("B5", "the Job's pod template spec IS the admitted pod spec", tmpl["spec"] == pod["spec"])
+    check(
+        "B6",
+        "the Job's template labels are the admitted pod labels (plus only the controller's own)",
+        _without_controller(tmpl["metadata"]["labels"]) == pod["metadata"]["labels"],
+    )
+    labels = pod["metadata"]["labels"]
+    check(
+        "B7",
+        "pod labels: the NetworkPolicy job labels + organization + project + lease",
+        labels
+        == {
+            **JOB_LABELS,
+            bk.ORGANIZATION_LABEL: ORG,
+            bk.PROJECT_LABEL: PROJ,
+            bk.LEASE_LABEL: lease.lease_id,
+        },
+    )
+    c = pod["spec"]["containers"][0]
+    amounts = {"cpu": "500m", "memory": "256Mi", "ephemeral-storage": "128Mi"}
+    check(
+        "B8",
+        "explicit requests == limits for cpu, memory, ephemeral storage (no GPU key at 0)",
+        c["resources"] == {"requests": amounts, "limits": amounts},
+    )
+    check(
+        "B9",
+        "the container runs the requested command and image",
+        c["command"] == ["python", "-m", "train"] and c["image"] == IMG,
+    )
+    check(
+        "B10",
+        "a bounded scratch emptyDir is the only volume, mounted at /tmp",
+        pod["spec"]["volumes"] == [{"name": "scratch", "emptyDir": {"sizeLimit": "128Mi"}}]
+        and c["volumeMounts"] == [{"name": "scratch", "mountPath": "/tmp"}],
+    )
+    sc = c["securityContext"]
+    check(
+        "B11",
+        "Section 20 controls on the container (from FTF-0805's hardened pod)",
+        sc["allowPrivilegeEscalation"] is False
+        and sc["readOnlyRootFilesystem"] is True
+        and sc["runAsNonRoot"] is True
+        and sc["capabilities"] == {"drop": ["ALL"]}
+        and sc["seccompProfile"] == {"type": "RuntimeDefault"},
+    )
+    spec = pod["spec"]
+    check(
+        "B12",
+        "no host namespaces, no token, the job SA, restartPolicy Never",
+        spec["hostNetwork"] is False
+        and spec["hostPID"] is False
+        and spec["hostIPC"] is False
+        and spec["automountServiceAccountToken"] is False
+        and spec["serviceAccountName"] == SA
+        and spec["restartPolicy"] == "Never",
+    )
+    meta = job["metadata"]
+    check(
+        "B13",
+        "Job labels: organization, project, lease and the holder digest",
+        meta["labels"][bk.ORGANIZATION_LABEL] == ORG
+        and meta["labels"][bk.PROJECT_LABEL] == PROJ
+        and meta["labels"][bk.LEASE_LABEL] == lease.lease_id
+        and len(meta["labels"][bk.HOLDER_LABEL]) == 40
+        and "job-ref-1" not in json.dumps(meta),
+    )
+    check(
+        "B14",
+        "Job annotations: the request fingerprint and the admitted pod digest",
+        meta["annotations"]
+        == {
+            bk.FINGERPRINT_ANNOTATION: request().fingerprint(ORG, PROJ),
+            bk.ADMISSION_ANNOTATION: "d" * 64,
+        },
+    )
+    check(
+        "B15",
+        "Job spec: backoffLimit 0 (no silent duplicate spend) and the deadline",
+        job["spec"]["backoffLimit"] == 0
+        and job["spec"]["activeDeadlineSeconds"] == 600
+        and job["apiVersion"] == "batch/v1"
+        and job["kind"] == "Job",
+    )
+    check(
+        "B16",
+        "the Job lands in the bound namespace with the deterministic name",
+        meta["namespace"] == NS
+        and lease.job_name.startswith("sovra-job-")
+        and len(lease.job_name) == 30,
+    )
+    check(
+        "B17",
+        "the lease reports what the API server returned",
+        lease.job_uid == "job-uid-1"
+        and lease.submitted_at == "2026-12-01T12:00:00Z"
+        and lease.server_defaulted_pod_spec_digest == "d" * 64
+        and lease.request_fingerprint == request().fingerprint(ORG, PROJ)
+        and lease.organization_id == ORG
+        and lease.project_id == PROJ
+        and lease.namespace == NS
+        and lease.image == IMG
+        and lease.gpu_count == 0
+        and lease.holder_ref == "job-ref-1"
+        and bk._canonical_uuid(lease.lease_id) == lease.lease_id,
+    )
+    check(
+        "B18",
+        "the admission evidence travels with the lease",
+        lease.admission_evidence.get("probe_run_id") == "run1",
+    )
+    d = lease.to_dict()
+    check(
+        "B19",
+        "to_dict carries every field",
+        set(d) == {f for f in bk.KubernetesJobLease.__dataclass_fields__}
+        and d["admission_evidence"]
+        == {
+            "job_pod_admitted_digest": "d" * 64,
+            "probe_run_id": "run1",
+            "namespace": {"uid": "ns-uid-1"},
+        }
+        and d["lease_id"] == lease.lease_id
+        and d["replayed"] is False
+        and d["job_uid"] == "job-uid-1",
+    )
+    create = creates(k)[0]
+    check(
+        "B20",
+        "the Job is created with an argument array and stdin JSON",
+        create[0] == ("create", "-o", "json", "-f", "-")
+        and json.loads(create[1])["kind"] == "Job"
+        and create[2] == bk.KUBECTL_TIMEOUT_SECONDS,
+    )
+    check("B21", "a CPU job never reads the nodes", not any("nodes" in c[0] for c in k.calls))
+
+    # Admission BLOCKED -> nothing created, findings returned.
+    k2, blocked_admit = FakeK8s(), Admit(admitted=False)
+    r = provider(k2, blocked_admit).provision_now(request())
+    check(
+        "B22",
+        "a BLOCKED namespace -> admission_blocked, NO Job",
+        is_blocked(r, "admission_blocked", "provision") and not creates(k2) and not k2.jobs,
+    )
+    check(
+        "B23",
+        "the admission findings and evidence are returned",
+        r.findings
+        and r.findings[0]["code"] == "egress_probe_escaped"
+        and r.evidence.get("probe_run_id") == "run1",
+    )
+    rd = r.to_dict()
+    check(
+        "B24",
+        "blocked to_dict carries findings and evidence",
+        rd["findings"][0]["code"] == "egress_probe_escaped"
+        and rd["evidence"]["probe_run_id"] == "run1"
+        and rd["blocked_external"] is False
+        and rd["code"] == "admission_blocked"
+        and rd["operation"] == "provision"
+        and rd["status"] == "BLOCKED"
+        and rd["provider"] == "byoc_kubernetes"
+        and "not admitted" in rd["detail"],
+    )
+
+    # No admission policy -> BLOCKED, admission never called, nothing created.
+    k3, a3 = FakeK8s(), Admit()
+    r = provider(k3, a3, adm=None).provision_now(request())
+    check(
+        "B25",
+        "no admission policy -> admission_not_configured, nothing created",
+        is_blocked(r, "admission_not_configured", "provision") and not a3.calls and not creates(k3),
+    )
+
+    # Namespace tenant checks.
+    for tag, desc, mutate in (
+        ("B26", "namespace missing", lambda k: setattr(k, "namespace", None)),
+        (
+            "B27",
+            "namespace has no organization label",
+            lambda k: k.namespace["metadata"]["labels"].pop(bk.ORGANIZATION_LABEL),
+        ),
+        (
+            "B28",
+            "namespace assigned to another organization",
+            lambda k: k.namespace["metadata"]["labels"].update({bk.ORGANIZATION_LABEL: OTHER_ORG}),
+        ),
+        (
+            "B29",
+            "namespace assigned to another project",
+            lambda k: k.namespace["metadata"]["labels"].update({bk.PROJECT_LABEL: OTHER_PROJ}),
+        ),
+        ("B30", "namespace with no labels at all", lambda k: k.namespace["metadata"].pop("labels")),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        mutate(kk)
+        r = provider(kk, aa).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> namespace_not_assigned_to_tenant, no admission, no Job",
+            is_refused(r, "namespace_not_assigned_to_tenant", "provision")
+            and not aa.calls
+            and not creates(kk),
+        )
+    check(
+        "B31",
+        "a namespace assigned to this exact organization and project is accepted",
+        isinstance(provider(FakeK8s()).provision_now(request()), bk.KubernetesJobLease),
+    )
+    kk, aa = FakeK8s(), Admit()
+    kk.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "B31a",
+        "a namespace with the organization but NO project label -> namespace_project_unbound",
+        is_refused(r, "namespace_project_unbound", "provision")
+        and not aa.calls
+        and not creates(kk)
+        and bk.PROJECT_LABEL in r.detail,
+    )
+    kk.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "B31b",
+        "another organization and no project label -> namespace_not_assigned_to_tenant",
+        is_refused(r, "namespace_not_assigned_to_tenant", "provision"),
+    )
+    for tag, desc, mutate, code in (
+        (
+            "B31c",
+            "labels is a list",
+            lambda k: k.namespace["metadata"].update({"labels": ["x"]}),
+            "cluster_unreachable",
+        ),
+        (
+            "B31d",
+            "metadata is a string",
+            lambda k: k.namespace.update({"metadata": "x"}),
+            "cluster_unreachable",
+        ),
+        (
+            "B31e",
+            "labels is null",
+            lambda k: k.namespace["metadata"].update({"labels": None}),
+            "namespace_not_assigned_to_tenant",
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        mutate(kk)
+        r = provider(kk, aa).provision_now(request())
+        ok = (
+            is_blocked(r, code, "provision")
+            if code == "cluster_unreachable"
+            else is_refused(r, code, "provision")
+        )
+        check(
+            tag, f"{desc} -> {code}, no admission, no Job", ok and not aa.calls and not creates(kk)
+        )
+
+    # A BYOC job always has a read-only root filesystem (round 2: no writable option).
+    try:
+        policy(read_only_root_filesystem=False)
+        check("B32", "an admission policy cannot ask for a writable root filesystem", False)
+    except TypeError:
+        check("B32", "an admission policy cannot ask for a writable root filesystem", True)
+
+
+# ------------------------------------------------------------------------------------------------
+# C replay, conflict, GPU capacity, unreadable cluster
+# ------------------------------------------------------------------------------------------------
+
+
+def section_c() -> None:
+    k, admit = FakeK8s(), Admit()
+    first = submitted(k, admit)
+    again = provider(k, admit).provision_now(request())
+    check(
+        "C1",
+        "same holder + same request -> replay of the same lease, no second admission or create",
+        isinstance(again, bk.KubernetesJobLease)
+        and again.replayed is True
+        and again.lease_id == first.lease_id
+        and again.job_uid == first.job_uid
+        and len(admit.calls) == 1
+        and len(creates(k)) == 1,
+    )
+    check("C2", "a replay carries no admission evidence of its own", again.admission_evidence == {})
+    diff = provider(k, admit).provision_now(request(cpu_millicores=600))
+    check(
+        "C3",
+        "same holder, different request -> holder_conflict, no admission, no create",
+        is_refused(diff, "holder_conflict", "provision")
+        and len(admit.calls) == 1
+        and len(creates(k)) == 1,
+    )
+    other = provider(k, admit).provision_now(request(holder_ref="job-ref-2"))
+    check(
+        "C4",
+        "a different holder gets its own Job",
+        isinstance(other, bk.KubernetesJobLease)
+        and other.job_name != first.job_name
+        and other.lease_id != first.lease_id,
+    )
+    # Same holder_ref, other tenant: a different Job name entirely.
+    check(
+        "C5",
+        "the Job name depends on organization, project and holder",
+        provider(k)._job_name("h") != provider(k, org=OTHER_ORG)._job_name("h")
+        and provider(k)._job_name("h") != provider(k, proj=OTHER_PROJ)._job_name("h")
+        and provider(k)._job_name("h") != provider(k)._job_name("h2"),
+    )
+    # An existing Job under the name whose labels or annotation are wrong is never replayed.
+    for tag, desc, mutate in (
+        (
+            "C6",
+            "existing job of another organization",
+            lambda j: j["metadata"]["labels"].update({bk.ORGANIZATION_LABEL: OTHER_ORG}),
+        ),
+        (
+            "C7",
+            "existing job of another project",
+            lambda j: j["metadata"]["labels"].update({bk.PROJECT_LABEL: OTHER_PROJ}),
+        ),
+        (
+            "C8",
+            "existing job with no lease label",
+            lambda j: j["metadata"]["labels"].pop(bk.LEASE_LABEL),
+        ),
+        (
+            "C9",
+            "existing job with a malformed lease label",
+            lambda j: j["metadata"]["labels"].update({bk.LEASE_LABEL: "nope"}),
+        ),
+        ("C10", "existing job with no annotations", lambda j: j["metadata"].pop("annotations")),
+        ("C11", "existing job with no metadata", lambda j: j.pop("metadata")),
+        ("C12", "existing job with no labels", lambda j: j["metadata"].pop("labels")),
+    ):
+        kk = FakeK8s()
+        lease = submitted(kk)
+        mutate(kk.jobs[lease.job_name])
+        r = provider(kk).provision_now(request())
+        check(tag, f"{desc} -> holder_conflict", is_refused(r, "holder_conflict", "provision"))
+
+    # A concurrent submission wins the name between our read and our create.
+    kk, aa = FakeK8s(), Admit()
+    k_w = FakeK8s()
+    w = submitted(k_w)
+    kk.race = copy.deepcopy(k_w.jobs[w.job_name])
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "C13",
+        "a create race with the same request -> replay of the winner",
+        isinstance(r, bk.KubernetesJobLease) and r.replayed is True and r.lease_id == w.lease_id,
+    )
+    kk = FakeK8s()
+    kk.race = copy.deepcopy(k_w.jobs[w.job_name])
+    kk.race["metadata"]["annotations"][bk.FINGERPRINT_ANNOTATION] = "0" * 64
+    r = provider(kk).provision_now(request())
+    check(
+        "C14",
+        "a create race with a different request -> holder_conflict",
+        is_refused(r, "holder_conflict", "provision"),
+    )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", 'Error from server (AlreadyExists): jobs.batch "x" already exists')
+    r = provider(kk).provision_now(request())
+    check(
+        "C15",
+        "AlreadyExists but the winner cannot be found -> job_create_failed",
+        is_blocked(r, "job_create_failed", "provision"),
+    )
+
+    # Create failures and unreadable creates.
+    kk = FakeK8s()
+    kk.fail["create"] = R(
+        1, "", "Error from server (Forbidden): jobs.batch is forbidden: exceeded quota: jobs-quota"
+    )
+    r = provider(kk).provision_now(request())
+    check(
+        "C16",
+        "a refused create (quota) -> job_create_failed with the API's first line",
+        is_blocked(r, "job_create_failed", "provision")
+        and "exceeded quota" in r.detail
+        and r.detail.startswith("exit 1:"),
+    )
+    for tag, out in (
+        ("C17", "not json"),
+        ("C18", "[]"),
+        ("C19", json.dumps({"metadata": {"labels": {}}})),
+    ):
+        kk = FakeK8s()
+        kk.create_stdout = out
+        r = provider(kk).provision_now(request())
+        check(
+            tag,
+            "a create answer that is not our Job -> job_state_unknown",
+            is_blocked(r, "job_state_unknown", "provision"),
+        )
+
+    # GPU capacity.
+    for tag, desc, nodes, ok in (
+        ("C20", "no nodes", [], False),
+        ("C21", "CPU-only nodes", [node(None)], False),
+        ("C22", "a GPU node that is not Ready", [node("4", ready="False")], False),
+        ("C23", "a cordoned GPU node", [node("4", unschedulable=True)], False),
+        ("C24", "a node with too few GPUs", [node("1")], False),
+        (
+            "C26",
+            "GPUs split across nodes, none big enough",
+            [node("1"), node("1", name="m")],
+            False,
+        ),
+        ("C27", "a node with enough GPUs", [node("1"), node("2", name="m")], True),
+        (
+            "C28",
+            "a node with exactly enough GPUs, no conditions on another",
+            [node("2"), {"metadata": {"name": "bare"}, "status": {}}],
+            True,
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        kk.nodes = nodes
+        kk.daemonsets = [plugin()]
+        r = provider(kk, aa).provision_now(request(gpu_count=2))
+        if ok:
+            check(
+                tag,
+                f"{desc} -> admitted and submitted",
+                isinstance(r, bk.KubernetesJobLease) and aa.calls and r.gpu_count == 2,
+            )
+        else:
+            check(
+                tag,
+                f"{desc} -> gpu_capacity_unavailable (blocked_external), no admission, no Job",
+                is_blocked(r, "gpu_capacity_unavailable", "provision", external=True)
+                and not aa.calls
+                and not creates(kk)
+                and "NVIDIA device plugin" in r.detail,
+            )
+    kk, aa = gpu_cluster("2"), Admit()
+    lease = provider(kk, aa).provision_now(request(gpu_count=2))
+    c = aa.calls[0][2]["spec"]["containers"][0]
+    check(
+        "C29",
+        "a GPU job requests and limits nvidia.com/gpu explicitly",
+        c["resources"]["requests"][psp.GPU_RESOURCE] == "2"
+        and c["resources"]["limits"][psp.GPU_RESOURCE] == "2"
+        and aa.calls[0][0].gpu_count == 2,
+    )
+    kk = FakeK8s()
+    kk.nodes = [node("4")]
+    kk.fail["nodes"] = R(1, "", "Error from server (Forbidden): nodes is forbidden")
+    r = provider(kk).provision_now(request(gpu_count=1))
+    check(
+        "C30",
+        "nodes unreadable -> cluster_unreachable, not a guess",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(kk),
+    )
+    kk = gpu_cluster("1")
+    r = provider(kk).provision_now(request(gpu_count=2))
+    check(
+        "C31",
+        "the blocked detail names the request and the largest eligible node",
+        "2 nvidia.com/gpu" in r.detail and "largest eligible: 1" in r.detail,
+    )
+    kk = FakeK8s()
+    kk.nodes = [node("lots")]
+    kk.daemonsets = [plugin()]
+    r = provider(kk).provision_now(request(gpu_count=1))
+    check(
+        "C25",
+        "an unreadable GPU count is a malformed answer -> cluster_unreachable, never zero",
+        is_blocked(r, "cluster_unreachable", "provision") and "malformed" in r.detail,
+    )
+
+    # Every unreadable cluster answer on the submit path is BLOCKED, never success.
+    for tag, key, res in (
+        ("C32", "namespace", R(1, "", "The connection to the server was refused")),
+        ("C33", "namespace", R(0, "garbage", "")),
+        ("C34", "namespace", R(0, "[1]", "")),
+        ("C35", "job", R(1, "", "Unable to connect to the server: dial tcp: i/o timeout")),
+        ("C36", "job", R(124, "", "kubectl timed out")),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        kk.fail[key] = res
+        r = provider(kk, aa).provision_now(request())
+        check(
+            tag,
+            f"unreadable {key} -> cluster_unreachable, no admission, no Job",
+            is_blocked(r, "cluster_unreachable", "provision") and not aa.calls and not creates(kk),
+        )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", 'Error from server (AlreadyExists): jobs.batch "x" already exists')
+    orig = kk.__call__
+    state = {"n": 0}
+
+    def flaky(args, *, stdin=None, timeout=60.0):
+        if "get" in args and "job" in args:
+            state["n"] += 1
+            if state["n"] == 2:
+                return R(1, "", "connection refused")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(flaky).provision_now(request())
+    check(
+        "C37",
+        "the race re-read failing -> cluster_unreachable",
+        is_blocked(r, "cluster_unreachable", "provision"),
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# D status
+# ------------------------------------------------------------------------------------------------
+
+
+def section_d() -> None:
+    k = FakeK8s()
+    lease = submitted(k)
+    p = provider(k)
+    job = k.jobs[lease.job_name]
+    for tag, status, meta, want in (
+        ("D1", {}, {}, "pending"),
+        ("D2", {"active": 1, "ready": 0}, {}, "pending"),
+        ("D3", {"active": 1, "ready": 1, "startTime": "t0"}, {}, "running"),
+        (
+            "D4",
+            {
+                "succeeded": 1,
+                "conditions": [{"type": "Complete", "status": "True"}],
+                "completionTime": "t1",
+            },
+            {},
+            "succeeded",
+        ),
+        ("D5", {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]}, {}, "failed"),
+        ("D6", {"active": 1, "ready": 1}, {"deletionTimestamp": "t2"}, "terminating"),
+        (
+            "D7",
+            {
+                "conditions": [
+                    {"type": "Complete", "status": "False"},
+                    {"type": "Failed", "status": "False"},
+                ],
+                "ready": 0,
+            },
+            {},
+            "pending",
+        ),
+        (
+            "D8",
+            {"conditions": [{"type": "Failed", "status": "True"}]},
+            {"deletionTimestamp": "t2"},
+            "failed",
+        ),
+        (
+            "D9",
+            {
+                "conditions": [
+                    {"type": "SuccessCriteriaMet", "status": "True"},
+                    {"type": "Complete", "status": "True"},
+                ]
+            },
+            {},
+            "succeeded",
+        ),
+    ):
+        job["status"] = status
+        job["metadata"].pop("deletionTimestamp", None)
+        job["metadata"].update(meta)
+        r = p.get_status_now(lease.lease_id)
+        check(
+            tag,
+            f"{json.dumps(status)[:60]} -> {want}",
+            isinstance(r, bk.KubernetesJobStatus) and r.state == want,
+        )
+    job["metadata"].pop("deletionTimestamp", None)
+    job["status"] = {
+        "active": 2,
+        "ready": 1,
+        "succeeded": 3,
+        "failed": 4,
+        "startTime": "t0",
+        "completionTime": "t1",
+    }
+    r = p.get_status_now(lease.lease_id)
+    d = r.to_dict()
+    check(
+        "D10",
+        "status reports the real counts, times, name, uid and an observation time",
+        d
+        == {
+            "provider": "byoc_kubernetes",
+            "status": "STATUS",
+            "lease_id": lease.lease_id,
+            "job_name": lease.job_name,
+            "job_uid": lease.job_uid,
+            "state": "running",
+            "active": 2,
+            "ready": 1,
+            "succeeded": 3,
+            "failed": 4,
+            "start_time": "t0",
+            "completion_time": "t1",
+            "observed_at": d["observed_at"],
+        }
+        and d["observed_at"].startswith("2026-12-01T12:00"),
+    )
+    for tag, status in (
+        ("D11", {"active": -1}),
+        ("D12", {"ready": "1"}),
+        ("D13", {"succeeded": None}),
+        ("D14", {"failed": True}),
+    ):
+        job["status"] = status
+        check(
+            tag,
+            f"unreadable counts {status} -> job_state_unknown",
+            is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+        )
+    job["status"] = {}
+    # Tenant scoping.
+    for tag, desc, other in (
+        ("D15", "another organization", provider(k, org=OTHER_ORG)),
+        ("D16", "another project", provider(k, proj=OTHER_PROJ)),
+    ):
+        check(
+            tag,
+            f"{desc} reading this lease -> job_not_found",
+            is_refused(other.get_status_now(lease.lease_id), "job_not_found", "get_status"),
+        )
+    sel = [c for c in k.calls if "jobs" in c[0]][-1][0]
+    selector = sel[sel.index("-l") + 1]
+    check(
+        "D17",
+        "the lookup selects on lease AND organization AND project",
+        set(selector.split(","))
+        == {
+            f"{bk.LEASE_LABEL}={lease.lease_id}",
+            f"{bk.ORGANIZATION_LABEL}={ORG}",
+            f"{bk.PROJECT_LABEL}={OTHER_PROJ}",
+        }
+        and sel[:3] == ("-n", NS, "get"),
+    )
+    k.ignore_selector = True
+    for tag, desc, other in (
+        ("D18", "another organization (server ignores the selector)", provider(k, org=OTHER_ORG)),
+        ("D19", "another project (server ignores the selector)", provider(k, proj=OTHER_PROJ)),
+    ):
+        check(
+            tag,
+            f"{desc} -> still job_not_found (labels re-checked)",
+            is_refused(other.get_status_now(lease.lease_id), "job_not_found", "get_status"),
+        )
+    second = submitted(k, holder_ref="job-ref-9")
+    check(
+        "D20",
+        "with the selector ignored, each lease still reads only its own job",
+        p.get_status_now(lease.lease_id).job_uid == lease.job_uid
+        and p.get_status_now(second.lease_id).job_uid == second.job_uid,
+    )
+    k.ignore_selector = False
+    check(
+        "D21",
+        "an unknown lease -> job_not_found",
+        is_refused(
+            p.get_status_now("55555555-5555-4555-8555-555555555555"), "job_not_found", "get_status"
+        ),
+    )
+    calls = len(k.calls)
+    for tag, bad in (
+        ("D22", "nope"),
+        ("D23", lease.lease_id.upper()),
+        ("D24", 5),
+        ("D25", lease.lease_id + "x"),
+    ):
+        check(
+            tag,
+            f"malformed lease id {bad!r} -> invalid_request without touching the cluster",
+            is_refused(p.get_status_now(bad), "invalid_request", "get_status"),
+        )
+    check("D26", "malformed ids made no kubectl call", len(k.calls) == calls)
+    dup = copy.deepcopy(k.jobs[lease.job_name])
+    dup["metadata"]["name"] = "dup"
+    k.jobs["dup"] = dup
+    check(
+        "D27",
+        "two jobs under one lease -> job_state_unknown",
+        is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+    )
+    del k.jobs["dup"]
+    for tag, res in (
+        ("D28", R(1, "", "The connection to the server was refused")),
+        ("D29", R(0, "{}", "")),
+        ("D30", R(0, json.dumps({"items": {}}), "")),
+    ):
+        k.fail["jobs"] = res
+        check(
+            tag,
+            "an unreadable job list -> cluster_unreachable (never not-found)",
+            is_blocked(p.get_status_now(lease.lease_id), "cluster_unreachable", "get_status"),
+        )
+    k.fail["jobs"] = R(0, json.dumps({"items": ["junk", 5]}), "")
+    check(
+        "D31",
+        "non-object items are ignored -> job_not_found",
+        is_refused(p.get_status_now(lease.lease_id), "job_not_found", "get_status"),
+    )
+    k.fail.pop("jobs")
+    k.fail["jobs"] = R(
+        1, "", "Error from server (NotFound): the server could not find the requested resource"
+    )
+    check(
+        "D32",
+        "a NotFound on the list itself -> cluster_unreachable (no items)",
+        is_blocked(p.get_status_now(lease.lease_id), "cluster_unreachable", "get_status"),
+    )
+    k.fail.pop("jobs")
+
+
+# ------------------------------------------------------------------------------------------------
+# E logs
+# ------------------------------------------------------------------------------------------------
+
+
+def section_e() -> None:
+    k = FakeK8s()
+    lease = submitted(k)
+    p = provider(k)
+    check(
+        "E1",
+        "no pod yet -> logs_not_available",
+        is_refused(p.get_logs_now(lease.lease_id), "logs_not_available", "get_logs"),
+    )
+    add_pod(k, lease, "pod-old", "2026-12-01T12:00:01Z")
+    add_pod(k, lease, "pod-new", "2026-12-01T12:00:09Z")
+    add_pod(k, lease, "pod-foreign", "2026-12-01T12:00:59Z", org=OTHER_ORG)
+    k.logs = {"pod-old": "old\n", "pod-new": "hello world\n", "pod-foreign": "SECRET\n"}
+    r = p.get_logs_now(lease.lease_id)
+    check(
+        "E2",
+        "the newest of THIS tenant's pods is read",
+        isinstance(r, bk.KubernetesJobLogs)
+        and r.pod_name == "pod-new"
+        and r.text == "hello world\n",
+    )
+    check(
+        "E3",
+        "byte count, limit and not truncated",
+        r.byte_count == 12 and r.limit_bytes == bk.DEFAULT_LOG_BYTES and r.truncated is False,
+    )
+    log_call = [c for c in k.calls if "logs" in c[0]][-1][0]
+    check(
+        "E4",
+        "kubectl logs is bounded by --limit-bytes in the bound namespace",
+        log_call
+        == (
+            "-n",
+            NS,
+            "logs",
+            "pod-new",
+            f"--limit-bytes={bk.DEFAULT_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES}",
+        ),
+    )
+    k.ignore_selector = True
+    check(
+        "E5",
+        "a foreign pod returned by the server is still never read",
+        p.get_logs_now(lease.lease_id).pod_name == "pod-new",
+    )
+    k.ignore_selector = False
+    r = p.get_logs_now(lease.lease_id, 5)
+    check(
+        "E6",
+        "a log at the limit is reported truncated",
+        r.text == "hello" and r.byte_count == 5 and r.truncated is True and r.limit_bytes == 5,
+    )
+    r = p.get_logs_now(lease.lease_id, 13)
+    check(
+        "E7", "a log under the limit is not truncated", r.truncated is False and r.byte_count == 12
+    )
+    k.logs["pod-new"] = "é" * 3
+    r = p.get_logs_now(lease.lease_id)
+    check("E8", "byte_count counts UTF-8 bytes", r.byte_count == 6)
+    d = r.to_dict()
+    check(
+        "E9",
+        "logs to_dict",
+        d
+        == {
+            "provider": "byoc_kubernetes",
+            "status": "LOGS",
+            "lease_id": lease.lease_id,
+            "pod_name": "pod-new",
+            "text": "é" * 3,
+            "byte_count": 6,
+            "limit_bytes": bk.DEFAULT_LOG_BYTES,
+            "truncated": False,
+            "redacted": True,
+        },
+    )
+    for tag, lim in (("E10", 0), ("E11", bk.MAX_LOG_BYTES + 1), ("E12", "10"), ("E13", True)):
+        check(
+            tag,
+            f"limit {lim!r} -> invalid_request",
+            is_refused(p.get_logs_now(lease.lease_id, lim), "invalid_request", "get_logs"),
+        )
+    check(
+        "E14",
+        "the maximum limit is accepted",
+        isinstance(p.get_logs_now(lease.lease_id, bk.MAX_LOG_BYTES), bk.KubernetesJobLogs),
+    )
+    check(
+        "E15",
+        "a limit of 1 is accepted",
+        isinstance(p.get_logs_now(lease.lease_id, 1), bk.KubernetesJobLogs),
+    )
+    k.pods[1]["status"]["phase"] = "Pending"
+    check(
+        "E16",
+        "newest pod Pending -> logs_not_available",
+        is_refused(p.get_logs_now(lease.lease_id), "logs_not_available", "get_logs"),
+    )
+    k.pods[1]["status"]["phase"] = "Running"
+    for tag, err in (
+        (
+            "E17",
+            'Error from server (BadRequest): container "main" in pod "pod-new" is waiting to start: ContainerCreating',
+        ),
+        (
+            "E18",
+            'Error from server (BadRequest): container "main" in pod "pod-new" is waiting to start: PodInitializing',
+        ),
+    ):
+        k.fail["logs"] = R(1, "", err)
+        check(
+            tag,
+            "a container not yet started -> logs_not_available",
+            is_refused(p.get_logs_now(lease.lease_id), "logs_not_available", "get_logs"),
+        )
+    k.fail["logs"] = R(
+        1, "", "Error from server: Get https://node:10250/containerLogs: dial tcp: refused"
+    )
+    check(
+        "E19",
+        "any other logs failure -> cluster_unreachable",
+        is_blocked(p.get_logs_now(lease.lease_id), "cluster_unreachable", "get_logs"),
+    )
+    k.fail.pop("logs")
+    k.fail["pods"] = R(1, "", "connection refused")
+    check(
+        "E20",
+        "pods unreadable -> cluster_unreachable",
+        is_blocked(p.get_logs_now(lease.lease_id), "cluster_unreachable", "get_logs"),
+    )
+    k.fail.pop("pods")
+    check(
+        "E21",
+        "another organization -> job_not_found",
+        is_refused(
+            provider(k, org=OTHER_ORG).get_logs_now(lease.lease_id), "job_not_found", "get_logs"
+        ),
+    )
+    check(
+        "E22",
+        "a malformed lease id -> invalid_request",
+        is_refused(p.get_logs_now("x"), "invalid_request", "get_logs"),
+    )
+    k.pods[1]["metadata"].pop("creationTimestamp")
+    check(
+        "E23",
+        "a pod without a timestamp sorts oldest",
+        p.get_logs_now(lease.lease_id).pod_name == "pod-old",
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# F cancel
+# ------------------------------------------------------------------------------------------------
+
+
+def section_f() -> None:
+    k = FakeK8s()
+    lease = submitted(k)
+    add_pod(k, lease, "pod-1", "t")
+    keep = submitted(k, holder_ref="other-job")
+    add_pod(k, keep, "pod-keep", "t")
+    p = provider(k)
+    check(
+        "F1",
+        "another organization cannot cancel -> job_not_found, Job untouched",
+        is_refused(
+            provider(k, org=OTHER_ORG).terminate_now(lease.lease_id), "job_not_found", "terminate"
+        )
+        and lease.job_name in k.jobs,
+    )
+    check(
+        "F2",
+        "another project cannot cancel -> job_not_found",
+        is_refused(
+            provider(k, proj=OTHER_PROJ).terminate_now(lease.lease_id), "job_not_found", "terminate"
+        )
+        and lease.job_name in k.jobs,
+    )
+    r = p.terminate_now(lease.lease_id)
+    check(
+        "F3",
+        "cancel -> TERMINATED and verified",
+        isinstance(r, bk.KubernetesJobCancelled)
+        and r.verified is True
+        and r.status == "TERMINATED",
+    )
+    check(
+        "F4",
+        "the Job and its pods are gone; the other job is untouched",
+        lease.job_name not in k.jobs
+        and keep.job_name in k.jobs
+        and [p_["metadata"]["name"] for p_ in k.pods] == ["pod-keep"],
+    )
+    dcall = [c for c in k.calls if "delete" in c[0]][-1]
+    check(
+        "F5",
+        "foreground delete with wait and a bounded timeout",
+        dcall[0]
+        == (
+            "-n",
+            NS,
+            "delete",
+            "job",
+            lease.job_name,
+            "--cascade=foreground",
+            "--wait=true",
+            f"--timeout={bk.DELETE_TIMEOUT_SECONDS}s",
+        )
+        and dcall[2] == bk.DELETE_TIMEOUT_SECONDS + 30,
+    )
+    d = r.to_dict()
+    check(
+        "F6",
+        "cancel to_dict",
+        d
+        == {
+            "provider": "byoc_kubernetes",
+            "status": "TERMINATED",
+            "lease_id": lease.lease_id,
+            "job_name": lease.job_name,
+            "job_uid": lease.job_uid,
+            "verified": True,
+            "terminated_at": d["terminated_at"],
+        }
+        and d["terminated_at"].startswith("2026-12-01"),
+    )
+    check(
+        "F7",
+        "after cancel the lease is job_not_found",
+        is_refused(p.get_status_now(lease.lease_id), "job_not_found", "get_status"),
+    )
+    check(
+        "F8",
+        "a second cancel -> job_not_found",
+        is_refused(p.terminate_now(lease.lease_id), "job_not_found", "terminate"),
+    )
+
+    k2 = FakeK8s()
+    l2 = submitted(k2)
+    add_pod(k2, l2, "pod-1", "t")
+    k2.delete_keeps = True
+    r = provider(k2).terminate_now(l2.lease_id)
+    check(
+        "F9",
+        "delete reported success but the Job and pod remain -> termination_unverified",
+        is_blocked(r, "termination_unverified", "terminate") and "2 object" in r.detail,
+    )
+    k3 = FakeK8s()
+    l3 = submitted(k3)
+    add_pod(k3, l3, "pod-1", "t")
+    orig = k3.__call__
+
+    def delete_job_only(args, *, stdin=None, timeout=60.0):
+        out = orig(args, stdin=stdin, timeout=timeout)
+        if "delete" in args:
+            add_pod(k3, l3, "pod-straggler", "t")
+        return out
+
+    r = provider(delete_job_only).terminate_now(l3.lease_id)
+    check(
+        "F10",
+        "the Job is gone but a pod remains -> termination_unverified",
+        is_blocked(r, "termination_unverified", "terminate") and "1 object" in r.detail,
+    )
+    k4 = FakeK8s()
+    l4 = submitted(k4)
+    k4.fail["delete"] = R(1, "", "error: timed out waiting for the condition on jobs/x")
+    r = provider(k4).terminate_now(l4.lease_id)
+    check(
+        "F11",
+        "a delete that times out -> termination_unverified naming the delete error",
+        is_blocked(r, "termination_unverified", "terminate") and "timed out waiting" in r.detail,
+    )
+    k4b = FakeK8s()
+    l4b = submitted(k4b)
+    orig4b = k4b.__call__
+
+    def delete_errors_but_gone(args, *, stdin=None, timeout=60.0):
+        if "delete" in args:
+            orig4b(args, stdin=stdin, timeout=timeout)
+            return R(1, "", "error: an error on the server has prevented the request")
+        return orig4b(args, stdin=stdin, timeout=timeout)
+
+    r = provider(delete_errors_but_gone).terminate_now(l4b.lease_id)
+    check(
+        "F11b",
+        "a delete that errors is never TERMINATED, even when the objects look gone",
+        is_blocked(r, "termination_unverified", "terminate") and "prevented" in r.detail,
+    )
+    k5 = FakeK8s()
+    l5 = submitted(k5)
+    k5.fail["delete"] = R(1, "", 'Error from server (NotFound): jobs.batch "x" not found')
+    r = provider(k5).terminate_now(l5.lease_id)
+    check(
+        "F12",
+        "NotFound on delete but the Job is still listed -> termination_unverified",
+        is_blocked(r, "termination_unverified", "terminate"),
+    )
+    k5.jobs.clear()
+    orig5 = k5.__call__
+    state = {"listed": 0}
+
+    def gone_after_read(args, *, stdin=None, timeout=60.0):
+        if "jobs" in args and state["listed"] == 0:
+            state["listed"] = 1
+            return R(
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": l5.job_name,
+                                    "uid": "u",
+                                    "labels": {
+                                        bk.ORGANIZATION_LABEL: ORG,
+                                        bk.PROJECT_LABEL: PROJ,
+                                        bk.LEASE_LABEL: l5.lease_id,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return orig5(args, stdin=stdin, timeout=timeout)
+
+    r = provider(gone_after_read).terminate_now(l5.lease_id)
+    check(
+        "F13",
+        "NotFound on delete (raced) and nothing remains -> verified TERMINATED",
+        isinstance(r, bk.KubernetesJobCancelled) and r.job_uid == "u",
+    )
+    k6 = FakeK8s()
+    l6 = submitted(k6)
+    orig6 = k6.__call__
+
+    def list_fails_after_delete(args, *, stdin=None, timeout=60.0):
+        if "pods" in args:
+            return R(1, "", "connection refused")
+        return orig6(args, stdin=stdin, timeout=timeout)
+
+    r = provider(list_fails_after_delete).terminate_now(l6.lease_id)
+    check(
+        "F14",
+        "verification unreadable -> termination_unverified (never success)",
+        is_blocked(r, "termination_unverified", "terminate"),
+    )
+    k7 = FakeK8s()
+    k7.fail["jobs"] = R(1, "", "connection refused")
+    check(
+        "F15",
+        "the lookup unreadable -> cluster_unreachable, no delete",
+        is_blocked(provider(k7).terminate_now(l6.lease_id), "cluster_unreachable", "terminate")
+        and not any("delete" in c[0] for c in k7.calls),
+    )
+    check(
+        "F16",
+        "a malformed lease id -> invalid_request",
+        is_refused(provider(k7).terminate_now("bad"), "invalid_request", "terminate"),
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# G the CLI (the wired caller)
+# ------------------------------------------------------------------------------------------------
+
+
+def run_cli(argv: list[str], k: FakeK8s) -> tuple[int, dict, str]:
+    worker.KUBECTL_FACTORY = lambda context: k
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = worker.main(argv, env={})
+    try:
+        payload = json.loads(out.getvalue())
+    except ValueError:
+        payload = {}
+    return rc, payload, err.getvalue()
+
+
+def scope(org: str = ORG) -> list[str]:
+    return [
+        "--context",
+        "kind-x",
+        "--namespace",
+        NS,
+        "--organization-id",
+        org,
+        "--project-id",
+        PROJ,
+    ]
+
+
+def submit_argv(**over) -> list[str]:
+    args = {
+        "--service-account": SA,
+        "--probe-image": PROBE_IMG,
+        "--allowed-egress": "10.0.0.5:8080",
+        "--denied-egress": "10.0.0.6:8080",
+        "--holder-ref": "cli-job",
+        "--image": IMG,
+        "--command-json": json.dumps(["sh", "-c", "echo hi"]),
+        "--cpu-millicores": "100",
+        "--memory-mib": "64",
+        "--ephemeral-storage-mib": "32",
+        "--gpu-count": "0",
+        "--active-deadline-seconds": "300",
+    }
+    args.update(over)
+    out = ["byoc-kubernetes", "submit", *scope(), "--job-label", "app=sovra-training-job"]
+    for key, value in args.items():
+        if value is not None:
+            out += [key, value]
+    return out
+
+
+def section_g() -> None:
+    saved = worker.KUBECTL_FACTORY
+    saved_admit = bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"]
+    admit = Admit()
+    bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = admit
+    try:
+        k = FakeK8s()
+        with tempfile.TemporaryDirectory() as tmp:
+            ev = os.path.join(tmp, "ev.json")
+            rc, out, _ = run_cli(submit_argv(**{"--evidence-out": ev}), k)
+            check(
+                "G1",
+                "submit -> exit 0, SUBMITTED JSON",
+                rc == 0 and out.get("status") == "SUBMITTED",
+            )
+            check(
+                "G2", "--evidence-out holds the same JSON", json.loads(Path(ev).read_text()) == out
+            )
+        lease_id = out["lease_id"]
+        target, kc, pod, _ = admit.calls[0]
+        check(
+            "G3",
+            "the CLI built the admission policy from its flags",
+            target.service_account == SA
+            and {k: v for k, v in target.job_labels.items() if k in JOB_LABELS} == JOB_LABELS
+            and target.allowed_egress == psp.Endpoint("10.0.0.5", 8080)
+            and target.denied_egress == psp.Endpoint("10.0.0.6", 8080)
+            and target.read_only_root_filesystem is True
+            and kc is k,
+        )
+        check(
+            "G4",
+            "the CLI's request reached the pod",
+            pod["spec"]["containers"][0]["command"] == ["sh", "-c", "echo hi"]
+            and pod["spec"]["containers"][0]["resources"]["limits"]["cpu"] == "100m",
+        )
+        rc, out2, _ = run_cli(["byoc-kubernetes", "status", *scope(), "--lease-id", lease_id], k)
+        check(
+            "G5",
+            "status -> exit 0, STATUS pending",
+            rc == 0 and out2.get("status") == "STATUS" and out2.get("state") == "pending",
+        )
+        rc, out3, _ = run_cli(
+            ["byoc-kubernetes", "status", *scope(OTHER_ORG), "--lease-id", lease_id], k
+        )
+        check(
+            "G6",
+            "status from another organization -> exit 3, job_not_found",
+            rc == 3 and out3.get("code") == "job_not_found",
+        )
+        lease = bk.KubernetesJobLease(
+            "byoc_kubernetes",
+            "SUBMITTED",
+            lease_id,
+            "",
+            ORG,
+            PROJ,
+            NS,
+            "",
+            "",
+            IMG,
+            0,
+            "",
+            "",
+            "",
+            False,
+        )
+        add_pod(k, lease, "cli-pod", "t")
+        k.logs["cli-pod"] = "hi\n"
+        rc, out4, _ = run_cli(
+            ["byoc-kubernetes", "logs", *scope(), "--lease-id", lease_id, "--limit-bytes", "100"], k
+        )
+        check(
+            "G7",
+            "logs -> exit 0 with the text and the limit passed through",
+            rc == 0 and out4.get("text") == "hi\n" and out4.get("limit_bytes") == 100,
+        )
+        rc, out5, _ = run_cli(["byoc-kubernetes", "logs", *scope(), "--lease-id", lease_id], k)
+        check("G8", "logs default limit is 64 KiB", rc == 0 and out5.get("limit_bytes") == 65536)
+        rc, out6, _ = run_cli(["byoc-kubernetes", "cancel", *scope(), "--lease-id", lease_id], k)
+        check(
+            "G9",
+            "cancel -> exit 0, TERMINATED verified",
+            rc == 0 and out6.get("status") == "TERMINATED" and out6.get("verified") is True,
+        )
+        rc, out7, _ = run_cli(["byoc-kubernetes", "cancel", *scope(), "--lease-id", lease_id], k)
+        check(
+            "G10",
+            "cancel again -> exit 3, job_not_found",
+            rc == 3 and out7.get("code") == "job_not_found",
+        )
+        k2 = FakeK8s()
+        k2.fail["namespace"] = R(1, "", "connection refused")
+        rc, out8, _ = run_cli(submit_argv(), k2)
+        check(
+            "G11",
+            "submit against an unreachable cluster -> exit 3, BLOCKED",
+            rc == 3
+            and out8.get("status") == "BLOCKED"
+            and out8.get("code") == "cluster_unreachable",
+        )
+        for tag, desc, argv in (
+            ("G12", "a non-array --command-json", submit_argv(**{"--command-json": '"sh"'})),
+            ("G13", "a --command-json with a number", submit_argv(**{"--command-json": "[1]"})),
+            ("G14", "--command-json not JSON", submit_argv(**{"--command-json": "[oops"})),
+            (
+                "G15",
+                "a bad --job-label",
+                ["byoc-kubernetes", "submit", *submit_argv()[2:], "--job-label", "novalue"],
+            ),
+            ("G16", "a bad --allowed-egress", submit_argv(**{"--allowed-egress": "nohost"})),
+            (
+                "G17",
+                "a bad organization id",
+                [
+                    "byoc-kubernetes",
+                    "status",
+                    "--context",
+                    "c",
+                    "--namespace",
+                    NS,
+                    "--organization-id",
+                    "x",
+                    "--project-id",
+                    PROJ,
+                    "--lease-id",
+                    lease_id,
+                ],
+            ),
+            ("G18", "a missing required flag", ["byoc-kubernetes", "status", *scope()]),
+            ("G19", "a tag-only probe image", submit_argv(**{"--probe-image": "busybox:1.36"})),
+        ):
+            rc, out9, err = run_cli(argv, FakeK8s())
+            check(tag, f"{desc} -> exit 2 (usage), no result printed", rc == 2 and out9 == {})
+        rc, _, err = run_cli(submit_argv(**{"--command-json": '"sh"'}), FakeK8s())
+        check(
+            "G20",
+            "a usage error names itself on stderr",
+            json.loads(err).get("status") == "USAGE_ERROR",
+        )
+        rc, out10, _ = run_cli(submit_argv() + ["--writable-root-filesystem"], FakeK8s())
+        check(
+            "G21",
+            "byoc-kubernetes has no --writable-root-filesystem (usage error, nothing submitted)",
+            rc == 2 and out10 == {},
+        )
+        k3 = FakeK8s()
+        rc, out11, _ = run_cli(
+            submit_argv(**{"--image": "r@sha256:" + "c" * 64, "--gpu-count": "1"}), k3
+        )
+        check(
+            "G22",
+            "a GPU submit on a cluster without GPU nodes -> exit 3, blocked_external",
+            rc == 3
+            and out11.get("code") == "gpu_capacity_unavailable"
+            and out11.get("blocked_external") is True,
+        )
+        rc, out12, _ = run_cli(submit_argv(**{"--cpu-millicores": "1"}), FakeK8s())
+        check(
+            "G23",
+            "an out-of-range request -> exit 3, REFUSED invalid_request",
+            rc == 3 and out12.get("code") == "invalid_request" and out12.get("status") == "REFUSED",
+        )
+    finally:
+        worker.KUBECTL_FACTORY = saved
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+    check(
+        "G24",
+        "the provider's default admission is FTF-0805's admit_provisioning",
+        saved_admit is psp.admit_provisioning,
+    )
+    check(
+        "G25",
+        "the worker's default kubectl is the real subprocess kubectl",
+        saved is psp.SubprocessKubectl,
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# H contract
+# ------------------------------------------------------------------------------------------------
+
+
+def section_h() -> None:
+    api = yaml.safe_load(
+        (ROOT / "packages" / "contracts" / "openapi" / "08-interface.yaml").read_text()
+    )
+    block = api.get("x-byoc-kubernetes") or {}
+    check("H1", "zero HTTP paths (internal worker contract only)", api["paths"] == {})
+    check(
+        "H2",
+        "declared module exists and declares the class",
+        (ROOT / block.get("module", "-")).is_file()
+        and getattr(bk, block.get("class", "-"), None) is bk.BYOCKubernetesProvider,
+    )
+    check(
+        "H3",
+        "declared provider kind",
+        block.get("provider")
+        == bk.PROVIDER_KIND
+        == bk.BYOCKubernetesProvider.kind
+        == "byoc_kubernetes",
+    )
+    check(
+        "H4",
+        "declared operations equal the module and are coroutines",
+        tuple(block.get("operations", ())) == bk.OPERATIONS
+        and all(
+            asyncio.iscoroutinefunction(getattr(bk.BYOCKubernetesProvider, o))
+            for o in bk.OPERATIONS
+        ),
+    )
+    check(
+        "H5",
+        "declared refusal codes equal the module",
+        tuple(block.get("refusal_codes", ())) == bk.REFUSAL_CODES,
+    )
+    check(
+        "H6",
+        "declared blocked codes equal the module",
+        tuple(block.get("blocked_codes", ())) == bk.BLOCKED_CODES,
+    )
+    check(
+        "H7",
+        "declared job states equal the module",
+        tuple(block.get("job_states", ())) == bk.JOB_STATES,
+    )
+    check(
+        "H8",
+        "declared tenant labels equal the module",
+        block.get("tenant_labels") == [bk.ORGANIZATION_LABEL, bk.PROJECT_LABEL, bk.LEASE_LABEL],
+    )
+    check(
+        "H9",
+        "declared statuses and exit codes",
+        block.get("statuses")
+        == {
+            "AVAILABLE": 0,
+            "SUBMITTED": 0,
+            "STATUS": 0,
+            "LOGS": 0,
+            "TERMINATED": 0,
+            "REFUSED": 3,
+            "BLOCKED": 3,
+            "USAGE_ERROR": 2,
+        },
+    )
+    check(
+        "H10",
+        "declared worker entry and commands",
+        block.get("worker_entry") == "python -m workers.training byoc-kubernetes"
+        and block.get("commands") == ["validate", "submit", "status", "logs", "cancel"],
+    )
+    check(
+        "H11",
+        "declared admission is FTF-0805's function",
+        block.get("admission")
+        == "workers/training/provisioning_security_policies.py#admit_provisioning",
+    )
+    check(
+        "H12",
+        "refusal and blocked codes are disjoint",
+        not set(bk.REFUSAL_CODES) & set(bk.BLOCKED_CODES),
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# I the pod passes FTF-0805's REAL admission decision (its scripted cluster)
+# ------------------------------------------------------------------------------------------------
+
+
+def _load_0805():
+    spec = importlib.util.spec_from_file_location(
+        "t0805", ROOT / "tests" / "tasks" / "test_ftf_0805.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def section_i() -> None:
+    t0805 = _load_0805()
+    for tag, gpus in (("I1", 0), ("I2", 2)):
+        fc = t0805.FakeCluster()
+        k = FakeK8s()
+        k.nodes = [node("2")]
+        k.daemonsets = [plugin()]
+        p = bk.BYOCKubernetesProvider(
+            kubectl=k,
+            organization_id=ORG,
+            project_id=PROJ,
+            namespace=NS,
+            admission=policy(),
+            clock=Clock(),
+            admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
+        )
+        r = p.provision_now(request(gpu_count=gpus))
+        check(
+            tag,
+            f"gpu_count={gpus}: the real admit_provisioning ADMITS the provider's pod and the Job is created",
+            isinstance(r, bk.KubernetesJobLease) and len(r.server_defaulted_pod_spec_digest) == 64,
+        )
+    fc = t0805.FakeCluster()
+    fc.namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = "privileged"
+    k = FakeK8s()
+    p = bk.BYOCKubernetesProvider(
+        kubectl=k,
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        admit=lambda t, _k, **kw: psp.admit_provisioning(t, fc, **kw),
+    )
+    r = p.provision_now(request())
+    check(
+        "I3",
+        "the real admit_provisioning on a privileged namespace -> admission_blocked, no Job",
+        is_blocked(r, "admission_blocked", "provision")
+        and "psa_enforce_not_restricted" in {f["code"] for f in r.findings}
+        and not creates(k),
+    )
+
+
+def section_j() -> None:
+    """The async Section 18 surface runs the same code off the event loop."""
+    k = FakeK8s()
+    p = provider(k)
+    lease = asyncio.run(p.provision(request()))
+    check("J1", "async provision", isinstance(lease, bk.KubernetesJobLease))
+    check(
+        "J2",
+        "async get_status",
+        isinstance(asyncio.run(p.get_status(lease.lease_id)), bk.KubernetesJobStatus),
+    )
+    add_pod(k, lease, "p", "t")
+    k.logs["p"] = "abc"
+    logs = asyncio.run(p.get_logs(lease.lease_id, 2))
+    check(
+        "J3",
+        "async get_logs passes the limit",
+        isinstance(logs, bk.KubernetesJobLogs) and logs.text == "ab",
+    )
+    check(
+        "J4",
+        "async get_logs default limit",
+        asyncio.run(p.get_logs(lease.lease_id)).limit_bytes == bk.DEFAULT_LOG_BYTES,
+    )
+    check(
+        "J5",
+        "async terminate",
+        isinstance(asyncio.run(p.terminate(lease.lease_id)), bk.KubernetesJobCancelled),
+    )
+    rd = bk._refused("get_logs", "job_not_found", "d").to_dict()
+    check(
+        "J6",
+        "refused to_dict",
+        rd
+        == {
+            "provider": "byoc_kubernetes",
+            "status": "REFUSED",
+            "operation": "get_logs",
+            "code": "job_not_found",
+            "detail": "d",
+        },
+    )
+    check(
+        "J7",
+        "_first_line falls back to stdout and to empty",
+        bk._first_line(R(2, "out\nmore", "")) == "exit 2: out"
+        and bk._first_line(R(3, "", "")) == "exit 3: ",
+    )
+    check(
+        "J8",
+        "_digest is order independent",
+        bk._digest({"a": 1, "b": 2}) == bk._digest({"b": 2, "a": 1}) and len(bk._digest({})) == 64,
+    )
+
+
+def section_k() -> None:
+    """Exact matches only (no case/whitespace tolerance), and failed reads never parse stdout."""
+    check(
+        "K1",
+        "_first_line strips both ends of the first line",
+        bk._first_line(R(1, "", "  \n  boom  \n")) == "exit 1: boom",
+    )
+    for tag, op, code in (
+        ("K2", " provision", "job_not_found"),
+        ("K3", "PROVISION", "job_not_found"),
+        ("K4", "provision", "Job_Not_Found"),
+        ("K5", "provision", "job_not_found "),
+    ):
+        try:
+            bk.KubernetesJobRefused("byoc_kubernetes", "REFUSED", op, code, "")
+            check(tag, f"Refused({op!r}, {code!r}) cannot be built", False)
+        except ValueError:
+            check(tag, f"Refused({op!r}, {code!r}) cannot be built", True)
+        blocked_code = code.replace("job_not_found", "cluster_unreachable").replace(
+            "Job_Not_Found", "Cluster_Unreachable"
+        )
+        try:
+            bk.KubernetesJobBlocked("byoc_kubernetes", "BLOCKED", op, blocked_code, "", False)
+            check(tag, f"Blocked({op!r}, {blocked_code!r}) cannot be built", False)
+        except ValueError:
+            check(tag, f"Blocked({op!r}, {blocked_code!r}) cannot be built", True)
+    k = FakeK8s()
+    owned = json.dumps({"metadata": {"labels": {bk.ORGANIZATION_LABEL: ORG}}})
+    k.fail["namespace"] = R(1, owned, "boom")
+    r = provider(k).provision_now(request())
+    check(
+        "K6",
+        "a failed get is unreachable even when its stdout looks like an object",
+        is_blocked(r, "cluster_unreachable", "provision") and "boom" in r.detail,
+    )
+
+
+def section_l() -> None:
+    """Control-plane rulings on the review advisories: A2 status, A3 NotFound form, A4 malformed
+    answers and a raising admission, A5 a vanished pod, A6 the unpinned faults."""
+    k = FakeK8s()
+    lease = submitted(k)
+    p = provider(k)
+    job = k.jobs[lease.job_name]
+    for tag, desc, status in (
+        ("L1", "Complete Unknown", {"conditions": [{"type": "Complete", "status": "Unknown"}]}),
+        ("L2", "Failed Unknown", {"conditions": [{"type": "Failed", "status": "Unknown"}]}),
+        ("L3", "Suspended Unknown", {"conditions": [{"type": "Suspended", "status": "Unknown"}]}),
+        ("L4", "Suspended True", {"conditions": [{"type": "Suspended", "status": "True"}]}),
+        (
+            "L5",
+            "Complete and Failed both True",
+            {
+                "conditions": [
+                    {"type": "Complete", "status": "True"},
+                    {"type": "Failed", "status": "True"},
+                ]
+            },
+        ),
+        ("L6", "conditions not a list", {"conditions": {"type": "Complete"}}),
+        ("L6b", "conditions a number", {"conditions": 5}),
+        ("L7", "a non-object condition", {"conditions": ["junk"]}),
+        ("L8", "a condition without a type", {"conditions": [{"status": "True"}]}),
+        (
+            "L9",
+            "a condition status outside True/False/Unknown",
+            {"conditions": [{"type": "Complete", "status": "yes"}]},
+        ),
+        ("L10", "status is a list", []),
+        ("L11", "status is null", None),
+    ):
+        job["status"] = status
+        check(
+            tag,
+            f"{desc} -> job_state_unknown, never pending",
+            is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+        )
+    job["status"] = {"conditions": [{"type": "Suspended", "status": "False"}], "ready": 1}
+    check(
+        "L12",
+        "Suspended False does not block: running",
+        p.get_status_now(lease.lease_id).state == "running",
+    )
+    job["status"] = {"conditions": [{"type": "PodDisruptionCondition", "status": "Unknown"}]}
+    check(
+        "L13",
+        "Unknown on a non-decisive condition stays pending",
+        p.get_status_now(lease.lease_id).state == "pending",
+    )
+    job.pop("status")
+    check(
+        "L14",
+        "a Job with no status yet is pending",
+        p.get_status_now(lease.lease_id).state == "pending",
+    )
+
+    # A3: only kubectl's exact structured form counts as NotFound / AlreadyExists.
+    check(
+        "L15",
+        "structured NotFound on any line",
+        bk._api_error(
+            R(1, "", 'Warning: x\nError from server (NotFound): jobs.batch "a" not found'),
+            "NotFound",
+        ),
+    )
+    for tag, err in (
+        ("L16", "error: NotFound"),
+        ("L17", "Unable to connect to the server: proxy says NotFound"),
+        ("L18", " Error from server (NotFound): leading space"),
+        ("L19", "Error from server (NotFoundish): x"),
+    ):
+        check(tag, f"{err!r} is not a NotFound", not bk._api_error(R(1, "", err), "NotFound"))
+    kk, aa = FakeK8s(), Admit()
+    kk.fail["job"] = R(1, "", "error: the server reported NotFound for the proxy")
+    r = provider(kk, aa).provision_now(request())
+    check(
+        "L20",
+        "an unstructured NotFound on the holder read -> cluster_unreachable, no create",
+        is_blocked(r, "cluster_unreachable", "provision") and not aa.calls and not creates(kk),
+    )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", "error: AlreadyExists in some webhook message")
+    r = provider(kk).provision_now(request())
+    check(
+        "L21",
+        "an unstructured AlreadyExists -> job_create_failed (no replay read)",
+        is_blocked(r, "job_create_failed", "provision"),
+    )
+    kk = FakeK8s()
+    l3 = submitted(kk)
+    kk.jobs.clear()
+    kk.fail["delete"] = R(1, "", "error: NotFound-ish failure")
+    orig = kk.__call__
+
+    def listed_once(args, *, stdin=None, timeout=60.0):
+        if "jobs" in args and not getattr(listed_once, "done", False):
+            listed_once.done = True
+            return R(
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": l3.job_name,
+                                    "uid": "u",
+                                    "labels": {
+                                        bk.ORGANIZATION_LABEL: ORG,
+                                        bk.PROJECT_LABEL: PROJ,
+                                        bk.LEASE_LABEL: l3.lease_id,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(listed_once).terminate_now(l3.lease_id)
+    check(
+        "L22",
+        "an unstructured NotFound on delete -> termination_unverified",
+        is_blocked(r, "termination_unverified", "terminate") and "NotFound-ish" in r.detail,
+    )
+
+    # A4: malformed node lists and a raising / empty admission are typed BLOCKED.
+    for tag, desc, nodes_out in (
+        ("L23", "items is an object", {"items": {"a": 1}}),
+        ("L23b", "items is a number", {"items": 5}),
+        ("L23c", "conditions is a number", {"items": [{"status": {"conditions": 5}}]}),
+        (
+            "L23d",
+            "conditions is an object",
+            {"items": [{"status": {"conditions": {"type": "Ready"}}}]},
+        ),
+        ("L24", "a node is a string", {"items": ["node"]}),
+        ("L25", "a node status is a list", {"items": [{"status": []}]}),
+        ("L26", "conditions hold a string", {"items": [{"status": {"conditions": ["x"]}}]}),
+        (
+            "L27",
+            "allocatable is a list",
+            {
+                "items": [
+                    {
+                        "status": {
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                            "allocatable": [],
+                        }
+                    }
+                ]
+            },
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        kk.fail["nodes"] = R(0, json.dumps(nodes_out), "")
+        r = provider(kk, aa).provision_now(request(gpu_count=1))
+        check(
+            tag,
+            f"{desc} -> cluster_unreachable (malformed node list), no admission",
+            is_blocked(r, "cluster_unreachable", "provision")
+            and "malformed node list" in r.detail
+            and not aa.calls,
+        )
+
+    kk = FakeK8s()
+    kk.daemonsets = [plugin()]
+    kk.nodes = [
+        {
+            "metadata": {"name": "gpu-null-spec"},
+            "spec": None,
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {psp.GPU_RESOURCE: "1"},
+            },
+        }
+    ]
+    check(
+        "L27b",
+        "null spec on a Ready GPU node counts as absent (the node is used)",
+        isinstance(provider(kk).provision_now(request(gpu_count=1)), bk.KubernetesJobLease),
+    )
+
+    class Boom(Admit):
+        def __call__(self, *a, **kw):
+            raise RuntimeError("probe pod crashed")
+
+    kk = FakeK8s()
+    r = provider(kk, Boom()).provision_now(request())
+    check(
+        "L28",
+        "an admission that raises -> admission_blocked naming the error type, no Job",
+        is_blocked(r, "admission_blocked", "provision")
+        and "RuntimeError" in r.detail
+        and not creates(kk),
+    )
+
+    class Nothing(Admit):
+        def __call__(self, *a, **kw):
+            return None
+
+    kk = FakeK8s()
+    r = provider(kk, Nothing()).provision_now(request())
+    check(
+        "L29",
+        "an admission that returns no result -> admission_blocked, no Job",
+        is_blocked(r, "admission_blocked", "provision")
+        and "no result" in r.detail
+        and not creates(kk),
+    )
+
+    # A5: a pod deleted between list and logs.
+    kk = FakeK8s()
+    l5 = submitted(kk)
+    add_pod(kk, l5, "gone", "t")
+    kk.fail["logs"] = R(1, "", 'Error from server (NotFound): pods "gone" not found')
+    r = provider(kk).get_logs_now(l5.lease_id)
+    check(
+        "L30",
+        "a pod gone before its log is read -> logs_not_available",
+        is_refused(r, "logs_not_available", "get_logs") and "gone" in r.detail,
+    )
+
+    # A6 (F59): admission-policy labels can never override the tenant labels on the pod.
+    kk, aa = FakeK8s(), Admit()
+    hostile = policy(
+        job_labels={
+            **JOB_LABELS,
+            bk.ORGANIZATION_LABEL: OTHER_ORG,
+            bk.PROJECT_LABEL: OTHER_PROJ,
+            bk.LEASE_LABEL: "11111111-0000-4000-8000-000000000000",
+        }
+    )
+    lease6 = provider(kk, aa, adm=hostile).provision_now(request())
+    labels = aa.calls[0][2]["metadata"]["labels"]
+    check(
+        "L31",
+        "the pod's tenant and lease labels are the provider's own",
+        labels[bk.ORGANIZATION_LABEL] == ORG
+        and labels[bk.PROJECT_LABEL] == PROJ
+        and labels[bk.LEASE_LABEL] == lease6.lease_id,
+    )
+    # A6 (F64): an existing job is never replayed into a namespace that is no longer assigned.
+    kk = FakeK8s()
+    submitted(kk)
+    kk.namespace["metadata"]["labels"][bk.PROJECT_LABEL] = OTHER_PROJ
+    r = provider(kk).provision_now(request())
+    check(
+        "L32",
+        "replay re-checks the namespace assignment first",
+        is_refused(r, "namespace_not_assigned_to_tenant", "provision"),
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# Q  round 2 (L2 return): B1 admission sees the job pod's full labels, B2 redacted and bounded
+#    logs, B3 namespace re-check before create, live template read-back, 1.31 conditions
+# ------------------------------------------------------------------------------------------------
+
+
+def section_q() -> None:
+    t0805 = _load_0805()
+    # B1(a): the admission target, and so every probe pod, carries the job pod's full label set.
+    k, aa = FakeK8s(), Admit()
+    lease = submitted(k, aa)
+    target, _, pod, _ = aa.calls[0]
+    full = {
+        **JOB_LABELS,
+        bk.ORGANIZATION_LABEL: ORG,
+        bk.PROJECT_LABEL: PROJ,
+        bk.LEASE_LABEL: lease.lease_id,
+    }
+    check(
+        "Q1",
+        "admission's job_labels == the Job template's pod labels",
+        dict(target.job_labels)
+        == full
+        == pod["metadata"]["labels"]
+        == _without_controller(k.jobs[lease.job_name]["spec"]["template"]["metadata"]["labels"]),
+    )
+    fc = t0805.FakeCluster()
+    k = FakeK8s()
+    p = bk.BYOCKubernetesProvider(
+        kubectl=k,
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
+    )
+    r = p.provision_now(request())
+    probe_pods = [
+        json.loads(c[1]) for c in fc.calls if "create" in c[0] and "--dry-run=server" not in c[0]
+    ]
+    check(
+        "Q2",
+        "every probe pod FTF-0805 launched carries the tenant and lease labels too",
+        isinstance(r, bk.KubernetesJobLease)
+        and probe_pods
+        and all(
+            {k_: v for k_, v in pp["metadata"]["labels"].items() if k_ != psp.PROBE_LABEL}
+            == {
+                **JOB_LABELS,
+                bk.ORGANIZATION_LABEL: ORG,
+                bk.PROJECT_LABEL: PROJ,
+                bk.LEASE_LABEL: r.lease_id,
+            }
+            for pp in probe_pods
+        ),
+    )
+    # B1 scenario: a policy that selects only the tenant label and opens egress.
+    for tag, selector in (
+        ("Q3", {"matchLabels": {bk.ORGANIZATION_LABEL: ORG}}),
+        ("Q4", {"matchLabels": {"batch.kubernetes.io/job-name": "sovra-job-anything"}}),
+    ):
+        fc = t0805.FakeCluster()
+        fc.netpols.append(
+            {
+                "metadata": {"name": "tenant-open"},
+                "spec": {"podSelector": selector, "policyTypes": ["Egress"], "egress": [{}]},
+            }
+        )
+        k = FakeK8s()
+        p = bk.BYOCKubernetesProvider(
+            kubectl=k,
+            organization_id=ORG,
+            project_id=PROJ,
+            namespace=NS,
+            admission=policy(),
+            clock=Clock(),
+            admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
+        )
+        r = p.provision_now(request())
+        check(
+            tag,
+            f"an open-egress policy selecting {list(selector['matchLabels'])[0]} -> admission_blocked, no Job",
+            is_blocked(r, "admission_blocked", "provision")
+            and any(
+                f["code"] == "network_policy_egress_open" and f["detail"] == "tenant-open"
+                for f in r.findings
+            )
+            and not creates(k),
+        )
+
+    # B2: redaction and a bound enforced by the provider itself.
+    k = FakeK8s()
+    lease = submitted(k)
+    add_pod(k, lease, "p", "t")
+    p = provider(k)
+    k.logs["p"] = "step 1\npassword=hunter2\naws AKIAIOSFODNN7EXAMPLE\ndone\n"
+    r = p.get_logs_now(lease.lease_id)
+    check(
+        "Q5",
+        "secrets in job output are redacted",
+        isinstance(r, bk.KubernetesJobLogs)
+        and "hunter2" not in r.text
+        and "AKIAIOSFODNN7EXAMPLE" not in r.text
+        and "[REDACTED]" in r.text
+        and "step 1" in r.text
+        and r.redacted is True,
+    )
+    orig = k.__call__
+
+    state_logs = {"size": 100_000}
+
+    def ignores_limit(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, ("y" * 49 + "\n") * (state_logs["size"] // 50), "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(ignores_limit).get_logs_now(lease.lease_id, 100)
+    check(
+        "Q6",
+        "a kubectl that returns more than the limit is cut by the provider",
+        r.text == ("y" * 49 + "\n") * 2 and r.byte_count == 100 and r.truncated is True,
+    )
+    k.logs["p"] = "x" * 9 + " AKIAIOSFODNN7EXAMPLE tail"
+    r = provider(k).get_logs_now(lease.lease_id, 20)
+    check(
+        "Q7",
+        "a secret straddling the limit is redacted before the cut (no prefix leaks)",
+        "AKIA" not in r.text
+        and r.text.startswith("x" * 9 + " ")
+        and r.truncated is True
+        and r.byte_count <= 20,
+    )
+    k.logs["p"] = "é" * 10
+    r = provider(k).get_logs_now(lease.lease_id, 5)
+    check(
+        "Q8",
+        "a cut inside a multi-byte character drops the partial character",
+        r.text == "éé" and r.byte_count == 4 and r.truncated is True,
+    )
+    k.logs["p"] = "short"
+    r = provider(k).get_logs_now(lease.lease_id, 5)
+    check(
+        "Q9",
+        "a log exactly at the limit is not truncated",
+        r.text == "short" and r.truncated is False,
+    )
+    saved = bk.redact_text
+
+    def boom(text):
+        raise bk.LogRedactionError
+
+    bk.redact_text = boom
+    try:
+        r = provider(k).get_logs_now(lease.lease_id)
+    finally:
+        bk.redact_text = saved
+    check(
+        "Q10",
+        "a redaction failure -> BLOCKED log_redaction_failed, no text",
+        is_blocked(r, "log_redaction_failed", "get_logs")
+        and "short" not in json.dumps(r.to_dict()),
+    )
+    k.logs["p"] = " AKIAIOSFODNN7EXAMPLE"
+    r = provider(k).get_logs_now(lease.lease_id, 12)
+    check(
+        "Q9b",
+        "a raw log over the limit whose redacted text fits whole is complete, not truncated",
+        r.text == " [REDACTED]" and r.truncated is False,
+    )
+    state_logs["size"] = 0
+
+    def many_keys(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, " AKIAIOSFODNN7EXAMPLE" * 1000, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(many_keys).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9c",
+        "an answer cut at the fetch bound inside a secret: the incomplete line is dropped, no partial key",
+        r.truncated is True and r.text == "" and "AKIA" not in r.text,
+    )
+    exact = (" AKIAIOSFODNN7EXAMPLE\n" * 458) + " AKIAIOSFODNN7EXAMPL"
+    assert len(exact.encode()) == 6000 + bk.LOG_FETCH_MARGIN_BYTES
+
+    def cut_exactly(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, exact, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(cut_exactly).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9d",
+        "kubectl's own cut exactly at the fetch bound inside a key: the partial key is dropped",
+        "AKIA" not in r.text and r.truncated is True and r.text.endswith("[REDACTED]\n"),
+    )
+    from packages.security.log_redaction import MAX_TEXT_LENGTH
+
+    check(
+        "Q11",
+        "the largest fetch stays inside FTF-0904's redaction bound",
+        bk.MAX_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES <= MAX_TEXT_LENGTH,
+    )
+    state_logs["size"] = 400_000
+    r = provider(ignores_limit).get_logs_now(lease.lease_id, bk.MAX_LOG_BYTES)
+    check(
+        "Q12",
+        "the maximum limit with an oversized kubectl answer still redacts and bounds",
+        isinstance(r, bk.KubernetesJobLogs) and r.byte_count == bk.MAX_LOG_BYTES,
+    )
+    provider(k).get_logs_now(lease.lease_id)
+    log_call = [c for c in k.calls if "logs" in c[0]][-1][0]
+    check(
+        "Q13",
+        "kubectl is asked for limit + margin",
+        log_call[-1] == f"--limit-bytes={bk.DEFAULT_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES}",
+    )
+
+    # B3: the namespace changes while admission runs.
+    def relabel(k, key, value):
+        return lambda: k.namespace["metadata"]["labels"].update({key: value})
+
+    for tag, desc, during in (
+        (
+            "Q14",
+            "relabelled to another organization",
+            lambda k: relabel(k, bk.ORGANIZATION_LABEL, OTHER_ORG),
+        ),
+        (
+            "Q15",
+            "relabelled to another project",
+            lambda k: relabel(k, bk.PROJECT_LABEL, OTHER_PROJ),
+        ),
+        (
+            "Q16",
+            "project label removed",
+            lambda k: (lambda: k.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)),
+        ),
+        (
+            "Q17",
+            "deleted and recreated (new uid)",
+            lambda k: (lambda: k.namespace["metadata"].update({"uid": "ns-uid-2"})),
+        ),
+        ("Q18", "deleted", lambda k: (lambda: setattr(k, "namespace", None))),
+    ):
+        k = FakeK8s()
+        r = provider(k, Admit(during=during(k))).provision_now(request())
+        check(
+            tag,
+            f"namespace {desc} during admission -> namespace_changed_during_admission, no Job",
+            is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+        )
+    for tag, desc, evidence in (
+        ("Q19", "admission ran against another namespace uid", {"namespace": {"uid": "elsewhere"}}),
+        ("Q20", "admission evidence names no namespace", {"job_pod_admitted_digest": "d" * 64}),
+        ("Q21", "admission namespace evidence is not an object", {"namespace": "ns-uid-1"}),
+    ):
+        k = FakeK8s()
+        r = provider(k, Admit(evidence=evidence)).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> namespace_changed_during_admission, no Job",
+            is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+        )
+    k = FakeK8s()
+
+    def replaced_before_admission_read():
+        k.namespace["metadata"]["uid"] = "ns-uid-2"  # same tenant labels, new object
+
+    r = provider(
+        k,
+        Admit(
+            during=replaced_before_admission_read,
+            evidence={"job_pod_admitted_digest": "d" * 64, "namespace": {"uid": "ns-uid-2"}},
+        ),
+    ).provision_now(request())
+    check(
+        "Q21b",
+        "namespace replaced after the first check (admission and re-check both see the new uid)"
+        " -> namespace_changed_during_admission, no Job",
+        is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+    )
+    k = FakeK8s()
+    k.namespace["metadata"]["uid"] = ""
+    r = provider(k).provision_now(request())
+    check(
+        "Q22b",
+        "a namespace with an empty uid -> BLOCKED, no admission",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(k),
+    )
+    k = FakeK8s()
+    k.namespace["metadata"].pop("uid")
+    r = provider(k).provision_now(request())
+    check(
+        "Q22",
+        "a namespace without a uid -> BLOCKED, no admission",
+        is_blocked(r, "cluster_unreachable", "provision") and "uid" in r.detail,
+    )
+    k = FakeK8s()
+
+    def unreachable():
+        k.fail["namespace"] = R(1, "", "The connection to the server was refused")
+
+    r = provider(k, Admit(during=unreachable)).provision_now(request())
+    check(
+        "Q23",
+        "the re-check unreadable -> BLOCKED cluster_unreachable, no Job",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(k),
+    )
+
+    # Live template read back after create; any drift -> the Job is deleted and verified gone.
+    def tmpl(job):
+        return job["spec"]["template"]
+
+    for tag, desc, mutate, field in (
+        (
+            "Q24",
+            "a privileged container injected",
+            lambda j: tmpl(j)["spec"]["containers"][0]["securityContext"].update(
+                {"privileged": True}
+            ),
+            "containers",
+        ),
+        (
+            "Q25",
+            "a hostPath volume injected",
+            lambda j: tmpl(j)["spec"]["volumes"].append({"name": "h", "hostPath": {"path": "/"}}),
+            "volumes",
+        ),
+        (
+            "Q26",
+            "hostNetwork turned on",
+            lambda j: tmpl(j)["spec"].update({"hostNetwork": True}),
+            "hostNetwork",
+        ),
+        (
+            "Q27",
+            "a toleration injected",
+            lambda j: tmpl(j)["spec"].update({"tolerations": [{"operator": "Exists"}]}),
+            "tolerations",
+        ),
+        (
+            "Q28",
+            "a pod label removed",
+            lambda j: tmpl(j)["metadata"]["labels"].pop("app"),
+            "labels",
+        ),
+        (
+            "Q29",
+            "the service account swapped",
+            lambda j: tmpl(j)["spec"].update({"serviceAccountName": "default"}),
+            "serviceAccountName",
+        ),
+        (
+            "Q30",
+            "a sidecar added",
+            lambda j: tmpl(j)["spec"]["containers"].append({"name": "side", "image": "x"}),
+            "containers",
+        ),
+        (
+            "Q31",
+            "a node selector added",
+            lambda j: tmpl(j)["spec"].update({"nodeSelector": {"a": "b"}}),
+            "nodeSelector",
+        ),
+        (
+            "Q32",
+            "the pod security context dropped",
+            lambda j: tmpl(j)["spec"].pop("securityContext"),
+            "securityContext",
+        ),
+        ("Q33", "the template removed", lambda j: j["spec"].pop("template"), "template"),
+    ):
+        k = FakeK8s()
+        k.create_mutate = mutate
+        r = provider(k).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> job_template_mutated naming {field}, Job deleted and verified gone",
+            is_blocked(r, "job_template_mutated", "provision")
+            and field in r.detail
+            and not k.jobs
+            and any("delete" in c[0] for c in k.calls),
+        )
+    for tag, desc, mutate in (
+        (
+            "Q33b",
+            "a controller label with another job's uid",
+            lambda j: tmpl(j)["metadata"]["labels"].update(
+                {"batch.kubernetes.io/controller-uid": "someone-else"}
+            ),
+        ),
+        (
+            "Q33c",
+            "a controller job-name label naming another job",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"job-name": "other"}),
+        ),
+        (
+            "Q33d",
+            "an unknown extra template label",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"team": "x"}),
+        ),
+        (
+            "Q33e",
+            "a tenant label rewritten",
+            lambda j: tmpl(j)["metadata"]["labels"].update({bk.PROJECT_LABEL: OTHER_PROJ}),
+        ),
+    ):
+        k = FakeK8s()
+        k.create_mutate = mutate
+        r = provider(k).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> job_template_mutated (labels), Job deleted",
+            is_blocked(r, "job_template_mutated", "provision")
+            and "labels" in r.detail
+            and not k.jobs,
+        )
+    k = FakeK8s()
+    k.create_mutate = lambda j: [
+        tmpl(j)["metadata"]["labels"].pop(key) for key in bk._CONTROLLER_LABELS
+    ]
+    check(
+        "Q33f",
+        "an API server that adds no controller labels (older clusters) is not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease),
+    )
+    k = FakeK8s()
+    check(
+        "Q33g",
+        "the controller's own labels, with this Job's name and uid, are not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease)
+        and all(
+            key in next(iter(k.jobs.values()))["spec"]["template"]["metadata"]["labels"]
+            for key in bk._CONTROLLER_LABELS
+        ),
+    )
+    k = FakeK8s()
+    k.create_mutate = lambda j: tmpl(j)["spec"].update({"hostPID": True})
+    k.delete_keeps = True
+    r = provider(k).provision_now(request())
+    check(
+        "Q34",
+        "drift and a deletion that does not take -> termination_unverified naming both",
+        is_blocked(r, "termination_unverified", "provision")
+        and "hostPID" in r.detail
+        and "remain" in r.detail,
+    )
+    k = FakeK8s()
+    orig_k = k.__call__
+    state = {"creates": 0}
+
+    def read_back_fails(args, *, stdin=None, timeout=60.0):
+        if "create" in args:
+            state["creates"] += 1
+        if "get" in args and "job" in args and state["creates"]:
+            return R(1, "", "The connection to the server was refused")
+        return orig_k(args, stdin=stdin, timeout=timeout)
+
+    r = provider(read_back_fails).provision_now(request())
+    check(
+        "Q35",
+        "the live Job cannot be read back -> treated as drift, Job deleted",
+        is_blocked(r, "job_template_mutated", "provision")
+        and "template" in r.detail
+        and not k.jobs,
+    )
+    k, aa = FakeK8s(), Admit()
+    r = provider(k, aa).provision_now(request())
+    check(
+        "Q36",
+        "no drift -> the lease, and the live Job was read back",
+        isinstance(r, bk.KubernetesJobLease)
+        and sum(1 for c in k.calls if c[0][:4] == ("-n", NS, "get", "job")) == 2,
+    )
+    check(
+        "Q36b",
+        "the controller labels map to the Job's own uid and name (as the API server sets them)",
+        bk._CONTROLLER_LABELS
+        == {
+            "controller-uid": "uid",
+            "batch.kubernetes.io/controller-uid": "uid",
+            "job-name": "name",
+            "batch.kubernetes.io/job-name": "name",
+        },
+    )
+    k = FakeK8s()
+    orig_r = k.__call__
+    seen_create = {"done": False}
+
+    def recreated(args, *, stdin=None, timeout=60.0):
+        out = orig_r(args, stdin=stdin, timeout=timeout)
+        if "create" in args:
+            seen_create["done"] = True
+        elif seen_create["done"] and "get" in args and "job" in args and out.returncode == 0:
+            job = json.loads(out.stdout)
+            job["metadata"]["uid"] = "recreated-uid"
+            seen_create["done"] = False
+            return R(0, json.dumps(job), "")
+        return out
+
+    r = provider(recreated).provision_now(request())
+    check(
+        "Q36c",
+        "a Job deleted and recreated under the same name before the read-back -> drift (uid)",
+        is_blocked(r, "job_template_mutated", "provision") and "uid" in r.detail and not k.jobs,
+    )
+    check(
+        "Q37",
+        "the compared fields include every Section 20 control",
+        {
+            "containers",
+            "initContainers",
+            "volumes",
+            "securityContext",
+            "serviceAccountName",
+            "automountServiceAccountToken",
+            "hostNetwork",
+            "hostPID",
+            "hostIPC",
+        }
+        <= set(bk._TEMPLATE_FIELDS),
+    )
+
+    # Kubernetes 1.31 Job conditions.
+    k = FakeK8s()
+    lease = submitted(k)
+    job = k.jobs[lease.job_name]
+    p = provider(k)
+
+    def conds(*pairs):
+        return {"conditions": [{"type": t, "status": v} for t, v in pairs], "active": 1, "ready": 1}
+
+    for tag, status, want in (
+        ("Q38", conds(("FailureTarget", "True")), "failing"),
+        ("Q39", conds(("SuccessCriteriaMet", "True")), "succeeding"),
+        ("Q40", conds(("FailureTarget", "True"), ("Failed", "True")), "failed"),
+        ("Q41", conds(("SuccessCriteriaMet", "True"), ("Complete", "True")), "succeeded"),
+        ("Q42", conds(("FailureTarget", "False"), ("SuccessCriteriaMet", "False")), "running"),
+    ):
+        job["status"] = status
+        r = p.get_status_now(lease.lease_id)
+        check(
+            tag,
+            f"{[c['type'] + '=' + c['status'] for c in status['conditions']]} -> {want}",
+            isinstance(r, bk.KubernetesJobStatus) and r.state == want,
+        )
+    for tag, status in (
+        ("Q43", conds(("Complete", "True"), ("FailureTarget", "True"))),
+        ("Q44", conds(("Failed", "True"), ("SuccessCriteriaMet", "True"))),
+        ("Q45", conds(("FailureTarget", "True"), ("SuccessCriteriaMet", "True"))),
+        ("Q46", conds(("FailureTarget", "Unknown"))),
+        ("Q47", conds(("SuccessCriteriaMet", "Unknown"))),
+        ("Q48", conds(("Complete", "False"), ("Complete", "True"))),
+    ):
+        job["status"] = status
+        check(
+            tag,
+            f"{[c['type'] + '=' + c['status'] for c in status['conditions']]} -> job_state_unknown",
+            is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+        )
+    check(
+        "Q49",
+        "the job states include failing and succeeding",
+        {"failing", "succeeding"} <= set(bk.JOB_STATES),
+    )
+    check(
+        "Q50",
+        "the server-defaulted pod spec digest is named as such",
+        bk.ADMISSION_ANNOTATION == "sovra.io/server-defaulted-pod-spec-digest"
+        and "server_defaulted_pod_spec_digest" in bk.KubernetesJobLease.__dataclass_fields__
+        and "admitted_pod_digest" not in bk.KubernetesJobLease.__dataclass_fields__,
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# P  slice P2: validate(), the GPU node pool, device plugins, taints, isolation, advisories
+# ------------------------------------------------------------------------------------------------
+
+GPU_TAINT = {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}
+
+
+def section_p() -> None:
+    # validate on a CPU-only cluster: AVAILABLE, GPU pool reported not ready with its blocker.
+    k = FakeK8s()
+    v = provider(k).validate_now()
+    check(
+        "P1",
+        "validate -> AVAILABLE",
+        isinstance(v, bk.KubernetesClusterValidation)
+        and v.status == "AVAILABLE"
+        and v.provider == "byoc_kubernetes",
+    )
+    d = v.to_dict()
+    check(
+        "P2",
+        "validate names the cluster, tenant, namespace and time",
+        d["provider"] == "byoc_kubernetes"
+        and d["status"] == "AVAILABLE"
+        and d["server_version"] == "v1.31.2"
+        and d["kube_system_uid"] == "ks-uid"
+        and d["organization_id"] == ORG
+        and d["project_id"] == PROJ
+        and d["namespace"] == NS
+        and d["gpu_toleration_keys"] == ["nvidia.com/gpu"]
+        and d["observed_at"].startswith("2026-12-01"),
+    )
+    pool = d["gpu_pool"]
+    check(
+        "P3",
+        "a CPU-only cluster: no GPU node, no plugin, not ready, the blocker names both",
+        pool["nodes"] == []
+        and pool["device_plugins"] == []
+        and pool["max_eligible_gpus"] == 0
+        and pool["ready"] is False
+        and "no ready NVIDIA device plugin" in pool["blocker"]
+        and "no eligible node advertises 1" in pool["blocker"],
+    )
+    # validate on a GPU cluster.
+    k = gpu_cluster("4", taints=[GPU_TAINT], product="NVIDIA-A100-SXM4-80GB")
+    v = provider(k).validate_now()
+    pool = v.to_dict()["gpu_pool"]
+    check(
+        "P4",
+        "a GPU cluster: the node is reported from its live object",
+        pool["nodes"]
+        == [
+            {
+                "name": "gpu-1",
+                "allocatable_gpus": 4,
+                "product": "NVIDIA-A100-SXM4-80GB",
+                "ready": True,
+                "schedulable": True,
+                "blocking_taints": [["nvidia.com/gpu", "present", "NoSchedule"]],
+                "untolerated_taints": [],
+                "eligible": True,
+            }
+        ],
+    )
+    check(
+        "P5",
+        "the device plugin is reported, the pool is ready",
+        pool["device_plugins"]
+        == [{"namespace": "kube-system", "name": "nvidia-device-plugin", "desired": 1, "ready": 1}]
+        and pool["ready"] is True
+        and pool["blocker"] is None
+        and pool["max_eligible_gpus"] == 4,
+    )
+    calls = [c[0] for c in k.calls]
+    check(
+        "P6",
+        "validate reads version, kube-system, the namespace, nodes and every namespace's DaemonSets",
+        ("version", "-o", "json") in calls
+        and ("get", "nodes", "-o", "json") in calls
+        and ("get", "daemonsets", "--all-namespaces", "-o", "json") in calls
+        and ("get", "namespace", "kube-system", "-o", "json") in calls,
+    )
+    # validate refusals and unreadable answers.
+    for tag, desc, key, res in (
+        ("P7", "version refused", "version", R(1, "", "The connection to the server was refused")),
+        ("P8", "version not JSON", "version", R(0, "nope", "")),
+        (
+            "P9",
+            "version without gitVersion",
+            "version",
+            R(0, json.dumps({"serverVersion": {}}), ""),
+        ),
+        ("P10", "version a list", "version", R(0, "[]", "")),
+        ("P11", "kube-system unreadable", "kube-system", R(1, "", "Forbidden")),
+        ("P12", "kube-system without uid", "kube-system", R(0, json.dumps({"metadata": {}}), "")),
+        (
+            "P12b",
+            "kube-system with an empty uid",
+            "kube-system",
+            R(0, json.dumps({"metadata": {"uid": ""}}), ""),
+        ),
+        (
+            "P13",
+            "kube-system metadata a list",
+            "kube-system",
+            R(0, json.dumps({"metadata": [1]}), ""),
+        ),
+        (
+            "P13b",
+            "kube-system NotFound",
+            "kube-system",
+            R(1, "", 'Error from server (NotFound): namespaces "kube-system" not found'),
+        ),
+        (
+            "P14",
+            "nodes forbidden",
+            "nodes",
+            R(1, "", "Error from server (Forbidden): nodes is forbidden"),
+        ),
+        (
+            "P15",
+            "daemonsets forbidden",
+            "daemonsets",
+            R(1, "", "Error from server (Forbidden): daemonsets.apps is forbidden"),
+        ),
+        ("P16", "node list without items", "nodes", R(0, "{}", "")),
+        (
+            "P17",
+            "node list NotFound",
+            "nodes",
+            R(
+                1,
+                "",
+                "Error from server (NotFound): the server could not find the requested resource",
+            ),
+        ),
+        (
+            "P18",
+            "daemonset list without items",
+            "daemonsets",
+            R(0, json.dumps({"kind": "List"}), ""),
+        ),
+    ):
+        kk = FakeK8s()
+        kk.fail[key] = res
+        r = provider(kk).validate_now()
+        check(
+            tag,
+            f"validate: {desc} -> BLOCKED cluster_unreachable",
+            is_blocked(r, "cluster_unreachable", "validate"),
+        )
+    kk = FakeK8s()
+    kk.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)
+    check(
+        "P19",
+        "validate: an unbound namespace -> namespace_project_unbound",
+        is_refused(provider(kk).validate_now(), "namespace_project_unbound", "validate"),
+    )
+    check(
+        "P20",
+        "validate: another organization -> namespace_not_assigned_to_tenant",
+        is_refused(
+            provider(FakeK8s(), org=OTHER_ORG).validate_now(),
+            "namespace_not_assigned_to_tenant",
+            "validate",
+        ),
+    )
+    kk = FakeK8s()
+    kk.fail["version"] = R(1, "", "boom here")
+    check(
+        "P21",
+        "the unreachable detail is kubectl's first line",
+        "boom here" in provider(kk).validate_now().detail,
+    )
+
+    # Eligibility, taints and tolerations.
+    for tag, desc, taints, keys, eligible in (
+        ("P22", "the GPU taint on the approved key", [GPU_TAINT], ("nvidia.com/gpu",), True),
+        (
+            "P23",
+            "a NoExecute taint on the approved key",
+            [{"key": "nvidia.com/gpu", "effect": "NoExecute"}],
+            ("nvidia.com/gpu",),
+            True,
+        ),
+        (
+            "P24",
+            "a foreign NoSchedule taint",
+            [{"key": "dedicated", "value": "team-a", "effect": "NoSchedule"}],
+            ("nvidia.com/gpu",),
+            False,
+        ),
+        (
+            "P25",
+            "a foreign taint on an approved key",
+            [{"key": "dedicated", "value": "team-a", "effect": "NoSchedule"}],
+            ("nvidia.com/gpu", "dedicated"),
+            True,
+        ),
+        (
+            "P26",
+            "a PreferNoSchedule taint is not blocking",
+            [{"key": "x", "value": "y", "effect": "PreferNoSchedule"}],
+            ("nvidia.com/gpu",),
+            True,
+        ),
+        (
+            "P26b",
+            "a taint key differing only in case from an approved key",
+            [{"key": "Dedicated", "value": "x", "effect": "NoSchedule"}],
+            ("nvidia.com/gpu", "dedicated"),
+            False,
+        ),
+        (
+            "P27",
+            "the control-plane taint",
+            [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}],
+            ("nvidia.com/gpu",),
+            False,
+        ),
+    ):
+        kk = gpu_cluster("2", taints=taints)
+        p = bk.BYOCKubernetesProvider(
+            kubectl=kk,
+            organization_id=ORG,
+            project_id=PROJ,
+            namespace=NS,
+            admission=policy(),
+            clock=Clock(),
+            admit=Admit(),
+            gpu_toleration_keys=keys,
+        )
+        r = p.provision_now(request(gpu_count=2))
+        if eligible:
+            check(tag, f"{desc} -> eligible, submitted", isinstance(r, bk.KubernetesJobLease))
+        else:
+            check(
+                tag,
+                f"{desc} -> ineligible -> gpu_capacity_unavailable",
+                is_blocked(r, "gpu_capacity_unavailable", "provision", external=True)
+                and r.evidence["gpu_pool"]["nodes"][0]["untolerated_taints"],
+            )
+    kk, aa = (
+        gpu_cluster(
+            "2",
+            taints=[
+                GPU_TAINT,
+                {"key": "nvidia.com/gpu", "effect": "NoExecute"},
+                {"key": "x", "value": "y", "effect": "PreferNoSchedule"},
+            ],
+        ),
+        Admit(),
+    )
+    provider(kk, aa).provision_now(request(gpu_count=2))
+    spec = aa.calls[0][2]["spec"]
+    check(
+        "P28",
+        "the pod tolerates exactly the node's blocking taints: Equal with a value, Exists without",
+        spec["tolerations"]
+        == [
+            {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoExecute"},
+            {
+                "key": "nvidia.com/gpu",
+                "operator": "Equal",
+                "value": "present",
+                "effect": "NoSchedule",
+            },
+        ],
+    )
+    kk, aa = FakeK8s(), Admit()
+    kk.daemonsets = [plugin()]
+    kk.nodes = [
+        node(
+            "1",
+            name="small",
+            taints=[{"key": "nvidia.com/gpu", "value": "small", "effect": "NoSchedule"}],
+        ),
+        node(
+            "2",
+            name="big",
+            taints=[{"key": "nvidia.com/gpu", "value": "big", "effect": "NoSchedule"}],
+        ),
+        node(
+            "4",
+            name="cordoned",
+            unschedulable=True,
+            taints=[{"key": "nvidia.com/gpu", "value": "cordoned", "effect": "NoSchedule"}],
+        ),
+    ]
+    provider(kk, aa).provision_now(request(gpu_count=2))
+    check(
+        "P29",
+        "only taints of eligible nodes large enough for the job are tolerated",
+        aa.calls[0][2]["spec"]["tolerations"]
+        == [{"key": "nvidia.com/gpu", "operator": "Equal", "value": "big", "effect": "NoSchedule"}],
+    )
+    kk, aa = gpu_cluster("2"), Admit()
+    provider(kk, aa).provision_now(request(gpu_count=1))
+    check(
+        "P30",
+        "an untainted GPU node -> no tolerations key at all",
+        "tolerations" not in aa.calls[0][2]["spec"],
+    )
+    kk, aa = FakeK8s(), Admit()
+    provider(kk, aa).provision_now(request())
+    check(
+        "P31",
+        "a CPU job never reads nodes or DaemonSets and carries no toleration",
+        "tolerations" not in aa.calls[0][2]["spec"]
+        and not any("nodes" in c[0] or "daemonsets" in c[0] for c in kk.calls),
+    )
+
+    # Device plugin discovery.
+    for tag, desc, dss, ready in (
+        ("P32", "no device plugin", [], False),
+        ("P33", "a plugin with no ready pod", [plugin(ready=0)], False),
+        (
+            "P34",
+            "a look-alike image path",
+            [plugin(image="example.com/evil/k8s-device-plugin:1")],
+            False,
+        ),
+        (
+            "P35",
+            "a lookalike name suffix",
+            [plugin(image="nvcr.io/nvidia/k8s-device-plugin-fake:1")],
+            False,
+        ),
+        ("P36", "a lookalike name prefix", [plugin(image="evilnvidia/k8s-device-plugin:1")], False),
+        (
+            "P37",
+            "GPU feature discovery is not the plugin",
+            [plugin(image="nvcr.io/nvidia/gpu-feature-discovery:v0.8")],
+            False,
+        ),
+        (
+            "P38",
+            "the plugin pinned by digest",
+            [plugin(image="nvcr.io/nvidia/k8s-device-plugin@sha256:" + "e" * 64)],
+            True,
+        ),
+        (
+            "P39",
+            "the plugin from Docker Hub, untagged",
+            [plugin(image="nvidia/k8s-device-plugin")],
+            True,
+        ),
+        (
+            "P40",
+            "one ready plugin among others",
+            [plugin(ready=0, name="a"), plugin(name="b")],
+            True,
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        kk.nodes = [node("2", name="gpu-1")]
+        kk.daemonsets = dss
+        r = provider(kk, aa).provision_now(request(gpu_count=1))
+        if ready:
+            check(tag, f"{desc} -> counted, submitted", isinstance(r, bk.KubernetesJobLease))
+        else:
+            check(
+                tag,
+                f"{desc} -> gpu_capacity_unavailable naming the device plugin, no admission",
+                is_blocked(r, "gpu_capacity_unavailable", "provision", external=True)
+                and "no ready NVIDIA device plugin" in r.detail
+                and "no eligible node" not in r.detail
+                and not aa.calls,
+            )
+    kk = FakeK8s()
+    kk.nodes = [node("2", name="gpu-1")]
+    kk.daemonsets = [plugin()]
+    kk.daemonsets[0]["status"] = {"desiredNumberScheduled": 3, "numberReady": 2}
+    d = provider(kk).validate_now().to_dict()["gpu_pool"]["device_plugins"][0]
+    check(
+        "P41",
+        "the plugin's desired and ready counts are reported",
+        d["desired"] == 3 and d["ready"] == 2,
+    )
+
+    # GPU isolation on the ADMITTED object (a mutating webhook may change it).
+    def env(name):
+        def mutate(pod):
+            pod["spec"]["containers"][0].setdefault("env", []).append(
+                {"name": name, "value": "all"}
+            )
+
+        return mutate
+
+    def add_init_gpu(pod):
+        pod["spec"]["initContainers"] = [
+            {"name": "init", "resources": {"limits": {psp.GPU_RESOURCE: "1"}}}
+        ]
+
+    def gpu_limit(n):
+        def mutate(pod):
+            pod["spec"]["containers"][0]["resources"]["limits"][psp.GPU_RESOURCE] = n
+
+        return mutate
+
+    def drop_spec(pod):
+        pod.pop("spec")
+
+    def env_from(pod):
+        pod["spec"]["containers"][0]["envFrom"] = [{"configMapRef": {"name": "x"}}]
+
+    def sidecar(pod):
+        pod["spec"]["containers"].append(
+            {"name": "sidecar", "resources": {"requests": {psp.GPU_RESOURCE: "1"}}}
+        )
+
+    for tag, desc, gpus, mutate, fragment in (
+        (
+            "P42",
+            "NVIDIA_VISIBLE_DEVICES injected into a CPU job",
+            0,
+            env("NVIDIA_VISIBLE_DEVICES"),
+            "env NVIDIA_VISIBLE_DEVICES",
+        ),
+        (
+            "P43",
+            "NVIDIA_DRIVER_CAPABILITIES injected into a GPU job",
+            1,
+            env("NVIDIA_DRIVER_CAPABILITIES"),
+            "env NVIDIA_DRIVER_CAPABILITIES",
+        ),
+        ("P44", "an envFrom injected", 0, env_from, "envFrom"),
+        (
+            "P45",
+            "an init container holding a GPU",
+            1,
+            add_init_gpu,
+            "init: limits nvidia.com/gpu=1, expected 0",
+        ),
+        (
+            "P46",
+            "the main container's GPU limit raised",
+            1,
+            gpu_limit("2"),
+            "limits nvidia.com/gpu=2, expected 1",
+        ),
+        (
+            "P47",
+            "a GPU limit added to a CPU job",
+            0,
+            gpu_limit("1"),
+            "limits nvidia.com/gpu=1, expected 0",
+        ),
+        (
+            "P48",
+            "a sidecar requesting a GPU",
+            1,
+            sidecar,
+            "sidecar: requests nvidia.com/gpu=1, expected 0",
+        ),
+        ("P49", "no spec in the admitted object", 0, drop_spec, "no spec"),
+    ):
+        kk = gpu_cluster("2")
+        aa = Admit(mutate=mutate)
+        r = provider(kk, aa).provision_now(request(gpu_count=gpus))
+        check(
+            tag,
+            f"{desc} -> gpu_isolation_violated naming it, no Job",
+            is_blocked(r, "gpu_isolation_violated", "provision")
+            and fragment in r.detail
+            and not creates(kk),
+        )
+    kk, aa = gpu_cluster("2"), Admit()
+    provider(kk, aa).provision_now(request(gpu_count=1))
+    pod = copy.deepcopy(aa.calls[0][2])
+    env("HF_HOME")(pod)
+    kk = gpu_cluster("2")
+    r = provider(kk, Admit(mutate=env("HF_HOME"))).provision_now(request(gpu_count=1))
+    check(
+        "P50",
+        "an ordinary env var is not an isolation finding (the later template read-back still"
+        " reports the webhook's change as drift)",
+        bk._isolation_violations(pod, 1) == []
+        and is_blocked(r, "job_template_mutated", "provision")
+        and "containers" in r.detail,
+    )
+    check(
+        "P51",
+        "the isolation env list is the contract's",
+        bk.GPU_ISOLATION_ENV == ("NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES"),
+    )
+    kk, aa = gpu_cluster("2"), Admit()
+    provider(kk, aa).provision_now(request(gpu_count=2))
+    check(
+        "P53",
+        "the provider's own GPU pod has no isolation finding",
+        bk._isolation_violations(aa.calls[0][2], 2) == []
+        and bk._isolation_violations(aa.calls[0][2], 1) != [],
+    )
+
+    # Malformed answers (round-2 advisories): every one BLOCKED, never a refusal or a capacity verdict.
+    for tag, desc, mutate in (
+        (
+            "P54",
+            "namespace labels an empty list",
+            lambda k: k.namespace["metadata"].update({"labels": []}),
+        ),
+        (
+            "P55",
+            "namespace labels an empty string",
+            lambda k: k.namespace["metadata"].update({"labels": ""}),
+        ),
+        ("P56", "namespace metadata an empty list", lambda k: k.namespace.update({"metadata": []})),
+        (
+            "P57",
+            "namespace metadata an empty string",
+            lambda k: k.namespace.update({"metadata": ""}),
+        ),
+    ):
+        kk, aa = FakeK8s(), Admit()
+        mutate(kk)
+        r = provider(kk, aa).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> BLOCKED malformed namespace object",
+            is_blocked(r, "cluster_unreachable", "provision")
+            and "malformed namespace" in r.detail
+            and not aa.calls,
+        )
+    for tag, desc, nodes in (
+        (
+            "P58",
+            "a NotReady node with a list spec",
+            [
+                {
+                    "metadata": {"name": "a"},
+                    "spec": [],
+                    "status": {"conditions": [{"type": "Ready", "status": "False"}]},
+                }
+            ],
+        ),
+        ("P59", "a node without a name", [{"metadata": {}, "status": {}}]),
+        ("P59b", "a node with an empty name", [{"metadata": {"name": ""}, "status": {}}]),
+        ("P60", "a taint without an effect", [node("1", taints=[{"key": "k"}])]),
+        (
+            "P61",
+            "a taint value that is a number",
+            [node("1", taints=[{"key": "k", "value": 1, "effect": "NoSchedule"}])],
+        ),
+        (
+            "P62",
+            "taints not a list",
+            [{"metadata": {"name": "a"}, "spec": {"taints": {}}, "status": {}}],
+        ),
+        ("P63", "a negative GPU count", [node(None)]),
+    ):
+        kk = FakeK8s()
+        kk.daemonsets = [plugin()]
+        kk.nodes = nodes
+        if tag == "P63":
+            kk.nodes[0]["status"]["allocatable"][psp.GPU_RESOURCE] = -1
+        r = provider(kk).provision_now(request(gpu_count=1))
+        check(
+            tag,
+            f"{desc} -> BLOCKED malformed",
+            is_blocked(r, "cluster_unreachable", "provision") and "malformed" in r.detail,
+        )
+    for tag, desc, ds in (
+        (
+            "P64",
+            "a DaemonSet image that is a number",
+            {"metadata": {}, "spec": {"template": {"spec": {"containers": [{"image": 5}]}}}},
+        ),
+        (
+            "P65",
+            "a DaemonSet readiness that is a bool",
+            {**plugin(), "status": {"numberReady": True}},
+        ),
+        (
+            "P66",
+            "containers not a list",
+            {"metadata": {}, "spec": {"template": {"spec": {"containers": {}}}}},
+        ),
+    ):
+        kk = gpu_cluster("2")
+        kk.daemonsets = [ds]
+        r = provider(kk).provision_now(request(gpu_count=1))
+        check(
+            tag,
+            f"{desc} -> BLOCKED malformed",
+            is_blocked(r, "cluster_unreachable", "provision") and "malformed" in r.detail,
+        )
+    check(
+        "P67",
+        "counts: digit strings parse, None is zero",
+        bk._count("3", "x") == 3 and bk._count(None, "x") == 0 and bk._count(0, "x") == 0,
+    )
+    k = FakeK8s()
+    lease = submitted(k)
+    k.jobs[lease.job_name]["status"] = {
+        "conditions": [
+            {"type": "Complete", "status": "Unknown"},
+            {"type": "Complete", "status": "True"},
+        ]
+    }
+    check(
+        "P68",
+        "duplicate condition types -> job_state_unknown (no last-wins)",
+        is_blocked(provider(k).get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+    )
+    add_pod(k, lease, "p", "t")
+    for tag, err in (
+        ("P69", "Error from server (BadRequest): container is waiting to start"),
+        ("P70", "error: the pod ContainerCreating"),
+        (
+            "P71",
+            ' Error from server (BadRequest): container "main" in pod "p" is waiting to start: ContainerCreating',
+        ),
+        (
+            "P72",
+            'Error from server (BadRequest): container "main" in pod "p" is waiting to start: ',
+        ),
+    ):
+        k.fail["logs"] = R(1, "", err)
+        check(
+            tag,
+            f"loose not-started text {err[:40]!r} -> cluster_unreachable",
+            is_blocked(provider(k).get_logs_now(lease.lease_id), "cluster_unreachable", "get_logs"),
+        )
+    k.fail["logs"] = R(
+        1,
+        "",
+        'Warning: x\nError from server (BadRequest): container "main" in pod "p" is waiting to start: ErrImagePull',
+    )
+    check(
+        "P73",
+        "the exact not-started line on any stderr line -> logs_not_available",
+        is_refused(provider(k).get_logs_now(lease.lease_id), "logs_not_available", "get_logs"),
+    )
+
+    # Constructor and CLI.
+    for tag, keys in (
+        ("P74", ["nvidia.com/gpu"]),
+        ("P75", ("bad key",)),
+        ("P76", tuple(f"k{i}" for i in range(17))),
+        ("P77", (5,)),
+    ):
+        try:
+            bk.BYOCKubernetesProvider(
+                kubectl=FakeK8s(),
+                organization_id=ORG,
+                project_id=PROJ,
+                namespace=NS,
+                gpu_toleration_keys=keys,
+            )
+            check(tag, f"gpu_toleration_keys {keys!r} refused", False)
+        except ValueError:
+            check(tag, f"gpu_toleration_keys {keys!r} refused", True)
+    bk.BYOCKubernetesProvider(
+        kubectl=FakeK8s(),
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        gpu_toleration_keys=tuple(f"k{i}" for i in range(16)),
+    )
+    check("P78", "16 toleration keys are accepted", True)
+    saved = worker.KUBECTL_FACTORY
+    try:
+        k = gpu_cluster("2", taints=[{"key": "dedicated", "value": "ml", "effect": "NoSchedule"}])
+        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope()], k)
+        check(
+            "P79",
+            "CLI validate -> exit 0, AVAILABLE, the default toleration key",
+            rc == 0
+            and out.get("status") == "AVAILABLE"
+            and out["gpu_toleration_keys"] == ["nvidia.com/gpu"]
+            and out["gpu_pool"]["ready"] is False,
+        )
+        rc, out, _ = run_cli(
+            [
+                "byoc-kubernetes",
+                "validate",
+                *scope(),
+                "--gpu-toleration-key",
+                "nvidia.com/gpu",
+                "--gpu-toleration-key",
+                "dedicated",
+            ],
+            k,
+        )
+        check(
+            "P80",
+            "--gpu-toleration-key widens eligibility",
+            rc == 0
+            and out["gpu_toleration_keys"] == ["nvidia.com/gpu", "dedicated"]
+            and out["gpu_pool"]["ready"] is True,
+        )
+        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope(OTHER_ORG)], k)
+        check(
+            "P81",
+            "CLI validate for another organization -> exit 3",
+            rc == 3 and out.get("code") == "namespace_not_assigned_to_tenant",
+        )
+        rc, out, _ = run_cli(
+            ["byoc-kubernetes", "validate", *scope(), "--gpu-toleration-key", "bad key"], k
+        )
+        check("P82", "a malformed toleration key -> exit 2", rc == 2 and out == {})
+        kk = gpu_cluster("2", taints=[{"key": "dedicated", "value": "ml", "effect": "NoSchedule"}])
+        saved_admit = bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"]
+        admit = Admit()
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = admit
+        try:
+            rc, out, _ = run_cli(
+                submit_argv(**{"--gpu-count": "1"}) + ["--gpu-toleration-key", "dedicated"], kk
+            )
+        finally:
+            bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+        check(
+            "P83",
+            "CLI submit passes --gpu-toleration-key to the pod",
+            rc == 0
+            and admit.calls[0][2]["spec"]["tolerations"]
+            == [{"key": "dedicated", "operator": "Equal", "value": "ml", "effect": "NoSchedule"}],
+        )
+    finally:
+        worker.KUBECTL_FACTORY = saved
+    check(
+        "P84",
+        "async validate",
+        isinstance(asyncio.run(provider(FakeK8s()).validate()), bk.KubernetesClusterValidation),
+    )
+    pool = bk.GpuPool(nodes=(), device_plugins=())
+    check(
+        "P85",
+        "an empty pool blocks a 1-GPU job with both reasons",
+        pool.blocker(1).count(";") == 2 and pool.to_dict()["ready"] is False,
+    )
+
+
+def main() -> None:
+    os.environ.pop("KUBECONFIG", None)
+    for section in (
+        section_a,
+        section_b,
+        section_c,
+        section_d,
+        section_e,
+        section_f,
+        section_g,
+        section_h,
+        section_i,
+        section_j,
+        section_k,
+        section_l,
+        section_p,
+        section_q,
+    ):
+        section()
+    print(f"\n{_count - len(_failures)}/{_count} checks passed")
+    if _failures:
+        for f in _failures:
+            print("FAILED:", f)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
