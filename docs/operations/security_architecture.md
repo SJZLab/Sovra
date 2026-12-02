@@ -556,13 +556,17 @@ controls:
       - workers/training/byoc_kubernetes_provider.py::BYOCKubernetesProvider
       - apps/api/app/compute/device_lease_store.py::list_active_job_leases
       - apps/api/app/compute/reconciliation_store.py::list_open_records
+      - apps/api/app/compute/unbeaten_claim_store.py::claim_unbeaten
+      - apps/api/alembic/versions/0057_unbeaten_lease_claims.py::upgrade
+      - workers/training/orphan_resource_sweeper.py::sweep_local
     tests:
       - tests/tasks/test_ftf_0809.py
       - tests/integration/test_ftf_0809_sweeper.py
+      - tests/integration/test_ftf_0809_p2_unbeaten.py
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: A Job is cleaned only when its FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, that lease's 0054 scope digest equals the live cluster scope and the lease is released; cleanup goes through FTF-0808's verified path; another organization's Job, an unsigned or foreign-key lookalike with the Factory name prefix, another scope's or an unscoped lease are never touched; an active lease with no Job is released only after two consecutive passes and a 10-minute grace; lost credentials, an unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert event; on a real kind cluster and Postgres in CI.
-    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one `sweep --every` run; local_nvidia device leases wait for FTF-0802's heartbeat (P2); see R05.
+    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one `sweep --every` run; the local sweep (`device-lease sweep`) covers only the organizations a host is configured with, and its GPU inventory is simulated until the release gate (owner rule 2026-12-02); see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
