@@ -569,7 +569,13 @@ def hostile_context(owner: Any, allowed: str, denied: str) -> None:
         and record_for(owner, lease) is None
         and [line.get("unbound_org_scopes") for line in lines[:2]] == [1, 1]
         and alerts(events).count("scope_org_not_bound") == 2
-        and not [s for line in lines[:2] for s in line.get("scopes", [])],
+        # OTHER_ORG's own namespace (sovra-foreign) is legitimately visited; none of ORG's is.
+        and not [
+            s
+            for line in lines[:2]
+            for s in line.get("scopes", [])
+            if s.get("organization_id") == ORG
+        ],
         {"lines": lines, "events": events},
     )
     rc, lines, events = sweep(

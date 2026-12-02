@@ -3447,9 +3447,9 @@ def attacker() -> ClusterK8s:
     return ClusterK8s()
 
 
-def two_passes(w: World, *targets):
-    first = clusters(w, *targets)
-    return first, clusters(w, *targets, absent=first.absent)
+def two_passes(w: World, *targets, **kwargs):
+    first = clusters(w, *targets, **kwargs)
+    return first, clusters(w, *targets, absent=first.absent, **kwargs)
 
 
 def section_o() -> None:
@@ -3766,6 +3766,52 @@ def section_o() -> None:
         == ("REFUSED", "lease_not_active")
         and len(w.leases.rows) == 2
         and all(r.state == "released" for r in w.leases.rows.values()),
+    )
+    w.leases.acquire = original_acquire
+    after = clusters(w)
+    check(
+        "O13e",
+        "the Job left behind by that race (signed lease and newer lease both released) is an "
+        "orphan for the next sweep: deleted, verified, CLEARED (never lease_superseded forever)",
+        [classes(s.result) for s in after.scopes] == [["orphan_cleared"]]
+        and mine.job_name not in w.k.jobs
+        and [r.state for r in w.store.rows.values()] == ["CLEARED"],
+    )
+    w = cluster_world()
+    mine = job(w)
+    release(w, mine)
+    original_find = w.leases.find
+    w.leases.find = lambda resource_id: dataclasses.replace(
+        original_find(resource_id), resource_id=str(uuid.uuid4())
+    )
+    odd = clusters(w)
+    check(
+        "O13f",
+        "a lease store that answers for another Job is never authority: the scope is BLOCKED "
+        "(lease_store_unavailable), nothing deleted",
+        [s.result.status for s in odd.scopes] == ["BLOCKED"]
+        and mine.job_name in w.k.jobs
+        and not deletes(w),
+    )
+    # Advisory A1: the two-pass memory is per (organization, scope). A hostile context bound to
+    # its own organization reporting the victim's UID and namespace name cannot reset it.
+    w = cluster_world()
+    mine = job(w)
+    gone(w, mine)
+    hostile = attacker()
+    hostile.namespace = json.loads(json.dumps(hostile.namespace))
+    hostile.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = t4.OTHER_ORG
+    targets = (Target(w.k, orgs=(t4.ORG,)), Target(hostile, orgs=(t4.OTHER_ORG,)))
+    theirs = with_list_active(t4.leases_of(hostile))
+    first, second = two_passes(
+        w, *targets, leases_for=lambda org: w.leases if org == t4.ORG else theirs
+    )
+    check(
+        "O14",
+        "a same-digest scope of another organization listed after the victim's does not erase "
+        "the victim's two-pass memory: its stale lease is released on the second pass",
+        w.leases.rows[mine.lease_record_id].state == "released"
+        and "stale_lease_cleared" in [c for s in second.scopes for c in classes(s.result)],
     )
     w = cluster_world()
     job(w)
