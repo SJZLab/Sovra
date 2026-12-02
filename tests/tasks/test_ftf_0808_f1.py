@@ -382,6 +382,35 @@ def section_r() -> None:
             (rc, out.get("status")) == (0, "CLEARED") and lease.job_name not in k.jobs,
         )
     p2.restore()
+    # R5 (review round 2): the list after the release cannot be read -- a Job may be running on
+    # the released lease, so nothing is believed cleared.
+    for kind in ("jobs", "pods"):
+        k, leases, lease, job = staged()
+        leases.land = lambda k=k, kind=kind: k.fail.__setitem__(
+            kind, t4.R(1, "", "connection refused")
+        )
+        provider = t4.provider(k, leases=leases)
+        state = provider.job_lease_state_now(lease.lease_id)
+        check(
+            f"R5 {kind}",
+            f"the {kind} list after the release is unreadable: unknown, never released ({state})",
+            state == "unknown",
+        )
+        k.fail.pop(kind)
+    with p2.world() as w:
+        p2.CLI(w)
+        k, leases, lease, _ = staged()
+        leases.land = lambda: k.fail.__setitem__("jobs", t4.R(1, "", "connection refused"))
+        argv = ["byoc-kubernetes", "terminate-verified", *t4.scope(), "--job-id", str(uuid.uuid4())]
+        rc, out, _ = t4.run_cli([*argv, "--lease-id", lease.lease_id, "--max-attempts", "1"], k)
+        check(
+            "R6",
+            f"...and the real CLI is not CLEARED; the charge stays open ({rc} {out.get('status')})",
+            out.get("status") != "CLEARED"
+            and out.get("pending_charges_open") is True
+            and w.rows()[0]["state"] != "CLEARED",
+        )
+    p2.restore()
     # RED without the second list: the same interleaving with the re-list blinded.
     k, leases, lease, _ = staged()
     blind = t4.provider(k, leases=leases)
