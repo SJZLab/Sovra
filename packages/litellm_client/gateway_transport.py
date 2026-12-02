@@ -1,0 +1,64 @@
+"""FTF-H027-P4c -- every LiteLLM gateway call through the declared private boundary.
+
+Control-plane ruling (2026-12-02): the LiteLLM gateway is its own boundary surface,
+`gateway`, policed under FTF-0901 `model` and kept apart from the LLM judge's `judge`
+surface. Every `packages.litellm_client` call site -- connection validation, catalog
+discovery, model-info enrichment, registration-capability detection, the chat, streaming,
+tool, structured-output and constrained-decoding probes, and route attestation -- goes
+through `gateway_fetch` / `gateway_stream_fetch` here:
+
+  * no private boundary configured: FTF-H006 `guarded_fetch` / `guarded_stream_fetch`
+    itself, unchanged;
+  * a boundary configured: the gateway must be named on its `gateway` surface by exact
+    scheme, host and port (the committed manifest declares none, so every call is refused
+    before a socket opens), the caller's H006 policy still shapes the URL and must admit
+    the pinned address, and a refusal is H006's `OutboundPolicyError` -- each caller's
+    existing `DESTINATION_DENIED` outcome, never an outage, never retried. A stream cut off
+    with declared bytes still owed is a failed fetch, never a complete answer.
+
+The boundary module is imported only when it may apply (already loaded, or
+`SOVRA_PRIVATE_BOUNDARY` present); once it may, the process's cached
+`runtime_private_boundary()` decides alone, as for every other routed transport.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any
+
+from packages.security.outbound_guard import (
+    GuardedResponse,
+    guarded_fetch,
+    guarded_stream_fetch,
+)
+from packages.security.url_policy import ConnectionPolicy
+
+__all__ = ["GATEWAY_SURFACE", "gateway_fetch", "gateway_stream_fetch"]
+
+GATEWAY_SURFACE = "gateway"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
+
+
+def _boundary_may_apply() -> bool:
+    return _BOUNDARY_MODULE in sys.modules or _BOUNDARY_ENV_VAR in os.environ
+
+
+def gateway_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    """One buffered gateway call: `guarded_fetch`'s signature and result."""
+    if not _boundary_may_apply():
+        return guarded_fetch(url, policy, **kwargs)
+    from packages.security.privacy_boundary import guarded_fetch_in_boundary
+
+    return guarded_fetch_in_boundary(url, policy, surface=GATEWAY_SURFACE, **kwargs)
+
+
+def gateway_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
+    """One streamed gateway call: `guarded_stream_fetch`'s signature and stream interface
+    (`status`, `headers`, `read_chunk`, `close`, context manager)."""
+    if not _boundary_may_apply():
+        return guarded_stream_fetch(url, policy, **kwargs)
+    from packages.security.privacy_boundary import guarded_stream_fetch_in_boundary
+
+    return guarded_stream_fetch_in_boundary(url, policy, surface=GATEWAY_SURFACE, **kwargs)

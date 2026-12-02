@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 
+from packages.litellm_client.gateway_transport import gateway_fetch
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretAccessDeniedError,
@@ -68,7 +69,7 @@ from packages.litellm_client.secret_manager_integration import (
     SecretRefFormatError,
     resolve_secret_ref,
 )
-from packages.security.outbound_guard import OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import OutboundGuardError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 __all__ = [
@@ -221,7 +222,7 @@ def detect_registration_capability(
 
     headers = {"Authorization": f"Bearer {key}"}
     try:
-        response = guarded_fetch(
+        response = gateway_fetch(
             f"{base_url.rstrip('/')}{_USER_INFO_PATH}", policy, headers=headers, timeout=timeout
         )
     except OutboundGuardError:

@@ -161,6 +161,7 @@ BOUNDARY_SURFACES: tuple[str, ...] = (
     "browser",
     "telemetry",
     "identity",
+    "gateway",
 )
 # Each boundary surface is policed under the FTF-0901 surface it belongs to.
 SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
@@ -180,6 +181,11 @@ SURFACE_TO_EFFECT_SURFACE: Mapping[str, str] = MappingProxyType(
         # `source` (Control-plane ruling, FTF-H027-P4b). Evidence labels it `identity`,
         # never as a dataset source.
         "identity": "source",
+        # The LiteLLM gateway (catalog discovery, connection validation, model info,
+        # capability probes, route attestation): model traffic, so FTF-0901 `model`
+        # (Control-plane ruling, FTF-H027-P4c). Evidence labels it `gateway`, apart from
+        # the `judge` surface the LLM judge uses.
+        "gateway": "model",
     }
 )
 ENDPOINT_SCHEMES: tuple[str, ...] = ("http", "https", "tcp")
@@ -1165,6 +1171,39 @@ def urlopen_in_boundary(
     return BoundaryURLResponse(stream)
 
 
+def _open_for_caller(
+    boundary: PrivateBoundary,
+    surface: str,
+    url: str,
+    policy: ConnectionPolicy,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    timeout: float,
+) -> BoundaryStream:
+    """The H006-shaped entry for both caller variants (FTF-H027-P4c): the caller's policy
+    shapes the URL and must admit the pinned address, then the boundary opens the exchange.
+    A refusal is H006's `OutboundPolicyError` (a denial, never an outage); a failed
+    connection is `OutboundGuardError`."""
+    validate_url_shape(url, policy)
+    try:
+        return open_boundary_stream(
+            boundary,
+            surface,
+            url,
+            method=method,
+            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            body=body,
+            timeout=timeout,
+            caller_policy=policy,
+            **boundary_profiles(boundary),
+        )
+    except BoundaryTransportError:
+        raise OutboundGuardError("in-boundary connection failed") from None
+    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
+        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+
+
 class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
     """`GuardedStreamResponse`'s interface over an in-boundary stream (FTF-H027-P4c):
     `status`, `headers`, `final_url`, incremental `read_chunk`, idempotent `close`. A
@@ -1228,24 +1267,8 @@ def guarded_stream_fetch_in_boundary(
             timeout=timeout,
             deadline=deadline,
         )
-    validate_url_shape(url, policy)
     budget = timeout if deadline is None else min(timeout, deadline)
-    try:
-        stream = open_boundary_stream(
-            boundary,
-            surface,
-            url,
-            method=method,
-            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
-            body=body,
-            timeout=budget,
-            caller_policy=policy,
-            **boundary_profiles(boundary),
-        )
-    except BoundaryTransportError:
-        raise OutboundGuardError("in-boundary connection failed") from None
-    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
-        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, budget)
     return BoundaryGuardedStream(stream, url)
 
 
@@ -1281,19 +1304,9 @@ def guarded_fetch_in_boundary(
             timeout=timeout,
             max_bytes=max_bytes,
         )
-    validate_url_shape(url, policy)
+    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, timeout)
     try:
-        with open_boundary_stream(
-            boundary,
-            surface,
-            url,
-            method=method,
-            headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
-            body=body,
-            timeout=timeout,
-            caller_policy=policy,
-            **boundary_profiles(boundary),
-        ) as stream:
+        with stream:
             data = read_capped(stream.read, max_bytes)
             return GuardedResponse(
                 status=stream.status,
@@ -1302,6 +1315,4 @@ def guarded_fetch_in_boundary(
                 final_url=url,
             )
     except BoundaryTransportError:
-        raise OutboundGuardError("in-boundary connection failed") from None
-    except (PrivacyBoundaryError, SecurityProfileEnforcementError):
-        raise OutboundPolicyError("destination is outside the declared private boundary") from None
+        raise OutboundGuardError("in-boundary read failed") from None
