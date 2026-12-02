@@ -88,7 +88,10 @@ AXOLOTL_RUN_CONFIGURATION: Mapping[str, Any] = MappingProxyType(
     }
 )
 CONFIG_SCHEMA_VERSION = "axolotl-config/0.21"
-_APACHE_2_HEADER = "Apache License\n                           Version 2.0"
+# The license text's opening words, whitespace-normalized.
+_APACHE_2_TITLE = "Apache License Version 2.0"
+# exact name membership: a near-miss name is a different package
+_LOCKED_NAMES = frozenset({DISTRIBUTION_NAME})
 
 
 class ComponentLockError(Exception):
@@ -124,7 +127,7 @@ def _locked_package(lock_path: Path) -> dict[str, Any]:
     packages = document.get("package")
     if type(packages) is not list:
         raise ComponentLockError("uv.lock has no package table")
-    matches = [p for p in packages if type(p) is dict and p.get("name") == DISTRIBUTION_NAME]
+    matches = [p for p in packages if type(p) is dict and p.get("name") in _LOCKED_NAMES]
     if len(matches) != 1:
         raise ComponentLockError("uv.lock axolotl entry count")
     return matches[0]
@@ -140,8 +143,8 @@ def _locked_wheel_sha256(package: dict[str, Any]) -> str:
     return digest.removeprefix("sha256:")
 
 
-def _installed_distribution() -> metadata.Distribution:
-    return metadata.distribution(DISTRIBUTION_NAME)
+def _installed_distribution(name: str = DISTRIBUTION_NAME) -> metadata.Distribution:
+    return metadata.distribution(name)
 
 
 def _verified_rows(dist: metadata.Distribution) -> list[tuple[str, str]]:
@@ -177,7 +180,7 @@ def _installed_content_sha256(dist: metadata.Distribution) -> str:
     recorded_paths = {path for path, _ in package_rows}
     for name in NAMESPACE_CONTRIBUTORS:
         try:
-            contributor = metadata.distribution(name)
+            contributor = _installed_distribution(name)
         except metadata.PackageNotFoundError as exc:
             raise ComponentLockError("namespace contributor missing") from exc
         recorded_paths |= {path for path, _ in _verified_rows(contributor)}
@@ -209,7 +212,7 @@ def verify_installed_axolotl_lock(lock_path: Path | None = None) -> VerifiedAxol
     if installed_version != qualified_version:
         raise ComponentLockError("installed version")
     # The pinned release ships the Apache License 2.0 text (no License metadata field).
-    if license_text is None or not license_text.lstrip().startswith(_APACHE_2_HEADER):
+    if license_text is None or not " ".join(license_text.split()).startswith(_APACHE_2_TITLE):
         raise ComponentLockError("installed license metadata")
     if _installed_content_sha256(dist) != qualified_content:
         raise ComponentLockError("installed content")

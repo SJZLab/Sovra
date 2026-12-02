@@ -32,6 +32,7 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, TypeVar
 
 from packages.security.outbound_guard import GuardedResponse, guarded_fetch
@@ -66,7 +67,9 @@ __all__ = [
     "run_training_job",
 ]
 
-PROFILES: Final = ("gpu", "cpu_proof")
+# profile -> whether it runs on the GPU worker
+_ON_GPU: Final = MappingProxyType({"gpu": True, "cpu_proof": False})
+PROFILES: Final = tuple(_ON_GPU)
 CPU_PROOF_MAX_PARAMETERS: Final = 1_000_000
 
 MountT = TypeVar("MountT")
@@ -89,10 +92,10 @@ class TrainingRun:
 
 
 def _train_conversations(splits: Sequence[DatasetSplit]) -> Iterable[TrainingConversation]:
+    by_role: dict[str, Iterable[TrainingConversation]] = {}
     for split in splits:
-        if split.role == "train":
-            return split.conversations
-    return ()
+        by_role.setdefault(split.role, split.conversations)
+    return by_role.get("train", ())
 
 
 def run_training_job(
@@ -113,14 +116,13 @@ def run_training_job(
     """Preflights, prepares, compiles and runs one job; see the module docstring."""
     if profile not in PROFILES:
         raise TrainingRunError("profile_invalid", "profile_must_be_gpu_or_cpu_proof")
+    on_gpu = _ON_GPU[profile]
     probed = validate_nvidia_environment(environment, host)
     supported = isinstance(probed, SupportedNvidiaProfile)
     environment_code = "supported" if supported else str(getattr(probed, "code", "blocked"))
-    if profile == "gpu" and not supported:
+    if on_gpu and not supported:
         raise TrainingRunError("gpu_unavailable", "no_supported_nvidia_profile", state="blocked")
-    if profile == "cpu_proof" and (
-        config.method != "lora" or config.doc["precision"]["compute_dtype"] != "fp32"
-    ):
+    if not on_gpu and (config.method, config.doc["precision"]["compute_dtype"]) != ("lora", "fp32"):
         raise TrainingRunError("cpu_proof_not_eligible", "cpu_proof_runs_fp32_lora_only")
 
     prepared = prepare_training_job(
@@ -134,7 +136,7 @@ def run_training_job(
         fetch=fetch,
     )
     try:
-        if profile == "cpu_proof":
+        if not on_gpu:
             parameters = sum(
                 math.prod(info.shape)
                 for _, header in prepared.base.weights
@@ -154,7 +156,7 @@ def run_training_job(
         receipt = supervise_axolotl_run(
             compiled,
             job_directory=prepared.job_directory,
-            device="cuda" if profile == "gpu" else "cpu",
+            device="cuda" if on_gpu else "cpu",
             wall_clock_seconds=float(config.doc["budget"]["max_wall_clock_seconds"]),
             interpreter=interpreter,
         )

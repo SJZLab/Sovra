@@ -27,18 +27,25 @@ tests/tasks/test_ftf_r003_p2.py
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import dataclasses
 import functools
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import shutil
 import stat
 import sys
 import tempfile
 import time
+import types
+import unittest.mock
 from collections.abc import Callable
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +62,7 @@ from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_run as tr  # noqa: E402
 from workers.training.adapters.axolotl_adapter import component_lock as lock  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.adapters.axolotl_adapter import load_check  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     EnvironmentRequirements,
@@ -96,12 +104,18 @@ def run(case: fix.Case, profile: str = "cpu_proof", **over: Any) -> tr.TrainingR
     return tr.run_training_job(case.config, case.artifact, **kwargs)
 
 
-def expect(label: str, action: Callable[[], object], code: str) -> Exception | None:
+def expect(
+    label: str, action: Callable[[], object], code: str, reason: str | None = None
+) -> Exception | None:
+    """Expects a typed refusal `code`; with `reason`, also its static reason (or lock detail)."""
     try:
         action()
     except Exception as exc:  # noqa: BLE001
         got = getattr(exc, "code", type(exc).__name__)
         check(f"{label}: {code} (got {got})", got == code)
+        if reason is not None:
+            said = getattr(exc, "reason", getattr(exc, "detail", None))
+            check(f"{label}: reason {reason} (got {said})", said == reason)
         return exc
     check(f"{label}: {code} (got no refusal)", False)
     return None
@@ -267,7 +281,8 @@ def supervisor_suite() -> None:
     record = Path(tempfile.mkdtemp(prefix="ftfr003-rec-"))
     recorder = interpreter(
         f'printf "%s\\n" "$@" > {record}/argv\nenv > {record}/env\npwd > {record}/cwd\n'
-        f"ls -A > {record}/ls\nmkdir -p {out}\nexit 3\n"
+        f"ls -A > {record}/ls\nulimit -c > {record}/core\nulimit -n > {record}/nofile\n"
+        f"mkdir -p {out}\nexit 3\n"
     )
     os.environ.update(
         {
@@ -323,6 +338,18 @@ def supervisor_suite() -> None:
         and (record / "ls").read_text() == "",
     )
     check(
+        "child limits: no core dumps, bounded open files",
+        (record / "core").read_text().strip() == "0"
+        and (record / "nofile").read_text().strip() == str(sv.MAX_OPEN_FILES),
+    )
+    check(
+        "a cuda child sees exactly GPU 0",
+        sv.child_environment(job / "run", interpreter=recorder, device="cuda", temporary=record)[
+            "CUDA_VISIBLE_DEVICES"
+        ]
+        == "0",
+    )
+    check(
         "failed child: output quarantined", not out.exists() and any((job / "quarantine").iterdir())
     )
     check("failed child: nothing published", not (job / "publication.json").exists())
@@ -357,6 +384,7 @@ def supervisor_suite() -> None:
         "exit 0 without output",
         lambda: supervise(compiled, job, interpreter("exit 0\n")),
         "artifact_missing",
+        "trainer_wrote_no_output",
     )
     partial = interpreter(
         f"mkdir -p {out}/checkpoint-4\n"
@@ -462,6 +490,7 @@ def supervisor_suite() -> None:
         receipt.status == "completed" and (job / "publication.json").is_file(),
     )
     check("receipt reports the load-back change", receipt.max_logit_delta == 0.01)
+    check("receipt names the device", receipt.device == "cpu")
     check(
         "receipt steps and loss come from the trainer state",
         receipt.global_step == 8 and abs(receipt.final_loss - (4.2 - 8 / 100)) < 1e-9,
@@ -487,9 +516,36 @@ def supervisor_suite() -> None:
         len({c.manifest_sha256 for c in receipt.checkpoints}) == 2,
     )
 
-    # Refusals before any launch (the recorder would leave a trace if launched).
     shutil.rmtree(out)
     (job / "publication.json").unlink()
+    saved_seconds = sv.LOAD_CHECK_SECONDS
+    sv.LOAD_CHECK_SECONDS = 1  # type: ignore[misc]
+    hung = interpreter(f'if [ "$2" = "-m" ]; then cp -r {source} {out}; exit 0; fi\nsleep 30\n')
+    try:
+        expect(
+            "load-back child hangs",
+            functools.partial(supervise, compiled, job, hung),
+            "artifact_load_failed",
+            "load_check_timed_out",
+        )
+    finally:
+        sv.LOAD_CHECK_SECONDS = saved_seconds  # type: ignore[misc]
+    check("hung load-back: output quarantined", not out.exists())
+    rows = compiled.datasets[0].path
+    kept = rows.read_bytes()
+    vanish = interpreter(f"cp -r {source} {out}\nrm {rows}\nexit 0\n")
+    try:
+        expect(
+            "run inputs unreadable after the trainer",
+            functools.partial(supervise, compiled, job, vanish),
+            "artifact_missing",
+            "run_output_unreadable",
+        )
+    finally:
+        rows.write_bytes(kept)
+    check("unreadable run: nothing published", not (job / "publication.json").exists())
+
+    # Refusals before any launch (the recorder would leave a trace if launched).
     launched = interpreter(f"touch {record}/launched\nexit 1\n")
     url = dataclasses.replace(compiled, config_path=Path("https://example.com/axolotl.yml"))
     expect("config given as a URL", lambda: supervise(url, job, launched), "config_url_refused")
@@ -500,7 +556,29 @@ def supervisor_suite() -> None:
         lambda: supervise(outside, job, launched),
         "config_url_refused",
     )
+    expect(
+        "recorded config hash differs only in case",
+        lambda: supervise(
+            dataclasses.replace(compiled, config_sha256=compiled.config_sha256.upper()),
+            job,
+            launched,
+        ),
+        "config_file_tampered",
+        "config_file_differs_from_compiled_hash",
+    )
     original = compiled.config_path.read_bytes()
+    compiled.config_path.write_bytes(b"not json")
+    expect(
+        "config file not JSON (hash matches)",
+        lambda: supervise(
+            dataclasses.replace(compiled, config_sha256=hashlib.sha256(b"not json").hexdigest()),
+            job,
+            launched,
+        ),
+        "config_file_tampered",
+        "config_file_not_json",
+    )
+    compiled.config_path.write_bytes(original)
     edited = json.loads(original)
     edited["learning_rate"] = 0.0009
     compiled.config_path.write_bytes(json.dumps(edited).encode())
@@ -536,6 +614,19 @@ def supervisor_suite() -> None:
         "output_directory_exists",
     )
     shutil.rmtree(out)
+    for device in ("CPU", " cpu"):
+        expect(
+            f"device {device!r}",
+            functools.partial(
+                sv.supervise_axolotl_run,
+                compiled,
+                job_directory=job,
+                device=device,
+                wall_clock_seconds=5,
+                interpreter=launched,
+            ),
+            "device_invalid",
+        )
     expect(
         "unknown device",
         lambda: sv.supervise_axolotl_run(
@@ -626,6 +717,55 @@ def outputs_suite() -> None:
         target = variant(edit)
         expect(label, functools.partial(sv.verify_run_outputs, target), code)
 
+    def history(records: list[object]) -> Callable[[Path], object]:
+        return lambda p: state(p, lambda d: d.__setitem__("log_history", records))
+
+    reasoned: list[tuple[str, Callable[[Path], object], str, str]] = [
+        (
+            "stray checkpoint entry (reason)",
+            lambda p: (p / "checkpoint-x").mkdir(),
+            "partial_checkpoint",
+            "unexpected_checkpoint_entry",
+        ),
+        (
+            "checkpoint file instead of directory (reason)",
+            lambda p: (p / "checkpoint-12").write_text(""),
+            "partial_checkpoint",
+            "unexpected_checkpoint_entry",
+        ),
+        (
+            "trainer state is not an object",
+            lambda p: (p / "checkpoint-8" / "trainer_state.json").write_text("[]"),
+            "partial_checkpoint",
+            "trainer_state_unreadable",
+        ),
+        (
+            "log record is not an object",
+            history([{"loss": 1.0}, 1]),
+            "partial_checkpoint",
+            "trainer_state_log_malformed",
+        ),
+        (
+            "NaN eval loss",
+            history([{"loss": 1.0}, {"eval_loss": float("nan")}]),
+            "non_finite_loss",
+            "logged_loss_or_gradient_not_finite",
+        ),
+        (
+            "loss logged as text",
+            history([{"loss": "1.0"}]),
+            "non_finite_loss",
+            "logged_loss_or_gradient_not_finite",
+        ),
+    ]
+    for label, edit, code, reason in reasoned:
+        target = variant(edit)
+        expect(label, functools.partial(sv.verify_run_outputs, target), code, reason)
+    _, _, last = sv.verify_run_outputs(
+        variant(history([{"loss": 2.0}, {"LOSS": float("nan"), " loss": "x", "loss": 1.5}]))
+    )
+    check("only the exact log keys are read; the last loss is reported", last == 1.5)
+
 
 # -- the component lock --------------------------------------------------------------------------
 
@@ -652,6 +792,13 @@ def lock_suite() -> None:
     check(
         "entry dependencies are the locked ones",
         "torch" in entry["dependencies"] and "transformers" in entry["dependencies"],
+    )
+    check(
+        "lock entry digest is the canonical JSON sha256",
+        lock.lock_entry_sha256(entry)
+        == hashlib.sha256(
+            json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
     )
     check(
         "a mutated entry fails the schema",
@@ -719,12 +866,414 @@ def lock_suite() -> None:
     check("installed package restored", lock.verify_installed_axolotl_lock() == verified)
 
 
+# -- the lock checks against a synthetic installed distribution ----------------------------------
+
+_WHEEL = "ab" * 32
+_APACHE = (
+    "\n                                 Apache License\n"
+    "                           Version 2.0, January 2004\n"
+)
+
+
+def _record_row(path: str, data: bytes, algorithm: str = "sha256") -> str:
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+    return f"{path},{algorithm}={digest},{len(data)}"
+
+
+@dataclasses.dataclass
+class LockScenario:
+    """One synthetic site-packages + uv.lock; each field is one thing a test can break."""
+
+    installed_version: str = "0.21.1"
+    lock_version: str = "0.21.1"
+    qualified_version: str = "0.21.1"
+    files: dict[str, bytes] = dataclasses.field(
+        default_factory=lambda: {"axolotl/__init__.py": b"x = 1\n", "axolotl/cli/train.py": b"y\n"}
+    )
+    rows: list[str] | None = None  # None: the true RECORD rows of `files`
+    record: bool = True
+    unrecorded: dict[str, bytes] = dataclasses.field(default_factory=dict)
+    license: str | None = _APACHE
+    contributors: tuple[str, ...] = lock.NAMESPACE_CONTRIBUTORS
+    axolotl_installed: bool = True
+    package_table: str | None = None  # replaces the whole [[package]] table when set
+    wheels: str = f'[{{ url = "https://files.invalid/axolotl.whl", hash = "sha256:{_WHEEL}" }}]'
+    dependencies: str | None = '[{ name = "transformers" }, { name = "torch" }, { name = "torch" }]'
+    qualified_content: str | None = None  # None: the true digest of the axolotl rows
+
+    def verify(self) -> lock.VerifiedAxolotlLock:
+        site = Path(tempfile.mkdtemp(prefix="ftfr003-site-"))
+        dists: dict[str, Any] = {}
+
+        def install(
+            name: str, version: str, files: dict[str, bytes], rows: list[str] | None
+        ) -> None:
+            for path, data in files.items():
+                (site / path).parent.mkdir(parents=True, exist_ok=True)
+                (site / path).write_bytes(data)
+            info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+            info.mkdir()
+            meta = f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"
+            if name == "axolotl" and self.license is not None:
+                meta += "License-File: LICENSE\n"
+                (info / "licenses").mkdir()
+                (info / "licenses" / "LICENSE").write_text(self.license)
+            (info / "METADATA").write_text(meta)
+            if rows is not None:
+                (info / "RECORD").write_text("\n".join([*rows, f"{info.name}/METADATA,,"]) + "\n")
+            dists[name] = metadata.PathDistribution(info)
+
+        true_rows = sorted(_record_row(path, data) for path, data in self.files.items())
+        rows = true_rows if self.rows is None else self.rows
+        if self.axolotl_installed:
+            install("axolotl", self.installed_version, self.files, rows if self.record else None)
+        else:
+            for path, data in self.files.items():
+                (site / path).parent.mkdir(parents=True, exist_ok=True)
+                (site / path).write_bytes(data)
+        for name in self.contributors:
+            own = {f"axolotl/contribs/{name.rsplit('-', 1)[1]}/__init__.py": name.encode()}
+            install(name, "0.1.0", own, [_record_row(path, data) for path, data in own.items()])
+        for path, data in self.unrecorded.items():
+            (site / path).write_bytes(data)
+        content = hashlib.sha256(
+            "\n".join(
+                ",".join(row.split(",")[:2]) for row in true_rows if row.startswith("axolotl/")
+            ).encode()
+        ).hexdigest()
+        package = self.package_table
+        if package is None:
+            package = (
+                f'[[package]]\nname = "axolotl"\nversion = "{self.lock_version}"\n'
+                + ("" if self.dependencies is None else f"dependencies = {self.dependencies}\n")
+                + f"wheels = {self.wheels}\n"
+            )
+        lock_path = site / "uv.lock"
+        lock_path.write_text(f'version = 1\nrequires-python = ">=3.12"\n\n{package}')
+
+        def distribution(name: str = lock.DISTRIBUTION_NAME) -> Any:
+            if name not in dists:
+                raise metadata.PackageNotFoundError(name)
+            return dists[name]
+
+        qualified = {
+            _WHEEL: (
+                self.qualified_version,
+                content if self.qualified_content is None else self.qualified_content,
+            )
+        }
+        with (
+            unittest.mock.patch.object(lock, "_installed_distribution", distribution),
+            unittest.mock.patch.object(lock, "QUALIFIED_AXOLOTL_WHEELS", qualified),
+        ):
+            return lock.verify_installed_axolotl_lock(lock_path)
+
+
+def synthetic_lock_suite() -> None:
+    verified = LockScenario().verify()
+    check(
+        "synthetic lock verifies with every fact",
+        verified
+        == lock.VerifiedAxolotlLock(
+            package_version="0.21.1",
+            wheel_sha256=_WHEEL,
+            dependencies=("torch", "transformers"),
+            license_evidence="Apache-2.0 (dist-info licenses/LICENSE)",
+        ),
+    )
+    files = LockScenario().files
+    first = sorted(files)[0]
+    cases: list[tuple[str, LockScenario, str]] = [
+        (
+            "package is not a table list",
+            LockScenario(package_table="package = 1\n"),
+            "uv.lock has no package table",
+        ),
+        ("no package table", LockScenario(package_table=""), "uv.lock has no package table"),
+        (
+            "near-miss package name",
+            LockScenario(package_table='[[package]]\nname = "Axolotl"\nversion = "0.21.1"\n'),
+            "uv.lock axolotl entry count",
+        ),
+        ("no wheels", LockScenario(wheels="[]"), "uv.lock axolotl wheel count"),
+        (
+            "two wheels",
+            LockScenario(
+                wheels=f'[{{ hash = "sha256:{_WHEEL}" }}, {{ hash = "sha256:{_WHEEL}" }}]'
+            ),
+            "uv.lock axolotl wheel count",
+        ),
+        ("wheel is not a table", LockScenario(wheels='["x"]'), "uv.lock axolotl wheel count"),
+        (
+            "wheels is not a list",
+            LockScenario(wheels=f'{{ hash = "sha256:{_WHEEL}" }}'),
+            "uv.lock axolotl wheel count",
+        ),
+        (
+            "wheel hash not text",
+            LockScenario(wheels="[{ hash = 1 }]"),
+            "uv.lock axolotl wheel hash",
+        ),
+        (
+            "wheel hash not sha256",
+            LockScenario(wheels=f'[{{ hash = "md5:{_WHEEL}" }}]'),
+            "uv.lock axolotl wheel hash",
+        ),
+        (
+            "locked version differs only in case",
+            LockScenario(
+                qualified_version="0.21.1A", lock_version="0.21.1a", installed_version="0.21.1a"
+            ),
+            "locked version",
+        ),
+        (
+            "installed version differs only in case (installed)",
+            LockScenario(
+                installed_version="0.21.1A", lock_version="0.21.1a", qualified_version="0.21.1a"
+            ),
+            "installed version",
+        ),
+        (
+            "installed version differs only in case (qualified)",
+            LockScenario(
+                installed_version="0.21.1a", lock_version="0.21.1A", qualified_version="0.21.1A"
+            ),
+            "installed version",
+        ),
+        (
+            "axolotl not installed",
+            LockScenario(axolotl_installed=False),
+            "installed metadata unreadable",
+        ),
+        ("no license file", LockScenario(license=None), "installed license metadata"),
+        (
+            "not the Apache license",
+            LockScenario(license="MIT License\n"),
+            "installed license metadata",
+        ),
+        ("no RECORD", LockScenario(record=False), "installed RECORD unreadable"),
+        (
+            "RECORD names a missing file",
+            LockScenario(rows=[_record_row("axolotl/gone.py", b"z")]),
+            "installed file missing",
+        ),
+        (
+            "RECORD algorithm spelled differently",
+            LockScenario(
+                rows=[
+                    _record_row(path, data, "SHA256" if path == first else "sha256")
+                    for path, data in sorted(files.items())
+                ]
+            ),
+            "installed file differs from RECORD",
+        ),
+        (
+            "RECORD hash wrong",
+            LockScenario(rows=[_record_row(path, b"other") for path in sorted(files)]),
+            "installed file differs from RECORD",
+        ),
+        (
+            "RECORD lists no package file",
+            LockScenario(rows=[]),
+            "installed RECORD lists no package file",
+        ),
+        (
+            "namespace contributor missing",
+            LockScenario(contributors=lock.NAMESPACE_CONTRIBUTORS[:1]),
+            "namespace contributor missing",
+        ),
+        (
+            "unrecorded file",
+            LockScenario(unrecorded={"axolotl/planted.py": b"p"}),
+            "unrecorded file in the installed package",
+        ),
+        (
+            "qualified content differs only in case",
+            LockScenario(qualified_content="CONTENT"),
+            "installed content",
+        ),
+        ("no dependencies", LockScenario(dependencies=None), "uv.lock axolotl dependencies"),
+        (
+            "dependency not a table",
+            LockScenario(dependencies='["torch"]'),
+            "uv.lock axolotl dependencies",
+        ),
+        (
+            "dependency name not text",
+            LockScenario(dependencies="[{ name = 1 }]"),
+            "uv.lock axolotl dependencies",
+        ),
+    ]
+    for label, scenario, detail in cases:
+        expect(f"lock: {label}", scenario.verify, "component_lock_mismatch", detail)
+    content = hashlib.sha256(
+        "\n".join(
+            ",".join(_record_row(path, data).split(",")[:2]) for path, data in sorted(files.items())
+        ).encode()
+    ).hexdigest()
+    expect(
+        "lock: qualified content upper-cased",
+        LockScenario(qualified_content=content.upper()).verify,
+        "component_lock_mismatch",
+        "installed content",
+    )
+
+
+# -- the load-back child's own checks (stand-in torch/peft/transformers/safetensors modules) -----
+
+
+class _Tensor:
+    def __init__(self, values: list[float]) -> None:
+        self.values = values
+
+    def __sub__(self, other: _Tensor) -> _Tensor:
+        return _Tensor([a - b for a, b in zip(self.values, other.values, strict=True)])
+
+    def abs(self) -> _Tensor:
+        return _Tensor([abs(v) for v in self.values])
+
+    def max(self) -> float:
+        return max(self.values)
+
+    def all(self) -> bool:
+        return all(self.values)
+
+
+def load_check_main(ids: object, before: list[float], after: list[float]) -> tuple[int, Any]:
+    class Model:
+        def __init__(self, logits: list[float]) -> None:
+            self.logits = logits
+
+        def eval(self) -> None:
+            pass
+
+        def __call__(self, *, input_ids: object) -> Any:
+            return types.SimpleNamespace(logits=_Tensor(self.logits))
+
+    class Weights:
+        def __enter__(self) -> Weights:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            pass
+
+        def keys(self) -> list[str]:
+            return ["a", "b", "c"]
+
+    torch = types.ModuleType("torch")
+    torch.float32 = "float32"  # type: ignore[attr-defined]
+    torch.long = "long"  # type: ignore[attr-defined]
+    torch.manual_seed = lambda seed: None  # type: ignore[attr-defined]
+    torch.tensor = lambda data, dtype: data  # type: ignore[attr-defined]
+    torch.no_grad = contextlib.nullcontext  # type: ignore[attr-defined]
+    torch.isfinite = lambda t: _Tensor([math.isfinite(v) for v in t.values])  # type: ignore[attr-defined]
+    peft = types.ModuleType("peft")
+    peft.PeftModel = types.SimpleNamespace(  # type: ignore[attr-defined]
+        from_pretrained=lambda model, path, local_files_only: Model(after)
+    )
+    safetensors = types.ModuleType("safetensors")
+    safetensors.safe_open = lambda path, framework: Weights()  # type: ignore[attr-defined]
+    transformers = types.ModuleType("transformers")
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(  # type: ignore[attr-defined]
+        from_pretrained=lambda path, **kw: Model(before)
+    )
+    ids_file = Path(tempfile.mkdtemp(prefix="ftfr003-ids-")) / "ids.json"
+    ids_file.write_text(json.dumps(ids), "ascii")
+    stdout = io.StringIO()
+    stand_ins = {
+        "torch": torch,
+        "peft": peft,
+        "safetensors": safetensors,
+        "transformers": transformers,
+    }
+    with unittest.mock.patch.dict(sys.modules, stand_ins), contextlib.redirect_stdout(stdout):
+        code = load_check.main(["base", "adapter", str(ids_file)])
+    return code, json.loads(stdout.getvalue())
+
+
+def load_check_suite() -> None:
+    code, report = load_check_main([0, 5, 7], [1.0, 2.0], [1.5, 2.0])
+    check(
+        "load check reports the loaded adapter and its change",
+        code == 0
+        and report
+        == {"loaded": True, "adapter_tensors": 3, "finite": True, "max_logit_delta": 0.5},
+    )
+    for label, before, after in (
+        ("adapted logits not finite", [1.0, 2.0], [1.0, float("nan")]),
+        ("base logits not finite", [float("inf"), 2.0], [1.0, 2.0]),
+    ):
+        code, report = load_check_main([1], before, after)
+        check(
+            f"load check: {label}",
+            code == 0 and report["finite"] is False and report["max_logit_delta"] is None,
+        )
+    for ids in ("12", [], [1, -1], [1, 1.5], [True], {"0": 1}):
+        code, report = load_check_main(ids, [1.0], [2.0])
+        check(
+            f"load check refuses token ids {ids!r}",
+            code == 2 and report == {"loaded": False, "reason": "ids_invalid"},
+        )
+
+
+# -- the whole stage, completing (stand-in trainer and load-back child) --------------------------
+
+
+def _parameter_count(model: bytes) -> int:
+    size = int.from_bytes(model[:8], "little")
+    header = json.loads(model[8 : 8 + size])
+    return sum(math.prod(v["shape"]) for k, v in header.items() if k != "__metadata__")
+
+
+def stage_suite() -> None:
+    expect("profile in capitals", lambda: run(fix.build(), "CPU_PROOF"), "profile_invalid")
+    case = fix.build()
+    out = case.root / case.config.config_sha256 / "output"
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+    report = Path(tempfile.mkdtemp(prefix="ftfr003-rep-")) / "report.json"
+    report.write_text(
+        json.dumps({"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.25})
+        + "\n"
+    )
+    stand_in = interpreter(
+        f'if [ "$2" = "-m" ]; then cp -r {source} {out}; exit 0; fi\ncat {report}\nexit 0\n'
+    )
+    saved = tr.CPU_PROOF_MAX_PARAMETERS
+    # exactly at the bound: still eligible
+    tr.CPU_PROOF_MAX_PARAMETERS = _parameter_count(  # type: ignore[misc]
+        fix.model_files()["model.safetensors"]
+    )
+    try:
+        done = run(case, interpreter=stand_in)
+    finally:
+        tr.CPU_PROOF_MAX_PARAMETERS = saved  # type: ignore[misc]
+    probed = validate_nvidia_environment(requirements(case.root))
+    supported = isinstance(probed, SupportedNvidiaProfile)
+    check(
+        "stage result names profile and environment",
+        done.profile == "cpu_proof"
+        and done.environment_status == ("SUPPORTED" if supported else "BLOCKED")
+        and done.environment_code
+        == ("supported" if supported else str(getattr(probed, "code", "blocked"))),
+    )
+    check(
+        "stage result carries the supervisor's completed receipt",
+        done.receipt.status == "completed"
+        and done.receipt.device == "cpu"
+        and done.receipt.max_logit_delta == 0.25
+        and (case.root / case.config.config_sha256 / "publication.json").is_file(),
+    )
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     preflight_suite()
     supervisor_suite()
     outputs_suite()
     lock_suite()
+    synthetic_lock_suite()
+    load_check_suite()
+    stage_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:

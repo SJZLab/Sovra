@@ -131,6 +131,10 @@ REQUIRED_CHECKPOINT_FILES: Final = (
     "training_args.bin",
 )
 REQUIRED_ARTIFACT_FILES: Final = ("adapter_config.json", "adapter_model.safetensors")
+# trainer_state log keys that must be finite numbers wherever they are logged
+_LOGGED_VALUES: Final = frozenset({"loss", "grad_norm", "eval_loss"})
+# device -> CUDA_VISIBLE_DEVICES for the child
+_VISIBLE_DEVICES: Final = MappingProxyType({"cpu": "", "cuda": "0"})
 _CHECKPOINT = re.compile(r"checkpoint-([1-9][0-9]{0,9})")
 
 
@@ -201,7 +205,7 @@ def child_environment(
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
         "TOKENIZERS_PARALLELISM": "false",
-        "CUDA_VISIBLE_DEVICES": "" if device == "cpu" else "0",
+        "CUDA_VISIBLE_DEVICES": _VISIBLE_DEVICES[device],
         **OFFLINE_ENVIRONMENT,
     }
     return environment
@@ -312,13 +316,12 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
     for record in _trainer_state(last).get("log_history", []):
         if type(record) is not dict:
             raise _fail("partial_checkpoint", "trainer_state_log_malformed")
-        for key in ("loss", "grad_norm", "eval_loss"):
-            if key in record:
-                value = record[key]
-                if type(value) not in (int, float) or not math.isfinite(value):
-                    raise _fail("non_finite_loss", "logged_loss_or_gradient_not_finite")
-                if key == "loss":
-                    losses.append(float(value))
+        for key in _LOGGED_VALUES.intersection(record):
+            value = record[key]
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise _fail("non_finite_loss", "logged_loss_or_gradient_not_finite")
+        if "loss" in record:
+            losses.append(float(record["loss"]))
     if not losses:
         raise _fail("non_finite_loss", "run_logged_no_training_loss")
     for name in REQUIRED_ARTIFACT_FILES:
@@ -392,7 +395,7 @@ def supervise_axolotl_run(
     lock_path: Path | None = None,
 ) -> EngineRunReceipt:
     """Runs the pinned Axolotl release on one compiled job; see the module docstring."""
-    if device not in ("cpu", "cuda"):
+    if device not in _VISIBLE_DEVICES:
         raise _fail("device_invalid", "device_must_be_cpu_or_cuda")
     config_text = str(compiled.config_path)
     inputs = job_directory / COMPILE_DIRECTORY
