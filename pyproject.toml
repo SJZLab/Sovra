@@ -12,6 +12,8 @@ members = [
   "workers/data",
   "workers/deploy",
 ]
+# FTF-1003: the pinned vLLM engine is its own uv project and lock (see its pyproject.toml).
+exclude = ["workers/deploy/vllm_engine"]
 
 [dependency-groups]
 dev = [

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from typing import TypeVar
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -28,17 +29,23 @@ from app.compute.device_lease_store import (
     DeviceLeaseActor,
     DeviceLeaseError,
     acquire_device_lease,
+    acquire_job_lease,
     get_device_lease,
+    get_job_lease,
     release_device_lease,
+    release_job_lease,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from workers.training.byoc_kubernetes_provider import JobLeaseRow
 from workers.training.local_nvidia_provider import (
     InventoryDevice,
     LeaseRow,
     LeaseStoreRefused,
 )
 
-__all__ = ["DATABASE_URL_ENV", "SqlLeaseStore", "WORKER_ACTOR_ID"]
+__all__ = ["DATABASE_URL_ENV", "SqlJobLeaseStore", "SqlLeaseStore", "WORKER_ACTOR_ID"]
+
+_T = TypeVar("_T")
 
 DATABASE_URL_ENV = "SOVRA_DATABASE_URL"
 WORKER_ACTOR_ID = "training-worker"
@@ -51,16 +58,23 @@ def _iso(value: object) -> str:
     return str(isoformat())
 
 
+def _present(value: _T | None) -> _T:
+    """A local_nvidia row's device column (NOT NULL by the table's CHECK for that provider)."""
+    if value is None:
+        raise TypeError("a local device lease row is missing a device column")
+    return value
+
+
 def _row(lease: ComputeDeviceLease) -> LeaseRow:
     return LeaseRow(
         lease_id=str(lease.id),
         holder_ref=lease.holder_ref,
         state=lease.state,
-        device_index=lease.device_index,
-        device_uuid=lease.device_uuid,
-        device_name=lease.device_name,
-        device_memory_total_bytes=lease.device_memory_total_bytes,
-        min_vram_bytes=lease.min_vram_bytes,
+        device_index=_present(lease.device_index),
+        device_uuid=_present(lease.device_uuid),
+        device_name=_present(lease.device_name),
+        device_memory_total_bytes=_present(lease.device_memory_total_bytes),
+        min_vram_bytes=_present(lease.min_vram_bytes),
         fencing_epoch=lease.fencing_epoch,
         acquired_at=_iso(lease.acquired_at),
         released_at=None if lease.released_at is None else _iso(lease.released_at),
@@ -131,5 +145,73 @@ class SqlLeaseStore:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
                 released = release_device_lease(session, self._context, self._actor, lease_id)
                 return _row(released.lease), released.already_released
+        except DeviceLeaseError as refused:
+            raise LeaseStoreRefused(refused.code) from None
+
+
+def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
+    return JobLeaseRow(
+        lease_record_id=str(lease.id),
+        holder_ref=lease.holder_ref,
+        resource_id=_present(lease.resource_id),
+        state=lease.state,
+        fencing_epoch=lease.fencing_epoch,
+    )
+
+
+class SqlJobLeaseStore:
+    """The byoc_kubernetes provider's `JobLeaseStore` (FTF-0804-P3c): the same table, unit of work,
+    row-level security and actor as `SqlLeaseStore`, on `byoc_kubernetes` rows only."""
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        organization_id: uuid.UUID,
+        *,
+        request_id: str,
+    ) -> None:
+        self._session_factory = session_factory
+        self._context = TenantContext(organization_id=organization_id)
+        self._actor = DeviceLeaseActor(
+            actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=request_id
+        )
+
+    @classmethod
+    def from_environment(
+        cls, env: Mapping[str, str], organization_id: uuid.UUID, *, request_id: str
+    ) -> SqlJobLeaseStore:
+        url = env.get(DATABASE_URL_ENV, "")
+        if not url:
+            raise ValueError(f"{DATABASE_URL_ENV} is not set")
+        engine = create_engine(url)
+        install_tenant_pool_reset_guard(engine)
+        return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
+
+    def acquire(self, holder_ref: str, resource_id: str) -> tuple[JobLeaseRow, bool]:
+        try:
+            with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                acquired = acquire_job_lease(
+                    session,
+                    self._context,
+                    self._actor,
+                    holder_ref=holder_ref,
+                    resource_id=resource_id,
+                )
+                return _job_row(acquired.lease), acquired.replayed
+        except DeviceLeaseError as refused:
+            raise LeaseStoreRefused(refused.code) from None
+
+    def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow:
+        try:
+            with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                return _job_row(get_job_lease(session, self._context, lease_record_id))
+        except DeviceLeaseError as refused:
+            raise LeaseStoreRefused(refused.code) from None
+
+    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]:
+        try:
+            with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                released = release_job_lease(session, self._context, self._actor, lease_record_id)
+                return _job_row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
