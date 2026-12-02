@@ -11152,15 +11152,23 @@ FTF-1003:
   proving_symbol: ServingController
   proving_test: tests/tasks/test_ftf_1003_p2.py
 FTF-1004:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LoRA loading
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1002, FTF-1003
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1002, FTF-1003.
+    workers/deploy/adapters/vllm_adapter/lora_loading.py: verify_lora_loading (wrong rank, base,
+    template, tokenizer additions, non-LoRA and cross-tenant adapters refused before launch) and
+    LoraEngineProbe (readiness lists exactly the base and approved adapters, each adapter a child of
+    the base, each route answering the approved output and not the base's). UNWIRED, disclosed:
+    ServingController does not yet serve adapters or take this probe (FTF-1003-P3 owns that wiring), so
+    there is no proving_symbol. Real vLLM output parity on a GPU is proven against a simulated engine
+    and owed on real hardware (docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1004.py
 FTF-1004A:
   certification_state: NONE
   criticality: MUST
