@@ -30,6 +30,13 @@ and `sovra.io/project-id` labels.
   tenant-open       (round 2, B1) a NetworkPolicy selecting only the tenant label with open egress
                     -> admission_blocked naming it, no Job
   logs (round 2)    a secret the job prints is redacted in the provider's result
+  validate (P2)     AVAILABLE with the real server version and kube-system UID; a GPU-less cluster
+                    reports no GPU node and no device plugin (gpu_pool.ready false, both named)
+  gpu-advertised    the node's status patched to advertise nvidia.com/gpu: the node is discovered
+                    and eligible, but with no NVIDIA device plugin a GPU submit stays
+                    gpu_capacity_unavailable and makes no Job (capacity alone is not a GPU)
+  gpu-taint         a foreign NoSchedule taint on that node makes it ineligible; approving the
+                    taint key with --gpu-toleration-key makes it eligible again; taint removed
 
 Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
 same pinned versions as `provisioning-security-integration`).
@@ -451,6 +458,8 @@ def run() -> None:
         names,
     )
 
+    run_gpu_pool(allowed, denied, str(lease.get("job_name")))
+
     rc, done = worker("cleanup", "cancel", "--lease-id", lease_id)
     check(
         "cleanup",
@@ -458,6 +467,196 @@ def run() -> None:
         rc == 0 and done.get("verified") is True,
         done,
     )
+
+
+def node_name() -> str:
+    return k("get", "nodes", "-o", "jsonpath={.items[0].metadata.name}").stdout.strip()
+
+
+def pool_of(case: str, *extra: str) -> tuple[int, dict]:
+    rc, result = worker(case, "validate", *extra)
+    return rc, result.get("gpu_pool", {})
+
+
+def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
+    """FTF-0804-P2 on the real cluster: validate and GPU discovery from live objects."""
+    rc, v = worker("validate", "validate")
+    pool = v.get("gpu_pool", {})
+    check(
+        "validate",
+        "exit 0, AVAILABLE, the real server version and kube-system UID",
+        rc == 0
+        and v.get("status") == "AVAILABLE"
+        and str(v.get("server_version", "")).startswith("v1.31")
+        and bool(v.get("kube_system_uid")),
+        v,
+    )
+    check(
+        "validate",
+        "a GPU-less cluster: no GPU node, no device plugin, not ready, both named",
+        pool.get("nodes") == []
+        and pool.get("device_plugins") == []
+        and pool.get("ready") is False
+        and "no ready NVIDIA device plugin" in str(pool.get("blocker"))
+        and "no eligible node" in str(pool.get("blocker")),
+        pool,
+    )
+    rc, other = worker("validate", "validate", project=OTHER_PROJ)
+    check(
+        "validate",
+        "another project's validate -> namespace_not_assigned_to_tenant",
+        rc == 3 and other.get("code") == "namespace_not_assigned_to_tenant",
+        other,
+    )
+
+    name = node_name()
+    patch = json.dumps(
+        [
+            {"op": "add", "path": "/status/capacity/nvidia.com~1gpu", "value": "1"},
+            {"op": "add", "path": "/status/allocatable/nvidia.com~1gpu", "value": "1"},
+        ]
+    )
+    k("patch", "node", name, "--subresource=status", "--type=json", "-p", patch)
+    deadline = time.monotonic() + 90
+    pool = {}
+    while time.monotonic() < deadline:
+        rc, pool = pool_of("gpu-advertised")
+        if pool.get("nodes"):
+            break
+        time.sleep(3)
+    node = (pool.get("nodes") or [{}])[0]
+    check(
+        "gpu-advertised",
+        "the patched node is discovered from its live object, eligible, with 1 GPU",
+        node.get("name") == name and node.get("allocatable_gpus") == 1 and node.get("eligible"),
+        pool,
+    )
+    check(
+        "gpu-advertised",
+        "no device plugin -> pool not ready, the blocker names only the plugin",
+        pool.get("ready") is False
+        and "no ready NVIDIA device plugin" in str(pool.get("blocker"))
+        and "no eligible node" not in str(pool.get("blocker")),
+        pool,
+    )
+    rc, gpu = submit(
+        "gpu-advertised",
+        allowed,
+        denied,
+        "gpu-adv-job",
+        ["sh", "-c", "echo x"],
+        **{"--gpu-count": "1"},
+    )
+    check(
+        "gpu-advertised",
+        "a GPU submit -> BLOCKED_EXTERNAL gpu_capacity_unavailable naming the plugin, no Job",
+        rc == 3
+        and gpu.get("code") == "gpu_capacity_unavailable"
+        and gpu.get("blocked_external") is True
+        and "device plugin" in str(gpu.get("detail"))
+        and gpu.get("evidence", {}).get("gpu_pool", {}).get("nodes", [{}])[0].get("name") == name,
+        gpu,
+    )
+
+    run_gpu_estimate(name)
+
+    k("taint", "nodes", name, "dedicated=ml:NoSchedule")
+    try:
+        rc, pool = pool_of("gpu-taint")
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-taint",
+            "a foreign NoSchedule taint makes the GPU node ineligible, named",
+            node.get("eligible") is False
+            and node.get("untolerated_taints") == ["dedicated"]
+            and ["dedicated", "ml", "NoSchedule"] in node.get("blocking_taints", []),
+            pool,
+        )
+        rc, pool = pool_of(
+            "gpu-taint",
+            "--gpu-toleration-key",
+            "nvidia.com/gpu",
+            "--gpu-toleration-key",
+            "dedicated",
+        )
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-taint",
+            "approving the taint key makes the node eligible again",
+            node.get("eligible") is True and node.get("untolerated_taints") == [],
+            pool,
+        )
+    finally:
+        k("taint", "nodes", name, "dedicated=ml:NoSchedule-")
+    names = k("-n", NS, "get", "jobs", "-o", "name").stdout.split()
+    check(
+        "gpu-advertised",
+        "no GPU Job was created (the only Job is the first CPU job)",
+        names == [f"job.batch/{only_job}"],
+        names,
+    )
+
+
+def run_gpu_estimate(name: str) -> None:
+    """FTF-0804-P3a on the real cluster: `estimate` reads the GPU node's live GPU Feature Discovery
+    labels through the real kubectl. The pool has no device plugin, so the estimate is BLOCKED
+    external exactly as a submit is; it is never made on an assumed device. The inputs (config,
+    dated rate) are FTF-0806's fixtures: this job has no database."""
+    from workers.training.byoc_kubernetes_provider import BYOCKubernetesProvider
+    from workers.training.provisioning_security_policies import SubprocessKubectl
+
+    t6 = _load("ftf0806_task", "tests/tasks/test_ftf_0806.py")
+
+    def estimate(gpus: int, project: str = PROJ) -> dict:
+        provider = BYOCKubernetesProvider(
+            kubectl=SubprocessKubectl(f"kind-{CLUSTER}"),
+            organization_id=ORG,
+            project_id=project,
+            namespace=NS,
+        )
+        result = provider.estimate_now(gpus, t6.request(device_uuid="")).to_dict()
+        print(json.dumps(result, sort_keys=True))
+        return result
+
+    labels = ("nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB", "nvidia.com/gpu.memory=81920")
+    k("label", "node", name, "--overwrite", *labels)
+    try:
+        rc, pool = pool_of("gpu-estimate")
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-estimate",
+            "validate reads the node's GPU Feature Discovery product and memory labels",
+            node.get("product") == "NVIDIA-A100-SXM4-80GB" and node.get("memory_mib") == 81920,
+            pool,
+        )
+        blocked = estimate(1)
+        check(
+            "gpu-estimate",
+            "no device plugin -> BLOCKED_EXTERNAL gpu_capacity_unavailable, never an estimate",
+            blocked.get("status") == "BLOCKED"
+            and blocked.get("kind") == "estimate"
+            and blocked.get("provider") == "byoc_kubernetes"
+            and blocked.get("code") == "gpu_capacity_unavailable"
+            and blocked.get("blocked_external") is True
+            and "device plugin" in str(blocked.get("detail")),
+            blocked,
+        )
+        cpu = estimate(0)
+        check(
+            "gpu-estimate",
+            "a CPU-only job -> cpu_estimate_unsupported",
+            cpu.get("code") == "cpu_estimate_unsupported",
+            cpu,
+        )
+        other = estimate(1, project=OTHER_PROJ)
+        check(
+            "gpu-estimate",
+            "another project's estimate -> namespace_not_assigned_to_tenant",
+            other.get("code") == "namespace_not_assigned_to_tenant",
+            other,
+        )
+    finally:
+        k("label", "node", name, "nvidia.com/gpu.product-", "nvidia.com/gpu.memory-")
 
 
 def psi_probes() -> tuple[str, ...]:

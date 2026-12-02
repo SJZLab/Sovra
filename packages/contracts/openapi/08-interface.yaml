@@ -122,7 +122,9 @@ x-provisioning-security:
     - egress_probe_escaped
     - probe_cleanup_failed
 x-byoc-kubernetes:
-  # FTF-0804-P1 (Sections 18 and 20): the byoc_kubernetes ComputeProvider. Every submission is
+  # FTF-0804-P1/P2/P3a (Sections 18 and 20): the byoc_kubernetes ComputeProvider (P2: validate
+  # and the GPU qualification path; P3a: estimate, FTF-0806's estimator on the live GPU node pool,
+  # whose result is 08-domain EstimateResult with provider byoc_kubernetes). Every submission is
   # admitted by FTF-0805's admit_provisioning first; only an ADMITTED namespace gets a Job, and the
   # Job's pod template is the admitted pod spec. Bound to one organization, project and namespace;
   # every lookup selects on lease id + organization + project. Internal worker contract only (no
@@ -132,9 +134,14 @@ x-byoc-kubernetes:
   provider: byoc_kubernetes
   admission: workers/training/provisioning_security_policies.py#admit_provisioning
   worker_entry: python -m workers.training byoc-kubernetes
-  commands: [submit, status, logs, cancel]
-  operations: [provision, get_status, get_logs, terminate]
+  commands: [validate, estimate, submit, status, logs, cancel]
+  operations: [validate, estimate, provision, get_status, get_logs, terminate]
+  estimate_result: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'
+  estimate_module: workers/training/compute_estimation.py#estimate_on_device
+  gpu_device_labels: [nvidia.com/gpu.product, nvidia.com/gpu.memory]
   statuses:
+    AVAILABLE: 0
+    ESTIMATED: 0
     SUBMITTED: 0
     STATUS: 0
     LOGS: 0
@@ -144,6 +151,8 @@ x-byoc-kubernetes:
     USAGE_ERROR: 2
   job_states: [pending, running, succeeding, succeeded, failing, failed, terminating]
   tenant_labels: [sovra.io/organization-id, sovra.io/project-id, sovra.io/lease-id]
+  gpu_isolation_env: [NVIDIA_VISIBLE_DEVICES, NVIDIA_DRIVER_CAPABILITIES]
+  default_gpu_toleration_keys: [nvidia.com/gpu]
   refusal_codes:
     - invalid_request
     - namespace_not_assigned_to_tenant
@@ -162,6 +171,7 @@ x-byoc-kubernetes:
     - termination_unverified
     - job_template_mutated
     - log_redaction_failed
+    - gpu_isolation_violated
 components:
   schemas:
     ProviderValidation:

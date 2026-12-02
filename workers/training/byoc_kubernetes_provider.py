@@ -33,9 +33,29 @@ AND project, then re-checks the labels on what came back. Another tenant's lease
 one are the same `job_not_found`. Cluster state that cannot be read is `cluster_unreachable`
 (BLOCKED), never a guessed state (Law 17).
 
-Not in P1 (stated in the PR): the real GPU job qualification on a GPU node pool (BLOCKED_EXTERNAL),
-`estimate` / `get_cost` (FTF-0806 / FTF-0807) and durable lease, heartbeat and reconciliation
-records (FTF-0802 / FTF-0808).
+Slice P2 adds `validate()` and the GPU qualification path, all from live cluster objects:
+
+- `validate()` identifies the cluster (server version, kube-system UID), checks the tenant's
+  namespace like `provision` does, and reports the GPU node pool: every node advertising
+  `nvidia.com/gpu` (allocatable count, `nvidia.com/gpu.product`, Ready, cordoned, its
+  NoSchedule/NoExecute taints and which of them are not on an operator-approved toleration key)
+  and every DaemonSet running NVIDIA's device plugin image with its ready count. A cluster with
+  no eligible GPU node or no ready device plugin is still AVAILABLE for CPU jobs; its
+  `gpu_pool.ready` is false and `gpu_pool.blocker` names what is missing.
+- A GPU request needs a ready device plugin AND an eligible node (Ready, schedulable, every
+  blocking taint on an approved key) advertising enough GPUs; otherwise `gpu_capacity_unavailable`
+  (`blocked_external`, with the discovered pool as evidence). Advertised capacity without a
+  device plugin does not count. There is never a CPU fallback.
+- The GPU Job's pod template requests and limits exactly the GPUs asked for and tolerates
+  exactly the blocking taints of the eligible nodes (approved keys only).
+- GPU isolation is checked on the pod the API server admitted (after any mutating webhook): no
+  container may carry `NVIDIA_VISIBLE_DEVICES` / `NVIDIA_DRIVER_CAPABILITIES` or an `envFrom`, and
+  only the main container may hold GPUs, exactly the requested number (`gpu_isolation_violated`).
+  This applies to CPU jobs too: a CPU job must not get a GPU through the runtime.
+
+The isolated GPU job on a real GPU node pool remains BLOCKED_EXTERNAL until such a cluster
+exists. Not built here: `estimate` / `get_cost` (FTF-0806 / FTF-0807) and durable lease,
+heartbeat and reconciliation records (FTF-0802 / FTF-0808).
 """
 
 from __future__ import annotations
@@ -52,6 +72,13 @@ from typing import Literal, cast
 
 from packages.security.log_redaction import LogRedactionError, redact_text
 
+from workers.training.compute_estimation import (
+    BlockedEstimate,
+    ComputeEstimate,
+    DeviceDescriptor,
+    EstimateRequest,
+    estimate_on_device,
+)
 from workers.training.provisioning_security_policies import (
     GPU_RESOURCE,
     Endpoint,
@@ -75,6 +102,11 @@ __all__ = [
     "REFUSAL_CODES",
     "AdmissionPolicy",
     "BYOCKubernetesProvider",
+    "DevicePlugin",
+    "GPU_ISOLATION_ENV",
+    "GpuNode",
+    "GpuPool",
+    "KubernetesClusterValidation",
     "KubernetesJobBlocked",
     "KubernetesJobCancelled",
     "KubernetesJobLease",
@@ -85,7 +117,14 @@ __all__ = [
 ]
 
 PROVIDER_KIND = "byoc_kubernetes"
-OPERATIONS: tuple[str, ...] = ("provision", "get_status", "get_logs", "terminate")
+OPERATIONS: tuple[str, ...] = (
+    "validate",
+    "estimate",
+    "provision",
+    "get_status",
+    "get_logs",
+    "terminate",
+)
 JOB_STATES: tuple[str, ...] = (
     "pending",
     "running",
@@ -116,6 +155,7 @@ BLOCKED_CODES: tuple[str, ...] = (
     "termination_unverified",
     "job_template_mutated",
     "log_redaction_failed",
+    "gpu_isolation_violated",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
 PROJECT_LABEL = "sovra.io/project-id"
@@ -142,7 +182,22 @@ MAX_DETAIL_CHARS = 240
 SCRATCH_VOLUME = "scratch"
 SCRATCH_MOUNT = "/tmp"
 _PRINTABLE = re.compile(r"[\x21-\x7e]+")
-_NOT_STARTED = ("waiting to start", "ContainerCreating", "PodInitializing")
+# kubectl's exact answer for a container that has not started yet (kubelet `waiting to start`).
+_NOT_STARTED = re.compile(
+    r'Error from server \(BadRequest\): container "[^"]+" in pod "[^"]+" is waiting to start: \S'
+)
+# Environment variables through which a container runtime hands GPUs to a container regardless of
+# its resource request (NVIDIA Container Toolkit). A job pod may carry none of them.
+GPU_ISOLATION_ENV: tuple[str, ...] = ("NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES")
+# The image of NVIDIA's Kubernetes device plugin (standalone or GPU-operator managed), by path.
+_DEVICE_PLUGIN_IMAGE = re.compile(r"(^|/)nvidia/k8s-device-plugin([:@]|$)")
+_TAINT_EFFECTS_BLOCKING = ("NoSchedule", "NoExecute")
+_LABEL_KEY = re.compile(r"([a-z0-9.-]{1,253}/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
+# NVIDIA GPU Feature Discovery's per-device memory label, in MiB (total memory; no free memory).
+GPU_MEMORY_LABEL = "nvidia.com/gpu.memory"
+MIB = 1024 * 1024
+MAX_GPUS_PER_JOB = 16
 # Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
 _DECISIVE_CONDITIONS = (
     "Complete",
@@ -240,7 +295,7 @@ def _request_valid(request: object) -> bool:
         and _int_in(request.cpu_millicores, 10, 256_000)
         and _int_in(request.memory_mib, 16, 4 * 1024 * 1024)
         and _int_in(request.ephemeral_storage_mib, 1, 4 * 1024 * 1024)
-        and _int_in(request.gpu_count, 0, 16)
+        and _int_in(request.gpu_count, 0, MAX_GPUS_PER_JOB)
         and _int_in(request.active_deadline_seconds, 1, 7 * 24 * 3600)
     )
 
@@ -450,11 +505,53 @@ class KubernetesJobBlocked:
         }
 
 
+@dataclass(frozen=True)
+class KubernetesClusterValidation:
+    """The cluster is reachable and identified, the namespace is this tenant's, and the GPU pool
+    is reported as found. `gpu_pool.ready` is false (with its blocker) when no GPU job could run:
+    that is reported, never hidden, and CPU jobs are still possible."""
+
+    provider: Literal["byoc_kubernetes"]
+    status: Literal["AVAILABLE"]
+    organization_id: str
+    project_id: str
+    namespace: str
+    server_version: str
+    kube_system_uid: str
+    gpu_pool: Mapping[str, object]
+    gpu_toleration_keys: tuple[str, ...]
+    observed_at: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "status": self.status,
+            "organization_id": self.organization_id,
+            "project_id": self.project_id,
+            "namespace": self.namespace,
+            "server_version": self.server_version,
+            "kube_system_uid": self.kube_system_uid,
+            "gpu_pool": dict(self.gpu_pool),
+            "gpu_toleration_keys": list(self.gpu_toleration_keys),
+            "observed_at": self.observed_at,
+        }
+
+
 Unsuccessful = KubernetesJobRefused | KubernetesJobBlocked
+ValidateResult = KubernetesClusterValidation | Unsuccessful
 ProvisionResult = KubernetesJobLease | Unsuccessful
 StatusResult = KubernetesJobStatus | Unsuccessful
 LogsResult = KubernetesJobLogs | Unsuccessful
 TerminateResult = KubernetesJobCancelled | Unsuccessful
+
+
+def _estimate_blocked(code: str, detail: str, external: bool = False) -> BlockedEstimate:
+    return BlockedEstimate(
+        provider="byoc_kubernetes",
+        code=code,
+        detail=detail[:MAX_DETAIL_CHARS],
+        blocked_external=external,
+    )
 
 
 def _refused(operation: str, code: str, detail: str) -> KubernetesJobRefused:
@@ -515,28 +612,232 @@ class _Malformed(Exception):
     """A cluster answer whose shape is not what the Kubernetes API serves."""
 
 
-def _largest_gpu_node(nodes: Mapping[str, object] | None) -> int:
-    """The most `nvidia.com/gpu` one Ready, schedulable node advertises. A malformed node list
-    raises _Malformed; the caller turns that into BLOCKED."""
-    best = 0
-    items = (nodes or {}).get("items", [])
-    if not isinstance(items, list):
-        raise _Malformed("items is not a list")
-    for node in items:
-        status = _object(node, "status")
-        conditions = status.get("conditions") or []
-        if not isinstance(conditions, list):
-            raise _Malformed("conditions is not a list")
-        ready = False
-        for c in conditions:
-            if not isinstance(c, dict):
-                raise _Malformed("a node condition is not an object")
-            ready = ready or (c.get("type") == "Ready" and c.get("status") == "True")
-        if not ready or _object(node, "spec").get("unschedulable"):
-            continue
-        raw = _object(status, "allocatable").get(GPU_RESOURCE, "0")
-        best = max(best, int(raw) if str(raw).isdigit() else 0)
-    return best
+@dataclass(frozen=True)
+class GpuNode:
+    """One node that advertises `nvidia.com/gpu`, as the API server reports it."""
+
+    name: str
+    allocatable_gpus: int
+    product: str | None
+    memory_mib: int | None
+    ready: bool
+    schedulable: bool
+    blocking_taints: tuple[tuple[str, str, str], ...]
+    untolerated_taints: tuple[str, ...]
+
+    @property
+    def eligible(self) -> bool:
+        return self.ready and self.schedulable and not self.untolerated_taints
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "allocatable_gpus": self.allocatable_gpus,
+            "product": self.product,
+            "memory_mib": self.memory_mib,
+            "ready": self.ready,
+            "schedulable": self.schedulable,
+            "blocking_taints": [list(t) for t in self.blocking_taints],
+            "untolerated_taints": list(self.untolerated_taints),
+            "eligible": self.eligible,
+        }
+
+
+@dataclass(frozen=True)
+class DevicePlugin:
+    """One DaemonSet running NVIDIA's device plugin image."""
+
+    namespace: str
+    name: str
+    desired: int
+    ready: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "namespace": self.namespace,
+            "name": self.name,
+            "desired": self.desired,
+            "ready": self.ready,
+        }
+
+
+@dataclass(frozen=True)
+class GpuPool:
+    """The cluster's GPU node pool and device plugins, discovered from live objects."""
+
+    nodes: tuple[GpuNode, ...]
+    device_plugins: tuple[DevicePlugin, ...]
+
+    @property
+    def max_eligible_gpus(self) -> int:
+        return max([n.allocatable_gpus for n in self.nodes if n.eligible], default=0)
+
+    def fitting(self, gpu_count: int) -> tuple[GpuNode, ...]:
+        """The eligible nodes large enough to take a job of `gpu_count` GPUs."""
+        return tuple(n for n in self.nodes if n.eligible and n.allocatable_gpus >= gpu_count)
+
+    @property
+    def plugin_ready(self) -> bool:
+        return any(d.ready > 0 for d in self.device_plugins)
+
+    def blocker(self, gpu_count: int) -> str | None:
+        """Why `gpu_count` GPUs cannot be scheduled here, or None when they can."""
+        missing = []
+        if not self.plugin_ready:
+            missing.append("no ready NVIDIA device plugin DaemonSet")
+        if self.max_eligible_gpus < gpu_count:
+            missing.append(
+                f"no eligible node advertises {gpu_count} {GPU_RESOURCE}"
+                f" (largest eligible: {self.max_eligible_gpus})"
+            )
+        if not missing:
+            return None
+        return "; ".join(missing) + "; a GPU node pool with the NVIDIA device plugin is required"
+
+    def tolerations(self, gpu_count: int) -> list[dict[str, str]]:
+        """Exactly the blocking taints of the nodes that could take this job, all of them on
+        operator-approved keys (an untolerated taint already made its node ineligible)."""
+        seen = sorted({t for n in self.fitting(gpu_count) for t in n.blocking_taints})
+        out = []
+        for key, value, effect in seen:
+            tol = {"key": key, "operator": "Equal", "value": value, "effect": effect}
+            if not value:
+                tol = {"key": key, "operator": "Exists", "effect": effect}
+            out.append(tol)
+        return out
+
+    def to_dict(self, gpu_count: int = 1) -> dict[str, object]:
+        blocker = self.blocker(gpu_count)
+        return {
+            "nodes": [n.to_dict() for n in self.nodes],
+            "device_plugins": [d.to_dict() for d in self.device_plugins],
+            "max_eligible_gpus": self.max_eligible_gpus,
+            "ready": blocker is None,
+            "blocker": blocker,
+        }
+
+
+def _items(listed: object) -> list:
+    """The `items` of a list answer; a missing or non-list `items` is malformed."""
+    if not isinstance(listed, dict) or not isinstance(listed.get("items"), list):
+        raise _Malformed("the list answer has no items list")
+    return listed["items"]
+
+
+def _list_of_objects(parent: dict, key: str) -> list[dict]:
+    value = parent.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+        raise _Malformed(f"{key} is not a list of objects")
+    return value
+
+
+def _count(value: object, what: str) -> int:
+    if value is None:
+        return 0
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    raise _Malformed(f"{what} is not a count")
+
+
+def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
+    metadata = _object(node, "metadata")
+    status = _object(node, "status")
+    spec = _object(node, "spec")
+    name = metadata.get("name")
+    if not isinstance(name, str) or not name:
+        raise _Malformed("a node has no name")
+    gpus = _count(_object(status, "allocatable").get(GPU_RESOURCE), "allocatable gpu")
+    ready = any(
+        c.get("type") == "Ready" and c.get("status") == "True"
+        for c in _list_of_objects(status, "conditions")
+    )
+    taints = []
+    for t in _list_of_objects(spec, "taints"):
+        key, value, effect = t.get("key"), t.get("value", ""), t.get("effect")
+        if not isinstance(key, str) or not isinstance(value, str) or not isinstance(effect, str):
+            raise _Malformed("a taint is malformed")
+        if effect in _TAINT_EFFECTS_BLOCKING:
+            taints.append((key, value, effect))
+    if gpus == 0:
+        return None
+    labels = _object(metadata, "labels")
+    product = labels.get(GPU_PRODUCT_LABEL)
+    return GpuNode(
+        name=name,
+        allocatable_gpus=gpus,
+        product=product if isinstance(product, str) and product else None,
+        memory_mib=_memory_mib(labels.get(GPU_MEMORY_LABEL)),
+        ready=ready,
+        schedulable=spec.get("unschedulable") is not True,
+        blocking_taints=tuple(sorted(taints)),
+        untolerated_taints=tuple(sorted({k for k, _, _ in taints if k not in tolerated})),
+    )
+
+
+def _memory_mib(label: object) -> int | None:
+    """GPU Feature Discovery's memory label as a positive number of MiB; anything else (absent,
+    empty, signed, non-ASCII digits) is not a readable fact and stays unknown."""
+    if not isinstance(label, str) or re.fullmatch(r"[0-9]+", label) is None:
+        return None
+    return int(label) or None
+
+
+def _device_plugin(daemonset: object) -> DevicePlugin | None:
+    metadata = _object(daemonset, "metadata")
+    template = _object(_object(daemonset, "spec"), "template")
+    containers = _list_of_objects(_object(template, "spec"), "containers")
+    images = [c.get("image") for c in containers]
+    if not all(isinstance(i, str) for i in images):
+        raise _Malformed("a container image is not a string")
+    if not any(_DEVICE_PLUGIN_IMAGE.search(str(i).split("@")[0]) for i in images):
+        return None
+    status = _object(daemonset, "status")
+    return DevicePlugin(
+        namespace=str(metadata.get("namespace", "")),
+        name=str(metadata.get("name", "")),
+        desired=_count(status.get("desiredNumberScheduled"), "desiredNumberScheduled"),
+        ready=_count(status.get("numberReady"), "numberReady"),
+    )
+
+
+def _gpu_pool(nodes: object, daemonsets: object, tolerated: tuple[str, ...]) -> GpuPool:
+    """Raises _Malformed for any answer whose shape the Kubernetes API would not serve."""
+    found = [_gpu_node(n, tolerated) for n in _items(nodes)]
+    plugins = [_device_plugin(d) for d in _items(daemonsets)]
+    return GpuPool(
+        nodes=tuple(sorted((n for n in found if n), key=lambda n: n.name)),
+        device_plugins=tuple(
+            sorted((d for d in plugins if d), key=lambda d: (d.namespace, d.name))
+        ),
+    )
+
+
+def _isolation_violations(pod: Mapping[str, object], gpu_count: int) -> list[str]:
+    """GPU isolation on the pod the API server admitted: no container may get GPUs except the
+    main one through its explicit request, and none may carry the runtime's GPU env switches."""
+    spec = pod.get("spec")
+    if not isinstance(spec, dict):
+        return ["the admitted pod has no spec"]
+    containers = [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]
+    out = []
+    for index, c in enumerate(containers):
+        name = str(c.get("name", index))
+        for env in c.get("env") or []:
+            if env.get("name") in GPU_ISOLATION_ENV:
+                out.append(f"{name}: env {env.get('name')}")
+        if c.get("envFrom"):
+            out.append(f"{name}: envFrom")
+        resources = c.get("resources") or {}
+        expected = gpu_count if c is (spec.get("containers") or [None])[0] else 0
+        for kind in ("limits", "requests"):
+            actual = (resources.get(kind) or {}).get(GPU_RESOURCE, "0")
+            if str(actual) != str(expected):
+                out.append(f"{name}: {kind} {GPU_RESOURCE}={actual}, expected {expected}")
+    return out
 
 
 def _object(parent: object, key: str) -> dict:
@@ -601,6 +902,7 @@ class BYOCKubernetesProvider:
         admission: AdmissionPolicy | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         admit: Callable[..., object] = admit_provisioning,
+        gpu_toleration_keys: tuple[str, ...] = (GPU_RESOURCE,),
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -613,9 +915,16 @@ class BYOCKubernetesProvider:
         self._org = org
         self._project = project
         self._namespace = namespace
+        if (
+            not isinstance(gpu_toleration_keys, tuple)
+            or len(gpu_toleration_keys) > 16
+            or not all(isinstance(k, str) and _LABEL_KEY.fullmatch(k) for k in gpu_toleration_keys)
+        ):
+            raise ValueError("gpu_toleration_keys must be a tuple of up to 16 taint keys")
         self._admission = admission
         self._clock = clock
         self._admit = admit
+        self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -735,35 +1044,43 @@ class BYOCKubernetesProvider:
             )
         return self._lease_from_job(job, request, fingerprint, True, {})
 
-    def _gpu_capacity(self, gpu_count: int) -> Unsuccessful | None:
+    def _discover_gpu_pool(self, operation: str) -> GpuPool | Unsuccessful:
+        """The live GPU node pool and NVIDIA device plugins (cluster-scoped reads)."""
         try:
             nodes = self._get_json(("get", "nodes"))
+            daemonsets = self._get_json(("get", "daemonsets", "--all-namespaces"))
         except _ClusterUnreadable as exc:
-            return _blocked("provision", "cluster_unreachable", str(exc))
+            return _blocked(operation, "cluster_unreachable", str(exc))
         try:
-            best = _largest_gpu_node(nodes)
+            return _gpu_pool(nodes, daemonsets, self._tolerated)
         except _Malformed as exc:
-            return _blocked("provision", "cluster_unreachable", f"malformed node list: {exc}")
-        if best < gpu_count:
+            return _blocked(operation, "cluster_unreachable", f"malformed node list: {exc}")
+
+    def _gpu_capacity(self, gpu_count: int, operation: str) -> GpuPool | Unsuccessful:
+        pool = self._discover_gpu_pool(operation)
+        if not isinstance(pool, GpuPool):
+            return pool
+        blocker = pool.blocker(gpu_count)
+        if blocker is not None:
             return _blocked(
-                "provision",
+                operation,
                 "gpu_capacity_unavailable",
-                f"no schedulable node advertises {gpu_count} {GPU_RESOURCE} (largest: {best});"
-                " a GPU node pool with the NVIDIA device plugin is required",
+                blocker,
                 blocked_external=True,
+                evidence={"gpu_pool": pool.to_dict(gpu_count)},
             )
-        return None
+        return pool
 
     def _assigned_namespace(self, operation: str) -> str | Unsuccessful:
         """The namespace's UID when it is this tenant's (organization AND project labels), else a
         typed refusal; an unreadable or malformed namespace is BLOCKED."""
         try:
             namespace = self._get_json(("get", "namespace", self._namespace))
+            metadata = _object(namespace or {}, "metadata")
+            labels = _object(metadata, "labels")
         except _ClusterUnreadable as exc:
             return _blocked(operation, "cluster_unreachable", str(exc))
-        metadata = (namespace or {}).get("metadata") or {}
-        labels = metadata.get("labels") or {} if isinstance(metadata, dict) else None
-        if not isinstance(labels, dict):
+        except _Malformed:
             return _blocked(operation, "cluster_unreachable", "malformed namespace object")
         assigned = self._tenant_labels()
         seen = {key: labels.get(key) for key in assigned}
@@ -841,7 +1158,12 @@ class BYOCKubernetesProvider:
         return drift
 
     def _pod_manifest(
-        self, policy: AdmissionPolicy, request: KubernetesJobRequest, name: str, lease_id: str
+        self,
+        policy: AdmissionPolicy,
+        request: KubernetesJobRequest,
+        name: str,
+        lease_id: str,
+        pool: GpuPool | None,
     ) -> tuple[ProvisioningTarget, dict[str, object]]:
         # B1: admission sees the FULL label set the Job's pods carry (policy, tenant and lease
         # labels), so the probes are selected by exactly the NetworkPolicies the job pod is.
@@ -874,9 +1196,116 @@ class BYOCKubernetesProvider:
         container["volumeMounts"] = [{"name": SCRATCH_VOLUME, "mountPath": SCRATCH_MOUNT}]
         scratch = {"sizeLimit": f"{request.ephemeral_storage_mib}Mi"}
         spec["volumes"] = [{"name": SCRATCH_VOLUME, "emptyDir": scratch}]
+        if pool is not None:
+            # Only the taints of the eligible GPU nodes, on operator-approved keys.
+            tolerations = pool.tolerations(request.gpu_count)
+            if tolerations:
+                spec["tolerations"] = tolerations
         return target, pod
 
     # -- Section 18 operations -----------------------------------------------------------------
+
+    async def validate(self) -> ValidateResult:
+        """Section 18 `validate`: the cluster, the tenant's namespace and the GPU pool, live."""
+        return await asyncio.to_thread(self.validate_now)
+
+    def validate_now(self) -> ValidateResult:
+        version = self._kubectl(("version", "-o", "json"), timeout=KUBECTL_TIMEOUT_SECONDS)
+        try:
+            server = json.loads(version.stdout).get("serverVersion", {}).get("gitVersion")
+        except (ValueError, AttributeError):
+            server = None
+        if version.returncode != 0 or not isinstance(server, str) or not server:
+            return _blocked("validate", "cluster_unreachable", _first_line(version))
+        try:
+            kube_system = self._get_json(("get", "namespace", "kube-system"))
+            uid = _object(kube_system or {}, "metadata").get("uid")
+        except _ClusterUnreadable as exc:
+            return _blocked("validate", "cluster_unreachable", str(exc))
+        except _Malformed:
+            uid = None
+        if not isinstance(uid, str) or not uid:
+            return _blocked("validate", "cluster_unreachable", "kube-system has no uid")
+        checked = self._assigned_namespace("validate")
+        if not isinstance(checked, str):
+            return checked
+        pool = self._discover_gpu_pool("validate")
+        if not isinstance(pool, GpuPool):
+            return pool
+        return KubernetesClusterValidation(
+            provider="byoc_kubernetes",
+            status="AVAILABLE",
+            organization_id=self._org,
+            project_id=self._project,
+            namespace=self._namespace,
+            server_version=server,
+            kube_system_uid=uid,
+            gpu_pool=pool.to_dict(1),
+            gpu_toleration_keys=self._tolerated,
+            observed_at=self._now(),
+        )
+
+    async def estimate(
+        self, gpu_count: int, request: EstimateRequest
+    ) -> ComputeEstimate | BlockedEstimate:
+        """Section 18 `estimate` (FTF-0806's estimator on this cluster's live GPU node pool)."""
+        return await asyncio.to_thread(self.estimate_now, gpu_count, request)
+
+    def estimate_now(
+        self, gpu_count: int, request: EstimateRequest
+    ) -> ComputeEstimate | BlockedEstimate:
+        """Estimate a job of `gpu_count` GPUs on the nodes that could take it. Every device fact
+        comes from live node objects (GPU Feature Discovery's product and memory labels); what no
+        node reports stays unknown. A pool that cannot take the job is `gpu_capacity_unavailable`
+        (`blocked_external`), exactly as `provision` would find it; nodes that differ in product or
+        memory are `gpu_pool_heterogeneous` (the estimate would depend on where the job lands)."""
+        if not _int_in(gpu_count, 0, MAX_GPUS_PER_JOB):
+            return _estimate_blocked("invalid_estimate_request", "the GPU count is malformed")
+        checked = self._assigned_namespace("estimate")
+        if not isinstance(checked, str):
+            return _estimate_blocked(checked.code, checked.detail)
+        if gpu_count == 0:
+            return _estimate_blocked(
+                "cpu_estimate_unsupported", "a CPU-only job has no per-GPU-hour estimate"
+            )
+        pool = self._gpu_capacity(gpu_count, "estimate")
+        if not isinstance(pool, GpuPool):
+            external = isinstance(pool, KubernetesJobBlocked) and pool.blocked_external
+            return _estimate_blocked(pool.code, pool.detail, external)
+        nodes = pool.fitting(gpu_count)
+        kinds = sorted({(n.product or "", n.memory_mib or 0) for n in nodes})
+        if len(kinds) != 1:
+            return _estimate_blocked(
+                "gpu_pool_heterogeneous",
+                "the nodes that could take the job differ: "
+                + ", ".join(f"{p or 'unknown'}/{m or 'unknown'} MiB" for p, m in kinds),
+            )
+        node = nodes[0]
+        memory = None if node.memory_mib is None else node.memory_mib * MIB
+        source = f"kubernetes node labels {GPU_PRODUCT_LABEL}, {GPU_MEMORY_LABEL}"
+        device = DeviceDescriptor(
+            provider="byoc_kubernetes",
+            name=node.product,
+            memory_total_bytes=memory,
+            memory_free_bytes=None,
+            count=gpu_count,
+            source=source,
+            block={
+                "nodes": [n.name for n in nodes],
+                "product": node.product,
+                "memory_per_device_bytes": memory,
+                "count": gpu_count,
+                "source": source,
+            },
+            facts={
+                "namespace": self._namespace,
+                "namespace_uid": checked,
+                "gpu_count": gpu_count,
+                "nodes": [n.to_dict() for n in nodes],
+                "device_plugins": [d.to_dict() for d in pool.device_plugins],
+            },
+        )
+        return estimate_on_device(device, request)
 
     async def provision(self, request: KubernetesJobRequest) -> ProvisionResult:
         """Section 18 `provision`: admit the namespace, then submit one Job, or a typed result."""
@@ -900,13 +1329,15 @@ class BYOCKubernetesProvider:
             return _blocked(
                 "provision", "admission_not_configured", "no admission policy is configured"
             )
+        pool = None
         if request.gpu_count:
-            refused = self._gpu_capacity(request.gpu_count)
-            if refused is not None:
-                return refused
+            found = self._gpu_capacity(request.gpu_count, "provision")
+            if not isinstance(found, GpuPool):
+                return found
+            pool = found
         lease_id = str(uuid.uuid4())
         try:
-            target, pod = self._pod_manifest(self._admission, request, name, lease_id)
+            target, pod = self._pod_manifest(self._admission, request, name, lease_id, pool)
         except ValueError as exc:
             return _refused("provision", "invalid_request", str(exc))
         try:
@@ -925,6 +1356,13 @@ class BYOCKubernetesProvider:
             )
         if not isinstance(admitted, ProvisioningAdmitted):
             return _blocked("provision", "admission_blocked", "admission returned no result")
+        violations = _isolation_violations(admitted.job_manifest, request.gpu_count)
+        if violations:
+            return _blocked(
+                "provision",
+                "gpu_isolation_violated",
+                "the admitted pod breaks GPU isolation: " + "; ".join(violations),
+            )
         evidence = dict(admitted.evidence)
         admitted_digest = str(evidence.get("job_pod_admitted_digest", ""))
         job = {
@@ -1081,7 +1519,7 @@ class BYOCKubernetesProvider:
             timeout=KUBECTL_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
-            if any(marker in result.stderr for marker in _NOT_STARTED):
+            if any(_NOT_STARTED.match(line) for line in result.stderr.splitlines()):
                 return _refused("get_logs", "logs_not_available", "the job's pod has not started")
             if _api_error(result, "NotFound"):
                 return _refused("get_logs", "logs_not_available", "the job's pod is gone")
