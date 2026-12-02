@@ -452,6 +452,18 @@ def test_d_owner_client() -> None:
             {},
             "argilla_not_configured",
         ),
+        (
+            "an endpoint the dial policy refuses (plain http)",
+            ("internal_service", "http://argilla.internal:6900", ref),
+            {},
+            "argilla_not_configured",
+        ),
+        (
+            "an endpoint the dial policy refuses (userinfo)",
+            ("internal_service", "https://u:p@argilla.internal:6900", ref),
+            {},
+            "argilla_not_configured",
+        ),
         ("no OpenBao", ok_row, {"openbao": None}, "argilla_not_configured"),
         (
             "a missing secret",
@@ -466,7 +478,9 @@ def test_d_owner_client() -> None:
             "argilla_credential_unavailable",
         ),
     ):
-        api, err, _seen, _s = _resolve(row, **kwargs)
+        api, err, seen_now, _s = _resolve(row, **kwargs)
+        if "policy refuses" in label:
+            check("D", f"{label}: refused before any secret is read", "ref" not in seen_now)
         check(
             "D",
             f"{label} -> {code} ({err and err.code})",
@@ -705,6 +719,10 @@ CREATE TABLE review_exports (
   UNIQUE (organization_id, queue_id, idempotency_key));
 CREATE UNIQUE INDEX uq_review_exports_completed_read ON review_exports
   (organization_id, queue_id, target_purpose, read_sha256) WHERE status = 'completed';
+CREATE TABLE audit_events (
+  organization_id UUID NOT NULL, actor_id VARCHAR(200) NOT NULL, action VARCHAR(64) NOT NULL,
+  resource_type VARCHAR(64) NOT NULL, resource_id VARCHAR(64) NOT NULL,
+  request_id VARCHAR(128) NOT NULL);
 """
 sqlite3.register_converter("TSTZ", lambda b: datetime.fromisoformat(b.decode()))
 ROLES = {
@@ -762,10 +780,15 @@ class Routes:
         def get_dataset(session: Any, context: Any, **kw: Any) -> Any:
             if harness.dataset_missing:
                 raise DatasetNotFoundError("missing")
+            own = env.sql(
+                "SELECT dataset_id FROM review_queues WHERE project_id = :p AND dataset_id = :d",
+                p=kw["project_id"],
+                d=kw["dataset_id"],
+            )
             check(
                 "H",
-                "the route reads the queue's own dataset, held-out included",
-                kw["dataset_id"] == env.dataset_id and kw["include_held_out"] is True,
+                "the route reads the queue's own dataset in the queue's project, held-out included",
+                bool(own) and kw["include_held_out"] is True,
             )
             return SimpleNamespace(purpose=env.purpose)
 
@@ -786,6 +809,28 @@ class Routes:
         routes.get_dataset = get_dataset
         routes.resolve_approved_mapping = resolve_mapping
         routes.resolve_owner_api = resolve_owner
+
+        def audit(session: Any, **kw: Any) -> None:
+            # The store's audit writer: recorded for assertions AND written to the table the
+            # route reads back to tell its own completion from a concurrent one.
+            env.x_audits.append(kw)
+            session.execute(
+                text_(
+                    "INSERT INTO audit_events (organization_id, actor_id, action, resource_type, "
+                    "resource_id, request_id) VALUES (:o, :a, :ac, :t, :r, :q)"
+                ),
+                {
+                    "o": kw["organization_id"],
+                    "a": kw["actor_id"],
+                    "ac": kw["action"],
+                    "t": kw["resource_type"],
+                    "r": kw["resource_id"],
+                    "q": kw["request_id"],
+                },
+            )
+
+        self.saved_audit = xstore.write_audit_event
+        xstore.write_audit_event = audit
 
         def resolver(request: Any) -> AuthenticatedPrincipal | None:
             token = request.cookies.get("sovra_session")
@@ -810,6 +855,7 @@ class Routes:
     def close(self) -> None:
         for name, value in self.saved.items():
             setattr(routes, name, value)
+        xstore.write_audit_event = self.saved_audit
 
     def url(self, queue: Any, export: Any = None, *, project: Any = None) -> str:
         base = BASE.format(
@@ -1037,6 +1083,37 @@ def test_h_create_replay_and_identity() -> None:
             q=other_queue,
             m="0" * 64,
         )
+        # (a) An Idempotency-Key is per queue: the first queue's key on a real second queue of
+        # the same project, and on a queue of another project, never replays the first export.
+        other_project = uuid.uuid4()
+        foreign_queue = uuid.uuid4()
+        env.sql(
+            "INSERT INTO review_queues (id, organization_id, project_id, dataset_id, dataset_name, "
+            "dataset_purpose, dataset_version, dataset_sha256, scope_id, argilla_dataset_id, "
+            "argilla_dataset_name, quality_report_id, quality_report_sha256, "
+            "excluded_positions_sha256, queue_snapshot_sha256, record_count, schema_version, status, "
+            "created_by) VALUES (:i, :o, :p, :d, 'other', 'training', 1, :h, :s, NULL, 'other', :q, "
+            ":h, :h, :h, 1, 'v1', 'ready', 'seed')",
+            i=foreign_queue,
+            o=env.org,
+            p=other_project,
+            d=uuid.uuid4(),
+            h="0" * 64,
+            s=queue.scope_id,
+            q=uuid.uuid4(),
+        )
+        for label, target, project in (
+            ("a second queue of the same project", other_queue, None),
+            ("a queue of another project", foreign_queue, other_project),
+        ):
+            got = r.post(target, "p4-key-first", project=project)
+            check(
+                "H",
+                f"the first queue's key on {label} never replays its export ({got.status_code} {got.text[:80]})",
+                got.status_code != 200
+                and body["id"] not in got.text
+                and got.json().get("replayed") is not True,
+            )
         listed_other = r.get(other_queue).json()
         check(
             "H",
@@ -1572,6 +1649,41 @@ def test_i_exact_matching() -> None:
     check("I", "limit=200 is accepted (not 400)", client.get(url + "?limit=200").status_code != 400)
 
 
+def test_i_same_key_race() -> None:
+    """Two requests with the same key: the loser read no row (the winner had not claimed yet),
+    then the store found the export already completed. It must not also answer 201."""
+    with harness(records=2) as (env, r):
+        bob = env.reviewer("bob")
+        queue = P3T.reviewed(env, {0: [(bob, "accept")]})
+        won = r.post(queue.id, "p4-key-race")
+        check("I", "the winner answers 201", won.status_code == 201)
+        real = routes._read_by_key
+        calls = {"n": 0}
+
+        def stale(*a: Any, **k: Any) -> Any:
+            calls["n"] += 1
+            return None if calls["n"] == 1 else real(*a, **k)
+
+        routes._read_by_key = stale
+        try:
+            lost = r.post(queue.id, "p4-key-race", who="org-admin")
+        finally:
+            routes._read_by_key = real
+        check(
+            "I",
+            f"the loser answers 200 replayed:true with the same export ({lost.status_code} {lost.text[:80]})",
+            lost.status_code == 200
+            and lost.json()["replayed"] is True
+            and lost.json()["id"] == won.json()["id"],
+        )
+        check(
+            "I",
+            "the completion audit names only the winner's request",
+            [a["actor_id"] for a in env.x_audits if a["action"] == "review_export.completed"]
+            == ["admin"],
+        )
+
+
 def test_i_route_edges() -> None:
     with harness(records=2) as (env, r):
         bob = env.reviewer("bob")
@@ -1689,6 +1801,7 @@ def main() -> None:
         test_h_law17_and_refusals,
         test_i_create_app_and_defaults,
         test_i_exact_matching,
+        test_i_same_key_race,
         test_i_route_edges,
     ):
         try:

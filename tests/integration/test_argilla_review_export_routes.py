@@ -30,6 +30,9 @@ loopback Argilla container (production default: https-only).
       earlier export and is not counted by a later one
   Y7  V1 on the real server: a non-member's accept is not counted at export time; a foreign record
       added to the Argilla dataset fails the export (export_source_drift), no dataset written
+  Y9  A6: the REAL create_app() on the real database: list / get for a real session, 401 for a
+      forged one, and its production https-only dial policy refusing the plain-http binding
+      before any claim
   Y8  Law 17: Argilla really stopped -> 503 argilla_unavailable with the pending row; resumed with
       the same key after restart -> 201; a missing binding / storage / mapping is 503 / 409 with
       nothing written
@@ -42,6 +45,7 @@ Run: python3 tests/integration/test_argilla_review_export_routes.py
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import http.client
 import json
@@ -453,6 +457,7 @@ def section_routes(live: Live) -> dict[str, Any]:
     world.respond(queue, 2, data, alice, "accept")
     world.respond(queue, 3, data, bob, "reject")
     second_data = world.dataset("p4-src-2", "training", P2.rows_n(2, "p4b"))
+    live.approve_mapping(second_data)
     second_queue = world.create(second_data)
     other_world = env.world("p4-other-project")
     foreign_world = env.world("p4-foreign", org=2)
@@ -508,9 +513,19 @@ def section_routes(live: Live) -> dict[str, Any]:
         spoof_headers = {
             "X-Forwarded-User": "p4-admin2",
             "X-Sovra-Subject": "p4-admin2",
+            "X-Actor-Id": "p4-admin2",
+            "X-Created-By": "p4-admin2",
+            "X-Remote-User": "p4-admin2",
             "X-Organization-Id": str(env.org2),
         }
-        r = c.call("POST", coll, "admin", body(), key="p4-k-first", headers=spoof_headers)
+        r = c.call(
+            "POST",
+            coll + "?actor_id=p4-admin2&created_by=p4-admin2&subject=p4-admin2",
+            "admin",
+            body(),
+            key="p4-k-first",
+            headers=spoof_headers,
+        )
         first = r.json or {}
         check(
             f"Y3: create -> 201 completed ({r.status} {r.raw[:300]!r})",
@@ -633,6 +648,37 @@ def section_routes(live: Live) -> dict[str, Any]:
             and r.json["export"].get("failure_code") == "duplicate_export",
         )
         check("Y5: the duplicate created no dataset", world.counts()[2] == before[2])
+        r = c.call("POST", coll, "admin", body(), key="p4-k-dup")
+        check(
+            f"Y5: replaying the failed key returns the stored failure, marked replayed ({r.status} {r.detail})",
+            (r.status, r.detail) == (409, "duplicate_export")
+            and r.json.get("replayed") is True
+            and r.json["export"]["status"] == "failed",
+        )
+        r = c.call("POST", coll, "admin", body(), key="k" * 129)
+        check(
+            f"Y5: a 129-character Idempotency-Key is 400 ({r.status} {r.detail})",
+            (r.status, r.detail) == (400, "invalid_idempotency_key"),
+        )
+        r = c.call("POST", coll, "admin", body(), key="k" * 128)
+        check(
+            f"Y5: a 128-character Idempotency-Key is accepted as a key ({r.status} {r.detail})",
+            r.status != 400,
+        )
+        counts = world.counts()
+        r = c.call("POST", path(org, project, second_queue.id), "admin", body(), key="p4-k-first")
+        check(
+            f"Y5: the first queue's key on a real second queue of the project never replays its export ({r.status} {r.detail})",
+            r.status != 200
+            and first["id"] not in r.raw.decode()
+            and (r.json or {}).get("replayed") is not True,
+        )
+        own = (r.json or {}).get("export") or {}
+        check(
+            f"Y5: ... it is that queue's own attempt (its own failed row, nothing approved) ({r.detail} {own.get('queue_id')})",
+            (r.detail, own.get("queue_id")) == ("no_approved_records", str(second_queue.id))
+            and world.counts()[2] == counts[2],
+        )
 
         # -- Y6 V3 and the revocation ruling -------------------------------------------------
         frozen = c.call("GET", path(org, project, queue.id, first["id"]), "admin").json
@@ -680,6 +726,23 @@ def section_routes(live: Live) -> dict[str, Any]:
         check(
             "Ruling: ... and that export now reports the change (her approvals no longer count)",
             kept.get("source_changed_since_export") is True,
+        )
+        # An interrupted revoke: identity revoked, membership row still active. The identity
+        # status alone must keep her approvals out of the flag (and out of a later export).
+        env.execute(
+            "UPDATE argilla_workspace_members SET status = 'active' WHERE identity_id = :i AND scope_id = :s",
+            i=alice.identity.id,
+            s=world.scope.id,
+        )
+        interrupted = c.call("GET", path(org, project, queue.id, first["id"]), "admin").json
+        check(
+            f"Y6/V3: a revoked identity with an active membership is still not eligible ({interrupted.get('source_change_reasons')})",
+            interrupted.get("source_changed_since_export") is True,
+        )
+        env.execute(
+            "UPDATE argilla_workspace_members SET status = 'revoked' WHERE identity_id = :i AND scope_id = :s",
+            i=alice.identity.id,
+            s=world.scope.id,
         )
         r = c.call(
             "POST",
@@ -820,7 +883,7 @@ def section_v1(live: Live) -> None:
 
 
 def section_law17(live: Live) -> None:
-    world = live.world
+    world, env = live.world, live.env
     org, project = world.org, world.project
     data = world.dataset("p4-outage", "training", P2.rows_n(3, "out"))
     live.approve_mapping(data)
@@ -882,12 +945,61 @@ def section_law17(live: Live) -> None:
             )
         finally:
             world.server.start()
+        # A refusal before the claim, on a key that holds an earlier pending row: the row is not
+        # this request's outcome and is never attached to the error.
+        r = c.call("POST", coll, "admin", body(name="outage-renamed"), key="p4-k-outage")
+        check(
+            f"Y8: a pre-claim refusal on a key with a pending row shows no row ({r.status} {r.raw[:120]!r})",
+            (r.status, r.detail) == (409, "idempotency_key_reused")
+            and "export" not in (r.json or {}),
+        )
         r = c.call("POST", coll, "admin", body(name="outage"), key="p4-k-outage")
         check(
             f"Y8/Law 17: the same key resumes the same export after the restart -> 201 ({r.status} {r.detail})",
             r.status == 201
             and r.json.get("id") == pending_id
             and r.json.get("status") == "completed",
+        )
+
+        # Six concurrent requests with one new key over a new read: one completion, the rest
+        # replays or a typed conflict -- never two 201s.
+        world.respond(queue, 1, data, erin, "accept")
+        before = world.counts()
+
+        def same_key(_: int) -> Resp:
+            return c.call("POST", coll, "admin", body(name="race"), key="p4-k-race")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(same_key, range(6)))
+        fresh = [x for x in results if x.status == 201]
+        others = [
+            (x.status, x.detail, (x.json or {}).get("replayed")) for x in results if x.status != 201
+        ]
+        check(
+            f"Y8: same key x6 -> exactly one 201 replayed:false ({[x.status for x in results]} {others})",
+            len(fresh) == 1
+            and fresh[0].json.get("replayed") is False
+            and all(o in ((200, None, True), (409, "export_in_progress", None)) for o in others),
+        )
+        check(
+            "Y8: ... one export and one dataset",
+            world.counts()[0] == before[0] + 1 and world.counts()[2] == before[2] + 1,
+        )
+
+    # A4: the production dial policy (https-only) against this binding's plain-http endpoint is a
+    # pre-claim 503: nothing written, the key not spent.
+    with running_app(live.app(argilla_policy_factory=routes._default_policy)) as address:
+        c = Client(address)
+        c.login("admin", live.subjects["admin"])
+        before = world.counts()
+        r = c.call(
+            "POST", path(org, project, queue.id), "admin", body(name="https-only"), key="p4-k-https"
+        )
+        check(
+            f"Y8/A4: an endpoint the dial policy refuses -> 503 argilla_not_configured before any claim ({r.status} {r.detail})",
+            (r.status, r.detail) == (503, "argilla_not_configured")
+            and world.counts() == before
+            and not env.rows("SELECT 1 FROM review_exports WHERE idempotency_key = 'p4-k-https'"),
         )
 
     with running_app(live.app(storage_factory=lambda: None)) as address:
@@ -899,6 +1011,84 @@ def section_law17(live: Live) -> None:
         check(
             f"Y8: no object storage -> 503 storage_not_configured ({r.status} {r.detail})",
             (r.status, r.detail) == (503, "storage_not_configured"),
+        )
+
+
+def section_create_app(live: Live, migration_url: str, app_password: str) -> None:
+    """A6: the REAL `create_app()` (its own engine on the app role, its own session resolver
+    keyed by SOVRA_SESSION_SIGNING_KEY_VALUE, its own DB membership lookup, OpenBao and storage
+    from the environment, the production https-only Argilla dial policy) on the real database."""
+    import test_ftf_0103a as t0103a
+
+    world, env = live.world, live.env
+    org, project = world.org, world.project
+    queue_id, export_id = env.rows(
+        "SELECT queue_id, id FROM review_exports WHERE organization_id = :o AND project_id = :p "
+        "AND status = 'completed' ORDER BY created_at LIMIT 1",
+        o=org,
+        p=project,
+    )[0]
+    st = world.settings
+    overrides = {
+        **t0103a._full_app_env(),
+        "SOVRA_DATABASE_URL": T._app_role_url(migration_url, app_password),
+        "SOVRA_SESSION_SIGNING_KEY_VALUE": SIGNING_KEY.decode(),
+        "SOVRA_UPLOAD_S3_ENDPOINT": f"{st.endpoint.scheme}://{st.endpoint.host}:{st.endpoint.port}",
+        "SOVRA_UPLOAD_S3_BUCKET": st.bucket,
+        "SOVRA_UPLOAD_S3_ACCESS_KEY": st.credentials.access_key,
+        "SOVRA_UPLOAD_S3_SECRET_KEY": st.credentials.secret_key,
+    }
+    if live.openbao is not None:
+        overrides["SOVRA_OPENBAO_ADDR"] = live.openbao.address
+        overrides["SOVRA_OPENBAO_TOKEN"] = live.openbao.token
+    saved = {k: os.environ.get(k) for k in overrides}
+    # Kept for the whole leg: the app reads storage and OpenBao settings per request.
+    os.environ.update(overrides)
+    try:
+        _real_app_checks(live, org, project, queue_id, export_id)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _real_app_checks(live: Live, org: Any, project: Any, queue_id: Any, export_id: Any) -> None:
+    import app.main as main_module
+
+    world = live.world
+    app = main_module.create_app()
+    with running_app(app) as address:
+        c = Client(address)
+        c.login("ml", live.subjects["ml"])
+        c.login("admin", live.subjects["admin"])
+        c.login("forged", live.subjects["admin"], key=b"not-the-application-signing-key")
+        listed = c.call("GET", path(org, project, queue_id), "ml")
+        check(
+            f"Y9/A6: the real create_app() lists the queue's exports for a real session ({listed.status})",
+            listed.status == 200 and str(export_id) in [i["id"] for i in listed.json["items"]],
+        )
+        one = c.call("GET", path(org, project, queue_id, export_id), "ml")
+        check(
+            "Y9/A6: ... and reads one with its read-time flag",
+            one.status == 200 and one.json["source_changed_since_export"] in (True, False),
+        )
+        check(
+            "Y9/A6: a forged session is 401 on the real app",
+            c.call("GET", path(org, project, queue_id), "forged").status == 401,
+        )
+        before = world.counts()
+        r = c.call(
+            "POST",
+            path(org, project, queue_id),
+            "admin",
+            body(name="real-app"),
+            key="p4-k-real-app",
+        )
+        check(
+            f"Y9/A6: the real app's https-only default refuses the plain-http binding before any claim ({r.status} {r.detail})",
+            (r.status, r.detail) == (503, "argilla_not_configured") and world.counts() == before,
         )
 
 
@@ -965,6 +1155,7 @@ def main() -> None:
         section_migration(live, migration_url)
         section_v1(live)
         section_law17(live)
+        section_create_app(live, migration_url, app_password)
     finally:
         identity_store.store_secret_ref, store.resolve_secret_ref, routes.resolve_secret_ref = saved
         if bao_process is not None:
