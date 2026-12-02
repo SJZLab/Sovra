@@ -364,7 +364,8 @@ def _open(request: urllib.request.Request, timeout: float) -> tuple[int, Mapping
                 ) as response:
                     return response.status, dict(response.headers), response.read()
             except urllib.error.HTTPError as exc:
-                return exc.code, dict(exc.headers or {}), exc.read()
+                # The boundary always builds the error from the exchange's own headers.
+                return exc.code, dict(exc.headers), exc.read()
             except BOUNDARY_REFUSALS:
                 raise SecretBackendRefusedError(
                     "secret backend is not permitted by the private boundary"

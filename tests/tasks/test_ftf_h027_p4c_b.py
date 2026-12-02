@@ -1522,9 +1522,9 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the boundary gate skipped for secrets",
-        r'    if \(\n        "packages\.security\.privacy_boundary" not in sys\.modules\n'
-        r"        and _BOUNDARY_ENV_VAR not in os\.environ\n    \):\n        return urllib",
-        "    if True:\n        return urllib",
+        r'    if "packages\.security\.privacy_boundary" in sys\.modules'
+        r" or _BOUNDARY_ENV_VAR in os\.environ:\n        from packages",
+        "    if False:\n        from packages",
     ),
     (
         "secrets",
@@ -1535,8 +1535,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the refusal leaking into the retry loop",
-        r"    except BOUNDARY_REFUSALS:\n        raise SecretBackendRefusedError",
-        "    except ():\n        raise SecretBackendRefusedError",
+        r"            except BOUNDARY_REFUSALS:\n                raise SecretBackendRefusedError",
+        "            except ():\n                raise SecretBackendRefusedError",
     ),
     (
         "secrets",
@@ -1653,8 +1653,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the secret gate ignoring SOVRA_PRIVATE_BOUNDARY",
-        r" and _BOUNDARY_ENV_VAR not in os\.environ",
-        "",
+        r" or _BOUNDARY_ENV_VAR in os\.environ:",
+        ":",
     ),
     (
         "argilla",

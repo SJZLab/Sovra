@@ -488,13 +488,63 @@ def test_secret_backend_guard() -> None:
     check(
         cid,
         f"the no-boundary policy is the stated one ({policy})",
-        policy.allowed_schemes == frozenset({"http", "https"})
+        policy.name == "secret-backend"
+        and policy.allowed_schemes == frozenset({"http", "https"})
         and policy.allow_redirects is False
         and policy.max_redirects == 0
         and 8200 in (policy.allowed_ports or ())
         and {str(n) for n in policy.explicit_private_allowlist}
         == {"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"},
     )
+
+
+def test_health_range_and_helper() -> None:
+    cid = "FTF-H027-P4C-B2-UNMAPPED"
+    from packages.security import boundary_refusal
+    from packages.security.outbound_guard import GuardedResponse, guarded_fetch
+
+    def answering(status: int) -> Callable[..., GuardedResponse]:
+        return lambda *_a, **_k: GuardedResponse(
+            status=status, headers={}, body=b"", final_url=ENDPOINT
+        )
+
+    for status, expected in ((299, "healthy"), (300, "unhealthy")):
+        out = crud.compute_health(
+            deployment_mode="internal_service",
+            approved_endpoint=ENDPOINT,
+            policy=POLICY,
+            fetch=answering(status),
+            component_key="mlflow",
+        )
+        check(
+            "FTF-H027-P4C-B2-REGISTRY",
+            f"HTTP {status} is {expected}: only a 2xx answer is healthy ({out})",
+            out == (expected, f"http_{status}"),
+        )
+    with _ProcessBoundary(None):
+        plain = boundary_refusal.unless_boundary_enforced(crud.ComponentBindingNotPermittedError)
+    check(
+        cid,
+        "the refusing helper hands back the FTF-H006 guard when no boundary is configured",
+        plain is guarded_fetch,
+    )
+    for label, boundary in (("enforced", _boundary()), ("configured but not loadable", "broken")):
+        with _ProcessBoundary(boundary):
+            events_before = len(pb.refusal_events())
+            out = _outcome(
+                partial(
+                    boundary_refusal.unless_boundary_enforced,
+                    crud.ComponentBindingNotPermittedError,
+                )
+            )
+            events = pb.refusal_events()[events_before:]
+        check(
+            cid,
+            f"the refusing helper, boundary {label}: raises the caller's refusal, recorded, and "
+            f"hands back no transport ({out!r}, {events})",
+            _refused(out)
+            and events == (("unknown", "component_not_permitted_by_private_boundary"),),
+        )
 
 
 def test_route() -> None:
@@ -506,8 +556,10 @@ def test_route() -> None:
 
     admin = AuthenticatedPrincipal(issuer="https://issuer.example", subject="admin-1")
 
+    raised: dict[str, Exception] = {"value": crud.ComponentBindingNotPermittedError()}
+
     def refuse(*_a: object, **_k: object) -> Any:
-        raise crud.ComponentBindingNotPermittedError()
+        raise raised["value"]
 
     @contextlib.contextmanager
     def no_session(*_a: object, **_k: object) -> Any:
@@ -528,12 +580,18 @@ def test_route() -> None:
                 role_lookup=lambda _i, _s, _o: Role.ORGANIZATION_ADMIN,
             )
         )
-        response = TestClient(app).post(
-            f"/api/v1/organizations/{uuid.uuid4()}/component-bindings/{uuid.uuid4()}/validate"
-        )
+        path = f"/api/v1/organizations/{uuid.uuid4()}/component-bindings/{uuid.uuid4()}/validate"
+        response = TestClient(app).post(path)
+        raised["value"] = crud.ComponentBindingNotFoundError("missing")
+        missing = TestClient(app).post(path)
     finally:
         for name, value in saved.items():
             setattr(routes, name, value)
+    check(
+        cid,
+        f"the validate route still answers a missing binding with 404 ({missing.status_code})",
+        missing.status_code == 404 and missing.json().get("detail") == "not_found",
+    )
     check(
         cid,
         f"the validate route answers a refusal with 403 and its code ({response.status_code}, "
@@ -688,6 +746,7 @@ def main() -> int:
     test_state()
     test_vllm_route()
     test_route()
+    test_health_range_and_helper()
     test_secret_backend_guard()
     if (
         os.environ.get("FTFH027P4CB2_SUITE_FAULT") != "1"
