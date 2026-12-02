@@ -477,11 +477,37 @@ def part_b() -> None:
     check(
         "B-CUT", "a body cut mid-read is a transient source_truncated", got == "source_truncated~"
     )
+    import http.client as _hc
+
+    for read_error in (_hc.IncompleteRead(b"x"), _hc.HTTPException("bad chunk")):
+
+        class BadRead(h1.FakeStream):
+            def read_chunk(self, size: int, error: BaseException = read_error) -> bytes:
+                raise error
+
+        h1.s3.guarded_stream_fetch = lambda url, policy, **kw: BadRead(
+            200, {"X-Snapshot-Id": "snap-1"}, b""
+        )
+        try:
+            got = code_of(
+                lambda: rest.snapshot_rest_source(grant(), transport(), sleep=lambda s: None)
+            )
+        finally:
+            h1.s3.guarded_stream_fetch = saved_stream
+        check(
+            "B-CUT",
+            f"{type(read_error).__name__} while reading the body is a transient source_truncated (got {got})",
+            got == "source_truncated~",
+        )
     body = json.dumps({"items": [record(1)], "next": None}).encode()
     for label, length, want in (
         ("a body shorter than its Content-Length", str(len(body) + 10), "source_truncated~"),
         ("a body longer than its Content-Length", str(len(body) - 1), "source_truncated~"),
         ("a malformed Content-Length", "12a", "source_truncated~"),
+        ("a superscript-digit Content-Length", "\u00b2", "source_truncated~"),
+        ("a 5000-digit Content-Length", "9" * 5000, "source_truncated~"),
+        ("a 21-digit Content-Length", "1" * 21, "source_truncated~"),
+        ("a signed Content-Length", "+" + str(len(body)), "source_truncated~"),
         ("a body of exactly its Content-Length", str(len(body)), None),
     ):
         h1.s3.guarded_stream_fetch = lambda url, policy, length=length, **kw: h1.FakeStream(

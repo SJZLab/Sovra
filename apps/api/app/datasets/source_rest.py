@@ -119,6 +119,9 @@ _RESERVED_HEADERS = frozenset(
     }
 )
 _SHA = re.compile(r"[0-9a-f]{64}")
+# A Content-Length the check can compare: ASCII digits only (`str.isdigit` also accepts "²"),
+# and short enough that `int()` never refuses it.
+_LENGTH = re.compile(r"[0-9]{1,20}")
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 Sleep = Callable[[float], None]
@@ -370,7 +373,9 @@ def _fetch_page(
             # A connection dropped mid-body can end the stream quietly: the declared length is the
             # check that the page arrived whole (a cut body is an outage, not a contract change).
             declared = stream.header("content-length")
-            if declared is not None and (not declared.isdigit() or int(declared) != len(body)):
+            if declared is not None and (
+                _LENGTH.fullmatch(declared) is None or int(declared) != len(body)
+            ):
                 raise SourceIngestionError("source_truncated", transient=True)
         finally:
             stream.close()
