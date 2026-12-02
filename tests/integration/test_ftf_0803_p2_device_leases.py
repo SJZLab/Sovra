@@ -8,14 +8,23 @@ Migration 0044 runs (upgrade head, downgrade -1, upgrade head). Everything below
 restricted `sovra_app` role unless it says "as the owner":
 
 - catalog: `compute_device_leases` has row-level security ENABLED and FORCED, one `tenant_isolation`
-  policy, SELECT + INSERT and a COLUMN-level UPDATE on `state` / `released_at` only (no DELETE, no
-  TRUNCATE, no UPDATE of any identity column), usage of the epoch sequence;
+  policy, SELECT, a COLUMN-level INSERT on every column but `fencing_epoch` (0058: an INSERT naming
+  an epoch is a permission error) and a COLUMN-level UPDATE on `state` / `released_at` only (no
+  DELETE, no TRUNCATE, no UPDATE of any identity column), usage of the epoch sequence;
 - end to end through the REAL provider -> `SqlLeaseStore` -> database: `provision` leases the
   qualified device; the same holder replays it; a different request from the same holder is
   `holder_conflict`; ANOTHER organization asking for the same single device is `device_busy` (the
   unique index is enforced across tenants while row-level security hides the row), cannot read it
-  (`lease_not_found`) and cannot terminate it; `terminate` releases once and replays; the next
-  lease on the freed device carries a strictly larger fencing epoch;
+  (`lease_not_found`) and cannot terminate it; `terminate` (FTF-0802-F1) refuses another holder
+  (`lease_holder_mismatch`) or epoch (`stale_epoch`), is BLOCKED -- the row stays active, no release
+  audit -- with no trainer store, a fresh lease with no recorded trainer (`lease_not_expired`, the
+  database clock), an unreadable trainer store, a trainer not verified gone or on another host, a
+  device this host does not list, an unreadable nvidia-smi, or a device still in use; it releases
+  once, only after the trainer recorded in the REAL 0058 trainer table is killed and verified gone
+  and the device is idle (nvidia-smi and the kill are simulated, CLAUDE.md "GPU evidence until
+  release"), and replays; the next lease on the freed device carries a strictly larger epoch;
+- store release bound to holder + epoch: a wrong holder is `lease_holder_mismatch`, a stale epoch
+  `stale_epoch`, active or released, and neither changes the row or writes an audit row;
 - store level on a two-device machine: devices are tried in index order and a busy one is skipped;
 - real concurrency (8 threads, separate connections): one device, 8 distinct holders -> exactly one
   lease and seven `device_busy`; one holder x 8 -> one lease and seven replays, never two rows;
@@ -25,7 +34,9 @@ restricted `sovra_app` role unless it says "as the owner":
   unique index refuse bad rows;
 - audit rows are written in the mutation's transaction and are content-free;
 - the real worker entry (`python -m workers.training device-lease ...`) as a subprocess against this
-  database: `status` and `terminate` work with no GPU on this machine; `provision` exits 3 with
+  database: `status` works with no GPU on this machine; `terminate` needs `--holder-ref` and
+  `--fencing-epoch`, refuses a wrong one, and on this GPU-less machine is BLOCKED
+  `gpu_probe_unreadable` (the real nvidia-smi) and releases nothing; `provision` exits 3 with
   BLOCKED (`blocked_external`) and writes no row.
 
 Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as CI does:
@@ -53,11 +64,15 @@ sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 import test_ftf_0705 as t5  # noqa: E402  (FTF-0705's recorded host double)
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from test_ftf_0803 import FakeKill, TermHost  # noqa: E402  (scripted nvidia-smi for terminate)
 from workers.training import local_nvidia_provider as lp  # noqa: E402
 from workers.training.device_lease_binding import SqlLeaseStore  # noqa: E402
+from workers.training.heartbeat_binding import SqlTrainerFacts  # noqa: E402
+from workers.training.process_identity import TrainerIdentity  # noqa: E402
 
 from app.auth.organization_workspace_schema import APP_ROLE_NAME, Organization  # noqa: E402
 from app.compute import device_lease_store as store  # noqa: E402
+from app.compute.lease_heartbeat_store import HeartbeatSettings  # noqa: E402
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 
 CID = "FTF-0803-P2"
@@ -188,7 +203,8 @@ def check_catalog(env: Env) -> None:
     )
     for privilege, expected in (
         ("SELECT", True),
-        ("INSERT", True),
+        # FTF-0802-F1 (0058): INSERT is granted column by column, never on fencing_epoch
+        ("INSERT", False),
         ("UPDATE", False),
         ("DELETE", False),
         ("TRUNCATE", False),
@@ -211,6 +227,29 @@ def check_catalog(env: Env) -> None:
             "SELECT has_column_privilege('sovra_app', :t, :c, 'UPDATE') AS ok", t=TABLE, c=column
         )[0]["ok"]
         check(f"{TABLE}.{column}: sovra_app column UPDATE is {expected}", got is expected)
+    insertable = {
+        r["column_name"]: r["ok"]
+        for r in env.rows(
+            "SELECT column_name, has_column_privilege('sovra_app', :t, column_name, 'INSERT') AS ok "
+            "FROM information_schema.columns WHERE table_name = :t",
+            t=TABLE,
+        )
+    }
+    check(
+        f"{TABLE}: sovra_app may INSERT every column but fencing_epoch ({insertable})",
+        insertable.get("fencing_epoch") is False
+        and len(insertable) > 1
+        and all(ok is True for col, ok in insertable.items() if col != "fencing_epoch"),
+    )
+    err = env.app_fails(
+        uuid.uuid4(),
+        f"INSERT INTO {TABLE} (organization_id, provider, device_uuid, device_index, device_name, device_memory_total_bytes, holder_ref, min_vram_bytes, fencing_epoch, state, created_by) "
+        "VALUES (current_setting('app.current_organization_id')::uuid, 'local_nvidia', 'GPU-epoch', 0, 'x', 100, 'h', 1, 1, 'active', 'x')",
+    )
+    check(
+        f"{TABLE}: an INSERT naming a fencing epoch is a permission error ({(err or '')[:70]})",
+        err is not None and "permission denied" in err,
+    )
     seq = env.rows(
         "SELECT has_sequence_privilege('sovra_app', 'compute_device_lease_epoch_seq', 'USAGE') AS ok"
     )[0]["ok"]
@@ -298,14 +337,57 @@ def main() -> None:
     work.mkdir(parents=True)
     real_work = os.path.realpath(work)
 
-    def provider_for(org: uuid.UUID, request_id: str) -> lp.LocalNvidiaProvider:
+    def facts_for(org: uuid.UUID) -> SqlTrainerFacts:
+        # the REAL trainer store (0058) as sovra_app: recorded trainers and the database clock
+        return SqlTrainerFacts(
+            factory, org, settings=HeartbeatSettings(), request_id=f"facts-{uuid.uuid4()}"
+        )
+
+    def provider_for(
+        org: uuid.UUID,
+        request_id: str,
+        *,
+        host: Any = None,
+        facts: Any = "real",
+        kill: Any = None,
+    ) -> lp.LocalNvidiaProvider:
+        # nvidia-smi is simulated (CLAUDE.md "GPU evidence until release"): the device is listed
+        # on this host and idle unless a test says otherwise; killing a trainer is simulated too.
+        if host is None:
+            host = TermHost(base=host_for(real_work))
+            host.apps = t5.nv.CommandResult(0, "", "")
         return lp.LocalNvidiaProvider(
             approved_paths=lp.ApprovedLocalPaths((str(root),)),
             work_dir=str(work),
             min_free_storage_bytes=10 * GIB,
             object_store=t5.Store(),
-            host=host_for(real_work),
+            host=host,
             lease_store=SqlLeaseStore(factory, org, request_id=request_id),
+            termination_facts=facts_for(org) if facts == "real" else facts,
+            kill_and_verify=kill if kill is not None else FakeKill(),
+        )
+
+    def trainer(n: int) -> TrainerIdentity:
+        return TrainerIdentity("ab" * 32, "0b0b0b0b-1c1c-4d2d-8e3e-4f4f4f4f4f4f", 4000 + n, 4000 + n, 77 + n)
+
+    def record(org: uuid.UUID, lease: Any, n: int = 1) -> TrainerIdentity:
+        ident = trainer(n)
+        facts_for(org).recorder(
+            uuid.UUID(lease.lease_id), holder_ref=lease.holder_ref, fencing_epoch=lease.fencing_epoch
+        )(ident)
+        return ident
+
+    def release_audits(lease_id: str) -> int:
+        return int(
+            env.rows(
+                "SELECT count(*) AS n FROM audit_events WHERE action = 'compute_device_lease.release' AND resource_id = :r",
+                r=lease_id,
+            )[0]["n"]
+        )
+
+    def stop(p: lp.LocalNvidiaProvider, lease: Any) -> Any:
+        return asyncio.run(
+            p.terminate(lease.lease_id, holder_ref=lease.holder_ref, fencing_epoch=lease.fencing_epoch)
         )
 
     pa, pb = provider_for(org_a, "req-a"), provider_for(org_b, "req-b")
@@ -377,7 +459,7 @@ def main() -> None:
         "A's id and a random id are indistinguishable to B",
         isinstance(unknown, lp.LeaseRefused) and unknown.to_dict() == seen_by_b.to_dict(),
     )
-    killed_by_b = asyncio.run(pb.terminate(first.lease_id))
+    killed_by_b = stop(pb, first)
     check(
         f"B cannot terminate A's lease: {killed_by_b}",
         isinstance(killed_by_b, lp.LeaseRefused) and killed_by_b.code == "lease_not_found",
@@ -392,7 +474,101 @@ def main() -> None:
         and status.released_at is None,
     )
 
-    done = asyncio.run(pa.terminate(first.lease_id))
+    # FTF-0802-F1: holder / epoch binding, then kill-and-verify before any release
+    for label, holder, epoch, code in (
+        ("another holder", "job-2", first.fencing_epoch, "lease_holder_mismatch"),
+        ("a stale epoch", "job-1", first.fencing_epoch - 1, "stale_epoch"),
+        ("a newer epoch", "job-1", first.fencing_epoch + 1, "stale_epoch"),
+    ):
+        if epoch < 1:
+            continue
+        got = asyncio.run(pa.terminate(first.lease_id, holder_ref=holder, fencing_epoch=epoch))
+        check(
+            f"A's terminate by {label} is REFUSED {code} (got {got})",
+            isinstance(got, lp.LeaseRefused) and got.code == code,
+        )
+    check(
+        "no refused terminate released anything",
+        env.active(a100) == 1 and release_audits(first.lease_id) == 0,
+    )
+
+    def expect_blocked(label: str, got: Any, code: str) -> None:
+        check(
+            f"{label}: BLOCKED {code} (got {got})",
+            isinstance(got, lp.TerminationBlocked) and got.code == code,
+        )
+        check(
+            f"{label}: the lease stays active and no release was audited",
+            env.active(a100) == 1 and release_audits(first.lease_id) == 0,
+        )
+
+    expect_blocked(
+        "no trainer store", stop(provider_for(org_a, "req-a", facts=None), first), "trainer_store_not_configured"
+    )
+    # a fresh lease with no recorded trainer is not past expiry + grace by the database clock
+    expect_blocked("no trainer, fresh lease", stop(pa, first), "lease_not_expired")
+
+    def broken_factory() -> Any:
+        raise RuntimeError("database unreachable")
+
+    expect_blocked(
+        "unreadable trainer store",
+        stop(
+            provider_for(
+                org_a,
+                "req-a",
+                facts=SqlTrainerFacts(broken_factory, org_a, settings=HeartbeatSettings(), request_id="x"),
+            ),
+            first,
+        ),
+        "trainer_store_unavailable",
+    )
+    # the supervisor's real record (0058) of the trainer group running under the lease
+    recorded = record(org_a, first)
+    got_trainers = facts_for(org_a).trainers(uuid.UUID(first.lease_id))
+    check(f"the recorded trainer reads back ({got_trainers})", got_trainers == [recorded])
+    check(
+        "B's trainer store sees no trainer for A's lease (RLS)",
+        facts_for(org_b).trainers(uuid.UUID(first.lease_id)) == [],
+    )
+    alive = FakeKill()
+    alive.verdicts = {recorded.pgid: "alive"}
+    expect_blocked(
+        "the trainer survives the kill", stop(provider_for(org_a, "req-a", kill=alive), first), "trainer_unverified"
+    )
+    check("the recorded identity was the one killed", alive.killed == [recorded])
+    elsewhere = FakeKill()
+    elsewhere.verdicts = {recorded.pgid: "another_host"}
+    expect_blocked(
+        "the trainer runs on another host",
+        stop(provider_for(org_a, "req-a", kill=elsewhere), first),
+        "lease_on_another_host",
+    )
+    not_here = TermHost(base=host_for(real_work))
+    not_here.gpus = t5.nv.CommandResult(0, "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab\n", "")
+    expect_blocked(
+        "this host's nvidia-smi does not list the device",
+        stop(provider_for(org_a, "req-a", host=not_here), first),
+        "lease_on_another_host",
+    )
+    unreadable = TermHost(base=host_for(real_work))
+    unreadable.gpus = t5.nv.CommandResult(None, "", "nvidia-smi not found")
+    expect_blocked(
+        "nvidia-smi unreadable", stop(provider_for(org_a, "req-a", host=unreadable), first), "gpu_probe_unreadable"
+    )
+    busy_host = TermHost(base=host_for(real_work))
+    busy_host.apps = t5.nv.CommandResult(0, f"{a100}, 31337\n", "")
+    busy_kill = FakeKill()
+    expect_blocked(
+        "a compute process remains on the device",
+        stop(provider_for(org_a, "req-a", host=busy_host, kill=busy_kill), first),
+        "device_still_in_use",
+    )
+    check("the trainer was killed and verified before the device check", busy_kill.killed == [recorded])
+
+    verified_kill = FakeKill()
+    done = stop(provider_for(org_a, "req-a", kill=verified_kill), first)
+    check("the release came after the recorded trainer was verified gone", verified_kill.killed == [recorded])
     check(
         f"A terminates once (got {done})",
         isinstance(done, lp.TerminationResult)
@@ -408,7 +584,9 @@ def main() -> None:
         and row["released_at"].isoformat() == done.released_at,
     )
     check("the device carries no active lease now", env.active(a100) == 0)
-    replayed_stop = asyncio.run(pa.terminate(first.lease_id))
+    replay_kill = FakeKill()
+    replayed_stop = stop(provider_for(org_a, "req-a", kill=replay_kill), first)
+    check("a replay kills nothing", replay_kill.killed == [])
     check(
         "a second terminate replays with the SAME release time",
         isinstance(replayed_stop, lp.TerminationResult)
@@ -449,9 +627,20 @@ def main() -> None:
     )
     check(
         "A's old lease cannot be reactivated through A's provider",
-        asyncio.run(pa.terminate(first.lease_id)).already_released is True,
+        stop(pa, first).already_released is True,
     )
-    asyncio.run(pb.terminate(second.lease_id))
+    check(
+        "A's old lease, at its old epoch, cannot stop B's new lease on the device",
+        isinstance(
+            asyncio.run(
+                pb.terminate(second.lease_id, holder_ref="job-1", fencing_epoch=first.fencing_epoch)
+            ),
+            lp.LeaseRefused,
+        )
+        and env.active(a100) == 1,
+    )
+    record(org_b, second)
+    check("B stops its lease once its trainer is verified gone", isinstance(stop(pb, second), lp.TerminationResult))
 
     # a holder that released may lease again: a new lease, a new epoch
     third = asyncio.run(pa.provision(request))
@@ -463,7 +652,12 @@ def main() -> None:
         and third.fencing_epoch > second.fencing_epoch,
     )
     assert isinstance(third, lp.ComputeLease)
-    asyncio.run(pa.terminate(third.lease_id))
+    check(
+        "a recorded trainer of an OLD lease does not count for the new one (lease_not_expired)",
+        getattr(stop(pa, third), "code", None) == "lease_not_expired",
+    )
+    record(org_a, third)
+    check("the third lease is stopped", isinstance(stop(pa, third), lp.TerminationResult))
 
     # ---- store level: two devices, index order, skip the busy one --------------------------------
     two = candidates(
@@ -518,9 +712,11 @@ def main() -> None:
         == 0,
     )
     # release them
-    for ctx, res in ((ctx_a, r1), (ctx_b, r2)):
+    for ctx, res, holder in ((ctx_a, r1, "multi-1"), (ctx_b, r2, "multi-2")):
         with tenant_scoped_session_for(factory, ctx) as session:
-            store.release_device_lease(session, ctx, ACTOR, res[2])
+            store.release_device_lease(
+                session, ctx, ACTOR, res[2], holder_ref=holder, fencing_epoch=res[3]
+            )
     check(
         "both multi-device leases released",
         env.active("GPU-aaaa-0001") == 0 and env.active("GPU-aaaa-0002") == 0,
@@ -552,11 +748,19 @@ def main() -> None:
         and sorted(r for r in distinct if isinstance(r, str)) == ["device_busy"] * 7,
     )
     check("the database holds exactly one active lease on it", env.active("GPU-race-0001") == 1)
-    winner_org = env.rows(f"SELECT organization_id FROM {TABLE} WHERE id = :i", i=winners[0][2])[0][
-        "organization_id"
-    ]
+    winner_row = env.rows(
+        f"SELECT organization_id, holder_ref FROM {TABLE} WHERE id = :i", i=winners[0][2]
+    )[0]
+    winner_org = winner_row["organization_id"]
     with tenant_scoped_session_for(factory, TenantContext(winner_org)) as session:
-        store.release_device_lease(session, TenantContext(winner_org), ACTOR, winners[0][2])
+        store.release_device_lease(
+            session,
+            TenantContext(winner_org),
+            ACTOR,
+            winners[0][2],
+            holder_ref=winner_row["holder_ref"],
+            fencing_epoch=winners[0][3],
+        )
     check("race winner released", env.active("GPU-race-0001") == 0)
 
     same = race([(ctx_a, "race-same")] * 8)
@@ -578,22 +782,28 @@ def main() -> None:
         )
         == 1,
     )
+    same_epoch = next(r[3] for r in same if isinstance(r, tuple))
     with tenant_scoped_session_for(factory, ctx_a) as session:
-        store.release_device_lease(session, ctx_a, ACTOR, next(iter(leases)))
+        store.release_device_lease(
+            session, ctx_a, ACTOR, next(iter(leases)), holder_ref="race-same", fencing_epoch=same_epoch
+        )
     stops: list[Any] = [None] * 6
     with tenant_scoped_session_for(factory, ctx_a) as session:
-        victim = store.acquire_device_lease(
+        victim_lease = store.acquire_device_lease(
             session, ctx_a, ACTOR, holder_ref="race-stop", min_vram_bytes=GIB, candidates=one
-        ).lease.id
+        ).lease
+        victim, victim_epoch = victim_lease.id, victim_lease.fencing_epoch
     barrier = threading.Barrier(6)
 
-    def stop(i: int) -> None:
+    def release_race(i: int) -> None:
         barrier.wait()
         with tenant_scoped_session_for(factory, ctx_a) as session:
-            got = store.release_device_lease(session, ctx_a, ACTOR, victim)
+            got = store.release_device_lease(
+                session, ctx_a, ACTOR, victim, holder_ref="race-stop", fencing_epoch=victim_epoch
+            )
             stops[i] = (got.already_released, got.lease.released_at)
 
-    threads = [threading.Thread(target=stop, args=(i,)) for i in range(6)]
+    threads = [threading.Thread(target=release_race, args=(i,)) for i in range(6)]
     for t in threads:
         t.start()
     for t in threads:
@@ -611,6 +821,68 @@ def main() -> None:
         == 1,
     )
 
+    # ---- FTF-0802-F1: a store release is bound to the holder AND the fencing epoch --------------
+    with tenant_scoped_session_for(factory, ctx_a) as session:
+        bound = store.acquire_device_lease(
+            session,
+            ctx_a,
+            ACTOR,
+            holder_ref="bind-1",
+            min_vram_bytes=GIB,
+            candidates=candidates((0, "GPU-bind-0001", 80 * GIB, 79 * GIB)),
+        ).lease
+        bound_id, bound_epoch = bound.id, bound.fencing_epoch
+
+    def bound_row() -> dict[str, Any]:
+        return env.rows(
+            f"SELECT state, released_at, holder_ref, fencing_epoch FROM {TABLE} WHERE id = :i",
+            i=str(bound_id),
+        )[0]
+
+    def release_code(ctx: TenantContext, holder: Any, epoch: Any) -> Any:
+        try:
+            with tenant_scoped_session_for(factory, ctx) as session:
+                got = store.release_device_lease(
+                    session, ctx, ACTOR, bound_id, holder_ref=holder, fencing_epoch=epoch
+                )
+                return ("released", got.already_released)
+        except store.DeviceLeaseError as exc:
+            return exc.code
+
+    def refusals(label: str) -> None:
+        before_row = bound_row()
+        before_audits = release_audits(str(bound_id))
+        for what, ctx, holder, epoch, code in (
+            ("another holder", ctx_a, "bind-2", bound_epoch, "lease_holder_mismatch"),
+            ("another holder at another epoch", ctx_a, "bind-2", bound_epoch + 1, "lease_holder_mismatch"),
+            ("a stale epoch", ctx_a, "bind-1", bound_epoch - 1, "stale_epoch"),
+            ("a newer epoch", ctx_a, "bind-1", bound_epoch + 1, "stale_epoch"),
+            ("an empty holder", ctx_a, "", bound_epoch, "invalid_request"),
+            ("a zero epoch", ctx_a, "bind-1", 0, "invalid_request"),
+            ("a bool epoch", ctx_a, "bind-1", True, "invalid_request"),
+            ("another organization, right holder and epoch", ctx_b, "bind-1", bound_epoch, "lease_not_found"),
+        ):
+            got = release_code(ctx, holder, epoch)
+            check(f"{label}: store release by {what} is {code} (got {got})", got == code)
+        check(
+            f"{label}: no refused release changed the row or wrote a release audit",
+            bound_row() == before_row and release_audits(str(bound_id)) == before_audits,
+        )
+
+    refusals("active lease")
+    check("the bound lease is still active", bound_row()["state"] == "active")
+    check(
+        "the right holder at the right epoch releases it",
+        release_code(ctx_a, "bind-1", bound_epoch) == ("released", False)
+        and bound_row()["state"] == "released"
+        and release_audits(str(bound_id)) == 1,
+    )
+    refusals("released lease")
+    check(
+        "and replays at the right holder and epoch",
+        release_code(ctx_a, "bind-1", bound_epoch) == ("released", True),
+    )
+
     # ---- tampering -------------------------------------------------------------------------------
     with tenant_scoped_session_for(factory, ctx_a) as session:
         live = store.acquire_device_lease(
@@ -622,15 +894,23 @@ def main() -> None:
             candidates=candidates((0, "GPU-tamper-0001", 80 * GIB, 79 * GIB)),
         ).lease.id
     with tenant_scoped_session_for(factory, ctx_a) as session:
-        dead = store.acquire_device_lease(
+        dead_lease = store.acquire_device_lease(
             session,
             ctx_a,
             ACTOR,
             holder_ref="tamper-dead",
             min_vram_bytes=GIB,
             candidates=candidates((0, "GPU-tamper-0002", 80 * GIB, 79 * GIB)),
-        ).lease.id
-        store.release_device_lease(session, ctx_a, ACTOR, dead)
+        ).lease
+        dead = dead_lease.id
+        store.release_device_lease(
+            session,
+            ctx_a,
+            ACTOR,
+            dead,
+            holder_ref="tamper-dead",
+            fencing_epoch=dead_lease.fencing_epoch,
+        )
 
     for column, value in (
         ("holder_ref", "'hijack'"),
@@ -816,18 +1096,49 @@ def main() -> None:
         "entry status of A's lease under B exits 3 lease_not_found",
         code == 3 and body is not None and body["code"] == "lease_not_found",
     )
-    code, body, _ = entry("terminate", "--organization-id", str(org_a), "--lease-id", str(live))
+    live_epoch = int(env.rows(f"SELECT fencing_epoch FROM {TABLE} WHERE id = :i", i=str(live))[0]["fencing_epoch"])
+    code, body, _ = entry("status", "--organization-id", str(org_a), "--lease-id", str(live))
     check(
-        "entry terminate releases it (exit 0)",
-        code == 0
-        and body is not None
-        and body["state"] == "released"
-        and body["already_released"] is False,
+        "entry status shows the fencing epoch a terminate must name",
+        code == 0 and body is not None and body["fencing_epoch"] == live_epoch,
     )
-    code, body, _ = entry("terminate", "--organization-id", str(org_a), "--lease-id", str(live))
+    term = ("terminate", "--organization-id", str(org_a), "--lease-id", str(live))
+    for label, extra, want in (
+        ("another holder", ("--holder-ref", "intruder", "--fencing-epoch", str(live_epoch)), "lease_holder_mismatch"),
+        ("a stale epoch", ("--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch + 1)), "stale_epoch"),
+    ):
+        code, body, _ = entry(*term, *extra)
+        check(
+            f"entry terminate by {label} exits 3 {want} ({code}, {body})",
+            code == 3 and body is not None and body["code"] == want,
+        )
+    for label, extra in (
+        ("no --holder-ref", ("--fencing-epoch", str(live_epoch))),
+        ("no --fencing-epoch", ("--holder-ref", "tamper-live")),
+        ("a zero epoch", ("--holder-ref", "tamper-live", "--fencing-epoch", "0")),
+    ):
+        code, _, _ = entry(*term, *extra)
+        check(f"entry terminate with {label} is a usage error (2)", code == 2)
+    gpu_here = (
+        subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).returncode == 0
+        if shutil_which("nvidia-smi")
+        else False
+    )
+    if not gpu_here:
+        # The real entry, the real trainer store and the REAL nvidia-smi: with no GPU on this
+        # machine nothing can be verified, so the lease is never released (no fake GPU).
+        code, body, err = entry(*term, "--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch))
+        check(
+            f"entry terminate on this GPU-less machine exits 3 BLOCKED gpu_probe_unreadable ({code}, {body}, {err[-200:]})",
+            code == 3
+            and body is not None
+            and body["status"] == "BLOCKED"
+            and body["code"] == "gpu_probe_unreadable",
+        )
     check(
-        "entry terminate again is a replay (exit 0)",
-        code == 0 and body is not None and body["already_released"] is True,
+        "no entry terminate released the live lease",
+        env.rows(f"SELECT state FROM {TABLE} WHERE id = :i", i=str(live))[0]["state"] == "active"
+        and release_audits(str(live)) == 0,
     )
     before = int(env.rows(f"SELECT count(*) AS n FROM {TABLE}")[0]["n"])
     code, body, _ = entry(
@@ -840,11 +1151,6 @@ def main() -> None:
         "1",
         "--min-free-storage-gb",
         "1",
-    )
-    gpu_here = (
-        subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).returncode == 0
-        if shutil_which("nvidia-smi")
-        else False
     )
     if not gpu_here:
         check(

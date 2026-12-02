@@ -853,7 +853,8 @@ class LocalNvidiaProvider:
             return _refused("terminate", "lease_holder_mismatch")
         if current.fencing_epoch != fencing_epoch:
             return _refused("terminate", "stale_epoch")
-        if current.state == "active":
+        # Anything but a stored "released" is verified first (an unknown state fails closed).
+        if current.state != "released":
             blocked = self._verify_free(current, parsed)
             if blocked is not None:
                 return blocked

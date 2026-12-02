@@ -2204,6 +2204,16 @@ class BYOCKubernetesProvider:
                 holder_ref=held.holder_ref,
                 fencing_epoch=held.fencing_epoch,
             )
+        except LeaseStoreRefused as refused:
+            if refused.code in ("stale_epoch", "lease_holder_mismatch") and (
+                getattr(result, "code", None) == "lease_not_active"
+            ):
+                # FTF-0802-F1: the fence already found the lease superseded; the bound release
+                # rightly refuses to touch the newer lease. The cause stays the fence's.
+                return result
+            code = getattr(result, "code", getattr(result, "status", ""))
+            detail = f"{code}; the job lease could not be released: LeaseStoreRefused"
+            return _blocked("provision", "lease_store_unavailable", detail)
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             code = getattr(result, "code", getattr(result, "status", ""))
             detail = f"{code}; the job lease could not be released: {type(exc).__name__}"

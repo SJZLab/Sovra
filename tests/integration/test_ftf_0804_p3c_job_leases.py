@@ -13,7 +13,9 @@ PostgreSQL 16 (migration 0051_byoc_job_leases).
   with an active lease on another Job (or a local device lease) is `holder_conflict`; another
   organization cannot read or release it (`lease_not_found`) and may lease the same resource id in
   its own scope; the local functions never see a BYOC row and the BYOC functions never see a local
-  row; epochs strictly increase across both providers; release is one-way and replay-safe;
+  row; epochs strictly increase across both providers; release is one-way and replay-safe, and
+  bound to the holder and epoch (FTF-0802-F1: `lease_holder_mismatch` / `stale_epoch`, active or
+  released, the row and audit unchanged);
 - tampering: rows of the wrong shape (a BYOC row with device columns, without a resource id, a
   local row with a resource id, an unknown provider) are refused by the database; the one-way
   trigger refuses rewriting a BYOC row's resource id or filling its NULL device columns, even as
@@ -21,7 +23,8 @@ PostgreSQL 16 (migration 0051_byoc_job_leases).
 - real concurrency: one holder x 8 threads -> one lease row; 8 holders on one resource id -> one
   active lease;
 - the REAL provider -> `SqlJobLeaseStore` -> database: provision records the lease and stamps its
-  record and epoch on the Job, a replay returns the same record and epoch, terminate releases it,
+  record and epoch on the Job, a replay returns the same record and epoch, a terminate at another
+  fencing epoch is `stale_epoch` before any delete, terminate at its epoch releases it,
   another organization's provider sees none of it.
 
 Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as CI does:
@@ -239,7 +242,12 @@ def main() -> None:
     check(
         "another organization cannot release it (lease_not_found)",
         refused(
-            lambda: in_org(org_b, lambda s, c: store.release_job_lease(s, c, ACTOR, lease.id)),
+            lambda: in_org(
+                org_b,
+                lambda s, c: store.release_job_lease(
+                    s, c, ACTOR, lease.id, holder_ref="job-1", fencing_epoch=lease.fencing_epoch
+                ),
+            ),
             "lease_not_found",
         ),
     )
@@ -258,7 +266,12 @@ def main() -> None:
             "lease_not_found",
         )
         and refused(
-            lambda: in_org(org_a, lambda s, c: store.release_device_lease(s, c, ACTOR, lease.id)),
+            lambda: in_org(
+                org_a,
+                lambda s, c: store.release_device_lease(
+                    s, c, ACTOR, lease.id, holder_ref="job-1", fencing_epoch=lease.fencing_epoch
+                ),
+            ),
             "lease_not_found",
         ),
     )
@@ -285,7 +298,12 @@ def main() -> None:
             "lease_not_found",
         )
         and refused(
-            lambda: in_org(org_a, lambda s, c: store.release_job_lease(s, c, ACTOR, local.id)),
+            lambda: in_org(
+                org_a,
+                lambda s, c: store.release_job_lease(
+                    s, c, ACTOR, local.id, holder_ref="local-1", fencing_epoch=local.fencing_epoch
+                ),
+            ),
             "lease_not_found",
         ),
     )
@@ -305,8 +323,54 @@ def main() -> None:
         "epochs strictly increase across both providers",
         local.fencing_epoch > b_lease.fencing_epoch > lease.fencing_epoch,
     )
-    rel = in_org(org_a, lambda s, c: store.release_job_lease(s, c, ACTOR, lease.id))
-    rel2 = in_org(org_a, lambda s, c: store.release_job_lease(s, c, ACTOR, lease.id))
+    def release_job(holder: Any, epoch: Any) -> Any:
+        return in_org(
+            org_a,
+            lambda s, c: store.release_job_lease(
+                s, c, ACTOR, lease.id, holder_ref=holder, fencing_epoch=epoch
+            ),
+        )
+
+    def job_row() -> Any:
+        return env.rows(
+            f"SELECT state, released_at, holder_ref, fencing_epoch FROM {TABLE} WHERE id = :i",
+            i=str(lease.id),
+        )[0]
+
+    def job_release_audits() -> int:
+        return int(
+            env.rows(
+                "SELECT count(*) AS n FROM audit_events WHERE action = 'compute_job_lease.release' AND resource_id = :r",
+                r=str(lease.id),
+            )[0]["n"]
+        )
+
+    def bound_refusals(label: str) -> None:
+        # FTF-0802-F1: a job lease release is bound to its holder AND fencing epoch
+        before_row, before_audits = job_row(), job_release_audits()
+        for what, holder, epoch, code in (
+            ("another holder", "job-2", lease.fencing_epoch, "lease_holder_mismatch"),
+            ("an older epoch", "job-1", lease.fencing_epoch - 1, "stale_epoch")
+            if lease.fencing_epoch > 1
+            else ("a far newer epoch", "job-1", lease.fencing_epoch + 2, "stale_epoch"),
+            ("a newer epoch", "job-1", lease.fencing_epoch + 1, "stale_epoch"),
+            ("a zero epoch", "job-1", 0, "invalid_request"),
+            ("an empty holder", "", lease.fencing_epoch, "invalid_request"),
+        ):
+            check(
+                f"{label}: job lease release by {what} is {code}",
+                refused(lambda holder=holder, epoch=epoch: release_job(holder, epoch), code),
+            )
+        check(
+            f"{label}: no refused job lease release changed the row or wrote an audit row",
+            job_row() == before_row and job_release_audits() == before_audits,
+        )
+
+    bound_refusals("active job lease")
+    check("the job lease is still active", job_row()["state"] == "active")
+    rel = release_job("job-1", lease.fencing_epoch)
+    rel2 = release_job("job-1", lease.fencing_epoch)
+    bound_refusals("released job lease")
     check(
         "release is one-way and replay-safe",
         rel.already_released is False
@@ -477,9 +541,23 @@ def main() -> None:
     except lp.LeaseStoreRefused as exc:
         hidden = exc.code == "lease_not_found"
     check("another organization's store cannot see the provider's lease", hidden)
+    # FTF-0802-F1: a terminate naming another fencing epoch is refused before any delete
+    stale = t804.provider(
+        k, leases=SqlJobLeaseStore(factory, org_a, request_id="req-provider-stale")
+    ).terminate_now(leased.lease_id, fencing_epoch=leased.fencing_epoch + 1)
+    state = env.rows(f"SELECT state FROM {TABLE} WHERE id = :i", i=leased.lease_record_id)[0][
+        "state"
+    ]
+    check(
+        f"a terminate at a stale epoch is REFUSED stale_epoch, the Job and lease untouched ({stale})",
+        getattr(stale, "status", None) == "REFUSED"
+        and getattr(stale, "code", None) == "stale_epoch"
+        and state == "active"
+        and leased.job_name in k.jobs,
+    )
     done = t804.provider(
         k, leases=SqlJobLeaseStore(factory, org_a, request_id="req-provider-3")
-    ).terminate_now(leased.lease_id)
+    ).terminate_now(leased.lease_id, fencing_epoch=leased.fencing_epoch)
     state = env.rows(f"SELECT state FROM {TABLE} WHERE id = :i", i=leased.lease_record_id)[0][
         "state"
     ]

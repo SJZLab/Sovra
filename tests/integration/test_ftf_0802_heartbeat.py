@@ -501,8 +501,13 @@ def main() -> None:
     time.sleep(max(0.0, wait) + 1.0)
     seq_before = row(lid)["seq"]
     check(
-        "a late beat cannot revive an expired lease: the heartbeater stops (LeaseLost lease_expired)",
-        refusal(lambda: hb1.beat("running")) == "LOST:lease_expired",
+        "F1: past its own deadline (one interval before the expiry) the heartbeater stops without "
+        "sending (LeaseLost heartbeat_unconfirmed)",
+        refusal(lambda: hb1.beat("running")) == "LOST:heartbeat_unconfirmed",
+    )
+    check(
+        "a late signed beat cannot revive an expired lease: the store refuses it lease_expired",
+        refusal(lambda: a_store.beat(token(l1, 2**45))) == "lease_expired",
     )
     check("...and the stored beat is unchanged", row(lid)["seq"] == seq_before)
     check(
@@ -515,9 +520,27 @@ def main() -> None:
         ).find("lease_heartbeat_expired")
         >= 0,
     )
+    early = {e.lease_id for e in a_store.expired("local_nvidia")}
+    check(
+        "F1: within the reap grace (expired, but not yet expires_at + interval) nothing is listed",
+        lid not in early,
+    )
+    check(
+        "F1: ...and a raw claim inside the grace is refused not_expired by the 0058 trigger",
+        (
+            env.app_fails(
+                org_a,
+                f"UPDATE {TABLE} SET reaped_at = now(), reap_request_id = 'early' WHERE lease_id = CAST(:l AS uuid)",
+                l=lid,
+            )
+            or ""
+        ).find("lease_heartbeat_not_expired")
+        >= 0,
+    )
+    time.sleep(5.5)  # the grace: one interval (5 s) past the expiry
     expired = {e.lease_id: e for e in a_store.expired("local_nvidia")}
     check(
-        "expired leases include l1 and l2 and l4 (their recorded 10 s window), unclaimed",
+        "expired leases include l1 and l2 and l4 (their recorded 10 s window + 5 s grace), unclaimed",
         {lid, l2.lease_id, l4.lease_id} <= set(expired)
         and not expired[lid].claimed
         and expired[lid].project_id == project,
@@ -572,13 +595,28 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
+    class SimulatedGpuHost:
+        """FTF-0802-F1: the reap's local termination verifies the device free on THIS host. The
+        simulated GPU (CLAUDE.md "GPU evidence until release"): nvidia-smi lists the leased
+        simulated devices and no compute process on them; no trainer was recorded for these
+        leases, so the termination also needs each past its expiry plus the grace (database)."""
+
+        def run(self, argv: Any, timeout: float) -> Any:
+            from workers.training.nvidia_environment_validation import CommandResult
+
+            if "--query-gpu=uuid" in argv:
+                return CommandResult(0, "".join(f"{device(n).uuid}\n" for n in range(10)), "")
+            if "--query-compute-apps=gpu_uuid,pid" in argv:
+                return CommandResult(0, "", "")
+            return CommandResult(None, "", "unexpected")
+
     def cli(*argv: str) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
         saved = cli_module.BYOC_IDENTITY_KEY
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli_module.main(["device-lease", *argv], cli_env)
+                rc = cli_module.main(["device-lease", *argv], cli_env, host=SimulatedGpuHost())
         finally:
             cli_module.BYOC_IDENTITY_KEY = saved
         try:

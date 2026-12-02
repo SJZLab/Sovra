@@ -450,6 +450,49 @@
         }
       }
     },
+    "TerminationBlockedCode": {
+      "type": "string",
+      "description": "FTF-0802-F1: why a local terminate could not verify the device free; the lease is kept.",
+      "enum": [
+        "trainer_store_not_configured",
+        "trainer_store_unavailable",
+        "gpu_probe_unreadable",
+        "lease_on_another_host",
+        "trainer_unverified",
+        "lease_not_expired",
+        "device_still_in_use"
+      ]
+    },
+    "TerminationBlocked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "status",
+        "operation",
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/ProviderKind"
+        },
+        "status": {
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        "operation": {
+          "type": "string",
+          "const": "terminate"
+        },
+        "code": {
+          "$ref": "#/$defs/TerminationBlockedCode"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
     "ProvisionResult": {
       "oneOf": [
         {
@@ -480,6 +523,9 @@
         },
         {
           "$ref": "#/$defs/LeaseRefused"
+        },
+        {
+          "$ref": "#/$defs/TerminationBlocked"
         }
       ]
     },
