@@ -90,6 +90,7 @@ from workers.training.process_identity import (
 from workers.training.local_nvidia_provider import (
     ComputeLease,
     ComputeRequest,
+    ComputeStatus,
     LeaseRefused,
     ProviderBlocked,
     TerminationResult,
@@ -191,6 +192,8 @@ class LeaseProvider(Protocol):
         fencing_epoch: int,
         started: Sequence[TrainerIdentity] | None = None,
     ) -> object: ...
+
+    def get_status_now(self, lease_id: str) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -829,7 +832,9 @@ class ServingController:
                 self._sleep(0.2)
         return not _alive(pid, start_time)
 
-    def _release(self, lease: ComputeLease, started: Sequence[TrainerIdentity] | None) -> object:
+    def _release(
+        self, lease: ComputeLease | ComputeStatus, started: Sequence[TrainerIdentity] | None
+    ) -> object:
         """FTF-0802-F1: release through the provider's kill-and-verify: bound to the lease's holder
         and epoch, with the engine group this controller started (verified gone again) and the
         device's compute processes checked empty on this host before the lease is released."""
@@ -843,7 +848,7 @@ class ServingController:
     def _close(
         self,
         row: DeploymentRow,
-        lease: ComputeLease,
+        lease: ComputeLease | ComputeStatus,
         failure_code: str | None,
         started: Sequence[TrainerIdentity] | None,
     ) -> ServingOutcome:
@@ -986,4 +991,9 @@ class ServingController:
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
         if not self._stop_engine(engine_pid, engine_start):
             return ServingOutcome("BLOCKED", "termination_unverified", row)
-        return self._close(row, row.provider_ref, "controller_lost")
+        # FTF-0802-F1: the release is bound to the lease's stored holder and epoch, read back here.
+        lease = self._provider.get_status_now(row.provider_ref)
+        if not isinstance(lease, ComputeStatus):
+            return ServingOutcome("BLOCKED", "engine_state_unknown", row)
+        engine = _engine_identity(engine_pid, engine_start)
+        return self._close(row, lease, "controller_lost", None if engine is None else (engine,))
