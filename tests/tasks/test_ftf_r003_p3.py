@@ -55,7 +55,15 @@ _spec.loader.exec_module(t2)  # helpers only; its suites do not run
 import ftf_r003_checkpoint_stub as cstub  # noqa: E402  # t2 put tests/tasks on sys.path
 import ftf_r003_preflight_stub as stub  # noqa: E402
 
-fix, cc, sv, tr = t2.fix, t2.cc, t2.sv, t2.tr
+fix, tr = t2.fix, t2.tr
+# Imported by name (not only through `t2`) so the mutation gate runs this file against mutants of
+# every module it proves.
+from workers.training.adapters.axolotl_adapter import (  # noqa: E402
+    checkpoint_check,
+    preflight_step,
+)
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     EnvironmentRequirements,
     SupportedNvidiaProfile,
@@ -785,9 +793,7 @@ def content_suite() -> None:
         prefix + "no_verdict",
     )
     _c, comp, j = t2.compiled_job()
-    saved = sv.CHECKPOINT_CHECK_SECONDS
-    sv.CHECKPOINT_CHECK_SECONDS = 1
-    try:
+    with unittest.mock.patch.object(sv, "CHECKPOINT_CHECK_SECONDS", 1):
         expect(
             "a hanging content child",
             lambda: t2.supervise(
@@ -796,8 +802,6 @@ def content_suite() -> None:
             "partial_checkpoint",
             prefix + "check_timed_out",
         )
-    finally:
-        sv.CHECKPOINT_CHECK_SECONDS = saved
 
     # Before a resume: the published checkpoint's contents are checked again, before anything runs.
     _c, comp, j = t2.compiled_job()
@@ -887,7 +891,8 @@ def checkpoint_child_suite() -> None:
     import io
 
     import torch
-    from workers.training.adapters.axolotl_adapter import checkpoint_check as cchk
+
+    cchk = checkpoint_check
 
     directory = _real_checkpoint()
     facts = cchk._facts(str(directory))
@@ -974,7 +979,6 @@ def preflight_child_suite() -> None:
     import types
 
     import torch
-    from workers.training.adapters.axolotl_adapter import preflight_step
 
     seen: dict[str, Any] = {}
 
