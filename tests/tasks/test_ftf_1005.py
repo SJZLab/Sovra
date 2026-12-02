@@ -352,6 +352,17 @@ def main() -> int:
         "inference_probe_failed",
         lambda b: good_answer(b, model=f" {SERVED} "),
     )
+    mixed = "Support-Agent-V7"
+    server, endpoint, _ = serve(ids=[mixed])
+    try:
+        mixed_report = shc.ServingHealthChecks().check(endpoint, mixed, KEY)
+    finally:
+        server.shutdown()
+        server.server_close()
+    check(
+        "a mixed-case served name is ready when answered exactly",
+        (mixed_report.ready, mixed_report.code) == (True, "ready"),
+    )
     expected = shc.HealthReport(True, False, "served_model_missing", False, (("models", 3),))
     check(
         "report to_dict is exactly the content-free shape",
