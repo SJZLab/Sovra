@@ -30,7 +30,9 @@ import {
   ITEMS,
   ORG,
   PROJECT,
+  MY_ROLE,
   QUEUE,
+  RECONCILE,
   RESPONSES,
   REVIEWS,
   URLS,
@@ -122,6 +124,24 @@ const STATES: UiState[] = [
     routes: [...ready(), post(RESPONSES(QUEUE), responseRow(LONG_RECORD, "accept", "", 1), 201)],
     steps: [`item-accept-${ITEM_A}`, `item-submit-${ITEM_A}`],
     ready: `[data-testid="item-recorded-${ITEM_A}"]`,
+  },
+  {
+    id: "admin: reconciled",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "workspace_admin" }),
+      post(RECONCILE(QUEUE), {
+        queue_id: QUEUE,
+        drift: [{ item_id: ITEM_C, record_id: "rec-2", reason: "record_changed" }],
+      }),
+    ],
+    steps: ["admin-reconcile"],
+    ready: '[data-testid="admin-reconciled"]',
+  },
+  {
+    id: "admin hidden: role unreadable",
+    routes: [...ready(), get(MY_ROLE, { detail: "not_found" }, 404)],
+    ready: '[data-testid="admin-hidden"]',
   },
   {
     id: "records error",

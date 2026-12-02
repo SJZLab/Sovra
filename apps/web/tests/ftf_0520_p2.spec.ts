@@ -33,8 +33,11 @@ import {
   OTHER_QUEUE,
   PROJECT,
   QUEUE,
+  MY_ROLE,
+  RECONCILE,
   RESPONSES,
   REVIEWS,
+  SYNC,
   URLS,
   item,
   queue,
@@ -497,4 +500,97 @@ test("every string and every review error has en, ar and a next step in both", (
     for (const f of ["en", "ar", "next_en", "next_ar"] as const)
       expect(m[f].trim(), `${k}.${f}`).not.toBe("");
   }
+});
+
+// ---- admin actions (Control-plane addition 3, FTF-0520-P2a my-role) ---------------------------
+const adminRoutes = (role: unknown, status = 200): RouteTable => ({
+  ...readyRoutes(),
+  [MY_ROLE]: [status, role],
+});
+
+test("CP3 an admin role renders Reconcile and Sync; reconcile reports the drift count and reloads the records", async () => {
+  install(adminRoutes({ role: "workspace_admin" }), {
+    [RECONCILE(QUEUE)]: [
+      [
+        200,
+        {
+          queue_id: QUEUE,
+          drift: [{ item_id: ITEM_C, record_id: "rec-2", reason: "record_changed" }],
+        },
+      ],
+    ],
+    [SYNC]: [
+      [200, { scope_id: QUEUE, members: 4, removed: 1, revocations_completed: 0, revoked: 1 }],
+    ],
+  });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-reconciled")).toBeTruthy());
+  expect(text("admin-reconciled")).toBe("Reconciled: 1 records changed in Argilla.");
+  expect(screen.getByTestId("admin-reconciled").getAttribute("role")).toBe("status");
+  await waitFor(() => expect(gets(ITEMS(QUEUE))).toBe(2));
+  fireEvent.click(screen.getByTestId("admin-sync"));
+  await waitFor(() => expect(screen.getByTestId("admin-synced")).toBeTruthy());
+  expect(text("admin-synced")).toBe("Reviewers synced: members 4; removed 1; revoked 1");
+  expect(postsTo(RECONCILE(QUEUE)).length).toBe(1);
+  expect(postsTo(SYNC).length).toBe(1);
+});
+
+test("CP3 a role the API would refuse never sees the admin controls", async () => {
+  for (const role of ["ml_engineer", "evaluator", "approver", "viewer"]) {
+    install(adminRoutes({ role }));
+    mount();
+    await settled();
+    await waitFor(() => expect(gets(MY_ROLE)).toBe(1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.queryByTestId("section-admin"), role).toBeNull();
+    expect(screen.queryByTestId("admin-reconcile"), role).toBeNull();
+    cleanup();
+  }
+});
+
+test("CP3 fail closed: a failed, refused or malformed role read hides the controls and says why", async () => {
+  for (const [status, body] of [
+    [404, { detail: "not_found" }],
+    [-1, null],
+    [200, { role: "superuser" }],
+    [200, { role: "workspace_admin", members: [] }],
+  ] as Array<[number, unknown]>) {
+    install(adminRoutes(body, status));
+    mount();
+    await settled();
+    await waitFor(() => expect(screen.getByTestId("admin-hidden")).toBeTruthy());
+    expect(text("admin-hidden")).toContain("your role could not be read");
+    expect(screen.queryByTestId("admin-reconcile")).toBeNull();
+    cleanup();
+  }
+});
+
+test("CP3 forced: an admin control the API still refuses shows the 403 with its reason and next step", async () => {
+  install(adminRoutes({ role: "organization_admin" }), {
+    [RECONCILE(QUEUE)]: [[403, { detail: "role_not_authorized" }]],
+  });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-refused")).toBeTruthy());
+  const box = screen.getByTestId("admin-refused");
+  expect(box.getAttribute("data-kind")).toBe("blocked");
+  expect(box.textContent).toContain("(role_not_authorized)");
+  expect(text("admin-refused-next")).toContain("Ask an organization admin");
+});
+
+test("CP3 an admin action whose answer is malformed is not shown as done", async () => {
+  install(adminRoutes({ role: "organization_admin" }), {
+    [RECONCILE(QUEUE)]: [[200, { queue_id: OTHER_QUEUE, drift: [] }]],
+  });
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-error")).toBeTruthy());
+  expect(screen.queryByTestId("admin-reconciled")).toBeNull();
 });

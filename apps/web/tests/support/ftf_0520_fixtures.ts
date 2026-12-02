@@ -376,3 +376,8 @@ export function responseRow(
     row_version: rowVersion,
   };
 }
+
+// ---- FTF-0520-P2a/P2 admin: my-role, reconcile, reviewer sync ----
+export const MY_ROLE = `${P}/my-role`;
+export const RECONCILE = (q: string) => `${P}/reviews/${q}/reconcile`;
+export const SYNC = `${P}/reviews/reviewers/sync`;

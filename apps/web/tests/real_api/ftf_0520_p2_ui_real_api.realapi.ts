@@ -142,6 +142,27 @@ test("PA UA3 real: a decision changed elsewhere first -> the stale submit shows 
   expect(screen.queryByTestId(`item-recorded-${second.id}`)).toBeNull();
 });
 
+test("PA UA4 real: ml_engineer sees no admin controls; a workspace_admin reconciles against Argilla", async () => {
+  mount();
+  await settled();
+  await new Promise((r) => setTimeout(r, 300));
+  expect(screen.queryByTestId("section-admin")).toBeNull();
+  cleanup();
+  who = "admin";
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("admin-reconcile")).toBeTruthy(), {
+    timeout: 60_000,
+  });
+  fireEvent.click(screen.getByTestId("admin-reconcile"));
+  await waitFor(() => expect(screen.getByTestId("admin-reconciled")).toBeTruthy(), {
+    timeout: 120_000,
+  });
+  expect(screen.getByTestId("admin-reconciled").textContent).toBe(
+    "Reconciled: 0 records changed in Argilla.",
+  );
+});
+
 async function queueId(): Promise<string> {
   const listed = (await (await fetch(`${reviews}?limit=200`)).json()) as {
     items: Array<{ id: string; dataset_id: string }>;

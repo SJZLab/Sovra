@@ -47,7 +47,10 @@ CALLS = {
     (_R, "post"): "reviewsUrl",
     (_R + "/{queue_id}/items", "get"): "itemsUrl",
     (_R + "/{queue_id}/responses", "post"): "responsesUrl",
+    (_R + "/{queue_id}/reconcile", "post"): "reconcileUrl",
+    (_R + "/reviewers/sync", "post"): "syncUrl",
 }
+MY_ROLE = "/api/v1/organizations/{organization_id}/projects/{project_id}/my-role"
 
 
 def check(criterion: str, description: str, condition: bool) -> None:
@@ -93,8 +96,15 @@ def codes_problems(strings_src: str, contract_codes: set[str], rbac: set[str]) -
     return problems
 
 
-def routes_problems(openapi: dict, main_src: str, component: str) -> list[str]:
+def routes_problems(
+    openapi: dict, main_src: str, component: str, projects: dict | None = None
+) -> list[str]:
     problems: list[str] = []
+    # FTF-0520-P2a: the render-only role read is the 04 (Project) contract's GET my-role.
+    if projects is not None and "get" not in projects.get("paths", {}).get(MY_ROLE, {}):
+        problems.append("no GET my-role in the 04 contract")
+    if "export const myRoleUrl" not in component or "build_my_role_router(" not in main_src:
+        problems.append("the my-role read is not wired (component URL or live mount missing)")
     for (path, verb), builder in CALLS.items():
         if verb not in openapi.get("paths", {}).get(path, {}):
             problems.append(f"no {verb.upper()} {path} in the frozen contract")
@@ -167,7 +177,8 @@ def main() -> None:
     )
     for p in codes_problems(strings_src, contract, rbac):
         check("P2-CODES", p, False)
-    for p in routes_problems(openapi, main_src, component):
+    projects = yaml.safe_load((ROOT / "packages/contracts/openapi/04-interface.yaml").read_text())
+    for p in routes_problems(openapi, main_src, component, projects):
         check("P2-ROUTES", p, False)
     for p in neg_problems(component):
         check("P2-NEG", p, False)
@@ -210,6 +221,14 @@ def main() -> None:
             routes_problems(
                 openapi, main_src.replace("build_review_queue_router(", "x("), component
             ),
+        ),
+        (
+            "my-role not mounted",
+            routes_problems(openapi, main_src.replace("build_my_role_router(", "x("), component),
+        ),
+        (
+            "my-role not in the 04 contract",
+            routes_problems(openapi, main_src, component, {"paths": {}}),
         ),
         (
             "body sends an extra field",

@@ -147,12 +147,13 @@ const CASES: Case[] = [
     ],
   },
   {
-    // FTF-0520-P2: the review screen looks for the dataset's queue on mount.
+    // FTF-0520-P2: the review screen looks for the dataset's queue and reads the caller's own role
+    // (FTF-0520-P2a, render-only) on mount.
     slug: "dataset-review",
     title: "Dataset review (Argilla)",
     params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
     mount: () => screen.getByTestId("dataset-review"),
-    urls: (v) => [`${proj(v)}/reviews?limit=200`],
+    urls: (v) => [`${proj(v)}/reviews?limit=200`, `${proj(v)}/my-role`],
   },
   {
     // FTF-H011-P4: the mapping wizard lists the dataset's saved versions on mount.

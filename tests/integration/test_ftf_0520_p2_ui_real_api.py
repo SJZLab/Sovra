@@ -15,6 +15,8 @@ PA  binding configured, connection internal:
     UA2 accept with a rationale is recorded
     UA3 a decision changed elsewhere first: the screen's stale submit is 409, the conflict is shown
         and the stored decision is reloaded, nothing overwritten
+    UA4 the role is read from the real my-role route: ml_engineer sees no administration controls;
+        a workspace_admin reconciles against the real server (no drift)
 PB  the source connection reclassified confidential (FTF-H011 rule: values masked for ml_engineer):
     UB1 ml_engineer sees only "Hidden for your role (n characters)", no decision control, and
         none of the record text anywhere in the page; a workspace_admin sees the text
@@ -59,7 +61,10 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 import app.reviews.argilla_identity_store as identity_store  # noqa: E402
 import app.reviews.review_export_routes as routes  # noqa: E402
 import app.reviews.review_queue_store as store  # noqa: E402
-from app.auth.oidc_login import SESSION_COOKIE_NAME  # noqa: E402
+from app.auth.membership_store import build_role_lookup  # noqa: E402
+from app.auth.my_role_routes import build_my_role_router  # noqa: E402
+from app.auth.oidc_login import SESSION_COOKIE_NAME, SessionRevocationStore  # noqa: E402
+from app.auth.session_principal import SessionPrincipalResolver  # noqa: E402
 from app.datasets.direct_object_storage_upload import UploadStorageSettings  # noqa: E402
 from app.services.storage_semantics_client import S3Client  # noqa: E402
 
@@ -114,7 +119,20 @@ def scenarios(live: Any) -> None:
         "SELECT u.dataset_source_connection_id FROM datasets d JOIN dataset_upload_sessions u ON u.id = d.upload_session_id WHERE d.id = :d",
         d=data.id,
     )
-    with P4I.running_app(Q.app_for(live)) as address:
+    app = Q.app_for(live)
+    # FTF-0520-P2a: the real my-role router on the same session resolver and membership lookup.
+    app.include_router(
+        build_my_role_router(
+            live.env.factory,
+            principal_resolver=SessionPrincipalResolver(
+                signing_key=P4I.SIGNING_KEY,
+                max_age_seconds=3600,
+                revocations=SessionRevocationStore(),
+            ),
+            role_lookup=build_role_lookup(live.env.factory),
+        )
+    )
+    with P4I.running_app(app) as address:
         c = P4I.Client(address)
         for name in ("ml", "admin"):
             c.login(name, live.subjects[name])
@@ -126,7 +144,7 @@ def scenarios(live: Any) -> None:
             "FTF_0520_P2_COOKIE_ML": f"{SESSION_COOKIE_NAME}={c.cookies['ml']}",
             "FTF_0520_P2_COOKIE_ADMIN": f"{SESSION_COOKIE_NAME}={c.cookies['admin']}",
         }
-        run_phase("PA", base, ("UA1", "UA2", "UA3"))
+        run_phase("PA", base, ("UA1", "UA2", "UA3", "UA4"))
 
         env.execute(
             "UPDATE dataset_source_connections SET security_classification = 'confidential' WHERE id = :c",
