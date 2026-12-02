@@ -24,6 +24,16 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    run.
    A draft PR runs the `gate` job only and its `ci-verdict` is red by design: judge a draft by
    `gate`. Mark the PR ready to start the full run; only that run gives a merge verdict.
+   **One push per round.** The account runs 20 CI jobs at a time and every push to a PR branch,
+   draft or not, starts a run of about 90 job-minutes and cancels the one before it (2026-12-02:
+   eleven PRs started about forty runs in four hours and a run waited up to an hour to start).
+   Commit locally as often as needed; push when the round is finished: local checks green, the
+   independent review done and its fixes applied. No work-in-progress pushes to a draft, no push
+   while a run is queued or running unless it is known red for a reason already fixed locally, and
+   no push, main merge or reopen to restart a queued run. A red run is reproduced locally first.
+   A credential-shaped literal in a test (token, key, password) is generated at run time, never
+   quoted: the secret scan reads the branch history too, and the baseline is not for new code.
+   A PR that adds a migration is merged by the Control plane only, which assigns its number.
 4. **Review, then merge, then certify.** The worker runs ONE bounded review by a fresh subagent
    that wrote none of the code (docs/operations/l2-review-brief.md), fixes only its numbered
    blocking items, and merges on a green `ci-verdict` as PROVISIONAL. The Control plane then
