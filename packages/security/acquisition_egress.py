@@ -69,9 +69,9 @@ def _admit(
         security_profile if type(security_profile) is str and security_profile in _RANK else None
     )
     if effective is not None and boundary is not None:
-        floor = boundary.profile if boundary.profile in _RANK else "air_gapped"
-        if _RANK[floor] > _RANK[effective]:
-            effective = floor
+        # A parsed boundary's profile is always one of SECURITY_PROFILE_LEVELS (the parser
+        # refuses any other), so it ranks; the stricter of the two is the effective profile.
+        effective = max(effective, boundary.profile, key=_RANK.__getitem__)
     if effective == "standard":
         return effective, None
     if effective is not None and boundary is not None:
