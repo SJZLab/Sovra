@@ -1,0 +1,1489 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,no-redef,operator"
+# ruff: noqa: E501
+"""FTF-0808-P2 task proof (no network, no cluster, no GPU): the durable reconciliation record and
+the live callers that make FTF-0808's verified termination real.
+
+A  migration 0054: the reviewed SQL, upgrade and downgrade, pinned exactly (Law 18: ENABLE + FORCE
+   row-level security, the tenant policy, column-scoped grants, no DELETE, the fenced trigger);
+B  `app.compute.reconciliation_store` on a real SQLite database (errors reported as psycopg would):
+   insert, the key race, the fenced conditional update, every refusal;
+C  `reconciliation_binding.SqlReconciliationStore`: generation fencing across store instances,
+   write-before-read refused, the scope digest, the record mapping, the tenant context;
+D  the closed `reconciliation_alert` event kind (FTF-0903 sink);
+E  `device-lease terminate-verified|reconcile` end to end through the real CLI, the real
+   LocalNvidiaProvider and the real store: CLEARED, RECONCILIATION_REQUIRED with ONE alert,
+   replay without a provider call, identical answers for unknown and other-tenant keys, scope
+   mismatch, an absent store, the lower-only limits;
+F  `byoc-kubernetes terminate-verified|reconcile` through the real CLI and BYOC provider on
+   FTF-0804's scripted cluster: a deleted Job clears, a Job that will not die ends
+   RECONCILIATION_REQUIRED with one alert and clears on reconcile once it is gone.
+
+Live proofs: tests/integration/test_ftf_0808_p2_reconciliation.py (Postgres: RLS, trigger,
+grants, concurrency, the CLI) and the kind steps of byoc-kubernetes-integration.
+
+Run: `uv run python3 tests/tasks/test_ftf_0808_p2.py`
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import uuid
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+import workers.training.__main__ as worker  # noqa: E402
+import workers.training.reconciliation_binding as rb  # noqa: E402
+from packages.security import content_free_telemetry as cft  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
+from sqlalchemy.exc import IntegrityError  # noqa: E402
+from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+from sqlalchemy.schema import CreateTable  # noqa: E402
+from workers.training import local_nvidia_provider as lp  # noqa: E402
+from workers.training import verified_termination as vt  # noqa: E402
+
+import app.compute.reconciliation_store as rs  # noqa: E402
+from app.db.tenant_context import TenantContext  # noqa: E402
+
+CID = "FTF-0808-P2"
+CHECKS = [0]
+FAILURES: list[str] = []
+ORG = uuid.UUID("11111111-1111-4111-8111-111111111111")
+OTHER = uuid.UUID("33333333-3333-4333-8333-333333333333")
+PROJ = "22222222-2222-4222-8222-222222222222"
+JOB = "44444444-4444-4444-8444-444444444444"
+LEASE = "55555555-5555-4555-8555-555555555555"
+SCOPE = hashlib.sha256(b"local_nvidia").hexdigest()
+ORIGINALS = {
+    "store": worker.RECONCILIATION_STORE,
+    "sleep": worker.VERIFIED_SLEEP,
+    "sink": worker._event_to_stderr,
+    "tav": vt.terminate_and_verify,
+    "scoped": rb.tenant_scoped_session_for,
+    "exec": rs.execute_tenant_scoped,
+    "audit": rs.write_audit_event,
+}
+
+EXPECTED_UP = [
+    "CREATE TABLE compute_reconciliation_records ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, record_key VARCHAR(300) NOT NULL, project_id VARCHAR(128) NOT NULL, job_id VARCHAR(128) NOT NULL, lease_id VARCHAR(128) NOT NULL, provider VARCHAR(32) NOT NULL, scope_digest VARCHAR(64) NOT NULL, state VARCHAR(32) NOT NULL, attempts INTEGER NOT NULL, last_code VARCHAR(64) NOT NULL, pending_charges_open BOOLEAN NOT NULL, request_id VARCHAR(128) NOT NULL, generation BIGINT NOT NULL, created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, PRIMARY KEY (id), CONSTRAINT uq_compute_reconciliation_records_key UNIQUE (organization_id, record_key), CONSTRAINT ck_compute_reconciliation_records_provider CHECK (provider IN ('local_nvidia', 'byoc_kubernetes')), CONSTRAINT ck_compute_reconciliation_records_state CHECK (state IN ('TERMINATING', 'CLEARED', 'RECONCILIATION_REQUIRED')), CONSTRAINT ck_compute_reconciliation_records_charge CHECK (pending_charges_open = (state <> 'CLEARED')), CONSTRAINT ck_compute_reconciliation_records_code CHECK (last_code IN ('intent', 'verified_absent', 'already_absent', 'attempts_exhausted', 'deadline_exceeded', 'termination_refused', 'termination_blocked', 'reconciliation_record_unwritten')), CONSTRAINT ck_compute_reconciliation_records_numbers CHECK (attempts BETWEEN 0 AND 5 AND generation > 0), CONSTRAINT ck_compute_reconciliation_records_ids CHECK (project_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND job_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND lease_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND request_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'), CONSTRAINT ck_compute_reconciliation_records_scope CHECK (scope_digest ~ '^[0-9a-f]{64}$'), CONSTRAINT ck_compute_reconciliation_records_key CHECK (record_key = organization_id::text || '/' || job_id || '/' || lease_id), CONSTRAINT fk_compute_reconciliation_records_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE INDEX ix_compute_reconciliation_records_organization_id ON compute_reconciliation_records (organization_id);",
+    "CREATE FUNCTION compute_reconciliation_records_fenced() RETURNS trigger AS $$ BEGIN IF OLD.state = 'CLEARED' OR NEW.generation IS DISTINCT FROM OLD.generation + 1 OR NEW.id IS DISTINCT FROM OLD.id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.record_key IS DISTINCT FROM OLD.record_key OR NEW.project_id IS DISTINCT FROM OLD.project_id OR NEW.job_id IS DISTINCT FROM OLD.job_id OR NEW.lease_id IS DISTINCT FROM OLD.lease_id OR NEW.provider IS DISTINCT FROM OLD.provider OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN RAISE EXCEPTION 'compute_reconciliation_record_fenced' USING ERRCODE = '23514'; END IF; NEW.updated_at := now(); RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "CREATE TRIGGER compute_reconciliation_records_fenced BEFORE UPDATE ON compute_reconciliation_records FOR EACH ROW EXECUTE FUNCTION compute_reconciliation_records_fenced();",
+    'GRANT SELECT, INSERT ON compute_reconciliation_records TO "sovra_app";',
+    'GRANT UPDATE (state, attempts, last_code, pending_charges_open, request_id, generation) ON compute_reconciliation_records TO "sovra_app";',
+    "ALTER TABLE compute_reconciliation_records ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE compute_reconciliation_records FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON compute_reconciliation_records FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    "UPDATE alembic_version SET version_num='0054_compute_reconciliations' WHERE alembic_version.version_num = '0051_byoc_job_leases';",
+]
+EXPECTED_DOWN = [
+    "ALTER TABLE compute_reconciliation_records NO FORCE ROW LEVEL SECURITY;",
+    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM compute_reconciliation_records) THEN RAISE EXCEPTION 'compute_reconciliation_records_not_empty'; END IF; END $$;",
+    "DROP POLICY IF EXISTS tenant_isolation ON compute_reconciliation_records;",
+    'REVOKE ALL ON compute_reconciliation_records FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS compute_reconciliation_records_fenced ON compute_reconciliation_records;",
+    "DROP FUNCTION IF EXISTS compute_reconciliation_records_fenced();",
+    "DROP INDEX ix_compute_reconciliation_records_organization_id;",
+    "DROP TABLE compute_reconciliation_records;",
+    "UPDATE alembic_version SET version_num='0051_byoc_job_leases' WHERE alembic_version.version_num = '0054_compute_reconciliations';",
+]
+
+
+def check(tag: str, description: str, condition: object) -> None:
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}/{tag}] {description}")
+
+
+def code_of(fn: Any) -> str | None:
+    try:
+        fn()
+    except rs.ReconciliationRecordError as exc:
+        return exc.code if str(exc) == exc.code else f"text-leak:{exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"other:{type(exc).__name__}"
+    return None
+
+
+# --- the SQLite world ---------------------------------------------------------------------------
+
+
+class PgOrig:
+    """The `orig` psycopg would attach: a `diag` naming the violated constraint."""
+
+    def __init__(self, name: str | None) -> None:
+        self.diag = type("Diag", (), {"constraint_name": name})()
+
+    def __str__(self) -> str:
+        return f"violates {self.diag.constraint_name}"
+
+
+RACE = {"name": None}
+
+
+def pg_name(message: str) -> str | None:
+    if RACE["name"] is not None:
+        return RACE["name"]
+    if "compute_reconciliation_records.organization_id" in message and "record_key" in message:
+        return "uq_compute_reconciliation_records_key"
+    return None
+
+
+class PgLikeSession(Session):
+    def flush(self, objects=None):
+        try:
+            return super().flush(objects)
+        except IntegrityError as exc:
+            raise IntegrityError(
+                exc.statement, exc.params, PgOrig(pg_name(str(exc.orig)))
+            ) from exc.orig
+
+
+class Audit:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def __call__(self, session, **kw: Any) -> None:
+        self.events.append(kw)
+
+
+class World:
+    def __init__(self) -> None:
+        self.engine = create_engine(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+        )
+        # SQLite gives a column named UUID numeric affinity (an all-digit UUID would be stored as
+        # a float), so the same DDL is created with TEXT ids.
+        ddl = str(CreateTable(rs.ComputeReconciliationRecord.__table__).compile(self.engine))
+        with self.engine.begin() as conn:
+            conn.execute(text(ddl.replace(" UUID", " TEXT")))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX uq_compute_reconciliation_records_key "
+                    "ON compute_reconciliation_records (organization_id, record_key)"
+                )
+            )
+        self.factory = sessionmaker(bind=self.engine, class_=PgLikeSession)
+        self.audit = Audit()
+        self.contexts: list[TenantContext] = []
+        self.session = self.factory()
+
+    def rows(self) -> list[dict[str, Any]]:
+        with self.engine.connect() as conn:
+            got = conn.execute(
+                text("SELECT * FROM compute_reconciliation_records ORDER BY created_at, record_key")
+            ).mappings()
+            return [dict(r) for r in got]
+
+    def store(self, org: uuid.UUID = ORG, scope: str = SCOPE, request_id: str = "req-1"):
+        return rb.SqlReconciliationStore(self.factory, org, scope=scope, request_id=request_id)
+
+
+@contextlib.contextmanager
+def world():
+    w = World()
+
+    @contextlib.contextmanager
+    def scoped(factory, context):
+        w.contexts.append(context)
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    rs.execute_tenant_scoped = lambda session, org, statement, params=None: session.execute(
+        statement
+    )
+    rs.write_audit_event = w.audit
+    rb.tenant_scoped_session_for = scoped
+    try:
+        yield w
+    finally:
+        rs.execute_tenant_scoped = ORIGINALS["exec"]
+        rs.write_audit_event = ORIGINALS["audit"]
+        rb.tenant_scoped_session_for = ORIGINALS["scoped"]
+        w.session.close()
+        w.engine.dispose()
+
+
+def values(org: uuid.UUID = ORG, **over: Any) -> rs.RecordValues:
+    job, lease = over.pop("job_id", JOB), over.pop("lease_id", LEASE)
+    base: dict[str, Any] = {
+        "record_key": f"{org}/{job}/{lease}",
+        "project_id": PROJ,
+        "job_id": job,
+        "lease_id": lease,
+        "provider": "local_nvidia",
+        "scope_digest": SCOPE,
+        "state": "TERMINATING",
+        "attempts": 0,
+        "last_code": "intent",
+        "pending_charges_open": True,
+        "request_id": "req-1",
+    }
+    base.update(over)
+    return rs.RecordValues(**base)
+
+
+def record(org: uuid.UUID = ORG, **over: Any) -> vt.ReconciliationRecord:
+    state = over.pop("state", "TERMINATING")
+    base: dict[str, Any] = {
+        "key": f"{org}/{JOB}/{LEASE}",
+        "organization_id": str(org),
+        "project_id": PROJ,
+        "job_id": JOB,
+        "lease_id": LEASE,
+        "provider": "local_nvidia",
+        "state": state,
+        "attempts": 0,
+        "last_code": "intent",
+        "pending_charges_open": state != "CLEARED",
+        "request_id": "req-1",
+    }
+    base.update(over)
+    return vt.ReconciliationRecord(**base)
+
+
+ACTOR = rs.ReconciliationActor(actor_type="worker", actor_id="training-worker", request_id="req-a")
+CTX = TenantContext(organization_id=ORG)
+CTX2 = TenantContext(organization_id=OTHER)
+
+
+# --- A: the migration ---------------------------------------------------------------------------
+
+
+def rendered(action: str, revisions: str) -> list[str]:
+    env = {**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    check("A0", f"alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
+    blocks = [" ".join(b.split()) for b in result.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def section_a() -> None:
+    up = rendered("upgrade", "0051_byoc_job_leases:0054_compute_reconciliations")
+    down = rendered("downgrade", "0054_compute_reconciliations:0051_byoc_job_leases")
+    check("A1", "the upgrade is exactly the reviewed SQL", up == EXPECTED_UP)
+    check("A2", "the downgrade is exactly the reviewed SQL", down == EXPECTED_DOWN)
+    joined = "\n".join(up)
+    check(
+        "A3",
+        "Law 18: ENABLE and FORCE row-level security and one tenant policy on USING and WITH CHECK",
+        "ENABLE ROW LEVEL SECURITY" in joined
+        and "FORCE ROW LEVEL SECURITY" in joined
+        and joined.count("CREATE POLICY") == 1
+        and joined.count("current_setting('app.current_organization_id', true)") == 2,
+    )
+    check(
+        "A4",
+        "sovra_app: SELECT and INSERT, UPDATE on the mutable columns only, never DELETE",
+        "GRANT SELECT, INSERT ON compute_reconciliation_records" in joined
+        and "GRANT UPDATE (state, attempts, last_code, pending_charges_open, request_id, generation)"
+        in joined
+        and not any("GRANT" in b and ("DELETE" in b or "TRUNCATE" in b or "ALL" in b) for b in up)
+        and joined.count("GRANT") == 2,
+    )
+    check(
+        "A5",
+        "the downgrade lifts FORCE first, then refuses while any record exists",
+        down[0] == "ALTER TABLE compute_reconciliation_records NO FORCE ROW LEVEL SECURITY;"
+        and "RAISE EXCEPTION 'compute_reconciliation_records_not_empty'" in down[1],
+    )
+    import importlib
+
+    migration = (
+        importlib.import_module("alembic.versions.0054_compute_reconciliations") if False else None
+    )
+    del migration
+    path = ROOT / "apps" / "api" / "alembic" / "versions" / "0054_compute_reconciliations.py"
+    source = path.read_text(encoding="utf-8")
+    check(
+        "A6",
+        "revision fits alembic_version (32) and the store's code set is the table's",
+        len("0054_compute_reconciliations") <= 32
+        and all(f"'{c}'" in joined for c in rs.LAST_CODES)
+        and 'revision = "0054_compute_reconciliations"' in source,
+    )
+
+
+# --- B: the store -------------------------------------------------------------------------------
+
+
+def section_b() -> None:
+    with world() as w:
+        s = w.session
+        row = rs.insert_record(s, CTX, ACTOR, values())
+        s.commit()
+        check(
+            "B1",
+            "insert: generation 1, every value stored, the organization is the context's",
+            (row.generation, row.state, row.attempts, row.last_code, row.pending_charges_open)
+            == (1, "TERMINATING", 0, "intent", True)
+            and (row.organization_id, row.record_key, row.scope_digest, row.request_id)
+            == (ORG, f"{ORG}/{JOB}/{LEASE}", SCOPE, "req-1")
+            and (row.project_id, row.job_id, row.lease_id, row.provider)
+            == (PROJ, JOB, LEASE, "local_nvidia"),
+        )
+        check(
+            "B2",
+            "insert writes one content-free audit row in the same session",
+            w.audit.events
+            == [
+                {
+                    "organization_id": ORG,
+                    "actor_type": "worker",
+                    "actor_id": "training-worker",
+                    "action": "compute_reconciliation_record.insert",
+                    "resource_type": "compute_reconciliation_record",
+                    "resource_id": str(row.id),
+                    "request_id": "req-a",
+                    "details": {
+                        "provider": "local_nvidia",
+                        "state": "TERMINATING",
+                        "attempts": 0,
+                        "last_code": "intent",
+                        "generation": 1,
+                    },
+                }
+            ],
+        )
+        got = rs.read_record(s, CTX, f"{ORG}/{JOB}/{LEASE}")
+        check("B3", "read returns the stored row", got is not None and got.id == row.id)
+        check(
+            "B4",
+            "another organization's context reads nothing (the store filters by tenant too)",
+            rs.read_record(s, CTX2, f"{ORG}/{JOB}/{LEASE}") is None,
+        )
+        check(
+            "B5", "an unknown key reads nothing", rs.read_record(s, CTX, f"{ORG}/{JOB}/x") is None
+        )
+        check(
+            "B6",
+            "a non-string key is invalid_request",
+            code_of(lambda: rs.read_record(s, CTX, 7)) == "invalid_request",
+        )
+        check(
+            "B7",
+            "a second insert of the key is record_conflict, never a second row",
+            code_of(lambda: rs.insert_record(s, CTX, ACTOR, values())) == "record_conflict"
+            and len(w.rows()) == 1,
+        )
+        RACE["name"] = "some_other_constraint"
+        try:
+            try:
+                rs.insert_record(
+                    s,
+                    CTX,
+                    ACTOR,
+                    values(lease_id="66666666-6666-4666-8666-666666666666", job_id=JOB),
+                )
+                other = None
+                rs.insert_record(
+                    s,
+                    CTX,
+                    ACTOR,
+                    values(lease_id="66666666-6666-4666-8666-666666666666", job_id=JOB),
+                )
+            except IntegrityError as exc:
+                other = exc
+            except rs.ReconciliationRecordError as exc:
+                other = exc
+        finally:
+            RACE["name"] = None
+        check(
+            "B8",
+            "an integrity error that is not the key race propagates as itself (Law 17)",
+            isinstance(other, IntegrityError),
+        )
+        s.rollback()
+        updated = rs.update_record(
+            s,
+            CTX,
+            ACTOR,
+            values(
+                state="RECONCILIATION_REQUIRED",
+                attempts=3,
+                last_code="attempts_exhausted",
+                request_id="req-2",
+            ),
+            expected_generation=1,
+        )
+        s.commit()
+        check(
+            "B9",
+            "update: exactly the seen generation becomes the next, the mutable values change",
+            (
+                updated.generation,
+                updated.state,
+                updated.attempts,
+                updated.last_code,
+                updated.request_id,
+            )
+            == (2, "RECONCILIATION_REQUIRED", 3, "attempts_exhausted", "req-2")
+            and updated.pending_charges_open is True
+            and updated.id == row.id,
+        )
+        check(
+            "B10",
+            "update audits the new state and generation",
+            w.audit.events[-1]["action"] == "compute_reconciliation_record.update"
+            and w.audit.events[-1]["details"]
+            == {
+                "provider": "local_nvidia",
+                "state": "RECONCILIATION_REQUIRED",
+                "attempts": 3,
+                "last_code": "attempts_exhausted",
+                "generation": 2,
+            },
+        )
+        before = len(w.audit.events)
+        check(
+            "B11",
+            "a writer holding a stale generation is record_conflict and changes nothing",
+            code_of(lambda: rs.update_record(s, CTX, ACTOR, values(), expected_generation=1))
+            == "record_conflict"
+            and w.rows()[0]["generation"] == 2
+            and len(w.audit.events) == before,
+        )
+        check(
+            "B12",
+            "an update from another scope matches nothing (record_conflict)",
+            code_of(
+                lambda: rs.update_record(
+                    s, CTX, ACTOR, values(scope_digest="0" * 64), expected_generation=2
+                )
+            )
+            == "record_conflict",
+        )
+        check(
+            "B13",
+            "an update in another organization's context matches nothing",
+            code_of(lambda: rs.update_record(s, CTX2, ACTOR, values(OTHER), expected_generation=2))
+            == "record_conflict",
+        )
+        for i, bad in enumerate((0, -1, True, "2", 2.0, None)):
+            check(
+                "B14",
+                f"a malformed expected generation is invalid_request ({i})",
+                code_of(
+                    lambda b=bad: rs.update_record(s, CTX, ACTOR, values(), expected_generation=b)
+                )
+                == "invalid_request",
+            )
+        s.rollback()
+        last = rs.update_record(
+            s,
+            CTX,
+            ACTOR,
+            values(
+                state="CLEARED", attempts=5, last_code="verified_absent", pending_charges_open=False
+            ),
+            expected_generation=2,
+        )
+        check(
+            "B15",
+            "the bounds are inclusive: 5 attempts, a CLEARED record without a charge",
+            last.generation == 3,
+        )
+        s.commit()
+        long_id = "a" * 128
+        ok = rs.insert_record(
+            s,
+            CTX,
+            ACTOR,
+            values(job_id=long_id, lease_id=long_id, project_id=long_id, request_id=long_id),
+        )
+        check("B16", "128-character ids are accepted", ok.generation == 1)
+        s.commit()
+    bad_cases = {
+        "not RecordValues": "x",
+        "project id": values(project_id="-bad"),
+        "job id": values(job_id="a/b"),
+        "lease id": values(lease_id=""),
+        "request id": values(request_id="r" * 129),
+        "job id 129": values(job_id="j" * 129),
+        "key of another org": values(record_key=f"{OTHER}/{JOB}/{LEASE}"),
+        "key out of order": values(record_key=f"{ORG}/{LEASE}/{JOB}"),
+        "provider": values(provider="aws"),
+        "scope uppercase": values(scope_digest="A" * 64),
+        "scope short": values(scope_digest="a" * 63),
+        "scope long": values(scope_digest="a" * 65),
+        "scope not str": values(scope_digest=None),
+        "state": values(state="DONE"),
+        "code": values(last_code="cluster_unreachable"),
+        "attempts -1": values(attempts=-1),
+        "attempts 6": values(attempts=6),
+        "attempts bool": values(attempts=True),
+        "attempts str": values(attempts="1"),
+        "cleared with a charge": values(
+            state="CLEARED", last_code="verified_absent", pending_charges_open=True
+        ),
+        "unresolved without a charge": values(
+            state="RECONCILIATION_REQUIRED", pending_charges_open=False
+        ),
+        "charge not bool": values(pending_charges_open=1),
+        "id not str": values(project_id=5),
+    }
+    with world() as w:
+        for name, bad in bad_cases.items():
+            check(
+                "B17",
+                f"{name} -> invalid_request, nothing stored",
+                code_of(lambda b=bad: rs.insert_record(w.session, CTX, ACTOR, b))
+                == "invalid_request"
+                and not w.rows(),
+            )
+            check(
+                "B18",
+                f"{name} -> invalid_request on update too",
+                code_of(
+                    lambda b=bad: rs.update_record(w.session, CTX, ACTOR, b, expected_generation=1)
+                )
+                == "invalid_request",
+            )
+    check(
+        "B19",
+        "a refusal's text is its code only",
+        str(rs.ReconciliationRecordError("record_conflict")) == "record_conflict",
+    )
+    try:
+        rs.ReconciliationRecordError("nope")
+        unknown = False
+    except ValueError:
+        unknown = True
+    check("B20", "an unknown error code is refused", unknown)
+    check(
+        "B21",
+        "the store's closed sets",
+        rs.STATES == vt.STATES[:1] + (vt.CLEARED, vt.RECONCILIATION_REQUIRED)
+        and rs.PROVIDERS == ("local_nvidia", "byoc_kubernetes")
+        and set(rs.LAST_CODES)
+        == {"intent", "verified_absent", "already_absent", *vt.RECONCILIATION_CODES}
+        and rs.MAX_ATTEMPTS == vt.MAX_ATTEMPTS_CAP,
+    )
+
+
+# --- C: the binding -----------------------------------------------------------------------------
+
+
+def run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def section_c() -> None:
+    with world() as w:
+        a = w.store()
+        key = f"{ORG}/{JOB}/{LEASE}"
+        check("C1", "an absent key reads None", run(a.read(key)) is None)
+        run(a.write(record()))
+        check(
+            "C2",
+            "the first write of a key read absent inserts generation 1",
+            [r["generation"] for r in w.rows()] == [1],
+        )
+        check(
+            "C3",
+            "every unit of work runs in this organization's tenant context",
+            w.contexts and all(c == TenantContext(organization_id=ORG) for c in w.contexts),
+        )
+        run(
+            a.write(
+                record(state="RECONCILIATION_REQUIRED", attempts=2, last_code="attempts_exhausted")
+            )
+        )
+        check(
+            "C4",
+            "a later write is the fenced update to the next generation",
+            [(r["generation"], r["state"]) for r in w.rows()] == [(2, "RECONCILIATION_REQUIRED")],
+        )
+        b = w.store()
+        got = run(b.read(key))
+        check(
+            "C5",
+            "a read maps the stored row field for field",
+            got
+            == record(state="RECONCILIATION_REQUIRED", attempts=2, last_code="attempts_exhausted"),
+        )
+        run(a.write(record()))
+        try:
+            run(b.write(record(state="CLEARED", attempts=1, last_code="verified_absent")))
+            stale = None
+        except Exception as exc:  # noqa: BLE001
+            stale = exc
+        check(
+            "C6",
+            "a second store that read an older generation cannot overwrite (record_conflict)",
+            isinstance(stale, rs.ReconciliationRecordError)
+            and stale.code == "record_conflict"
+            and w.rows()[0]["state"] == "TERMINATING",
+        )
+        try:
+            run(b.write(record()))
+            still = None
+        except Exception as exc:  # noqa: BLE001
+            still = exc
+        check(
+            "C7",
+            "a refused writer stays stale (its seen generation is unchanged)",
+            isinstance(still, rs.ReconciliationRecordError),
+        )
+        c = w.store()
+        try:
+            run(c.write(record()))
+            unread = None
+        except rb.StaleRecordError as exc:
+            unread = str(exc)
+        check(
+            "C8",
+            "a write for a key this store never read is refused",
+            unread == "record_not_read" and w.rows()[0]["generation"] == 3,
+        )
+        run(c.read(key))
+        try:
+            run(c.write(record(OTHER, key=key)))
+            mismatch = None
+        except rs.ReconciliationRecordError as exc:
+            mismatch = exc.code
+        check(
+            "C9",
+            "a record naming another organization is invalid_request",
+            mismatch == "invalid_request",
+        )
+        try:
+            run(c.write({"key": key}))
+            typed = False
+        except TypeError:
+            typed = True
+        check("C10", "a non-record is refused", typed)
+        other_scope = w.store(scope=hashlib.sha256(b"byoc_kubernetes\nkind-x\nns").hexdigest())
+        try:
+            run(other_scope.read(key))
+            scoped = None
+        except rb.ScopeMismatchError as exc:
+            scoped = str(exc)
+        check(
+            "C11",
+            "a record from another scope reads as reconciliation_scope_mismatch",
+            scoped == "reconciliation_scope_mismatch",
+        )
+        try:
+            run(other_scope.write(record()))
+            blind = None
+        except rb.StaleRecordError as exc:
+            blind = str(exc)
+        check(
+            "C12",
+            "...and that store cannot write it either",
+            blind == "record_not_read" and w.rows()[0]["generation"] == 3,
+        )
+        check(
+            "C13",
+            "another organization's store reads the key as absent",
+            run(w.store(OTHER).read(key)) is None,
+        )
+        run(c.write(record(state="CLEARED", attempts=1, last_code="verified_absent")))
+        check(
+            "C14",
+            "the written row carries this store's scope",
+            w.rows()[0]["scope_digest"] == SCOPE and w.rows()[0]["state"] == "CLEARED",
+        )
+    check(
+        "C15",
+        "scope_digest is sha256 over newline-joined parts",
+        rb.scope_digest("byoc_kubernetes", "ctx", "ns")
+        == hashlib.sha256(b"byoc_kubernetes\nctx\nns").hexdigest()
+        and rb.scope_digest("local_nvidia") == SCOPE,
+    )
+    check(
+        "C16",
+        "a different context or namespace is a different scope",
+        len(
+            {
+                rb.scope_digest("byoc_kubernetes", "a", "n"),
+                rb.scope_digest("byoc_kubernetes", "b", "n"),
+                rb.scope_digest("byoc_kubernetes", "a", "m"),
+            }
+        )
+        == 3,
+    )
+    for i, parts in enumerate(
+        (("byoc_kubernetes\n", "a"), ("byoc_kubernetes", "a\nb"), ("byoc_kubernetes", "a", "n\n"))
+    ):
+        try:
+            rb.scope_digest(*parts)
+            refused = False
+        except ValueError:
+            refused = True
+        check("C17", f"a newline in any scope part is refused ({i})", refused)
+    try:
+        rb.SqlReconciliationStore(lambda: None, str(ORG), scope=SCOPE, request_id="r")
+        typed = False
+    except TypeError:
+        typed = True
+    check("C18", "the organization must be a UUID", typed)
+    try:
+        rb.SqlReconciliationStore.from_environment({}, ORG, scope=SCOPE, request_id="r")
+        no_url = False
+    except ValueError:
+        no_url = True
+    check("C19", "from_environment needs SOVRA_DATABASE_URL", no_url)
+    built = rb.SqlReconciliationStore.from_environment(
+        {"SOVRA_DATABASE_URL": "sqlite://"}, ORG, scope=SCOPE, request_id="req-z"
+    )
+    check(
+        "C20",
+        "from_environment binds organization, scope and actor",
+        (built._context.organization_id, built._scope, built._actor)
+        == (ORG, SCOPE, rs.ReconciliationActor("worker", "training-worker", "req-z")),
+    )
+    check(
+        "C21",
+        "the binding satisfies FTF-0808's ReconciliationStore port",
+        asyncio.iscoroutinefunction(rb.SqlReconciliationStore.read)
+        and asyncio.iscoroutinefunction(rb.SqlReconciliationStore.write),
+    )
+
+
+# --- D: the alert event -------------------------------------------------------------------------
+
+
+def alert_fields(**over: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "organization_id": str(ORG),
+        "project_id": PROJ,
+        "job_id": JOB,
+        "lease_id": LEASE,
+        "request_id": "req-1",
+        "provider": "local_nvidia",
+        "code": "attempts_exhausted",
+        "attempts": 3,
+        "pending_charges_open": True,
+    }
+    base.update(over)
+    return base
+
+
+def accepted(fields: dict[str, Any]) -> bool:
+    try:
+        cft.emit_event("reconciliation_alert", fields)
+    except cft.ContentFreeTelemetryError:
+        return False
+    return True
+
+
+def section_d() -> None:
+    schema = cft.EVENT_SCHEMAS["reconciliation_alert"]
+    check(
+        "D1",
+        "a closed kind with exactly these fields, all required",
+        "reconciliation_alert" in cft.EVENT_KINDS
+        and set(schema) == set(alert_fields())
+        and all(spec.required for spec in schema.values()),
+    )
+    check("D2", "a well-formed alert is accepted", accepted(alert_fields()))
+    for code in vt.RECONCILIATION_CODES:
+        check(
+            "D3",
+            f"every FTF-0808 reconciliation code is an alert code ({code})",
+            accepted(alert_fields(code=code)),
+        )
+    check(
+        "D4",
+        "the alert's code set is exactly FTF-0808's",
+        cft.RECONCILIATION_ALERT_CODES == vt.RECONCILIATION_CODES
+        and cft.COMPUTE_PROVIDERS == ("local_nvidia", "byoc_kubernetes"),
+    )
+    for name, bad in {
+        "a provider code": alert_fields(code="cluster_unreachable"),
+        "free text code": alert_fields(code="Job sovra-x in ns stuck"),
+        "another provider": alert_fields(provider="aws"),
+        "negative attempts": alert_fields(attempts=-1),
+        "text attempts": alert_fields(attempts="3"),
+        "charge as int": alert_fields(pending_charges_open=1),
+        "namespace field": {**alert_fields(), "namespace": "sovra-jobs"},
+        "job name field": {**alert_fields(), "job_name": "sovra-job-x"},
+        "holder field": {**alert_fields(), "holder_ref": "holder-1"},
+        "detail field": {**alert_fields(), "detail": "x"},
+        "id with spaces": alert_fields(job_id="a b"),
+    }.items():
+        check("D5", f"refused: {name}", not accepted(bad))
+    for field in alert_fields():
+        partial = alert_fields()
+        del partial[field]
+        check("D6", f"refused without {field}", not accepted(partial))
+
+
+# --- E: the local CLI ---------------------------------------------------------------------------
+
+
+class Leases:
+    """The local_nvidia provider's LeaseStore port: one lease, releasable or stuck."""
+
+    def __init__(self, holder: str = "holder-1") -> None:
+        self.row = lp.LeaseRow(
+            lease_id=LEASE,
+            holder_ref=holder,
+            state="active",
+            device_index=0,
+            device_uuid="GPU-sim-0001",
+            device_name="SIMULATED",
+            device_memory_total_bytes=80 * 1024**3,
+            min_vram_bytes=1,
+            fencing_epoch=1,
+            acquired_at="2026-12-02T00:00:00+00:00",
+            released_at=None,
+        )
+        self.stuck = False
+        self.broken_get = False
+        self.calls: list[str] = []
+
+    def acquire(self, *a: Any, **k: Any) -> Any:
+        raise AssertionError("not used")
+
+    def get(self, lease_id: uuid.UUID) -> lp.LeaseRow:
+        self.calls.append("get")
+        if self.broken_get:
+            raise RuntimeError("down")
+        if str(lease_id) != LEASE:
+            raise lp.LeaseStoreRefused("lease_not_found")
+        return self.row
+
+    def release(self, lease_id: uuid.UUID) -> Any:
+        self.calls.append("release")
+        if self.stuck:
+            raise (
+                lp.LeaseStoreRefused("lease_store_unavailable")
+                if hasattr(lp, "LeaseStoreRefused")
+                else RuntimeError()
+            )
+        already = self.row.state == "released"
+        if not already:
+            self.row = lp.LeaseRow(
+                **{
+                    **self.row.__dict__,
+                    "state": "released",
+                    "released_at": "2026-12-02T00:01:00+00:00",
+                }
+            )
+        return self.row, already
+
+
+async def _no_sleep(_s: float) -> None:
+    return None
+
+
+class CLI:
+    def __init__(self, w: World) -> None:
+        self.w = w
+        self.leases = Leases()
+        self.store_calls: list[tuple[uuid.UUID, str]] = []
+        self.no_store = False
+        worker.VERIFIED_SLEEP = _no_sleep
+
+        def factory(environ, org, scope):
+            self.store_calls.append((org, scope))
+            return None if self.no_store else w.store(org, scope, request_id="req-cli")
+
+        worker.RECONCILIATION_STORE = factory
+
+    def __call__(self, *argv: str) -> tuple[int, dict, list[dict]]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = worker.main(list(argv), env={}, lease_store=self.leases)
+        try:
+            payload = json.loads(out.getvalue())
+        except ValueError:
+            payload = {}
+        events = []
+        for line in err.getvalue().splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                events.append({"raw": line})
+        return rc, payload, events
+
+
+def local(op: str, *extra: str, org: str = str(ORG)) -> list[str]:
+    if op == "terminate-verified":
+        return [
+            "device-lease",
+            op,
+            "--organization-id",
+            org,
+            "--project-id",
+            PROJ,
+            "--job-id",
+            JOB,
+            "--lease-id",
+            LEASE,
+            "--holder-ref",
+            "holder-1",
+            *extra,
+        ]
+    return ["device-lease", op, "--organization-id", org, "--holder-ref", "holder-1", *extra]
+
+
+def alerts(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("event") == "reconciliation_alert"]
+
+
+def restore() -> None:
+    worker.RECONCILIATION_STORE = ORIGINALS["store"]
+    worker.VERIFIED_SLEEP = ORIGINALS["sleep"]
+    worker._event_to_stderr = ORIGINALS["sink"]
+    vt.terminate_and_verify = ORIGINALS["tav"]
+
+
+def section_e() -> None:
+    key = f"{ORG}/{JOB}/{LEASE}"
+    try:
+        with world() as w:
+            cli = CLI(w)
+            rc, out, events = cli(*local("terminate-verified"))
+            check(
+                "E1",
+                f"terminate-verified on a releasable lease: CLEARED, exit 0 ({rc} {out.get('code')})",
+                rc == 0
+                and out.get("status") == "CLEARED"
+                and out.get("attempts") == 1
+                and out.get("pending_charges_open") is False,
+            )
+            check(
+                "E2",
+                "the record went TERMINATING then CLEARED (two fenced writes)",
+                [(r["state"], r["generation"], r["last_code"]) for r in w.rows()]
+                == [("CLEARED", 2, "verified_absent")]
+                and [e["details"]["state"] for e in w.audit.events] == ["TERMINATING", "CLEARED"],
+            )
+            check(
+                "E3",
+                "the lease was released exactly once, after a holder pre-read",
+                cli.leases.calls.count("release") == 1 and cli.leases.calls[0] == "get",
+            )
+            check(
+                "E4",
+                "the store is bound to the organization and the local scope",
+                cli.store_calls == [(ORG, SCOPE)],
+            )
+            check(
+                "E5",
+                "progress events are content-free log events; no alert",
+                alerts(events) == []
+                and any(
+                    e.get("message_code") == "reconciliation_cleared" and e.get("job_id") == JOB
+                    for e in events
+                )
+                and all(e.get("event") == "log" for e in events),
+            )
+            calls = len(cli.leases.calls)
+            rc, out, events = cli(*local("reconcile", "--key", key))
+            check(
+                "E6",
+                "reconcile on a CLEARED key: replay, exit 0, no provider call at all",
+                rc == 0
+                and out.get("status") == "CLEARED"
+                and out.get("replayed") is True
+                and len(cli.leases.calls) == calls
+                and events == [],
+            )
+            check("E7", "...and the record is untouched", w.rows()[0]["generation"] == 2)
+        with world() as w:
+            cli = CLI(w)
+            cli.leases.stuck = True
+            rc, out, events = cli(*local("terminate-verified"))
+            check(
+                "E8",
+                f"a lease that will not release: RECONCILIATION_REQUIRED, exit 3 ({rc} {out.get('code')})",
+                rc == 3
+                and out.get("status") == "RECONCILIATION_REQUIRED"
+                and out.get("code") == "attempts_exhausted"
+                and out.get("attempts") == vt.DEFAULT_MAX_ATTEMPTS
+                and out.get("pending_charges_open") is True,
+            )
+            check(
+                "E9",
+                "the record keeps the pending charge open",
+                [(r["state"], r["pending_charges_open"], r["attempts"]) for r in w.rows()]
+                == [("RECONCILIATION_REQUIRED", True, vt.DEFAULT_MAX_ATTEMPTS)],
+            )
+            got = alerts(events)
+            check(
+                "E10",
+                "exactly one reconciliation_alert, delivered",
+                len(got) == 1
+                and out.get("alert_raised") is True
+                and out.get("alert_delivered") is True,
+            )
+            check(
+                "E11",
+                "the alert carries exactly the closed fields",
+                got
+                and got[0]
+                == {
+                    "event": "reconciliation_alert",
+                    "organization_id": str(ORG),
+                    "project_id": PROJ,
+                    "job_id": JOB,
+                    "lease_id": LEASE,
+                    "request_id": got[0].get("request_id"),
+                    "provider": "local_nvidia",
+                    "code": "attempts_exhausted",
+                    "attempts": vt.DEFAULT_MAX_ATTEMPTS,
+                    "pending_charges_open": True,
+                }
+                and str(got[0].get("request_id", "")).startswith("terminate-"),
+            )
+            check(
+                "E12",
+                "no holder, device or free text reaches the event stream",
+                "holder-1" not in json.dumps(events) and "GPU-sim" not in json.dumps(events),
+            )
+            rc, out, events = cli(*local("reconcile", "--key", key))
+            check(
+                "E13",
+                "reconcile of a still-stuck lease: one more alert for this run, exit 3",
+                rc == 3
+                and len(alerts(events)) == 1
+                and w.rows()[0]["state"] == "RECONCILIATION_REQUIRED",
+            )
+            cli.leases.stuck = False
+            rc, out, events = cli(*local("reconcile", "--key", key))
+            check(
+                "E14",
+                "reconcile once the lease releases: CLEARED, exit 0, no alert",
+                rc == 0
+                and out.get("status") == "CLEARED"
+                and alerts(events) == []
+                and w.rows()[0]["state"] == "CLEARED"
+                and not w.rows()[0]["pending_charges_open"],
+            )
+            check(
+                "E15",
+                "reconcile drove a fresh request id and the stored ids",
+                str(out.get("record", {}).get("request_id", "")).startswith("reconcile-")
+                and out["record"]["job_id"] == JOB
+                and out["record"]["project_id"] == PROJ,
+            )
+        with world() as w:
+            cli = CLI(w)
+            cli.leases.stuck = True
+
+            def broken(event):
+                if event.kind == "reconciliation_alert":
+                    raise OSError("sink down")
+                ORIGINALS["sink"](event)
+
+            worker._event_to_stderr = broken
+            rc, out, events = cli(*local("terminate-verified"))
+            worker._event_to_stderr = ORIGINALS["sink"]
+            check(
+                "E16",
+                "a failing alert sink: reported undelivered, the stored state unchanged",
+                rc == 3
+                and out.get("alert_raised") is True
+                and out.get("alert_delivered") is False
+                and w.rows()[0]["state"] == "RECONCILIATION_REQUIRED"
+                and w.rows()[0]["pending_charges_open"] == 1,
+            )
+            orig_emit = worker.emit_event
+
+            def refusing(kind, fields):
+                if kind == "reconciliation_alert":
+                    raise cft.ContentRefusedError("x")
+                return orig_emit(kind, fields)
+
+            worker.emit_event = refusing
+            rc, out, events = cli(*local("reconcile", "--key", key))
+            worker.emit_event = orig_emit
+            check(
+                "E17",
+                "an alert the schema refuses is undelivered; the state is still stored",
+                rc == 3
+                and out.get("alert_delivered") is False
+                and w.rows()[0]["state"] == "RECONCILIATION_REQUIRED",
+            )
+        with world() as w:
+            cli = CLI(w)
+            rs.insert_record(w.session, TenantContext(organization_id=OTHER), ACTOR, values(OTHER))
+            w.session.commit()
+            unknown = cli(*local("reconcile", "--key", f"{ORG}/{JOB}/{uuid.uuid4()}"))
+            foreign = cli(*local("reconcile", "--key", f"{OTHER}/{JOB}/{LEASE}"))
+            check(
+                "E18",
+                "an unknown key and another organization's key answer identically",
+                unknown == foreign
+                and unknown[0] == 3
+                and unknown[1].get("code") == "reconciliation_record_not_found"
+                and unknown[1].get("status") == "REFUSED",
+            )
+            check("E19", "...with no provider call", cli.leases.calls == [])
+            rs.insert_record(w.session, CTX, ACTOR, values(provider="byoc_kubernetes"))
+            w.session.commit()
+            rc, out, _ = cli(*local("reconcile", "--key", f"{ORG}/{JOB}/{LEASE}"))
+            check(
+                "E20",
+                "a record of another provider is not this command's (not found)",
+                (rc, out.get("code")) == (3, "reconciliation_record_not_found")
+                and cli.leases.calls == [],
+            )
+        with world() as w:
+            cli = CLI(w)
+            rs.insert_record(
+                w.session,
+                CTX,
+                ACTOR,
+                values(scope_digest=rb.scope_digest("byoc_kubernetes", "kind-x", "ns")),
+            )
+            w.session.commit()
+            for op in ("terminate-verified", "reconcile"):
+                extra = () if op == "terminate-verified" else ("--key", f"{ORG}/{JOB}/{LEASE}")
+                rc, out, _ = cli(*local(op, *extra))
+                check(
+                    "E21",
+                    f"{op}: a record written from another scope is refused, nothing terminated",
+                    (rc, out.get("status"), out.get("code"))
+                    == (3, "REFUSED", "reconciliation_scope_mismatch")
+                    and "release" not in cli.leases.calls,
+                )
+        with world() as w:
+            cli = CLI(w)
+            cli.no_store = True
+            for op in ("terminate-verified", "reconcile"):
+                extra = () if op == "terminate-verified" else ("--key", f"{ORG}/{JOB}/{LEASE}")
+                rc, out, _ = cli(*local(op, *extra))
+                check(
+                    "E22",
+                    f"{op}: no database -> REFUSED reconciliation_store_unavailable, no provider call",
+                    (rc, out.get("status"), out.get("code"))
+                    == (3, "REFUSED", "reconciliation_store_unavailable")
+                    and cli.leases.calls == [],
+                )
+        with world() as w:
+            cli = CLI(w)
+
+            class Down:
+                async def read(self, key):
+                    raise RuntimeError("db down")
+
+                async def write(self, record):
+                    raise AssertionError("never")
+
+            worker.RECONCILIATION_STORE = lambda environ, org, scope: Down()
+            rc, out, _ = cli(*local("terminate-verified"))
+            check(
+                "E23",
+                "an unreadable record store terminates nothing",
+                (rc, out.get("code")) == (3, "reconciliation_store_unavailable")
+                and cli.leases.calls == [],
+            )
+        with world() as w:
+            cli = CLI(w)
+            cli.leases = Leases(holder="someone-else")
+            rc, out, _ = cli(*local("terminate-verified"))
+            check(
+                "E24",
+                "another holder's lease: REFUSED cleanup_owner_mismatch, not released",
+                (rc, out.get("code")) == (3, "cleanup_owner_mismatch")
+                and "release" not in cli.leases.calls,
+            )
+        seen: list[vt.TerminationRequest] = []
+
+        async def capture(request, **kw):
+            seen.append(request)
+            return vt.TerminationResult(status="CLEARED", code="cleared", attempts=1)
+
+        with world() as w:
+            cli = CLI(w)
+            vt.terminate_and_verify = capture
+            for flags, expect in (
+                ((), (vt.DEFAULT_MAX_ATTEMPTS, vt.DEFAULT_DEADLINE_SECONDS)),
+                (("--max-attempts", "1", "--deadline-seconds", "0.5"), (1, 0.5)),
+                (("--max-attempts", "5", "--deadline-seconds", "900"), (5, 900.0)),
+            ):
+                seen.clear()
+                rc, _, _ = cli(*local("terminate-verified", *flags))
+                req = seen[0] if seen else None
+                check(
+                    "E25",
+                    f"limits {flags} reach the request",
+                    rc == 0
+                    and req is not None
+                    and (req.max_attempts, req.deadline_seconds) == expect,
+                )
+                check(
+                    "E26",
+                    "the request is exactly the command's",
+                    req is not None
+                    and (
+                        req.organization_id,
+                        req.project_id,
+                        req.job_id,
+                        req.lease_id,
+                        req.provider,
+                        req.holder_ref,
+                    )
+                    == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1")
+                    and req.request_id.startswith("terminate-")
+                    and req.backoff_seconds == vt.DEFAULT_BACKOFF_SECONDS,
+                )
+            rs.insert_record(
+                w.session,
+                CTX,
+                ACTOR,
+                values(state="RECONCILIATION_REQUIRED", attempts=3, last_code="attempts_exhausted"),
+            )
+            w.session.commit()
+            seen.clear()
+            rc, _, _ = cli(
+                *local(
+                    "reconcile",
+                    "--key",
+                    f"{ORG}/{JOB}/{LEASE}",
+                    "--max-attempts",
+                    "2",
+                    "--deadline-seconds",
+                    "60",
+                )
+            )
+            req = seen[0] if seen else None
+            check(
+                "E27",
+                "reconcile builds the request from the stored record and the given limits",
+                rc == 0
+                and req is not None
+                and (
+                    req.organization_id,
+                    req.project_id,
+                    req.job_id,
+                    req.lease_id,
+                    req.provider,
+                    req.holder_ref,
+                    req.max_attempts,
+                    req.deadline_seconds,
+                )
+                == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1", 2, 60.0)
+                and req.request_id.startswith("reconcile-"),
+            )
+            vt.terminate_and_verify = ORIGINALS["tav"]
+            for flags in (
+                ("--deadline-seconds", "0"),
+                ("--deadline-seconds", "-1"),
+                ("--deadline-seconds", "900.001"),
+                ("--deadline-seconds", "nan"),
+                ("--max-attempts", "0"),
+                ("--max-attempts", "6"),
+            ):
+                for op in ("terminate-verified", "reconcile"):
+                    extra = () if op == "terminate-verified" else ("--key", f"{ORG}/{JOB}/{LEASE}")
+                    calls = list(cli.leases.calls)
+                    rc, out, _ = cli(*local(op, *extra, *flags))
+                    check(
+                        "E28",
+                        f"{op} {flags}: usage error (the limits may only lower), nothing run",
+                        rc == 2 and out == {} and cli.leases.calls == calls,
+                    )
+            for name, argv in {
+                "undashed org": local("terminate-verified", org=ORG.hex),
+                "braced org": local("terminate-verified", org="{" + str(ORG) + "}"),
+                "project not a UUID": [
+                    a if a != PROJ else "proj-1" for a in local("terminate-verified")
+                ],
+                "job not a UUID": [a if a != JOB else "job-1" for a in local("terminate-verified")],
+                "lease not a UUID": [
+                    a if a != LEASE else "lease-1" for a in local("terminate-verified")
+                ],
+            }.items():
+                rc, out, _ = cli(*argv)
+                check("E29", f"{name}: usage error", rc == 2 and out == {})
+    finally:
+        restore()
+
+
+# --- F: the BYOC CLI ----------------------------------------------------------------------------
+
+
+def _load_0804():
+    spec = importlib.util.spec_from_file_location(
+        "t0804", ROOT / "tests" / "tasks" / "test_ftf_0804.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    with redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def section_f() -> None:
+    t4 = _load_0804()
+    saved = {
+        n: getattr(worker, n)
+        for n in ("KUBECTL_FACTORY", "BYOC_CONTROLS", "BYOC_JOB_LEASES", "BYOC_IDENTITY_KEY")
+    }
+    byoc_scope = rb.scope_digest("byoc_kubernetes", "kind-x", t4.NS)
+
+    def cli(k, *argv):
+        rc, payload, err = t4.run_cli(list(argv), k)
+        events = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+        return rc, payload, events
+
+    try:
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            job = str(uuid.uuid4())
+            argv = [
+                "byoc-kubernetes",
+                "terminate-verified",
+                *t4.scope(),
+                "--job-id",
+                job,
+                "--lease-id",
+                lease.lease_id,
+            ]
+            rc, out, events = cli(k, *argv)
+            check(
+                "F1",
+                f"BYOC terminate-verified: CLEARED, exit 0 ({rc} {out.get('code')})",
+                rc == 0 and out.get("status") == "CLEARED" and not k.jobs,
+            )
+            check(
+                "F2",
+                "the Job's durable lease was released by the provider's own terminate",
+                t4.leases_of(k).rows[lease.lease_record_id].state == "released",
+            )
+            row = w.rows()[0]
+            check(
+                "F3",
+                "the record is CLEARED in the BYOC scope of this context and namespace",
+                (row["state"], row["provider"], row["scope_digest"], row["project_id"])
+                == ("CLEARED", "byoc_kubernetes", byoc_scope, t4.PROJ),
+            )
+            key = row["record_key"]
+            kube_calls = len(k.calls) if hasattr(k, "calls") else None
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            check(
+                "F4",
+                "BYOC reconcile of a CLEARED key replays, exit 0, no cluster call",
+                rc == 0
+                and out.get("replayed") is True
+                and (kube_calls is None or len(k.calls) == kube_calls),
+            )
+            other_ctx = [
+                "--context" if a == "--context" else ("kind-y" if a == "kind-x" else a)
+                for a in t4.scope()
+            ]
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key)
+            check(
+                "F5",
+                "another cluster context: reconciliation_scope_mismatch",
+                (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
+            )
+            other_proj = [
+                "66666666-6666-4666-8666-666666666666" if a == t4.PROJ else a for a in t4.scope()
+            ]
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_proj, "--key", key)
+            check(
+                "F6",
+                "another project: answered as not found",
+                (rc, out.get("code")) == (3, "reconciliation_record_not_found"),
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            k.delete_keeps = True
+            job = str(uuid.uuid4())
+            rc, out, events = cli(
+                k,
+                "byoc-kubernetes",
+                "terminate-verified",
+                *t4.scope(),
+                "--job-id",
+                job,
+                "--lease-id",
+                lease.lease_id,
+            )
+            got = alerts(events)
+            check(
+                "F7",
+                f"a Job that will not die: RECONCILIATION_REQUIRED, exit 3, one alert ({rc} {out.get('code')} {len(got)})",
+                rc == 3
+                and out.get("status") == "RECONCILIATION_REQUIRED"
+                and out.get("pending_charges_open") is True
+                and len(got) == 1
+                and got[0]["provider"] == "byoc_kubernetes"
+                and got[0]["lease_id"] == lease.lease_id,
+            )
+            check(
+                "F8",
+                "the stored record keeps the charge open; the Job still exists",
+                w.rows()[0]["state"] == "RECONCILIATION_REQUIRED"
+                and w.rows()[0]["pending_charges_open"] == 1
+                and lease.job_name in k.jobs,
+            )
+            check(
+                "F9",
+                "no namespace or job name reaches the alert",
+                t4.NS not in json.dumps(got) and lease.job_name not in json.dumps(got),
+            )
+            k.delete_keeps = False
+            rc, out, events = cli(
+                k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", w.rows()[0]["record_key"]
+            )
+            check(
+                "F10",
+                f"reconcile once the Job can go: CLEARED, exit 0, no alert ({rc} {out.get('code')})",
+                rc == 0
+                and out.get("status") == "CLEARED"
+                and alerts(events) == []
+                and not k.jobs
+                and w.rows()[0]["state"] == "CLEARED",
+            )
+    finally:
+        for n, v in saved.items():
+            setattr(worker, n, v)
+        restore()
+
+
+def main() -> None:
+    section_a()
+    section_b()
+    section_c()
+    section_d()
+    section_e()
+    section_f()
+    if FAILURES:
+        for failure in FAILURES[:120]:
+            print(failure, file=sys.stderr)
+        print(f"{len(FAILURES)} failure(s) of {CHECKS[0]} checks", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK {CID}: {CHECKS[0]} checks")
+
+
+if __name__ == "__main__":
+    main()
