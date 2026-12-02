@@ -1102,8 +1102,8 @@ def test_crud_contracts() -> None:
             page,
         ),
     ):
-        audits: list[dict[str, Any]] = []
         for answer in (result, token_mod.GitHubConnectionError("down")):
+            audits: list[dict[str, Any]] = []
 
             def resolve(*_a: object, answer: object = answer, **_k: object) -> object:
                 if isinstance(answer, Exception):
@@ -1136,9 +1136,12 @@ def test_crud_contracts() -> None:
                     cid,
                     f"{entry}: a GitHub error is audited, committed and re-raised ({out!r})",
                     out is answer
-                    and audits[-1]["details"]["reason"] == "GitHubConnectionError"
+                    and len(audits) == 1
+                    and audits[0]["details"]["reason"] == "GitHubConnectionError"
                     and session.commit.called,
                 )
+            # The capture CRUD's success path (it stores a snapshot) is proven against real
+            # Postgres in tests/integration/test_ftf_h027_p4c_c_project_profile.py.
             elif module is not snapshot_crud:
                 check(
                     cid,
@@ -1179,8 +1182,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "the boundary's floor ignored",
-        r"if _RANK\[floor\] > _RANK\[effective\]:",
-        "if False:",
+        r"effective = max\(effective, boundary\.profile, key=_RANK\.__getitem__\)",
+        "pass",
     ),
     (HELPER, "any declared surface accepted", r"ACQUISITION_SURFACE, url\)", '"data", url)'),
     (

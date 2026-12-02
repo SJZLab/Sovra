@@ -42,8 +42,9 @@ ACQUISITION_SURFACE = "source"
 ACQUISITION_REFUSAL_MESSAGE = (
     "the destination is not permitted by the project's security profile or the private boundary"
 )
-# Least to most restrictive (FTF-0402's SECURITY_PROFILE_LEVELS).
-_RANK = {"standard": 0, "zero_egress": 1, "air_gapped": 2}
+# Least to most restrictive: FTF-0402's SECURITY_PROFILE_LEVELS, the same tuple the boundary
+# parser admits, so a parsed boundary's profile always ranks.
+_RANK = {name: rank for rank, name in enumerate(pb.SECURITY_PROFILE_LEVELS)}
 
 R = TypeVar("R")
 
