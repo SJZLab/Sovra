@@ -594,6 +594,9 @@ def section_resolve_precheck(live: Any) -> None:
                     q=queue.id,
                 ),
             )
+        # `localhost` may also resolve to ::1, which the loopback-IPv4 policy rightly refuses: the
+        # allowed leg dials the binding's IPv4 literal.
+        live.bind_argilla()
         with P4I.running_app(app_for(live, argilla_policy_factory=lambda: narrow)) as address:
             c = P4I.Client(address)
             c.login("admin", live.subjects["admin"])

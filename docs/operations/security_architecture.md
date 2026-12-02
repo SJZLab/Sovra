@@ -94,7 +94,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-PROF-02 Effect-level profile enforcement | certified | live (storage path, opt-in) | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
 | C-PROF-03 External provider and judge denial | certified | operator-cli | `packages/security/external_provider_denial.py` :: `authorize_external_provider` |
 | C-NET-01 Network-policy templates | certified | library-only | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
-| C-TEL-01 Content-free telemetry | certified | library-only | `packages/security/content_free_telemetry.py` :: `emit_event` |
+| C-TEL-01 Content-free telemetry | certified | operator-cli | `packages/security/content_free_telemetry.py` :: `emit_event` |
 | C-EGR-01 Canary secrets and egress verification | certified | library-only | `packages/security/egress_capture_verification.py` :: `verify_egress` |
 | C-EGR-02 Zero-egress qualification report | certified | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
 | C-PRIV-01 Declared private boundary and metadata-only workflow history | certified | live (storage path, opt-in) | `packages/security/privacy_boundary.py` :: `load_private_boundary` |
@@ -103,8 +103,8 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
 | C-PROV-01 Provisioning security policies | merged-unreviewed | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
-| C-REV-01 Reviewer identity and revocation | certified | library-only | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
-| C-REV-02 Review queue and response integrity | certified | library-only | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
+| C-REV-01 Reviewer identity and revocation | certified | live | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
+| C-REV-02 Review queue and response integrity | certified | live | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
 | C-REV-03 Immutable review export | not-built | none | (FTF-R006-P3, FTF-0520) |
 | C-SRC-01 Untrusted source acquisition boundary | certified | library-only | `apps/api/app/target_connectors/source_boundary.py` :: `scan_local_repository_boundary` |
 | C-COMP-01 Authenticated internal component bindings | certified | live | `apps/api/app/component_bindings/component_binding_routes.py` :: `build_component_binding_router` |
@@ -128,7 +128,7 @@ current behavior.
 | R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Follow-up FTF-0909-F1 residuals: the evidence digest is a self-digest, so a writer with access to the evidence directory can rewrite evidence and digest together; a `qualified` verdict is unreachable today because five probes are hard-coded as not runnable (cloud node, GPU node, owner gateway key, Temporal history, the FTF-H027-P3 cluster tests). Pinned by `tests/tasks/test_ftf_0909.py`. | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
 | R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py`. | tested | C-GPU-01 | FTF-0802, FTF-0803 |
 | R06 | Provisioning security policies are not certified on main yet (round 2 merged in PR #1156; certification recorded by tracker PR #1160). | by-construction | C-PROV-01 | FTF-0805 |
-| R07 | Review identity and queue integrity are proven against a real Argilla server in CI, but no API route exposes review yet, and no export exists, so export integrity is unproven. | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
+| R07 | Review identity, queue integrity and the approved export are proven against a real Argilla server in CI and exposed through API routes (FTF-R006-P4 certified, P5a provisional); poison/PII revalidation at export time and the Argilla lifecycle record are still open (FTF-R006-P5b). | by-construction | C-REV-01, C-REV-02, C-REV-03 | FTF-R006-P3, FTF-0520 |
 | R08 | No container image scan, SBOM or artifact signing exists, so a vulnerable base image or a swapped artifact is not detected before release. | by-construction | C-SCAN-03 | FTF-1507, FTF-1508, FTF-1509 |
 | R09 | Tenant isolation is proven on API and database paths. On the live upload path, object keys are generated by the server and held in RLS-scoped session rows, and the merge-blocking `check_s3_identity` gate checks bucket identity; but the read-side key validator has no live caller, and there is no cache or model-serving path to test yet. Pinned by `tests/security/tenant_isolation_suite.py`. | tested | C-TEN-01, C-TEN-03 | FTF-1501, FTF-H024 |
 | R10 | The in-memory session revocation and refresh-token stores are per process; a multi-instance deployment does not share revocations. | by-construction | C-AUTH-01 | FTF-1812 |
@@ -388,9 +388,10 @@ controls:
       - packages/security/content_free_telemetry.py::emit_event
     tests:
       - tests/tasks/test_ftf_0903.py
-    wiring: library-only
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
     proof: Bounded schemas refuse snippets, tracebacks and prompt text.
-    limits: Only the private boundary module emits through it; see R02.
+    limits: Emitted from the training worker entry point; no API route emits through it; see R02.
   - id: C-EGR-01
     title: Canary secrets and egress capture verification
     areas: [zero_egress_qualification, zero_egress_canary, secret_leakage]
@@ -527,9 +528,10 @@ controls:
       - tests/tasks/test_ftf_r006_p1b.py
       - tests/integration/test_argilla_identity_scope.py
       - tests/integration/test_argilla_real_server.py
-    wiring: library-only
+    wiring: live
+    entry: [apps/api/app/reviews/review_queue_routes.py]
     proof: Real argilla-server in CI rejects a wrong or missing key; a revoked reviewer cannot write.
-    limits: No API route exposes review yet; see R07.
+    limits: The review routes (FTF-R006-P5a) converge a reviewer before each response and finish pending revocations; they are PROVISIONAL until certified; see R07.
   - id: C-REV-02
     title: Review queue and response integrity (optimistic concurrency, drift reconciliation)
     areas: [review_export_integrity]
@@ -542,9 +544,10 @@ controls:
     tests:
       - tests/tasks/test_ftf_r006_p2.py
       - tests/integration/test_argilla_review_queue.py
-    wiring: library-only
+    wiring: live
+    entry: [apps/api/app/reviews/review_queue_routes.py]
     proof: Queue built from a real dataset version against a real argilla-server 2.8.0; drift is detected, never silently accepted.
-    limits: No API route; no export; see R07.
+    limits: Served by the FTF-R006-P5a routes and exported by the FTF-R006-P4 routes; P5a is PROVISIONAL until certified; see R07.
   - id: C-REV-03
     title: Immutable review export
     areas: [review_export_integrity]
