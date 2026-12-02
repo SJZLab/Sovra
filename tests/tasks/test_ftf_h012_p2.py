@@ -798,6 +798,24 @@ def part_r() -> None:
             f"sslmode {mode} to {host} with allowlist {nets}: {want} (got {got})",
             got == want,
         )
+    saved = pg.resolve_and_validate
+    try:
+        # A name answering one private and one public address: `require` needs every address
+        # inside a declared private network; verify-full does not.
+        pg.resolve_and_validate = lambda host, port, policy: [(2, "10.20.0.5"), (2, public)]
+        for mode, want in (("require", "source_config_invalid"), ("verify-full", None)):
+            got = code_of(
+                lambda mode=mode: pg.resolve_source_address(
+                    grant(sslmode=mode, host="crm.example"), NETS, None
+                )
+            )
+            check(
+                "R-TLS",
+                f"{mode} to a name answering private+public: {want} (got {got})",
+                got == want,
+            )
+    finally:
+        pg.resolve_and_validate = saved
     inside = boundary_with(
         [
             {

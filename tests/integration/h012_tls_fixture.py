@@ -190,7 +190,6 @@ class TlsPostgresProxy:
                     continue
                 if length == 8 and code == _SSL_REQUEST:
                     client.sendall(b"S")
-                    tls = self.context.wrap_socket(client, server_side=True)
                     break
                 client.close()  # a plaintext startup: refused (never plaintext)
                 return
@@ -198,35 +197,70 @@ class TlsPostgresProxy:
             with contextlib.suppress(OSError):
                 client.close()
             return
-        upstream = socket.create_connection(self.upstream)
-        # One thread per connection: an SSL socket must not be read and written concurrently.
+        # TLS runs over memory BIOs: select() watches only the plain sockets, and every byte
+        # OpenSSL has buffered is drained after each read, so nothing waits on a readiness
+        # signal an SSL socket can hide (read-ahead, post-handshake messages).
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = self.context.wrap_bio(incoming, outgoing, server_side=True)
+        upstream: socket.socket | None = None
         sent = 0
+
+        def flush() -> None:
+            data = outgoing.read()
+            if data:
+                client.sendall(data)
+
+        def drain(to: socket.socket) -> None:
+            while True:
+                try:
+                    plain = tls.read(65536)
+                except ssl.SSLWantReadError:
+                    break
+                if not plain:
+                    raise ConnectionError("closed")
+                to.sendall(plain)
+            flush()
+
         try:
             while True:
-                ready = [tls] if tls.pending() else []
-                if not ready:
-                    ready, _, _ = select.select([tls, upstream], [], [], 120)
-                    if not ready:
+                try:
+                    tls.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    flush()
+                    data = client.recv(65536)
+                    if not data:
                         return
-                for sock in ready:
-                    if sock is tls:
-                        data = tls.recv(65536)
-                        if not data:
-                            return
-                        upstream.sendall(data)
-                    else:
-                        data = upstream.recv(65536)
-                        if not data:
-                            return
-                        if limit is not None and sent + len(data) > limit:
-                            tls.sendall(data[: limit - sent])
-                            return
-                        tls.sendall(data)
-                        sent += len(data)
-        except (OSError, ssl.SSLError):
+                    incoming.write(data)
+            flush()
+            upstream = socket.create_connection(self.upstream)
+            drain(upstream)
+            while True:
+                ready, _, _ = select.select([client, upstream], [], [], 120)
+                if not ready:
+                    return
+                if client in ready:
+                    data = client.recv(65536)
+                    if not data:
+                        return
+                    incoming.write(data)
+                    drain(upstream)
+                if upstream in ready:
+                    data = upstream.recv(65536)
+                    if not data:
+                        return
+                    if limit is not None and sent + len(data) > limit:
+                        tls.write(data[: limit - sent])
+                        flush()
+                        return
+                    tls.write(data)
+                    sent += len(data)
+                    flush()
+        except (OSError, ConnectionError, ssl.SSLError):
             pass
         finally:
             with contextlib.suppress(OSError):
-                tls.close()
-            with contextlib.suppress(OSError):
-                upstream.close()
+                client.close()
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()

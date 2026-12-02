@@ -83,6 +83,15 @@ PART = 5 * MIB
 BAO_ADDRESS = "http://127.0.0.1:18513"
 BAO_TOKEN = f"sovra-h012p2-{uuid.uuid4().hex}"
 
+# Each write privilege on its own (table-level UPDATE, DELETE, TRUNCATE; a column-level UPDATE):
+# any one of them makes the grant writable.
+WRITE_GRANTS = {
+    "w_update": "UPDATE",
+    "w_delete": "DELETE",
+    "w_truncate": "TRUNCATE",
+    "w_column": "UPDATE (v)",
+}
+
 
 def _load(name: str) -> Any:
     spec = importlib.util.spec_from_file_location(name[:-3], HERE / name)
@@ -206,6 +215,9 @@ def _seed_source(owner_dsn: str, suffix: str) -> dict[str, Any]:
         conn.execute("CREATE TABLE app.sink (n int)")
         conn.execute("CREATE TABLE app.writable (id bigint PRIMARY KEY, v text)")
         conn.execute("INSERT INTO app.writable VALUES (1, 'a')")
+        for name in WRITE_GRANTS:
+            conn.execute(f"CREATE TABLE app.{name} (id bigint PRIMARY KEY, v text)")
+            conn.execute(f"INSERT INTO app.{name} VALUES (1, 'a')")
         conn.execute(
             "CREATE FUNCTION app.side_effect(n int) RETURNS int LANGUAGE plpgsql VOLATILE AS "
             "$$ BEGIN INSERT INTO app.sink VALUES (n); RETURN n; END $$"
@@ -216,6 +228,8 @@ def _seed_source(owner_dsn: str, suffix: str) -> dict[str, Any]:
         conn.execute(f"GRANT USAGE ON SCHEMA app TO {role}")
         conn.execute(f"GRANT SELECT (id, subject, body, team) ON app.tickets TO {role}")
         conn.execute(f"GRANT SELECT, INSERT ON app.writable TO {role}")
+        for name, privilege in WRITE_GRANTS.items():
+            conn.execute(f"GRANT SELECT, {privilege} ON app.{name} TO {role}")
         for table in ("dupes", "nullkey", "numkey", "textkeys", "uuidkeys", "writer"):
             conn.execute(f"GRANT SELECT ON app.{table} TO {role}")
         conn.execute(f"GRANT INSERT ON app.sink TO {role}")
@@ -659,6 +673,16 @@ def _run(migration_url: str, app_password: str) -> None:
                 422,
                 "source_role_can_write",
                 {},
+            ),
+            *(
+                (
+                    f"a role holding only {privilege} besides SELECT",
+                    connect(grant(table=name, columns=["id", "v"], filters=[])),
+                    422,
+                    "source_role_can_write",
+                    {},
+                )
+                for name, privilege in WRITE_GRANTS.items()
             ),
             (
                 "a read that would write",

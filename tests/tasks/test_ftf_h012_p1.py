@@ -37,6 +37,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -2953,11 +2954,29 @@ def part_v() -> None:
         cid5 = w.connect()
         fifth, _ = w.start(cid5, "key-internal", name="internal")
         saved_commit = store.commit_progress
-        store.commit_progress = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+        store.commit_progress = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("bug sovra-secret-detail")
+        )
+        logged: list[str] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                logged.append(record.getMessage())
+
+        capture = _Capture()
+        service_log = logging.getLogger(service.__name__)
+        service_log.addHandler(capture)
         try:
             hurt = w.run(cid5, fifth["id"])
         finally:
             store.commit_progress = saved_commit
+            service_log.removeHandler(capture)
+        check(
+            "V-INTERNAL",
+            f"only the exception type is logged, never its text ({logged})",
+            any("RuntimeError" in line for line in logged)
+            and not any("sovra-secret-detail" in line for line in logged),
+        )
         check(
             "V-INTERNAL",
             f"an unexpected exception is blocked / internal_error with the lease released ({hurt['status']}, {hurt['last_error']})",
