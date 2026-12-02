@@ -152,6 +152,12 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
+    notes: >-
+      GPU training cannot run inside this placement: the training worker holds no device (FTF-0803
+      keeps GPU access off the Factory's product services; only vllm holds the one NVIDIA
+      reservation). Here it runs its CPU commands and reports BLOCKED (nvidia_smi_not_found) for a
+      GPU job. Wiring a GPU worker into the placement is FTF-R008-P2, under the same exact-value
+      rule FTF-0803 applies to vllm.
   - id: evaluation-worker
     kind: factory_process
     owner: factory
