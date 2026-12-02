@@ -235,7 +235,7 @@ GH: dict[str, Any] = {"base_url": BASE, "policy": POLICY}
 REPO: dict[str, Any] = {**GH, "token": "ghs_test", "repository_identity": "o/r"}
 
 # (criterion, call taking a security profile, the module's refusal class)
-RESOLVERS: list[tuple[str, Callable[[object], Any], type[Exception]]] = [
+RESOLVERS: list[tuple[str, Callable[[Any], Any], type[Exception]]] = [
     (
         "GITHUB_ACCESS",
         lambda p: token_mod.validate_github_repository_access(

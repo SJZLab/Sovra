@@ -582,7 +582,8 @@ def test_invalid_pagination_is_refused_before_any_request() -> None:
             resolver.list_branches(
                 token="valid-token",
                 repository_identity=_REPO,
-                page=bad_page,  # type: ignore[arg-type], security_profile="standard"
+                page=bad_page,  # type: ignore[arg-type]
+                security_profile="standard",
             )
             rejected = False
         except resolver.InvalidPaginationError:

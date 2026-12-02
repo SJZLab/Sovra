@@ -38,6 +38,9 @@ from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
+import app.target_connectors.github_branch_ref_crud as github_branch_ref_crud  # noqa: E402
+import app.target_connectors.github_repository_listing_crud as github_repository_listing_crud  # noqa: E402
+import app.target_connectors.github_source_snapshot_crud as github_source_snapshot_crud  # noqa: E402
 from app.auth.organization_workspace_schema import (  # noqa: E402
     Organization,
     Workspace,
@@ -45,11 +48,6 @@ from app.auth.organization_workspace_schema import (  # noqa: E402
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
-from app.target_connectors import (  # noqa: E402
-    github_branch_ref_crud,
-    github_repository_listing_crud,
-    github_source_snapshot_crud,
-)
 from app.target_connectors.github_app_token_read_only_secret_integration import (  # noqa: E402
     GitHubDestinationRefusedError,
 )

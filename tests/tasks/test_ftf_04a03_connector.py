@@ -493,7 +493,8 @@ def test_pagination_parameters_validated_before_any_request() -> None:
             listing.list_accessible_repositories(
                 token="valid-token",
                 page=1,
-                per_page=bad_per_page,  # type: ignore[arg-type], security_profile="standard"
+                per_page=bad_per_page,  # type: ignore[arg-type]
+                security_profile="standard",
             )
             rejected = False
         except listing.InvalidPaginationError:
