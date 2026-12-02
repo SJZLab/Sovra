@@ -94,7 +94,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-PROF-02 Effect-level profile enforcement | certified | live (storage path, opt-in) | `packages/security/security_profile_enforcement.py` :: `enforce_effect` |
 | C-PROF-03 External provider and judge denial | certified | operator-cli | `packages/security/external_provider_denial.py` :: `authorize_external_provider` |
 | C-NET-01 Network-policy templates | certified | library-only | `packages/security/network_policy_templates.py` :: `render_network_policy_manifest` |
-| C-TEL-01 Content-free telemetry | certified | library-only | `packages/security/content_free_telemetry.py` :: `emit_event` |
+| C-TEL-01 Content-free telemetry | certified | operator-cli | `packages/security/content_free_telemetry.py` :: `emit_event` |
 | C-EGR-01 Canary secrets and egress verification | certified | library-only | `packages/security/egress_capture_verification.py` :: `verify_egress` |
 | C-EGR-02 Zero-egress qualification report | certified | operator-cli | `packages/security/zero_egress_qualification_report.py` :: `build_qualification_report` |
 | C-PRIV-01 Declared private boundary and metadata-only workflow history | certified | live (storage path, opt-in) | `packages/security/privacy_boundary.py` :: `load_private_boundary` |
@@ -102,7 +102,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-MOD-01 Authorized catalog and revocation | certified | live | `packages/litellm_client/access_guard.py` :: `require_model_access` |
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
-| C-PROV-01 Provisioning security policies | merged-unreviewed | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
+| C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-REV-01 Reviewer identity and revocation | certified | library-only | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
 | C-REV-02 Review queue and response integrity | certified | library-only | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
 | C-REV-03 Immutable review export | not-built | none | (FTF-R006-P3, FTF-0520) |
@@ -123,7 +123,7 @@ current behavior.
 | ID | Risk | Basis | Control | Owner task |
 |---|---|---|---|---|
 | R01 | CSRF: the CSRF check is built and tested but no `/api/v1` route uses it. The only mitigation in the running app is the `Secure`, `HttpOnly`, `SameSite=Lax` session cookie set by `build_oidc_login_router`, which stops cross-site POST from carrying the cookie on current browsers but is not a token check. | by-construction | C-CSRF-01 | FTF-1503 follow-up wiring |
-| R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen, the zero-egress judge policy and the split-leakage engine call `enforce_effect` but have no live entry point; content-free telemetry and the workflow payload policy have no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
+| R02 | Effect-level profile enforcement is live only on the object-storage path through the private boundary (see R15). External provider and judge denial run only inside the zero-egress qualification command; the Inspect provider screen, the zero-egress judge policy and the split-leakage engine call `enforce_effect` but have no live entry point; content-free telemetry is emitted only by the BYOC Kubernetes operator commands (no HTTP route emits through it), and the workflow payload policy has no live caller. A private project's model, judge, source and serving calls are protected today by the project profile selection (C-PROF-01) and the outbound guard (C-OUT-01), not by per-effect checks. | by-construction | C-PROF-02, C-PROF-03, C-TEL-01, C-PRIV-01 | FTF-H027-P4b, FTF-R012 |
 | R03 | Network policy is proven on a local `kind` cluster with Calico in CI, not on the production cluster or CNI. A cluster whose CNI does not enforce NetworkPolicy (for example kindnet) is reported BLOCKED by the provisioning probe, not passed. Pinned by `tests/integration/test_ftf_0902_network_policy_enforcement.py` and `tests/integration/test_ftf_0805_provisioning_security.py`. | tested | C-NET-01, C-PROV-01 | FTF-0805, FTF-1812 |
 | R04 | The zero-egress qualification report is evidence about the probes that ran, on the boundary, config and image they ran against. It is not a blanket no-leak guarantee: an unprobed path, a new image or a changed policy is not covered. Follow-up FTF-0909-F1 residuals: the evidence digest is a self-digest, so a writer with access to the evidence directory can rewrite evidence and digest together; a `qualified` verdict is unreachable today because five probes are hard-coded as not runnable (cloud node, GPU node, owner gateway key, Temporal history, the FTF-H027-P3 cluster tests). Pinned by `tests/tasks/test_ftf_0909.py`. | tested | C-EGR-01, C-EGR-02 | FTF-0909 |
 | R05 | The device lease has no expiry or reaping: a worker that dies holding a lease keeps the device until an operator terminates the lease. Expiry belongs to FTF-0802 (worker heartbeat). The L2 certifier also recorded that release is not bound to the holder or the fencing epoch, and that the application role can INSERT a row with a chosen `fencing_epoch` (both passed to FTF-0802). The lease has never run on a real NVIDIA GPU (BLOCKED_EXTERNAL). Pinned by `tests/integration/test_ftf_0803_p2_device_leases.py`. | tested | C-GPU-01 | FTF-0802, FTF-0803 |
@@ -388,9 +388,10 @@ controls:
       - packages/security/content_free_telemetry.py::emit_event
     tests:
       - tests/tasks/test_ftf_0903.py
-    wiring: library-only
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
     proof: Bounded schemas refuse snippets, tracebacks and prompt text.
-    limits: Only the private boundary module emits through it; see R02.
+    limits: Emitted by the private boundary module and by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b); no HTTP route emits through it; see R02.
   - id: C-EGR-01
     title: Canary secrets and egress capture verification
     areas: [zero_egress_qualification, zero_egress_canary, secret_leakage]
@@ -502,7 +503,7 @@ controls:
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
-    status: merged-unreviewed
+    status: certified
     tasks: [FTF-0805]
     implementation:
       - workers/training/provisioning_security_policies.py::admit_provisioning
@@ -514,7 +515,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: On kind with Calico, admission turns red naming the control when the NetworkPolicy, Pod Security level, cluster-admin binding, ResourceQuota or token automount is wrong; on kindnet it is BLOCKED.
-    limits: Merged in PR #1145 and round 2 PR #1156 (merge 36d8ad45); its L2 certification is recorded by tracker PR #1160, and this page moves to certified once that is on main (the test warns until then); local kind cluster only; see R03 and R06.
+    limits: Local kind cluster only; see R03 and R06.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
