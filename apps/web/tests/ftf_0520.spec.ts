@@ -1,0 +1,594 @@
+// @vitest-environment jsdom
+//
+// FTF-0520-P1 -- Dataset report (component/DOM level). Renders the real `DatasetReport` against a
+// route-table `fetch` whose bodies are shaped as the live routes serialize them
+// (tests/support/ftf_0520_fixtures.ts). Real-router coverage is the real-API job
+// (tests/integration/test_ftf_0520_ui_real_api.py); real-Chromium coverage is
+// ftf_0520_browser.spec.ts; the "/" path is ftf_wire_pages.spec.ts.
+//
+// Clause map (each test names the acceptance clause it proves):
+//   AC1  actual counts, hashes, lineage, quality findings, purpose grants and split statistics
+//   AC3  Argilla-backed review / provenance / export and canonical validation, in this one UI
+//   NEG1 no hardcoded Ready / count / 0-leakage badge; incomplete validation stays pending after reload
+//   NEG2 no direct vendor-UI bypass (no link to or frame of Argilla)
+//   STATES loading / empty / blocked / error / success per section
+import { createElement } from "react";
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+import {
+  DatasetReport,
+  grantFor,
+  parseDataset,
+  parseExportPage,
+  parseManifest,
+  parseQueuePage,
+} from "../components/dataset-factory/dataset_report_ui";
+import { M0520, REPORT_ERRORS } from "../components/dataset-factory/strings_0520";
+import {
+  API,
+  DATASET,
+  EXPORT_DONE,
+  EXPORT_FAILED,
+  EXPORT_PENDING,
+  MANIFEST,
+  ORG,
+  OTHER_DATASET,
+  OTHER_MANIFEST,
+  OTHER_QUEUE,
+  PROJECT,
+  QUEUE,
+  RESULT_DATASET,
+  URLS,
+  dataset,
+  exportRow,
+  fullRoutes,
+  manifestDetail,
+  manifestSummary,
+  pendingRoutes,
+  queue,
+  quality,
+  sha,
+  source,
+  type RouteTable,
+} from "./support/ftf_0520_fixtures";
+
+let routes: RouteTable = {};
+const calls: string[] = [];
+
+function install(table: RouteTable) {
+  routes = table;
+  calls.length = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = String(url).slice(API.length);
+      calls.push(path);
+      const hit = routes[path];
+      if (hit === undefined)
+        return new Response(JSON.stringify({ detail: "not_found" }), { status: 404 });
+      if (hit[0] === -1) throw new TypeError("Failed to fetch");
+      return new Response(JSON.stringify(hit[1]), {
+        status: hit[0],
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+}
+
+function mount(locale: "en" | "ar" = "en", datasetId = DATASET) {
+  return render(
+    createElement(DatasetReport, {
+      apiBaseUrl: API,
+      organizationId: ORG,
+      projectId: PROJECT,
+      datasetId,
+      locale,
+    }),
+  );
+}
+
+const sectionEl = (key: string) => screen.getByTestId(`section-${key}`);
+const settled = async () =>
+  waitFor(() => {
+    for (const id of [
+      "dataset-loading",
+      "lineage-loading",
+      "quality-loading",
+      "mapping-loading",
+      "splits-loading",
+      "review-loading",
+    ])
+      expect(screen.queryByTestId(id)).toBeNull();
+  });
+
+beforeEach(() => install(fullRoutes()));
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+test("AC1 dataset facts: name, version, purpose, content hash and size are the server's", async () => {
+  mount();
+  await settled();
+  expect(screen.getByTestId("dataset-name").textContent).toBe("support-conversations");
+  expect(screen.getByTestId("dataset-version").textContent).toBe("3");
+  expect(screen.getByTestId("dataset-purpose").textContent).toBe("training");
+  expect(screen.getByTestId("dataset-sha").textContent).toBe(sha("1"));
+  expect(screen.getByTestId("dataset-size").textContent).toBe("1,048,576");
+  expect(screen.getByTestId("dataset-created-by").textContent).toBe("user-ml");
+  expect(screen.getByTestId("report-dataset-label").textContent).toBe("support-conversations v3");
+});
+
+test("AC1 lineage: the upload session is read from the dataset, the source from the session", async () => {
+  mount();
+  await settled();
+  expect(calls).toContain(URLS.upload);
+  expect(calls).toContain(URLS.source);
+  expect(calls.indexOf(URLS.upload)).toBeGreaterThan(calls.indexOf(URLS.dataset));
+  expect(calls.indexOf(URLS.source)).toBeGreaterThan(calls.indexOf(URLS.upload));
+  expect(screen.getByTestId("lineage-source").textContent).toBe("Support uploads");
+  expect(screen.getByTestId("lineage-upload").textContent).toBe(
+    "44444444-4444-4444-8444-444444444444",
+  );
+  expect(screen.getByTestId("lineage-declared-sha").textContent).toBe(sha("1"));
+  expect(screen.getByTestId("lineage-purposes").textContent).toBe("training, validation");
+  expect(screen.getByTestId("grant-state").textContent).toContain("Granted");
+  expect(screen.getByTestId("grant-state").textContent).toContain("training");
+});
+
+test("AC1 purpose grant: a revoked source or a purpose no longer granted reads Blocked with the reason", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.source]: [
+      200,
+      source({ connection_status: "revoked", revoked_at: "2026-11-25T00:00:00+00:00" }),
+    ],
+  });
+  mount();
+  await settled();
+  const blocked = within(screen.getByTestId("grant-state")).getByText(/Blocked/);
+  expect(blocked.closest("[data-status]")?.getAttribute("data-status")).toBe("blocked");
+  expect(screen.getByTestId("grant-state").textContent).toContain(
+    "the source connection is revoked",
+  );
+  cleanup();
+
+  install({ ...fullRoutes(), [URLS.source]: [200, source({ allowed_purposes: ["validation"] })] });
+  mount();
+  await settled();
+  expect(screen.getByTestId("grant-state").textContent).toContain(
+    "this purpose is no longer granted on the source",
+  );
+  expect(screen.getByTestId("grant-state").textContent).not.toContain("Granted");
+});
+
+test("AC1 grantFor is the server's facts only: active + not revoked + purpose listed", () => {
+  const d = parseDataset(dataset(), DATASET, PROJECT)!;
+  const s = (over: Record<string, unknown>) => ({
+    id: "x",
+    display_name: "x",
+    source_type: "upload",
+    allowed_purposes: ["training"],
+    connection_status: "active",
+    revoked_at: null,
+    ...over,
+  });
+  expect(grantFor(d, s({}))).toEqual({ granted: true });
+  expect(grantFor(d, s({ connection_status: "revoked" }))).toEqual({
+    granted: false,
+    reason: "grantRevoked",
+  });
+  expect(grantFor(d, s({ revoked_at: "2026-01-01T00:00:00Z" }))).toEqual({
+    granted: false,
+    reason: "grantRevoked",
+  });
+  expect(grantFor(d, s({ allowed_purposes: [] }))).toEqual({
+    granted: false,
+    reason: "grantMissing",
+  });
+});
+
+test("AC1 quality findings: counts, report hash, flags and residual risk are the server's; blocking reads Blocked", async () => {
+  mount();
+  await settled();
+  expect(screen.getByTestId("quality-issues").textContent).toBe("7");
+  expect(screen.getByTestId("quality-blocking").textContent).toBe("2");
+  expect(screen.getByTestId("quality-warning").textContent).toBe("5");
+  expect(screen.getByTestId("quality-sha").textContent).toBe(sha("2"));
+  expect(screen.getByTestId("quality-seq").textContent).toBe("#2");
+  expect(screen.getByTestId("quality-blocks-training").textContent).toBe("Yes");
+  expect(screen.getByTestId("quality-detectors").textContent).toBe("exact_duplicate, pii_secret");
+  expect(screen.getByTestId("quality-residual").textContent).toContain("Detectors can miss issues");
+  const state = screen.getByTestId("quality-state");
+  expect(state.textContent).toContain("Blocked — 2 blocking quality issues are open");
+  const link = screen.getByTestId("link-issues") as HTMLAnchorElement;
+  expect(link.getAttribute("href")).toBe(
+    `/dataset-issues?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${DATASET}`,
+  );
+});
+
+test("AC1 quality: a clear report reads the plain clear sentence, never a Ready / Qualified badge", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.quality]: [
+      200,
+      quality({
+        issue_count: 0,
+        blocking_count: 0,
+        warning_count: 0,
+        is_clean: true,
+        blocks_split: false,
+        blocks_training: false,
+      }),
+    ],
+  });
+  mount();
+  await settled();
+  const state = screen.getByTestId("quality-state");
+  expect(state.textContent).toBe("No open issue blocks splitting or training.");
+  expect(state.querySelector('[data-status="qualified"]')).toBeNull();
+  expect(screen.getByTestId("quality-issues").textContent).toBe("0");
+});
+
+test("AC3 canonical validation: the NEWEST mapping version is shown with its hash and counts", async () => {
+  mount();
+  await settled();
+  expect(screen.getByTestId("mapping-version").textContent).toBe("2");
+  expect(screen.getByTestId("mapping-sha").textContent).toBe(sha("3"));
+  expect(screen.getByTestId("mapping-counts").textContent).toBe("accepted: 41, rejected: 2");
+  expect(
+    screen.getByTestId("mapping-state").querySelector('[data-status="approved"]'),
+  ).not.toBeNull();
+  expect(screen.getByTestId("mapping-approved-by").textContent).toBe("user-admin");
+});
+
+test("AC3 canonical validation pages the mapping list to its end (after = last mapping_version)", async () => {
+  const page2 = `${URLS.mappings}&after=1`;
+  const base = fullRoutes();
+  install({
+    ...base,
+    [URLS.mappings]: [
+      200,
+      { items: [(base[URLS.mappings]![1] as { items: unknown[] }).items[0]], next_after: 1 },
+    ],
+    [page2]: [
+      200,
+      { items: [(base[URLS.mappings]![1] as { items: unknown[] }).items[1]], next_after: null },
+    ],
+  });
+  mount();
+  await settled();
+  expect(calls).toContain(page2);
+  expect(screen.getByTestId("mapping-version").textContent).toBe("2");
+});
+
+test("AC1 split statistics: only manifests whose sources name THIS dataset; counts and hashes are the server's", async () => {
+  mount();
+  await settled();
+  expect(calls).toContain(URLS.split(MANIFEST));
+  expect(calls).toContain(URLS.split(OTHER_MANIFEST));
+  expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy();
+  expect(screen.queryByTestId(`manifest-${OTHER_MANIFEST}`)).toBeNull();
+  expect(screen.getByTestId(`records-${MANIFEST}-train`).textContent).toBe("800");
+  expect(screen.getByTestId(`records-${MANIFEST}-final_qualification`).textContent).toBe("50");
+  expect(screen.getByTestId(`groups-${MANIFEST}-validation`).textContent).toBe("10");
+  expect(screen.getByTestId(`manifest-sha-${MANIFEST}`).textContent).toBe(sha("7"));
+  expect(screen.getByTestId(`manifest-frozen-${MANIFEST}`).textContent).toBe(sha("9"));
+  expect(screen.getByTestId(`manifest-findings-${MANIFEST}`).textContent).toBe(
+    "exact_hash/train_vs_final: 0, near_duplicate/train_vs_final: 1",
+  );
+  expect(screen.getByTestId(`manifest-not-run-${MANIFEST}`).textContent).toBe("semantic");
+  expect(screen.getByTestId("splits-checked").textContent).toBe("Split manifests checked: 2");
+});
+
+test("AC1 split statistics: a held-out group count withheld from ml_engineer reads 'Hidden for your role', never 0", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, {}, false)],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId(`groups-${MANIFEST}-final_qualification`).textContent).toBe(
+    "Hidden for your role",
+  );
+});
+
+test("NEG1 a proposed split reads Validation required; a rejected one Rejected; only locked reads Approved", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.split(MANIFEST)]: [
+      200,
+      manifestDetail(MANIFEST, DATASET, {
+        status: "proposed",
+        frozen_manifest_sha256: null,
+        locked_at: null,
+      }),
+    ],
+  });
+  mount();
+  await settled();
+  const st = screen.getByTestId(`manifest-state-${MANIFEST}`);
+  expect(st.querySelector('[data-status="validation_required"]')).not.toBeNull();
+  expect(st.querySelector('[data-status="approved"]')).toBeNull();
+  expect(st.textContent).toContain("split proposed, not locked");
+  expect(screen.getByTestId(`manifest-frozen-${MANIFEST}`).textContent).toBe("Not recorded");
+});
+
+test("AC1 split scan is honest about what it checked: more pages -> no 'Not split yet', a button instead", async () => {
+  const page2 = `${URLS.splits}&after=${OTHER_MANIFEST}`;
+  install({
+    ...fullRoutes(),
+    [URLS.splits]: [200, { items: [manifestSummary(OTHER_MANIFEST)], next_after: OTHER_MANIFEST }],
+    [page2]: [200, { items: [manifestSummary(MANIFEST)], next_after: null }],
+  });
+  mount();
+  await settled();
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.getByTestId("splits-checked").textContent).toBe("Split manifests checked: 1");
+  fireEvent.click(screen.getByTestId("splits-more"));
+  await waitFor(() => expect(screen.getByTestId(`manifest-${MANIFEST}`)).toBeTruthy());
+  expect(calls).toContain(page2);
+  expect(screen.getByTestId("splits-checked").textContent).toBe("Split manifests checked: 2");
+  expect(screen.queryByTestId("splits-more")).toBeNull();
+});
+
+test("AC3 review + export: this dataset's queue, its exports and their provenance are the server's", async () => {
+  mount();
+  await settled();
+  expect(calls).toContain(URLS.exports(QUEUE));
+  expect(calls).not.toContain(URLS.exports(OTHER_QUEUE));
+  expect(screen.getByTestId("queue-status").textContent).toBe("Ready for review");
+  expect(screen.getByTestId("queue-records").textContent).toBe("43");
+  expect(screen.getByTestId("queue-snapshot").textContent).toBe(sha("c"));
+  expect(screen.getByTestId(`export-status-${EXPORT_DONE}`).textContent).toContain("Completed");
+  expect(screen.getByTestId(`export-status-${EXPORT_FAILED}`).textContent).toContain("Failed");
+  expect(screen.getByTestId(`export-status-${EXPORT_FAILED}`).textContent).toContain(
+    "no_approved_records",
+  );
+  expect(screen.getByTestId(`export-status-${EXPORT_PENDING}`).textContent).toContain("Queued");
+  // source changed since export -> Validation required, never silently fine
+  expect(
+    screen
+      .getByTestId(`export-changed-${EXPORT_DONE}`)
+      .querySelector('[data-status="validation_required"]'),
+  ).not.toBeNull();
+  expect(screen.getByTestId(`export-changed-${EXPORT_FAILED}`).textContent).toBe("Not applicable");
+  const result = screen.getByTestId(`export-result-${EXPORT_DONE}`) as HTMLAnchorElement;
+  expect(result.getAttribute("href")).toBe(
+    `/dataset-report?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${RESULT_DATASET}`,
+  );
+  expect(result.textContent).toBe("Open its report (v1)");
+});
+
+test("AC3 queue scan: not on the first page -> a 'check more' button, then the queue", async () => {
+  const page2 = `${URLS.queues}&after=${OTHER_QUEUE}`;
+  install({
+    ...fullRoutes(),
+    [URLS.queues]: [200, { items: [queue(OTHER_QUEUE, OTHER_DATASET)], next_after: OTHER_QUEUE }],
+    [page2]: [200, { items: [queue(QUEUE, DATASET, { status: "building" })], next_after: null }],
+  });
+  mount();
+  await settled();
+  expect(screen.queryByTestId("review-none")).toBeNull();
+  fireEvent.click(screen.getByTestId("queues-more"));
+  await waitFor(() => expect(screen.getByTestId("queue-status")).toBeTruthy());
+  expect(screen.getByTestId("queue-status").textContent).toContain(
+    "still being built in Argilla, not ready for review",
+  );
+});
+
+test("NEG2 the report never links to, frames or embeds the Argilla UI", async () => {
+  mount();
+  await settled();
+  const root = screen.getByTestId("dataset-report");
+  expect(root.querySelector("iframe, frame, object, embed")).toBeNull();
+  for (const a of Array.from(root.querySelectorAll("a"))) {
+    const href = a.getAttribute("href") ?? "";
+    expect(href.startsWith("/"), `in-app link only: ${href}`).toBe(true);
+    expect(href.toLowerCase()).not.toContain("argilla");
+  }
+});
+
+test("NEG1 nothing recorded yet: every later step is pending / empty, and still pending after a reload", async () => {
+  install(pendingRoutes());
+  mount();
+  await settled();
+  const check = () => {
+    expect(
+      screen.getByTestId("quality-none").querySelector('[data-status="validation_required"]'),
+    ).not.toBeNull();
+    expect(
+      screen.getByTestId("mapping-none").querySelector('[data-status="validation_required"]'),
+    ).not.toBeNull();
+    expect(screen.getByTestId("splits-none").textContent).toContain("Not split yet");
+    expect(screen.getByTestId("review-none").textContent).toContain("Not queued for review");
+    const root = screen.getByTestId("dataset-report");
+    expect(
+      root.querySelector(
+        '[data-status="approved"], [data-status="qualified"], [data-status="production"]',
+      ),
+    ).toBeNull();
+    expect(root.textContent).not.toMatch(/\bReady\b/);
+  };
+  check();
+  const before = calls.length;
+  fireEvent.click(screen.getByTestId("reload-all"));
+  await waitFor(() => expect(calls.length).toBeGreaterThan(before));
+  await settled();
+  check();
+});
+
+test("STATES loading: every section shows its own busy text before the server answers", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise(() => {})),
+  );
+  mount();
+  for (const id of [
+    "dataset-loading",
+    "lineage-loading",
+    "quality-loading",
+    "mapping-loading",
+    "splits-loading",
+    "review-loading",
+  ]) {
+    const el = screen.getByTestId(id);
+    expect(el.getAttribute("role")).toBe("status");
+    expect(el.getAttribute("aria-busy")).toBe("true");
+  }
+});
+
+test("STATES error: a 403 on the dataset is a permission error with its code; other sections still load", async () => {
+  install({ ...fullRoutes(), [URLS.dataset]: [403, { detail: "role_not_authorized" }] });
+  mount();
+  await settled();
+  const alert = screen.getByTestId("dataset-error");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toBe(
+    "Could not load the dataset. Your role cannot read this. (role_not_authorized)",
+  );
+  expect(screen.getByTestId("dataset-error-recovery").textContent).toBeTruthy();
+  expect(screen.getByTestId("lineage-waiting")).toBeTruthy();
+  expect(calls).not.toContain(URLS.upload);
+  expect(screen.getByTestId("quality-issues").textContent).toBe("7");
+});
+
+test("STATES error recovery: a 5xx then Reload shows the server's values (H9)", async () => {
+  install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "internal_error" }] });
+  mount();
+  await settled();
+  expect(screen.getByTestId("quality-error").textContent).toContain("(internal_error)");
+  routes[URLS.quality] = [200, quality()];
+  fireEvent.click(screen.getByTestId("quality-error-reload"));
+  await waitFor(() => expect(screen.getByTestId("quality-issues").textContent).toBe("7"));
+});
+
+test("STATES error: a network failure and an unknown code are shown, never an empty success", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.splits]: [-1, null],
+    [URLS.queues]: [409, { detail: "brand_new_code" }],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId("splits-error").textContent).toMatch(/network/i);
+  expect(screen.queryByTestId("splits-none")).toBeNull();
+  expect(screen.getByTestId("review-error").textContent).toBe(
+    "Could not load the review queue. (brand_new_code)",
+  );
+  expect(screen.queryByTestId("review-none")).toBeNull();
+});
+
+test("STATES malformed / mismatched: a reply for another dataset or a bad hash is refused, nothing shown", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.dataset]: [200, dataset({ id: OTHER_DATASET })],
+    [URLS.quality]: [200, quality({ report_sha256: "not-a-hash" })],
+    [URLS.split(MANIFEST)]: [200, manifestDetail(MANIFEST, DATASET, { id: OTHER_MANIFEST })],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId("dataset-error").textContent).toContain("could not be read");
+  expect(screen.queryByTestId("dataset-name")).toBeNull();
+  expect(screen.getByTestId("quality-error")).toBeTruthy();
+  expect(screen.queryByTestId("quality-issues")).toBeNull();
+  expect(screen.getByTestId("splits-error")).toBeTruthy();
+});
+
+test("STATES lineage: an upload session of another project is refused as a lineage mismatch", async () => {
+  install({
+    ...fullRoutes(),
+    [URLS.upload]: [
+      200,
+      { ...(fullRoutes()[URLS.upload]![1] as object), project_id: OTHER_DATASET },
+    ],
+  });
+  mount();
+  await settled();
+  expect(screen.getByTestId("lineage-error").textContent).toContain(
+    "does not belong to this dataset",
+  );
+  expect(calls).not.toContain(URLS.source);
+});
+
+test("parsers reject the shapes they must: queue of another project, export of another queue, bad role row", () => {
+  expect(
+    parseQueuePage(
+      { items: [queue(QUEUE, DATASET, { project_id: ORG })], next_after: null },
+      PROJECT,
+    ),
+  ).toBeNull();
+  expect(
+    parseQueuePage({ items: [queue(QUEUE, DATASET)], next_after: null }, PROJECT),
+  ).not.toBeNull();
+  expect(
+    parseExportPage(
+      { items: [exportRow(EXPORT_DONE, "completed", { queue_id: OTHER_QUEUE })] },
+      QUEUE,
+    ),
+  ).toBeNull();
+  expect(
+    parseExportPage({ items: [exportRow(EXPORT_DONE, "completed", { record_count: -1 })] }, QUEUE),
+  ).toBeNull();
+  const bad = manifestDetail(MANIFEST, DATASET);
+  (bad.roles[0] as Record<string, unknown>).record_count = "800";
+  expect(parseManifest(bad, MANIFEST)).toBeNull();
+  expect(parseManifest(manifestDetail(MANIFEST, DATASET), MANIFEST)).not.toBeNull();
+});
+
+test("identity: a late reply for the previous dataset never lands on the new one", async () => {
+  let release: (() => void) | null = null;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = String(url).slice(API.length);
+      if (path === URLS.dataset) {
+        await new Promise<void>((r) => (release = r));
+        return new Response(JSON.stringify(dataset()), { status: 200 });
+      }
+      return new Promise(() => {});
+    }),
+  );
+  const view = mount();
+  view.rerender(
+    createElement(DatasetReport, {
+      apiBaseUrl: API,
+      organizationId: ORG,
+      projectId: PROJECT,
+      datasetId: OTHER_DATASET,
+    }),
+  );
+  release!();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByTestId("dataset-name")).toBeNull();
+  expect(screen.getByTestId("dataset-loading")).toBeTruthy();
+});
+
+test("ar locale: rtl root, Arabic headings and state words, numbers localised", async () => {
+  mount("ar");
+  await settled();
+  const root = screen.getByTestId("dataset-report");
+  expect(root.getAttribute("dir")).toBe("rtl");
+  expect(root.getAttribute("lang")).toBe("ar");
+  expect(within(sectionEl("quality")).getByRole("heading", { level: 2 }).textContent).toBe(
+    M0520.qualityHeading.ar,
+  );
+  expect(screen.getByTestId("quality-state").textContent).toContain("محظور");
+  expect(screen.getByTestId("quality-issues").textContent).toBe(
+    new Intl.NumberFormat("ar").format(7),
+  );
+});
+
+test("every string and every error code has both en and ar text", () => {
+  for (const [k, m] of Object.entries(M0520)) {
+    expect(m.en.trim(), k).not.toBe("");
+    expect(m.ar.trim(), k).not.toBe("");
+    expect(m.ar, k).not.toBe(m.en);
+  }
+  for (const [k, m] of Object.entries(REPORT_ERRORS)) {
+    expect(m.en.trim(), k).not.toBe("");
+    expect(m.ar.trim(), k).not.toBe("");
+  }
+});
