@@ -9709,10 +9709,10 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
@@ -9724,7 +9724,13 @@ FTF-0705:
     CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
     now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
     hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+    DECERTIFIED 2026-12-02 (Law 2 and Law 15; earlier evidence 3525b223): the torch probe runs in
+    torch's own device order while the device facts come from nvidia-smi in PCI order, and nothing
+    cross-checks them, so on a host with different GPU models qualified_device_indices can name a
+    card that was never qualified (found by the FTF-R003-P2 review: a 24 GiB job ran on a 16 GiB
+    card and was reported completed). Fix slice FTF-0705-F1; requalification by an independent
+    review after it merges.
+  proof_state: L1-PROVEN
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
