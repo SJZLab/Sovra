@@ -1015,6 +1015,38 @@ class _ClusterForbidden(_ClusterUnreadable):
     """The API server answered Forbidden: this identity lacks the RBAC verb, the cluster is up."""
 
 
+# FTF-0809: the most Jobs one orphan sweep pass reads from one namespace. A larger listing is
+# BLOCKED (`job_state_unknown`) and alerts: a pass never works on a silently cut inventory.
+MAX_SWEEP_JOBS = 500
+# kubectl's wording for a credential the API server rejected (HTTP 401) or a context with none.
+_CREDENTIAL_MARKERS: tuple[str, ...] = (
+    "Error from server (Unauthorized):",
+    "Error from server (Forbidden):",
+    "error: You must be logged in to the server",
+)
+
+
+@dataclass(frozen=True)
+class SweptJob:
+    """One Job the orphan sweeper saw under this tenant's labels (FTF-0809), content-free.
+
+    `signed` is true only when the Job's signed identity verifies with this provider's key for
+    exactly this organization, project and lease; `lease_record_id` is then the durable lease the
+    identity names (signed, so it cannot be swapped). Nothing else about the Job is believed."""
+
+    lease_id: str | None
+    lease_record_id: str | None
+    signed: bool
+
+
+@dataclass(frozen=True)
+class SweepInventory:
+    """What one sweep pass read from the cluster: the live scope digest and the Jobs."""
+
+    scope: str
+    jobs: tuple[SweptJob, ...]
+
+
 # --------------------------------------------------------------------------------------------
 # Provider
 # --------------------------------------------------------------------------------------------
@@ -1332,6 +1364,11 @@ class BYOCKubernetesProvider:
     @property
     def lease_store_configured(self) -> bool:
         return self._job_leases is not None
+
+    @property
+    def job_lease_store(self) -> JobLeaseStore | None:
+        """FTF-0809: the durable lease store this provider was built with (None without one)."""
+        return self._job_leases
 
     def cluster_scope_now(self) -> str | KubernetesJobBlocked:
         """FTF-0808-P2-F1: the live scope digest verified termination compares and records."""
@@ -2082,6 +2119,76 @@ class BYOCKubernetesProvider:
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
         return "released"
+
+    def _sweep_json(self, args: Sequence[str]) -> dict:
+        """One read for the orphan sweeper. A rejected or missing credential is
+        `cluster_permission_denied` (the sweeper alerts `credentials_lost`); any other failure is
+        `cluster_unreachable`. NotFound is not an answer here: both reads must exist."""
+        result = self._kubectl([*args, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS)
+        if result.returncode != 0:
+            lines = (result.stderr or "").splitlines()
+            if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines):
+                raise _ClusterForbidden(_first_line(result))
+            raise _ClusterUnreadable(_first_line(result))
+        try:
+            parsed = json.loads(result.stdout)
+        except ValueError as exc:
+            raise _ClusterUnreadable("not JSON") from exc
+        if not isinstance(parsed, dict):
+            raise _ClusterUnreadable("not a JSON object")
+        return parsed
+
+    def sweep_inventory_now(self) -> SweepInventory | KubernetesJobBlocked:
+        """FTF-0809: the live scope and every Job in this namespace that carries this tenant's
+        organization AND project labels (an exact label selector, re-checked on what came back;
+        never a name or a prefix). Each Job's signed identity is verified here, with this
+        provider's key. No key, a rejected credential or an unreadable cluster is BLOCKED: the
+        sweeper never reads "no Jobs" from a cluster it could not read."""
+        operation = "get_status"
+        if self._identity_key is None:
+            return _blocked(
+                operation, "identity_key_not_configured", "no job identity key is configured"
+            )
+        selector = f"{ORGANIZATION_LABEL}={self._org},{PROJECT_LABEL}={self._project}"
+        try:
+            kube_system = self._sweep_json(("get", "namespace", "kube-system"))
+            uid = _object(kube_system, "metadata").get("uid")
+            listed = self._sweep_json(("-n", self._namespace, "get", "jobs", "-l", selector))
+        except _ClusterForbidden as exc:
+            return _blocked(operation, "cluster_permission_denied", str(exc))
+        except (_ClusterUnreadable, _Malformed) as exc:
+            return _blocked(operation, "cluster_unreachable", str(exc))
+        if not isinstance(uid, str) or not uid or "\n" in uid:
+            return _blocked(operation, "cluster_unreachable", "kube-system has no uid")
+        items = listed.get("items")
+        if not isinstance(items, list):
+            return _blocked(operation, "cluster_unreachable", "the job list has no items")
+        if len(items) > MAX_SWEEP_JOBS:
+            return _blocked(operation, "job_state_unknown", "too many jobs for one sweep pass")
+        jobs = []
+        for item in items:
+            # A Job the selector should not have returned is dropped here (label re-check).
+            if not isinstance(item, dict) or not self._owned(item):
+                continue
+            lease = _dict(_dict(item.get("metadata")).get("labels")).get(LEASE_LABEL)
+            if _canonical_uuid(lease) is None:
+                jobs.append(SweptJob(lease_id=None, lease_record_id=None, signed=False))
+                continue
+            lease_id = cast(str, lease)
+            signed = self._owned(item, lease_id) and self._identity_holds(item, lease_id)
+            record = _dict(_dict(item.get("metadata")).get("annotations")).get(
+                LEASE_RECORD_ANNOTATION
+            )
+            jobs.append(
+                SweptJob(
+                    lease_id=lease_id,
+                    lease_record_id=str(record) if signed else None,
+                    signed=signed,
+                )
+            )
+        return SweepInventory(
+            scope=scope_digest(PROVIDER_KIND, uid, self._namespace), jobs=tuple(jobs)
+        )
 
     async def terminate(self, lease_id: str) -> TerminateResult:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""

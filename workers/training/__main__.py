@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
 import sys
@@ -105,6 +106,7 @@ from typing import Any, Final
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
+from workers.training import orphan_resource_sweeper as sweeper
 from workers.training import verified_termination as vt
 from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
@@ -355,6 +357,15 @@ def _parser() -> argparse.ArgumentParser:
     byoc_reconcile.add_argument("--key", required=True)
     _verified_limits(byoc_reconcile)
     byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
+    byoc_sweep = byoc_ops.add_parser(
+        "sweep",
+        help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope)",
+    )
+    _byoc_scope(byoc_sweep)
+    byoc_sweep.add_argument("--every", type=float, default=sweeper.DEFAULT_EVERY_SECONDS)
+    byoc_sweep.add_argument("--passes", type=int, default=1)
+    byoc_sweep.add_argument("--evidence-out", default=None)
+    byoc_sweep.set_defaults(byoc_run=_byoc_sweep)
     byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
 
@@ -577,7 +588,13 @@ def _byoc_kubernetes(
             job_leases=(
                 BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
                 if args.byoc_run
-                in (_byoc_submit, _byoc_cancel, _byoc_terminate_verified, _byoc_reconcile)
+                in (
+                    _byoc_submit,
+                    _byoc_cancel,
+                    _byoc_terminate_verified,
+                    _byoc_reconcile,
+                    _byoc_sweep,
+                )
                 else None
             ),
             identity_key=(
@@ -595,7 +612,8 @@ def _byoc_kubernetes(
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
-    return EXIT_BLOCKED if failed or _unverified(result) else EXIT_SUPPORTED
+    attention = isinstance(result, _SweepRun) and result.needs_attention
+    return EXIT_BLOCKED if failed or attention or _unverified(result) else EXIT_SUPPORTED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
@@ -1097,6 +1115,106 @@ def _byoc_reconcile(
         reconcile_as=("byoc_kubernetes", args.project_id, None),
         limits=limits,
     )
+
+
+# --- FTF-0809: the orphan-resource sweeper's live caller ----------------------------------------
+
+
+class _SweepAlertEvents:
+    """The sweeper's `SweepAlertSink` on the FTF-0903 content-free sink: one `sweeper_alert`
+    event. A refused or failing emit is undelivered (counted in the pass result)."""
+
+    def __init__(self, sink: Callable[[TelemetryEvent], None]) -> None:
+        self._sink = sink
+
+    async def raise_alert(self, alert: sweeper.SweepAlert) -> None:
+        self._sink(emit_event("sweeper_alert", alert.to_dict()))
+
+
+@dataclasses.dataclass(frozen=True)
+class _SweepRun:
+    """Every pass of one `sweep` invocation (each also printed as its own JSON line)."""
+
+    passes: tuple[sweeper.SweepResult, ...]
+
+    @property
+    def needs_attention(self) -> bool:
+        return any(p.needs_attention for p in self.passes)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": "SWEEP_RUN",
+            "passes": len(self.passes),
+            "passes_needing_attention": sum(p.needs_attention for p in self.passes),
+            "last": self.passes[-1].to_dict(),
+        }
+
+
+def _sweep_events(
+    sink: Callable[[TelemetryEvent], None],
+) -> Callable[[Mapping[str, object]], None]:
+    """The pass's (and its terminations') progress as content-free `log` events: the event name,
+    the request and, when there is one, the job (lease) id. Nothing from the cluster."""
+
+    def emit(event: Mapping[str, object]) -> None:
+        fields: dict[str, object] = {
+            "level": "info",
+            "message_code": f"sweeper_{event['event']}",
+            "request_id": event["request_id"],
+        }
+        job = event.get("job_id", event.get("lease_id"))
+        if job is not None:
+            fields["job_id"] = job
+        sink(emit_event("log", fields))
+
+    return emit
+
+
+# The pause between passes; the task test swaps it for a recorder.
+SWEEP_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+def _byoc_sweep(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> _SweepRun:
+    every, passes = float(args.every), args.passes
+    if not sweeper.MIN_EVERY_SECONDS <= every <= sweeper.MAX_EVERY_SECONDS:
+        raise ValueError(
+            f"--every must be {sweeper.MIN_EVERY_SECONDS:g}-{sweeper.MAX_EVERY_SECONDS:g} seconds"
+        )
+    if isinstance(passes, bool) or not 1 <= passes <= sweeper.MAX_PASSES:
+        raise ValueError(f"--passes must be 1-{sweeper.MAX_PASSES}")
+    org = _canonical_uuid(args.organization_id)
+    _canonical_uuid(args.project_id)
+
+    def store_for(live: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, org, live)
+
+    async def run() -> _SweepRun:
+        done: list[sweeper.SweepResult] = []
+        for number in range(passes):
+            if number:
+                await SWEEP_SLEEP(every)
+            result = await sweeper.sweep_once(
+                sweeper.SweepScope(
+                    organization_id=str(org),
+                    project_id=args.project_id,
+                    request_id=f"sweep-{uuid.uuid4()}",
+                ),
+                cluster=provider,
+                leases=provider.job_lease_store,
+                port=vt.adapt_byoc_provider(provider),
+                reconciliation_store=store_for,
+                alerts=_SweepAlertEvents(_event_to_stderr),
+                termination_alerts=_AlertEvents(_event_to_stderr),
+                sleep=VERIFIED_SLEEP,
+                on_event=_sweep_events(_event_to_stderr),
+            )
+            print(json.dumps(result.to_dict(), sort_keys=True))
+            done.append(result)
+        return _SweepRun(passes=tuple(done))
+
+    return asyncio.run(run())
 
 
 def _canonical_uuid(value: str) -> uuid.UUID:

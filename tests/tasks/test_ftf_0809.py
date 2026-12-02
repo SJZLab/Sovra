@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="arg-type,attr-defined,union-attr,index,assignment,misc,no-untyped-def,var-annotated,call-arg,return-value,method-assign,no-redef,operator"
+# ruff: noqa: E501
+"""FTF-0809 task proof (no network, no cluster, no GPU): the orphan-resource sweeper
+`workers/training/orphan_resource_sweeper.py`, its provider surface
+(`BYOCKubernetesProvider.sweep_inventory_now`), its closed `sweeper_alert` event and its live caller
+`python -m workers.training byoc-kubernetes sweep`.
+
+The cluster is FTF-0804's scripted kubectl (`FakeK8s`: JSON objects, kubectl's error wording, label
+selectors applied); the Jobs are made by the REAL provider (real signed identity, real lease rows
+with the live scope digest) and terminated through FTF-0808's REAL `terminate_and_verify`.
+
+A  ownership: a signed, leased, in-scope Job whose lease is released is terminated and verified
+   gone; an active lease is left; another organization's Job, a Factory-prefixed lookalike with no
+   or a forged signature, a lease of another scope, a pre-0054 lease without scope, a missing
+   lease record and a superseded lease are never touched (negative acceptance 1)
+B  lost credentials and unreadable state alert, never a silent skip: 401, 403, "must be logged in",
+   an unreachable cluster, no identity key, no lease store, a failing lease store, no
+   reconciliation store, an oversized inventory (negative acceptance 2)
+C  unknown termination: a Job that will not die ends RECONCILIATION_REQUIRED with the open pending
+   charge and FTF-0808's alert; a CLEARED record with the Job still present alerts and is not
+   re-driven; an undeliverable alert is counted, never hides the state
+D  the closed `sweeper_alert` event (FTF-0903 sink) equals the module's alert codes
+E  the live caller: `byoc-kubernetes sweep` end to end through the real CLI -- exit codes, one JSON
+   line per pass, the 60 s cadence, the alert on stderr, bounded `--every` / `--passes`
+F  fault injection: the protections above, removed one at a time, turn these checks red
+
+Live proof: tests/integration/test_ftf_0809_sweeper.py (kind cluster + Postgres, CI job
+byoc-kubernetes-integration).
+
+Run: `uv run python3 tests/tasks/test_ftf_0809.py`
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import importlib.util
+import io
+import json
+import sys
+import uuid
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+
+import workers.training.__main__ as worker  # noqa: E402
+import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
+import workers.training.orphan_resource_sweeper as sw  # noqa: E402
+import workers.training.verified_termination as vt  # noqa: E402
+from packages.security import content_free_telemetry as cft  # noqa: E402
+
+_failures: list[str] = []
+_count = 0
+
+
+def check(tag: str, description: str, condition: object) -> None:
+    global _count
+    _count += 1
+    mark = "PASS" if condition else "FAIL"
+    print(f"[{mark}] FTF-0809-{tag}: {description}")
+    if not condition:
+        _failures.append(f"FTF-0809-{tag}: {description}")
+
+
+def _load_0804():
+    spec = importlib.util.spec_from_file_location(
+        "t0804_for_0809", ROOT / "tests" / "tasks" / "test_ftf_0804.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    with redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+t4 = _load_0804()
+LIVE = vt.scope_digest("byoc_kubernetes", "ks-uid", t4.NS)
+
+
+class MemStore:
+    """FTF-0808's ReconciliationStore port in memory (the durable one is proven in FTF-0808-P2)."""
+
+    def __init__(self, fail_read=False) -> None:
+        self.rows: dict[str, vt.ReconciliationRecord] = {}
+        self.fail_read = fail_read
+
+    async def read(self, key):
+        if self.fail_read:
+            raise RuntimeError("down")
+        return self.rows.get(key)
+
+    async def write(self, record):
+        self.rows[record.key] = record
+
+
+class Alerts:
+    def __init__(self, fail=False) -> None:
+        self.raised: list = []
+        self.fail = fail
+
+    async def raise_alert(self, alert) -> None:
+        self.raised.append(alert)
+        if self.fail:
+            raise RuntimeError("alert transport down")
+
+
+async def _no_sleep(_seconds):
+    return None
+
+
+@dataclasses.dataclass
+class World:
+    k: object
+    leases: object
+    store: MemStore
+    alerts: Alerts
+    termination_alerts: Alerts
+    events: list
+
+
+def world() -> World:
+    k = t4.FakeK8s()
+    return World(k, t4.leases_of(k), MemStore(), Alerts(), Alerts(), [])
+
+
+def sweep(w: World, provider=None, leases="same", store="same", alerts=None, sweeper=None):
+    p = provider or t4.provider(w.k)
+    mod = sweeper or sw
+    return asyncio.run(
+        mod.sweep_once(
+            mod.SweepScope(organization_id=t4.ORG, project_id=t4.PROJ, request_id="sweep-req-1"),
+            cluster=p,
+            leases=w.leases if leases == "same" else leases,
+            port=vt.adapt_byoc_provider(p),
+            reconciliation_store=(lambda live: w.store) if store == "same" else store,
+            alerts=alerts or w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+            on_event=w.events.append,
+        )
+    )
+
+
+def job(w: World, holder="holder-1"):
+    lease = t4.provider(w.k).provision_now(t4.request(holder_ref=holder))
+    assert isinstance(lease, bk.KubernetesJobLease), lease
+    return lease
+
+
+def release(w: World, lease) -> None:
+    w.leases.rows[lease.lease_record_id] = dataclasses.replace(
+        w.leases.rows[lease.lease_record_id], state="released"
+    )
+
+
+def job_named(w: World, lease) -> dict:
+    return w.k.jobs[lease.job_name]
+
+
+def classes(result) -> list[str]:
+    return [f.classification for f in result.findings]
+
+
+def deletes(w: World) -> list:
+    return [c for c in w.k.calls if "delete" in c[0]]
+
+
+# --- A: ownership ---------------------------------------------------------------------------------
+
+
+def section_a() -> None:
+    w = world()
+    lease = job(w)
+    result = sweep(w)
+    check(
+        "A1",
+        f"an active lease's Job is in_use and untouched ({classes(result)})",
+        result.status == "SWEPT"
+        and classes(result) == ["in_use"]
+        and lease.job_name in w.k.jobs
+        and not deletes(w)
+        and not result.alerts,
+    )
+    release(w, lease)
+    result = sweep(w)
+    record = w.store.rows.get(f"{t4.ORG}/{lease.lease_id}/{lease.lease_id}")
+    check(
+        "A2",
+        "a released lease's Job is an orphan: terminated, verified gone, record CLEARED",
+        classes(result) == ["orphan_cleared"]
+        and lease.job_name not in w.k.jobs
+        and record is not None
+        and record.state == "CLEARED"
+        and not result.alerts
+        and not result.needs_attention,
+    )
+    check(
+        "A2b",
+        "the orphan's termination was FTF-0808's verified run (one delete, a read-back)",
+        len(deletes(w)) == 1 and result.terminations[0]["status"] == "CLEARED",
+    )
+
+    # Another organization's GPU job in the same namespace: never selected, never touched.
+    w = world()
+    mine = job(w)
+    foreign = json.loads(json.dumps(job_named(w, mine)))
+    foreign["metadata"]["name"] = "sovra-job-" + "f" * 20
+    foreign["metadata"]["labels"][bk.ORGANIZATION_LABEL] = t4.OTHER_ORG
+    w.k.jobs[foreign["metadata"]["name"]] = foreign
+    release(w, mine)
+    result = sweep(w)
+    check(
+        "A3",
+        "another organization's Job (same namespace, Factory name prefix, released lease id) is "
+        "not touched; only this tenant's orphan is",
+        foreign["metadata"]["name"] in w.k.jobs
+        and mine.job_name not in w.k.jobs
+        and all(foreign["metadata"]["name"] not in str(c[0]) for c in deletes(w)),
+    )
+    # A kubectl that ignores the selector: the label re-check still drops the foreign Job.
+    w = world()
+    mine = job(w)
+    w.k.jobs["sovra-job-other"] = {
+        **json.loads(json.dumps(job_named(w, mine))),
+    }
+    w.k.jobs["sovra-job-other"]["metadata"]["name"] = "sovra-job-other"
+    w.k.jobs["sovra-job-other"]["metadata"]["labels"][bk.ORGANIZATION_LABEL] = t4.OTHER_ORG
+    w.k.ignore_selector = True
+    release(w, mine)
+    result = sweep(w)
+    check(
+        "A4",
+        "a selector the server ignores: the foreign Job is dropped by the label re-check",
+        "sovra-job-other" in w.k.jobs and classes(result) == ["orphan_cleared"],
+    )
+
+    # A lookalike: Factory name prefix, this tenant's labels and a lease label, no signature.
+    w = world()
+    mine = job(w)
+    fake = json.loads(json.dumps(job_named(w, mine)))
+    fake["metadata"]["name"] = "sovra-job-lookalike00000"
+    fake["metadata"]["labels"][bk.LEASE_LABEL] = str(uuid.uuid4())
+    fake["metadata"]["annotations"].pop(bk.IDENTITY_ANNOTATION)
+    w.k.jobs[fake["metadata"]["name"]] = fake
+    result = sweep(w)
+    check(
+        "A5",
+        f"an unsigned Factory-named lookalike is unowned and untouched ({classes(result)})",
+        sorted(classes(result)) == ["in_use", "unowned"]
+        and fake["metadata"]["name"] in w.k.jobs
+        and not deletes(w),
+    )
+    # The same Job's identity signed with ANOTHER key: unowned, even with its lease released.
+    w = world()
+    mine = job(w)
+    other_key = t4.provider(w.k)
+    other_key._identity_key = bytes(range(1, 33))
+    release(w, mine)
+    result = sweep(w, provider=other_key)
+    check(
+        "A6",
+        "a signature that does not verify with this provider's key: unowned, never deleted",
+        classes(result) == ["unowned"] and mine.job_name in w.k.jobs and not deletes(w),
+    )
+    # A Job with no lease label at all.
+    w = world()
+    mine = job(w)
+    del job_named(w, mine)["metadata"]["labels"][bk.LEASE_LABEL]
+    release(w, mine)
+    result = sweep(w)
+    check(
+        "A7",
+        "a tenant-labelled Job with no lease label: unowned, untouched",
+        classes(result) == ["unowned"] and result.findings[0].lease_id is None and not deletes(w),
+    )
+
+    # Lease of another scope (another cluster or namespace wrote it): untouched.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], state="released", scope_digest="0" * 64
+    )
+    result = sweep(w)
+    check(
+        "A8",
+        "a released lease written for another scope: scope_mismatch, untouched",
+        classes(result) == ["scope_mismatch"] and not deletes(w),
+    )
+    # A pre-0054 lease (no scope): untouched, released or not.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], state="released", scope_digest=None
+    )
+    result = sweep(w)
+    check(
+        "A9",
+        "a released lease without a stored scope (pre-0054): scope_unverified, untouched",
+        classes(result) == ["scope_unverified"] and not deletes(w),
+    )
+    # The signed lease record is missing from the store: alert, untouched.
+    w = world()
+    mine = job(w)
+    del w.leases.rows[mine.lease_record_id]
+    result = sweep(w)
+    check(
+        "A10",
+        "a signed Job whose lease record is gone: lease_record_missing, one alert, untouched",
+        classes(result) == ["lease_record_missing"]
+        and [a.code for a in w.alerts.raised] == ["lease_record_missing"]
+        and w.alerts.raised[0].lease_id == mine.lease_id
+        and not deletes(w)
+        and result.needs_attention,
+    )
+    # The signed record is another Job's lease (a swapped row): no authority.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], state="released", resource_id=str(uuid.uuid4())
+    )
+    result = sweep(w)
+    check(
+        "A11",
+        "the signed record names another Job's lease: lease_record_missing, untouched",
+        classes(result) == ["lease_record_missing"] and not deletes(w),
+    )
+    # Superseded: the signed lease is released but a newer active lease holds the same Job.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    newer = bk.JobLeaseRow(str(uuid.uuid4()), "holder-1", mine.lease_id, "active", 999, LIVE)
+    w.leases.rows[newer.lease_record_id] = newer
+    result = sweep(w)
+    check(
+        "A12",
+        "a newer active lease on the same Job (holder replay): lease_superseded, untouched",
+        classes(result) == ["lease_superseded"] and not deletes(w),
+    )
+    # The newest lease is read in the same step as the delete: a lease replaced since keeps its Job.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    original_find = w.leases.find
+
+    def newer_active(resource_id):
+        row = original_find(resource_id)
+        return dataclasses.replace(row, lease_record_id=str(uuid.uuid4()), state="active")
+
+    w.leases.find = newer_active
+    result = sweep(w)
+    check(
+        "A13",
+        "the Job's newest lease is not the signed one: lease_superseded, untouched",
+        classes(result) == ["lease_superseded"] and not deletes(w),
+    )
+    w.leases.find = original_find
+
+    # Mixed namespace: only the orphan goes.
+    w = world()
+    a = job(w, "holder-a")
+    b = job(w, "holder-b")
+    c = job(w, "holder-c")
+    release(w, b)
+    result = sweep(w)
+    counts = result.counts()
+    check(
+        "A14",
+        f"three Jobs, one orphan: exactly that one deleted ({counts})",
+        counts["in_use"] == 2
+        and counts["orphan_cleared"] == 1
+        and b.job_name not in w.k.jobs
+        and a.job_name in w.k.jobs
+        and c.job_name in w.k.jobs,
+    )
+    check(
+        "A15",
+        "every finding is emitted as a content-free event (name, request, lease, class)",
+        sorted(e["code"] for e in w.events if e.get("event") == "sweep_finding")
+        == ["in_use", "in_use", "orphan_cleared"]
+        and all(
+            set(e) == {"event", "request_id", "lease_id", "code"}
+            for e in w.events
+            if e.get("event") == "sweep_finding"
+        ),
+    )
+
+
+# --- B: lost credentials alert ----------------------------------------------------------------------
+
+
+def section_b() -> None:
+    def blocked_case(tag, why, mutate, code, provider=None, **kw):
+        w = world()
+        mine = job(w)
+        release(w, mine)
+        mutate(w)
+        result = sweep(w, provider=provider(w) if provider else None, **kw)
+        check(
+            tag,
+            f"{why}: BLOCKED {code}, one sweeper alert, nothing deleted ({result.status} {result.code} {[a.code for a in w.alerts.raised]})",
+            result.status == "BLOCKED"
+            and result.code == code
+            and [a.code for a in w.alerts.raised] == [code]
+            and mine.job_name in w.k.jobs
+            and not deletes(w)
+            and result.needs_attention,
+        )
+        return w, result
+
+    unauthorized = t4.R(1, "", "error: You must be logged in to the server (Unauthorized)")
+    blocked_case(
+        "B1",
+        "a credential the API server rejects (must be logged in)",
+        lambda w: w.k.fail.__setitem__("jobs", unauthorized),
+        "credentials_lost",
+    )
+    blocked_case(
+        "B2",
+        "HTTP 401 on the kube-system identity read",
+        lambda w: w.k.fail.__setitem__(
+            "kube-system",
+            t4.R(
+                1,
+                "",
+                "Error from server (Unauthorized): the server has asked for the client to provide credentials",
+            ),
+        ),
+        "credentials_lost",
+    )
+    blocked_case(
+        "B3",
+        "RBAC revoked (403 Forbidden listing jobs)",
+        lambda w: w.k.fail.__setitem__(
+            "jobs",
+            t4.R(
+                1,
+                "",
+                'Error from server (Forbidden): jobs.batch is forbidden: User "x" cannot list',
+            ),
+        ),
+        "credentials_lost",
+    )
+    blocked_case(
+        "B4",
+        "an unreachable cluster",
+        lambda w: w.k.fail.__setitem__(
+            "jobs", t4.R(1, "", "The connection to the server 10.0.0.1:6443 was refused")
+        ),
+        "cluster_unreachable",
+    )
+    blocked_case(
+        "B4b",
+        "a job list that is not JSON",
+        lambda w: w.k.fail.__setitem__("jobs", t4.R(0, "<html>", "")),
+        "cluster_unreachable",
+    )
+    blocked_case(
+        "B4c",
+        "a job list without items",
+        lambda w: w.k.fail.__setitem__("jobs", t4.R(0, "{}", "")),
+        "cluster_unreachable",
+    )
+    blocked_case(
+        "B4d",
+        "a kube-system namespace with no uid",
+        lambda w: w.k.fail.__setitem__("kube-system", t4.R(0, json.dumps({"metadata": {}}), "")),
+        "cluster_unreachable",
+    )
+
+    def no_key(w):
+        p = t4.provider(w.k)
+        p._identity_key = None
+        return p
+
+    blocked_case(
+        "B5",
+        "no job identity key (secret reference lost)",
+        lambda w: None,
+        "identity_key_not_configured",
+        provider=no_key,
+    )
+    # No lease store: alerts even when the cluster would show nothing at all.
+    w = world()
+    result = sweep(w, leases=None)
+    check(
+        "B6",
+        "no lease store (no database credentials): BLOCKED lease_store_unavailable + alert, "
+        "before any cluster call",
+        result.status == "BLOCKED"
+        and result.code == "lease_store_unavailable"
+        and [a.code for a in w.alerts.raised] == ["lease_store_unavailable"]
+        and not w.k.calls,
+    )
+
+    class Broken:
+        def get(self, _id):
+            raise RuntimeError("db down")
+
+        def find(self, _id):
+            raise RuntimeError("db down")
+
+    w, result = blocked_case(
+        "B7", "a lease store that fails", lambda w: None, "lease_store_unavailable", leases=Broken()
+    )
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    result = sweep(w, store=lambda live: None)
+    check(
+        "B8",
+        "no reconciliation store: BLOCKED reconciliation_store_unavailable + alert, orphan kept",
+        result.status == "BLOCKED"
+        and result.code == "reconciliation_store_unavailable"
+        and [a.code for a in w.alerts.raised] == ["reconciliation_store_unavailable"]
+        and mine.job_name in w.k.jobs,
+    )
+
+    def raising(_live):
+        raise RuntimeError("SOVRA_DATABASE_URL")
+
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    result = sweep(w, store=raising)
+    check(
+        "B8b",
+        "a reconciliation store that cannot be built: the same BLOCKED + alert",
+        result.code == "reconciliation_store_unavailable" and mine.job_name in w.k.jobs,
+    )
+    w = world()
+    w.store.fail_read = True
+    mine = job(w)
+    release(w, mine)
+    result = sweep(w)
+    check(
+        "B9",
+        "a reconciliation store that cannot be read: the orphan is unresolved with an alert, the "
+        "Job kept (FTF-0808 refuses before any delete)",
+        classes(result) == ["orphan_unresolved"]
+        and [a.code for a in w.alerts.raised] == ["reconciliation_store_unavailable"]
+        and mine.job_name in w.k.jobs
+        and result.needs_attention,
+    )
+    w = world()
+    for i in range(bk.MAX_SWEEP_JOBS + 1):
+        w.k.jobs[f"x{i}"] = {
+            "metadata": {
+                "name": f"x{i}",
+                "labels": {bk.ORGANIZATION_LABEL: t4.ORG, bk.PROJECT_LABEL: t4.PROJ},
+            }
+        }
+    result = sweep(w)
+    check(
+        "B10",
+        f"more than {bk.MAX_SWEEP_JOBS} Jobs: BLOCKED with an alert, never a cut inventory",
+        result.status == "BLOCKED" and result.code == "inventory_unreadable" and not deletes(w),
+    )
+
+    class Raising:
+        def sweep_inventory_now(self):
+            raise OSError("kubectl missing")
+
+    w = world()
+    result = asyncio.run(
+        sw.sweep_once(
+            sw.SweepScope(t4.ORG, t4.PROJ, "r"),
+            cluster=Raising(),
+            leases=w.leases,
+            port=vt.adapt_byoc_provider(t4.provider(w.k)),
+            reconciliation_store=lambda live: w.store,
+            alerts=w.alerts,
+            termination_alerts=w.termination_alerts,
+        )
+    )
+    check(
+        "B11",
+        "an inventory call that raises: BLOCKED inventory_unreadable + alert",
+        (result.status, result.code) == ("BLOCKED", "inventory_unreadable")
+        and [a.code for a in w.alerts.raised] == ["inventory_unreadable"],
+    )
+    w = world()
+    w.k.jobs = {}
+    result = sweep(w, alerts=Alerts(fail=True), leases=None)
+    check(
+        "B12",
+        "an alert that cannot be delivered is counted; the pass is still BLOCKED",
+        result.status == "BLOCKED" and result.alerts_undelivered == 1 and result.needs_attention,
+    )
+    w = world()
+    result = sweep(w)
+    check(
+        "B13",
+        "an empty, readable namespace: SWEPT with nothing found and no alert",
+        result.status == "SWEPT"
+        and not result.findings
+        and not result.alerts
+        and not result.needs_attention,
+    )
+
+
+# --- C: unknown termination ---------------------------------------------------------------------------
+
+
+def section_c() -> None:
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    w.k.delete_keeps = True
+    result = sweep(w)
+    record = w.store.rows[f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}"]
+    check(
+        "C1",
+        "a Job that will not die: orphan_unresolved, record RECONCILIATION_REQUIRED with the "
+        "pending charge open, FTF-0808's reconciliation alert raised",
+        classes(result) == ["orphan_unresolved"]
+        and record.state == "RECONCILIATION_REQUIRED"
+        and record.pending_charges_open
+        and len(w.termination_alerts.raised) == 1
+        and result.needs_attention,
+    )
+    w.k.delete_keeps = False
+    result = sweep(w)
+    check(
+        "C2",
+        "the next pass re-drives it and clears it once it is gone",
+        classes(result) == ["orphan_cleared"]
+        and w.store.rows[f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}"].state == "CLEARED",
+    )
+    # A CLEARED record while the Job is still here: alert, never re-driven by the replay.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    key = f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}"
+    w.store.rows[key] = vt.ReconciliationRecord(
+        key,
+        t4.ORG,
+        t4.PROJ,
+        mine.lease_id,
+        mine.lease_id,
+        "byoc_kubernetes",
+        "CLEARED",
+        1,
+        "verified_absent",
+        False,
+        "r",
+    )
+    result = sweep(w)
+    check(
+        "C3",
+        "a CLEARED record but the Job is present: cleared_but_present, one alert, no delete",
+        classes(result) == ["cleared_but_present"]
+        and [a.code for a in w.alerts.raised] == ["cleared_resource_present"]
+        and not deletes(w)
+        and result.needs_attention,
+    )
+
+
+# --- D: the closed alert event ------------------------------------------------------------------------
+
+
+def section_d() -> None:
+    check("D1", "sweeper_alert is a closed FTF-0903 event kind", "sweeper_alert" in cft.EVENT_KINDS)
+    check(
+        "D2",
+        "its codes are exactly the sweeper's alert codes",
+        cft.SWEEPER_ALERT_CODES == sw.ALERT_CODES,
+    )
+    alert = sw.SweepAlert(t4.ORG, t4.PROJ, "req-1", "credentials_lost")
+    event = cft.emit_event("sweeper_alert", alert.to_dict())
+    check(
+        "D3",
+        "an alert without a lease emits with exactly the content-free fields",
+        set(event.fields) == {"organization_id", "project_id", "request_id", "provider", "code"},
+    )
+    with_lease = cft.emit_event(
+        "sweeper_alert",
+        sw.SweepAlert(t4.ORG, t4.PROJ, "r", "lease_record_missing", str(uuid.uuid4())).to_dict(),
+    )
+    check("D4", "an alert with a lease carries its id", "lease_id" in with_lease.fields)
+    for bad, why in (
+        ({**alert.to_dict(), "code": "made_up"}, "an unknown code"),
+        ({**alert.to_dict(), "detail": "kubectl said x"}, "a free-text field"),
+        ({**alert.to_dict(), "provider": "aws"}, "an unknown provider"),
+    ):
+        try:
+            cft.emit_event("sweeper_alert", bad)
+            refused = False
+        except cft.ContentFreeTelemetryError:
+            refused = True
+        check("D5", f"{why} is refused by the closed schema", refused)
+
+
+# --- E: the live caller -------------------------------------------------------------------------------
+
+
+def run_sweep_cli(k, *extra, store=None, leases="same"):
+    worker.KUBECTL_FACTORY = lambda context: k
+    worker.BYOC_CONTROLS = t4.Controls()
+    worker.BYOC_JOB_LEASES = (lambda environ, org: t4.leases_of(k)) if leases == "same" else leases
+    worker.BYOC_IDENTITY_KEY = lambda environ: t4.IDENTITY_KEY
+    store = store or MemStore()
+    stores = []
+
+    def factory(environ, org, scope):
+        stores.append((org, scope))
+        return store
+
+    worker.RECONCILIATION_STORE = factory
+    sleeps = []
+
+    async def record(seconds):
+        sleeps.append(seconds)
+
+    worker.SWEEP_SLEEP = record
+    worker.VERIFIED_SLEEP = _no_sleep
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["byoc-kubernetes", "sweep", *t4.scope(), *extra]
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = worker.main(argv, env={})
+    lines = [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")]
+    events = [json.loads(line) for line in err.getvalue().splitlines() if line.startswith("{")]
+    return rc, lines, events, sleeps, stores, store
+
+
+def section_e() -> None:
+    saved = {
+        n: getattr(worker, n)
+        for n in (
+            "KUBECTL_FACTORY",
+            "BYOC_CONTROLS",
+            "BYOC_JOB_LEASES",
+            "BYOC_IDENTITY_KEY",
+            "RECONCILIATION_STORE",
+            "SWEEP_SLEEP",
+            "VERIFIED_SLEEP",
+        )
+    }
+    try:
+        w = world()
+        mine = job(w)
+        rc, lines, events, sleeps, stores, store = run_sweep_cli(w.k)
+        check(
+            "E1",
+            f"one pass, an active lease: exit 0, one pass line and a summary ({rc})",
+            rc == 0
+            and len(lines) == 2
+            and lines[0]["counts"]["in_use"] == 1
+            and lines[1]["status"] == "SWEEP_RUN"
+            and lines[1]["passes"] == 1,
+        )
+        release(w, mine)
+        rc, lines, events, sleeps, stores, store = run_sweep_cli(
+            w.k, "--passes", "3", "--every", "60"
+        )
+        check(
+            "E2",
+            "three passes 60 s apart: the orphan cleared on the first, nothing on the next two",
+            rc == 0
+            and sleeps == [60.0, 60.0]
+            and [line["counts"]["orphan_cleared"] for line in lines[:3]] == [1, 0, 0]
+            and mine.job_name not in w.k.jobs,
+        )
+        check(
+            "E3",
+            "the reconciliation store is bound to this organization and the LIVE scope digest",
+            stores and all(s == (uuid.UUID(t4.ORG), LIVE) for s in stores),
+        )
+        check(
+            "E4",
+            "the default cadence is Section 70.3's 60 s",
+            sw.DEFAULT_EVERY_SECONDS == 60.0,
+        )
+        w = world()
+        job(w)
+        w.k.fail["jobs"] = t4.R(1, "", "error: You must be logged in to the server (Unauthorized)")
+        rc, lines, events, *_ = run_sweep_cli(w.k)
+        alerts = [e for e in events if e.get("event") == "sweeper_alert"]
+        check(
+            "E5",
+            "lost credentials at the CLI: exit 3, BLOCKED credentials_lost, one sweeper_alert on stderr",
+            rc == 3
+            and lines[0]["status"] == "BLOCKED"
+            and lines[0]["code"] == "credentials_lost"
+            and len(alerts) == 1
+            and alerts[0]["code"] == "credentials_lost"
+            and alerts[0]["organization_id"] == t4.ORG,
+        )
+        rc, lines, events, *_ = run_sweep_cli(t4.FakeK8s(), leases=lambda environ, org: None)
+        check(
+            "E6",
+            "no database at the CLI: exit 3, lease_store_unavailable alert",
+            rc == 3
+            and lines[0]["code"] == "lease_store_unavailable"
+            and any(e.get("code") == "lease_store_unavailable" for e in events),
+        )
+        w = world()
+        mine = job(w)
+        release(w, mine)
+        w.k.delete_keeps = True
+        rc, lines, events, *_ = run_sweep_cli(w.k)
+        check(
+            "E7",
+            "an orphan that will not die at the CLI: exit 3 and FTF-0808's reconciliation_alert",
+            rc == 3
+            and lines[0]["counts"]["orphan_unresolved"] == 1
+            and any(e.get("event") == "reconciliation_alert" for e in events),
+        )
+        check(
+            "E8",
+            "progress events are content-free log events",
+            all(
+                set(e) <= {"event", "level", "message_code", "request_id", "job_id"}
+                for e in events
+                if e.get("event") == "log"
+            )
+            and any(e.get("message_code") == "sweeper_sweep_finding" for e in events),
+        )
+        for argv, why in (
+            (("--every", "5"), "a cadence under 10 s"),
+            (("--every", "4000"), "a cadence over an hour"),
+            (("--passes", "0"), "zero passes"),
+            (("--passes", str(sw.MAX_PASSES + 1)), "too many passes"),
+        ):
+            rc, lines, *_ = run_sweep_cli(t4.FakeK8s(), *argv)
+            check("E9", f"{why} is a usage error (exit 2)", rc == 2 and not lines)
+        bad_scope = t4.scope()
+        bad_scope[bad_scope.index("--organization-id") + 1] = t4.ORG[:-1] + "A"
+        worker.KUBECTL_FACTORY = lambda context: t4.FakeK8s()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = worker.main(["byoc-kubernetes", "sweep", *bad_scope], env={})
+        check("E10", "a non-canonical organization id is a usage error", rc == 2)
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+
+# --- F: fault injection --------------------------------------------------------------------------------
+
+
+def _mutant(old: str, new: str):
+    source = (ROOT / "workers" / "training" / "orphan_resource_sweeper.py").read_text()
+    assert source.count(old) == 1, old
+    spec = importlib.util.spec_from_loader("sweeper_mutant", loader=None)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sweeper_mutant"] = mod
+    exec(compile(source.replace(old, new), "sweeper_mutant", "exec"), mod.__dict__)
+    return mod
+
+
+def section_f() -> None:
+    # 1. Ignore the signature: the lookalike (A5) would be deleted.
+    m = _mutant(
+        "if not job.signed or job.lease_id is None or job.lease_record_id is None:",
+        "if job.lease_id is None:",
+    )
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    other_key = t4.provider(w.k)
+    other_key._identity_key = bytes(range(1, 33))
+    result = sweep(w, provider=other_key, sweeper=m)
+    check(
+        "F1",
+        "fault: the signature check removed -> an unsigned Job is no longer 'unowned' (A6 turns red)",
+        classes(result) != ["unowned"],
+    )
+    # 2. Ignore the scope digest: another scope's lease would be terminated (A8 red).
+    m = _mutant(
+        '    if (digest,) != (live,):\n        return "scope_mismatch"\n',
+        "",
+    )
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], state="released", scope_digest="0" * 64
+    )
+    result = sweep(w, sweeper=m)
+    check(
+        "F2",
+        "fault: the scope check removed -> the other-scope Job is deleted (A8 turns red)",
+        classes(result) != ["scope_mismatch"] and deletes(w),
+    )
+    # 3. An unreadable inventory treated as empty: lost credentials become a silent skip.
+    m = _mutant(
+        '        return await blocked(_INVENTORY_ALERTS.get(str(code), "inventory_unreadable"))',
+        '        return SweepResult(status=SWEPT, code="swept")',
+    )
+    w = world()
+    w.k.fail["jobs"] = t4.R(1, "", "error: You must be logged in to the server (Unauthorized)")
+    result = sweep(w, sweeper=m)
+    check(
+        "F3",
+        "fault: the blocked inventory swallowed -> no alert (B1 turns red)",
+        not w.alerts.raised and result.status == "SWEPT",
+    )
+    # 4. The alert dropped from blocked(): B1-B10 lose their alert.
+    m = _mutant(
+        '        await alert(code)\n        emit("sweep_blocked"', '        emit("sweep_blocked"'
+    )
+    w = world()
+    result = sweep(w, leases=None, sweeper=m)
+    check(
+        "F4",
+        "fault: blocked() without its alert -> no alert raised (B6 turns red)",
+        not w.alerts.raised,
+    )
+
+
+def main() -> None:
+    for section in (section_a, section_b, section_c, section_d, section_e, section_f):
+        section()
+    print(f"\n{_count - len(_failures)}/{_count} checks passed")
+    if _failures:
+        for f in _failures:
+            print("FAILED:", f)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
