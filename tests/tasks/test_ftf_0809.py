@@ -39,8 +39,10 @@ import importlib.util
 import io
 import json
 import sys
+import types
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -94,6 +96,11 @@ class MemStore:
     async def write(self, record):
         self.rows[record.key] = record
 
+    async def list_open(self, provider):
+        if self.fail_read:
+            raise RuntimeError("down")
+        return [r for r in self.rows.values() if r.provider == provider and r.state != "CLEARED"]
+
 
 class Alerts:
     def __init__(self, fail=False) -> None:
@@ -120,12 +127,43 @@ class World:
     events: list
 
 
+NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+OLD = NOW - timedelta(hours=1)
+
+
+def with_list_active(leases):
+    """FTF-0804's job-lease double plus FTF-0809's read-only `list_active` (active rows, epoch
+    order); every row it made is stamped acquired an hour before NOW unless a test says otherwise."""
+    original = leases.acquire
+
+    def acquire(holder_ref, resource_id, scope_digest=None):
+        row, replayed = original(holder_ref, resource_id, scope_digest)
+        if row.acquired_at is None:
+            row = dataclasses.replace(row, acquired_at=OLD)
+            leases.rows[row.lease_record_id] = row
+        return row, replayed
+
+    leases.acquire = acquire
+    leases.list_active = lambda: sorted(
+        (r for r in leases.rows.values() if r.state == "active"), key=lambda r: r.fencing_epoch
+    )
+    return leases
+
+
 def world() -> World:
     k = t4.FakeK8s()
-    return World(k, t4.leases_of(k), MemStore(), Alerts(), Alerts(), [])
+    return World(k, with_list_active(t4.leases_of(k)), MemStore(), Alerts(), Alerts(), [])
 
 
-def sweep(w: World, provider=None, leases="same", store="same", alerts=None, sweeper=None):
+def sweep(
+    w: World,
+    provider=None,
+    leases="same",
+    store="same",
+    alerts=None,
+    sweeper=None,
+    absent=frozenset(),
+):
     p = provider or t4.provider(w.k)
     mod = sweeper or sw
     return asyncio.run(
@@ -139,6 +177,8 @@ def sweep(w: World, provider=None, leases="same", store="same", alerts=None, swe
             termination_alerts=w.termination_alerts,
             sleep=_no_sleep,
             on_event=w.events.append,
+            previously_absent=absent,
+            now=lambda: NOW,
         )
     )
 
@@ -357,6 +397,37 @@ def section_a() -> None:
     )
     w.leases.find = original_find
 
+    # Pre-review round 1, B1: the holder re-adopts the orphan (provision replay -> a newer ACTIVE
+    # lease) right after the pass read "released". Every terminate attempt re-reads the authority.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    original_find = w.leases.find
+    raced = []
+
+    def find_then_readopt(resource_id):
+        row = original_find(resource_id)
+        if not raced:
+            raced.append(t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1")))
+        return row
+
+    w.leases.find = find_then_readopt
+    result = sweep(w)
+    w.leases.find = original_find
+    actives = [r for r in w.leases.rows.values() if r.state == "active"]
+    check(
+        "A16",
+        "a holder re-adopting the Job between the read and the delete keeps it: no delete, its new "
+        "lease stays active, the pass reports it unresolved with FTF-0808's alert",
+        getattr(raced[0], "replayed", None) is True
+        and mine.job_name in w.k.jobs
+        and not deletes(w)
+        and len(actives) == 1
+        and actives[0].resource_id == mine.lease_id
+        and classes(result) == ["orphan_unresolved"]
+        and result.findings[0].code == "termination_refused",
+    )
+
     # Mixed namespace: only the orphan goes.
     w = world()
     a = job(w, "holder-a")
@@ -537,9 +608,13 @@ def section_b() -> None:
     check(
         "B9",
         "a reconciliation store that cannot be read: the orphan is unresolved with an alert, the "
-        "Job kept (FTF-0808 refuses before any delete)",
+        "Job kept (FTF-0808 refuses before any delete), and the pass is BLOCKED when its open "
+        "records cannot be listed",
         classes(result) == ["orphan_unresolved"]
-        and [a.code for a in w.alerts.raised] == ["reconciliation_store_unavailable"]
+        and result.status == "BLOCKED"
+        and result.code == "reconciliation_store_unavailable"
+        and [a.code for a in w.alerts.raised]
+        == ["reconciliation_store_unavailable", "reconciliation_store_unavailable"]
         and mine.job_name in w.k.jobs
         and result.needs_attention,
     )
@@ -698,7 +773,9 @@ def section_d() -> None:
 def run_sweep_cli(k, *extra, store=None, leases="same"):
     worker.KUBECTL_FACTORY = lambda context: k
     worker.BYOC_CONTROLS = t4.Controls()
-    worker.BYOC_JOB_LEASES = (lambda environ, org: t4.leases_of(k)) if leases == "same" else leases
+    worker.BYOC_JOB_LEASES = (
+        (lambda environ, org: with_list_active(t4.leases_of(k))) if leases == "same" else leases
+    )
     worker.BYOC_IDENTITY_KEY = lambda environ: t4.IDENTITY_KEY
     store = store or MemStore()
     stores = []
@@ -767,6 +844,19 @@ def section_e() -> None:
             "the reconciliation store is bound to this organization and the LIVE scope digest",
             stores and all(s == (uuid.UUID(t4.ORG), LIVE) for s in stores),
         )
+        w = world()
+        mine = job(w)
+        gone(w, mine)
+        rc, lines, *_ = run_sweep_cli(w.k, "--passes", "2", "--every", "10")
+        check(
+            "E3b",
+            "the loop carries each pass's absent leases to the next: an hour-old lease with no Job "
+            "is reported on pass 1 and released on pass 2",
+            rc == 0
+            and lines[0]["counts"]["lease_without_resource"] == 1
+            and lines[1]["counts"]["stale_lease_cleared"] == 1
+            and w.leases.rows[mine.lease_record_id].state == "released",
+        )
         check(
             "E4",
             "the default cadence is Section 70.3's 60 s",
@@ -832,6 +922,19 @@ def section_e() -> None:
         with redirect_stdout(out), redirect_stderr(err):
             rc = worker.main(["byoc-kubernetes", "sweep", *bad_scope], env={})
         check("E10", "a non-canonical organization id is a usage error", rc == 2)
+
+        def unbuildable(environ, org):
+            raise RuntimeError("Could not parse SQLAlchemy URL")
+
+        rc, lines, events, *_ = run_sweep_cli(t4.FakeK8s(), leases=unbuildable)
+        check(
+            "E11",
+            "a lease store that cannot be built (malformed database URL): exit 3 with the "
+            "lease_store_unavailable alert, never a bare traceback",
+            rc == 3
+            and lines[0]["code"] == "lease_store_unavailable"
+            and any(e.get("code") == "lease_store_unavailable" for e in events),
+        )
     finally:
         for name, value in saved.items():
             setattr(worker, name, value)
@@ -907,10 +1010,318 @@ def section_f() -> None:
         "fault: blocked() without its alert -> no alert raised (B6 turns red)",
         not w.alerts.raised,
     )
+    # 5. The grace period removed: a lease seconds old with no Job is released (G3 red).
+    m = _mutant(
+        "and (reference - acquired).total_seconds() >= LEASE_GRACE_SECONDS",
+        "and True",
+    )
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], acquired_at=NOW - timedelta(seconds=5)
+    )
+    gone(w, mine)
+    sweep(w, sweeper=m, absent=frozenset({mine.lease_id}))
+    check(
+        "F5",
+        "fault: the grace period removed -> a 5 s old lease is released (G3 turns red)",
+        w.leases.rows[mine.lease_record_id].state == "released",
+    )
+    # 6. The two-pass rule removed: a lease absent once is released (G1 red).
+    m = _mutant("if not old or lease_id not in previously_absent:", "if not old:")
+    w = world()
+    mine = job(w)
+    gone(w, mine)
+    sweep(w, sweeper=m)
+    check(
+        "F6",
+        "fault: the two-consecutive-passes rule removed -> released on first sight (G1 turns red)",
+        w.leases.rows[mine.lease_record_id].state == "released",
+    )
+    # 7. The per-attempt authority guard removed: the re-adopted Job is deleted (A16 red).
+    m = _mutant(
+        "guard = _AuthorityGuard(port, leases, job.lease_record_id, live)", "guard = port"
+    )
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    original_find = w.leases.find
+    raced = []
+
+    def find_then_readopt(resource_id):
+        row = original_find(resource_id)
+        if not raced:
+            raced.append(t4.provider(w.k).provision_now(t4.request(holder_ref="holder-1")))
+        return row
+
+    w.leases.find = find_then_readopt
+    sweep(w, sweeper=m)
+    check(
+        "F7",
+        "fault: the authority guard removed -> the re-adopted Job is deleted (A16 turns red)",
+        mine.job_name not in w.k.jobs,
+    )
+
+
+# --- G: active leases with no Job, and unfinished records (Control-plane rulings 3, 4, 9) -----------
+
+
+def gone(w: World, lease) -> None:
+    """The Job removed out of band (no Job, no pod of its lease is left)."""
+    w.k.jobs.pop(lease.job_name)
+    w.k.pods = [
+        p for p in w.k.pods if p["metadata"]["labels"].get(bk.LEASE_LABEL) != lease.lease_id
+    ]
+
+
+def section_g() -> None:
+    w = world()
+    mine = job(w)
+    gone(w, mine)
+    first = sweep(w)
+    check(
+        "G1",
+        "an old active lease with no Job, seen once: reported lease_without_resource, untouched, "
+        "remembered for the next pass",
+        classes(first) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active"
+        and first.absent_leases == frozenset({mine.lease_id})
+        and not first.needs_attention,
+    )
+    second = sweep(w, absent=first.absent_leases)
+    record = w.store.rows.get(f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}")
+    check(
+        "G2",
+        "absent on two consecutive passes and past the grace period: FTF-0808 verifies it absent "
+        "in its own scope, the provider releases the lease, the record is CLEARED",
+        classes(second) == ["stale_lease_cleared"]
+        and w.leases.rows[mine.lease_record_id].state == "released"
+        and record is not None
+        and record.state == "CLEARED"
+        and not second.absent_leases,
+    )
+    # The provision race: a lease seconds old with no Job yet survives any number of passes.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], acquired_at=NOW - timedelta(seconds=5)
+    )
+    gone(w, mine)
+    absent = frozenset()
+    for _ in range(3):
+        result = sweep(w, absent=absent)
+        absent = result.absent_leases
+    check(
+        "G3",
+        "a lease 5 s old with no Job yet (provision race): reported on every pass, never released",
+        classes(result) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active"
+        and not w.store.rows,
+    )
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id],
+        acquired_at=NOW - timedelta(seconds=sw.LEASE_GRACE_SECONDS - 1),
+    )
+    result = sweep(w, absent=absent)
+    check(
+        "G3b",
+        "one second inside the grace period: still untouched",
+        classes(result) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], acquired_at=None
+    )
+    result = sweep(w, absent=absent)
+    check(
+        "G3c",
+        "an unknown acquisition time is never old: untouched",
+        classes(result) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    # Absent now but not on the previous pass (the Job vanished between passes): reported only.
+    w = world()
+    mine = job(w)
+    first = sweep(w)
+    gone(w, mine)
+    second = sweep(w, absent=first.absent_leases)
+    check(
+        "G4",
+        "an old lease absent for the first time (present on the previous pass): reported only",
+        classes(first) == ["in_use"]
+        and classes(second) == ["lease_without_resource"]
+        and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    # Another scope's lease is that scope's business: not reported, never released here.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest="1" * 64
+    )
+    gone(w, mine)
+    result = sweep(w, absent=frozenset({mine.lease_id}))
+    check(
+        "G5",
+        "an old active lease of another scope with no Job here: not judged by this pass",
+        not result.findings and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    # A pre-0054 active lease (no scope) with no Job: reported and alerted, never released.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest=None
+    )
+    gone(w, mine)
+    result = sweep(w, absent=frozenset({mine.lease_id}))
+    check(
+        "G6",
+        "an unscoped active lease with no Job: scope_unverified, one lease_scope_unverified alert, "
+        "never released",
+        classes(result) == ["scope_unverified"]
+        and [a.code for a in w.alerts.raised] == ["lease_scope_unverified"]
+        and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+    # The same unscoped lease WITH its Job: one finding and one alert, not two.
+    w = world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest=None
+    )
+    result = sweep(w)
+    check(
+        "G7",
+        "an unscoped lease whose Job is listed: one scope_unverified finding, one alert, untouched",
+        classes(result) == ["scope_unverified"]
+        and [a.code for a in w.alerts.raised] == ["lease_scope_unverified"]
+        and not deletes(w),
+    )
+    # A Job carrying the lease label but no valid signature keeps the lease "present".
+    w = world()
+    mine = job(w)
+    job_named(w, mine)["metadata"]["annotations"].pop(bk.IDENTITY_ANNOTATION)
+    result = sweep(w, absent=frozenset({mine.lease_id}))
+    check(
+        "G8",
+        "a lease whose (unsigned) Job is still listed is never treated as without its Job",
+        classes(result) == ["unowned"] and w.leases.rows[mine.lease_record_id].state == "active",
+    )
+
+    # Ruling 9: a pass that dies between delete and verify -> the next pass finishes the record.
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    w.k.delete_keeps = True
+    first = sweep(w)
+    key = f"{t4.ORG}/{mine.lease_id}/{mine.lease_id}"
+    w.k.delete_keeps = False
+    gone(w, mine)  # the Job's finalizer is lifted later; it is no longer listed
+    second = sweep(w)
+    check(
+        "G9",
+        "an unfinished record whose Job is no longer listed is worked to CLEARED by the next pass",
+        classes(first) == ["orphan_unresolved"]
+        and classes(second) == ["orphan_cleared"]
+        and w.store.rows[key].state == "CLEARED",
+    )
+    w = world()
+    mine = job(w)
+    release(w, mine)
+    gone(w, mine)
+    key2 = f"{t4.ORG}/job-x/{mine.lease_id}"
+    w.store.rows[key2] = vt.ReconciliationRecord(
+        key2,
+        t4.ORG,
+        t4.PROJ,
+        "job-x",
+        mine.lease_id,
+        "byoc_kubernetes",
+        "TERMINATING",
+        0,
+        "intent",
+        True,
+        "r",
+    )
+    result = sweep(w)
+    check(
+        "G10",
+        "a TERMINATING record left by a crashed run (its own job id) is resumed and CLEARED",
+        classes(result) == ["orphan_cleared"] and w.store.rows[key2].state == "CLEARED",
+    )
+    w = world()
+    other = vt.ReconciliationRecord(
+        "k-other",
+        t4.ORG,
+        t4.OTHER_PROJ,
+        "job-y",
+        str(uuid.uuid4()),
+        "byoc_kubernetes",
+        "RECONCILIATION_REQUIRED",
+        3,
+        "attempts_exhausted",
+        True,
+        "r",
+    )
+    w.store.rows["k-other"] = other
+    result = sweep(w)
+    check(
+        "G11",
+        "another project's open record is left to that project's pass",
+        not result.findings and w.store.rows["k-other"].state == "RECONCILIATION_REQUIRED",
+    )
+    w = world()
+    mine = job(w)
+    key3 = f"{t4.ORG}/job-z/{mine.lease_id}"
+    w.store.rows[key3] = vt.ReconciliationRecord(
+        key3,
+        t4.ORG,
+        t4.PROJ,
+        "job-z",
+        mine.lease_id,
+        "byoc_kubernetes",
+        "RECONCILIATION_REQUIRED",
+        3,
+        "attempts_exhausted",
+        True,
+        "r",
+    )
+    result = sweep(w)
+    check(
+        "G12",
+        "an open record whose Job is still listed (lease active) is not re-driven: the Job stays",
+        classes(result) == ["in_use"] and not deletes(w),
+    )
+
+    def broken_list():
+        raise RuntimeError("db down")
+
+    w = world()
+    w.leases.list_active = broken_list
+    result = sweep(w)
+    check(
+        "G13",
+        "active leases that cannot be listed: BLOCKED lease_store_unavailable + alert",
+        (result.status, result.code) == ("BLOCKED", "lease_store_unavailable")
+        and [a.code for a in w.alerts.raised] == ["lease_store_unavailable"],
+    )
+    w = world()
+    w.leases.list_active = lambda: [object()] * (sw.MAX_ACTIVE_LEASES + 1)
+    result = sweep(w)
+    check("G14", "an oversized lease list is BLOCKED, never cut", result.status == "BLOCKED")
+    w = world()
+    w.store.list_open = None
+    del w.store.list_open
+    result = sweep(
+        w, store=lambda live: types.SimpleNamespace(read=w.store.read, write=w.store.write)
+    )
+    check(
+        "G15",
+        "a reconciliation store that cannot list open records: BLOCKED + alert",
+        (result.status, result.code) == ("BLOCKED", "reconciliation_store_unavailable"),
+    )
 
 
 def main() -> None:
-    for section in (section_a, section_b, section_c, section_d, section_e, section_f):
+    for section in (section_a, section_b, section_c, section_d, section_e, section_f, section_g):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
     if _failures:

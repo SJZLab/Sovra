@@ -102,7 +102,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
@@ -619,7 +619,9 @@ def _byoc_kubernetes(
             controls=BYOC_CONTROLS,
             events=_event_to_stderr,
             job_leases=(
-                BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
+                _sweep_job_leases(environ, args.organization_id)
+                if args.byoc_run is _byoc_sweep
+                else BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
                 if args.byoc_run
                 in (
                     _byoc_submit,
@@ -1203,6 +1205,16 @@ def _sweep_events(
     return emit
 
 
+def _sweep_job_leases(environ: Mapping[str, str], organization_id: str) -> JobLeaseStore | None:
+    """The sweeper's lease store. A store that cannot even be built (a malformed database URL, a
+    missing driver) is the same as none: the pass is BLOCKED `lease_store_unavailable` with an
+    alert, never a traceback without one."""
+    try:
+        return BYOC_JOB_LEASES(environ, _canonical_uuid(organization_id))
+    except Exception:  # noqa: BLE001 -- reported by the pass as lease_store_unavailable + alert
+        return None
+
+
 # The pause between passes; the task test swaps it for a recorder.
 SWEEP_SLEEP: Callable[[float], Any] = asyncio.sleep
 
@@ -1225,6 +1237,8 @@ def _byoc_sweep(
 
     async def run() -> _SweepRun:
         done: list[sweeper.SweepResult] = []
+        # Leases seen without their Job on the previous pass (ruling: two consecutive passes).
+        absent: frozenset[str] = frozenset()
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
@@ -1235,14 +1249,17 @@ def _byoc_sweep(
                     request_id=f"sweep-{uuid.uuid4()}",
                 ),
                 cluster=provider,
-                leases=provider.job_lease_store,
+                leases=cast("sweeper.SweepLeases | None", provider.job_lease_store),
                 port=vt.adapt_byoc_provider(provider),
                 reconciliation_store=store_for,
                 alerts=_SweepAlertEvents(_event_to_stderr),
                 termination_alerts=_AlertEvents(_event_to_stderr),
                 sleep=VERIFIED_SLEEP,
                 on_event=_sweep_events(_event_to_stderr),
+                previously_absent=absent,
             )
+            # A BLOCKED pass saw nothing reliably: the next pass starts the count again.
+            absent = result.absent_leases
             print(json.dumps(result.to_dict(), sort_keys=True))
             done.append(result)
         return _SweepRun(passes=tuple(done))

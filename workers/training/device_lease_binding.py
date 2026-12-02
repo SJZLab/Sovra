@@ -33,6 +33,7 @@ from app.compute.device_lease_store import (
     find_job_lease,
     get_device_lease,
     get_job_lease,
+    list_active_job_leases,
     release_device_lease,
     release_job_lease,
 )
@@ -158,6 +159,7 @@ def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
         state=lease.state,
         fencing_epoch=lease.fencing_epoch,
         scope_digest=lease.scope_digest,
+        acquired_at=lease.acquired_at,
     )
 
 
@@ -207,6 +209,11 @@ class SqlJobLeaseStore:
                 return _job_row(acquired.lease), acquired.replayed
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
+
+    def list_active(self) -> list[JobLeaseRow]:
+        """FTF-0809: this organization's active job leases (read-only)."""
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return [_job_row(row) for row in list_active_job_leases(session, self._context)]
 
     def find(self, resource_id: str) -> JobLeaseRow | None:
         try:

@@ -109,6 +109,7 @@ SWEEPER_ALERT_CODES: tuple[str, ...] = (
     "lease_record_missing",
     "cleared_resource_present",
     "orphan_termination_refused",
+    "lease_scope_unverified",
 )
 
 WORKFLOW_STATES: tuple[str, ...] = (
