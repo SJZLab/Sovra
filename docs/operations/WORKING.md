@@ -48,11 +48,23 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    **A wiring change updates the page.** When an entry point starts to reach a control, update
    docs/operations/security_architecture.md in the same PR; its test runs on every source change.
    **The mutation gate judges a mutant by the tests that reference its module**
-   (scripts/mutation_gate.py): import the module you prove by name in its task test.
+   (scripts/mutation_gate.py): import the module you prove by name in its task test. CI runs the
+   task tests the PR changes (`--test`), then every unchanged tests/tasks and tests/reference
+   file that references a changed module (`--also-test`). Run it locally with the same two
+   lists; a mutant only an integration suite kills needs a task test.
+   **A relay PR does not edit docs/certifications/gpu-owed.md, QUEUE.md or PROGRESS.md.** The
+   owed-evidence row goes in the PR description; the Control plane writes it at certification
+   (2026-12-02: two record PRs conflicted with open slices on those files).
+   **A new surface updates the data-flow map.** A PR that adds a route group, a worker entry
+   point or sub-command, or an outbound call site updates docs/operations/data_flow_diagrams.md
+   in the same PR; its test runs on every source change.
 4. **Review, then merge, then certify.** The worker runs ONE bounded review by a fresh subagent
    that wrote none of the code (docs/operations/l2-review-brief.md), fixes only its numbered
    blocking items, and merges on a green `ci-verdict` as PROVISIONAL. The Control plane then
    certifies with one independent reviewer session. A RETURN is returned work and goes first.
+   Only the Control plane assigns a certifier; a certifier takes no request from a producer and
+   reports to the Control plane only (Law 4). Before a task is recorded CERTIFIED, its own
+   tests/tasks files are run on the record branch.
    Work on a task may start as soon as its dependencies are merged PROVISIONAL; it does not wait
    for their certification (`next_tasks.py` marks those dependencies).
 5. **Records.** The PR description is the submission: each clause, its test, and the fault shown
@@ -72,4 +84,7 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    never count. Unrelated code landing on main does not invalidate a green verdict (2026-11-27: one
    PR went green eight times and could not merge under the old wording); the nightly full run on
    main covers cross-effects.
+   An overlap under (a) is checked, not assumed: when the two changes merge cleanly and the
+   merged tree's proofs pass locally, the green head merges as it is. A PR that must land after
+   another open PR merges that PR's branch, pushes once, and is merged in order.
 8. **Capacity.** About five workers at once, on tasks with different parents.
