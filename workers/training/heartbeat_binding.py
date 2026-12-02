@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Mapping
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -76,7 +76,7 @@ class SqlHeartbeatStore:
             settings = HeartbeatSettings.from_environment(env)
         except LeaseHeartbeatError as refused:
             raise ValueError(refused.code) from None
-        engine = create_engine(url)
+        engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(
             sessionmaker(bind=engine),

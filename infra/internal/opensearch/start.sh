@@ -12,6 +12,15 @@ set -eu
 C=/usr/share/opensearch/config
 S=$C/opensearch-security
 T=$C/sovra-tls
+# `health`: the compose health check, as the argilla user over TLS (the secret is read here,
+# never written into the compose file; FTF-0803 refuses a shell substitution in a service).
+if [ "${1:-}" = health ]; then
+	# The credential reaches curl on stdin (printf is a shell builtin), never on its command line,
+	# so the process list and `docker inspect` of the health check never show it.
+	printf 'user = "argilla:%s"\n' "$(cat /run/secrets/sovra_opensearch_argilla)" |
+		curl -sf -K - --cacert "$T/ca.pem" https://opensearch:9200/_cluster/health >/dev/null
+	exit $?
+fi
 # Only the CA certificate is shared (Argilla runs as the same uid as this node).
 CA=$C/sovra-ca
 secret() {
