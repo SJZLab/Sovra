@@ -69,7 +69,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import packages.security.privacy_boundary as pb  # noqa: E402
 from packages.security import acquisition_egress  # noqa: E402
-from packages.security.url_policy import ConnectionPolicy  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 import app.artifacts.base_model_revision_digest_resolver as digest  # noqa: E402
 import app.artifacts.hugging_face_artifact_resolver as hf  # noqa: E402
@@ -146,6 +146,12 @@ def _stand_in() -> tuple[int, _Server]:
 PORT, SERVER = _stand_in()
 BASE = f"http://127.0.0.1:{PORT}"
 EP = {"name": "acq", "scheme": "http", "host": "127.0.0.1", "port": PORT, "network": "127.0.0.1/32"}
+ENDPOINT_POLICY = ConnectionPolicy(
+    name="boundary-acq",
+    allowed_schemes=frozenset({"http"}),
+    allowed_ports=frozenset({PORT}),
+    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+)
 POLICY = ConnectionPolicy(
     name="p4cc",
     allowed_schemes=frozenset({"http"}),
@@ -386,15 +392,48 @@ def test_helper() -> None:
             out = fetch(f"{BASE}/x", POLICY, timeout=1.0)
         check(
             cid,
-            f"{label}: the request goes on, redirects {'unchanged' if follows else 'off'}",
+            f"{label}: the request goes on under "
+            f"{'the caller' if follows else 'the declared endpoint'}'s own policy",
             out == f"{BASE}/x"
             and len(seen) == 1
-            and (
-                seen[0] == POLICY
-                if follows
-                else (seen[0].allow_redirects, seen[0].max_redirects) == (False, 0)
+            and (seen[0] == POLICY if follows else seen[0] == ENDPOINT_POLICY)
+            and (follows or (seen[0].allow_redirects, seen[0].max_redirects) == (False, 0)),
+        )
+    # The live routes pass no policy, so the resolvers use their public defaults, which refuse
+    # a private address: under a strict profile the declared endpoint's own policy is what lets
+    # a declared private mirror be read at all (never a 502 that looks like an outage).
+    for label, boundary, profile, reached_expected in (
+        ("zero_egress, declared, default policy", _boundary(source=[EP]), "zero_egress", True),
+        ("standard, no boundary, default policy", None, "standard", False),
+    ):
+        before = SERVER.requests
+        with _ProcessBoundary(boundary):
+            gh = _outcome(
+                partial(
+                    listing.list_accessible_repositories,
+                    token="ghs_test",
+                    base_url=BASE,
+                    security_profile=profile,
+                )
             )
-            and seen[0].allowed_ports == POLICY.allowed_ports,
+            hf_out = _outcome(
+                partial(
+                    hf.resolve_huggingface_snapshot,
+                    "org/model",
+                    SHA,
+                    trust_remote_code_allowed=False,
+                    base_url=BASE,
+                    security_profile=profile,
+                )
+            )
+        reached = SERVER.requests - before
+        check(
+            cid,
+            f"{label}: the private stand-in is {'read' if reached_expected else 'refused by H006'} "
+            f"({gh!r}, {hf_out!r}, {reached})",
+            (reached >= 2 and isinstance(gh, listing.GitHubRepositoryPage))
+            if reached_expected
+            else (reached == 0 and type(gh) is OutboundPolicyError),
         )
     for label, boundary, profile, expected in (
         ("standard", None, "standard", "standard"),
@@ -464,6 +503,89 @@ def test_helper() -> None:
     )
 
 
+def _routes_answer_403(cid: str) -> None:
+    """Each mounted GitHub route, over HTTP, answers the refusal its CRUD raises with 403 and
+    the refusal's code -- never the 502 of an outage."""
+    import contextlib
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import app.target_connectors.github_branch_ref_routes as branch_routes
+    import app.target_connectors.github_repository_listing_routes as listing_routes
+    import app.target_connectors.github_source_snapshot_routes as snapshot_routes
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+
+    org, project, connection = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    admin = AuthenticatedPrincipal(issuer="https://issuer.example", subject="admin-1")
+
+    def refuse(*_a: object, **_k: object) -> Any:
+        raise token_mod.GitHubDestinationRefusedError()
+
+    @contextlib.contextmanager
+    def no_session(*_a: object, **_k: object) -> Any:
+        yield None
+
+    no_factory: Any = None  # the session is never opened: the CRUD is replaced
+    common: dict[str, Any] = {
+        "principal_resolver": lambda _request: admin,
+        "role_lookup": lambda _i, _s, _o: Role.ORGANIZATION_ADMIN,
+    }
+    app = FastAPI()
+    patched: list[tuple[Any, str, Any]] = []
+    for module, names in (
+        (listing_routes, ["list_project_accessible_github_repositories"]),
+        (branch_routes, ["list_project_github_branches", "resolve_project_github_ref"]),
+        (snapshot_routes, ["capture_and_create_github_source_snapshot"]),
+    ):
+        for name in [*names, "tenant_scoped_session_for"]:
+            patched.append((module, name, getattr(module, name)))
+            setattr(module, name, no_session if name == "tenant_scoped_session_for" else refuse)
+    # The capture route checks the named connection first; that store read is not under test.
+    patched.append(
+        (
+            snapshot_routes,
+            "get_target_application_connection",
+            snapshot_routes.get_target_application_connection,
+        )
+    )
+    lookup_name = "get_target_application_connection"
+    setattr(snapshot_routes, lookup_name, lambda *_a, **_k: None)
+    try:
+        app.include_router(
+            listing_routes.build_github_repository_listing_router(no_factory, **common)
+        )
+        app.include_router(branch_routes.build_github_branch_ref_router(no_factory, **common))
+        app.include_router(
+            snapshot_routes.build_github_source_snapshot_router(no_factory, **common)
+        )
+        client = TestClient(app)
+        base = f"/api/v1/organizations/{org}/projects/{project}/target-connections"
+        body = {
+            "credential": "ghs_test",
+            "repository_identity": "o/r",
+            "ref": "main",
+            "target_application_connection_id": str(connection),
+        }
+        for label, path in (
+            ("repository listing", f"{base}/github-repositories"),
+            ("branch listing", f"{base}/github-branches"),
+            ("ref resolution", f"{base}/github-resolve-ref"),
+            ("source capture", f"{base}/{connection}/github-source-snapshot"),
+        ):
+            response = client.post(path, json=body)
+            check(
+                cid,
+                f"{label} route: a refusal is 403 with its code, never an outage "
+                f"({response.status_code}, {response.text[:120]})",
+                response.status_code == 403
+                and response.json().get("detail") == "acquisition_destination_refused",
+            )
+    finally:
+        for module, name, original in patched:
+            setattr(module, name, original)
+
+
 def test_wiring() -> None:
     """The GitHub CRUD layer reads the project's own profile and passes it to every resolver
     call; the routes answer a refusal with 403 and the refusal's code, ahead of the outage
@@ -494,29 +616,7 @@ def test_wiring() -> None:
                 f"{name}: {call} receives the project's profile",
                 "security_profile=security_profile" in body,
             )
-    for name, expected in (
-        ("github_repository_listing_routes.py", 1),
-        ("github_branch_ref_routes.py", 2),
-        ("github_source_snapshot_routes.py", 1),
-    ):
-        text = (crud / name).read_text(encoding="utf-8")
-        refused = [
-            m.start()
-            for m in re.finditer(
-                r"except GitHubDestinationRefusedError as exc:\n\s+#[^\n]*\n"
-                r"\s+raise HTTPException\(status_code=403, detail=exc\.code\)",
-                text,
-            )
-        ]
-        outage = [m.start() for m in re.finditer(r"except GitHubConnectionError as exc:", text)]
-        check(
-            cid,
-            f"{name}: every handler answers the refusal with 403 and its code before the outage "
-            f"mapping ({len(refused)} of {expected})",
-            len(refused) == expected
-            and len(outage) == expected
-            and all(r < o for r, o in zip(refused, outage, strict=True)),
-        )
+    _routes_answer_403(cid)
     for fn in (
         token_mod.validate_github_repository_access,
         listing.list_accessible_repositories,
@@ -577,8 +677,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "an undeclared host admitted under a strict profile",
-        r'if kind == "internal":',
-        "if True:",
+        r"if endpoint is not None:\n            return effective, endpoint",
+        "return effective, endpoint",
     ),
     (
         HELPER,
@@ -586,7 +686,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"boundary = None\n        security_profile = None",
         "boundary = None",
     ),
-    (HELPER, "redirects left on under a strict profile", r'!= "standard":', '== "never":'),
+    (
+        HELPER,
+        "the caller's policy kept under a strict profile",
+        r"policy = pb\.endpoint_connection_policy\(endpoint\)",
+        "pass",
+    ),
     (
         HELPER,
         "the refusal not recorded",

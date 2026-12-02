@@ -24,7 +24,6 @@ boundary refusal event on `source`, and content-free: it names no host, URL or r
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -56,15 +55,11 @@ class AcquisitionDestinationRefusedError(Exception):
     code = "acquisition_destination_refused"
 
 
-def require_acquisition_destination(
+def _admit(
     url: str, security_profile: object, refused: Callable[[], Exception]
-) -> str:
-    """Returns the effective profile when `url` may be read; otherwise raises `refused()` and
-    records one refusal event on `source`. Pure: no DNS, no socket.
-
-    The effective profile is the stricter of the project's and the deployment boundary's own
-    (a boundary only ever tightens a call): a `standard` project in a `zero_egress` deployment
-    reads as `zero_egress`. A boundary that is configured but does not load refuses."""
+) -> tuple[str, pb.BoundaryEndpoint | None]:
+    """The effective profile and, under a strict one, the declared endpoint the read goes to;
+    otherwise raises `refused()` and records one refusal event on `source`."""
     try:
         boundary = pb.runtime_private_boundary()
     except pb.PrivacyBoundaryError:
@@ -78,25 +73,42 @@ def require_acquisition_destination(
         if _RANK[floor] > _RANK[effective]:
             effective = floor
     if effective == "standard":
-        return effective
+        return effective, None
     if effective is not None and boundary is not None:
-        kind = pb.classify_destination(boundary, ACQUISITION_SURFACE, url).destination.kind
-        if kind == "internal":
-            return effective
+        endpoint = pb.classify_destination(boundary, ACQUISITION_SURFACE, url).endpoint
+        if endpoint is not None:
+            return effective, endpoint
     refusal = refused()
     pb._record_refusal(ACQUISITION_SURFACE, refusal)
     raise refusal
 
 
+def require_acquisition_destination(
+    url: str, security_profile: object, refused: Callable[[], Exception]
+) -> str:
+    """Returns the effective profile when `url` may be read; otherwise raises `refused()` and
+    records one refusal event on `source`. Pure: no DNS, no socket.
+
+    The effective profile is the stricter of the project's and the deployment boundary's own
+    (a boundary only ever tightens a call): a `standard` project in a `zero_egress` deployment
+    reads as `zero_egress`. A boundary that is configured but does not load refuses."""
+    return _admit(url, security_profile, refused)[0]
+
+
 def acquisition_fetch(
     fetch: Callable[..., R], security_profile: object, refused: Callable[[], Exception]
 ) -> Callable[..., R]:
-    """`fetch` with the profile check in front of every request it makes. Under a strict
-    effective profile the request's connection policy follows no redirect."""
+    """`fetch` with the profile check in front of every request it makes.
+
+    Under a strict effective profile the read goes to the declared endpoint under that
+    endpoint's own FTF-H006 policy -- its exact scheme and port, its declared network as the
+    only private range, no redirect -- in place of the caller's policy (whose public default
+    would refuse a private mirror as an outage)."""
 
     def checked(url: str, policy: ConnectionPolicy, *args: Any, **kwargs: Any) -> R:
-        if require_acquisition_destination(url, security_profile, refused) != "standard":
-            policy = dataclasses.replace(policy, allow_redirects=False, max_redirects=0)
+        _effective, endpoint = _admit(url, security_profile, refused)
+        if endpoint is not None:
+            policy = pb.endpoint_connection_policy(endpoint)
         return fetch(url, policy, *args, **kwargs)
 
     return checked
