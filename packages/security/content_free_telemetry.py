@@ -63,6 +63,8 @@ __all__ = [
     "WORKFLOW_STATES",
     "LOG_LEVELS",
     "SPAN_STATUSES",
+    "COMPUTE_PROVIDERS",
+    "RECONCILIATION_ALERT_CODES",
     "ContentFreeTelemetryError",
     "InvalidEventError",
     "DisallowedFieldError",
@@ -73,7 +75,19 @@ __all__ = [
     "emit_event",
 ]
 
-EVENT_KINDS: tuple[str, ...] = ("workflow", "log", "span")
+EVENT_KINDS: tuple[str, ...] = ("workflow", "log", "span", "reconciliation_alert")
+
+# FTF-0808-P2: the alert a verified termination raises when a resource could not be shown gone
+# (the resource's pending charge is open by definition). Closed sets only: the provider and
+# FTF-0808's reconciliation codes (no provider text).
+COMPUTE_PROVIDERS: tuple[str, ...] = ("local_nvidia", "byoc_kubernetes")
+RECONCILIATION_ALERT_CODES: tuple[str, ...] = (
+    "attempts_exhausted",
+    "deadline_exceeded",
+    "termination_refused",
+    "termination_blocked",
+    "reconciliation_record_unwritten",
+)
 
 WORKFLOW_STATES: tuple[str, ...] = (
     "queued",
@@ -269,11 +283,25 @@ _SPAN_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
     }
 )
 
+_RECONCILIATION_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
+    {
+        "organization_id": _FieldSpec("id", required=True),
+        "project_id": _FieldSpec("id", required=True),
+        "job_id": _FieldSpec("id", required=True),
+        "lease_id": _FieldSpec("id", required=True),
+        "request_id": _FieldSpec("id", required=True),
+        "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
+        "code": _FieldSpec("enum", required=True, enum=RECONCILIATION_ALERT_CODES),
+        "attempts": _FieldSpec("count"),
+    }
+)
+
 EVENT_SCHEMAS: Mapping[str, Mapping[str, _FieldSpec]] = MappingProxyType(
     {
         "workflow": _WORKFLOW_SCHEMA,
         "log": _LOG_SCHEMA,
         "span": _SPAN_SCHEMA,
+        "reconciliation_alert": _RECONCILIATION_ALERT_SCHEMA,
     }
 )
 
