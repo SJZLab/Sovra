@@ -223,9 +223,25 @@ def main() -> None:
             rows = conn.execute(
                 text(f"SELECT count(*) FROM {p2i.TABLE} WHERE deployment_key = 'openbao-missing'")
             ).scalar()
+            leases = conn.execute(
+                text("SELECT count(*) FROM compute_device_leases WHERE holder_ref = :h"),
+                {"h": f"serving:{ids['p1']}:openbao-missing"},
+            ).scalar()
         check(
-            f"a missing OpenBao field -> BLOCKED secret_unavailable, exit 3, no record ({proc.returncode} {last} {rows})",
-            proc.returncode == 3 and last.get("code") == "secret_unavailable" and rows == 0,
+            f"a missing OpenBao field -> BLOCKED secret_unavailable, exit 3, no record, nothing leased ({proc.returncode} {last} {rows} {leases})",
+            proc.returncode == 3
+            and last.get("code") == "secret_unavailable"
+            and rows == 0
+            and leases == 0,
+        )
+        with owner.connect() as conn:
+            held = conn.execute(
+                text("SELECT count(*) FROM compute_device_leases WHERE holder_ref = :h"),
+                {"h": f"serving:{ids['p1']}:openbao-key"},
+            ).scalar()
+        check(
+            f"the served deployment's lease row exists (the holder naming is right) ({held})",
+            held == 1,
         )
     finally:
         bao.terminate()

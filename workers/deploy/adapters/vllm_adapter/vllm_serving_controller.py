@@ -462,32 +462,48 @@ def _alive(pid: int, start_time: int) -> bool:
     return process_start_time(pid) == start_time
 
 
-def group_members(pgid: int, leader_start: int) -> list[int]:
+def group_members(pgid: int, leader_start: int | None) -> list[int]:
     """The running members of the engine's process group: every process whose group id is the
-    engine's pid and that started no earlier than the engine (the group leader) did; zombies and
-    dead processes are not running. The kernel frees a pid only once no process uses it as a group
-    id, so a live process holding the engine's pid with another start time means the engine's
-    group is already empty (the pid and the group id were reused): no member is ours then."""
-    leader = process_start_time(pgid)
-    if leader is not None and leader != leader_start:
-        return []
+    engine's pid and any of whose threads still runs (a leader whose main thread exited reads as a
+    zombie in its own stat while its other threads keep the device). The kernel frees a pid only
+    once no process uses it as a group id, so a live process holding the engine's pid with another
+    start time means the engine's group is already empty: then no member is ours. With no recorded
+    start (`None`) the caller still holds the unreaped leader, so the pid cannot have been reused.
+
+    Known limit: a member that leaves the group itself (setsid / setpgid) is no longer in it; the
+    pinned engine's EngineCore does not, and full containment would take a cgroup or a subreaper."""
+    if leader_start is not None:
+        leader = process_start_time(pgid)
+        if leader is not None and leader != leader_start:
+            return []
     members = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
             stat = (entry / "stat").read_text(encoding="ascii")
-        except (OSError, ValueError):
-            continue  # gone while scanning
-        fields = stat.rsplit(")", 1)[-1].split()
-        try:
-            state, group, started = fields[0], int(fields[2]), int(fields[19])
-        except (IndexError, ValueError):
-            continue  # not a whole stat line
-        # a zombie or dead process is not running
-        if state not in {"Z", "X"} and group == pgid and started >= leader_start:
+            group = int(stat.rsplit(")", 1)[-1].split()[2])
+        except (OSError, ValueError, IndexError):
+            continue  # gone while scanning, or not a whole stat line
+        if group == pgid and _has_running_thread(entry):
             members.append(int(entry.name))
     return members
+
+
+def _has_running_thread(process: Path) -> bool:
+    """True while any thread of the process is neither a zombie nor dead."""
+    try:
+        threads = list((process / "task").iterdir())
+    except OSError:
+        return False
+    for thread in threads:
+        try:
+            state = (thread / "stat").read_text(encoding="ascii").rsplit(")", 1)[-1].split()[0]
+        except (OSError, IndexError):
+            continue
+        if state not in {"Z", "X"}:
+            return True
+    return False
 
 
 def engine_environment(
@@ -738,9 +754,15 @@ class ServingController:
             return self._close(row, lease.lease_id, "engine_launch_failed")
         start_time = process_start_time(process.pid)
         if start_time is None:
-            # no identity to supervise by: end our own child (Popen holds its pid until reaped)
-            process.kill()
+            # no identity to supervise by (the leader already exited): KILL its whole group while
+            # the unreaped leader still holds the pid, and release only once the group is empty
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            emptied = self._group_emptied(process.pid)
             process.wait()
+            if not emptied:
+                self._move(row, "failed", "termination_unverified")
+                return ServingOutcome("FAILED", "termination_unverified", row)
             return self._close(row, lease.lease_id, "engine_exited")
         self._write_run_file(run_file, row, process.pid, start_time)
         self._supervision = _Supervision(row, process, start_time, lease.lease_id)
@@ -842,6 +864,14 @@ class ServingController:
             return ServingOutcome("FAILED", "termination_unverified", supervision.row)
         supervision.process.wait()
         return self._close(supervision.row, supervision.lease_id, failure_code)
+
+    def _group_emptied(self, pgid: int, wait: float = 10.0) -> bool:
+        deadline = self._clock() + wait
+        while group_members(pgid, None):
+            if self._clock() >= deadline:
+                return False
+            self._sleep(0.2)
+        return True
 
     def _stop_engine(self, pid: int, start_time: int) -> bool:
         """TERM the engine's process group, then KILL it after the grace; True only once the GROUP

@@ -939,6 +939,7 @@ def controller_suite() -> None:
             group_termination(fx, gate, factory)
             unverified_termination(fx, gate, factory)
             store_loss_and_run_file(fx, gate, factory)
+            review_round_one(fx, gate, factory)
     finally:
         fx.close()
 
@@ -1039,8 +1040,25 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     )
     del requests
     base_url = f"http://127.0.0.1:{case.health_port}"
+
+    # The race: readiness is fresh for two probe intervals (2 x 0.05 s here) after the last full
+    # probe, and one probe cycle (engine /health, two /v1/models, one completion) can take longer
+    # on a loaded runner, so a single read right after `ready` could see it stale. Every readiness
+    # read below waits on the condition itself, bounded at 5 s; a stale answer still fails.
+    def eventually(read: Callable[[], object], expected: object) -> object:
+        value = read()
+        for _ in range(100):
+            if value == expected:
+                break
+            time.sleep(0.05)
+            value = read()
+        return value
+
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
-    check("happy: /health/ready 200", get_status(f"{base_url}/health/ready") == 200)
+    check(
+        "happy: /health/ready 200",
+        eventually(lambda: get_status(f"{base_url}/health/ready"), 200) == 200,
+    )
     check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
     for path in ("/HEALTH/LIVE", "/health/ready/", "/health/live ", "/Health/Ready"):
         check(
@@ -2086,6 +2104,146 @@ def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
     newcomer.wait()
 
 
+THREADED_LEADER = """
+import ctypes, signal, sys, threading, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+threading.Thread(target=time.sleep, args=(120,)).start()
+print("ready", flush=True)
+time.sleep(0.3)
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 review: a leader whose main thread exited while another thread runs is still a member;
+    an engine whose identity cannot be read at launch has its whole GROUP killed and verified
+    before the lease goes; the real binding turns an unreachable database into StoreUnavailable."""
+    from unittest import mock
+
+    # (3) zombie-looking leader, live thread, SIGTERM ignored: needs the group's KILL
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="threaded-leader",
+        )
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", THREADED_LEADER],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert leader.stdout is not None
+    leader.stdout.readline()
+    started = vc.process_start_time(leader.pid)
+    for _ in range(100):
+        if vc.process_start_time(leader.pid) is None:
+            break
+        time.sleep(0.02)
+    check(
+        "threaded leader: its own stat reads as a zombie, yet it runs",
+        vc.process_start_time(leader.pid) is None and leader.poll() is None,
+    )
+    check(
+        "threaded leader: still a member of the engine's group",
+        vc.group_members(leader.pid, started) == [leader.pid],
+    )
+    (case.run_dir / f"{row.id}.json").write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": leader.pid,
+                "engine_start_time": started,
+            }
+        )
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row.id))
+    try:
+        leader.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+    check(
+        f"threaded leader: stop KILLs it before releasing ({result.status} {result.code} rc={leader.returncode})",
+        leader.returncode is not None
+        and result.code == "controller_lost"
+        and [c[0] for c in case.leases.calls] == ["release"],
+    )
+    if leader.returncode is None:
+        leader.kill()
+        leader.wait()
+    # (4) the engine's identity cannot be read at launch: its whole group is KILLed and verified
+    seen: list[int] = []
+    real = vc.process_start_time
+
+    def unreadable(pid: int) -> int | None:
+        if pid != os.getpid() and not seen:
+            seen.append(pid)
+            time.sleep(0.5)  # the engine has forked its worker meanwhile
+            return None
+        return real(pid)
+
+    case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
+    with mock.patch.object(vc, "process_start_time", unreadable):
+        result = case.start(key="identity-unreadable")
+    left = vc.group_members(seen[0], None) if seen else ["no launch"]
+    check(
+        f"identity unreadable at launch: the whole group is gone before the lease is released ({result.status} {result.code} left={left})",
+        (result.status, result.code) == ("FAILED", "engine_exited")
+        and left == []
+        and [c[0] for c in case.leases.calls] == ["acquire", "release"],
+    )
+    # (2) the real binding: an unreachable database is StoreUnavailable on every call
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker as maker
+
+    unreachable = binding.SqlServingStore(
+        maker(bind=create_engine(f"postgresql+psycopg://x:y@127.0.0.1:{free_port()}/z")),
+        ORG,
+        request_id="req-down",
+    )
+    for name, call in (
+        (
+            "create",
+            lambda: unreachable.create(
+                **fields(
+                    serving_config_sha256=CONFIG_SHA,
+                    weights_digest=gate.version.weights_digest,
+                    endpoint="127.0.0.1:1",
+                    health_endpoint="127.0.0.1:2",
+                    provider_ref=t803.LEASE_A,
+                    deployment_key="unreachable",
+                )
+            ),
+        ),
+        ("get", lambda: unreachable.get(PROJECT, uuid.uuid4())),
+        (
+            "transition",
+            lambda: unreachable.transition(
+                PROJECT, uuid.uuid4(), observed="starting", state="ready"
+            ),
+        ),
+    ):
+        try:
+            call()
+            raised = "nothing"
+        except vc.StoreUnavailable:
+            raised = "StoreUnavailable"
+        except Exception as exc:  # noqa: BLE001 -- the check names what was raised
+            raised = type(exc).__name__
+        check(
+            f"real binding, database unreachable: {name} -> StoreUnavailable ({raised})",
+            raised == "StoreUnavailable",
+        )
+
+
 def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
     """P2-F1 A1/A3: a database that cannot be reached, before and during supervision; run files
     whose pids or start times are not plain integers."""
@@ -2891,6 +3049,28 @@ def cli_suite() -> None:
                 "cli start blocked: exit 3",
                 rc == cli.EXIT_BLOCKED
                 and json.loads(out.text().splitlines()[-1])["code"] == "secret_unavailable",
+            )
+
+            class LeaseStoreDown:
+                def acquire(self, *a: Any, **k: Any) -> Any:
+                    from sqlalchemy.exc import OperationalError
+
+                    raise OperationalError("SELECT 1", {}, ConnectionRefusedError("refused"))
+
+                def release(self, *a: Any, **k: Any) -> Any:
+                    raise AssertionError("nothing was leased")
+
+            down = {**parts, "lease_store": LeaseStoreDown()}
+            out = io_capture()
+            with out:
+                rc = cli.main(
+                    [*start[:8], "--deployment-key", "cli-lease-down", *start[10:]], env, **down
+                )
+            check(
+                f"cli start with the lease store's database unreachable: BLOCKED store_unavailable, exit 3 ({rc} {out.text()[-120:]!r})",
+                rc == cli.EXIT_BLOCKED
+                and json.loads(out.text().splitlines()[-1])
+                == {"status": "BLOCKED", "code": "store_unavailable"},
             )
             check(
                 "cli secret source class",
