@@ -574,6 +574,7 @@ def main() -> None:
     )
 
     # --- the downgrade is refused while a record exists ---
+    before = p2._alembic(["current"], migration_url).stdout
     down = p2._alembic(["downgrade", PARENT], migration_url)
     check(
         f"a downgrade while records exist is refused\n{down.stderr[-300:]}",
@@ -585,7 +586,10 @@ def main() -> None:
         flags["relforcerowsecurity"] is True,
     )
     current = p2._alembic(["current"], migration_url).stdout
-    check(f"...and the database is still at {REVISION}", REVISION in current)
+    check(
+        f"...and the database is still where it was ({before.strip()}), on {REVISION}'s chain",
+        current == before and bool(before.strip()),
+    )
     _finish()
 
 
