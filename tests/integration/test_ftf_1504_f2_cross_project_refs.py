@@ -301,6 +301,8 @@ def main() -> None:
     # network in this job); a refused reference must never reach them.
     def resolve_stand_in(**kwargs: Any) -> GitHubResolvedRef:
         GITHUB_CALLS["resolve-ref"] += 1
+        if kwargs["ref"] == "rate-limited":
+            raise GitHubRateLimitExceededError("stand-in: rate limited")
         return GitHubResolvedRef(ref=kwargs["ref"], resolved_commit_sha="e" * 40)
 
     def capture_stand_in(**kwargs: Any) -> Any:
@@ -435,6 +437,29 @@ def main() -> None:
                 f"(got {status} {body[:100]!r}, {GITHUB_CALLS[boundary] - calls} calls)",
                 status == expected and GITHUB_CALLS[boundary] == calls + 1,
             )
+
+        # An own reference whose GitHub call fails keeps its typed outcome and denial audit.
+        before, calls = counts(), GITHUB_CALLS["resolve-ref"]
+        status, body = _request(
+            url,
+            "POST",
+            f"{root}/{pa}/target-connections/github-resolve-ref",
+            principal="org1",
+            payload={
+                "credential": "stand-in-token",
+                "repository_identity": "acme/a",
+                "ref": "rate-limited",
+                "target_application_connection_id": str(CONNECTIONS["a"]),
+            },
+        )
+        after = counts()
+        check(
+            f"own connection + a GitHub failure -> 429, one call, one denial audit row "
+            f"(got {status} {body[:80]!r})",
+            status == 429
+            and GITHUB_CALLS["resolve-ref"] == calls + 1
+            and after[3] == before[3] + 1,
+        )
 
         # The own references still work.
         status, body = _request(
