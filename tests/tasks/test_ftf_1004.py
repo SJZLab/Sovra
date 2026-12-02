@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="misc"
+"""FTF-1004 -- LoRA loading: verified base + approved adapters, rank/base/template/tenant refusals
+and the per-route readiness proof (no GPU needed; the engine here is a SIMULATED stand-in that
+answers per route, listed in docs/certifications/gpu-owed.md until a real GPU run).
+
+Acceptance: "Load verified base+adapter via supported configuration and prove output/parity for
+correct model route."
+Negative: "Wrong rank/base/template or cross-tenant adapter guessing cannot produce accepted ready
+endpoint."
+
+Run: uv run python3 tests/tasks/test_ftf_1004.py
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+from workers.deploy.adapters.vllm_adapter import lora_loading as ll  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_config_compiler as sc  # noqa: E402
+
+from app.artifacts.local_artifact_resolver import resolve_local_artifact  # noqa: E402
+
+FAILURES: list[str] = []
+CID = "FTF-1004"
+ORG, OTHER_ORG = "org-7f3a", "org-9c11"
+PROJECT = "proj-support"
+SECRET = "openbao://kv/serving/support-agent/api-key"
+KEY = "k-" + hashlib.sha256(b"ftf-1004").hexdigest()[:16]
+SERVED = "support-agent-v7"
+TEMPLATE = "{{ messages }}"
+ANSWERS = {SERVED: "base route", "tone": "formal route", "billing": "ledger route"}
+
+
+def check(description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def refused(label: str, action: Callable[[], object], code: str, reason: str | None = None) -> None:
+    try:
+        action()
+    except sc.VllmServingConfigError as exc:
+        check(f"{label}: code {code} (got {exc.code}/{exc.reason})", exc.code == code)
+        if reason is not None:
+            check(f"{label}: reason {reason} (got {exc.reason})", exc.reason == reason)
+        check(f"{label}: str is code: reason", str(exc) == f"{exc.code}: {exc.reason}")
+        return
+    check(f"{label}: expected refusal {code}, got success", False)
+
+
+def safetensors(values: tuple[float, ...]) -> bytes:
+    header = json.dumps(
+        {"w": {"dtype": "F32", "shape": [len(values)], "data_offsets": [0, 4 * len(values)]}}
+    ).encode()
+    header += b" " * (-len(header) % 8)
+    return struct.pack("<Q", len(header)) + header + struct.pack(f"<{len(values)}f", *values)
+
+
+class Fixture:
+    def __init__(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="ftf-1004-"))
+        self.root = self.tmp / "approved"
+        self.write(
+            "models/base",
+            {
+                "config.json": json.dumps({"architectures": ["LlamaForCausalLM"]}),
+                "tokenizer_config.json": json.dumps({"chat_template": TEMPLATE}),
+                "model.safetensors": safetensors((0.5, -1.0)),
+            },
+        )
+        for name, rank in (("tone", 8), ("billing", 16)):
+            self.write(f"adapters/{name}", self.adapter_files(rank))
+        self.declaration = sc.ServingDeclaration("127.0.0.1", (8100,), SECRET, (self.root,))
+        self.refresh()
+
+    @staticmethod
+    def adapter_files(rank: int, **config: Any) -> dict[str, str | bytes]:
+        return {
+            "adapter_config.json": json.dumps({"r": rank, "peft_type": "LORA", **config}),
+            "adapter_model.safetensors": safetensors((float(rank),)),
+        }
+
+    def write(self, uri: str, files: dict[str, str | bytes]) -> None:
+        directory = self.root / uri
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (directory / name).write_bytes(
+                content.encode() if isinstance(content, str) else content
+            )
+
+    def digest(self, uri: str) -> str:
+        return "sha256:" + resolve_local_artifact(self.root, uri).manifest_sha256
+
+    def refresh(self, org: str = ORG) -> None:
+        """Rebuilds the registry refs from the files as they are now."""
+        self.artifact = sc.VerifiedArtifactRef(
+            ORG, PROJECT, "mv-base", self.root, "models/base", self.digest("models/base")
+        )
+        self.adapters = tuple(
+            sc.ApprovedAdapterRef(
+                n,
+                org,
+                PROJECT,
+                f"mv-{n}",
+                self.root,
+                f"adapters/{n}",
+                self.digest(f"adapters/{n}"),
+                self.artifact.registry_weights_digest,
+            )  # fmt: skip
+            for n in ("tone", "billing")
+        )
+
+    def request(self, **over: Any) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "organization_id": ORG, "project_id": PROJECT, "deployment_id": "dep-1",
+            "model_version_id": "mv-base", "served_model_name": SERVED, "host": "127.0.0.1",
+            "port": 8100, "max_model_len": 4096, "max_num_seqs": 16,
+            "gpu_memory_utilization": 0.85, "dtype": "bfloat16", "tensor_parallel_size": 1,
+            "seed": 7, "adapters": ["tone", "billing"], "max_lora_rank": 16,
+        }  # fmt: skip
+        doc.update(over)
+        return doc
+
+    def bindings(self) -> tuple[ll.LoraAdapterBinding, ...]:
+        template = hashlib.sha256(TEMPLATE.encode()).hexdigest()
+        return tuple(
+            ll.LoraAdapterBinding(n, r, template, ll.output_sha256(ANSWERS[n]))
+            for n, r in (("tone", 8), ("billing", 16))
+        )
+
+    def verify(self, request: dict[str, Any] | None = None, **kw: Any) -> None:
+        args: dict[str, Any] = {
+            "artifact": self.artifact, "adapters": self.adapters,
+            "declaration": self.declaration, "bindings": self.bindings(),
+        }  # fmt: skip
+        args.update(kw)
+        ll.verify_lora_loading(request or self.request(), **args)
+
+    def plan(self) -> ll.LoraLoadingPlan:
+        return ll.LoraLoadingPlan(SERVED, self.bindings(), ll.output_sha256(ANSWERS[SERVED]))
+
+    def close(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+# -- a SIMULATED engine over a real socket (isolated test double; real vLLM: gpu-owed.md) --------
+
+
+def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
+    answers = {**ANSWERS, **mode.get("answers", {})}
+    served_ids = mode.get("ids", [SERVED, "tone", "billing"])
+    parent = mode.get("parent", SERVED)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
+
+        def _send(self, status: int, body: object) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _auth(self) -> bool:
+            return self.headers.get("Authorization") == f"Bearer {KEY}"
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                self._send(200, {})
+            elif self.path == "/v1/models" and (self._auth() or mode.get("no_auth")):
+                self._send(
+                    200,
+                    {"data": [{"id": i, "parent": None if i == SERVED else parent}
+                              for i in served_ids]},
+                )  # fmt: skip
+            else:
+                self._send(401, {})
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if not self._auth() or body.get("temperature") != 0:
+                self._send(401, {})
+                return
+            route = body["model"]
+            content = answers.get(mode.get("route_alias", {}).get(route, route), "")
+            self._send(
+                200,
+                {"model": mode.get("echo", {}).get(route, route),
+                 "choices": [{"message": {"role": "assistant", "content": content}}]},
+            )  # fmt: skip
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"127.0.0.1:{server.server_port}"
+
+
+def probe_with(plan: ll.LoraLoadingPlan, **mode: Any) -> Any:
+    server, endpoint = serve_engine(**mode)
+    try:
+        return ll.LoraEngineProbe(plan).probe(endpoint, SERVED, KEY)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def main() -> int:
+    fx = Fixture()
+    try:
+        # positive: verified base + adapters accepted; the compiler agrees (argv loads at startup)
+        fx.verify()
+        compiled = sc.compile_serving_inputs(
+            fx.request(), declaration=fx.declaration, artifact=fx.artifact, adapters=fx.adapters
+        )
+        check("adapters load at startup via --lora-modules",
+              "--lora-modules" in compiled.argv and "--enable-lora" in compiled.argv)  # fmt: skip
+        check("no runtime adapter updating",
+              compiled.environment.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING") == "0")  # fmt: skip
+        ok = probe_with(fx.plan())
+        check("ready on the correct routes", ok.ready and ok.code == "ready")
+
+        # negative: wrong rank (artifact vs declared; and above the deployment ceiling)
+        fx.write("adapters/tone", fx.adapter_files(16))
+        fx.refresh()
+        refused("rank on disk differs from declared", fx.verify, "adapter_rank_mismatch")
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+        fx.verify()
+        refused("declared rank differs", lambda: fx.verify(bindings=tuple(
+            dataclasses.replace(b, declared_rank=4) if b.name == "tone" else b
+            for b in fx.bindings())), "adapter_rank_mismatch")  # fmt: skip
+        refused("rank above ceiling", lambda: fx.verify(fx.request(max_lora_rank=8)),
+                "adapter_rank_mismatch")  # fmt: skip
+
+        # negative: wrong base
+        other_base = dataclasses.replace(fx.artifact, registry_weights_digest="sha256:" + "0" * 64)
+        refused("adapter trained on another base",
+                lambda: fx.verify(artifact=other_base), "artifact_digest_mismatch")  # fmt: skip
+        other = tuple(dataclasses.replace(a, base_weights_digest="sha256:" + "1" * 64)
+                      for a in fx.adapters)  # fmt: skip
+        refused(
+            "recorded base digest differs",
+            lambda: fx.verify(adapters=other),
+            "adapter_not_approved",
+        )
+
+        # negative: wrong template
+        fx.write("adapters/tone", {**fx.adapter_files(8),
+                                   "tokenizer_config.json": json.dumps({"chat_template": "x"})})  # fmt: skip
+        fx.refresh()
+        refused("adapter carries another template", fx.verify, "adapter_template_mismatch")
+        fx.write("adapters/tone", {**fx.adapter_files(8),
+                                   "tokenizer_config.json": json.dumps({"chat_template": TEMPLATE})})  # fmt: skip
+        fx.refresh()
+        fx.verify()  # the same template is accepted
+        wrong = hashlib.sha256(b"other").hexdigest()
+        refused("binding records another base template", lambda: fx.verify(bindings=tuple(
+            dataclasses.replace(b, base_chat_template_sha256=wrong) for b in fx.bindings())),
+            "adapter_template_mismatch")  # fmt: skip
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+
+        # negative: tokenizer additions, extra modules, non-LoRA
+        fx.write("adapters/tone", {**fx.adapter_files(8), "added_tokens.json": "{}"})
+        fx.refresh()
+        refused("tokenizer additions", fx.verify, "adapter_tokenizer_additions_refused")
+        fx.write("adapters/tone", fx.adapter_files(8))
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", fx.adapter_files(8, modules_to_save=["embed_tokens"]))
+        fx.refresh()
+        refused("extra saved modules", fx.verify, "adapter_tokenizer_additions_refused")
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", {"adapter_config.json": json.dumps({"r": 8, "peft_type": "IA3"}),
+                                   "adapter_model.safetensors": safetensors((8.0,))})  # fmt: skip
+        fx.refresh()
+        refused("not a LoRA adapter", fx.verify, "adapter_config_invalid")
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+
+        # negative: cross-tenant adapter guessing
+        fx.refresh(org=OTHER_ORG)
+        refused("adapter of another organization", fx.verify, "adapter_not_approved")
+        fx.refresh()
+        refused("name never approved", lambda: fx.verify(fx.request(adapters=["tone", "ghost"])),
+                "adapter_not_approved")  # fmt: skip
+        refused("binding for an unrequested adapter", lambda: fx.verify(fx.request(adapters=["tone"])),
+                "adapter_not_approved")  # fmt: skip
+        fx.verify()
+
+        # readiness: every refusal leaves the endpoint NOT ready
+        plan = fx.plan()
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("unexpected extra adapter loaded", {"ids": [SERVED, "tone", "billing", "rogue"]},
+             "adapter_set_unexpected"),
+            ("adapter missing", {"ids": [SERVED, "tone"]}, "adapter_set_unexpected"),
+            ("adapter not a child of the base", {"parent": "other"}, "adapter_not_a_child_of_base"),
+            ("adapter route answers the base's output", {"answers": {"tone": ANSWERS[SERVED]}},
+             "adapter_not_applied"),
+            ("adapter output off the approved reference", {"answers": {"tone": "drifted"}},
+             "adapter_output_parity_failed"),
+            ("route answered by another model", {"echo": {"tone": "billing"}},
+             "adapter_route_unverified"),
+            ("base output off the reference", {"answers": {SERVED: "drifted"}},
+             "base_output_parity_failed"),
+            ("no authentication", {"no_auth": True}, "authentication_not_enforced"),
+        ]  # fmt: skip
+        for label, mode, code in cases:
+            result = probe_with(plan, **mode)
+            check(f"{label}: not ready", not result.ready)
+            check(f"{label}: code {code} (got {result.code})", result.code == code)
+        check("no authentication is flagged unsafe", probe_with(plan, no_auth=True).unsafe)
+        check(
+            "wrong served name", not ll.LoraEngineProbe(plan).probe("127.0.0.1:1", "x", KEY).ready
+        )
+        check("engine down is not ready",
+              not ll.LoraEngineProbe(plan).probe("127.0.0.1:1", SERVED, KEY).ready)  # fmt: skip
+    finally:
+        fx.close()
+    for line in FAILURES:
+        print(line)
+    print(f"{CID}: {'FAIL' if FAILURES else 'PASS'} ({len(FAILURES)} failures)")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
