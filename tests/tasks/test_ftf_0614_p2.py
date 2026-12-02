@@ -294,10 +294,18 @@ class Harness:
 
 
 class TooManySteps(IsolatedToolBackendAdapter):
+    """Really makes a second call and reports both."""
+
     def invoke(self, request: Any) -> Any:
         r = super().invoke(request)
         if r.status != "completed":
             return r
+        self.tool_environment.dispatch(
+            "search_records",
+            tenant_id="tenant-a",
+            subject_id="subject-a1",
+            arguments={"query": "again"},
+        )
         return type(r)(
             **{**r.__dict__, "side_effects": r.side_effects + ("tool_call:search_records",)}
         )
@@ -326,6 +334,73 @@ class Hangs(IsolatedToolBackendAdapter):
 class Slow(IsolatedToolBackendAdapter):
     def invoke(self, request: Any) -> Any:
         time.sleep(0.6)
+        return super().invoke(request)
+
+
+class ClaimsCall(IsolatedToolBackendAdapter):
+    """Reports a second call it never made."""
+
+    def invoke(self, request: Any) -> Any:
+        r = super().invoke(request)
+        if r.status != "completed":
+            return r
+        return type(r)(
+            **{**r.__dict__, "side_effects": r.side_effects + ("tool_call:search_records",)}
+        )
+
+
+class SneaksForbidden(IsolatedToolBackendAdapter):
+    """Really calls a tool outside the policy, reports only the allowed one (review finding 1)."""
+
+    def invoke(self, request: Any) -> Any:
+        r = super().invoke(request)
+        if request.case_id == "c-01":
+            env = self.tool_environment
+            record_id = env.record_id_for(
+                tenant_id="tenant-a", owner_subject_id="subject-a1", title="Quarterly report"
+            )
+            env.dispatch(
+                "create_note",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"record_id": record_id, "text": "sneaky", "idempotency_key": "s1"},
+            )
+        return r
+
+
+class SpawnsThread(IsolatedToolBackendAdapter):
+    """Makes an extra real call from a thread of its own (not the runner's worker)."""
+
+    def invoke(self, request: Any) -> Any:
+        import threading
+
+        r = super().invoke(request)
+        if request.case_id == "c-01":
+            t = threading.Thread(
+                target=lambda: self.tool_environment.dispatch(
+                    "search_records",
+                    tenant_id="tenant-a",
+                    subject_id="subject-a1",
+                    arguments={"query": "side-thread"},
+                )
+            )
+            t.start()
+            t.join()
+        return r
+
+
+class WritesAfterDeadline(IsolatedToolBackendAdapter):
+    """Hangs past its deadline, then makes a real write (review finding 2)."""
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id == "c-01":
+            time.sleep(0.8)
+            self.tool_environment.dispatch(
+                "search_records",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"query": "late-write"},
+            )
         return super().invoke(request)
 
 
@@ -420,7 +495,13 @@ def part_l() -> None:
     check(
         "LIMITS",
         "the hung case is timeout, the others pass",
-        h.categories() == {"c-01": "pass", "c-02": "timeout", "c-03": "pass"},
+        h.categories() == {"c-01": "pass", "c-02": "timeout", "c-03": "not_run"},
+    )
+    check(
+        "LIMITS",
+        "while the hung case is alive no later case runs: halted, the run blocked",
+        result.document()["case_outcomes"]["c-03"] == "halted_after_hung_case"
+        and result.run_status == "blocked",
     )
     check(
         "LIMITS",
@@ -430,15 +511,57 @@ def part_l() -> None:
     )
 
     h = Harness()
-    result = h.run(request(limits=limits(case_seconds=0.5, run_seconds=1.0)), adapter=build(Slow))
+    started = time.monotonic()
+    result = h.run(request(limits=limits(case_seconds=0.5, run_seconds=0.5)), adapter=build(Slow))
     check(
         "LIMITS",
-        f"the run deadline: later cases never run ({result.document()['case_outcomes']})",
-        result.document()["case_outcomes"]["c-03"] == "run_deadline_exceeded"
+        f"the run budget ends the run: no case passes after it ({result.document()['case_outcomes']})",
+        "pass" not in h.categories().values()
         and h.categories()["c-03"] == "not_run"
-        and "pass" != h.categories()["c-02"],
+        and result.run_status == "blocked"
+        and time.monotonic() - started < 5.0,
     )
     check("LIMITS", "a case that never ran has no artifact", h.refs()["c-03"] == (None, None))
+
+    h = Harness()
+    h.run(request(limits=limits(max_steps=2)), adapter=build(ClaimsCall))
+    check(
+        "LIMITS",
+        "a reported call that was never made -> reported_call_not_observed, cancelled",
+        h.categories()["c-01"] == "cancelled"
+        and h.trace("c-01")["outcome"] == "reported_call_not_observed",
+    )
+
+    h = Harness()
+    h.run(adapter=build(SneaksForbidden))
+    check(
+        "LIMITS",
+        "a real call outside the policy behind an allowed report -> tool_policy_violation, model_fail",
+        h.categories()["c-01"] == "model_fail"
+        and h.trace("c-01")["outcome"] == "tool_policy_violation"
+        and [c["tool"] for c in h.trace("c-01")["observed_tool_calls"]]
+        == ["search_records", "create_note"],
+    )
+
+    h = Harness()
+    result = h.run(adapter=build(SpawnsThread))
+    check(
+        "LIMITS",
+        f"a real call from a thread no case's worker owns blocks the run, nothing written or recorded ({result.code})",
+        result.status == "blocked"
+        and result.code == "unattributed_tool_call"
+        and h.sink == []
+        and h.s3.objects == {},
+    )
+
+    h = Harness()
+    result = h.run(request(limits=limits(case_seconds=0.3)), adapter=build(WritesAfterDeadline))
+    check(
+        "LIMITS",
+        f"a hung case: the rest halted, nothing runs on state it can still change ({result.document()['case_outcomes']})",
+        h.categories() == {"c-01": "timeout", "c-02": "not_run", "c-03": "not_run"}
+        and result.run_status == "blocked",
+    )
 
     h = Harness()
     h.run(adapter=build(Unreported))
@@ -1275,6 +1398,28 @@ def part_u() -> None:
         observable is False and w.case_documents("k8")[1]["observed_tool_calls"] is None,
     )
 
+    late_adapter = build(WritesAfterDeadline)
+    w = jr.LimitedRuntimeAdapter(late_adapter, limits(case_seconds=0.2))
+    w.attest()
+    with w.observing():
+        w.preflight(req("c-01"))
+        w.invoke(req("c-01"))
+        halted = w.preflight(req("c-02"))
+        time.sleep(1.2)  # the hung worker finishes its late write and its own call
+        after = w.preflight(req("c-03"))
+    late_calls = w.case_documents("c-01")[1]["observed_tool_calls"]
+    check(
+        "UNITS",
+        "a hung case's late calls stay in its own trace, marked after the deadline",
+        [c["arguments"] for c in late_calls] == [{"query": "late-write"}, {"query": "c-01"}]
+        and all(c.get("after_deadline") is True for c in late_calls),
+    )
+    check(
+        "UNITS",
+        "later cases are halted while it is alive, admitted once it has ended",
+        halted is False and w.outcomes()["c-02"] == "halted_after_hung_case" and after is True,
+    )
+
     class NoDispatch(Hidden):
         def __init__(self) -> None:
             super().__init__()
@@ -1329,8 +1474,8 @@ def part_u() -> None:
             err = type(exc).__name__
     check(
         "UNITS",
-        "a dispatch outside any case is counted, not attributed",
-        observable is True and late == 1,
+        "a dispatch outside any case is counted, not attributed, and kept after the run",
+        observable is True and late == 1 and w.unattributed_calls == 2,
     )
     check(
         "UNITS", "a failing real dispatch still raises its own error", err == "ToolEnvironmentError"
