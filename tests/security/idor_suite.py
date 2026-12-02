@@ -919,6 +919,7 @@ def evaluate_cell(
     snapshot: Callable[[], StateSnapshot],
     markers: Iterable[str],
     forbidden: Iterable[str],
+    outbound_allowed: bool = False,
 ) -> CellVerdict:
     """Run one foreign-class cell against the `missing` baseline for the
     same route, slot and role. `send(class_name)` performs the request;
@@ -935,7 +936,23 @@ def evaluate_cell(
     foreign_delta = state_delta(before_foreign, snapshot())
     problems = indistinguishability_problems(foreign, missing, markers)
     problems += side_effect_problems(foreign_delta, missing_delta, forbidden)
+    if not outbound_allowed:
+        problems += outbound_problems(foreign_delta, missing_delta)
     return CellVerdict(method, template, slot, id_class, role, foreign.status, tuple(problems))
+
+
+def outbound_problems(
+    foreign_delta: Mapping[str, Any], missing_delta: Mapping[str, Any]
+) -> list[str]:
+    """A refused reference must be refused BEFORE any external effect (Control-plane ruling
+    2026-12-02): neither the foreign nor the never-issued request may reach an outbound service
+    (GitHub, the LiteLLM gateway, a binding endpoint ...), even when both reach it equally."""
+    problems = []
+    for label, delta in (("foreign", foreign_delta), ("missing", missing_delta)):
+        calls = delta.get("outbound_calls")
+        if calls:
+            problems.append(f"the {label} request reached an outbound service: {dict(calls)!r}")
+    return problems
 
 
 def evaluate_positive_control(

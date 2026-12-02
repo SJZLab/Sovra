@@ -567,6 +567,21 @@ def test_allow_list_scan_ignores_response_view_fields() -> None:
     )
 
 
+def test_outbound_rule() -> None:
+    """A refused cell that reached an outbound service is RED even when the foreign and the
+    missing request reached it equally (both refused, both called out)."""
+    quiet = suite.StateSnapshot(db={"t": "a"}, storage="", outbound={"api.github.com": 3})
+    called = suite.StateSnapshot(db={"t": "a"}, storage="", outbound={"api.github.com": 4})
+    same = suite.state_delta(quiet, quiet)
+    out = suite.state_delta(quiet, called)
+    check("FTF-1504-OUT", "no outbound call passes", not suite.outbound_problems(same, same))
+    check(
+        "FTF-1504-F-OUTBOUND",
+        "a refused request that reached an outbound service is RED (equal deltas or not)",
+        bool(suite.outbound_problems(out, out)) and bool(suite.outbound_problems(same, out)),
+    )
+
+
 def _obs(status: int, body: bytes) -> suite.Observed:
     return suite.Observed(status, (("content-type", "application/json"),), body)
 
@@ -736,6 +751,7 @@ def main() -> None:
     test_comparators()
     test_allow_list_scan_ignores_response_view_fields()
     test_role_and_refusal_units()
+    test_outbound_rule()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)

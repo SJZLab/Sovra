@@ -102,6 +102,75 @@ def migrate(migration_url: str) -> None:
 #: The app object `serve_real_app` is serving (its guards are introspected for the role sets).
 SERVED_APP: list[Any] = []
 
+#: Outbound attempts observed during the run, by destination: every `guarded_fetch` /
+#: `guarded_stream_fetch` (the one shared outbound guard of Section 65.4: GitHub, LiteLLM,
+#: component bindings, artifact resolvers ...) by hostname, plus the LiteLLM discovery stand-in.
+OUTBOUND: dict[str, int] = {}
+
+#: Model names each LiteLLM connection's gateway lists, by the connection's secret_ref (filled by
+#: `seed_model_catalog_entry`): the discovery stand-in answers per connection, so org B's model
+#: name is genuinely absent from org A's catalog.
+GATEWAY_CATALOG: dict[str, tuple[str, ...]] = {}
+#: One fixed "checked at" for every stand-in answer: a per-call clock would make two otherwise
+#: identical responses differ in a field the suite itself produced.
+_STAND_IN_CHECKED_AT = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def install_outbound_counter() -> None:
+    """Count every attempt that reaches the shared outbound guard (the call still runs and, with
+    no route to `*.invalid` / the public internet here, fails like an outage). Idempotent."""
+    import packages.security.outbound_guard as guard  # noqa: PLC0415
+
+    if getattr(guard._prepare_pinned_connection, "_idor_counted", False):
+        return
+    original = guard._prepare_pinned_connection
+
+    def counted(url: str, policy: Any, timeout: float) -> Any:
+        host = urlsplit(url).hostname or "?"
+        OUTBOUND[host] = OUTBOUND.get(host, 0) + 1
+        return original(url, policy, timeout)
+
+    counted._idor_counted = True  # type: ignore[attr-defined]
+    guard._prepare_pinned_connection = counted
+
+
+def discovery_stand_in(**kwargs: Any) -> Any:
+    """The LiteLLM `/v1/models` answer through the routers' own `discovery_function` seam (the
+    seam FTF-0308-P1's integration test uses): the connection's own catalog, counted as an
+    outbound call to `litellm-gateway`."""
+    from packages.litellm_client.v1_models_discovery import (  # noqa: PLC0415
+        DiscoveredModel,
+        DiscoveryState,
+        ModelDiscoveryResult,
+        ModelMetadataStatus,
+    )
+
+    OUTBOUND["litellm-gateway"] = OUTBOUND.get("litellm-gateway", 0) + 1
+    names = GATEWAY_CATALOG.get(str(kwargs.get("secret_ref")), ())
+    status = next(iter(ModelMetadataStatus))
+    return ModelDiscoveryResult(
+        state=DiscoveryState.DISCOVERED,
+        models=tuple(DiscoveredModel(id=name, metadata_status=status) for name in names),
+        model_count=len(names),
+        content_hash=hashlib.sha256("\n".join(names).encode()).hexdigest(),
+        detail="idor-suite gateway stand-in",
+        checked_at=_STAND_IN_CHECKED_AT,
+    )
+
+
+def _with_discovery_stand_in(main_module: Any) -> list[tuple[Any, str, Any]]:
+    """Route the two discovery-gated routers of the REAL create_app() through the stand-in."""
+    import functools  # noqa: PLC0415
+
+    return [
+        (
+            main_module,
+            name,
+            functools.partial(getattr(main_module, name), discovery_function=discovery_stand_in),
+        )
+        for name in ("build_model_capability_router", "build_model_catalog_mapping_router")
+    ]
+
 
 def free_port() -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -144,7 +213,16 @@ def serve_real_app(app_url: str, extra_env: dict[str, str] | None = None) -> Ite
     try:
         import app.main as main_module
 
-        app = main_module.create_app()
+        install_outbound_counter()
+        patches = _with_discovery_stand_in(main_module)
+        saved_builders = [(m, n, getattr(m, n)) for m, n, _v in patches]
+        for module, name, value in patches:
+            setattr(module, name, value)
+        try:
+            app = main_module.create_app()
+        finally:
+            for module, name, value in saved_builders:
+                setattr(module, name, value)
         SERVED_APP[:] = [app]
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -241,7 +319,9 @@ def snapshot(owner: Engine, tables: list[str], storage: Any = None) -> StateSnap
     """`storage()` (when the run has object storage) digests the bucket: every object version,
     every in-progress multipart upload and its parts."""
     return StateSnapshot(
-        db=db_digest(owner, tables), storage="" if storage is None else storage(), outbound={}
+        db=db_digest(owner, tables),
+        storage="" if storage is None else storage(),
+        outbound=dict(OUTBOUND),
     )
 
 
@@ -1106,6 +1186,11 @@ def seed_model_catalog_entry(
     under org A's connection is the `foreign_name` probe (run as `foreign_org`)."""
     org = tenant["organization_id"]
     name = f"idor-{tag}-model"
+    secret_ref = conn.execute(
+        text("SELECT secret_ref FROM litellm_connections WHERE id = :c"),
+        {"c": ids["litellm_connection"]},
+    ).scalar_one()
+    GATEWAY_CATALOG[str(secret_ref)] = (name,)
     now = datetime.now(UTC)
     entry_id = _insert(
         conn,
@@ -1447,18 +1532,32 @@ def _substitute(value: Any, alpha: dict[str, Any], own_ids: dict[str, Any] | Non
 
 _LC_MODELS = _ORG + "/connections/litellm/{connection_id}/models"
 
-#: (method, template, slot) whose own value only resolves through a LIVE LiteLLM `/v1/models`
-#: discovery (the model name is checked against the gateway's current catalog before any row):
-#: with no gateway stand-in in this job, own and missing get the same 503 / 403, so the slot
-#: cannot be exercised. Reported as NOT_EXERCISED `gateway_stand_in_required` with the cells
-#: still run (foreign == missing is asserted); the connection and project slots of the same
-#: routes ARE exercised. Disclosed for a Control-plane ruling, never silent.
-GATEWAY_BOUND_SLOTS: dict[tuple[str, str, str], str] = {
-    ("GET", _LC_MODELS + "/{model_name}/capabilities", "model_name"): "gateway_stand_in_required",
-    ("POST", _LC_MODELS + "/{model_name}/training-artifact", "model_name"): (
-        "gateway_stand_in_required"
+#: (method, template, slot) -> reason: the ONLY positive controls allowed to be NOT_EXERCISED (a
+#: real external service with no stand-in). Listed by name, printed separately, and their
+#: foreign cells still run. A vacuous control NOT on this list fails the run (Control-plane
+#: ruling 2026-12-02: no vacuous pass).
+BLOCKED_EXTERNAL: dict[tuple[str, str, str], str] = {
+    # The probe router reads the model from an in-process catalog it builds from a live
+    # LiteLLM management API and has no discovery seam, so no stand-in can make the own model
+    # name resolve; its connection_id and project_id slots ARE exercised.
+    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): (
+        "live LiteLLM management API required; the probe router has no discovery seam"
     ),
-    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): "gateway_stand_in_required",
+}
+
+
+#: Slots whose value is resolved BY the outbound service itself: a LiteLLM public model name
+#: exists only in the gateway's live catalog (Section 3.1: discovery is authoritative), so the
+#: only way to know a name is absent is to ask the gateway. For these slots the zero-outbound
+#: rule is replaced by "the foreign and the never-issued request call out identically" (the
+#: side-effect comparison), and the call goes to the ACTING tenant's own gateway. Every other
+#: refused cell must make zero outbound calls.
+OUTBOUND_IS_RESOLUTION: dict[tuple[str, str, str], str] = {
+    ("GET", _LC_MODELS + "/{model_name}/capabilities", "model_name"): "gateway catalog lookup",
+    ("POST", _LC_MODELS + "/{model_name}/training-artifact", "model_name"): (
+        "gateway catalog lookup"
+    ),
+    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): "gateway catalog lookup",
 }
 
 
@@ -1667,6 +1766,8 @@ def run_live_matrix(
                 for id_class in classes:
                     report.verdicts.append(
                         evaluate_cell(
+                            outbound_allowed=(method, template, slot.name)
+                            in OUTBOUND_IS_RESOLUTION,
                             method=method,
                             template=template,
                             slot=slot.name,
@@ -1679,7 +1780,7 @@ def run_live_matrix(
                         )
                     )
                 own_ids = seed_disposable(owner, alpha, leaf) if spec.destructive else None
-                bound = GATEWAY_BOUND_SLOTS.get((method, template, slot.name))
+                bound = BLOCKED_EXTERNAL.get((method, template, slot.name))
                 if bound is not None:
                     report.not_exercised.append((method, template, slot.name, role, bound))
                     continue
@@ -2278,10 +2379,13 @@ def main() -> None:
         print(f"route-verbs driven: {len({(v.method, v.template) for v in report.verdicts})}")
         print(f"not applicable (foreign_project on a leaf project): {len(report.not_applicable)}")
         print(
-            "NOT_EXERCISED positive controls (gateway_stand_in_required): "
+            "NOT_EXERCISED positive controls, all on BLOCKED_EXTERNAL: "
             f"{len(report.not_exercised)} on "
             f"{len({(m, t, sl) for m, t, sl, _r, _c in report.not_exercised})} route slots"
         )
+        for (method, template, slot), reason in BLOCKED_EXTERNAL.items():
+            print("BLOCKED_EXTERNAL", method, template, slot, "--", reason)
+        print("outbound attempts this run, by destination:", json.dumps(OUTBOUND, sort_keys=True))
         for method, template, reason in report.not_driven:
             print("NOT DRIVEN", method, template, reason)
         for v in failed:
