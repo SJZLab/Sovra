@@ -37,6 +37,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -1912,6 +1913,53 @@ def section_g() -> None:
                 (rc, out.get("status")) == (0, "CLEARED"),
             )
 
+        # G27: a kube-system namespace without a usable UID never yields a scope.
+        bad_uids = []
+        for meta in ({}, {"uid": ""}, {"uid": 7}, {"uid": "a\nb"}):
+            kb = t4.FakeK8s()
+            kb.fail["kube-system"] = t4.R(0, json.dumps({"metadata": meta}), "")
+            got_scope = t4.provider(kb).cluster_scope_now()
+            bad_uids.append(getattr(got_scope, "code", got_scope))
+        check(
+            "G27",
+            "kube-system with no uid, an empty, non-string or multi-line uid: BLOCKED "
+            "cluster_unreachable, never a digest",
+            bad_uids == ["cluster_unreachable"] * 4,
+        )
+
+        # G28: the BYOC inventory says WHY a "not found" is not believed.
+        class NotFound:
+            def __init__(self, lease_state):
+                self.lease_state = lease_state
+
+            async def terminate(self, lease_id):
+                raise AssertionError("not used")
+
+            async def get_status(self, lease_id):
+                return types.SimpleNamespace(status="REFUSED", code="job_not_found")
+
+            async def job_lease_state(self, lease_id):
+                return self.lease_state
+
+        seen = []
+        for lease_state in ("active", "unverified", "absent", "unknown", "released"):
+            try:
+                seen.append(
+                    asyncio.run(vt.adapt_byoc_provider(NotFound(lease_state)).inventory(LEASE))
+                )
+            except Exception as exc:  # noqa: BLE001
+                seen.append(type(exc).__name__)
+        check(
+            "G28",
+            "job_not_found is UNKNOWN job_lease_<state> unless the shared lease is released",
+            seen
+            == [
+                vt.Inventory(kind=vt.InventoryKind.UNKNOWN, code=f"job_lease_{state}")
+                for state in ("active", "unverified", "absent", "unknown")
+            ]
+            + [vt.Inventory(kind=vt.InventoryKind.ABSENT)],
+        )
+
         # G12-G18: the provider's "not found" read-back, branch by branch.
         def state(k, lease):
             return t4.provider(k).job_lease_state_now(lease.lease_id)
@@ -2068,6 +2116,36 @@ def section_g() -> None:
                 "G25",
                 "find_job_lease: a malformed resource id is invalid_request, never a query",
                 bad_ids == ["invalid_request"] * 5,
+            )
+
+            # G26: the worker binding's find over the same store (scope mapped, tenant, codes).
+            @contextlib.contextmanager
+            def scoped(_factory, _ctx):
+                yield jw.session
+                jw.session.commit()
+
+            saved_scoped = dlb.tenant_scoped_session_for
+            dlb.tenant_scoped_session_for = scoped
+            try:
+                sql = dlb.SqlJobLeaseStore(lambda: jw.session, t2.ORG1, request_id="req-g")
+                mapped = sql.find(res)
+                missing = sql.find(str(uuid.uuid4()))
+                try:
+                    sql.find("a b")
+                    refused = None
+                except lp.LeaseStoreRefused as exc:
+                    refused = exc.code
+            finally:
+                dlb.tenant_scoped_session_for = saved_scoped
+            check(
+                "G26",
+                "binding find: the stored row with its scope digest; None for an unknown Job; "
+                "a malformed id is the store's invalid_request refusal",
+                mapped is not None
+                and (mapped.lease_record_id, mapped.resource_id, mapped.scope_digest)
+                == (str(got.lease.id), res, right)
+                and missing is None
+                and refused == "invalid_request",
             )
     finally:
         for n, v in saved.items():

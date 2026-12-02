@@ -1343,10 +1343,9 @@ class BYOCKubernetesProvider:
         active lease with no stored scope: a row from before 0055), `released_unscoped` (a
         released lease with no stored scope), `absent` (no lease) or `unknown` (no store, a
         store fault). Read before any reconciliation record is written or any delete is sent."""
-        if self._job_leases is None:
-            return "unknown"
         try:
-            row = self._job_leases.find(lease_id)
+            # No store (None) raises here too: the same `unknown` as a store fault.
+            row = cast(JobLeaseStore, self._job_leases).find(lease_id)
         except Exception:  # noqa: BLE001 -- an unreadable lease is never a match
             return "unknown"
         if row is None:
@@ -2055,10 +2054,10 @@ class BYOCKubernetesProvider:
         return await asyncio.to_thread(self.job_lease_state_now, lease_id)
 
     def job_lease_state_now(self, lease_id: str) -> str:
-        if self._job_leases is None:
-            return "unknown"
+        store = cast(JobLeaseStore, self._job_leases)
         try:
-            row = self._job_leases.find(lease_id)
+            # No store (None) raises here too: the same `unknown` as a store fault.
+            row = store.find(lease_id)
         except Exception:  # noqa: BLE001 -- an unreadable lease is never "released"
             return "unknown"
         if row is None:
@@ -2079,7 +2078,7 @@ class BYOCKubernetesProvider:
         if left:
             return "active"
         try:
-            self._job_leases.release(uuid.UUID(row.lease_record_id))
+            store.release(uuid.UUID(row.lease_record_id))
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
         return "released"
