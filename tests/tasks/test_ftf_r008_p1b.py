@@ -372,6 +372,36 @@ def test_cors() -> None:
             simple.headers.get("access-control-allow-origin") == WEB_ORIGIN,
             dict(simple.headers),
         )
+        # The CORS pin sits next to the start-time identity check (FTF-H027-P4c) in create_app;
+        # that check must still stop the API under an enforced boundary that does not declare
+        # the identity provider (the committed manifest declares none). Fresh process: the
+        # boundary is loaded once per process.
+        import subprocess
+
+        boundary = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps/api')!r}]\n"
+                "from app.main import create_app\n"
+                "try:\n    create_app()\nexcept Exception as e:\n    print(type(e).__name__)\n"
+                "else:\n    print('started')",
+            ],
+            env={
+                **os.environ,
+                "SOVRA_PRIVATE_BOUNDARY": str(ROOT / "infra/policies/private_data_plane.yaml"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        check(
+            "B5",
+            "under an enforced boundary without the identity provider the API still refuses to start",
+            boundary.stdout.strip().splitlines()[-1:] == ["IdentityProviderNotPermittedError"],
+            (boundary.stdout[-300:], boundary.stderr[-300:]),
+        )
         os.environ["SOVRA_OIDC_ALLOWED_ORIGIN"] = "*"
         exc = _err(create_app)
         check(
