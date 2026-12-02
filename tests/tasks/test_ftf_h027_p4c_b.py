@@ -661,6 +661,7 @@ def test_platform_database() -> None:
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
         "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
+        "workers/deploy/serving_store_binding.py": "create_platform_engine(url)",
         "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
             'connect_args=platform_database_connect_args(configuration["sqlalchemy.url"])'
