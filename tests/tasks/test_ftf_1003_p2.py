@@ -136,6 +136,8 @@ def pg_name(message: str) -> str | None:
         return "uq_serving_deployments_live_endpoint"
     if "serving_deployments.health_endpoint" in message:
         return "uq_serving_deployments_live_health_endpoint"
+    if message.endswith("serving_deployments.id"):
+        return "serving_deployments_pkey"
     return None
 
 
@@ -512,6 +514,44 @@ def store_suite() -> None:
             )
             == "endpoint_in_use",
         )
+        named = uuid.uuid4()
+        chosen = store.create_deployment(
+            s,
+            ctx,
+            ACTOR,
+            **fields(deployment_key="named", endpoint="e-named", health_endpoint="h-named"),
+            deployment_id=named,
+        )
+        s.commit()
+        check("a controller-chosen id names the record (FTF-1003-P4)", chosen.id == named)
+        check(
+            "the same id again -> deployment_id_in_use",
+            code_of(
+                lambda: store.create_deployment(
+                    s,
+                    ctx,
+                    ACTOR,
+                    **fields(deployment_key="named2", endpoint="e-n2", health_endpoint="h-n2"),
+                    deployment_id=named,
+                )
+            )
+            == "deployment_id_in_use",
+        )
+        check(
+            "an id that is not a UUID -> invalid_request",
+            code_of(
+                lambda: store.create_deployment(
+                    s,
+                    ctx,
+                    ACTOR,
+                    **fields(deployment_key="named3", endpoint="e-n3", health_endpoint="h-n3"),
+                    deployment_id=str(named),
+                )
+            )
+            == "invalid_request",
+        )
+        s.execute(text("DELETE FROM serving_deployments WHERE deployment_key = 'named'"))
+        s.commit()
         check(
             "the refused inserts left one row",
             s.execute(text("SELECT count(*) FROM serving_deployments")).scalar() == 1,

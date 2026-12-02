@@ -91,6 +91,8 @@ _INDEX_CODES: Final[Mapping[str, str]] = {
     "uq_serving_deployments_live_key": "deployment_key_in_use",
     "uq_serving_deployments_live_endpoint": "endpoint_in_use",
     "uq_serving_deployments_live_health_endpoint": "endpoint_in_use",
+    # a controller-chosen id that already names a record (FTF-1003-P4)
+    "serving_deployments_pkey": "deployment_id_in_use",
 }
 # per target state: (a failure code is required, a failure code is allowed, it closes the record)
 _TARGETS: Final[Mapping[str, tuple[bool, bool, bool]]] = {
@@ -111,6 +113,7 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "artifact_source_not_supported": "only approved local paths are served in this slice",
     "deployment_key_in_use": "a live deployment already uses this key in this project",
     "endpoint_in_use": "a live deployment already uses this endpoint",
+    "deployment_id_in_use": "a deployment already has this id",
     "deployment_not_found": "no such deployment in this organization and project",
     "transition_refused": "the lifecycle does not allow this state change",
     "state_changed": "the deployment changed state meanwhile",
@@ -238,7 +241,13 @@ def create_deployment(
     endpoint: str,
     health_endpoint: str,
     provider_ref: str,
+    deployment_id: uuid.UUID | None = None,
 ) -> ServingDeployment:
+    """A new `starting` record. `deployment_id` lets a controller name the record before it
+    exists (FTF-1003-P4: the BYOC pod is planned with its deployment's id); a duplicate id is
+    refused by the primary key like any other collision."""
+    if deployment_id is not None and type(deployment_id) is not uuid.UUID:
+        raise ServingDeploymentError("invalid_request")
     _check_fields(
         deployment_key=deployment_key,
         serving_provider=serving_provider,
@@ -256,7 +265,7 @@ def create_deployment(
     if not hmac.compare_digest(recorded, weights_digest):
         raise ServingDeploymentError("artifact_not_usable")
     deployment = ServingDeployment(
-        id=uuid.uuid4(),
+        id=deployment_id or uuid.uuid4(),
         organization_id=context.organization_id,
         project_id=project_id,
         model_version_id=model_version_id,
