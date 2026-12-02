@@ -127,12 +127,10 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
         _print({"status": "USAGE_ERROR", "detail": type(exc).__name__})
         return EXIT_USAGE
     stop = threading.Event()
-    previous = {}
-    if threading.current_thread() is threading.main_thread():
-        previous = {
-            sig: signal.signal(sig, lambda *_: stop.set())
-            for sig in (signal.SIGTERM, signal.SIGINT)
-        }
+    # the pod's own process: SIGTERM (a deletion, the Job's deadline) and SIGINT stop it cleanly
+    previous = {
+        sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGTERM, signal.SIGINT)
+    }
     try:
         return run_pod(
             plan,
