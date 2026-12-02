@@ -243,8 +243,10 @@ PROBES: dict[str, ProbeSpec] = {
         ("ipv4", "ipv6"),
         (
             "source",
+            "preview",
             "data",
             "training",
+            "judge",
             "registry",
             "history",
             "telemetry",

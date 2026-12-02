@@ -983,6 +983,30 @@ def test_env_gate() -> None:
         )
 
 
+# Boundary surfaces with no product transport routed on them yet, each with its reason. Every
+# other surface must be named by the zero-egress report's `private_boundary_enforced` probe,
+# so a surface added to BOUNDARY_SURFACES cannot go unclassified (the 0909 evidence lines).
+NOT_YET_ROUTED = {
+    "embedding": "no product embedding transport exists yet",
+    "browser": "browser-surface ingress is FTF-H027-P3b",
+}
+
+
+def test_evidence_surfaces() -> None:
+    from packages.security import zero_egress_qualification_report as zeq
+
+    probe = zeq.PROBES["private_boundary_enforced"]
+    listed = set(probe.surfaces)
+    expected = set(pb.BOUNDARY_SURFACES) - set(NOT_YET_ROUTED)
+    check(
+        "FTF-H027-P4C-B-EVIDENCE",
+        "the zero-egress report's private_boundary_enforced probe names every routed boundary "
+        f"surface and only those (missing {sorted(expected - listed)}, extra "
+        f"{sorted(listed - expected)})",
+        listed == expected and set(NOT_YET_ROUTED) <= set(pb.BOUNDARY_SURFACES),
+    )
+
+
 # -- sweep guard: every outbound transport call site is routed or a named exclusion -------
 
 _TRANSPORT_NAMES = {
@@ -1138,6 +1162,7 @@ TARGETS = {
     "database": ROOT / "packages" / "security" / "boundary_database.py",
     "alembic": ROOT / "apps" / "api" / "alembic" / "env.py",
     "training_run": ROOT / "workers" / "training" / "training_run.py",
+    "evidence": ROOT / "packages" / "security" / "zero_egress_qualification_report.py",
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
@@ -1339,6 +1364,12 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "        raise TraceSourceDestinationRefusedError() from None",
     ),
     (
+        "evidence",
+        "a routed surface missing from the zero-egress evidence probe",
+        r'            "source",\n            "preview",\n',
+        '            "source",\n',
+    ),
+    (
         "training_run",
         "a training run overriding the routed fetch with the raw transport",
         r"    fetch: Callable\[\.\.\., GuardedResponse\] = _fetch_in_boundary,",
@@ -1412,6 +1443,7 @@ def main() -> int:
     test_env_gate()
     test_training_run()
     test_raw_transport_not_passed()
+    test_evidence_surfaces()
     test_sweep()
     if os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1" and not FAILURES:
         run_faults()
