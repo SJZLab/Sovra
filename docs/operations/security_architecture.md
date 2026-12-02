@@ -85,6 +85,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-AUTH-01 OIDC login and session cookie | certified | live | `apps/api/app/auth/oidc_login.py` :: `build_oidc_login_router` |
 | C-AUTH-02 RBAC on every `/api/v1` route | certified | live | `apps/api/app/auth/rbac_middleware.py` :: `require_role` |
 | C-AUTH-03 Live session principal and membership | certified | live | `apps/api/app/auth/session_principal.py` :: `SessionPrincipalResolver` |
+| C-AUTH-04 Own-role read for rendering (`my-role`) | merged-unreviewed | live | `apps/api/app/auth/my_role_routes.py` :: `build_my_role_router` |
 | C-CSRF-01 CSRF origin and token check | certified | library-only | `apps/api/app/auth/csrf_protection.py` :: `require_csrf_protection` |
 | C-SEC-01 Connection secret references resolved from OpenBao | certified | live | `packages/litellm_client/secret_manager_integration.py` :: `resolve_secret_ref` |
 | C-LOG-01 Log redaction at ingress and sink | certified | live | `packages/security/log_redaction.py` :: `install_redaction` |
@@ -257,6 +258,20 @@ controls:
     entry: [apps/api/app/main.py]
     proof: Every /api/v1 route resolves the principal from the real session and membership table; resolver failure denies.
     limits: None beyond C-AUTH-01.
+  - id: C-AUTH-04
+    title: Own-role read for rendering (my-role)
+    areas: [rbac]
+    status: merged-unreviewed
+    tasks: [FTF-0520]
+    implementation:
+      - apps/api/app/auth/my_role_routes.py::build_my_role_router
+    tests:
+      - tests/tasks/test_ftf_0520_p2a.py
+      - tests/integration/test_ftf_0520_p2a_my_role.py
+    wiring: live
+    entry: [apps/api/app/main.py]
+    proof: GET .../projects/{project_id}/my-role returns only the session principal's own role from the same membership lookup every role guard uses; no membership, a foreign organization and a missing or foreign project are the same 404.
+    limits: It decides what a screen renders and authorizes nothing; every effect route keeps its own require_role check (C-AUTH-02).
   - id: C-CSRF-01
     title: CSRF origin and server-issued token check
     areas: [csrf]
@@ -565,8 +580,8 @@ controls:
       - tests/integration/test_ftf_0809_p2_unbeaten.py
     wiring: operator-cli
     entry: [workers/training/__main__.py]
-    proof: A Job is cleaned only when its FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, that lease's 0054 scope digest equals the live cluster scope and the lease is released; cleanup goes through FTF-0808's verified path; another organization's Job, an unsigned or foreign-key lookalike with the Factory name prefix, another scope's or an unscoped lease are never touched; an active lease with no Job is released only after two consecutive passes and a 10-minute grace; lost credentials (a rejected credential, revoked RBAC, a failed kubeconfig exec plugin or token refresh), an unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert event; a cluster's labels and kube-system UID are customer-controlled data, not an authenticator, so a scope is visited only when the deployment bound its organization to that kube context (`--bind` or SOVRA_SWEEP_BINDINGS): an unbound context is BLOCKED (context_not_bound) and a namespace naming an organization not bound to its context is alerted (scope_org_not_bound) and never reaches that organization's stores (P2a, the certifier's hostile-cluster attack, proven RED without the check); an unsigned Job carrying an active lease's label keeps that lease from release and alerts (unsigned_job_claims_lease); a released lease is final for its Job: provision never re-adopts a Job whose newest lease is released (lease_not_active), so a sweep's verified delete cannot race a re-adoption (FTF-0808-F1 certification, ruling (i)); on a real kind cluster and Postgres in CI.
-    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one long-lived `sweep --passes N --every S` run, so stale-lease clearing needs one (with `--passes 1` stale leases are report-only and the output says `stale_leases: report_only`); the local sweep (`device-lease sweep`) covers only the organizations a host is configured with, and its GPU inventory is simulated until the release gate (owner rule 2026-12-02); see R05.
+    proof: A Job is cleaned only when its FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, that lease's 0054 scope digest equals the live cluster scope and the lease is released; cleanup goes through FTF-0808's verified path; another organization's Job, an unsigned or foreign-key lookalike with the Factory name prefix, another scope's or an unscoped lease are never touched; an active lease with no Job is released only after two consecutive passes and a 10-minute grace; lost credentials (a rejected credential, revoked RBAC, a failed kubeconfig exec plugin or token refresh), an unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert event; a cluster's labels and kube-system UID are customer-controlled data, not an authenticator, so a scope is visited only when the deployment bound its organization to that kube context (`--bind` or SOVRA_SWEEP_BINDINGS): an unbound context is BLOCKED (context_not_bound) and a namespace naming an organization not bound to its context is alerted (scope_org_not_bound) and never reaches that organization's stores (P2a, the certifier's hostile-cluster attack, proven RED without the check); an unsigned Job carrying an active lease's label keeps that lease from release and alerts (unsigned_job_claims_lease); a released lease is final for its Job: provision never re-adopts a Job whose newest lease is released (lease_not_active), so a sweep's verified delete cannot race a re-adoption (FTF-0808-F1 certification, ruling (i)), and a Job all of whose leases are released (a re-adoption that lost to a release gives its new lease back) is an orphan for the next pass; the two-pass memory is kept per (organization, scope digest), so another organization's same-digest scope cannot reset it; on a real kind cluster and Postgres in CI.
+    limits: Scopes are the bound namespaces of the configured kube contexts (`--context` or SOVRA_SWEEP_CONTEXTS); a lease whose namespace no longer exists in any configured cluster is only reported and alerted (lease_scope_unknown), never cleared; the two-pass memory lives in one long-lived `sweep --passes N --every S` run, so stale-lease clearing needs one (with `--passes 1` stale leases are report-only and the output says `stale_leases: report_only`); the local sweep (`device-lease sweep`) runs per host and covers only the organizations that host is configured with; a lease of a device on another host is left to that host (after FTF-0802-F1 a local termination is BLOCKED for a device this host does not list), and its GPU inventory is simulated until the release gate (owner rule 2026-12-02); see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
