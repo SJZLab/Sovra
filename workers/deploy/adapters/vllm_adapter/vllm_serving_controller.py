@@ -499,18 +499,46 @@ def _alive(pid: int, start_time: int) -> bool:
     return process_start_time(pid) == start_time
 
 
+def stop_process_group(
+    pid: int,
+    start_time: int,
+    *,
+    grace_s: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """TERM the engine's process group, then KILL after the grace; True only once the recorded
+    process is verifiably gone (shared by the controller and the serving pod)."""
+    for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 10.0)):
+        if not _alive(pid, start_time):
+            return True
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return True
+        deadline = clock() + wait
+        while clock() < deadline:
+            # an exited child is a zombie until reaped, and a zombie is not alive
+            if not _alive(pid, start_time):
+                return True
+            sleep(0.2)
+    return not _alive(pid, start_time)
+
+
 def engine_environment(
-    compiled: CompiledServingInputs, *, api_key: str, device_uuid: str, run_dir: Path
+    compiled: CompiledServingInputs, *, api_key: str, device_uuid: str | None, run_dir: Path
 ) -> dict[str, str]:
-    """The engine's complete environment: the compiled allow-list plus `LAUNCH_VARIABLES`."""
+    """The engine's complete environment: the compiled allow-list plus `LAUNCH_VARIABLES`. In a
+    Kubernetes pod the device plugin assigns the device, so `device_uuid` is None there."""
     launch = {
         "VLLM_API_KEY": api_key,
-        "CUDA_VISIBLE_DEVICES": device_uuid,
         "HOME": str(run_dir / "home"),
         "TMPDIR": str(run_dir / "tmp"),
         "XDG_CACHE_HOME": str(run_dir / "cache"),
         "PATH": FIXED_PATH,
     }
+    if device_uuid is not None:
+        launch["CUDA_VISIBLE_DEVICES"] = device_uuid
     return {**compiled.environment, **launch}
 
 
@@ -886,22 +914,13 @@ class ServingController:
         return self._close(supervision.row, supervision.lease_id, failure_code)
 
     def _stop_engine(self, pid: int, start_time: int) -> bool:
-        """TERM the engine's process group, then KILL after the grace; True only once the recorded
-        process is verifiably gone."""
-        for sig, wait in ((signal.SIGTERM, self._settings.stop_grace_s), (signal.SIGKILL, 10.0)):
-            if not _alive(pid, start_time):
-                return True
-            try:
-                os.killpg(pid, sig)
-            except ProcessLookupError:
-                return True
-            deadline = self._clock() + wait
-            while self._clock() < deadline:
-                # an exited child is a zombie until reaped, and a zombie is not alive
-                if not _alive(pid, start_time):
-                    return True
-                self._sleep(0.2)
-        return not _alive(pid, start_time)
+        return stop_process_group(
+            pid,
+            start_time,
+            grace_s=self._settings.stop_grace_s,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
 
     def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
         """The engine is verifiably gone (or never started): release the lease, close the record.
