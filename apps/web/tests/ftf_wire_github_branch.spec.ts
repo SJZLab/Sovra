@@ -15,6 +15,7 @@ const PROJECT_ID = "22222222-2222-2222-2222-222222222222";
 const CONNECTION_ID = "33333333-3333-3333-3333-333333333333";
 const CARRIED_VALUE = "ghp_realtoken_flow";
 
+const lang = vi.hoisted(() => ({ value: undefined as string | undefined }));
 vi.mock("next/router", () => ({
   useRouter: () => ({
     isReady: true,
@@ -22,6 +23,7 @@ vi.mock("next/router", () => ({
       organizationId: ORG_ID,
       projectId: PROJECT_ID,
       targetApplicationConnectionId: CONNECTION_ID,
+      ...(lang.value ? { lang: lang.value } : {}),
     },
   }),
 }));
@@ -33,6 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  lang.value = undefined;
   cleanup();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -131,4 +134,38 @@ test("[WIRE-GH-2] the credential never appears in any URL", async () => {
   }
   expect(window.location.href).not.toContain(CARRIED_VALUE);
   expect(window.location.search).toBe("");
+});
+
+test("[WIRE-GH-LANG] FTF-H029-P0: with lang=ar both steps render in Arabic, step 2 included", async () => {
+  lang.value = "ar";
+  const { default: GitHubBranchPage } = await import("../pages/github-branch");
+  const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+  fetchMock.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({
+      repositories: [
+        { repository_identity: "acme/service", private: true, default_branch: "trunk" },
+      ],
+      page: 1,
+      per_page: 30,
+      has_next_page: false,
+    }),
+  });
+  render(createElement(GitHubBranchPage));
+  const arabic = /[\u0600-\u06FF]/;
+  expect(arabic.test(screen.getByTestId("github-repository-selector").textContent ?? "")).toBe(
+    true,
+  );
+  fireEvent.change(screen.getByTestId("github-credential-input"), {
+    target: { value: CARRIED_VALUE },
+  });
+  fireEvent.click(screen.getByTestId("github-load-repositories-button"));
+  await waitFor(() =>
+    expect(screen.getByTestId("github-repository-option-acme/service")).toBeTruthy(),
+  );
+  fireEvent.click(screen.getByTestId("github-repository-option-acme/service"));
+  await waitFor(() => expect(screen.getByTestId("github-branch-ref-selector")).toBeTruthy());
+  expect(arabic.test(screen.getByTestId("github-branch-ref-selector").textContent ?? "")).toBe(
+    true,
+  );
 });

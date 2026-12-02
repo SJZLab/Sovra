@@ -517,6 +517,19 @@ export const PHRASES = {
     ar: "طلبات كثيرة جدًا. انتظر قليلًا ثم حاول مرة أخرى.",
   },
   costProfileCreated: { en: "Rate recorded.", ar: "تم تسجيل السعر." },
+  // FTF-H029-P0: the shared journey shell (apps/web/lib/JourneyPage.tsx) and the front door.
+  shellLoading: { en: "Loading…", ar: "جارٍ التحميل…" },
+  shellApiUnset: {
+    en: "{name} is not set, so the API cannot be reached.",
+    ar: "لم يُضبط {name}، لذا لا يمكن الوصول إلى الواجهة البرمجية.",
+  },
+  shellMissing: { en: "Missing {fields}.", ar: "قيم ناقصة: {fields}." },
+  shellStartAgain: { en: "Start again", ar: "ابدأ من جديد" },
+  shellLanguage: { en: "Language", ar: "اللغة" },
+  shellEnglishOnly: {
+    en: "This page is available in English only.",
+    ar: "هذه الصفحة متاحة باللغة الإنجليزية فقط.",
+  },
 } as const satisfies Record<string, Record<Locale, string>>;
 
 /** `{name}` placeholders in a catalogue string are replaced from `vars`; nothing else is touched
