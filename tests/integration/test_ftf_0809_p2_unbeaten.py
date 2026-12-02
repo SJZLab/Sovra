@@ -151,6 +151,13 @@ def main() -> None:
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
     done = p2._alembic(["upgrade", REVISION], migration_url)
     check(f"alembic upgrade {REVISION}\n{done.stderr[-1500:]}", done.returncode == 0)
+    # Pinned by name: a database already past it (0058, FTF-0802-F1, from an earlier proof in the
+    # same job) is brought back down to exactly this revision, never left above it.
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"alembic downgrade {REVISION} (exactly this revision)\n{done.stderr[-1500:]}",
+        done.returncode == 0,
+    )
     chain = p2._alembic(["history", "-r", f"{PARENT}:{REVISION}"], migration_url).stdout
     check(
         f"the chain is {PARENT} -> {BASE} -> {REVISION} ({chain.strip()!r})",
@@ -545,7 +552,8 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
-    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(6)))
+    # Every device this proof acquires (0-6) is listed on the simulated host.
+    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(7)))
     facts = NoTrainerFacts(reap_due=True)
 
     def cli(
