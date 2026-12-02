@@ -51,3 +51,4 @@ surfaces:
   browser:
     - {name: api, scheme: http, host: 127.0.0.1, port: 8080, network: 127.0.0.1/32}
   telemetry: []
+  identity: []

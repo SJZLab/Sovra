@@ -36,7 +36,7 @@ Proves:
      shipped workflow files contain no such pattern -- correctly handling
      PyYAML's `on:` -> boolean-`True` parsing quirk (confirmed empirically
      against the real `ci.yml`, not assumed).
-  7. `overall_status`/`run_release_evidence_gate` compose all five checks and
+  7. `overall_status`/`run_release_evidence_gate` compose all six checks and
      report BLOCKED_EXTERNAL (not PASS) whenever any check is blocked or
      failed -- proven with a genuine fault injection against the shipped
      module.
@@ -628,7 +628,86 @@ def test_run_release_evidence_gate_end_to_end_blocked_without_token():
         "the composed gate never reports overall PASS when GitHub access is unavailable",
         overall_status(results) is not GateStatus.PASS,
     )
-    check("FTF-H028", "the composed gate returns exactly 5 checks", len(results) == 5)
+    check("FTF-H028", "the composed gate returns exactly 6 checks", len(results) == 6)
+    check(
+        "FTF-H028",
+        "the composed gate includes the real-GPU register check",
+        results[-1].key == "real_gpu_evidence_owed",
+    )
+
+
+_GPU_HEADER = (
+    "| Task | Clause owed on real hardware | Live answer today (no GPU) | Command that proves it "
+    "on a GPU host | Status | Evidence (output, commit, date) |\n|---|---|---|---|---|---|\n"
+)
+
+
+def _gpu_register(tmp: pathlib.Path, body: str) -> pathlib.Path:
+    path = tmp / "gpu-owed.md"
+    path.write_text("# Real-GPU evidence owed before release\n\n" + body, encoding="utf-8")
+    return path
+
+
+def test_real_gpu_register_blocks_or_fails_the_release_gate():
+    """Owner instruction 2026-12-02: tasks may be certified on a simulated GPU only while every
+    such clause is listed, and no release passes while one is open."""
+    from scripts.release_evidence_gate import check_real_gpu_evidence_owed
+
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = pathlib.Path(raw)
+        open_row = _GPU_HEADER + "| FTF-0705 | supported profile | BLOCKED | `cmd` | open | |\n"
+        result = check_real_gpu_evidence_owed(register_path=_gpu_register(tmp, open_row))
+        check(
+            "FTF-H028",
+            "an open real-GPU clause is BLOCKED_EXTERNAL, never PASS",
+            result.status is GateStatus.BLOCKED_EXTERNAL and "FTF-0705" in result.detail,
+        )
+        check(
+            "FTF-H028",
+            "the composed status with an open real-GPU clause is not PASS",
+            overall_status((GateResult(key="a", status=GateStatus.PASS, detail="ok"), result))
+            is not GateStatus.PASS,
+        )
+        closed = _GPU_HEADER + (
+            "| FTF-0705 | supported profile | BLOCKED | `cmd` | closed | output sha abc, commit "
+            "1234567, 2027-01-05 |\n"
+        )
+        check(
+            "FTF-H028",
+            "every clause closed with evidence is PASS",
+            check_real_gpu_evidence_owed(register_path=_gpu_register(tmp, closed)).status
+            is GateStatus.PASS,
+        )
+        for label, body in (
+            (
+                "a closed row without evidence",
+                closed.replace("output sha abc, commit 1234567, 2027-01-05", ""),
+            ),
+            ("an unknown status", open_row.replace("| open |", "| done |")),
+            (
+                "a row with a missing cell",
+                _GPU_HEADER + "| FTF-0705 | supported profile | open |\n",
+            ),
+            ("a register without its table", "no table here\n"),
+            ("a table whose columns changed", open_row.replace("| Status |", "| State |")),
+        ):
+            check(
+                "FTF-H028",
+                f"{label} is FAIL",
+                check_real_gpu_evidence_owed(register_path=_gpu_register(tmp, body)).status
+                is GateStatus.FAIL,
+            )
+        check(
+            "FTF-H028",
+            "a deleted register is FAIL, not PASS",
+            check_real_gpu_evidence_owed(register_path=tmp / "absent.md").status is GateStatus.FAIL,
+        )
+    live = check_real_gpu_evidence_owed()
+    check(
+        "FTF-H028",
+        "the committed register parses and is never FAIL",
+        live.status is not GateStatus.FAIL,
+    )
 
 
 def test_fault_injection_forbidden_pattern_regex_disabled():

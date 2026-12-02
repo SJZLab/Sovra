@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, TypeVar
 
-from packages.security.outbound_guard import GuardedResponse, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import TrainableArtifact
@@ -46,6 +46,7 @@ from app.artifacts.private_s3_artifact_resolver import PrivateS3ConnectionConfig
 from workers.training.base_artifact_loading import (
     BaseArtifactLoadError,
     LoadedBaseArtifact,
+    _fetch_in_boundary,
     load_base_artifact,
 )
 from workers.training.chat_template_validation import (
@@ -81,7 +82,9 @@ def prepare_training_job(
     mount_datasets: Callable[[Path], MountT],
     training_conversations: Callable[[MountT], Iterable[TrainingConversation]],
     policy: ConnectionPolicy | None = None,
-    fetch: Callable[..., GuardedResponse] = guarded_fetch,
+    # FTF-H027-P4b: base artifact loading's own default, through the declared boundary on
+    # `training` when one is configured (plain FTF-H006 `guarded_fetch` when not).
+    fetch: Callable[..., GuardedResponse] = _fetch_in_boundary,
 ) -> PreparedTrainingJob[MountT]:
     """Creates the job directory, loads the approved base artifact, validates its chat template,
     then mounts the datasets and validates every training conversation. Raises

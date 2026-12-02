@@ -54,6 +54,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+GPU_OWED_REGISTER = REPO_ROOT / "docs" / "certifications" / "gpu-owed.md"
 GITHUB_API_BASE = "https://api.github.com"
 
 # The real job names this repository's `gate` workflow currently runs
@@ -440,6 +441,82 @@ def check_no_untrusted_pull_request_target_checkout(
     )
 
 
+_GPU_OWED_COLUMNS = ("task", "clause", "live answer", "command", "status", "evidence")
+
+
+def check_real_gpu_evidence_owed(*, register_path: Path | None = None) -> GateResult:
+    """Owner instruction 2026-12-02 (CLAUDE.md "GPU evidence until release"): a task may be
+    certified with a real-GPU clause proven on a simulated GPU, on condition that the clause is
+    listed in docs/certifications/gpu-owed.md and that no release passes while a row is open.
+    This is that condition as a machine check. A missing or unreadable register, an unknown
+    status, or a closed row without evidence is FAIL (deleting or blanking the register must
+    never open the gate); an open row is BLOCKED_EXTERNAL until its command has run on a real
+    NVIDIA GPU."""
+    path = register_path if register_path is not None else GPU_OWED_REGISTER
+    key = "real_gpu_evidence_owed"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return GateResult(key=key, status=GateStatus.FAIL, detail=f"cannot read {path.name}: {exc}")
+    rows: list[list[str]] = []
+    header: list[str] | None = None
+    for line in text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if header is None:
+            header = [cell.lower() for cell in cells]
+            continue
+        if all(set(cell) <= set("-: ") for cell in cells):
+            continue
+        rows.append(cells)
+    if (
+        header is None
+        or len(header) != len(_GPU_OWED_COLUMNS)
+        or any(not header[i].startswith(name) for i, name in enumerate(_GPU_OWED_COLUMNS))
+    ):
+        return GateResult(
+            key=key,
+            status=GateStatus.FAIL,
+            detail=f"{path.name}: the register table is missing or its columns changed",
+        )
+    problems: list[str] = []
+    open_tasks: list[str] = []
+    for cells in rows:
+        if len(cells) != len(_GPU_OWED_COLUMNS) or not cells[0]:
+            problems.append(f"malformed row: {' | '.join(cells)[:80]}")
+            continue
+        task, status, evidence = cells[0], cells[4].lower(), cells[5]
+        if status == "open":
+            open_tasks.append(task)
+        elif status == "closed":
+            if not evidence or evidence in {"-", "none", "n/a"}:
+                problems.append(f"{task}: closed without evidence")
+        else:
+            problems.append(f"{task}: unknown status {cells[4]!r}")
+    if problems:
+        return GateResult(key=key, status=GateStatus.FAIL, detail="; ".join(problems))
+    if open_tasks:
+        return GateResult(
+            key=key,
+            status=GateStatus.BLOCKED_EXTERNAL,
+            detail=(
+                f"{len(open_tasks)} clause(s) certified on a simulated GPU still owe a real-GPU "
+                f"run: {', '.join(sorted(open_tasks))}"
+            ),
+            owner="owner",
+            next_action=(
+                "provide one NVIDIA GPU host and run each row's command from "
+                "docs/certifications/gpu-owed.md, then record the output, commit and date"
+            ),
+        )
+    return GateResult(
+        key=key,
+        status=GateStatus.PASS,
+        detail=f"{len(rows)} real-GPU clause(s) in {path.name}, all closed with evidence",
+    )
+
+
 def run_release_evidence_gate(
     *,
     owner: str,
@@ -461,6 +538,7 @@ def run_release_evidence_gate(
         check_release_manifest_signature(manifest, verifier=signature_verifier),
         check_required_workflows_have_no_forbidden_patterns(),
         check_no_untrusted_pull_request_target_checkout(),
+        check_real_gpu_evidence_owed(),
     )
 
 

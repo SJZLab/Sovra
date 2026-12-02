@@ -37,6 +37,9 @@ and `sovra.io/project-id` labels.
                     gpu_capacity_unavailable and makes no Job (capacity alone is not a GPU)
   gpu-taint         a foreign NoSchedule taint on that node makes it ineligible; approving the
                     taint key with --gpu-toleration-key makes it eligible again; taint removed
+  validate-controls (P3b) validate runs FTF-0805's read-only controls: AVAILABLE on the admitted
+                    namespace, admission_blocked naming the open policy while tenant-open exists
+  events (P3b)      every worker command writes one span and one log content-free event to stderr
 
 Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
 same pinned versions as `provisioning-security-integration`).
@@ -97,9 +100,24 @@ def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
     return npt.kubectl(CLUSTER, *args, check=check_rc)
 
 
+# The admission policy flags `validate` and `submit` take (set once the endpoints are known).
+POLICY: list[str] = []
+EVENTS: dict[str, list[dict]] = {}
+
+
+def policy_flags(allowed: str, denied: str) -> list[str]:
+    flags = ["--service-account", SA, "--probe-image", IMAGE]
+    flags += ["--allowed-egress", allowed, "--denied-egress", denied]
+    for key, value in psi.JOB_LABELS.items():
+        flags += ["--job-label", f"{key}={value}"]
+    return flags
+
+
 def worker(
     case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
 ) -> tuple[int, dict]:
+    if op == "validate":
+        args = (*POLICY, *args)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     argv = [
         sys.executable,
@@ -126,6 +144,15 @@ def worker(
         result = json.loads(done.stdout)
     except ValueError:
         result = {}
+    events = []
+    for line in done.stderr.splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "event" in parsed:
+            events.append(parsed)
+    EVENTS[f"{case}-{op}"] = events
     (EVIDENCE_DIR / f"{case}-{op}.json").write_text(json.dumps(result, indent=2) + "\n")
     return done.returncode, result
 
@@ -134,10 +161,6 @@ def submit(
     case: str, allowed: str, denied: str, holder: str, command: list[str], **over: str
 ) -> tuple[int, dict]:
     flags = {
-        "--service-account": SA,
-        "--probe-image": IMAGE,
-        "--allowed-egress": allowed,
-        "--denied-egress": denied,
         "--holder-ref": holder,
         "--image": IMAGE,
         "--command-json": json.dumps(command),
@@ -151,8 +174,7 @@ def submit(
     org = flags.pop("--org", ORG)
     project = flags.pop("--project", PROJ)
     args = [a for key, value in flags.items() for a in (key, value)]
-    for key, value in psi.JOB_LABELS.items():
-        args += ["--job-label", f"{key}={value}"]
+    args += policy_flags(allowed, denied)
     return worker(case, "submit", *args, org=org, project=project)
 
 
@@ -184,7 +206,31 @@ def run() -> None:
     npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
+    POLICY[:] = policy_flags(allowed, denied)
+    # The tenant labels first: validate refuses a namespace that is not this tenant's.
     k("label", "namespace", NS, f"{ORG_LABEL}={ORG}", f"{PROJ_LABEL}={PROJ}", "--overwrite")
+    rc, held = worker("validate-controls", "validate")
+    check(
+        "validate-controls",
+        "validate on the admitted namespace -> AVAILABLE, its read-only controls held",
+        rc == 0
+        and held.get("status") == "AVAILABLE"
+        and held.get("admission_controls", {}).get("findings") == []
+        and len(str(held.get("admission_controls", {}).get("evidence_sha256"))) == 64,
+        held,
+    )
+    evs = EVENTS.get("validate-controls-validate") or []
+    span, log = (evs + [{}, {}])[:2]
+    check(
+        "events",
+        "the worker wrote one span and one log content-free event for validate",
+        [e.get("event") for e in EVENTS.get("validate-controls-validate", [])] == ["span", "log"]
+        and span.get("name") == "byoc_kubernetes_validate"
+        and span.get("status") == "ok"
+        and log.get("message_code") == "available"
+        and NS not in json.dumps(EVENTS["validate-controls-validate"]),
+        EVENTS.get("validate-controls-validate"),
+    )
 
     # The job's own command proves its own egress: the allowed sink connects, the denied one not.
     probe = (
@@ -406,6 +452,18 @@ def run() -> None:
         "  policyTypes: [Egress]\n  egress:\n    - {}\n",
     )
     rc, opened = submit("tenant-open", allowed, denied, "tenant-open-job", ["sh", "-c", "echo x"])
+    rc_v, refused = worker("validate-open", "validate")
+    check(
+        "validate-controls",
+        "validate while the open policy exists -> admission_blocked naming it (never AVAILABLE)",
+        rc_v == 3
+        and refused.get("code") == "admission_blocked"
+        and any(
+            f.get("code") == "network_policy_egress_open" and f.get("detail") == "tenant-open"
+            for f in refused.get("findings", [])
+        ),
+        refused,
+    )
     check(
         "tenant-open",
         "an open-egress policy selecting only the tenant label -> admission_blocked, no Job",
@@ -558,6 +616,8 @@ def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
         gpu,
     )
 
+    run_gpu_estimate(name)
+
     k("taint", "nodes", name, "dedicated=ml:NoSchedule")
     try:
         rc, pool = pool_of("gpu-taint")
@@ -593,6 +653,68 @@ def run_gpu_pool(allowed: str, denied: str, only_job: str) -> None:
         names == [f"job.batch/{only_job}"],
         names,
     )
+
+
+def run_gpu_estimate(name: str) -> None:
+    """FTF-0804-P3a on the real cluster: `estimate` reads the GPU node's live GPU Feature Discovery
+    labels through the real kubectl. The pool has no device plugin, so the estimate is BLOCKED
+    external exactly as a submit is; it is never made on an assumed device. The inputs (config,
+    dated rate) are FTF-0806's fixtures: this job has no database."""
+    from workers.training.byoc_kubernetes_provider import BYOCKubernetesProvider
+    from workers.training.provisioning_security_policies import SubprocessKubectl
+
+    t6 = _load("ftf0806_task", "tests/tasks/test_ftf_0806.py")
+
+    def estimate(gpus: int, project: str = PROJ) -> dict:
+        provider = BYOCKubernetesProvider(
+            kubectl=SubprocessKubectl(f"kind-{CLUSTER}"),
+            organization_id=ORG,
+            project_id=project,
+            namespace=NS,
+        )
+        result = provider.estimate_now(gpus, t6.request(device_uuid="")).to_dict()
+        print(json.dumps(result, sort_keys=True))
+        return result
+
+    labels = ("nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB", "nvidia.com/gpu.memory=81920")
+    k("label", "node", name, "--overwrite", *labels)
+    try:
+        rc, pool = pool_of("gpu-estimate")
+        node = (pool.get("nodes") or [{}])[0]
+        check(
+            "gpu-estimate",
+            "validate reads the node's GPU Feature Discovery product and memory labels",
+            node.get("product") == "NVIDIA-A100-SXM4-80GB" and node.get("memory_mib") == 81920,
+            pool,
+        )
+        blocked = estimate(1)
+        check(
+            "gpu-estimate",
+            "no device plugin -> BLOCKED_EXTERNAL gpu_capacity_unavailable, never an estimate",
+            blocked.get("status") == "BLOCKED"
+            and blocked.get("kind") == "estimate"
+            and blocked.get("provider") == "byoc_kubernetes"
+            and blocked.get("code") == "gpu_capacity_unavailable"
+            and blocked.get("blocked_external") is True
+            and "device plugin" in str(blocked.get("detail")),
+            blocked,
+        )
+        cpu = estimate(0)
+        check(
+            "gpu-estimate",
+            "a CPU-only job -> cpu_estimate_unsupported",
+            cpu.get("code") == "cpu_estimate_unsupported",
+            cpu,
+        )
+        other = estimate(1, project=OTHER_PROJ)
+        check(
+            "gpu-estimate",
+            "another project's estimate -> namespace_not_assigned_to_tenant",
+            other.get("code") == "namespace_not_assigned_to_tenant",
+            other,
+        )
+    finally:
+        k("label", "node", name, "nvidia.com/gpu.product-", "nvidia.com/gpu.memory-")
 
 
 def psi_probes() -> tuple[str, ...]:

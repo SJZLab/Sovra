@@ -88,7 +88,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.privacy_boundary import guarded_fetch_in_boundary
 from packages.security.url_policy import ConnectionPolicy
 from tokenizers import Tokenizer
 
@@ -196,6 +197,12 @@ _FILE_CODES: Final[Mapping[str, str]] = {
 _log = logging.getLogger("sovra.training.base_artifact")
 
 FetchFn = Callable[..., GuardedResponse]
+
+
+def _fetch_in_boundary(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+    """FTF-H006 `guarded_fetch` when no private boundary is configured; through the
+    declared boundary on the `training` surface when one is (FTF-H027-P4b)."""
+    return guarded_fetch_in_boundary(url, policy, surface="training", **kwargs)
 
 
 class BaseArtifactLoadError(Exception):
@@ -596,7 +603,7 @@ def load_base_artifact(
     connection: PrivateS3ConnectionConfig,
     directory: Path,
     policy: ConnectionPolicy | None = None,
-    fetch: FetchFn = guarded_fetch,
+    fetch: FetchFn = _fetch_in_boundary,
 ) -> LoadedBaseArtifact:
     """Loads the exact approved base model and tokenizer revision for `config` into `directory`
     (which must not exist yet) and returns it, or raises `BaseArtifactLoadError`. Nothing from
@@ -635,7 +642,7 @@ def verify_base_artifact(
     connection: PrivateS3ConnectionConfig,
     directory: Path,
     policy: ConnectionPolicy | None = None,
-    fetch: FetchFn = guarded_fetch,
+    fetch: FetchFn = _fetch_in_boundary,
 ) -> LoadedBaseArtifact:
     """The same verification and load as `load_base_artifact`, for an approved artifact that no
     job names yet (FTF-0702-P2: the AUTO model facts are derived before any config exists). Every
