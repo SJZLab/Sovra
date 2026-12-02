@@ -1535,8 +1535,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the refusal leaking into the retry loop",
-        r"            except BOUNDARY_REFUSALS:\n                raise SecretBackendRefusedError",
-        "            except ():\n                raise SecretBackendRefusedError",
+        r"        except BOUNDARY_REFUSALS:\n            raise SecretBackendRefusedError",
+        "        except ():\n            raise SecretBackendRefusedError",
     ),
     (
         "secrets",

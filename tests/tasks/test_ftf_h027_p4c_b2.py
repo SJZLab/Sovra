@@ -537,6 +537,29 @@ def test_health_range_and_helper() -> None:
             f"HTTP {status} is {expected}: only a 2xx answer is healthy ({out})",
             out == (expected, f"http_{status}"),
         )
+    for key in ("MLflow", " mlflow", "MLFLOW", "mlflow "):
+        check(
+            cid,
+            f"component key {key!r} is matched exactly: a variant is unmapped, never MLflow's",
+            crud.component_health_fetch(key) is crud._unmapped_health_fetch,
+        )
+    check(
+        "FTF-H027-P4C-B2-REGISTRY",
+        "component key 'mlflow' maps to the registry fetcher",
+        crud.component_health_fetch("mlflow") is crud._registry_health_fetch,
+    )
+    variant = crud.compute_health(
+        deployment_mode="Worker_Package",
+        approved_endpoint=ENDPOINT,
+        policy=POLICY,
+        fetch=answering(200),
+        component_key="mlflow",
+    )
+    check(
+        cid,
+        f"only the exact 'worker_package' mode skips the probe ({variant})",
+        variant == ("healthy", "http_200"),
+    )
     with _ProcessBoundary(None):
         plain = boundary_refusal.unless_boundary_enforced(crud.ComponentBindingNotPermittedError)
     check(

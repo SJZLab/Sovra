@@ -272,7 +272,7 @@ def build_component_binding_router(
         except ComponentBindingNotPermittedError as exc:
             # FTF-H027-P4c-B2: a boundary refusal, never a health result; the binding is unchanged.
             raise HTTPException(status_code=403, detail=exc.code) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.get(_STATUS_PATH)
     async def component_status(
