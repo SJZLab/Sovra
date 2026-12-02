@@ -2539,16 +2539,26 @@ def boundary_fetch_suite() -> None:
                 job(outside, fix.fx.CONNECTION)
             except Exception as exc:  # noqa: BLE001 - the refusal's type and text are checked
                 refused = exc
+        # FTF-H027-P4c (Control-plane ruling): base-artifact loading reports a boundary
+        # refusal as its own coded failure, artifact_location_denied, never a raw transport
+        # error; `_open` above still proves no socket was attempted.
         check(
             "boundary: an object store that is not a declared training endpoint is refused "
             "by the boundary, before any socket",
-            type(refused).__name__ == "OutboundPolicyError"
-            and str(refused) == "destination is outside the declared private boundary",
+            type(refused).__name__ == "BaseArtifactLoadError"
+            and getattr(refused, "code", None) == "artifact_location_denied"
+            and getattr(refused, "reason", None) == "outside_the_connection_policy",
         )
         inside = fix.build()
 
         def through_boundary(
-            url: str, endpoint: Any, method: str, headers: Any, body: Any, timeout: float
+            url: str,
+            endpoint: Any,
+            method: str,
+            headers: Any,
+            body: Any,
+            timeout: float,
+            caller_policy: Any = None,
         ) -> Any:
             routed.append((endpoint.name, url))
             answer = inside.store.fetch(url, None, method=method, headers=headers, body=body)

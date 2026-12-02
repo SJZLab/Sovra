@@ -153,6 +153,32 @@ paths:
           $ref: '#/components/responses/RoleNotAuthorized'
         '404':
           description: Missing or belongs to a different organization -- identical.
+  /api/v1/organizations/{organization_id}/projects/{project_id}/my-role:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: >-
+        The authenticated caller's own Section 6.4 role in the organization, read for one of its
+        projects (FTF-0520-P2a; app.auth.my_role_routes). The principal comes only from the session
+        and the role only from the same membership lookup every route's role guard uses; no
+        request value names a person or a role, and the response never lists other members. It
+        decides what a screen renders and authorizes nothing: every effect route keeps its own
+        role check.
+      operationId: getMyRole
+      responses:
+        '200':
+          description: The caller's role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MyRole'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '404':
+          description: >-
+            `not_found`, byte-identical for a caller with no membership in the organization, a
+            missing or foreign organization, and a missing, foreign or other-organization project.
   /api/v1/organizations/{organization_id}/projects/{project_id}/ui-state:
     parameters:
       - name: organization_id
@@ -370,6 +396,15 @@ components:
     ValidationFailed:
       description: The request body failed schema/policy validation.
   schemas:
+    MyRole:
+      type: object
+      description: The caller's own role (FTF-0520-P2a); never another member's.
+      properties:
+        role:
+          type: string
+          enum: [organization_admin, workspace_admin, ml_engineer, evaluator, approver, viewer]
+      required: [role]
+      additionalProperties: false
     ProjectType:
       type: string
       enum: [agentic_product, generic_model_tuning]

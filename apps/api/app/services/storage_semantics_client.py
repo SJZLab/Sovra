@@ -323,6 +323,17 @@ def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
 _FROM_ENVIRONMENT = object()
 
 
+def _declared_length(value: str | None) -> int | None:
+    """The server's Content-Length as an int, or None when it sent none. A value that is
+    not plain ASCII digits is a malformed answer from storage (FTF-H027-P4c), an
+    `S3Error`, never an uncaught `ValueError`."""
+    if value is None:
+        return None
+    if not (value.isascii() and value.isdigit()):
+        raise S3Error(200, "BadContentLength", "object stream declared an unreadable length", "")
+    return int(value)
+
+
 class S3Client:
     """Minimal, real SigV4-signed S3-compatible client -- exactly the
     operations FTF-R017's storage-semantics evidence needs, not a general
@@ -623,7 +634,7 @@ class S3Client:
         )
         try:
             with self._open(request) as resp:
-                declared = resp.headers.get("Content-Length")
+                declared = _declared_length(resp.headers.get("Content-Length"))
                 received = 0
                 while True:
                     chunk = resp.read(chunk_size)
@@ -636,7 +647,7 @@ class S3Client:
         # urllib's read(amt) ends quietly when the server closes early, so an object
         # cut short would pass as complete (FTF-H027-P4b): the bytes received must be
         # the Content-Length the server declared.
-        if declared is not None and received != int(declared):
+        if declared is not None and received != declared:
             raise S3Error(200, "ShortRead", "object stream ended before its declared length", "")
 
     def stream_object_windows(
