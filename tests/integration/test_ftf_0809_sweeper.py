@@ -10,19 +10,28 @@ admitted namespace, Postgres (migrated to head as the owner, used by the worker 
 and the OpenBao dev server holding the job identity key are FTF-0804's integration helpers
 (tests/integration/test_ftf_0804_byoc_kubernetes.py, imported).
 
+The sweep is cluster-level (Control-plane ruling, option C): only `--context` is given; the scopes
+are the cluster's namespaces bound by the organization and project labels.
+
   in-use       a running Job whose lease is active: the sweep leaves it, exit 0
-  orphan       the same Job's lease released in the database (a cancel that never deleted the
-               Job): the sweep deletes it in the foreground, verifies no Job and no pod remains,
-               the reconciliation record is CLEARED in this cluster's scope; exit 0
-  foreign      a Job of ANOTHER organization in the same namespace, named with the Factory's own
-               `sovra-job-` prefix: never touched
+  foreign      a namespace labelled with ANOTHER organization holding a copy of this
+               organization's signed Job (relabelled, Factory `sovra-job-` prefix): that
+               organization's pass reports it unowned; never touched
   lookalike    a Job with THIS tenant's labels, a lease label and the Factory prefix but no
                signed identity: reported `unowned`, never touched
-  forbidden    a ServiceAccount credential without RBAC to read the cluster: BLOCKED
-               credentials_lost, one `sweeper_alert` on stderr, exit 3, nothing deleted
+  orphan       the Job's lease released in the database (a cancel that never deleted the Job):
+               deleted in the foreground, verified gone, record CLEARED in this scope; exit 0
+  forbidden    a ServiceAccount credential without RBAC: the cluster BLOCKED, one
+               credentials_lost `sweeper_alert` on stderr, exit 3, nothing deleted
   unauthorized a credential the API server rejects (401): the same BLOCKED + alert
-  no-database  no SOVRA_DATABASE_URL: BLOCKED lease_store_unavailable + alert, exit 3
+  no-database  no SOVRA_DATABASE_URL: each scope BLOCKED lease_store_unavailable + alert, exit 3
   cadence      `--passes 2 --every 10`: two pass lines, the second finds nothing to clean
+  other-scope  a signed Job whose released lease names another cluster's scope: untouched
+  held/finish  a deleted Job a finalizer holds ends RECONCILIATION_REQUIRED (one attempt); once
+               the finalizer is lifted the next pass works the record to CLEARED
+  stale        an hour-old active lease with no Job: reported, then released on the second pass
+  provision-race  a seconds-old lease with no Job yet survives both passes
+  rls          the two new read-only listings as `sovra_app`: another organization sees nothing
 
 Requires Docker, kind, kubectl and an OpenBao binary on PATH (CI job byoc-kubernetes-integration).
 
@@ -59,6 +68,7 @@ b4 = _load("ftf0804_integration_for_0809", "tests/integration/test_ftf_0804_byoc
 npt, psi = b4.npt, b4.psi
 CLUSTER, NS, ORG, PROJ, OTHER_ORG = b4.CLUSTER, b4.NS, b4.ORG, b4.PROJ, b4.OTHER_ORG
 EVIDENCE_DIR = ROOT / "reports" / "ftf-0809"
+FOREIGN_NS = "sovra-foreign"
 
 _failures: list[str] = []
 
@@ -88,12 +98,6 @@ def sweep(
         "sweep",
         "--context",
         context or f"kind-{CLUSTER}",
-        "--namespace",
-        NS,
-        "--organization-id",
-        ORG,
-        "--project-id",
-        PROJ,
         *extra,
     ]
     print("+", " ".join(argv), flush=True)
@@ -117,8 +121,16 @@ def sweep(
     return done.returncode, lines, events
 
 
-def counts(lines: list[dict], index: int = 0) -> dict:
-    return dict(lines[index].get("counts") or {}) if len(lines) > index else {}
+def scope(lines: list[dict], index: int = 0, org: str = ORG) -> dict:
+    """This organization's scope (namespace NS) in pass `index` of a cluster-level sweep."""
+    if len(lines) <= index:
+        return {}
+    found = [x for x in lines[index].get("scopes") or [] if x.get("organization_id") == org]
+    return found[0] if len(found) == 1 else {}
+
+
+def counts(lines: list[dict], index: int = 0, org: str = ORG) -> dict:
+    return dict(scope(lines, index, org).get("counts") or {})
 
 
 def alerts(events: list[dict]) -> list[str]:
@@ -158,12 +170,23 @@ def record_for(owner: Any, lease: str) -> dict | None:
     return None if row is None else dict(row)
 
 
-def unsigned_job(name: str, labels: dict[str, str]) -> None:
-    """A suspended Job (no pod) carrying the given labels and NO signed identity."""
+def unsigned_job(
+    name: str,
+    labels: dict[str, str],
+    namespace: str = NS,
+    annotations: dict[str, str] | None = None,
+) -> None:
+    """A suspended Job (no pod) carrying the given labels and, unless copied in, NO signed
+    identity."""
     manifest = {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "namespace": NS, "labels": labels},
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": labels,
+            "annotations": annotations or {},
+        },
         "spec": {
             "suspend": True,
             "template": {
@@ -185,8 +208,8 @@ def unsigned_job(name: str, labels: dict[str, str]) -> None:
     check("setup", f"created the unsigned Job {name}", done.returncode == 0, done.stderr[-500:])
 
 
-def job_exists(name: str) -> bool:
-    out = k("-n", NS, "get", "job", name, "--ignore-not-found", "-o", "name")
+def job_exists(name: str, namespace: str = NS) -> bool:
+    out = k("-n", namespace, "get", "job", name, "--ignore-not-found", "-o", "name")
     return bool(out.stdout.strip())
 
 
@@ -225,10 +248,21 @@ def run(owner: Any) -> None:
     )
     check("setup", "a real Job submitted through admission (signed, leased)", rc == 0, sub)
 
+    # Ruling 3: a namespace labelled with a FOREIGN organization, holding a copy of this
+    # organization's signed Job (its real identity annotations) relabelled to that organization.
+    k("create", "namespace", FOREIGN_NS)
+    k("label", "namespace", FOREIGN_NS, f"{b4.ORG_LABEL}={OTHER_ORG}", f"{b4.PROJ_LABEL}={PROJ}")
+    signed = json.loads(k("-n", NS, "get", "job", str(name), "-o", "json").stdout)
     foreign = "sovra-job-" + "f" * 20
     unsigned_job(
         foreign,
         {b4.ORG_LABEL: OTHER_ORG, b4.PROJ_LABEL: PROJ, b4.LEASE_LABEL: lease},
+        namespace=FOREIGN_NS,
+        annotations={
+            key: value
+            for key, value in signed["metadata"]["annotations"].items()
+            if key.startswith("sovra.io/")
+        },
     )
     lookalike = "sovra-job-" + "a" * 20
     unsigned_job(
@@ -250,7 +284,8 @@ def run(owner: Any) -> None:
         and c.get("unowned") == 1
         and job_exists(str(name))
         and job_exists(lookalike)
-        and job_exists(foreign)
+        and job_exists(foreign, FOREIGN_NS)
+        and counts(lines, org=OTHER_ORG).get("unowned") == 1
         and not alerts(events),
         lines,
     )
@@ -275,7 +310,7 @@ def run(owner: Any) -> None:
     check(
         "foreign",
         "another organization's Factory-prefixed Job carrying the SAME lease label is untouched",
-        job_exists(foreign),
+        job_exists(foreign, FOREIGN_NS),
     )
     check("lookalike", "the unsigned lookalike is untouched", job_exists(lookalike))
     check(
@@ -296,10 +331,10 @@ def run(owner: Any) -> None:
         rc == 3
         and bool(lines)
         and lines[0].get("status") == "BLOCKED"
-        and lines[0].get("code") == "credentials_lost"
+        and lines[0].get("blocked_clusters") == 1
         and alerts(events) == ["credentials_lost"]
         and job_exists(lookalike)
-        and job_exists(foreign),
+        and job_exists(foreign, FOREIGN_NS),
         lines,
     )
     # A token the API server rejects (generated here; never a real credential).
@@ -310,7 +345,7 @@ def run(owner: Any) -> None:
         "a rejected credential (401): BLOCKED credentials_lost, one sweeper_alert, exit 3",
         rc == 3
         and bool(lines)
-        and lines[0].get("code") == "credentials_lost"
+        and lines[0].get("blocked_clusters") == 1
         and alerts(events) == ["credentials_lost"],
         lines,
     )
@@ -319,11 +354,12 @@ def run(owner: Any) -> None:
     rc, lines, events = sweep("no-database", env=env)
     check(
         "no-database",
-        "no database: BLOCKED lease_store_unavailable, one sweeper_alert, exit 3",
+        "no database: every scope BLOCKED lease_store_unavailable with its alert, exit 3",
         rc == 3
         and bool(lines)
-        and lines[0].get("code") == "lease_store_unavailable"
-        and alerts(events) == ["lease_store_unavailable"],
+        and scope(lines).get("code") == "lease_store_unavailable"
+        and bool(alerts(events))
+        and set(alerts(events)) == {"lease_store_unavailable"},
         lines,
     )
     rc, lines, events = sweep("cadence", "--passes", "2", "--every", "10")
@@ -341,9 +377,10 @@ def run(owner: Any) -> None:
 
 
 def class_of(lines: list[dict], lease: str, index: int = 0) -> list[str]:
-    """The classes a pass gave one lease (by id, so other scenarios' Jobs do not matter)."""
-    found = lines[index].get("findings") if len(lines) > index else None
-    return [str(f.get("classification")) for f in found or [] if f.get("lease_id") == lease]
+    """The classes this organization's scope gave one lease (by id, so other scenarios' Jobs
+    do not matter)."""
+    found = scope(lines, index).get("findings") or []
+    return [str(f.get("classification")) for f in found if f.get("lease_id") == lease]
 
 
 def owner_rewrite(owner: Any, record: str, assignments: str) -> None:
@@ -413,7 +450,7 @@ def run_rulings(owner: Any, allowed: str, denied: str, live: str) -> None:
         '{"metadata":{"finalizers":["sovra.io/test-hold"]}}',
     )
     release_lease(owner, record)
-    rc, lines, events = sweep("held")
+    rc, lines, events = sweep("held", "--max-attempts", "1")
     stored = record_for(owner, lease)
     check(
         "held",

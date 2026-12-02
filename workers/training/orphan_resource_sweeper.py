@@ -40,12 +40,24 @@ that cannot be read each make the pass `BLOCKED` with one content-free `sweeper_
 alert itself cannot be delivered the result says so (`alert_delivered` false). An unknown result
 is never "nothing to sweep" (Law 17).
 
+Which scopes a pass visits is not named by a human (Control-plane ruling, option C):
+`sweep_clusters` reads each configured cluster (the deployment's kube contexts) and visits every
+namespace that FTF-0804's organization AND project labels bind; each scope runs `sweep_once` with
+that organization's own tenant-scoped lease and reconciliation stores (no cross-tenant read). A
+namespace label can only point a pass at an organization; ownership is still the signature, the
+lease and the scope digest. An org-labelled namespace without a valid binding, a Factory Job in an
+unbound namespace and a Job whose labels conflict with its namespace are alerted, never touched.
+Coverage limit: a lease whose namespace no longer exists in any configured cluster is not found
+from the cluster side; within each visited organization an active lease whose digest matches no
+live scope is reported and alerted (`lease_scope_unknown`), never cleared here (it may live in a
+cluster this deployment does not list). Active leases of this scope with no Job: two consecutive
+passes plus `LEASE_GRACE_SECONDS`; unfinished records of this scope are worked each pass.
+
 The module owns the pass; it does not own the provider (FTF-0804), the lease store (FTF-0803), the
 reconciliation record (FTF-0808) or the alert transport: they are injected ports, none with a
-default. The live caller is `python -m workers.training byoc-kubernetes sweep` (one pass, or
-`--every 60 --passes N`). An active lease with no Job is only counted (`lease_without_resource` is
-not reported here): `provision` acquires the lease before it creates the Job, and a lease costs
-nothing without its Job.
+default. The live caller is `python -m workers.training byoc-kubernetes sweep --context ...`
+(or SOVRA_SWEEP_CONTEXTS; one pass, or `--every 60 --passes N`, the absent-lease memory held
+across the passes of one run).
 
 Spec path refinement: the plan names `services/workflow-worker/activities/`; that tree does not
 exist and FTF-0808's activity lives in `workers/training/`, so this module does too.
@@ -113,6 +125,11 @@ ALERT_CODES: Final = (
     "cleared_resource_present",
     "orphan_termination_refused",
     "lease_scope_unverified",
+    "cluster_contexts_not_configured",
+    "namespace_binding_invalid",
+    "unbound_factory_jobs",
+    "namespace_binding_conflict",
+    "lease_scope_unknown",
 )
 
 # A signed Job's class that also raises an alert (and which alert).
@@ -141,6 +158,8 @@ class SweepScope:
     organization_id: str
     project_id: str
     request_id: str
+    # FTF-0808's attempts per termination (the CLI may only lower it).
+    max_attempts: int = vt.DEFAULT_MAX_ATTEMPTS
 
 
 @dataclass(frozen=True)
@@ -157,20 +176,24 @@ class SweepFinding:
 
 @dataclass(frozen=True)
 class SweepAlert:
-    organization_id: str
-    project_id: str
+    """One content-free alert. A cluster-level alert (lost credentials, an unbound namespace)
+    names no organization or project: there is none to name."""
+
+    organization_id: str | None
+    project_id: str | None
     request_id: str
     code: str
     lease_id: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        out: dict[str, object] = {
-            "organization_id": self.organization_id,
-            "project_id": self.project_id,
-            "request_id": self.request_id,
-            "provider": PROVIDER,
-            "code": self.code,
-        }
+        out: dict[str, object] = {"request_id": self.request_id, "provider": PROVIDER}
+        for name, value in (
+            ("organization_id", self.organization_id),
+            ("project_id", self.project_id),
+        ):
+            if value is not None:
+                out[name] = value
+        out["code"] = self.code
         if self.lease_id is not None:
             out["lease_id"] = self.lease_id
         return out
@@ -464,6 +487,7 @@ async def _terminate(
         lease_id=lease_id,
         provider=PROVIDER,
         request_id=f"sweep-{uuid.uuid4()}",
+        max_attempts=scope.max_attempts,
     )
     result = await vt.terminate_and_verify(
         request,
@@ -592,3 +616,212 @@ def _cleanup_authority(leases: SweepLeases, lease_id: str, record_id: str, live:
     if (state,) == ("active",):
         return "in_use"
     return "orphan" if (state,) == ("released",) else "unknown"
+
+
+# --- Cluster-level sweep (Control-plane ruling, option C: enumerate from the live clusters) -----
+
+
+@dataclass(frozen=True)
+class ScopeOutcome:
+    """One visited scope: the cluster's position in the configured list, the binding and the
+    pass. The scope digest, never the namespace name, identifies where it ran."""
+
+    cluster: int
+    organization_id: str
+    project_id: str
+    scope_digest: str
+    result: SweepResult
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cluster": self.cluster,
+            "organization_id": self.organization_id,
+            "project_id": self.project_id,
+            "scope_digest": self.scope_digest,
+            **self.result.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class ClusterSweepResult:
+    scopes: tuple[ScopeOutcome, ...]
+    blocked_clusters: int
+    alerts: tuple[str, ...]
+    alerts_undelivered: int
+    # Active leases of a visited organization whose scope matches no live scope of any configured
+    # cluster: reported and alerted (reconciliation required), never cleared here.
+    unknown_scope_leases: tuple[str, ...]
+    # Leases absent on this pass per scope digest: the next pass's memory.
+    absent: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    @property
+    def needs_attention(self) -> bool:
+        return (
+            bool(self.blocked_clusters)
+            or bool(self.alerts)
+            or bool(self.unknown_scope_leases)
+            or any(s.result.needs_attention for s in self.scopes)
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": "BLOCKED" if self.blocked_clusters else SWEPT,
+            "provider": PROVIDER,
+            "scopes": [s.to_dict() for s in self.scopes],
+            "blocked_clusters": self.blocked_clusters,
+            "alerts": list(self.alerts),
+            "alerts_undelivered": self.alerts_undelivered,
+            "unknown_scope_leases": list(self.unknown_scope_leases),
+        }
+
+
+class ClusterTarget(Protocol):
+    """One configured cluster: its scopes, and a provider bound to one scope of it."""
+
+    def discover(self) -> object: ...
+
+    def provider_for(self, binding: object, leases: SweepLeases | None) -> object: ...
+
+
+async def sweep_clusters(
+    clusters: tuple[ClusterTarget, ...],
+    *,
+    request_id: str,
+    leases_for: Callable[[str], SweepLeases | None],
+    store_for: Callable[[str, str], vt.ReconciliationStore | None],
+    adapt: Callable[[object], vt.ProviderPort],
+    alerts: SweepAlertSink,
+    termination_alerts: vt.AlertSink,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    on_event: Callable[[Mapping[str, object]], None] = _discard,
+    previously_absent: Mapping[str, frozenset[str]] | None = None,
+    max_attempts: int = vt.DEFAULT_MAX_ATTEMPTS,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> ClusterSweepResult:
+    """One pass over every configured cluster. Each cluster's scopes come from its own live
+    namespaces (organization AND project binding labels); each scope gets `sweep_once` with that
+    organization's tenant-scoped lease store and reconciliation store. No organization is named
+    by a human, and no database row is read across organizations."""
+    raised: list[str] = []
+    undelivered = 0
+
+    async def alert(code: str, org: str | None = None, lease_id: str | None = None) -> None:
+        nonlocal undelivered
+        raised.append(code)
+        try:
+            await alerts.raise_alert(
+                SweepAlert(
+                    organization_id=org,
+                    project_id=None,
+                    request_id=request_id,
+                    code=code,
+                    lease_id=lease_id,
+                )
+            )
+        except Exception:  # noqa: BLE001 -- reported in the result, never hidden
+            undelivered += 1
+
+    memory = dict(previously_absent or {})
+    if not clusters:
+        await alert("cluster_contexts_not_configured")
+        return ClusterSweepResult((), 1, tuple(raised), undelivered, ())
+    outcomes: list[ScopeOutcome] = []
+    blocked = 0
+    live_scopes: set[str] = set()
+    stores: dict[str, SweepLeases | None] = {}
+    absent: dict[str, frozenset[str]] = {}
+    for index, cluster in enumerate(clusters):
+        try:
+            found = await asyncio.to_thread(cluster.discover)
+        except Exception:  # noqa: BLE001 -- an undiscoverable cluster is never "no scopes"
+            found = None
+        if not _is_discovery(found):
+            blocked += 1
+            code = getattr(found, "code", None)
+            await alert(_INVENTORY_ALERTS.get(str(code), "inventory_unreadable"))
+            continue
+        for count, code in (
+            (found.invalid_namespaces, "namespace_binding_invalid"),  # type: ignore[union-attr]
+            (found.unbound_job_namespaces, "unbound_factory_jobs"),  # type: ignore[union-attr]
+            (found.conflicting_jobs, "namespace_binding_conflict"),  # type: ignore[union-attr]
+        ):
+            for _ in range(int(count)):
+                await alert(code)
+        for binding in found.bindings:  # type: ignore[union-attr]
+            digest = found.scope_digest(binding)  # type: ignore[union-attr]
+            live_scopes.add(digest)
+            org = binding.organization_id
+            if org not in stores:
+                try:
+                    stores[org] = leases_for(org)
+                except Exception:  # noqa: BLE001 -- sweep_once alerts lease_store_unavailable
+                    stores[org] = None
+            provider = cluster.provider_for(binding, stores[org])
+            result = await sweep_once(
+                SweepScope(
+                    organization_id=org,
+                    project_id=binding.project_id,
+                    request_id=request_id,
+                    max_attempts=max_attempts,
+                ),
+                cluster=provider,  # type: ignore[arg-type]
+                leases=stores[org],
+                port=adapt(provider),
+                reconciliation_store=lambda live, org=org: store_for(org, live),  # type: ignore[misc]
+                alerts=alerts,
+                termination_alerts=termination_alerts,
+                sleep=sleep,
+                monotonic=monotonic,
+                on_event=on_event,
+                previously_absent=memory.get(digest, frozenset()),
+                now=now,
+            )
+            absent[digest] = result.absent_leases
+            outcomes.append(ScopeOutcome(index, org, binding.project_id, digest, result))
+    unknown: list[str] = []
+    if not blocked:
+        # Only with every configured cluster read is "matches no live scope" meaningful.
+        for org, leases in sorted(stores.items()):
+            if leases is None:
+                continue
+            try:
+                rows = await asyncio.to_thread(leases.list_active)
+            except Exception:  # noqa: BLE001
+                await alert("lease_store_unavailable", org)
+                continue
+            if not isinstance(rows, list) or len(rows) > MAX_ACTIVE_LEASES:
+                await alert("lease_store_unavailable", org)
+                continue
+            for row in rows:
+                fields = _lease_fields(row)
+                if fields is None:
+                    await alert("lease_store_unavailable", org)
+                    break
+                digest = fields[3]
+                if digest is not None and digest not in live_scopes:
+                    unknown.append(str(fields[1]))
+                    await alert("lease_scope_unknown", org, str(fields[1]))
+    return ClusterSweepResult(
+        scopes=tuple(outcomes),
+        blocked_clusters=blocked,
+        alerts=tuple(raised),
+        alerts_undelivered=undelivered,
+        unknown_scope_leases=tuple(unknown),
+        absent=absent,
+    )
+
+
+def _is_discovery(value: object) -> bool:
+    uid = getattr(value, "kube_system_uid", None)
+    bindings = getattr(value, "bindings", None)
+    counts = [
+        getattr(value, n, None)
+        for n in ("invalid_namespaces", "unbound_job_namespaces", "conflicting_jobs")
+    ]
+    return (
+        isinstance(uid, str)
+        and bool(uid)
+        and isinstance(bindings, tuple)
+        and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts)
+    )

@@ -110,6 +110,11 @@ SWEEPER_ALERT_CODES: tuple[str, ...] = (
     "cleared_resource_present",
     "orphan_termination_refused",
     "lease_scope_unverified",
+    "cluster_contexts_not_configured",
+    "namespace_binding_invalid",
+    "unbound_factory_jobs",
+    "namespace_binding_conflict",
+    "lease_scope_unknown",
 )
 
 WORKFLOW_STATES: tuple[str, ...] = (
@@ -321,8 +326,9 @@ _RECONCILIATION_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
 
 _SWEEPER_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
     {
-        "organization_id": _FieldSpec("id", required=True),
-        "project_id": _FieldSpec("id", required=True),
+        # Absent on a cluster-level alert (lost credentials, an unbound namespace).
+        "organization_id": _FieldSpec("id"),
+        "project_id": _FieldSpec("id"),
         "request_id": _FieldSpec("id", required=True),
         "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
         "code": _FieldSpec("enum", required=True, enum=SWEEPER_ALERT_CODES),

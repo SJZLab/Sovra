@@ -1082,6 +1082,116 @@ class SweptJob:
     signed: bool
 
 
+def _sweep_read(kubectl: Kubectl, args: Sequence[str]) -> dict:
+    """One read for the orphan sweeper (FTF-0809). A rejected or missing credential is
+    `_ClusterForbidden` (the sweeper alerts `credentials_lost`); any other failure is
+    `_ClusterUnreadable`. NotFound is not an answer here: every read must exist."""
+    result = kubectl([*args, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        lines = (result.stderr or "").splitlines()
+        if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines):
+            raise _ClusterForbidden(_first_line(result))
+        raise _ClusterUnreadable(_first_line(result))
+    try:
+        parsed = json.loads(result.stdout)
+    except ValueError as exc:
+        raise _ClusterUnreadable("not JSON") from exc
+    if not isinstance(parsed, dict):
+        raise _ClusterUnreadable("not a JSON object")
+    return parsed
+
+
+# FTF-0809 discovery bounds: a larger listing is BLOCKED (never a silently cut inventory).
+MAX_SWEEP_NAMESPACES = 500
+MAX_SWEEP_CLUSTER_JOBS = 5000
+
+
+@dataclass(frozen=True)
+class SweepBinding:
+    """One namespace bound to one organization and project by FTF-0804's labels (both canonical
+    UUIDs): one scope the sweeper visits."""
+
+    organization_id: str
+    project_id: str
+    namespace: str
+
+
+@dataclass(frozen=True)
+class SweepDiscovery:
+    """What one cluster shows the sweeper (FTF-0809, Control-plane ruling: enumerate from the
+    live cluster). Counts only for what is never touched; no name leaves the provider."""
+
+    kube_system_uid: str
+    bindings: tuple[SweepBinding, ...]
+    # Namespaces carrying the organization label without a valid organization AND project binding.
+    invalid_namespaces: int
+    # Namespaces that hold Factory-labelled Jobs but are not a valid binding.
+    unbound_job_namespaces: int
+    # Factory-labelled Jobs whose organization or project label differs from their namespace's.
+    conflicting_jobs: int
+
+    def scope_digest(self, binding: SweepBinding) -> str:
+        return scope_digest(PROVIDER_KIND, self.kube_system_uid, binding.namespace)
+
+
+def discover_sweep_scopes(kubectl: Kubectl) -> SweepDiscovery | KubernetesJobBlocked:
+    """FTF-0809: the scopes of one cluster, from live objects only: the kube-system UID, every
+    namespace carrying the organization label (a binding needs canonical organization AND project
+    UUIDs) and every Job carrying it, in any namespace. A label can only point a pass at an
+    organization; ownership is still decided per Job by that organization's signature, lease
+    and scope digest. An unreadable or oversized answer is BLOCKED."""
+    operation = "get_status"
+    try:
+        kube_system = _sweep_read(kubectl, ("get", "namespace", "kube-system"))
+        uid = _object(kube_system, "metadata").get("uid")
+        namespaces = _sweep_read(kubectl, ("get", "namespaces", "-l", ORGANIZATION_LABEL))
+        jobs = _sweep_read(kubectl, ("get", "jobs", "--all-namespaces", "-l", ORGANIZATION_LABEL))
+    except _ClusterForbidden as exc:
+        return _blocked(operation, "cluster_permission_denied", str(exc))
+    except (_ClusterUnreadable, _Malformed) as exc:
+        return _blocked(operation, "cluster_unreachable", str(exc))
+    if not isinstance(uid, str) or not uid or "\n" in uid:
+        return _blocked(operation, "cluster_unreachable", "kube-system has no uid")
+    ns_items, job_items = namespaces.get("items"), jobs.get("items")
+    if not isinstance(ns_items, list) or not isinstance(job_items, list):
+        return _blocked(operation, "cluster_unreachable", "a list has no items")
+    if len(ns_items) > MAX_SWEEP_NAMESPACES or len(job_items) > MAX_SWEEP_CLUSTER_JOBS:
+        return _blocked(operation, "job_state_unknown", "too many objects for one sweep pass")
+    bound: dict[str, tuple[str, str]] = {}
+    invalid = 0
+    for item in ns_items:
+        metadata = _dict(_dict(item).get("metadata"))
+        labels = _dict(metadata.get("labels"))
+        name = metadata.get("name")
+        org = _canonical_uuid(labels.get(ORGANIZATION_LABEL))
+        project = _canonical_uuid(labels.get(PROJECT_LABEL))
+        if not isinstance(name, str) or not name or org is None or project is None:
+            invalid += 1
+            continue
+        bound[name] = (org, project)
+    unbound: set[str] = set()
+    conflicting = 0
+    for item in job_items:
+        metadata = _dict(_dict(item).get("metadata"))
+        labels = _dict(metadata.get("labels"))
+        namespace = metadata.get("namespace")
+        where = bound.get(namespace) if isinstance(namespace, str) else None
+        if where is None:
+            unbound.add(str(namespace))
+        elif (labels.get(ORGANIZATION_LABEL), labels.get(PROJECT_LABEL)) != where:
+            conflicting += 1
+    return SweepDiscovery(
+        kube_system_uid=uid,
+        bindings=tuple(
+            SweepBinding(organization_id=org, project_id=project, namespace=name)
+            for name, (org, project) in sorted(bound.items())
+        ),
+        invalid_namespaces=invalid,
+        unbound_job_namespaces=len(unbound),
+        conflicting_jobs=conflicting,
+    )
+
+
 @dataclass(frozen=True)
 class SweepInventory:
     """What one sweep pass read from the cluster: the live scope digest and the Jobs."""
@@ -2175,22 +2285,7 @@ class BYOCKubernetesProvider:
         return "released"
 
     def _sweep_json(self, args: Sequence[str]) -> dict:
-        """One read for the orphan sweeper. A rejected or missing credential is
-        `cluster_permission_denied` (the sweeper alerts `credentials_lost`); any other failure is
-        `cluster_unreachable`. NotFound is not an answer here: both reads must exist."""
-        result = self._kubectl([*args, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS)
-        if result.returncode != 0:
-            lines = (result.stderr or "").splitlines()
-            if any(line.startswith(_CREDENTIAL_MARKERS) for line in lines):
-                raise _ClusterForbidden(_first_line(result))
-            raise _ClusterUnreadable(_first_line(result))
-        try:
-            parsed = json.loads(result.stdout)
-        except ValueError as exc:
-            raise _ClusterUnreadable("not JSON") from exc
-        if not isinstance(parsed, dict):
-            raise _ClusterUnreadable("not a JSON object")
-        return parsed
+        return _sweep_read(self._kubectl, args)
 
     def sweep_inventory_now(self) -> SweepInventory | KubernetesJobBlocked:
         """FTF-0809: the live scope and every Job in this namespace that carries this tenant's

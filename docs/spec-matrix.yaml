@@ -10048,18 +10048,24 @@ FTF-0809:
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0807,
-    FTF-0808. PROVISIONAL, P1 (byoc_kubernetes): workers/training/orphan_resource_sweeper.py sweep_once
-    (path refined from services/workflow-worker/activities/, which does not exist). One pass per
-    organization, project and namespace: Jobs read by an exact tenant label selector and re-checked;
-    cleanup authority only when the FTF-0804 signed identity verifies, the lease record it names is
-    the Job's newest lease, its 0054 scope digest equals the live scope, and that lease is released;
-    such an orphan is terminated through FTF-0808 terminate_and_verify (durable record, verified
-    delete, RECONCILIATION_REQUIRED + alert when not shown gone). Unowned, foreign, lookalike,
-    other-scope, unscoped, missing or superseded leases are never touched. Lost credentials, an
-    unreadable cluster or store and an oversized inventory are BLOCKED with a closed sweeper_alert
-    event. Live caller: `python -m workers.training byoc-kubernetes sweep` (--every 60, --passes N).
-    Proven by tests/tasks/test_ftf_0809.py and on kind + Postgres (test_ftf_0809_sweeper.py,
-    byoc-kubernetes-integration). Not self-certified (Law 4).
+    FTF-0808. PROVISIONAL, P1 (byoc_kubernetes): workers/training/orphan_resource_sweeper.py
+    (sweep_clusters, sweep_once); path refined from services/workflow-worker/activities/, which does
+    not exist (FTF-0808's activity lives in workers/training; Control-plane approved). Scopes come
+    from the live clusters (ruling, option C): every namespace of the configured kube contexts bound
+    by FTF-0804's organization AND project labels; each scope runs with that organization's own
+    tenant-scoped stores (no cross-tenant read, no schema change). Cleanup authority only when the
+    FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, its 0054
+    scope digest equals the live scope and that lease is released, re-read before every terminate
+    attempt; cleanup through FTF-0808 terminate_and_verify. Foreign, lookalike, other-scope,
+    unscoped, missing or superseded leases are never touched; an active lease with no Job is released
+    only after two consecutive passes and a 10-minute grace; unfinished records are worked each pass.
+    Lost credentials, unreadable clusters or stores, unbound or conflicting namespaces and leases of
+    an unknown scope alert (closed sweeper_alert event). Coverage limit: a lease whose namespace no
+    longer exists in any configured cluster is only reported (lease_scope_unknown), never cleared.
+    Live caller: `python -m workers.training byoc-kubernetes sweep --context ...` (--every 60).
+    local_nvidia waits for FTF-0802's heartbeat (P2). Proven by tests/tasks/test_ftf_0809.py and on
+    kind + Postgres (test_ftf_0809_sweeper.py, byoc-kubernetes-integration). Not self-certified
+    (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py

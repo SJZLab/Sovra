@@ -97,6 +97,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import re
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -118,6 +119,8 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobRefused,
     KubernetesJobRequest,
     StorageDeclaration,
+    SweepBinding,
+    discover_sweep_scopes,
 )
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -360,9 +363,11 @@ def _parser() -> argparse.ArgumentParser:
     byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
     byoc_sweep = byoc_ops.add_parser(
         "sweep",
-        help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope)",
+        help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope) "
+        "in every bound namespace of the configured clusters",
     )
-    _byoc_scope(byoc_sweep)
+    byoc_sweep.add_argument("--context", action="append", default=None, metavar="KUBE_CONTEXT")
+    byoc_sweep.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
     byoc_sweep.add_argument("--every", type=float, default=sweeper.DEFAULT_EVERY_SECONDS)
     byoc_sweep.add_argument("--passes", type=int, default=1)
     byoc_sweep.add_argument("--evidence-out", default=None)
@@ -598,6 +603,8 @@ def _event_to_stderr(event: TelemetryEvent) -> None:
 def _byoc_kubernetes(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
+    if args.byoc_run is _byoc_sweep:
+        return _byoc_sweep(args, environ)
     try:
         admission = None
         if args.byoc_run in (_byoc_submit, _byoc_validate):
@@ -619,17 +626,9 @@ def _byoc_kubernetes(
             controls=BYOC_CONTROLS,
             events=_event_to_stderr,
             job_leases=(
-                _sweep_job_leases(environ, args.organization_id)
-                if args.byoc_run is _byoc_sweep
-                else BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
+                BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
                 if args.byoc_run
-                in (
-                    _byoc_submit,
-                    _byoc_cancel,
-                    _byoc_terminate_verified,
-                    _byoc_reconcile,
-                    _byoc_sweep,
-                )
+                in (_byoc_submit, _byoc_cancel, _byoc_terminate_verified, _byoc_reconcile)
                 else None
             ),
             identity_key=(
@@ -647,8 +646,7 @@ def _byoc_kubernetes(
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
-    attention = isinstance(result, _SweepRun) and result.needs_attention
-    return EXIT_BLOCKED if failed or attention or _unverified(result) else EXIT_SUPPORTED
+    return EXIT_BLOCKED if failed or _unverified(result) else EXIT_SUPPORTED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
@@ -1170,7 +1168,7 @@ class _SweepAlertEvents:
 class _SweepRun:
     """Every pass of one `sweep` invocation (each also printed as its own JSON line)."""
 
-    passes: tuple[sweeper.SweepResult, ...]
+    passes: tuple[sweeper.ClusterSweepResult, ...]
 
     @property
     def needs_attention(self) -> bool:
@@ -1205,66 +1203,112 @@ def _sweep_events(
     return emit
 
 
-def _sweep_job_leases(environ: Mapping[str, str], organization_id: str) -> JobLeaseStore | None:
-    """The sweeper's lease store. A store that cannot even be built (a malformed database URL, a
-    missing driver) is the same as none: the pass is BLOCKED `lease_store_unavailable` with an
-    alert, never a traceback without one."""
-    try:
-        return BYOC_JOB_LEASES(environ, _canonical_uuid(organization_id))
-    except Exception:  # noqa: BLE001 -- reported by the pass as lease_store_unavailable + alert
-        return None
+SWEEP_CONTEXTS_ENV = "SOVRA_SWEEP_CONTEXTS"
+_KUBE_CONTEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/-]{0,252}")
+
+
+class _SweepCluster:
+    """One configured kube context as the sweeper's `ClusterTarget`: its scopes come from the
+    live cluster; each scope gets a provider bound to that organization, project and namespace."""
+
+    def __init__(self, context: str, identity_key: bytes | None) -> None:
+        self._context = context
+        self._identity_key = identity_key
+
+    def discover(self) -> object:
+        return discover_sweep_scopes(KUBECTL_FACTORY(self._context))
+
+    def provider_for(self, binding: object, leases: object) -> BYOCKubernetesProvider:
+        return BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(self._context),
+            organization_id=cast(SweepBinding, binding).organization_id,
+            project_id=cast(SweepBinding, binding).project_id,
+            namespace=cast(SweepBinding, binding).namespace,
+            controls=BYOC_CONTROLS,
+            events=_event_to_stderr,
+            job_leases=cast("JobLeaseStore | None", leases),
+            identity_key=self._identity_key,
+        )
+
+
+def _sweep_contexts(args: argparse.Namespace, environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The deployment-owned kube contexts: `--context` (repeatable) or SOVRA_SWEEP_CONTEXTS
+    (comma-separated). None configured is not an error here: the pass is BLOCKED with an alert."""
+    given = list(args.context or [])
+    if not given:
+        given = [c.strip() for c in environ.get(SWEEP_CONTEXTS_ENV, "").split(",") if c.strip()]
+    for context in given:
+        if _KUBE_CONTEXT.fullmatch(context) is None:
+            raise ValueError("a kube context name is malformed")
+    if len(set(given)) != len(given):
+        raise ValueError("a kube context is listed twice")
+    return tuple(given)
 
 
 # The pause between passes; the task test swaps it for a recorder.
 SWEEP_SLEEP: Callable[[float], Any] = asyncio.sleep
 
 
-def _byoc_sweep(
-    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
-) -> _SweepRun:
-    every, passes = float(args.every), args.passes
-    if not sweeper.MIN_EVERY_SECONDS <= every <= sweeper.MAX_EVERY_SECONDS:
-        raise ValueError(
-            f"--every must be {sweeper.MIN_EVERY_SECONDS:g}-{sweeper.MAX_EVERY_SECONDS:g} seconds"
-        )
-    if isinstance(passes, bool) or not 1 <= passes <= sweeper.MAX_PASSES:
-        raise ValueError(f"--passes must be 1-{sweeper.MAX_PASSES}")
-    org = _canonical_uuid(args.organization_id)
-    _canonical_uuid(args.project_id)
+def _byoc_sweep(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    try:
+        every, passes, attempts = float(args.every), args.passes, args.max_attempts
+        if not sweeper.MIN_EVERY_SECONDS <= every <= sweeper.MAX_EVERY_SECONDS:
+            raise ValueError(
+                f"--every must be {sweeper.MIN_EVERY_SECONDS:g}-"
+                f"{sweeper.MAX_EVERY_SECONDS:g} seconds"
+            )
+        if isinstance(passes, bool) or not 1 <= passes <= sweeper.MAX_PASSES:
+            raise ValueError(f"--passes must be 1-{sweeper.MAX_PASSES}")
+        # The attempts may only be lowered (FTF-0808's default is the ceiling here).
+        if isinstance(attempts, bool) or not 1 <= attempts <= vt.DEFAULT_MAX_ATTEMPTS:
+            raise ValueError(f"--max-attempts must be 1-{vt.DEFAULT_MAX_ATTEMPTS}")
+        contexts = _sweep_contexts(args, environ)
+    except (ValueError, TypeError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    key = BYOC_IDENTITY_KEY(environ) if contexts else None
+    clusters = tuple(_SweepCluster(context, key) for context in contexts)
 
-    def store_for(live: str) -> vt.ReconciliationStore | None:
-        return RECONCILIATION_STORE(environ, org, live)
+    def leases_for(org: str) -> sweeper.SweepLeases | None:
+        # A store that cannot be built (no or a malformed database URL) is none: alerted.
+        return cast("sweeper.SweepLeases | None", BYOC_JOB_LEASES(environ, _canonical_uuid(org)))
+
+    def store_for(org: str, live: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, _canonical_uuid(org), live)
 
     async def run() -> _SweepRun:
-        done: list[sweeper.SweepResult] = []
-        # Leases seen without their Job on the previous pass (ruling: two consecutive passes).
-        absent: frozenset[str] = frozenset()
+        done: list[sweeper.ClusterSweepResult] = []
+        # Leases seen without their Job on the previous pass, per scope (two consecutive passes).
+        absent: Mapping[str, frozenset[str]] = {}
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
-            result = await sweeper.sweep_once(
-                sweeper.SweepScope(
-                    organization_id=str(org),
-                    project_id=args.project_id,
-                    request_id=f"sweep-{uuid.uuid4()}",
+            result = await sweeper.sweep_clusters(
+                cast("tuple[sweeper.ClusterTarget, ...]", clusters),
+                request_id=f"sweep-{uuid.uuid4()}",
+                leases_for=leases_for,
+                store_for=store_for,
+                adapt=lambda provider: vt.adapt_byoc_provider(
+                    cast(BYOCKubernetesProvider, provider)
                 ),
-                cluster=provider,
-                leases=cast("sweeper.SweepLeases | None", provider.job_lease_store),
-                port=vt.adapt_byoc_provider(provider),
-                reconciliation_store=store_for,
                 alerts=_SweepAlertEvents(_event_to_stderr),
                 termination_alerts=_AlertEvents(_event_to_stderr),
                 sleep=VERIFIED_SLEEP,
                 on_event=_sweep_events(_event_to_stderr),
                 previously_absent=absent,
+                max_attempts=attempts,
             )
-            # A BLOCKED pass saw nothing reliably: the next pass starts the count again.
-            absent = result.absent_leases
+            absent = result.absent
             print(json.dumps(result.to_dict(), sort_keys=True))
             done.append(result)
         return _SweepRun(passes=tuple(done))
 
-    return asyncio.run(run())
+    summary = asyncio.run(run())
+    text = json.dumps(summary.to_dict(), sort_keys=True)
+    print(text)
+    if args.evidence_out:
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    return EXIT_BLOCKED if summary.needs_attention else EXIT_SUPPORTED
 
 
 def _canonical_uuid(value: str) -> uuid.UUID:

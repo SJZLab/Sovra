@@ -40,6 +40,7 @@ import importlib.util
 import io
 import json
 import sys
+import tempfile
 import types
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
@@ -772,7 +773,50 @@ def section_d() -> None:
 # --- E: the live caller -------------------------------------------------------------------------------
 
 
-def run_sweep_cli(k, *extra, store=None, leases="same"):
+class ClusterK8s(t4.FakeK8s):
+    """FTF-0804's scripted kubectl plus what the cluster-level sweep reads: every namespace that
+    carries the organization label and every Job carrying it in any namespace (`-n` honoured)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.extra_namespaces: list[dict] = []
+
+    def __call__(self, args, *, stdin=None, timeout=60.0):
+        args = list(args)
+        if "get" in args:
+            what = args[args.index("get") + 1]
+            if what == "namespaces":
+                self.calls.append((tuple(args), stdin, timeout))
+                if "namespaces" in self.fail:
+                    return self.fail["namespaces"]
+                items = [ns for ns in [self.namespace, *self.extra_namespaces] if ns]
+                return t4.R(0, json.dumps({"items": items}), "")
+            if what == "jobs" and "--all-namespaces" in args:
+                self.calls.append((tuple(args), stdin, timeout))
+                if "all-jobs" in self.fail:
+                    return self.fail["all-jobs"]
+                key = bk.ORGANIZATION_LABEL
+                items = [j for j in self.jobs.values() if key in j["metadata"].get("labels", {})]
+                return t4.R(0, json.dumps({"items": items}), "")
+            if what == "jobs" and "-n" in args:
+                namespace = args[args.index("-n") + 1]
+                answer = super().__call__(args, stdin=stdin, timeout=timeout)
+                if answer.returncode != 0:
+                    return answer
+                listed = json.loads(answer.stdout)
+                listed["items"] = [
+                    j for j in listed["items"] if j["metadata"].get("namespace", t4.NS) == namespace
+                ]
+                return t4.R(0, json.dumps(listed), "")
+        return super().__call__(args, stdin=stdin, timeout=timeout)
+
+
+def cluster_world() -> World:
+    k = ClusterK8s()
+    return World(k, with_list_active(t4.leases_of(k)), MemStore(), Alerts(), Alerts(), [])
+
+
+def run_sweep_cli(k, *extra, store=None, leases="same", env=None, contexts=("kind-x",)):
     worker.KUBECTL_FACTORY = lambda context: k
     worker.BYOC_CONTROLS = t4.Controls()
     worker.BYOC_JOB_LEASES = (
@@ -795,39 +839,54 @@ def run_sweep_cli(k, *extra, store=None, leases="same"):
     worker.SWEEP_SLEEP = record
     worker.VERIFIED_SLEEP = _no_sleep
     out, err = io.StringIO(), io.StringIO()
-    argv = ["byoc-kubernetes", "sweep", *t4.scope(), *extra]
+    flags = [a for c in contexts for a in ("--context", c)]
+    argv = ["byoc-kubernetes", "sweep", *flags, *extra]
     with redirect_stdout(out), redirect_stderr(err):
-        rc = worker.main(argv, env={})
+        rc = worker.main(argv, env=env or {})
     lines = [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")]
     events = [json.loads(line) for line in err.getvalue().splitlines() if line.startswith("{")]
     return rc, lines, events, sleeps, stores, store
 
 
+def scope_counts(line: dict, index: int = 0) -> dict:
+    scopes = line.get("scopes") or []
+    return scopes[index]["counts"] if len(scopes) > index else {}
+
+
+CLI_SAVED = (
+    "KUBECTL_FACTORY",
+    "BYOC_CONTROLS",
+    "BYOC_JOB_LEASES",
+    "BYOC_IDENTITY_KEY",
+    "RECONCILIATION_STORE",
+    "SWEEP_SLEEP",
+    "VERIFIED_SLEEP",
+)
+
+
 def section_e() -> None:
-    saved = {
-        n: getattr(worker, n)
-        for n in (
-            "KUBECTL_FACTORY",
-            "BYOC_CONTROLS",
-            "BYOC_JOB_LEASES",
-            "BYOC_IDENTITY_KEY",
-            "RECONCILIATION_STORE",
-            "SWEEP_SLEEP",
-            "VERIFIED_SLEEP",
-        )
-    }
+    saved = {n: getattr(worker, n) for n in CLI_SAVED}
     try:
-        w = world()
+        w = cluster_world()
         mine = job(w)
-        rc, lines, events, sleeps, stores, store = run_sweep_cli(w.k)
+        rc, lines, *_ = run_sweep_cli(w.k)
         check(
             "E1",
-            f"one pass, an active lease: exit 0, one pass line and a summary ({rc})",
+            f"one pass over the configured cluster, its bound namespace swept: an active lease is "
+            f"in_use, exit 0, one pass line and a summary ({rc})",
             rc == 0
             and len(lines) == 2
-            and lines[0]["counts"]["in_use"] == 1
+            and lines[0]["status"] == "SWEPT"
+            and [
+                (x["organization_id"], x["project_id"], x["scope_digest"])
+                for x in lines[0]["scopes"]
+            ]
+            == [(t4.ORG, t4.PROJ, LIVE)]
+            and scope_counts(lines[0])["in_use"] == 1
             and lines[1]["status"] == "SWEEP_RUN"
-            and lines[1]["passes"] == 1,
+            and lines[1]["passes"] == 1
+            and lines[1]["passes_needing_attention"] == 0
+            and lines[1]["last"] == lines[0],
         )
         release(w, mine)
         rc, lines, events, sleeps, stores, store = run_sweep_cli(
@@ -838,108 +897,392 @@ def section_e() -> None:
             "three passes 60 s apart: the orphan cleared on the first, nothing on the next two",
             rc == 0
             and sleeps == [60.0, 60.0]
-            and [line["counts"]["orphan_cleared"] for line in lines[:3]] == [1, 0, 0]
+            and [scope_counts(line)["orphan_cleared"] for line in lines[:3]] == [1, 0, 0]
             and mine.job_name not in w.k.jobs,
         )
         check(
             "E3",
-            "the reconciliation store is bound to this organization and the LIVE scope digest",
-            stores and all(s == (uuid.UUID(t4.ORG), LIVE) for s in stores),
+            "the reconciliation store is bound to the scope's organization and LIVE scope digest",
+            stores and all(x == (uuid.UUID(t4.ORG), LIVE) for x in stores),
         )
-        w = world()
+        w = cluster_world()
         mine = job(w)
         gone(w, mine)
         rc, lines, *_ = run_sweep_cli(w.k, "--passes", "2", "--every", "10")
         check(
             "E3b",
-            "the loop carries each pass's absent leases to the next: an hour-old lease with no Job "
-            "is reported on pass 1 and released on pass 2",
+            "the loop carries each scope's absent leases to the next pass: an hour-old lease with "
+            "no Job is reported on pass 1 and released on pass 2",
             rc == 0
-            and lines[0]["counts"]["lease_without_resource"] == 1
-            and lines[1]["counts"]["stale_lease_cleared"] == 1
+            and scope_counts(lines[0])["lease_without_resource"] == 1
+            and scope_counts(lines[1])["stale_lease_cleared"] == 1
             and w.leases.rows[mine.lease_record_id].state == "released",
         )
-        check(
-            "E4",
-            "the default cadence is Section 70.3's 60 s",
-            sw.DEFAULT_EVERY_SECONDS == 60.0,
-        )
-        w = world()
+        check("E4", "the default cadence is Section 70.3's 60 s", sw.DEFAULT_EVERY_SECONDS == 60.0)
+        for marker, why in (
+            ("error: You must be logged in to the server (Unauthorized)", "a rejected credential"),
+            ("Error from server (Forbidden): namespaces is forbidden", "RBAC revoked"),
+        ):
+            w = cluster_world()
+            job(w)
+            w.k.fail["namespaces"] = t4.R(1, "", marker)
+            rc, lines, events, *_ = run_sweep_cli(w.k)
+            alerts = [e for e in events if e.get("event") == "sweeper_alert"]
+            check(
+                "E5",
+                f"{why} at discovery: exit 3, the cluster BLOCKED, one credentials_lost "
+                "sweeper_alert with no organization named",
+                rc == 3
+                and lines[0]["status"] == "BLOCKED"
+                and lines[0]["blocked_clusters"] == 1
+                and not lines[0]["scopes"]
+                and [a["code"] for a in alerts] == ["credentials_lost"]
+                and "organization_id" not in alerts[0],
+            )
+        w = cluster_world()
         job(w)
-        w.k.fail["jobs"] = t4.R(1, "", "error: You must be logged in to the server (Unauthorized)")
-        rc, lines, events, *_ = run_sweep_cli(w.k)
-        alerts = [e for e in events if e.get("event") == "sweeper_alert"]
-        check(
-            "E5",
-            "lost credentials at the CLI: exit 3, BLOCKED credentials_lost, one sweeper_alert on stderr",
-            rc == 3
-            and lines[0]["status"] == "BLOCKED"
-            and lines[0]["code"] == "credentials_lost"
-            and len(alerts) == 1
-            and alerts[0]["code"] == "credentials_lost"
-            and alerts[0]["organization_id"] == t4.ORG,
-        )
-        rc, lines, events, *_ = run_sweep_cli(t4.FakeK8s(), leases=lambda environ, org: None)
+        rc, lines, events, *_ = run_sweep_cli(w.k, leases=lambda environ, org: None)
         check(
             "E6",
-            "no database at the CLI: exit 3, lease_store_unavailable alert",
+            "no database: the scope's pass is BLOCKED lease_store_unavailable with its alert, exit 3",
             rc == 3
-            and lines[0]["code"] == "lease_store_unavailable"
+            and lines[0]["scopes"][0]["status"] == "BLOCKED"
+            and lines[0]["scopes"][0]["code"] == "lease_store_unavailable"
             and any(e.get("code") == "lease_store_unavailable" for e in events),
         )
-        w = world()
+        w = cluster_world()
         mine = job(w)
         release(w, mine)
         w.k.delete_keeps = True
-        rc, lines, events, *_ = run_sweep_cli(w.k)
+        rc, lines, events, *_ = run_sweep_cli(w.k, "--max-attempts", "1")
         check(
             "E7",
-            "an orphan that will not die at the CLI: exit 3 and FTF-0808's reconciliation_alert",
+            "an orphan that will not die, one attempt: exit 3 and FTF-0808's reconciliation_alert",
             rc == 3
-            and lines[0]["counts"]["orphan_unresolved"] == 1
+            and scope_counts(lines[0])["orphan_unresolved"] == 1
+            and lines[0]["scopes"][0]["terminations"][0]["attempts"] == 1
             and any(e.get("event") == "reconciliation_alert" for e in events),
         )
         check(
             "E8",
-            "progress events are content-free log events",
+            "progress events are content-free log events; a finding's lease id is its job id",
             all(
                 set(e) <= {"event", "level", "message_code", "request_id", "job_id"}
                 for e in events
                 if e.get("event") == "log"
             )
-            and any(e.get("message_code") == "sweeper_sweep_finding" for e in events),
+            and any(
+                e.get("message_code") == "sweeper_sweep_finding"
+                and e.get("job_id") == mine.lease_id
+                for e in events
+            ),
         )
         for argv, why in (
-            (("--every", "5"), "a cadence under 10 s"),
-            (("--every", "4000"), "a cadence over an hour"),
+            (("--every", "9.9"), "a cadence under 10 s"),
+            (("--every", "3600.1"), "a cadence over an hour"),
             (("--passes", "0"), "zero passes"),
-            (("--passes", str(sw.MAX_PASSES + 1)), "too many passes"),
+            (("--max-attempts", "0"), "zero attempts"),
+            (("--max-attempts", str(vt.DEFAULT_MAX_ATTEMPTS + 1)), "raising the attempts"),
         ):
-            rc, lines, *_ = run_sweep_cli(t4.FakeK8s(), *argv)
+            rc, lines, *_ = run_sweep_cli(ClusterK8s(), *argv)
             check("E9", f"{why} is a usage error (exit 2)", rc == 2 and not lines)
-        bad_scope = t4.scope()
-        bad_scope[bad_scope.index("--organization-id") + 1] = t4.ORG[:-1] + "A"
-        worker.KUBECTL_FACTORY = lambda context: t4.FakeK8s()
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = worker.main(["byoc-kubernetes", "sweep", *bad_scope], env={})
-        check("E10", "a non-canonical organization id is a usage error", rc == 2)
+        saved_max = sw.MAX_PASSES
+        sw.MAX_PASSES = 2
+        try:
+            rc_ok, *_ = run_sweep_cli(ClusterK8s(), "--passes", "2", "--every", "10")
+            rc_bad, *_ = run_sweep_cli(ClusterK8s(), "--passes", "3", "--every", "10")
+        finally:
+            sw.MAX_PASSES = saved_max
+        rc_lo, *_ = run_sweep_cli(ClusterK8s(), "--every", "10")
+        rc_hi, *_ = run_sweep_cli(ClusterK8s(), "--every", "3600")
+        check(
+            "E9b",
+            "the bounds are inclusive: 10 s, 3600 s and exactly MAX_PASSES run",
+            (rc_ok, rc_bad, rc_lo, rc_hi) == (0, 2, 0, 0),
+        )
+        rc, lines, events, *_ = run_sweep_cli(ClusterK8s(), contexts=())
+        check(
+            "E10",
+            "no cluster configured (no --context, no SOVRA_SWEEP_CONTEXTS): exit 3, BLOCKED with "
+            "one cluster_contexts_not_configured alert",
+            rc == 3
+            and lines[0]["status"] == "BLOCKED"
+            and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
+            == ["cluster_contexts_not_configured"],
+        )
+        w = cluster_world()
+        job(w)
+        rc, lines, *_ = run_sweep_cli(
+            w.k, contexts=(), env={worker.SWEEP_CONTEXTS_ENV: " kind-x , "}
+        )
+        check(
+            "E10b",
+            "SOVRA_SWEEP_CONTEXTS configures the clusters when no --context is given",
+            rc == 0 and scope_counts(lines[0])["in_use"] == 1,
+        )
+        for contexts, why in (
+            (("bad context",), "a malformed context"),
+            (("a", "a"), "a context twice"),
+        ):
+            rc, lines, *_ = run_sweep_cli(ClusterK8s(), contexts=contexts)
+            check("E10c", f"{why} is a usage error", rc == 2 and not lines)
 
         def unbuildable(environ, org):
             raise RuntimeError("Could not parse SQLAlchemy URL")
 
-        rc, lines, events, *_ = run_sweep_cli(t4.FakeK8s(), leases=unbuildable)
+        w = cluster_world()
+        job(w)
+        rc, lines, events, *_ = run_sweep_cli(w.k, leases=unbuildable)
         check(
             "E11",
             "a lease store that cannot be built (malformed database URL): exit 3 with the "
             "lease_store_unavailable alert, never a bare traceback",
             rc == 3
-            and lines[0]["code"] == "lease_store_unavailable"
+            and lines[0]["scopes"][0]["code"] == "lease_store_unavailable"
             and any(e.get("code") == "lease_store_unavailable" for e in events),
+        )
+        out = Path(tempfile.mkdtemp()) / "evidence.json"
+        w = cluster_world()
+        job(w)
+        rc, lines, *_ = run_sweep_cli(w.k, "--evidence-out", str(out))
+        check(
+            "E12",
+            "--evidence-out holds exactly the summary line",
+            rc == 0 and json.loads(out.read_text()) == lines[-1],
         )
     finally:
         for name, value in saved.items():
             setattr(worker, name, value)
+
+
+# --- I: cluster-level discovery (Control-plane ruling, option C) ---------------------------------
+
+
+class Target:
+    def __init__(self, k, key=t4.IDENTITY_KEY) -> None:
+        self.k, self.key = k, key
+
+    def discover(self):
+        return bk.discover_sweep_scopes(self.k)
+
+    def provider_for(self, binding, leases):
+        return bk.BYOCKubernetesProvider(
+            kubectl=self.k,
+            organization_id=binding.organization_id,
+            project_id=binding.project_id,
+            namespace=binding.namespace,
+            controls=t4.Controls(),
+            job_leases=leases,
+            identity_key=self.key,
+        )
+
+
+def clusters(w: World, *targets, leases_for=None, store_for=None, absent=None, alerts=None):
+    return asyncio.run(
+        sw.sweep_clusters(
+            tuple(targets) or (Target(w.k),),
+            request_id="sweep-req-c",
+            leases_for=leases_for or (lambda org: w.leases),
+            store_for=store_for or (lambda org, live: w.store),
+            adapt=vt.adapt_byoc_provider,
+            alerts=alerts or w.alerts,
+            termination_alerts=w.termination_alerts,
+            sleep=_no_sleep,
+            previously_absent=absent,
+            now=lambda: NOW,
+        )
+    )
+
+
+def namespace(name, org=None, project=None) -> dict:
+    labels = {}
+    if org is not None:
+        labels[bk.ORGANIZATION_LABEL] = org
+    if project is not None:
+        labels[bk.PROJECT_LABEL] = project
+    return {"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels}}
+
+
+def section_i() -> None:
+    w = cluster_world()
+    found = bk.discover_sweep_scopes(w.k)
+    check(
+        "I1",
+        "discovery: the bound namespace is one scope (org, project, namespace) with the live "
+        "kube-system UID and the provider's own scope digest",
+        isinstance(found, bk.SweepDiscovery)
+        and found.bindings == (bk.SweepBinding(t4.ORG, t4.PROJ, t4.NS),)
+        and found.kube_system_uid == "ks-uid"
+        and found.scope_digest(found.bindings[0]) == LIVE
+        and (found.invalid_namespaces, found.unbound_job_namespaces, found.conflicting_jobs)
+        == (0, 0, 0),
+    )
+    w.k.extra_namespaces = [
+        namespace("no-project", org=t4.ORG),
+        namespace("upper", org=t4.ORG.upper().replace("1", "A"), project=t4.PROJ),
+        namespace("bad-project", org=t4.ORG, project="not-a-uuid"),
+    ]
+    mine = job(w)
+    stray = json.loads(json.dumps(job_named(w, mine)))
+    stray["metadata"].update(name="sovra-job-stray", namespace="no-project")
+    w.k.jobs["sovra-job-stray"] = stray
+    elsewhere = json.loads(json.dumps(job_named(w, mine)))
+    elsewhere["metadata"].update(name="sovra-job-elsewhere", namespace="unlabelled")
+    w.k.jobs["sovra-job-elsewhere"] = elsewhere
+    clash = json.loads(json.dumps(job_named(w, mine)))
+    clash["metadata"]["name"] = "sovra-job-clash"
+    clash["metadata"]["labels"][bk.PROJECT_LABEL] = t4.OTHER_PROJ
+    w.k.jobs["sovra-job-clash"] = clash
+    release(w, mine)
+    result = clusters(w)
+    codes = sorted(result.alerts)
+    check(
+        "I2",
+        f"invalid bindings, Factory Jobs in unbound namespaces and a Job whose labels conflict with "
+        f"its namespace are alerted and never touched ({codes})",
+        codes
+        == sorted(
+            ["namespace_binding_invalid"] * 3
+            + ["unbound_factory_jobs"] * 2
+            + ["namespace_binding_conflict"]
+        )
+        and all(
+            n in w.k.jobs for n in ("sovra-job-stray", "sovra-job-elsewhere", "sovra-job-clash")
+        )
+        and [s.result.counts()["orphan_cleared"] for s in result.scopes] == [1]
+        and len(result.scopes) == 1,
+    )
+    # Ruling 3's proof: a namespace labelled with a FOREIGN organization holding this
+    # organization's signed Job (relabelled to the foreign org): its pass finds it unowned.
+    w = cluster_world()
+    mine = job(w)
+    release(w, mine)
+    w.k.extra_namespaces = [namespace("foreign-ns", org=t4.OTHER_ORG, project=t4.PROJ)]
+    moved = job_named(w, mine)
+    moved["metadata"]["namespace"] = "foreign-ns"
+    moved["metadata"]["labels"][bk.ORGANIZATION_LABEL] = t4.OTHER_ORG
+    other_leases = with_list_active(t4.JobLeases())
+    result = clusters(w, leases_for=lambda org: w.leases if org == t4.ORG else other_leases)
+    foreign = [s for s in result.scopes if s.organization_id == t4.OTHER_ORG]
+    check(
+        "I3",
+        "a namespace labelled with a foreign organization containing another organization's signed "
+        "Job: the foreign pass reports it unowned, nothing is deleted",
+        len(foreign) == 1
+        and foreign[0].result.counts()["unowned"] == 1
+        and mine.job_name in w.k.jobs
+        and not deletes(w),
+    )
+    # Each organization's scope uses that organization's own stores.
+    w = cluster_world()
+    w.k.extra_namespaces = [namespace("ns-b", org=t4.OTHER_ORG, project=t4.OTHER_PROJ)]
+    asked, stored = [], []
+    clusters(
+        w,
+        leases_for=lambda org: asked.append(org) or w.leases,
+        store_for=lambda org, live: stored.append((org, live)) or w.store,
+    )
+    check(
+        "I4",
+        "one lease store per organization, each store bound to its organization and scope",
+        sorted(asked) == sorted([t4.ORG, t4.OTHER_ORG])
+        and sorted(stored)
+        == sorted(
+            [
+                (t4.ORG, LIVE),
+                (t4.OTHER_ORG, vt.scope_digest("byoc_kubernetes", "ks-uid", "ns-b")),
+            ]
+        ),
+    )
+    # Ruling 5: an active lease whose scope matches no live scope of any configured cluster.
+    w = cluster_world()
+    mine = job(w)
+    w.leases.rows[mine.lease_record_id] = dataclasses.replace(
+        w.leases.rows[mine.lease_record_id], scope_digest="e" * 64
+    )
+    gone(w, mine)
+    result = clusters(w, absent={LIVE: frozenset({mine.lease_id})})
+    check(
+        "I5",
+        "a lease of an unknown scope: reported and alerted lease_scope_unknown (reconciliation "
+        "required), never released",
+        result.unknown_scope_leases == (mine.lease_id,)
+        and "lease_scope_unknown" in result.alerts
+        and w.leases.rows[mine.lease_record_id].state == "active"
+        and result.needs_attention,
+    )
+    blocked_k = ClusterK8s()
+    blocked_k.fail["namespaces"] = t4.R(1, "", "The connection to the server was refused")
+    result = clusters(w, Target(w.k), Target(blocked_k))
+    check(
+        "I6",
+        "with any configured cluster unreadable, no lease is called unknown-scope (its scopes are "
+        "missing): the cluster is BLOCKED and alerted instead",
+        result.blocked_clusters == 1
+        and not result.unknown_scope_leases
+        and "cluster_unreachable" in result.alerts
+        and len(result.scopes) == 1,
+    )
+    w = cluster_world()
+    result = clusters(w, Target(w.k, key=None))
+    check(
+        "I7",
+        "no identity key: every scope's pass is BLOCKED identity_key_not_configured with its alert",
+        [s.result.code for s in result.scopes] == ["identity_key_not_configured"],
+    )
+    for fail, why in (
+        (("all-jobs", t4.R(0, "[]", "")), "a Job list that is not an object"),
+        (("namespaces", t4.R(0, json.dumps({"items": {}}), "")), "a namespace list without items"),
+        (("kube-system", t4.R(0, json.dumps({"metadata": {"uid": ""}}), "")), "no kube-system uid"),
+    ):
+        k = ClusterK8s()
+        k.fail[fail[0]] = fail[1]
+        got = bk.discover_sweep_scopes(k)
+        check(
+            "I8",
+            f"{why}: discovery BLOCKED cluster_unreachable",
+            getattr(got, "code", None) == "cluster_unreachable",
+        )
+    k = ClusterK8s()
+    k.extra_namespaces = [
+        namespace(f"n{i}", org=t4.ORG, project=t4.PROJ) for i in range(bk.MAX_SWEEP_NAMESPACES)
+    ]
+    over = bk.discover_sweep_scopes(k)
+    k.extra_namespaces.pop()
+    at_cap = bk.discover_sweep_scopes(k)
+    check(
+        "I9",
+        "more namespaces than the cap is BLOCKED; exactly the cap is read",
+        getattr(over, "code", None) == "job_state_unknown"
+        and isinstance(at_cap, bk.SweepDiscovery)
+        and len(at_cap.bindings) == bk.MAX_SWEEP_NAMESPACES,
+    )
+    w = cluster_world()
+    result = clusters(w, alerts=Alerts(fail=True), leases_for=lambda org: None)
+    check(
+        "I10",
+        "the cluster result: status, scopes, counts and an undeliverable alert counted",
+        result.to_dict()["status"] == "SWEPT"
+        and result.to_dict()["scopes"][0]["scope_digest"] == LIVE
+        and result.scopes[0].result.alerts_undelivered == 1
+        and result.needs_attention,
+    )
+    result = asyncio.run(
+        sw.sweep_clusters(
+            (),
+            request_id="r",
+            leases_for=lambda org: None,
+            store_for=lambda org, live: None,
+            adapt=vt.adapt_byoc_provider,
+            alerts=w.alerts,
+            termination_alerts=w.termination_alerts,
+        )
+    )
+    check(
+        "I11",
+        "no cluster: BLOCKED with the cluster_contexts_not_configured alert",
+        result.blocked_clusters == 1 and result.alerts == ("cluster_contexts_not_configured",),
+    )
 
 
 # --- F: fault injection --------------------------------------------------------------------------------
@@ -1501,6 +1844,7 @@ def main() -> None:
         section_f,
         section_g,
         section_h,
+        section_i,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
