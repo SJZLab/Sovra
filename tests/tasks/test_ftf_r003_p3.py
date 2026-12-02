@@ -303,6 +303,28 @@ def judge_suite() -> None:
             "no_adapter_parameter",
         ),
         ("no parameter at all", lambda r: r.__setitem__("parameters", {}), "no_adapter_parameter"),
+        (
+            "lora_A without its lora_B",
+            lambda r: r["parameters"].pop(LORA_B),
+            "adapter_factors_unpaired",
+        ),
+        (
+            "lora_B without its lora_A",
+            lambda r: r["parameters"].pop(LORA_A),
+            "adapter_factors_unpaired",
+        ),
+        (
+            "an extra lora_A",
+            lambda r: r["parameters"].__setitem__(
+                LORA_A.replace("q_proj", "v_proj"), {"requires_grad": True, "grad_norm": 0.0}
+            ),
+            "adapter_factors_unpaired",
+        ),
+        (
+            "no frozen base parameter",
+            lambda r: r["parameters"].pop(BASE),
+            "no_frozen_base_parameter",
+        ),
     ]
     for label, edit, reason in cases:
         expect(label, edited(edit), "preflight_failed", reason)
@@ -322,6 +344,10 @@ def judge_suite() -> None:
     lora_v = LORA_B.replace("q_proj", "v_proj")
     more = copy.deepcopy(good)
     more["parameters"][lora_v] = {"requires_grad": True, "grad_norm": 0.25}
+    more["parameters"][LORA_A.replace("q_proj", "v_proj")] = {
+        "requires_grad": True,
+        "grad_norm": 0.0,
+    }
     check("every adapter tensor is reported", lora_v in sv.check_preflight_report(more, rows)[1])
 
 
@@ -609,6 +635,46 @@ def dataclass_replace(compiled: Any, document: dict[str, Any], path: Path) -> An
     return dataclasses.replace(compiled, config=MappingProxyType(document), config_path=path)
 
 
+# -- one wall-clock budget for every phase after the device probe --------------------------------
+
+
+def budget_suite() -> None:
+    """The content check and the load-back are charged to the job's `wall_clock_seconds`, not
+    only bounded by their own caps: a child that hangs after the trainer stops at the job's
+    deadline, with that phase's own typed code."""
+    source = t2.synthetic_output(scratch("syn") / "output")
+    stub_preflight = f'exec {sys.executable} {t2.PREFLIGHT_STUB} "$3"'
+    stub_checkpoints = f'shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} "$@"'
+    for label, checkpoints, load_back, reason in (
+        ("a hanging content check", "sleep 60", f"cat {load_report()}", "partial_checkpoint"),
+        ("a hanging load-back", stub_checkpoints, "sleep 60", "artifact_load_failed"),
+    ):
+        _c, comp, j = t2.compiled_job()
+        interp = script(
+            f'case "$2" in *preflight_step.py) {stub_preflight};;\n'
+            f"  *checkpoint_check.py) {checkpoints};; esac\n"
+            f'if [ "$2" = "-m" ]; then mkdir -p {j}/output; '
+            f"cp -r {source}/. {j}/output/; exit 0; fi\n"
+            f"{load_back}\nexit 0\n"
+        )
+        started = time.monotonic()
+        exc = expect(
+            f"{label} after the trainer, with a 4-second job budget",
+            functools.partial(t2.supervise, comp, j, interp, 4),
+            reason,
+        )
+        took = time.monotonic() - started
+        check(
+            f"{label}: stopped at the job's deadline ({took:.1f}s), not its own 600-second cap",
+            took < 20,
+        )
+        check(
+            f"{label}: typed as that phase's timeout",
+            getattr(exc, "reason", "").endswith("timed_out"),
+        )
+        check(f"{label}: nothing published", not (j / "publication.json").exists())
+
+
 # -- checkpoint contents -------------------------------------------------------------------------
 
 
@@ -697,6 +763,11 @@ def content_suite() -> None:
         ),
         ("scheduler step missing", lambda f: f.pop("scheduler_last_epoch"), "scheduler"),
         (
+            "scheduler step a float",
+            lambda f: f.__setitem__("scheduler_last_epoch", 4.0),
+            "scheduler",
+        ),
+        (
             "rng state without numpy",
             lambda f: f.__setitem__("rng_keys", ["cpu", "python"]),
             "rng_state",
@@ -710,6 +781,14 @@ def content_suite() -> None:
     ]
     for label, edit, reason in cases:
         expect(label, edited(edit), "partial_checkpoint", prefix + reason)
+    at_one = cstub.facts(1)
+    at_one["scheduler_last_epoch"] = True
+    expect(
+        "scheduler step a bool (True == 1)",
+        functools.partial(sv.check_checkpoint_facts, at_one, 1, code="partial_checkpoint"),
+        "partial_checkpoint",
+        prefix + "scheduler",
+    )
     for label, facts in (("no facts", None), ("facts not an object", [good])):
         expect(
             label,
@@ -886,6 +965,11 @@ class _Gadget:
     """Not a tensor, dict or numpy type: `weights_only` loading must refuse to rebuild it."""
 
 
+class _GadgetDict(dict):
+    """A dict that `weights_only` loading must refuse to rebuild. Rebuilt, it would read exactly
+    like the real file, so only the refusal tells the two loads apart."""
+
+
 def checkpoint_child_suite() -> None:
     import contextlib
     import io
@@ -935,6 +1019,12 @@ def checkpoint_child_suite() -> None:
     def gadget_rng(d: Path) -> None:
         torch.save({"python": _Gadget(), "numpy": 0, "cpu": 0}, d / "rng_state.pth")
 
+    def gadget(name: str) -> Callable[[Path], None]:
+        def edit(d: Path) -> None:
+            torch.save(_GadgetDict(torch.load(d / name, weights_only=True)), d / name)
+
+        return edit
+
     def truncate(name: str) -> Callable[[Path], object]:
         return lambda d: (d / name).write_bytes((d / name).read_bytes()[:5])
 
@@ -958,6 +1048,11 @@ def checkpoint_child_suite() -> None:
         "a pickled object in the RNG file is never rebuilt",
         variant(gadget_rng).get("error") == "rng_state_unreadable",
     )
+    for name, stage in (("optimizer.pt", "optimizer"), ("scheduler.pt", "scheduler")):
+        check(
+            f"a pickled object in {name} is never rebuilt",
+            variant(gadget(name)).get("error") == f"{stage}_unreadable",
+        )
     for name, stage in (
         ("trainer_state.json", "trainer_state"),
         ("adapter_config.json", "adapter"),
@@ -1312,6 +1407,33 @@ def ci_suite() -> None:
             f"a host refusing the namespace: exit {expected} with required={required}",
             code == expected and "BLOCKED_EXTERNAL: network-denied run" in out.getvalue(),
         )
+    # The canary: a namespace that still connects (or fails some other way) fails the run, exit 1,
+    # whether or not the run is required, before any job is built or trained.
+    for canary_exit, label in ((1, "connects"), (2, "fails other than unreachable")):
+        out = io.StringIO()
+        answers = [
+            types.SimpleNamespace(returncode=0),
+            types.SimpleNamespace(returncode=canary_exit),
+        ]
+        with (
+            unittest.mock.patch.object(subprocess, "run", side_effect=answers) as ran,
+            unittest.mock.patch.object(real, "compiled_job", side_effect=AssertionError),
+            contextlib.redirect_stdout(out),
+        ):
+            try:
+                code = real.network_denied_run(required=False)
+            except AssertionError:
+                code = "went on to build and train a job"
+        canary_argv = ran.call_args_list[1].args[0]
+        check(
+            f"a namespace whose canary {label}: exit 1 before any training",
+            code == 1 and "the network namespace is not denied" in out.getvalue(),
+        )
+        check(
+            f"the canary ({label}) runs through the trainer's own unshare wrapper",
+            canary_argv[1:] == ["-I", "-c", real.CANARY]
+            and "exec unshare -rn " in Path(canary_argv[0]).read_text(),
+        )
     for argv, expected in (
         (["--network-denied", "--bogus"], 64),
         (["--require-network-denied"], 64),
@@ -1334,6 +1456,7 @@ def main() -> None:
     preflight_path_suite()
     resume_suite()
     content_suite()
+    budget_suite()
     checkpoint_child_suite()
     preflight_child_suite()
     gpu_suite()

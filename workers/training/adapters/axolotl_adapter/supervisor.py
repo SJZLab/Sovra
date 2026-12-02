@@ -412,8 +412,15 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
     return checkpoints, last_step, losses[-1]
 
 
+def _remaining(deadline: float, cap: float) -> float:
+    """Seconds a bounded phase may take: its own cap, but never past the job's wall-clock deadline
+    (a phase started with nothing left times out at once, with its own typed code)."""
+    return min(cap, deadline - time.monotonic())
+
+
 def _load_back(
     *,
+    deadline: float,
     interpreter: str,
     base_directory: Path,
     output_directory: Path,
@@ -435,7 +442,7 @@ def _load_back(
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=report,
-            seconds=LOAD_CHECK_SECONDS,
+            seconds=_remaining(deadline, LOAD_CHECK_SECONDS),
         )
     except AxolotlRunError:
         raise _fail("artifact_load_failed", "load_check_timed_out") from None
@@ -553,7 +560,8 @@ def check_preflight_report(
     trainer row differs from them), the first collated batch is made of those rows with no
     label on padding, the loss is finite, every LoRA weight trains with a finite gradient (every
     `lora_B` one non-zero; `lora_A` is exactly zero on the first step because `lora_B` starts at
-    zero) and no base parameter trains or gets a gradient. Returns the loss and the adapter
+    zero), A and B factors come in pairs, and there is a frozen base whose parameters neither train
+    nor get a gradient. Returns the loss and the adapter
     gradient norms; anything else is `preflight_failed`."""
     if type(report) is not dict:
         raise _preflight_refused("preflight_report_missing")
@@ -571,6 +579,7 @@ def check_preflight_report(
     if type(parameters) is not dict:
         raise _preflight_refused("preflight_parameters_missing")
     gradients: dict[str, float] = {}
+    frozen = 0
     for name, facts in sorted(parameters.items()):
         if type(facts) is not dict:
             raise _preflight_refused("preflight_parameters_missing")
@@ -579,6 +588,7 @@ def check_preflight_report(
         if ".lora_A." not in name and ".lora_B." not in name:
             if trains or norm is not None:
                 raise _preflight_refused("base_parameter_is_trained")
+            frozen += 1
             continue
         if not trains or type(norm) is not float or not math.isfinite(norm):
             raise _preflight_refused("adapter_parameter_without_finite_gradient")
@@ -587,6 +597,12 @@ def check_preflight_report(
         gradients[name] = norm
     if not gradients:
         raise _preflight_refused("no_adapter_parameter")
+    factors = [".lora_B." in name for name in gradients]
+    if factors.count(True) != factors.count(False):
+        # every module adapts with one A and one B factor (a missing lora_B is never trained)
+        raise _preflight_refused("adapter_factors_unpaired")
+    if frozen == 0:
+        raise _preflight_refused("no_frozen_base_parameter")
     return loss, gradients
 
 
@@ -673,7 +689,8 @@ def check_checkpoint_facts(facts: object, step: int, *, code: str) -> None:
         raise _content_refused(code, "optimizer")
     if optimizer.get("steps") != [float(step)] or optimizer.get("finite") is not True:
         raise _content_refused(code, "optimizer")
-    if facts.get("scheduler_last_epoch") != step:
+    epoch = facts.get("scheduler_last_epoch")
+    if type(epoch) is not int or epoch != step:
         raise _content_refused(code, "scheduler")
     keys = facts.get("rng_keys")
     if type(keys) is not list or not _RNG_KEYS.issubset(keys):
@@ -682,6 +699,7 @@ def check_checkpoint_facts(facts: object, step: int, *, code: str) -> None:
 
 def _check_checkpoints(
     *,
+    deadline: float,
     interpreter: str,
     checkpoints: Sequence[tuple[int, Path]],
     environment: Mapping[str, str],
@@ -699,7 +717,7 @@ def _check_checkpoints(
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=report,
-            seconds=CHECKPOINT_CHECK_SECONDS,
+            seconds=_remaining(deadline, CHECKPOINT_CHECK_SECONDS),
         )
     except AxolotlRunError:
         raise _content_refused(code, "check_timed_out") from None
@@ -897,6 +915,7 @@ def _launch_and_publish(
         resume_path = Path(config["resume_from_checkpoint"])
         resumed_from = int(resume_path.name.split("-")[1])
         _check_checkpoints(
+            deadline=deadline,
             interpreter=interpreter,
             checkpoints=[(resumed_from, resume_path)],
             environment=environment,
@@ -913,7 +932,7 @@ def _launch_and_publish(
         environment=environment,
         run_directory=run_directory,
         job_directory=job_directory,
-        seconds=wall_clock_seconds,
+        seconds=deadline - time.monotonic(),
     )
     try:
         code, seconds = _run_child(
@@ -921,7 +940,7 @@ def _launch_and_publish(
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=run_directory / "axolotl.log",
-            seconds=max(deadline - time.monotonic(), 0.0),
+            seconds=deadline - time.monotonic(),
         )
         if code < 0:
             raise _fail("child_killed", "trainer_was_killed_by_a_signal")
@@ -931,6 +950,7 @@ def _launch_and_publish(
             raise _fail("artifact_missing", "trainer_wrote_no_output")
         checkpoints, step, loss = verify_run_outputs(output_directory)
         _check_checkpoints(
+            deadline=deadline,
             interpreter=interpreter,
             checkpoints=checkpoints,
             environment=environment,
@@ -939,6 +959,7 @@ def _launch_and_publish(
         )
         first_row = compiled.datasets[0].path.read_text("ascii").splitlines()[0]
         delta = _load_back(
+            deadline=deadline,
             interpreter=interpreter,
             base_directory=Path(config["base_model"]),
             output_directory=output_directory,

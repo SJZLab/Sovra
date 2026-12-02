@@ -8,9 +8,12 @@ hidden 16) served through FTF-0706/0707, compiled by FTF-R003-P1 and supervised 
 
   - tensors: the supervisor's preflight child builds the trainer exactly as `axolotl.cli.train`
     does and reports the trainer's own dataset rows and first collated batch; the run is refused
-    unless they are the compiled FTF-0707 rows. Independently, the dataset Axolotl prepared for
-    the preflight is compared with the renderer's tensors, and every label is -100 exactly where
-    the renderer's assistant mask is 0;
+    unless they are the compiled FTF-0707 rows. This test then checks, from that report, that
+    the trainer's rows equal the compiled split file's rows, that those equal the tensors the
+    FTF-0707 renderer builds from the job's conversations, that every label is -100 exactly where
+    the renderer's assistant mask is 0, and that the first batch is drawn from those rows with no
+    label on padding (the prepared dataset is not read separately: the report is the trainer's
+    own view of it);
   - gradients: the preflight's backward pass on the trainer's model gives finite, non-zero
     gradients on every `lora_B` weight (exactly zero on `lora_A`, since `lora_B` starts at zero)
     and none on the frozen base; after training both factors have moved;
@@ -470,10 +473,23 @@ def _republish(job: Path, step: int) -> None:
 # -- the whole run with no network ---------------------------------------------------------------
 
 
+# Exit 0 only when a TCP connection to a public address fails as unreachable (no route at all).
+CANARY = """
+import errno, socket, sys
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=5).close()
+except OSError as exc:
+    sys.exit(0 if exc.errno == errno.ENETUNREACH else 2)
+sys.exit(1)
+"""
+
+
 def network_denied_run(*, required: bool) -> int:
     """`--network-denied`: the same supervised run (preflight, training, content check, load-back)
     with the trainer's children inside a network namespace that has only loopback
-    (`unshare -rn`), compared with the same job run with the network present. A host that refuses
+    (`unshare -rn`), compared with the same job run with the network present. A canary first
+    proves the namespace really has no route: a connection from inside it must fail ENETUNREACH,
+    or the run fails (exit 1) before any training is trusted. A host that refuses
     the namespace is BLOCKED_EXTERNAL: exit 2 on a developer machine, but with
     `--require-network-denied` (CI, its own job) a loud failure, exit 1 -- never a silent skip."""
     probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)  # noqa: S607
@@ -486,6 +502,20 @@ def network_denied_run(*, required: bool) -> int:
             print(f"FAIL [{CID}] --require-network-denied: the network-denied run did not run")
             return 1
         return 2
+    # Canary: inside the same namespace, through the same wrapper the trainer's children use, a
+    # connection to a public address must fail as unreachable before any training is trusted.
+    canary = subprocess.run(  # noqa: S603  # argument array, no shell
+        [str(pinned_interpreter("unshare -rn")), "-I", "-c", CANARY],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if canary.returncode != 0:
+        print(
+            f"FAIL [{CID}] the network namespace is not denied: a connection from inside it "
+            f"did not fail as unreachable (canary exit {canary.returncode})"
+        )
+        return 1
     _case, prepared, compiled = compiled_job()
     networked = supervise(compiled, prepared.job_directory, interpreter=str(pinned_interpreter()))
     _case, prepared, compiled = compiled_job()
