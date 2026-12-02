@@ -77,6 +77,9 @@ from workers.training.byoc_kubernetes_provider import (
 )
 
 PROVIDER: Final = "byoc_kubernetes"
+# The production pod entry. A test-side entry is only ever passed in by a test (no default).
+POD_ENTRY: Final = ("python", "-m", "workers.deploy", "serving", "pod")
+_OUTCOME: Final = re.compile(r'"outcome": "([a-z][a-z0-9_]{0,63})"')
 _KEY: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _DIGEST_IMAGE: Final = re.compile(r"[a-z0-9./_:-]{1,255}@sha256:[0-9a-f]{64}")
 # what each Job reading means for a live record
@@ -371,6 +374,7 @@ class ByocServingController:
         store: ServingStore,
         provider: ServingKubernetesProvider,
         namespace: str,
+        pod_entry: tuple[str, ...],
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         emit: Callable[[dict[str, object]], None] = lambda _event: None,
@@ -380,6 +384,7 @@ class ByocServingController:
         self._store = store
         self._provider = provider
         self._namespace = namespace
+        self._pod_entry = pod_entry
         self._clock = clock
         self._sleep = sleep
         self._emit = emit
@@ -442,7 +447,7 @@ class ByocServingController:
         job = KubernetesJobRequest(
             holder_ref=f"serving:{project_id}:{deployment_key}",
             image=self._settings.image,
-            command=("python", "-m", "workers.deploy", "serving", "pod", *plan_arguments(plan)),
+            command=(*self._pod_entry, *plan_arguments(plan)),
             cpu_millicores=self._settings.cpu_millicores,
             memory_mib=self._settings.memory_mib,
             ephemeral_storage_mib=self._settings.ephemeral_storage_mib,
@@ -537,7 +542,7 @@ class ByocServingController:
             code = (
                 "serving_duration_elapsed"
                 if self._provider.deadline_elapsed(row.provider_ref)
-                else "engine_exited"
+                else self._pod_code(row.provider_ref)
             )
             ended = self._end(row, code)
             closed = ended.deployment or row
@@ -550,6 +555,18 @@ class ByocServingController:
             )
             self._emit({"event": target, "deployment": {"id": row.id, "state": row.state}})
         return _status(row, target, f"job_{job.state}_ready_{job.ready}")
+
+    def _pod_code(self, lease_id: str) -> str:
+        """The typed code the serving pod printed in its last answer (e.g. a refused engine
+        identity or a plan the mounted files do not reproduce); `engine_exited` otherwise. Read
+        by pattern: the provider's log redaction may have rewritten other fields of the line."""
+        logs = self._provider.get_logs_now(lease_id)
+        text = getattr(logs, "text", "")
+        lines = (
+            [line for line in text.splitlines() if line.strip()] if isinstance(text, str) else []
+        )
+        found = _OUTCOME.search(lines[-1]) if lines else None
+        return found.group(1) if found else "engine_exited"
 
     def stop(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError

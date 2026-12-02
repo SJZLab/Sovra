@@ -715,7 +715,14 @@ def pod_suite(fx: Any) -> None:
         f"pod: files that do not reproduce the recorded plan -> REFUSED serving_config_mismatch, nothing launched ({rc} {out})",
         rc == sp.EXIT_REFUSED
         and out
-        == [{"status": "REFUSED", "code": "serving_config_mismatch", "deployment_id": DEPLOYMENT}],
+        == [
+            {
+                "status": "REFUSED",
+                "code": "serving_config_mismatch",
+                "outcome": "serving_config_mismatch",
+                "deployment_id": DEPLOYMENT,
+            }
+        ],
     )
     pod = Pod(fx)
     request = pod.request()

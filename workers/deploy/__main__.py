@@ -169,6 +169,7 @@ def _byoc(
     (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
     durable job lease store are FTF-0804's own (workers.training's swappable factories)."""
     from workers.deploy.byoc_serving import (
+        POD_ENTRY,
         ByocServingController,
         ByocServingSettings,
         ServingKubernetesProvider,
@@ -216,6 +217,7 @@ def _byoc(
         store=store,
         provider=provider,
         namespace=namespace,
+        pod_entry=POD_ENTRY,
         emit=_print,
     )
     result: ServingOutcome | ServingStatus

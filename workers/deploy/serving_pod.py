@@ -227,7 +227,10 @@ def run_pod(
     def end(status: str, code: str | None, exit_code: int) -> int:
         document: dict[str, object] = {"status": status, "deployment_id": plan.deployment_id}
         if code is not None:
+            # `outcome` repeats the code under a name the provider's log redaction leaves intact,
+            # so the controller can record why the pod ended (byoc_serving._pod_code)
             document["code"] = code
+            document["outcome"] = code
         emit(document)
         log("info" if code is None else "error", code or status.lower())
         return exit_code

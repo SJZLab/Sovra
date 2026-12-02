@@ -192,6 +192,7 @@ class World:
             store=self.store,
             provider=self.provider,
             namespace=NS,
+            pod_entry=bs.POD_ENTRY,
             clock=lambda: self.now[0],
             sleep=sleep,
             emit=self.events.append,
@@ -450,6 +451,51 @@ def lifetimes(factory: Any) -> None:
             not w.k.jobs and not w.k.objects and not w.active_leases(),
         )
 
+    for label, log, code in (
+        (
+            "the pod refused its engine identity",
+            'starting\n{"code": "vllm_engine_not_installed", "outcome": "vllm_engine_not_installed", "status": "BLOCKED"}\n',
+            "vllm_engine_not_installed",
+        ),
+        (
+            "the mounted files do not reproduce the plan",
+            '{"code": "serving_config_mismatch", "outcome": "serving_config_mismatch", "status": "REFUSED"}',
+            "serving_config_mismatch",
+        ),
+        ("a last line that is not JSON", "Traceback: boom", "engine_exited"),
+        ("a code of the wrong shape", '{"outcome": "Not A Code!"}', "engine_exited"),
+        ("no log at all", "", "engine_exited"),
+    ):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"pod-{abs(hash(label)) % 100000}").deployment
+        lease_id = row.provider_ref
+        w.k.pods.append(
+            {
+                "metadata": {
+                    "name": f"pod-{lease_id[:8]}",
+                    "creationTimestamp": "2026-12-01T12:00:05Z",
+                    "labels": {
+                        bk.ORGANIZATION_LABEL: ORG,
+                        bk.PROJECT_LABEL: PROJECT,
+                        bk.LEASE_LABEL: lease_id,
+                    },
+                },
+                "status": {"phase": "Failed"},
+            }
+        )
+        w.k.logs[f"pod-{lease_id[:8]}"] = log
+        w.k.set_job(
+            failed=1,
+            conditions=[{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}],
+        )
+        w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"{label}: the record keeps the pod's own code {code} ({final.failure_code})",
+            final.state == "terminated" and final.failure_code == code,
+        )
+
     w = World(factory)
     w.ready_on_first_poll()
     row = w.start(key="vanishes").deployment
@@ -639,12 +685,20 @@ def cli_suite(factory: Any) -> None:
             (
                 ["serving", "status", *scope, "--deployment-id", str(uuid.uuid4())],
                 cli.EXIT_BLOCKED,
-                {"code": "deployment_not_found", "provider": "byoc_kubernetes", "status": "REFUSED"},
+                {
+                    "code": "deployment_not_found",
+                    "provider": "byoc_kubernetes",
+                    "status": "REFUSED",
+                },
             ),
             (
                 ["serving", "stop", *scope, "--deployment-id", str(uuid.uuid4())],
                 cli.EXIT_BLOCKED,
-                {"code": "deployment_not_found", "provider": "byoc_kubernetes", "status": "REFUSED"},
+                {
+                    "code": "deployment_not_found",
+                    "provider": "byoc_kubernetes",
+                    "status": "REFUSED",
+                },
             ),
             (
                 ["serving", "health", *scope, "--deployment-id", str(uuid.uuid4())],
