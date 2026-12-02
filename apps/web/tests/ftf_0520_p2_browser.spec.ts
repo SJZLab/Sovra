@@ -15,6 +15,7 @@ import type { Route } from "./browser/ftf_0520_p2_entry";
 import {
   axeProblems,
   keyboardProblems,
+  mirrorWalk,
   overflowProblems,
   rtlProblems,
   type Locale,
@@ -37,6 +38,9 @@ import {
   REVIEWS,
   SYNC,
   URLS,
+  EXPORT_DONE,
+  EXPORT_FAILED,
+  exportRow,
   item,
   queue,
   responseRow,
@@ -49,6 +53,8 @@ const PROPS = { apiBaseUrl: API, organizationId: ORG, projectId: PROJECT, datase
 const ROOT = "dataset-review";
 const SECRET = "CARD 4111 1111 1111 1111";
 const ITEM_D_Q = "f7f7f7f7-0000-4000-8000-00000000000f";
+const EXPORT_PENDING = "e8e8e8e8-0000-4000-8000-00000000e008";
+const exportPage = (n: number) => `0000e00${n}-0000-4000-8000-000000000000`;
 
 const LONG_TEXT = `user: ${"x".repeat(600)}\nassistant: ${"y".repeat(300)}`;
 const LONG_RECORD = `record_${"r".repeat(150)}`;
@@ -78,7 +84,10 @@ interface UiState {
   id: string;
   routes: Route[];
   ready: string;
+  /** "testid" clicks it; "testid:value" fills it. */
   steps?: string[];
+  /** A modal dialog is open: the page behind it is inert, so the keyboard walk is skipped. */
+  modal?: boolean;
 }
 const STATES: UiState[] = [
   {
@@ -146,6 +155,65 @@ const STATES: UiState[] = [
     ready: '[data-testid="admin-hidden"]',
   },
   {
+    id: "export: form and a listed export with a long name",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), {
+        items: [
+          exportRow(EXPORT_DONE, "completed", {
+            target_dataset_name: `reviewed_${"n".repeat(180)}`,
+          }),
+          exportRow(EXPORT_FAILED, "failed", { target_purpose: "candidate_development" }),
+          exportRow(EXPORT_PENDING, "pending", { target_purpose: "validation" }),
+        ],
+        next_after: null,
+      }),
+    ],
+    ready: `[data-testid="export-status-${EXPORT_DONE}"]`,
+  },
+  {
+    id: "export: confirm dialog",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+    ],
+    steps: ["export-name:support-reviewed", "export-open"],
+    ready: '[data-testid="export-confirm"]',
+    modal: true,
+  },
+  {
+    id: "export: pending, resumable",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        { detail: "argilla_unavailable", export: exportRow(EXPORT_DONE, "pending") },
+        503,
+      ),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-resume"]',
+  },
+  {
+    id: "export: failed",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        { detail: "no_approved_records", export: exportRow(EXPORT_FAILED, "failed") },
+        409,
+      ),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-failed-next"]',
+  },
+  {
     id: "no records",
     routes: ready([]),
     ready: '[data-testid="items-none"]',
@@ -196,8 +264,75 @@ const STATES: UiState[] = [
       get(MY_ROLE, { role: "organization_admin" }),
       post(SYNC, { members: 3, removed: 1, revoked: 1, revocations_completed: 1 }),
     ],
-    steps: ["admin-sync"],
+    steps: ["admin-sync", "sync-confirm"],
     ready: '[data-testid="admin-synced"]',
+  },
+  {
+    id: "export: done",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        {
+          ...exportRow(EXPORT_DONE, "completed", {
+            target_dataset_name: `reviewed_${"d".repeat(180)}`,
+          }),
+          replayed: false,
+        },
+        201,
+      ),
+    ],
+    steps: [`export-name:reviewed_${"d".repeat(180)}`, "export-open", "export-confirm"],
+    ready: '[data-testid="export-done"]',
+  },
+  {
+    id: "export: refused",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, { detail: "idempotency_key_reused" }, 409),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-refused"]',
+  },
+  {
+    id: "export: unbound reply",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, {}, 201),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-unbound"]',
+  },
+  {
+    id: "export: list partial",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "ml_engineer" }),
+      get(URLS.exports(QUEUE), {
+        items: [exportRow(exportPage(0), "pending")],
+        next_after: exportPage(0),
+      }),
+      ...[0, 1, 2, 3].map((n) =>
+        get(`${URLS.exports(QUEUE)}&after=${exportPage(n)}`, {
+          items: [exportRow(exportPage(n + 1), "pending")],
+          next_after: exportPage(n + 1),
+        }),
+      ),
+    ],
+    ready: '[data-testid="exports-partial"]',
+  },
+  {
+    id: "admin: sync confirm",
+    routes: [...ready(), get(MY_ROLE, { role: "organization_admin" })],
+    steps: ["admin-sync"],
+    ready: '[data-testid="sync-confirm"]',
+    modal: true,
   },
   {
     id: "records error",
@@ -265,9 +400,11 @@ async function openState(state: UiState, locale: Locale, scheme: Scheme): Promis
     },
     { routes: state.routes, props: { ...PROPS, locale } },
   );
-  for (const tid of state.steps ?? []) {
+  for (const step of state.steps ?? []) {
+    const [tid, value] = step.split(/:(.*)/s) as [string, string | undefined];
     await page.getByTestId(tid).waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId(tid).click();
+    if (value !== undefined) await page.getByTestId(tid).fill(value);
+    else await page.getByTestId(tid).click();
   }
   try {
     await page.waitForSelector(state.ready, { state: "visible", timeout: 10_000 });
@@ -289,7 +426,7 @@ describe.concurrent("[F0520P2-BROWSER] real-Chromium §72.5 evidence", () => {
             const problems: string[] = [];
             problems.push(...(await axeProblems(page)));
             problems.push(...(await rtlProblems(page, ROOT, locale)));
-            problems.push(...(await keyboardProblems(page, false)).problems);
+            if (!state.modal) problems.push(...(await keyboardProblems(page, false)).problems);
             problems.push(...(await overflowProblems(page)));
             expect(problems, problems.join("\n")).toEqual([]);
           } finally {
@@ -363,22 +500,12 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
       );
       expect(dirs.length).toBeGreaterThan(2);
       expect(new Set(dirs)).toEqual(new Set(["rtl"]));
-      const stop = () =>
-        page.evaluate(() => {
-          const el = document.activeElement as HTMLElement;
-          return `${el.tagName}|${el.getAttribute("data-testid") ?? ""}|${(el as HTMLInputElement).value ?? ""}`;
-        });
-      const forward: string[] = [];
-      for (let i = 0; i < 6; i++) {
-        await page.keyboard.press("Tab");
-        forward.push(await stop());
-      }
-      const backward: string[] = [];
-      for (let i = 0; i < 5; i++) {
-        await page.keyboard.press("Shift+Tab");
-        backward.push(await stop());
-      }
-      expect(backward).toEqual(forward.slice(0, -1).reverse());
+      // The whole screen, walked between two sentinels (independent of the browser's
+      // end-of-document behaviour); a radio group is one stop.
+      const { forward, backward } = await mirrorWalk(page, '[data-testid="dataset-review"]');
+      expect(forward.at(-1)).toMatch(/^BUTTON\|walk-end\|/);
+      expect(forward.filter((s) => s.startsWith("RADIO|")).length).toBeGreaterThan(0);
+      expect(backward).toEqual([...forward.slice(0, -1).reverse(), "BUTTON|walk-start|walk-start"]);
     } finally {
       await page.close();
     }
@@ -555,11 +682,235 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 90_000);
 
+  test("FX4 after Queue for review, focus is on the queue heading (ready) or the create outcome (refused)", async () => {
+    for (const [label, reply, status, tag] of [
+      ["ready", queue(QUEUE, DATASET), 201, "H2"],
+      ["refused", { detail: "argilla_not_configured" }, 503, "DIV"],
+    ] as const) {
+      const page = await openState(
+        custom(
+          `create ${label}`,
+          [
+            get(URLS.queues, { items: [], next_after: null }),
+            post(REVIEWS, reply, status),
+            get(ITEMS(QUEUE), { items: PLAIN, next_after_position: null }),
+          ],
+          '[data-testid="queue-create"]',
+        ),
+        "en",
+        "light",
+      );
+      try {
+        await page.getByTestId("queue-create").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.activeElement !== document.body, null, {
+          timeout: 10_000,
+        });
+        const at = await focusInfo(page);
+        expect(at.tag, label).toBe(tag);
+        expect(at.id.endsWith(label === "ready" ? "-queue" : "-create-outcome"), label).toBe(true);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("R2 a pending export in the list reads Queued, never Completed (real browser)", async () => {
+    const page = await openState(
+      find("export: form and a listed export with a long name"),
+      "en",
+      "light",
+    );
+    try {
+      const cell = page.getByTestId(`export-status-${EXPORT_PENDING}`);
+      expect(await cell.locator('[data-status="queued"]').count()).toBe(1);
+      expect(await cell.locator('[data-status="completed"]').count()).toBe(0);
+      expect(await cell.innerText()).not.toContain("Completed");
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("P4-F2 while a decision is in flight focus stays on its button and the record announces it", async () => {
+    for (const locale of ["en", "ar"] as Locale[]) {
+      const page = await openState(
+        custom(
+          `in flight ${locale}`,
+          [...ready(PLAIN), { method: "POST", path: RESPONSES(QUEUE), pending: true }],
+          `[data-testid="item-form-${ITEM_C}"]`,
+          [`item-reject-${ITEM_C}`],
+        ),
+        locale,
+        "light",
+      );
+      try {
+        await page.evaluate(() => {
+          const w = window as unknown as { __posts: number; fetch: typeof fetch };
+          const real = w.fetch;
+          w.__posts = 0;
+          w.fetch = ((u: RequestInfo, i?: RequestInit) => {
+            if (i?.method === "POST") w.__posts++;
+            return real(u, i);
+          }) as typeof fetch;
+        });
+        await page.getByTestId(`item-submit-${ITEM_C}`).focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId(`item-busy-${ITEM_C}`).waitFor({ state: "visible" });
+        const at = await page.evaluate(() => {
+          const el = document.activeElement as HTMLElement;
+          return {
+            testid: el.getAttribute("data-testid"),
+            ariaDisabled: el.getAttribute("aria-disabled"),
+            // Not natively disabled: some browsers move focus to <body> from a focused button
+            // that becomes disabled, so this cannot depend on the Chromium build.
+            nativeDisabled: (el as HTMLButtonElement).disabled,
+          };
+        });
+        expect(at, locale).toEqual({
+          testid: `item-submit-${ITEM_C}`,
+          ariaDisabled: "true",
+          nativeDisabled: false,
+        });
+        const busy = page.getByTestId(`item-busy-${ITEM_C}`);
+        expect(await busy.getAttribute("role")).toBe("status");
+        // pressing again (Enter and Space) while in flight sends nothing more
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Space");
+        await page.waitForTimeout(50);
+        expect(
+          await page.evaluate(() => (window as unknown as { __posts: number }).__posts),
+          locale,
+        ).toBe(1);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("P4-F6 Sync reviewers: keyboard-reachable confirm; Escape returns focus to Sync; confirm moves it to the outcome", async () => {
+    for (const locale of ["en", "ar"] as Locale[]) {
+      const page = await openState(
+        custom(
+          `sync ${locale}`,
+          [
+            ...ready(PLAIN),
+            get(MY_ROLE, { role: "organization_admin" }),
+            post(SYNC, { members: 3, removed: 1, revoked: 1, revocations_completed: 1 }),
+          ],
+          '[data-testid="admin-sync"]',
+        ),
+        locale,
+        "light",
+      );
+      try {
+        // A double Enter on Sync never revokes: the dialog opens on Cancel (least destructive).
+        await page.getByTestId("admin-sync").focus();
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "visible" });
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "sync-cancel",
+        );
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "detached" });
+        await page.waitForTimeout(100);
+        expect(await page.getByTestId("admin-synced").count(), locale).toBe(0);
+        await page.getByTestId("admin-sync").focus();
+        await page.keyboard.press("Enter");
+        await page.getByRole("alertdialog").waitFor({ state: "visible" });
+        const inDialog = () =>
+          page.evaluate(() => Boolean(document.activeElement?.closest('[role="alertdialog"]')));
+        expect(await inDialog(), locale).toBe(true);
+        await page.keyboard.press("Escape");
+        await page.getByRole("alertdialog").waitFor({ state: "detached" });
+        await page
+          .waitForFunction(
+            () => document.activeElement?.getAttribute("data-testid") === "admin-sync",
+            null,
+            { timeout: 5_000 },
+          )
+          .catch(async () => {
+            const at = await page.evaluate(
+              () =>
+                `${document.activeElement?.tagName}|${document.activeElement?.getAttribute("data-testid")}|${document.activeElement?.id}`,
+            );
+            throw new Error(`${locale}: focus after Escape is ${at}, not admin-sync`);
+          });
+        await page.keyboard.press("Enter");
+        await page.getByTestId("sync-confirm").waitFor({ state: "visible" });
+        await page.getByTestId("sync-confirm").focus();
+        await page.keyboard.press("Enter");
+        await page.getByTestId("admin-synced").waitFor({ state: "visible" });
+        await page.waitForFunction(() => document.activeElement?.id.endsWith("-admin-outcome"));
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("P4 the export confirm dialog opens on Cancel: a double Enter never starts the export", async () => {
+    const page = await openState(find("export: confirm dialog"), "en", "light");
+    try {
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-cancel",
+      );
+      await page.keyboard.press("Enter");
+      await page.getByTestId("export-confirm").waitFor({ state: "detached" });
+      await page.waitForTimeout(100);
+      expect(await page.getByTestId("export-pending").count()).toBe(0);
+      expect(await page.getByTestId("export-done").count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("P4-E14 focus is on the export outcome after Confirm and after Resume, never <body>", async () => {
+    const outcomeFocused = (page: Page) =>
+      page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-outcome",
+        null,
+        { timeout: 5_000 },
+      );
+    const failed = await openState(find("export: failed"), "en", "light");
+    try {
+      await outcomeFocused(failed);
+    } finally {
+      await failed.close();
+    }
+    const pending = await openState(find("export: pending, resumable"), "en", "light");
+    try {
+      // The Resume request stays in flight: focus must already be on the outcome region,
+      // not on <body> where the unmounted Resume button would leave it.
+      await pending.evaluate(() => {
+        const w = window as unknown as { fetch: typeof fetch };
+        const real = w.fetch;
+        w.fetch = ((u: RequestInfo, i?: RequestInit) =>
+          i?.method === "POST"
+            ? new Promise<Response>(() => undefined)
+            : real(u, i)) as typeof fetch;
+      });
+      await pending.getByTestId("export-resume").focus();
+      await pending.keyboard.press("Enter");
+      await pending.getByTestId("export-pending").waitFor({ state: "visible" });
+      await outcomeFocused(pending);
+    } finally {
+      await pending.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
       "blocked: argilla not configured",
       "decision conflict",
+      "export: form and a listed export with a long name",
+      "export: confirm dialog",
+      "export: pending, resumable",
+      "export: failed",
+      "export: done",
+      "export: refused",
+      "export: unbound reply",
+      "export: list partial",
+      "admin: sync confirm",
     ]) {
       const page = await openState(find(id), "ar", "light");
       try {
@@ -568,10 +919,55 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
             .querySelector(`[data-testid="${root}"]`)!
             .cloneNode(true) as HTMLElement;
           clone.querySelectorAll("bdi, style").forEach((b) => b.remove());
-          return clone.innerText;
+          // A dialog renders in a portal outside the root: read it too.
+          const dialogs = Array.from(
+            document.querySelectorAll('[role="alertdialog"], [role="dialog"]'),
+          )
+            .map((d) => {
+              const c = d.cloneNode(true) as HTMLElement;
+              c.querySelectorAll("bdi, style").forEach((b) => b.remove());
+              return c.textContent ?? "";
+            })
+            .join(" ");
+          return `${clone.innerText} ${dialogs}`;
         }, ROOT);
         const words = (text.match(/[A-Za-z]{3,}/g) ?? []).filter((w) => w !== "Argilla");
         expect(words, id).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("the export confirm dialog is named, takes focus, Escape cancels and focus returns to the opener", async () => {
+    const page = await openState(find("export: confirm dialog"), "en", "light");
+    try {
+      const dialog = page.getByRole("alertdialog", { name: "Export the approved records?" });
+      expect(await dialog.count()).toBe(1);
+      expect(await dialog.innerText()).toContain("support-reviewed");
+      expect(
+        await page.evaluate(() => !!document.activeElement?.closest('[role="alertdialog"]')),
+      ).toBe(true);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-open",
+        undefined,
+        { timeout: 5000 },
+      );
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("after a confirmed export the outcome region takes focus, never <body>", async () => {
+    for (const id of ["export: pending, resumable", "export: failed"]) {
+      const page = await openState(find(id), "en", "light");
+      try {
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "export-outcome",
+          undefined,
+          { timeout: 5000 },
+        );
       } finally {
         await page.close();
       }
