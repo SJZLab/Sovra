@@ -61,15 +61,18 @@ heartbeat and reconciliation records (FTF-0802 / FTF-0808).
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from packages.security.log_redaction import LogRedactionError, redact_text
 
 from workers.training.compute_estimation import (
@@ -89,6 +92,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningTarget,
     admit_provisioning,
     build_job_pod_manifest,
+    validate_cluster_controls,
 )
 
 __all__ = [
@@ -156,6 +160,7 @@ BLOCKED_CODES: tuple[str, ...] = (
     "job_template_mutated",
     "log_redaction_failed",
     "gpu_isolation_violated",
+    "cluster_permission_denied",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
 PROJECT_LABEL = "sovra.io/project-id"
@@ -197,6 +202,11 @@ GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
 # NVIDIA GPU Feature Discovery's per-device memory label, in MiB (total memory; no free memory).
 GPU_MEMORY_LABEL = "nvidia.com/gpu.memory"
 MIB = 1024 * 1024
+# Plausibility ceiling for one device's memory label: no GPU ships with more than 1 TiB of device
+# memory, so a larger value (a forged or corrupt label) is reported as implausible, never used.
+MAX_GPU_MEMORY_MIB = 1024 * 1024
+# Where a device fact came from: GPU Feature Discovery's node label, or why it is unknown.
+FACT_PROVENANCE: tuple[str, ...] = ("node_label", "absent", "unreadable", "implausible")
 MAX_GPUS_PER_JOB = 16
 # Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
 _DECISIVE_CONDITIONS = (
@@ -521,11 +531,13 @@ class KubernetesClusterValidation:
     gpu_pool: Mapping[str, object]
     gpu_toleration_keys: tuple[str, ...]
     observed_at: str
+    admission_controls: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
             "provider": self.provider,
             "status": self.status,
+            "admission_controls": dict(self.admission_controls),
             "organization_id": self.organization_id,
             "project_id": self.project_id,
             "namespace": self.namespace,
@@ -543,6 +555,28 @@ ProvisionResult = KubernetesJobLease | Unsuccessful
 StatusResult = KubernetesJobStatus | Unsuccessful
 LogsResult = KubernetesJobLogs | Unsuccessful
 TerminateResult = KubernetesJobCancelled | Unsuccessful
+
+
+_Op = TypeVar("_Op", bound=Callable[..., object])
+
+
+def _observed(operation: str) -> Callable[[_Op], _Op]:
+    """Times one Section 18 operation and hands its content-free events to the provider's sink."""
+
+    def wrap(method: _Op) -> _Op:
+        @functools.wraps(method)
+        def run(self: BYOCKubernetesProvider, *args: object, **kwargs: object) -> object:
+            started = self._timer()
+            result = method(self, *args, **kwargs)
+            try:
+                self._emit(operation, result, self._timer() - started, args)
+            except Exception:  # noqa: BLE001, S110 -- telemetry never changes an operation's result
+                pass
+            return result
+
+        return cast(_Op, run)
+
+    return wrap
 
 
 def _estimate_blocked(code: str, detail: str, external: bool = False) -> BlockedEstimate:
@@ -624,6 +658,9 @@ class GpuNode:
     schedulable: bool
     blocking_taints: tuple[tuple[str, str, str], ...]
     untolerated_taints: tuple[str, ...]
+    # A Ready pod of an NVIDIA device-plugin DaemonSet runs on this node (P2 L2 advisory 3).
+    device_plugin_ready: bool = False
+    memory_provenance: str = "absent"
 
     @property
     def eligible(self) -> bool:
@@ -635,22 +672,28 @@ class GpuNode:
             "allocatable_gpus": self.allocatable_gpus,
             "product": self.product,
             "memory_mib": self.memory_mib,
+            "memory_provenance": self.memory_provenance,
             "ready": self.ready,
             "schedulable": self.schedulable,
             "blocking_taints": [list(t) for t in self.blocking_taints],
             "untolerated_taints": list(self.untolerated_taints),
             "eligible": self.eligible,
+            "device_plugin_ready": self.device_plugin_ready,
         }
 
 
 @dataclass(frozen=True)
 class DevicePlugin:
-    """One DaemonSet running NVIDIA's device plugin image."""
+    """One DaemonSet running NVIDIA's device plugin image, and the nodes where one of its own pods
+    (owned by this DaemonSet's uid, running that image) is Ready."""
 
     namespace: str
     name: str
     desired: int
     ready: int
+    uid: str = ""
+    selector: tuple[tuple[str, str], ...] = ()
+    ready_nodes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -658,6 +701,7 @@ class DevicePlugin:
             "name": self.name,
             "desired": self.desired,
             "ready": self.ready,
+            "ready_nodes": list(self.ready_nodes),
         }
 
 
@@ -673,22 +717,31 @@ class GpuPool:
         return max([n.allocatable_gpus for n in self.nodes if n.eligible], default=0)
 
     def fitting(self, gpu_count: int) -> tuple[GpuNode, ...]:
-        """The eligible nodes large enough to take a job of `gpu_count` GPUs."""
-        return tuple(n for n in self.nodes if n.eligible and n.allocatable_gpus >= gpu_count)
+        """The eligible nodes large enough to take a job of `gpu_count` GPUs whose own device
+        plugin pod is Ready (a DaemonSet that is ready elsewhere does not count)."""
+        return tuple(
+            n
+            for n in self.nodes
+            if n.eligible and n.device_plugin_ready and n.allocatable_gpus >= gpu_count
+        )
 
     @property
     def plugin_ready(self) -> bool:
-        return any(d.ready > 0 for d in self.device_plugins)
+        return any(n.eligible and n.device_plugin_ready for n in self.nodes)
 
     def blocker(self, gpu_count: int) -> str | None:
         """Why `gpu_count` GPUs cannot be scheduled here, or None when they can."""
         missing = []
         if not self.plugin_ready:
-            missing.append("no ready NVIDIA device plugin DaemonSet")
+            missing.append("no ready NVIDIA device plugin pod on an eligible GPU node")
         if self.max_eligible_gpus < gpu_count:
             missing.append(
                 f"no eligible node advertises {gpu_count} {GPU_RESOURCE}"
                 f" (largest eligible: {self.max_eligible_gpus})"
+            )
+        elif self.plugin_ready and not self.fitting(gpu_count):
+            missing.append(
+                f"no eligible node with {gpu_count} {GPU_RESOURCE} runs a ready device plugin pod"
             )
         if not missing:
             return None
@@ -766,11 +819,13 @@ def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
         return None
     labels = _object(metadata, "labels")
     product = labels.get(GPU_PRODUCT_LABEL)
+    memory_mib, memory_provenance = _memory_mib(labels.get(GPU_MEMORY_LABEL))
     return GpuNode(
         name=name,
         allocatable_gpus=gpus,
         product=product if isinstance(product, str) and product else None,
-        memory_mib=_memory_mib(labels.get(GPU_MEMORY_LABEL)),
+        memory_mib=memory_mib,
+        memory_provenance=memory_provenance,
         ready=ready,
         schedulable=spec.get("unschedulable") is not True,
         blocking_taints=tuple(sorted(taints)),
@@ -778,12 +833,18 @@ def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
     )
 
 
-def _memory_mib(label: object) -> int | None:
-    """GPU Feature Discovery's memory label as a positive number of MiB; anything else (absent,
-    empty, signed, non-ASCII digits) is not a readable fact and stays unknown."""
+def _memory_mib(label: object) -> tuple[int | None, str]:
+    """GPU Feature Discovery's memory label as MiB, with its provenance. Absent, unreadable (empty,
+    signed, non-ASCII digits) and implausible (zero, or above MAX_GPU_MEMORY_MIB) values stay
+    unknown: they are reported, never used."""
+    if label is None:
+        return None, "absent"
     if not isinstance(label, str) or re.fullmatch(r"[0-9]+", label) is None:
-        return None
-    return int(label) or None
+        return None, "unreadable"
+    mib = int(label)
+    if not 0 < mib <= MAX_GPU_MEMORY_MIB:
+        return None, "implausible"
+    return mib, "node_label"
 
 
 def _device_plugin(daemonset: object) -> DevicePlugin | None:
@@ -796,23 +857,62 @@ def _device_plugin(daemonset: object) -> DevicePlugin | None:
     if not any(_DEVICE_PLUGIN_IMAGE.search(str(i).split("@")[0]) for i in images):
         return None
     status = _object(daemonset, "status")
+    selector = _object(_object(_object(daemonset, "spec"), "selector"), "matchLabels")
+    if not all(isinstance(v, str) for v in selector.values()):
+        raise _Malformed("a selector label is not a string")
+    uid = metadata.get("uid")
     return DevicePlugin(
         namespace=str(metadata.get("namespace", "")),
         name=str(metadata.get("name", "")),
         desired=_count(status.get("desiredNumberScheduled"), "desiredNumberScheduled"),
         ready=_count(status.get("numberReady"), "numberReady"),
+        uid=uid if isinstance(uid, str) else "",
+        selector=tuple(sorted(selector.items())),
     )
 
 
-def _gpu_pool(nodes: object, daemonsets: object, tolerated: tuple[str, ...]) -> GpuPool:
+def _plugin_ready_nodes(plugin: DevicePlugin, pods: object) -> tuple[str, ...]:
+    """The nodes where a pod OWNED by this DaemonSet (its uid, as controller) runs the device
+    plugin image and is Ready. A look-alike pod, or one that is not Ready, does not count."""
+    uid = plugin.uid
+    if not uid:
+        return ()
+    nodes = set()
+    for pod in _items(pods):
+        metadata, spec, status = (_object(pod, k) for k in ("metadata", "spec", "status"))
+        owners = _list_of_objects(metadata, "ownerReferences")
+        owned = any(
+            (o.get("kind"), o.get("uid"), o.get("controller")) == ("DaemonSet", uid, True)
+            for o in owners
+        )
+        images = [c.get("image") for c in _list_of_objects(spec, "containers")]
+        runs_plugin = any(
+            isinstance(i, str) and _DEVICE_PLUGIN_IMAGE.search(i.split("@")[0]) for i in images
+        )
+        ready = any(
+            (c.get("type"), c.get("status")) == ("Ready", "True")
+            for c in _list_of_objects(status, "conditions")
+        )
+        node = spec.get("nodeName")
+        if owned and runs_plugin and ready and isinstance(node, str) and node:
+            nodes.add(node)
+    return tuple(sorted(nodes))
+
+
+def _gpu_pool(
+    nodes: object, plugins: Sequence[DevicePlugin], tolerated: tuple[str, ...]
+) -> GpuPool:
     """Raises _Malformed for any answer whose shape the Kubernetes API would not serve."""
     found = [_gpu_node(n, tolerated) for n in _items(nodes)]
-    plugins = [_device_plugin(d) for d in _items(daemonsets)]
+    covered = {n for p in plugins for n in p.ready_nodes}
     return GpuPool(
-        nodes=tuple(sorted((n for n in found if n), key=lambda n: n.name)),
-        device_plugins=tuple(
-            sorted((d for d in plugins if d), key=lambda d: (d.namespace, d.name))
+        nodes=tuple(
+            sorted(
+                (replace(n, device_plugin_ready=n.name in covered) for n in found if n),
+                key=lambda n: n.name,
+            )
         ),
+        device_plugins=tuple(sorted(plugins, key=lambda d: (d.namespace, d.name))),
     )
 
 
@@ -880,6 +980,10 @@ class _ClusterUnreadable(Exception):
     """A read the provider needed could not be made; the caller turns it into BLOCKED."""
 
 
+class _ClusterForbidden(_ClusterUnreadable):
+    """The API server answered Forbidden: this identity lacks the RBAC verb, the cluster is up."""
+
+
 # --------------------------------------------------------------------------------------------
 # Provider
 # --------------------------------------------------------------------------------------------
@@ -903,6 +1007,9 @@ class BYOCKubernetesProvider:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         admit: Callable[..., object] = admit_provisioning,
         gpu_toleration_keys: tuple[str, ...] = (GPU_RESOURCE,),
+        controls: Callable[..., object] = validate_cluster_controls,
+        events: Callable[[TelemetryEvent], None] = lambda event: None,
+        timer: Callable[[], float] = time.monotonic,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -924,9 +1031,37 @@ class BYOCKubernetesProvider:
         self._admission = admission
         self._clock = clock
         self._admit = admit
+        self._controls = controls
+        self._events = events
+        self._timer = timer
         self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
+
+    def _emit(self, operation: str, result: object, seconds: float, args: tuple) -> None:
+        """One FTF-0903 `span` (timing, ok/error, the typed code) and one `log` (request and job
+        identity, the state or typed code) per operation: content-free by construction, never a
+        detail, a log line, a name from the cluster or a count that was not measured."""
+        sink = self._events
+        request_id = str(uuid.uuid4())
+        code = getattr(result, "code", None)
+        status = getattr(result, "status", None)
+        span: dict[str, object] = {
+            "span_id": request_id,
+            "name": f"{PROVIDER_KIND}_{operation}",
+            "duration_ms": round(max(seconds, 0.0) * 1000, 3),
+            "status": "ok" if code is None else "error",
+        }
+        level = {"REFUSED": "warning", "BLOCKED": "error"}.get(str(status), "info")
+        message = code if code is not None else getattr(result, "state", str(status).lower())
+        log: dict[str, object] = {"request_id": request_id, "level": level, "message_code": message}
+        if code is not None:
+            span["error_code"] = code
+        lease = getattr(result, "lease_id", None) or (args[0] if args else None)
+        if _canonical_uuid(lease) is not None:
+            log["job_id"] = lease
+        sink(emit_event("span", span))
+        sink(emit_event("log", log))
 
     def _now(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
@@ -937,6 +1072,8 @@ class BYOCKubernetesProvider:
         if result.returncode != 0:
             if _api_error(result, "NotFound"):
                 return None
+            if _api_error(result, "Forbidden"):
+                raise _ClusterForbidden(_first_line(result))
             raise _ClusterUnreadable(_first_line(result))
         try:
             parsed = json.loads(result.stdout)
@@ -1049,10 +1186,36 @@ class BYOCKubernetesProvider:
         try:
             nodes = self._get_json(("get", "nodes"))
             daemonsets = self._get_json(("get", "daemonsets", "--all-namespaces"))
+        except _ClusterForbidden as exc:
+            # GPU discovery lists nodes and DaemonSets cluster-wide; a tenant identity without
+            # those list rights is a permission gap to fix in RBAC, not an unreachable cluster.
+            return _blocked(
+                operation,
+                "cluster_permission_denied",
+                f"list nodes and daemonsets (all namespaces) is forbidden: {exc}",
+            )
         except _ClusterUnreadable as exc:
             return _blocked(operation, "cluster_unreachable", str(exc))
         try:
-            return _gpu_pool(nodes, daemonsets, self._tolerated)
+            listed = [_device_plugin(d) for d in _items(daemonsets)]
+            plugins = []
+            for plugin in (p for p in listed if p):
+                pods: dict | None = None
+                if plugin.selector:
+                    selector = ",".join(f"{k}={v}" for k, v in plugin.selector)
+                    pods = self._get_json(("-n", plugin.namespace, "get", "pods", "-l", selector))
+                if pods is None:
+                    pods = {"items": []}
+                plugins.append(replace(plugin, ready_nodes=_plugin_ready_nodes(plugin, pods)))
+            return _gpu_pool(nodes, plugins, self._tolerated)
+        except _ClusterForbidden as exc:
+            return _blocked(
+                operation,
+                "cluster_permission_denied",
+                f"list the device plugin's pods is forbidden: {exc}",
+            )
+        except _ClusterUnreadable as exc:
+            return _blocked(operation, "cluster_unreachable", str(exc))
         except _Malformed as exc:
             return _blocked(operation, "cluster_unreachable", f"malformed node list: {exc}")
 
@@ -1209,6 +1372,7 @@ class BYOCKubernetesProvider:
         """Section 18 `validate`: the cluster, the tenant's namespace and the GPU pool, live."""
         return await asyncio.to_thread(self.validate_now)
 
+    @_observed("validate")
     def validate_now(self) -> ValidateResult:
         version = self._kubectl(("version", "-o", "json"), timeout=KUBECTL_TIMEOUT_SECONDS)
         try:
@@ -1232,6 +1396,9 @@ class BYOCKubernetesProvider:
         pool = self._discover_gpu_pool("validate")
         if not isinstance(pool, GpuPool):
             return pool
+        controls = self._admission_controls()
+        if not isinstance(controls, dict):
+            return controls
         return KubernetesClusterValidation(
             provider="byoc_kubernetes",
             status="AVAILABLE",
@@ -1243,7 +1410,49 @@ class BYOCKubernetesProvider:
             gpu_pool=pool.to_dict(1),
             gpu_toleration_keys=self._tolerated,
             observed_at=self._now(),
+            admission_controls=controls,
         )
+
+    def _admission_controls(self) -> dict[str, object] | Unsuccessful:
+        """FTF-0805's read-only control check (no probe pods) on the pod a CPU job would get, so
+        `validate` never reports AVAILABLE for a namespace that `provision` would refuse at
+        admission: its pod security, quotas, NetworkPolicies, service account, RBAC and the
+        server-side dry run of the job pod."""
+        if self._admission is None:
+            return _blocked(
+                "validate", "admission_not_configured", "no admission policy is configured"
+            )
+        sample = KubernetesJobRequest(
+            holder_ref="sovra-validate",
+            image=self._admission.probe_image,
+            command=("true",),
+            cpu_millicores=100,
+            memory_mib=64,
+            ephemeral_storage_mib=32,
+            gpu_count=0,
+            active_deadline_seconds=60,
+        )
+        name = self._job_name(sample.holder_ref)
+        try:
+            target, pod = self._pod_manifest(self._admission, sample, name, str(uuid.uuid4()), None)
+            checked = self._controls(target, self._kubectl, job_manifest=pod, clock=self._clock)
+            findings, evidence = cast(tuple, checked)
+            listed = [f.to_dict() for f in findings]
+        except Exception as exc:  # noqa: BLE001 -- an unfinished check is BLOCKED, never AVAILABLE
+            detail = f"the admission control check did not complete: {type(exc).__name__}"
+            return _blocked("validate", "admission_blocked", detail)
+        if listed:
+            return _blocked(
+                "validate",
+                "admission_blocked",
+                f"namespace {self._namespace} would not be admitted",
+                findings=tuple(listed),
+                evidence=dict(evidence),
+            )
+        digest = hashlib.sha256(
+            json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        return {"checked": "read_only", "findings": [], "evidence_sha256": digest}
 
     async def estimate(
         self, gpu_count: int, request: EstimateRequest
@@ -1251,6 +1460,7 @@ class BYOCKubernetesProvider:
         """Section 18 `estimate` (FTF-0806's estimator on this cluster's live GPU node pool)."""
         return await asyncio.to_thread(self.estimate_now, gpu_count, request)
 
+    @_observed("estimate")
     def estimate_now(
         self, gpu_count: int, request: EstimateRequest
     ) -> ComputeEstimate | BlockedEstimate:
@@ -1294,6 +1504,8 @@ class BYOCKubernetesProvider:
                 "nodes": [n.name for n in nodes],
                 "product": node.product,
                 "memory_per_device_bytes": memory,
+                "memory_provenance": node.memory_provenance,
+                "product_provenance": "absent" if node.product is None else "node_label",
                 "count": gpu_count,
                 "source": source,
             },
@@ -1311,6 +1523,7 @@ class BYOCKubernetesProvider:
         """Section 18 `provision`: admit the namespace, then submit one Job, or a typed result."""
         return await asyncio.to_thread(self.provision_now, request)
 
+    @_observed("provision")
     def provision_now(self, request: KubernetesJobRequest) -> ProvisionResult:
         if not _request_valid(request):
             return _refused("provision", "invalid_request", "the request is malformed")
@@ -1426,8 +1639,14 @@ class BYOCKubernetesProvider:
         # The live Job, read back: a Job-level mutating webhook may have changed its template.
         try:
             live = self._get_json(("-n", self._namespace, "get", "job", name))
-        except _ClusterUnreadable:
-            live = None
+        except _ClusterUnreadable as exc:
+            # Not a template finding: the created Job could not be verified, so it is removed.
+            cleanup = self._delete_and_verify(name, lease_id)
+            if cleanup is not None:
+                detail = f"the created job could not be read back ({exc}); cleanup: {cleanup}"
+                return _blocked("provision", "termination_unverified", detail)
+            detail = f"the created job could not be read back and was deleted: {exc}"
+            return _blocked("provision", "cluster_unreachable", detail)
         drift = self._template_drift(live or {}, admitted.job_manifest, pod)
         if _dict(_dict(live).get("metadata")).get("uid") != _dict(obj.get("metadata")).get("uid"):
             drift.append("uid")  # not the Job that was just created (deleted and recreated)
@@ -1444,6 +1663,7 @@ class BYOCKubernetesProvider:
         """Section 18 `get_status`: the Job's real state, read from the API server."""
         return await asyncio.to_thread(self.get_status_now, lease_id)
 
+    @_observed("get_status")
     def get_status_now(self, lease_id: str) -> StatusResult:
         job = self._job_for("get_status", lease_id)
         if not isinstance(job, dict):
@@ -1496,6 +1716,7 @@ class BYOCKubernetesProvider:
         """The bounded log of the Job's newest pod."""
         return await asyncio.to_thread(self.get_logs_now, lease_id, limit_bytes)
 
+    @_observed("get_logs")
     def get_logs_now(self, lease_id: str, limit_bytes: int = DEFAULT_LOG_BYTES) -> LogsResult:
         if not _int_in(limit_bytes, 1, MAX_LOG_BYTES):
             detail = f"limit_bytes must be 1..{MAX_LOG_BYTES}"
@@ -1536,8 +1757,10 @@ class BYOCKubernetesProvider:
         fetched = fetched_bytes.decode("utf-8", errors="ignore")
         try:
             redacted = redact_text(fetched).encode("utf-8")
-        except LogRedactionError:
-            return _blocked("get_logs", "log_redaction_failed", "the log could not be redacted")
+        except Exception as exc:  # noqa: BLE001 -- any redactor failure withholds the log
+            kind = "" if isinstance(exc, LogRedactionError) else f" ({type(exc).__name__})"
+            detail = f"the log could not be redacted{kind}"
+            return _blocked("get_logs", "log_redaction_failed", detail)
         text = redacted[:limit_bytes].decode("utf-8", errors="ignore")
         return KubernetesJobLogs(
             provider="byoc_kubernetes",
@@ -1555,6 +1778,7 @@ class BYOCKubernetesProvider:
         """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""
         return await asyncio.to_thread(self.terminate_now, lease_id)
 
+    @_observed("terminate")
     def terminate_now(self, lease_id: str) -> TerminateResult:
         job = self._job_for("terminate", lease_id)
         if not isinstance(job, dict):

@@ -9674,15 +9674,21 @@ FTF-0702:
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Training estimate API
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0702, FTF-0806
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0702,
+    FTF-0806. Slice FTF-0703-P1 (PR #1173): estimate_training, called by the POST
+    /training/estimate route mounted in apps/api/app/main.py; FTF-0806 estimate_compute per
+    recorded device, dated FTF-1301 rate, uncertainty and the Section 70.3 paid-start verdict.
+    NOT COUNTED: the measured preflight calibration (FTF-0703-P2) and the estimate on a real GPU
+    (BLOCKED_EXTERNAL on a host without an NVIDIA GPU, as FTF-0806).
+  proof_state: L1-PROVEN
+  proving_symbol: estimate_training
+  proving_test: tests/tasks/test_ftf_0703.py
 FTF-0704:
   certification_state: NONE
   criticality: MUST
