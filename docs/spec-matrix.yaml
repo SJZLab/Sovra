@@ -9960,13 +9960,21 @@ FTF-0804:
     2. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on
     the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
     qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
-    eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
-    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run. P4: service identity and
-    private object storage (declared workload_identity or secret_reference, the closed cloud injection
-    table, one audience-bound projected token, credentials only by secretKeyRef, the endpoint on the
-    allowed egress and private in every answer, bucket and prefix from organisation and project;
-    FTF-0805 requalified); proven on kind with an in-cluster S3 store; cloud IAM enforcement stays
-    BLOCKED_EXTERNAL with exact commands.
+    eligibility and exact tolerations, GPU isolation on the admitted pod). P3a, P3b, P3c (estimate, cost,
+    durable lease with fencing epoch) and P4 (PR #1201, merge 186c7a6e: service identity binding and
+    token, private object storage, storage endpoint bound to the allowed egress) are each CERTIFIED by
+    the same independent L2 reviewer. Whole-task review 2026-12-02 at 186c7a6e: every buildable clause
+    closed on the live path (kind and Calico, Postgres, OpenBao, SeaweedFS); no simulated switch in
+    production code. Owed on real infrastructure: three real-GPU clauses (covered by CLAUDE.md "GPU
+    evidence until release") and three real-cloud runs (EKS, GKE, AKS workload identity with private
+    storage), which that rule does not cover ("for real-GPU clauses only"). PROVISIONAL and not
+    counted until the owner extends the rule or the cloud runs exist (QUEUE.md "Owner actions —
+    current", 2026-12-02). F1 (PROVISIONAL, certifier advisory A2): the GKE metadata server's exact
+    egress rule (169.254.169.252/32 TCP 988, and 169.254.169.254/32 TCP 80 only beside it) is admitted
+    only in GKE workload identity mode; AKS workload identity is refused behind private-only egress
+    (workload_identity_unavailable_private_egress, naming secret_reference); the EKS STS interface
+    endpoint and GKE metadata requirements are stated as following the cloud docs, NOT verified on a
+    real cluster (owed rows C1, C2).
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -10028,14 +10036,14 @@ FTF-0807:
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Verified termination compensation and reconciliation
-  evidence_hash: ''
+  evidence_hash: 4390b594d6b21b4b279c7188c5d257e4ceff4f37
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
-    PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
+    workers/training/verified_termination.py (the activity, over injected provider,
     reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
     ENABLE + FORCE, column grants without DELETE, a fenced trigger keeping CLEARED final),
     app/compute/reconciliation_store.py and workers/training/reconciliation_binding.py (generation-
@@ -10049,7 +10057,15 @@ FTF-0808:
     the live scope and refuses another scope before any record write or delete; "job not found" is
     believed only when the shared lease is released (the provider releases it itself only in the
     matching scope with nothing of the Job left); no database is the typed refusal on both paths.
-  proof_state: L1-PROVEN
+    CERTIFIED 2026-12-02 as a whole task by an independent L2 review at main 4390b594 (round 2; PRs
+    #1190, #1199, #1207): a run from another cluster or namespace is refused before any record or
+    delete, a pre-0054 lease is unverified, the application role cannot change a digest, retries are
+    bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
+    control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
+    path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
+    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
+    (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
@@ -11136,16 +11152,23 @@ FTF-1002:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1002.py
 FTF-1003:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: vLLM serving controller
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001,
-    FTF-1002
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001,
+    FTF-1002. Slice P1 (PR #1191): the serving configuration compiler, default-deny guard and the
+    vllm==0.34.0 engine pin in its own lock, validated by the pinned release's own parser. Slice P2:
+    the serving_deployments record (migration 0055) and ServingController on the local NVIDIA
+    provider, called by `python -m workers.deploy serving start|status|stop|health`.
+    NOT COUNTED: BYOC Kubernetes serving and adapter serving (FTF-1003-P3), and the engine start and
+    inference on a real GPU (proven on a simulated GPU; owed on real hardware,
+    docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
+  proving_symbol: ServingController
+  proving_test: tests/tasks/test_ftf_1003_p2.py
 FTF-1004:
   certification_state: NONE
   criticality: MUST
@@ -13588,16 +13611,28 @@ FTF-1807:
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1807.py
 FTF-1808:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: GPU capacity runbook
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
-    FTF-H001
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
+    FTF-H001. PROVISIONAL: docs/operations/gpu_capacity_runbook.md, with no production code (its
+    `files` name only the page and its proof). The page's machine-readable steps hold every command
+    (each parses with the real `python -m workers.training` parser), route (each mounted on the real
+    API), field (each on the real result) and branch code (each in the real closed code set); the
+    prose quotes no capacity, memory, price or time figure. The "no GPU" branch runs the real
+    `compute-inventory` on a PATH without nvidia-smi (BLOCKED_EXTERNAL); the BYOC branch drives the
+    real provider on a cluster with no GPU node (gpu_capacity_unavailable, no Job); quota maps to the
+    namespace ResourceQuota admission finding (driven) and the budget policy; "over budget" and
+    "stop-lag unknown" (and inputs changed, no hardware profile) drive the real FTF-0703 top-level paid-start verdict (every paid start is refused until
+    FTF-H018). Negative acceptance: insufficient GPU is an external blocker, never fake or simulated
+    training, and a smaller workload is only a new experiment config with a new estimate.
+    `proving_symbol` stays blank (documentation, no new symbol).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1808.py
 FTF-1809:
   certification_state: NONE
   criticality: MUST

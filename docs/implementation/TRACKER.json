@@ -1291,9 +1291,11 @@
       "blockers": []
     },
     "FTF-0808": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "4390b594d6b21b4b279c7188c5d257e4ceff4f37"
+      ],
       "independent_review": null,
       "blockers": []
     },
