@@ -45,6 +45,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Final
 
+# The engine listens on loopback only; the front is the only listener on the serving address.
+# A plain literal: the FTF-1804 data-flow map proves the front's loopback destination from it.
+ENGINE_HOST = "127.0.0.1"
 HEALTH_SLOTS: Final = 4
 HEADER_TIMEOUT_S: Final = 10.0
 _POLL_S: Final = 0.05
@@ -143,7 +146,7 @@ class ServingFront:
         event: Callable[[str, str], None],
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._engine = ("127.0.0.1", engine_port)
+        self._engine_port = engine_port
         self._limits = limits
         self._health = health
         self._event = event
@@ -231,7 +234,7 @@ class ServingFront:
             except _Refused as refused:
                 return self.refuse(connection, refused.status, refused.code)
         _request_read(handler)
-        head = [f"{method} {path} HTTP/1.1", f"Host: {self._engine[0]}:{self._engine[1]}"]
+        head = [f"{method} {path} HTTP/1.1", f"Host: {ENGINE_HOST}:{self._engine_port}"]
         authorization = handler.headers.get("Authorization")
         if authorization is not None:
             if len(
@@ -244,7 +247,9 @@ class ServingFront:
         head += ["Connection: close", "", ""]
         request = "\r\n".join(head).encode("latin-1") + body
         try:
-            upstream = socket.create_connection(self._engine, timeout=self._remaining(deadline))
+            upstream = socket.create_connection(
+                (ENGINE_HOST, self._engine_port), timeout=self._remaining(deadline)
+            )
         except OSError:
             return self.refuse(connection, 502, "engine_unreachable")
         with upstream:
