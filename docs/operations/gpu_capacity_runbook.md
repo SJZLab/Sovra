@@ -1,0 +1,274 @@
+# GPU capacity runbook (FTF-1808)
+
+For the operator who must decide whether a training job can run, on which GPU, at what cost, and
+what to do when the answer is no. Release 1 sections 18-20, 51-55, 64, 70.2-70.3 and 77; CAP-15.
+
+This page does not hold capacity, quota or price numbers. Every number you act on is read live,
+at the moment you decide, from the command or route named in its step below. The product computes
+it from measured inventory, the stored budget policy and the dated cost profile. A number copied
+into a ticket or a chat is already stale: read it again.
+
+`tests/documentation/test_ftf_1808.py` keeps this page true to the code on main:
+- every command in the `runbook-steps` block below parses with the real `python -m workers.training`
+  parser;
+- every route is mounted on the real API;
+- every field you are told to read exists on the real result;
+- every code each branch ends in is in the real closed code set;
+- the branches for "no GPU", "a BYOC cluster without GPU capacity", "over budget" and "stop-lag
+  headroom unknown" are driven against the real code.
+
+## What this runbook never does
+
+- Insufficient GPU is an external blocker (`BLOCKED_EXTERNAL`, or BLOCKED with the provider's
+  code). It is never permission to substitute fake training, a simulated GPU, a CPU run or a
+  placeholder model artifact (CLAUDE.md Laws 11 and 17).
+- It is never an operator alternative to use the simulated-GPU profile kept for pre-release evidence
+  (`docs/certifications/gpu-owed.md`). A production deployment refuses it.
+- The declared scale of a job is never reduced unnoticed. A smaller workload is a new experiment
+  config with a new `config_sha256`, followed by a new estimate and a new paid-start verdict. Never
+  edit a job, a lease or a reservation in place to fit what is free.
+- An estimate is never a commitment. A paid start is admitted only by the paid-start verdict below.
+  Nothing on this page lets an operator override a blocked verdict.
+
+## 1. Measure capacity
+
+**Local NVIDIA host.** Run `python -m workers.training compute-inventory --min-free-storage-gb
+<GIB>` on the worker host (FTF-0803).
+- When the host qualifies, the answer is AVAILABLE with `devices`. Read each device's
+  `memory_total_bytes`, `memory_free_bytes` and `qualified`.
+- When it does not qualify, the answer is BLOCKED with the failing probe's `code`. With
+  `blocked_external: true` the host has no usable NVIDIA GPU stack: that is the "no GPU" branch.
+
+**Bring-your-own Kubernetes cluster.** Run `byoc-kubernetes validate` for the tenant's context and
+namespace (FTF-0804).
+- `gpu_pool` lists each GPU node's `allocatable_gpus`, `product`, `memory_mib`, readiness and
+  taints, and each NVIDIA device plugin's readiness, as the cluster reports them.
+- `byoc-kubernetes estimate` sizes one experiment on that live pool for a declared `--gpu-count`.
+
+**Who holds the GPUs now.** On a local host, `device-lease status` reads one lease's `state`,
+`device_uuid` and `fencing_epoch` from the durable lease table (FTF-0803-P2). A device that holds
+an active lease is not free, whatever `nvidia-smi` shows.
+
+## 2. Size the workload and get the paid-start verdict
+
+`POST /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate` (FTF-0703;
+Section 70.3) estimates one saved experiment from stored inputs only. These are the experiment
+config, the recorded hardware profile and token statistics, the project's budget policy and the
+named dated cost profile. For each device it returns:
+- the `estimate` itself: memory fit, duration, cost range, and the budget comparison under
+  `budget`;
+- `paid_start`, made of `allowed` and its `reasons`.
+
+A paid start is admitted only when `allowed` is true; the `reasons` list says why it is not.
+`compute-estimate` on the worker host and `byoc-kubernetes estimate` give the same FTF-0806
+numbers for a local device or for a cluster pool.
+
+The project's budget policy is read through
+`GET /api/v1/organizations/{organization_id}/projects/{project_id}/budget-policy` (FTF-0403). Its
+total, reserved amount and remaining headroom are the figures the verdict compared against.
+
+Today every paid start is blocked with `stop_lag_headroom_unknown`. Section 70.3 reserves the
+worst case plus stop-lag headroom, and the control that measures that headroom (FTF-H018) is not
+built yet. Treat it as a hard stop, not a warning. No operator action admits a paid start before
+FTF-H018 lands.
+
+## 3. Run, settle and clean up
+
+- **Run.** Submit locally with `device-lease provision` (an exclusive device lease for one holder),
+  or on a cluster with `byoc-kubernetes submit`. A submit is admitted only after the namespace
+  passes its live security controls.
+- **Settle.** `compute-cost` (FTF-0807) reports the actual cost of one lease. It is SETTLED only when
+  no pending reason remains: the termination is verified, the lifetime is closed, no charge is open,
+  and the invoice is final wherever one is required. Otherwise it is PENDING, listing every
+  `pending_reasons` entry. Read `variance_to_estimate` against the estimate above. It is never a
+  promise.
+- **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
+  compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
+  verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
+  `reconcile`; never close it by hand.
+
+## 4. Decision branches
+
+Each branch ends in a state the product itself returns. The operator's move is in the last
+column; none of the moves substitutes fake capacity or lowers the declared scale in place.
+
+| Branch | Read from | Ends in | Operator move |
+|---|---|---|---|
+| No usable NVIDIA GPU on the host | `compute-inventory` | `BLOCKED_EXTERNAL` (`nvidia_smi_not_found`, `gpu_absent`, `driver_not_loaded`) | Escalate for hardware; pick another qualified host or a validated cluster |
+| Every qualified device busy or too small | `device-lease provision` | REFUSED (`no_device_with_capacity`, `device_busy`) | Wait for a verified release, or size a new experiment and re-estimate |
+| The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` | `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or wait; never a CPU fallback |
+| The model does not fit the device | estimate route | paid start blocked (`memory_does_not_fit`, `memory_fit_unknown`) | A device that fits, or a new experiment config and a new estimate |
+| Over budget | estimate route + budget policy | paid start blocked (`budget_headroom_exceeded`, `job_max_cost_exceeded`, `budget_headroom_unknown`, `job_max_cost_unknown`) | The budget owner changes the policy through its route (audited), or a new experiment and a new estimate |
+| Stop-lag headroom unknown | estimate route | paid start blocked (`stop_lag_headroom_unknown`) | None until FTF-H018; no override exists |
+| The inputs changed since the estimate | estimate route | paid start blocked (`estimate_inputs_changed`, `config_inputs_changed`) | Re-run the estimate and decide on the new one |
+| Cost not settled | `compute-cost` | PENDING (`pending_reasons`: `invoice_missing`, `invoice_not_final`, `invoice_below_accrual`, `termination_unverified`, `lifetime_open`, `pending_charges_open`) | Wait for the invoice and the verified termination; the amount stays outstanding |
+| Cleanup not verified | `terminate-verified` / `reconcile` | RECONCILIATION_REQUIRED (`attempts_exhausted`, `deadline_exceeded`, `termination_refused`, `termination_blocked`, `reconciliation_record_unwritten`) | `reconcile` until CLEARED; the pending charge stays open meanwhile |
+
+## 5. Measured alternatives
+
+When a branch blocks, these are the only alternatives. Each is measured again before it is used:
+- another qualified device from the same live inventory;
+- another host whose `compute-inventory` answers AVAILABLE;
+- another tenant cluster or namespace whose `byoc-kubernetes validate` answers AVAILABLE;
+- a budget-policy change made by the budget owner through the budget-policy route;
+- a smaller workload declared as a new experiment config, with a new `config_sha256`, a new
+  estimate and a new paid-start verdict. The old verdict's inputs no longer match
+  (`estimate_inputs_changed`), so it cannot be reused.
+
+It is not an alternative to lower a job's declared GPU count, epochs, sequence length or records in
+place, outside a new experiment config and a new estimate.
+
+## Machine-readable steps
+
+The block below is what the proof reads. `argv` follows `python -m workers.training`; a value in
+angle brackets stands for the operator's own id or input. `reads` are fields of the
+step's real result. A branch's `codes` must belong to its `code_set` in the code.
+
+```runbook-steps
+steps:
+  - id: local_capacity
+    kind: cli
+    argv: [compute-inventory, --min-free-storage-gb, "<GIB>"]
+    source: workers/training/local_nvidia_provider.py::LocalNvidiaProvider
+    results:
+      - workers/training/local_nvidia_provider.py::ComputeInventory
+      - workers/training/local_nvidia_provider.py::ProviderBlocked
+    reads: [status, devices, code, blocked_external]
+  - id: byoc_capacity
+    kind: cli
+    argv: [byoc-kubernetes, validate, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --service-account, "<SERVICE_ACCOUNT>", --probe-image, "<IMAGE>", --allowed-egress, "<HOST:PORT>", --denied-egress, "<HOST:PORT>", --job-label, "<KEY=VALUE>"]
+    source: workers/training/byoc_kubernetes_provider.py::BYOCKubernetesProvider
+    results:
+      - workers/training/byoc_kubernetes_provider.py::KubernetesClusterValidation
+      - workers/training/byoc_kubernetes_provider.py::KubernetesJobBlocked
+    reads: [status, gpu_pool, kube_system_uid, code]
+  - id: byoc_estimate
+    kind: cli
+    argv: [byoc-kubernetes, estimate, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --experiment-id, "<EXPERIMENT>", --cost-profile-id, "<COST_PROFILE>", --gpu-count, "<GPUS>"]
+    source: workers/training/compute_estimation.py::estimate_on_device
+    results:
+      - workers/training/compute_estimation.py::ComputeEstimate
+      - workers/training/compute_estimation.py::BlockedEstimate
+      - workers/training/byoc_kubernetes_provider.py::KubernetesJobBlocked
+    reads: [memory_fit, duration, cost_min, cost_max, budget, code]
+  - id: lease_state
+    kind: cli
+    argv: [device-lease, status, --organization-id, "<ORG>", --lease-id, "<LEASE>"]
+    source: workers/training/local_nvidia_provider.py::LocalNvidiaProvider
+    results:
+      - workers/training/local_nvidia_provider.py::ComputeStatus
+      - workers/training/local_nvidia_provider.py::LeaseRefused
+    reads: [state, device_uuid, fencing_epoch, code]
+  - id: lease_provision
+    kind: cli
+    argv: [device-lease, provision, --organization-id, "<ORG>", --holder-ref, "<HOLDER>", --min-vram-gb, "<GIB>", --min-free-storage-gb, "<GIB>"]
+    source: workers/training/local_nvidia_provider.py::LocalNvidiaProvider
+    results:
+      - workers/training/local_nvidia_provider.py::ComputeLease
+      - workers/training/local_nvidia_provider.py::LeaseRefused
+      - workers/training/local_nvidia_provider.py::ProviderBlocked
+    reads: [lease_id, device_uuid, fencing_epoch, code]
+  - id: paid_start_verdict
+    kind: route
+    method: POST
+    path: /api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate
+    source: apps/api/app/training/training_estimate.py::estimate_training
+    reads: [devices.paid_start.allowed, devices.paid_start.reasons, devices.estimate.budget, devices.estimate.memory_fit, inputs_sha256]
+  - id: budget_policy
+    kind: route
+    method: GET
+    path: /api/v1/organizations/{organization_id}/projects/{project_id}/budget-policy
+    source: apps/api/app/budget/budget_policy_routes.py::build_budget_policy_router
+  - id: local_estimate
+    kind: cli
+    argv: [compute-estimate, --organization-id, "<ORG>", --project-id, "<PROJECT>", --experiment-id, "<EXPERIMENT>", --cost-profile-id, "<COST_PROFILE>", --device-uuid, "<DEVICE_UUID>", --min-free-storage-gb, "<GIB>"]
+    source: workers/training/compute_estimation.py::estimate_on_device
+    results:
+      - workers/training/compute_estimation.py::ComputeEstimate
+      - workers/training/compute_estimation.py::BlockedEstimate
+    reads: [memory_fit, duration, cost_min, cost_max, budget, code]
+  - id: byoc_submit
+    kind: cli
+    argv: [byoc-kubernetes, submit, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --service-account, "<SERVICE_ACCOUNT>", --probe-image, "<IMAGE>", --allowed-egress, "<HOST:PORT>", --denied-egress, "<HOST:PORT>", --job-label, "<KEY=VALUE>", --holder-ref, "<HOLDER>", --image, "<IMAGE>", --command-json, "<JSON_ARRAY>", --cpu-millicores, "<MILLICORES>", --memory-mib, "<MIB>", --ephemeral-storage-mib, "<MIB>", --gpu-count, "<GPUS>", --active-deadline-seconds, "<SECONDS>"]
+    source: workers/training/byoc_kubernetes_provider.py::BYOCKubernetesProvider
+    results:
+      - workers/training/byoc_kubernetes_provider.py::KubernetesJobLease
+      - workers/training/byoc_kubernetes_provider.py::KubernetesJobBlocked
+      - workers/training/byoc_kubernetes_provider.py::KubernetesJobRefused
+    reads: [lease_id, gpu_count, fencing_epoch, code]
+  - id: actual_cost
+    kind: cli
+    argv: [compute-cost, --provider, "<PROVIDER>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --cost-profile-id, "<COST_PROFILE>"]
+    source: workers/training/actual_compute_cost.py::ActualCost
+    results:
+      - workers/training/actual_compute_cost.py::ActualCost
+      - workers/training/actual_compute_cost.py::BlockedCost
+    reads: [status, pending_reasons, settled_cost, outstanding, variance_to_estimate, code]
+  - id: local_cleanup
+    kind: cli
+    argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>"]
+    source: workers/training/verified_termination.py::terminate_and_verify
+    results:
+      - workers/training/verified_termination.py::TerminationResult
+    reads: [status, code, pending_charges_open, record]
+  - id: byoc_cleanup
+    kind: cli
+    argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>"]
+    source: workers/training/verified_termination.py::terminate_and_verify
+    results:
+      - workers/training/verified_termination.py::TerminationResult
+    reads: [status, code, pending_charges_open, record]
+  - id: reconcile
+    kind: cli
+    argv: [byoc-kubernetes, reconcile, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --key, "<RECORD_KEY>"]
+    source: workers/training/verified_termination.py::terminate_and_verify
+    results:
+      - workers/training/verified_termination.py::TerminationResult
+    reads: [status, code, pending_charges_open]
+branches:
+  - id: no_gpu
+    step: local_capacity
+    terminal: BLOCKED_EXTERNAL
+    code_set: workers/training/nvidia_environment_validation.py::_NO_GPU_CODES
+    codes: [nvidia_smi_not_found, gpu_absent, driver_not_loaded]
+  - id: device_busy_or_small
+    step: lease_provision
+    terminal: REFUSED
+    code_set: workers/training/local_nvidia_provider.py::LEASE_REFUSAL_CODES
+    codes: [no_device_with_capacity, device_busy]
+  - id: byoc_no_capacity
+    step: byoc_submit
+    terminal: BLOCKED_EXTERNAL
+    code_set: workers/training/byoc_kubernetes_provider.py::BLOCKED_CODES
+    codes: [gpu_capacity_unavailable]
+  - id: memory_does_not_fit
+    step: paid_start_verdict
+    terminal: PAID_START_BLOCKED
+    code_set: apps/api/app/training/training_estimate.py::PAID_START_REASONS
+    codes: [memory_does_not_fit, memory_fit_unknown]
+  - id: over_budget
+    step: paid_start_verdict
+    terminal: PAID_START_BLOCKED
+    code_set: apps/api/app/training/training_estimate.py::PAID_START_REASONS
+    codes: [budget_headroom_exceeded, job_max_cost_exceeded, budget_headroom_unknown, job_max_cost_unknown]
+  - id: stop_lag_unknown
+    step: paid_start_verdict
+    terminal: PAID_START_BLOCKED
+    code_set: apps/api/app/training/training_estimate.py::PAID_START_REASONS
+    codes: [stop_lag_headroom_unknown]
+  - id: inputs_changed
+    step: paid_start_verdict
+    terminal: PAID_START_BLOCKED
+    code_set: apps/api/app/training/training_estimate.py::PAID_START_REASONS
+    codes: [estimate_inputs_changed, config_inputs_changed]
+  - id: cost_pending
+    step: actual_cost
+    terminal: PENDING
+    code_set: workers/training/actual_compute_cost.py::PENDING_REASONS
+    codes: [invoice_missing, invoice_not_final, invoice_below_accrual, termination_unverified, lifetime_open, pending_charges_open]
+  - id: cleanup_unverified
+    step: byoc_cleanup
+    terminal: RECONCILIATION_REQUIRED
+    code_set: workers/training/verified_termination.py::RECONCILIATION_CODES
+    codes: [attempts_exhausted, deadline_exceeded, termination_refused, termination_blocked, reconciliation_record_unwritten]
+```

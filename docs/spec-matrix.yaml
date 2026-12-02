@@ -13543,16 +13543,27 @@ FTF-1807:
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1807.py
 FTF-1808:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: GPU capacity runbook
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
-    FTF-H001
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
+    FTF-H001. PROVISIONAL: docs/operations/gpu_capacity_runbook.md, with no production code (its
+    `files` name only the page and its proof). The page's machine-readable steps hold every command
+    (each parses with the real `python -m workers.training` parser), route (each mounted on the real
+    API), field (each on the real result) and branch code (each in the real closed code set); the
+    prose quotes no capacity, memory, price or time figure. The "no GPU" branch runs the real
+    `compute-inventory` on a PATH without nvidia-smi (BLOCKED_EXTERNAL); the BYOC branch drives the
+    real provider on a cluster with no GPU node (gpu_capacity_unavailable, no Job); "over budget" and
+    "stop-lag unknown" drive the real FTF-0703 paid-start verdict (every paid start is refused until
+    FTF-H018). Negative acceptance: insufficient GPU is an external blocker, never fake or simulated
+    training, and a smaller workload is only a new experiment config with a new estimate.
+    `proving_symbol` stays blank (documentation, no new symbol).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/documentation/test_ftf_1808.py
 FTF-1809:
   certification_state: NONE
   criticality: MUST
