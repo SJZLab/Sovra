@@ -65,7 +65,9 @@ def _chat(port: int, key: str, body: dict[str, Any]) -> tuple[int, float]:
         return exc.code, time.monotonic() - began
 
 
-def front_under_load(port: int, key: str, run_dir: Path, deployment_id: str) -> None:
+def front_under_load(
+    port: int, key: str, run_dir: Path, deployment_id: str, engine_port: int
+) -> None:
     """Owed rows (docs/certifications/gpu-owed.md): the bounded front under load on the real
     engine, the engine's own queue bound answering 503, and a client disconnect aborting the
     request inside the engine."""
@@ -86,8 +88,17 @@ def front_under_load(port: int, key: str, run_dir: Path, deployment_id: str) -> 
         results = list(pool.map(lambda _: _chat(port, key, long), range(12)))
     statuses = sorted(status for status, _ in results)
     p2i.check(
-        f"load: 12 concurrent requests -> served or a typed 503, nothing else ({statuses})",
+        f"load: 12 concurrent requests through the front -> served or its typed 503 front_queue_full ({statuses})",
         set(statuses) <= {200, 503} and 200 in statuses and 503 in statuses,
+    )
+    # the engine's OWN admission bound (--max-num-queued-reqs 4), reached directly on loopback:
+    # the front admits at most that many in flight, so only a direct flood shows the engine's 503
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        direct = list(pool.map(lambda _: _chat(engine_port, key, long), range(12)))
+    engine_statuses = sorted(status for status, _ in direct)
+    p2i.check(
+        f"engine queue bound: the pinned engine itself answers 503 past max_num_queued_reqs ({engine_statuses})",
+        set(engine_statuses) <= {200, 503} and 503 in engine_statuses,
     )
     served = sorted(t for status, t in results if status == 200)
     print(
@@ -242,7 +253,11 @@ def main() -> None:
         rc, out = p2i.run_cli(["serving", "status", *args], env)
         p2i.check(f"status ready ({out})", rc == 0 and out[-1]["observed_state"] == "ready")
         front_under_load(
-            port, os.environ.get("SOVRA_FTF1003_API_KEY", ""), real.base, deployment_id
+            port,
+            os.environ.get("SOVRA_FTF1003_API_KEY", ""),
+            real.base,
+            deployment_id,
+            int(env["SOVRA_SERVING_ENGINE_PORT"]),
         )
         rc, out = p2i.run_cli(["serving", "stop", *args], env)
         p2i.check(f"stop -> TERMINATED ({out})", rc == 0 and out[-1]["status"] == "TERMINATED")

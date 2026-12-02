@@ -35,6 +35,7 @@ closes the port and the serving address refuses connections.
 from __future__ import annotations
 
 import json
+import re
 import select
 import socket
 import threading
@@ -58,12 +59,17 @@ ALLOWED: Final[Mapping[str, str]] = {
     "/health/ready": "GET",
 }
 _TOKEN_KEYS: Final = ("max_tokens", "max_completion_tokens")
+_MULTIPLIER_KEYS: Final = ("n", "best_of")
+_LENGTH: Final = re.compile(r"[0-9]{1,10}")
+# a header value forwarded to the engine: visible ASCII and spaces only (no CTL, no obs-fold)
+_HEADER_VALUE: Final = re.compile(r"[\x20-\x7e]{1,4096}")
 _REASONS: Final[Mapping[int, str]] = {
     400: "Bad Request",
     404: "Not Found",
     405: "Method Not Allowed",
     411: "Length Required",
     413: "Content Too Large",
+    500: "Internal Server Error",
     502: "Bad Gateway",
     503: "Service Unavailable",
     504: "Gateway Timeout",
@@ -100,11 +106,12 @@ def bounded_body(raw: bytes, cap: int) -> bytes:
     """The chat request with its output tokens inside the cap (the cap injected when absent)."""
     try:
         document = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: a body nested past the parser's depth
         raise _Refused(400, "request_not_json") from None
     if type(document) is not dict:
         raise _Refused(400, "request_not_an_object")
-    given = [document[key] for key in _TOKEN_KEYS if key in document]
+    # the request's own keys, matched exactly (an upper-case variant is not a token bound)
+    given = [value for key, value in document.items() if key in _TOKEN_KEYS]
     for value in given:
         if type(value) is not int or value < 1:
             raise _Refused(400, "output_tokens_invalid")
@@ -112,6 +119,10 @@ def bounded_body(raw: bytes, cap: int) -> bytes:
             raise _Refused(400, "output_tokens_above_cap")
     if not given:
         document["max_tokens"] = cap
+    for key in _MULTIPLIER_KEYS:
+        # one completion per request: n or best_of above 1 would multiply the output cap
+        if key in document and document[key] not in (None, 1):
+            raise _Refused(400, "sampling_multiplier_refused")
     return json.dumps(document).encode()
 
 
@@ -139,11 +150,6 @@ class ServingFront:
         self._server = _Server((bind_host, port), _handler(self), self)
         self._thread: threading.Thread | None = None
 
-    @property
-    def address(self) -> tuple[str, int]:
-        host, port = self._server.server_address[:2]
-        return str(host), int(port)
-
     def start(self) -> None:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -169,6 +175,7 @@ class ServingFront:
         if method != ALLOWED[path]:
             return self.refuse(connection, 405, "method_not_allowed")
         if path in _HEALTH:
+            _request_read(handler)
             status, body = self._health(_HEALTH[path])
             head = f"HTTP/1.1 {status} {'OK' if status == 200 else 'Service Unavailable'}\r\n"
             head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
@@ -183,6 +190,25 @@ class ServingFront:
             self._relays.release()
         return None
 
+    # -- the request-read deadline ---------------------------------------------------------------
+
+    def read_budget(self) -> float:
+        """How long a client may take to send its whole request (headers and body)."""
+        return min(HEADER_TIMEOUT_S, self._limits.max_response_s)
+
+    def deadline_from(self, began: float) -> float:
+        """One deadline per request, from the moment its connection was accepted."""
+        return began + self._limits.max_response_s
+
+    def read_timed_out(self, connection: socket.socket) -> None:
+        """The watchdog: a request still not fully read stops being read (slow headers or body);
+        the read side closes, so the front can still answer a typed refusal and close."""
+        self._event("warning", "request_read_timeout")
+        try:
+            connection.shutdown(socket.SHUT_RD)
+        except OSError:
+            return
+
     def _relay(
         self,
         handler: BaseHTTPRequestHandler,
@@ -190,16 +216,21 @@ class ServingFront:
         method: str,
         connection: socket.socket,
     ) -> None:
-        deadline = self._clock() + self._limits.max_response_s
+        deadline = self.deadline_from(getattr(handler, "began", self._clock()))
         body = b""
         if method == "POST":
             try:
                 body = self._read_body(handler)
             except _Refused as refused:
                 return self.refuse(connection, refused.status, refused.code)
+        _request_read(handler)
         head = [f"{method} {path} HTTP/1.1", f"Host: {self._engine[0]}:{self._engine[1]}"]
         authorization = handler.headers.get("Authorization")
         if authorization is not None:
+            if len(
+                handler.headers.get_all("Authorization") or []
+            ) != 1 or not _HEADER_VALUE.fullmatch(authorization):
+                return self.refuse(connection, 400, "authorization_malformed")
             head.append(f"Authorization: {authorization}")
         if method == "POST":
             head += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
@@ -221,14 +252,15 @@ class ServingFront:
         if handler.headers.get("Transfer-Encoding") is not None:
             raise _Refused(411, "content_length_required")
         declared = handler.headers.get("Content-Length")
-        if declared is None or not declared.isdigit():
+        if declared is None or not _LENGTH.fullmatch(declared):
+            # ASCII digits only: str.isdigit() also accepts '²', which int() then refuses
             raise _Refused(411, "content_length_required")
         length = int(declared)
         if length > self._limits.max_request_bytes:
             raise _Refused(413, "request_too_large")
         try:
             raw = handler.rfile.read(length)
-        except OSError:  # the header timeout also bounds a body that never arrives
+        except OSError:  # the request-read deadline closes a body that never arrives
             raw = b""
         if len(raw) != length:
             raise _Refused(400, "request_incomplete")
@@ -266,7 +298,12 @@ class ServingFront:
                         self.refuse(client, 502, "engine_closed")
                     return
                 try:
+                    # a client that stops reading is bounded by the same deadline
+                    client.settimeout(max(deadline - self._clock(), 0.001))
                     client.sendall(chunk)
+                except TimeoutError:
+                    self._event("warning", "response_deadline_exceeded")
+                    return
                 except OSError:
                     self._event("info", "client_disconnected")
                     return
@@ -306,6 +343,12 @@ def _content_end(head: bytes, body_start: int) -> int:
         if name == b"content-length" and value.strip().isdigit():
             length = int(value.strip())
     return body_start + length if length >= 0 else -1
+
+
+def _request_read(handler: BaseHTTPRequestHandler) -> None:
+    watchdog = getattr(handler, "watchdog", None)
+    if watchdog is not None:
+        watchdog.cancel()
 
 
 def _closed(client: socket.socket) -> bool:
@@ -351,11 +394,28 @@ class _Server(ThreadingHTTPServer):
         finally:
             self.front._slots.release()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # never a traceback on the CLI's event stream: one content-free event
+        self.front._event("error", "front_internal_error")
+
 
 def _handler(front: ServingFront) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = HEADER_TIMEOUT_S
+
+        def setup(self) -> None:
+            super().setup()
+            self.began = front._clock()
+            self.watchdog = threading.Timer(
+                front.read_budget(), front.read_timed_out, args=(self.connection,)
+            )
+            self.watchdog.daemon = True
+            self.watchdog.start()
+
+        def finish(self) -> None:
+            self.watchdog.cancel()
+            super().finish()
 
         def handle_one_request(self) -> None:
             # every method reaches the allow-list (http.server would answer an unknown one 501)
@@ -372,7 +432,10 @@ def _handler(front: ServingFront) -> type[BaseHTTPRequestHandler]:
             self.close_connection = True
             if not parsed:
                 return
-            front.serve(self)
+            try:
+                front.serve(self)
+            except Exception:  # noqa: BLE001 -- any fault is a typed refusal, never a traceback
+                front.refuse(self.connection, 500, "front_internal_error")
 
         def send_error(
             self, code: int, message: str | None = None, explain: str | None = None

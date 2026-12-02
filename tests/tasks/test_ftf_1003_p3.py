@@ -603,31 +603,50 @@ def front_allow_list_and_bounds() -> None:
         content_free("front", sink, fx, case)
 
 
+def admitted(action: Any) -> tuple[Any, Any, float]:
+    """Run a request until the front admits it: with one relay slot, the controller's own
+    readiness probe (which goes through the front) can hold the slot for an instant."""
+    for _ in range(40):
+        began = time.monotonic()
+        first, second = action()
+        busy = (first == 503 and code(second) == "front_queue_full") or (
+            isinstance(first, bytes) and b"front_queue_full" in first
+        )
+        if not busy:
+            return first, second, time.monotonic() - began
+        time.sleep(0.05)
+    return first, second, time.monotonic() - began
+
+
 def front_deadline_and_capacity() -> None:
     with serving(max_response_s=1, max_num_seqs=1, max_num_queued_reqs=1) as (case, sink, _fx):
         port = case.port
-        began = time.monotonic()
-        status, payload = call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 4}))
-        took = time.monotonic() - began
+        status, payload, took = admitted(
+            lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 4}))
+        )
         check(
             f"front: past the deadline with nothing relayed -> 504 ({status} {payload!r} {took:.2f}s)",
             status == 504 and code(payload) == "response_deadline_exceeded" and took < 2.5,
         )
-        began = time.monotonic()
-        answer = raw(
-            port,
-            (
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
-                + KEY
-                + "\r\nContent-Length: "
-            ).encode()
-            + str(
-                len(json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1})))
-            ).encode()
-            + b"\r\n\r\n"
-            + json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1})).encode(),
+        streamed = json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1}))
+        answer, _unused, took = admitted(
+            lambda: (
+                raw(
+                    port,
+                    (
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                        + KEY
+                        + "\r\nContent-Length: "
+                    ).encode()
+                    + str(
+                        len(json.dumps(chat(stream=True, stand_in={"chunks": 100, "delay": 0.1})))
+                    ).encode()
+                    + b"\r\n\r\n"
+                    + streamed.encode(),
+                ),
+                None,
+            )
         )
-        took = time.monotonic() - began
         check(
             f"front: a stream past the deadline is cut, both sides closed ({took:.2f}s, {answer.count(b'data:')} chunks)",
             took < 2.5 and 0 < answer.count(b"data:") < 100,
@@ -665,6 +684,270 @@ def front_deadline_and_capacity() -> None:
         time.sleep(0.3)
         status, _ = call(port, "GET", "/health/live", auth=False)
         check(f"front: slots come back when idle connections close ({status})", status == 200)
+
+
+class Upstream:
+    """A loopback listener standing where the engine would: it counts connection attempts and
+    either closes each at once or answers each with one fixed response."""
+
+    def __init__(self, answer: bytes | None = None) -> None:
+        import threading
+
+        self.accepted = 0
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        self.answer = answer
+
+        def serve() -> None:
+            while True:
+                try:
+                    conn, _ = self.listener.accept()
+                except OSError:
+                    return
+                self.accepted += 1
+                with conn:
+                    if self.answer is not None:
+                        conn.recv(65536)
+                        conn.sendall(self.answer)
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+def standalone(
+    engine_port: int, *, max_response_s: float = 1.0
+) -> tuple[Any, list[tuple[str, str]], int]:
+    events: list[tuple[str, str]] = []
+    port = p2.free_port()
+    front = serving_front.ServingFront(
+        bind_host="127.0.0.1",
+        port=port,
+        engine_port=engine_port,
+        limits=serving_front.FrontLimits(65536, 512, max_response_s, 2),
+        health=lambda which: (200, b'{"status": "ok"}'),
+        event=lambda level, c: events.append((level, c)),
+    )
+    front.start()
+    return front, events, port
+
+
+def front_review_findings() -> None:
+    """FTF-1003-P3 review (RETURN 2026-12-02): zero retries, no unhandled refusal, and a
+    deadline that covers reading the request."""
+    # (1) zero retries: an engine that drops the connection is tried exactly once
+    drop = Upstream()
+    front, events, port = standalone(drop.port)
+    try:
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        time.sleep(0.2)
+        check(
+            f"zero retries: a dropped engine connection -> typed 502 after exactly one attempt ({status} {payload!r} {drop.accepted})",
+            status == 502 and code(payload) == "engine_closed" and drop.accepted == 1,
+        )
+        status, payload = call(port, "GET", "/v1/models")
+        time.sleep(0.2)
+        check(f"zero retries: GET as well ({drop.accepted})", status == 502 and drop.accepted == 2)
+    finally:
+        front.close()
+        drop.close()
+    gone = p2.free_port()
+    front, events, port = standalone(gone)
+    try:
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"no engine listening -> typed 502 engine_unreachable ({status} {payload!r})",
+            status == 502 and code(payload) == "engine_unreachable",
+        )
+    finally:
+        front.close()
+
+    # (2) refusals are typed and content-free, never a traceback
+    ok = Upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    front, events, port = standalone(ok.port)
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            for label, request, status_line, want in (
+                (
+                    "a non-ASCII digit length",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n{}",
+                    b"HTTP/1.1 411",
+                    b"content_length_required",
+                ),
+                (
+                    "a signed length",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: +2\r\n\r\n{}",
+                    b"HTTP/1.1 411",
+                    b"content_length_required",
+                ),
+                (
+                    "an 11-digit length",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000000\r\n\r\n",
+                    b"HTTP/1.1 411",
+                    b"content_length_required",
+                ),
+                (
+                    "Content-Length with Transfer-Encoding",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+                    b"HTTP/1.1 411",
+                    b"content_length_required",
+                ),
+                (
+                    "a body nested past the parser's depth",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 60000\r\n\r\n"
+                    + b"[" * 30000
+                    + b"]" * 30000,
+                    b"HTTP/1.1 400",
+                    b"request_not_json",
+                ),
+                (
+                    "n above 1",
+                    b'POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n{"n": 4}',
+                    b"HTTP/1.1 400",
+                    b"sampling_multiplier_refused",
+                ),
+                (
+                    "best_of above 1",
+                    b'POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 14\r\n\r\n{"best_of": 2}',
+                    b"HTTP/1.1 400",
+                    b"sampling_multiplier_refused",
+                ),
+                (
+                    "an Authorization with a control byte",
+                    b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\x01b\r\n\r\n",
+                    b"HTTP/1.1 400",
+                    b"authorization_malformed",
+                ),
+                (
+                    "an obs-folded Authorization",
+                    b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n b\r\n\r\n",
+                    b"HTTP/1.1 400",
+                    b"authorization_malformed",
+                ),
+                (
+                    "two Authorization headers",
+                    b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n",
+                    b"HTTP/1.1 400",
+                    b"authorization_malformed",
+                ),
+                (
+                    "an upper-case path",
+                    b"GET /V1/models HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"HTTP/1.1 404",
+                    b"path_not_allowed",
+                ),
+                (
+                    "a padded path",
+                    b"GET /v1/models%20 HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"HTTP/1.1 404",
+                    b"path_not_allowed",
+                ),
+            ):
+                answer = raw(port, request)
+                check(
+                    f"typed refusal: {label} -> {status_line.decode()} {want.decode()} ({answer[:70]!r})",
+                    answer.startswith(status_line) and want in answer,
+                )
+            before = ok.accepted
+            for extra in ({"n": 1}, {"n": None}, {"best_of": 1}, {"MAX_TOKENS": 99999}):
+                status, payload = call(port, "POST", "/v1/chat/completions", chat(**extra))
+                check(f"admitted: {extra} ({status})", status == 200)
+            check("admitted requests reached the engine once each", ok.accepted == before + 4)
+            malformed = raw(port, b"NOT A REQUEST\r\n\r\n")
+            check(
+                f"an unparsable request line -> typed 400 ({malformed[:60]!r})",
+                malformed.startswith(b"HTTP/1.1 400") and b"request_malformed" in malformed,
+            )
+        check(
+            f"no traceback or header value reaches stderr ({err.getvalue()[:200]!r})",
+            "Traceback" not in err.getvalue()
+            and "\xb2" not in err.getvalue()
+            and err.getvalue() == "",
+        )
+        refused_codes = {c for level, c in events if level == "warning"}
+        check(
+            f"each refusal is one content-free event ({sorted(refused_codes)})",
+            {
+                "content_length_required",
+                "request_not_json",
+                "sampling_multiplier_refused",
+                "authorization_malformed",
+                "path_not_allowed",
+                "request_malformed",
+            }
+            <= refused_codes,
+        )
+        # an internal fault is a typed 500 with a closed code, still no traceback
+        original = front._read_body
+        front._read_body = lambda handler: (_ for _ in ()).throw(KeyError("boom"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        front._read_body = original
+        check(
+            f"an internal fault -> typed 500 front_internal_error, no traceback ({status} {payload!r})",
+            status == 500 and code(payload) == "front_internal_error" and err.getvalue() == "",
+        )
+    finally:
+        front.close()
+
+    # (3) the deadline covers reading the request: slow headers and slow bodies are closed
+    front, events, port = standalone(ok.port, max_response_s=1.0)
+    try:
+        for label, head, trickle in (
+            ("slow headers", b"GET /v1/models HTTP/1.1\r\n", b"X-Slow: y\r\n"),
+            (
+                "a slow body",
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 400\r\n\r\n",
+                b"{",
+            ),
+        ):
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            began = time.monotonic()
+            conn.sendall(head)
+            closed_at = None
+            for _ in range(40):
+                time.sleep(0.25)
+                try:
+                    conn.sendall(trickle)
+                    conn.setblocking(False)
+                    data = conn.recv(65536)
+                    conn.setblocking(True)
+                    if data == b"" or data.startswith(b"HTTP/1.1"):
+                        closed_at = time.monotonic() - began
+                        break
+                except BlockingIOError:
+                    conn.setblocking(True)
+                except OSError:
+                    closed_at = time.monotonic() - began
+                    break
+            conn.close()
+            check(
+                f"{label}: closed by the request deadline ({closed_at})",
+                closed_at is not None and closed_at < 2.5,
+            )
+        check(
+            "slow requests are logged request_read_timeout",
+            sum(1 for _l, c in events if c == "request_read_timeout") == 2,
+        )
+        held = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(6)]
+        for conn in held:
+            conn.sendall(b"GET /health/live HTTP/1.1\r\n")
+        time.sleep(1.6)
+        status, _ = call(port, "GET", "/health/live", auth=False)
+        check(
+            f"trickling connections cannot hold every slot past the deadline ({status})",
+            status == 200,
+        )
+        for conn in held:
+            conn.close()
+    finally:
+        front.close()
+        ok.close()
 
 
 FAIL_CLOSED = """
@@ -708,6 +991,7 @@ def main() -> None:
     front_allow_list_and_bounds()
     front_deadline_and_capacity()
     front_fails_closed()
+    front_review_findings()
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))
