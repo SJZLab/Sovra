@@ -731,6 +731,9 @@ def part_r() -> None:
         order.append("dns")
         return [(socket.AF_INET, "203.0.113.7")]
 
+    def key_reader(ref: str) -> None:
+        order.append("key")
+
     with connections(**{str(CONN): connection("https://gateway.example")}):
         try:
             gr.resolve_gateway_route(
@@ -738,7 +741,7 @@ def part_r() -> None:
                 context,
                 connection_id=CONN,
                 alias="eval-route",
-                credential_resolver=lambda ref: (order.append("key"), None)[1],
+                credential_resolver=key_reader,
                 resolver=tracking,
             )
         except gr.GatewayRouteBlocked:
