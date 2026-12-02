@@ -8723,7 +8723,7 @@ FTF-0514:
     (`test_us_ssn_detected`), reverted byte-identical (`diff` against a
     pre-edit backup confirmed, `git status --short` showed no diff), suite
     re-ran clean. Real CI watched to genuine completion on PR #286's
-    actual final head (`657e8d7162a31579520c70a4c70055ea01f578e5`, run
+    actual final head (`657e8d7162a31579520c70a4c70054ea01f578e5`, run
     `36138246061`, after a mid-review push added a disclosed
     tracking-only commit) -- 31/31 check runs `success`, including `gate`
     (its own `FTF-0514 negative-test proof` step confirmed passing
@@ -9674,22 +9674,28 @@ FTF-0702:
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Training estimate API
-  evidence_hash: ''
+  evidence_hash: 8d7f674944842ef45ff587fee81fcd78e400b430
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0702,
-    FTF-0806. Slice FTF-0703-P1 (PR #1173): estimate_training, called by the POST
+    FTF-0806. Slice FTF-0703-P1 (PR #1173, merge 46812d7e): estimate_training, called by the POST
     /training/estimate route mounted in apps/api/app/main.py; FTF-0806 estimate_compute per
     recorded device, dated FTF-1301 rate, uncertainty and the Section 70.3 paid-start verdict.
-    Slice FTF-0703-P2 (PR #1188): the measured preflight calibration (migration 0053,
-    workers/training/preflight_calibration.py, the preflight-calibration worker entry) is the
-    estimate's throughput for the very device it was measured on. Real-GPU clauses proven on a
-    simulated GPU and owed on real hardware (CLAUDE.md "GPU evidence until release"); the live
-    path is BLOCKED_EXTERNAL on a host without an NVIDIA GPU.
-  proof_state: L1-PROVEN
+    Slice FTF-0703-P2 (PR #1188, merge 8d7f6749): the measured preflight calibration (migration
+    0053, workers/training/preflight_calibration.py, the preflight-calibration worker entry) is the
+    estimate's throughput for the very device it was measured on. CERTIFIED 2026-12-02 as a whole
+    task by an independent L2 review (P1 certified earlier the same day; P2: 37 of 38 code mutants
+    and 6 of 7 migration mutants RED, cross-tenant and cross-project attacks as the app role
+    refused, the API never probes a GPU). Real-GPU clauses are proven on a simulated GPU and owed
+    on real hardware before the release gate (CLAUDE.md "GPU evidence until release";
+    docs/certifications/gpu-owed.md); the live path is BLOCKED_EXTERNAL on a host without an
+    NVIDIA GPU. Backlog FTF-0703-F1: plausibility bound and age limit for a calibration, the
+    device UUID from the probe, part F of the proofs, the all-devices-BLOCKED status, the
+    undeclared 422. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: estimate_training
   proving_test: tests/tasks/test_ftf_0703.py
 FTF-0704:
@@ -9703,10 +9709,10 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
@@ -9718,7 +9724,13 @@ FTF-0705:
     CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
     now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
     hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+    DECERTIFIED 2026-12-02 (Law 2 and Law 15; earlier evidence 3525b223): the torch probe runs in
+    torch's own device order while the device facts come from nvidia-smi in PCI order, and nothing
+    cross-checks them, so on a host with different GPU models qualified_device_indices can name a
+    card that was never qualified (found by the FTF-R003-P2 review: a 24 GiB job ran on a 16 GiB
+    card and was reported completed). Fix slice FTF-0705-F1; requalification by an independent
+    review after it merges.
+  proof_state: L1-PROVEN
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
@@ -9949,7 +9961,12 @@ FTF-0804:
     the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
     qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
     eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
-    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run.
+    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run. P4: service identity and
+    private object storage (declared workload_identity or secret_reference, the closed cloud injection
+    table, one audience-bound projected token, credentials only by secretKeyRef, the endpoint on the
+    allowed egress and private in every answer, bucket and prefix from organisation and project;
+    FTF-0805 requalified); proven on kind with an in-cluster S3 store; cloud IAM enforcement stays
+    BLOCKED_EXTERNAL with exact commands.
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -10027,6 +10044,11 @@ FTF-0808:
     reconciliation_alert event; proven on live Postgres (test_ftf_0808_p2_reconciliation.py) and on
     kind (byoc-kubernetes-integration). The local path ran on a simulated GPU inventory (owner rule
     2026-12-02, docs/certifications/gpu-owed.md). The Temporal activity registration is FTF-0801.
+    F1 (certifier return): migration 0054_byoc_lease_scope stores each BYOC lease's scope (sha256 of
+    provider, live kube-system UID, namespace; immutable); a BYOC terminate-verified/reconcile reads
+    the live scope and refuses another scope before any record write or delete; "job not found" is
+    believed only when the shared lease is released (the provider releases it itself only in the
+    matching scope with nothing of the Job left); no database is the typed refusal on both paths.
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
@@ -12359,10 +12381,10 @@ FTF-1503:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1503.py
 FTF-1504:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: IDOR suite
-  evidence_hash: ''
+  evidence_hash: 38d54774a402e01e4ca9b386ab89dade9f9f4ede
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
@@ -12378,9 +12400,14 @@ FTF-1504:
     its positive control unless it is exactly an entry of the closed UNROUTABLE_UPSTREAM table
     (GitHub 502: resolve-ref x3, source-snapshot x4), with faults legacy-ingestion-watermark
     and github-upstream-answers RED; ingestions seeded through the store's own API; the probe
-    model_id slot driven (no NOT_EXERCISED cell). PROVISIONAL / L1-PROVEN, awaiting
-    Control-plane L2.
-  proof_state: L1-PROVEN
+    model_id slot driven (no NOT_EXERCISED cell). CERTIFIED 2026-12-02 as a whole task by an
+    independent L2 review at main 38d54774 (fix PR #1204; round 1 returned because 33 own cells
+    passed on HTTP 500): 136/136 route-verbs registered, 2943 live cells with 0 failed, all
+    seven faults RED, no cell passes on a server error outside the seven counted GitHub 502s.
+    Backlog FTF-1504-F4: role sets per route against the RBAC matrix, row-content comparison in
+    the side-effect digest, the GitHub pattern tied to the seed's ref. Not self-certified
+    (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1504.py
 FTF-1505:
