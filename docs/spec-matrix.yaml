@@ -13518,7 +13518,7 @@ FTF-1804:
     kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-H001, FTF-H027.
     PROVISIONAL: docs/operations/data_flow_diagrams.md, with no production code (its `files` name
     only the page and its proof). The map is derived from the code and checked against it: the 12
-    boundary surfaces and the committed manifest's endpoints, profile and digest; the 37 routers
+    boundary surfaces and the committed manifest's endpoints, profile and digest; the 38 routers
     mounted on the real app; the 10 process entry points and their commands; the 55 outbound call
     sites (import-resolved, with their computed route, boundary surface and live or library-only
     wiring); the cluster and Temporal clients. Every flow is drawn once in Mermaid with its trust

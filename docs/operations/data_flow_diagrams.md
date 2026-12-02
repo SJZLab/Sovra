@@ -1,7 +1,7 @@
 # Data-flow diagrams (FTF-1804)
 
-Version 1. Written against `relay/FTF-H027-P4c1-r1` at 7d3560b6 (2026-12-02). That branch adds the
-`gateway` boundary surface.
+Version 1. Written against `main` at 5e8e57a4 (2026-12-02), merged with `relay/FTF-H027-P4c1-r1` at
+7d3560b6. That branch adds the `gateway` boundary surface.
 
 This page maps where Factory data goes. It covers seven categories: source, browser, control, data,
 history, model and telemetry. It describes what the code does, not what the Release 1
@@ -225,7 +225,7 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
 
 ```yaml data-flow-map
 version: 1
-written_against: 7d3560b6
+written_against: 5e8e57a4 + 7d3560b6
 profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
@@ -257,7 +257,7 @@ flows:
   F10: {category: control, from: api, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "Connection secret references resolved"}
   F11: {category: model, from: api, to: hf, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "Hugging Face revision and file digests, read by reference"}
   F12: {category: control, from: api, to: components, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Component binding validation and health checks"}
-  F13: {category: data, from: api, to: argilla, surface: null, trust_boundary: TB8, crosses: content, summary: "Review records read from Argilla for an approved export"}
+  F13: {category: data, from: api, to: argilla, surface: null, trust_boundary: TB8, crosses: content, summary: "Review queues, items, responses and reviewer sync with Argilla; records read for an approved export"}
   F14: {category: model, from: trainw, to: mlflow, surface: null, trust_boundary: TB4, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
@@ -308,6 +308,7 @@ route_groups:
   - {builder: build_training_experiment_router, module: app.training.training_experiment_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
   - {builder: build_training_estimate_router, module: app.training.training_estimate_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
   - {builder: build_review_export_router, module: app.reviews.review_export_routes, category: data, flows: [F01, F03, F04, F10, F12, F13]}
+  - {builder: build_review_queue_router, module: app.reviews.review_queue_routes, category: data, flows: [F01, F03, F10, F12, F13]}
 entry_points:
   - {module: app.auth.membership_admin_cli, commands: [grant, revoke], flows: [F23]}
   - {module: app.config.docker_local_stack, commands: [], flows: [F24]}
