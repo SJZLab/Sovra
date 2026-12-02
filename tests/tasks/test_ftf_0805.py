@@ -2133,6 +2133,83 @@ def section_r() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# S FTF-0804-P1 round 2 (B1): every NetworkPolicy in the namespace is checked for open rules,
+#   whatever its podSelector -- controller-added pod labels cannot be enumerated in advance
+# ------------------------------------------------------------------------------------------------
+
+
+def _extra_policy(name: str, selector: dict, spec: dict) -> FakeCluster:
+    c = FakeCluster()
+    c.netpols.append({"metadata": {"name": name}, "spec": {"podSelector": selector, **spec}})
+    return c
+
+
+def section_s() -> None:
+    org_only = {"matchLabels": {"sovra.io/organization-id": "org-1"}}
+    job_name = {"matchLabels": {"batch.kubernetes.io/job-name": "sovra-job-x"}}
+    for tag, desc, selector, spec, code in (
+        (
+            "S1",
+            "egress [{}] on a policy selecting only a tenant label",
+            org_only,
+            {"policyTypes": ["Egress"], "egress": [{}]},
+            "network_policy_egress_open",
+        ),
+        (
+            "S2",
+            "egress to 0.0.0.0/0 on a policy selecting only the controller's job-name label",
+            job_name,
+            {"policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]},
+            "network_policy_egress_open",
+        ),
+        (
+            "S3",
+            "ingress [{}] on a policy selecting nothing the job carries",
+            {"matchLabels": {"app": "other"}},
+            {"policyTypes": ["Ingress"], "ingress": [{}]},
+            "network_policy_ingress_open",
+        ),
+        (
+            "S4",
+            "egress to every namespace on a non-selecting policy",
+            org_only,
+            {"policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {}}]}]},
+            "network_policy_egress_open",
+        ),
+    ):
+        r = blocked(tag, desc, _extra_policy("non-selecting", selector, spec), {code})
+        check(
+            tag,
+            "the non-selecting policy is named",
+            any(f.detail == "non-selecting" for f in r.findings),
+        )
+    r = admit(
+        _extra_policy(
+            "closed",
+            org_only,
+            {"policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.5/32"}}]}]},
+        )
+    )
+    check(
+        "S5",
+        "a closed non-selecting policy is fine -> ADMITTED",
+        isinstance(r, psp.ProvisioningAdmitted),
+    )
+    r = admit(
+        _extra_policy(
+            "closed",
+            org_only,
+            {"policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.5/32"}}]}]},
+        )
+    )
+    check(
+        "S6",
+        "a non-selecting policy is not counted as the job's own egress policy",
+        set(r.evidence["network_policies"]) == {"jobs-egress"},
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -2146,6 +2223,7 @@ def main() -> None:
         section_h,
         section_k,
         section_r,
+        section_s,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

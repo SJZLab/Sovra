@@ -144,7 +144,7 @@ x-byoc-kubernetes:
     REFUSED: 3
     BLOCKED: 3
     USAGE_ERROR: 2
-  job_states: [pending, running, succeeded, failed, terminating]
+  job_states: [pending, running, succeeding, succeeded, failing, failed, terminating]
   tenant_labels: [sovra.io/organization-id, sovra.io/project-id, sovra.io/lease-id]
   gpu_isolation_env: [NVIDIA_VISIBLE_DEVICES, NVIDIA_DRIVER_CAPABILITIES]
   default_gpu_toleration_keys: [nvidia.com/gpu]
@@ -152,6 +152,7 @@ x-byoc-kubernetes:
     - invalid_request
     - namespace_not_assigned_to_tenant
     - namespace_project_unbound
+    - namespace_changed_during_admission
     - holder_conflict
     - job_not_found
     - logs_not_available
@@ -163,6 +164,8 @@ x-byoc-kubernetes:
     - job_create_failed
     - job_state_unknown
     - termination_unverified
+    - job_template_mutated
+    - log_redaction_failed
     - gpu_isolation_violated
 components:
   schemas:

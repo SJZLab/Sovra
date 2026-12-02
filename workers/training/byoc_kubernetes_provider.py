@@ -70,6 +70,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal, cast
 
+from packages.security.log_redaction import LogRedactionError, redact_text
+
 from workers.training.provisioning_security_policies import (
     GPU_RESOURCE,
     Endpoint,
@@ -109,12 +111,21 @@ __all__ = [
 
 PROVIDER_KIND = "byoc_kubernetes"
 OPERATIONS: tuple[str, ...] = ("validate", "provision", "get_status", "get_logs", "terminate")
-JOB_STATES: tuple[str, ...] = ("pending", "running", "succeeded", "failed", "terminating")
+JOB_STATES: tuple[str, ...] = (
+    "pending",
+    "running",
+    "succeeding",
+    "succeeded",
+    "failing",
+    "failed",
+    "terminating",
+)
 # REFUSED: the request or the tenant scope is wrong; nothing about the cluster is implied.
 REFUSAL_CODES: tuple[str, ...] = (
     "invalid_request",
     "namespace_not_assigned_to_tenant",
     "namespace_project_unbound",
+    "namespace_changed_during_admission",
     "holder_conflict",
     "job_not_found",
     "logs_not_available",
@@ -128,6 +139,8 @@ BLOCKED_CODES: tuple[str, ...] = (
     "job_create_failed",
     "job_state_unknown",
     "termination_unverified",
+    "job_template_mutated",
+    "log_redaction_failed",
     "gpu_isolation_violated",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
@@ -135,14 +148,21 @@ PROJECT_LABEL = "sovra.io/project-id"
 LEASE_LABEL = "sovra.io/lease-id"
 HOLDER_LABEL = "sovra.io/holder-digest"
 FINGERPRINT_ANNOTATION = "sovra.io/request-fingerprint"
-ADMISSION_ANNOTATION = "sovra.io/admitted-pod-digest"
+# sha256 of the Pod spec the API server returned for the server-side dry run (defaults applied).
+ADMISSION_ANNOTATION = "sovra.io/server-defaulted-pod-spec-digest"
 JOB_NAME_PREFIX = "sovra-job-"
 KUBECTL_TIMEOUT_SECONDS = 60.0
 DELETE_TIMEOUT_SECONDS = 180
 MAX_HOLDER_REF_CHARS = 128
 MAX_COMMAND_ARGS = 64
 MAX_ARG_CHARS = 1024
-MAX_LOG_BYTES = 1024 * 1024
+# Bounded so the fetched text (limit + LOG_FETCH_MARGIN_BYTES) stays within FTF-0904's redaction
+# input bound (packages/security/log_redaction.MAX_TEXT_LENGTH, 262144 characters).
+MAX_LOG_BYTES = 248 * 1024
+# Read past the limit, redact the whole text, then cut: a secret that straddles the limit is
+# redacted before the cut, never returned half. An answer that reaches the fetch bound loses its
+# last, incomplete line before redaction (a secret cut there could no longer be recognised).
+LOG_FETCH_MARGIN_BYTES = 4096
 DEFAULT_LOG_BYTES = 64 * 1024
 MAX_DETAIL_CHARS = 240
 SCRATCH_VOLUME = "scratch"
@@ -161,7 +181,43 @@ _TAINT_EFFECTS_BLOCKING = ("NoSchedule", "NoExecute")
 _LABEL_KEY = re.compile(r"([a-z0-9.-]{1,253}/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
 GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
 # Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
-_DECISIVE_CONDITIONS = ("Complete", "Failed", "Suspended")
+_DECISIVE_CONDITIONS = (
+    "Complete",
+    "Failed",
+    "Suspended",
+    "FailureTarget",
+    "SuccessCriteriaMet",
+)
+# Labels the Job controller adds to every Job's pod template, and the Job metadata field each
+# one must equal (Kubernetes >= 1.27 sets both the legacy and the batch.kubernetes.io forms).
+_CONTROLLER_LABELS = {
+    "controller-uid": "uid",
+    "batch.kubernetes.io/controller-uid": "uid",
+    "job-name": "name",
+    "batch.kubernetes.io/job-name": "name",
+}
+# The Pod-spec fields compared between the admitted (dry-run) Pod and the live Job's template.
+# Pod-only admission plugins (DefaultTolerationSeconds, Priority) add tolerations / priority to a
+# Pod but never to a template, so those are compared against what was sent instead.
+_TEMPLATE_FIELDS = (
+    "containers",
+    "initContainers",
+    "ephemeralContainers",
+    "volumes",
+    "securityContext",
+    "serviceAccountName",
+    "automountServiceAccountToken",
+    "hostNetwork",
+    "hostPID",
+    "hostIPC",
+    "hostUsers",
+    "shareProcessNamespace",
+    "restartPolicy",
+    "runtimeClassName",
+    "nodeName",
+    "nodeSelector",
+    "affinity",
+)
 _CONDITION_STATUSES = ("True", "False", "Unknown")
 
 
@@ -237,7 +293,6 @@ class AdmissionPolicy:
     probe_image: str
     allowed_egress: Endpoint
     denied_egress: Endpoint
-    read_only_root_filesystem: bool = True
 
     def __post_init__(self) -> None:
         # FTF-0805's own target validation, at configuration time: the ServiceAccount, the job
@@ -251,7 +306,7 @@ class AdmissionPolicy:
             allowed_egress=self.allowed_egress,
             denied_egress=self.denied_egress,
             gpu_count=0,
-            read_only_root_filesystem=self.read_only_root_filesystem,
+            read_only_root_filesystem=True,
         )
 
 
@@ -274,7 +329,7 @@ class KubernetesJobLease:
     image: str
     gpu_count: int
     request_fingerprint: str
-    admitted_pod_digest: str
+    server_defaulted_pod_spec_digest: str
     submitted_at: str
     replayed: bool
     admission_evidence: Mapping[str, object] = field(default_factory=dict)
@@ -293,7 +348,7 @@ class KubernetesJobLease:
             "image": self.image,
             "gpu_count": self.gpu_count,
             "request_fingerprint": self.request_fingerprint,
-            "admitted_pod_digest": self.admitted_pod_digest,
+            "server_defaulted_pod_spec_digest": self.server_defaulted_pod_spec_digest,
             "submitted_at": self.submitted_at,
             "replayed": self.replayed,
             "admission_evidence": dict(self.admission_evidence),
@@ -344,6 +399,7 @@ class KubernetesJobLogs:
     byte_count: int
     limit_bytes: int
     truncated: bool
+    redacted: Literal[True]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -355,6 +411,7 @@ class KubernetesJobLogs:
             "byte_count": self.byte_count,
             "limit_bytes": self.limit_bytes,
             "truncated": self.truncated,
+            "redacted": self.redacted,
         }
 
 
@@ -779,6 +836,10 @@ def _conditions(status: object) -> dict[str, str] | None:
     return out
 
 
+def _dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 class _ClusterUnreadable(Exception):
     """A read the provider needed could not be made; the caller turns it into BLOCKED."""
 
@@ -920,7 +981,7 @@ class BYOCKubernetesProvider:
             image=request.image,
             gpu_count=request.gpu_count,
             request_fingerprint=fingerprint,
-            admitted_pod_digest=str(annotations.get(ADMISSION_ANNOTATION, "")),
+            server_defaulted_pod_spec_digest=str(annotations.get(ADMISSION_ANNOTATION, "")),
             submitted_at=str(metadata.get("creationTimestamp")),
             replayed=replayed,
             admission_evidence=admission_evidence,
@@ -974,30 +1035,91 @@ class BYOCKubernetesProvider:
             )
         return pool
 
-    def _namespace_refusal(self, operation: str) -> Unsuccessful | None:
-        """Default deny: the namespace must carry this organization AND this project."""
+    def _assigned_namespace(self, operation: str) -> str | Unsuccessful:
+        """The namespace's UID when it is this tenant's (organization AND project labels), else a
+        typed refusal; an unreadable or malformed namespace is BLOCKED."""
         try:
             namespace = self._get_json(("get", "namespace", self._namespace))
-            labels = _object(_object(namespace or {}, "metadata"), "labels")
+            metadata = _object(namespace or {}, "metadata")
+            labels = _object(metadata, "labels")
         except _ClusterUnreadable as exc:
             return _blocked(operation, "cluster_unreachable", str(exc))
         except _Malformed:
             return _blocked(operation, "cluster_unreachable", "malformed namespace object")
         assigned = self._tenant_labels()
         seen = {key: labels.get(key) for key in assigned}
-        if seen == assigned:
-            return None
-        if seen[ORGANIZATION_LABEL] == assigned[ORGANIZATION_LABEL] and seen[PROJECT_LABEL] is None:
+        if seen != assigned:
+            if (
+                seen[ORGANIZATION_LABEL] == assigned[ORGANIZATION_LABEL]
+                and seen[PROJECT_LABEL] is None
+            ):
+                return _refused(
+                    operation,
+                    "namespace_project_unbound",
+                    f"namespace {self._namespace} carries no {PROJECT_LABEL} label",
+                )
             return _refused(
                 operation,
-                "namespace_project_unbound",
-                f"namespace {self._namespace} carries no {PROJECT_LABEL} label",
+                "namespace_not_assigned_to_tenant",
+                f"namespace {self._namespace} is not assigned to this organization and project",
             )
-        return _refused(
-            operation,
-            "namespace_not_assigned_to_tenant",
-            f"namespace {self._namespace} is not assigned to this organization and project",
+        uid = metadata.get("uid")
+        if not isinstance(uid, str) or not uid:
+            return _blocked(operation, "cluster_unreachable", "the namespace has no uid")
+        return uid
+
+    def _delete_and_verify(self, name: str, lease_id: str) -> str | None:
+        """Foreground-delete the Job, then verify no Job or pod of the lease remains. None when
+        verified; otherwise what could not be verified."""
+        deleted = self._kubectl(
+            (
+                "-n",
+                self._namespace,
+                "delete",
+                "job",
+                name,
+                "--cascade=foreground",
+                "--wait=true",
+                f"--timeout={DELETE_TIMEOUT_SECONDS}s",
+            ),
+            timeout=DELETE_TIMEOUT_SECONDS + 30,
         )
+        if deleted.returncode != 0 and not _api_error(deleted, "NotFound"):
+            return _first_line(deleted)
+        try:
+            left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
+        except _ClusterUnreadable as exc:
+            return str(exc)
+        if left:
+            return f"{left} object(s) of the job remain"
+        return None
+
+    def _template_drift(
+        self, job: Mapping[str, object], admitted: Mapping[str, object], sent: Mapping[str, object]
+    ) -> list[str]:
+        """Fields where the live Job's pod template differs from the admitted Pod (or, for
+        labels and tolerations, from what was sent)."""
+        template = _dict(_dict(job).get("spec")).get("template")
+        if not isinstance(template, dict):
+            return ["template"]
+        live, live_meta = _dict(template.get("spec")), _dict(template.get("metadata"))
+        pod_spec, sent_spec = _dict(admitted.get("spec")), _dict(sent.get("spec"))
+        drift = [f for f in _TEMPLATE_FIELDS if live.get(f) != pod_spec.get(f)]
+        if live.get("tolerations") != sent_spec.get("tolerations"):
+            drift.append("tolerations")
+        job_meta = _dict(_dict(job).get("metadata"))
+        controller = {key: job_meta.get(value_key) for key, value_key in _CONTROLLER_LABELS.items()}
+        sent_labels = _dict(_dict(sent.get("metadata")).get("labels"))
+        live_labels = _dict(live_meta.get("labels"))
+        # The API server adds exactly its own selector labels (the Job's name and uid) to the
+        # template; anything else that differs from what was sent is drift.
+        expected = {
+            **sent_labels,
+            **{key: controller[key] for key in controller.keys() & live_labels.keys()},
+        }
+        if live_labels != expected:
+            drift.append("labels")
+        return drift
 
     def _pod_manifest(
         self,
@@ -1007,25 +1129,24 @@ class BYOCKubernetesProvider:
         lease_id: str,
         pool: GpuPool | None,
     ) -> tuple[ProvisioningTarget, dict[str, object]]:
+        # B1: admission sees the FULL label set the Job's pods carry (policy, tenant and lease
+        # labels), so the probes are selected by exactly the NetworkPolicies the job pod is.
+        labels = {**dict(policy.job_labels), **self._tenant_labels(), LEASE_LABEL: lease_id}
         target = ProvisioningTarget(
             namespace=self._namespace,
             service_account=policy.service_account,
-            job_labels=policy.job_labels,
+            job_labels=labels,
             job_image=request.image,
             probe_image=policy.probe_image,
             allowed_egress=policy.allowed_egress,
             denied_egress=policy.denied_egress,
             gpu_count=request.gpu_count,
-            read_only_root_filesystem=policy.read_only_root_filesystem,
+            read_only_root_filesystem=True,
         )
         pod = build_job_pod_manifest(target, name)
         metadata = cast(dict, pod["metadata"])
         spec = cast(dict, pod["spec"])
-        metadata["labels"] = {
-            **dict(policy.job_labels),
-            **self._tenant_labels(),
-            LEASE_LABEL: lease_id,
-        }
+        metadata["labels"] = dict(labels)
         amounts = {
             "cpu": f"{request.cpu_millicores}m",
             "memory": f"{request.memory_mib}Mi",
@@ -1069,9 +1190,9 @@ class BYOCKubernetesProvider:
             uid = None
         if not isinstance(uid, str) or not uid:
             return _blocked("validate", "cluster_unreachable", "kube-system has no uid")
-        refused = self._namespace_refusal("validate")
-        if refused is not None:
-            return refused
+        checked = self._assigned_namespace("validate")
+        if not isinstance(checked, str):
+            return checked
         pool = self._discover_gpu_pool("validate")
         if not isinstance(pool, GpuPool):
             return pool
@@ -1095,9 +1216,9 @@ class BYOCKubernetesProvider:
     def provision_now(self, request: KubernetesJobRequest) -> ProvisionResult:
         if not _request_valid(request):
             return _refused("provision", "invalid_request", "the request is malformed")
-        refused = self._namespace_refusal("provision")
-        if refused is not None:
-            return refused
+        checked = self._assigned_namespace("provision")
+        if not isinstance(checked, str):
+            return checked
         fingerprint = request.fingerprint(self._org, self._project)
         name = self._job_name(request.holder_ref)
         try:
@@ -1171,6 +1292,18 @@ class BYOCKubernetesProvider:
                 },
             },
         }
+        # B3: the namespace may have been relabelled or replaced while admission ran (minutes).
+        recheck = self._assigned_namespace("provision")
+        if isinstance(recheck, KubernetesJobBlocked):
+            return recheck
+        namespace_info = evidence.get("namespace")
+        admitted_uid = namespace_info.get("uid") if isinstance(namespace_info, dict) else None
+        if not isinstance(recheck, str) or {recheck, admitted_uid} != {checked}:
+            return _refused(
+                "provision",
+                "namespace_changed_during_admission",
+                f"namespace {self._namespace} changed between the tenant check and the create",
+            )
         created = self._kubectl(
             ("create", "-o", "json", "-f", "-"),
             stdin=json.dumps(job),
@@ -1192,6 +1325,21 @@ class BYOCKubernetesProvider:
             obj = None
         if not isinstance(obj, dict) or not self._owned(obj, lease_id):
             return _blocked("provision", "job_state_unknown", "the created job could not be read")
+        # The live Job, read back: a Job-level mutating webhook may have changed its template.
+        try:
+            live = self._get_json(("-n", self._namespace, "get", "job", name))
+        except _ClusterUnreadable:
+            live = None
+        drift = self._template_drift(live or {}, admitted.job_manifest, pod)
+        if _dict(_dict(live).get("metadata")).get("uid") != _dict(obj.get("metadata")).get("uid"):
+            drift.append("uid")  # not the Job that was just created (deleted and recreated)
+        if drift:
+            cleanup = self._delete_and_verify(name, lease_id)
+            if cleanup is not None:
+                detail = f"job template mutated ({', '.join(drift)}); cleanup unverified: {cleanup}"
+                return _blocked("provision", "termination_unverified", detail)
+            detail = f"the live job template differs from the admitted pod: {', '.join(drift)}"
+            return _blocked("provision", "job_template_mutated", detail)
         return self._lease_from_job(obj, request, fingerprint, False, evidence)
 
     async def get_status(self, lease_id: str) -> StatusResult:
@@ -1211,14 +1359,19 @@ class BYOCKubernetesProvider:
         if not all(type(v) is int and v >= 0 for v in counts.values()):
             return _blocked("get_status", "job_state_unknown", "job status counts are unreadable")
         decisive = [conditions.get(t) for t in _DECISIVE_CONDITIONS]
-        complete, failed, suspended = (value == "True" for value in decisive)
-        if "Unknown" in decisive or suspended or (complete and failed):
+        complete, failed, suspended, failure_target, success_met = (v == "True" for v in decisive)
+        succeeding, failing = complete or success_met, failed or failure_target
+        if "Unknown" in decisive or suspended or (succeeding and failing):
             detail = "the job reports an unknown, suspended or contradictory condition"
             return _blocked("get_status", "job_state_unknown", detail)
         if complete:
             state = "succeeded"
         elif failed:
             state = "failed"
+        elif success_met:
+            state = "succeeding"
+        elif failure_target:
+            state = "failing"
         elif metadata.get("deletionTimestamp"):
             state = "terminating"
         elif counts["ready"] > 0:
@@ -1262,8 +1415,9 @@ class BYOCKubernetesProvider:
         pod_name = str((pod.get("metadata") or {}).get("name"))
         if (pod.get("status") or {}).get("phase") == "Pending":
             return _refused("get_logs", "logs_not_available", "the job's pod has not started")
+        fetch = limit_bytes + LOG_FETCH_MARGIN_BYTES
         result = self._kubectl(
-            ("-n", self._namespace, "logs", pod_name, f"--limit-bytes={limit_bytes}"),
+            ("-n", self._namespace, "logs", pod_name, f"--limit-bytes={fetch}"),
             timeout=KUBECTL_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
@@ -1272,16 +1426,31 @@ class BYOCKubernetesProvider:
             if _api_error(result, "NotFound"):
                 return _refused("get_logs", "logs_not_available", "the job's pod is gone")
             return _blocked("get_logs", "cluster_unreachable", _first_line(result))
-        size = len(result.stdout.encode("utf-8"))
+        # B2: bounded here (kubectl's own bound is not trusted) and redacted (FTF-0904) before it
+        # leaves the provider: cut at the fetch bound, redact the whole text, then cut to the limit.
+        raw = result.stdout.encode("utf-8")
+        cut_at_fetch = len(raw) >= fetch
+        fetched_bytes = raw[:fetch]
+        if cut_at_fetch:
+            # The answer was cut at the fetch bound: its last line may end inside a secret that
+            # the redactor can no longer recognise, so that incomplete line is dropped.
+            fetched_bytes = fetched_bytes[: fetched_bytes.rfind(b"\n") + 1]
+        fetched = fetched_bytes.decode("utf-8", errors="ignore")
+        try:
+            redacted = redact_text(fetched).encode("utf-8")
+        except LogRedactionError:
+            return _blocked("get_logs", "log_redaction_failed", "the log could not be redacted")
+        text = redacted[:limit_bytes].decode("utf-8", errors="ignore")
         return KubernetesJobLogs(
             provider="byoc_kubernetes",
             status="LOGS",
             lease_id=lease_id,
             pod_name=pod_name,
-            text=result.stdout,
-            byte_count=size,
+            text=text,
+            byte_count=len(text.encode("utf-8")),
             limit_bytes=limit_bytes,
-            truncated=size >= limit_bytes,
+            truncated=cut_at_fetch or len(redacted) > limit_bytes,
+            redacted=True,
         )
 
     async def terminate(self, lease_id: str) -> TerminateResult:
@@ -1294,29 +1463,9 @@ class BYOCKubernetesProvider:
             return job
         metadata = job.get("metadata") or {}
         name, uid = str(metadata.get("name")), str(metadata.get("uid"))
-        deleted = self._kubectl(
-            (
-                "-n",
-                self._namespace,
-                "delete",
-                "job",
-                name,
-                "--cascade=foreground",
-                "--wait=true",
-                f"--timeout={DELETE_TIMEOUT_SECONDS}s",
-            ),
-            timeout=DELETE_TIMEOUT_SECONDS + 30,
-        )
-        if deleted.returncode != 0 and not _api_error(deleted, "NotFound"):
-            return _blocked("terminate", "termination_unverified", _first_line(deleted))
-        try:
-            left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
-        except _ClusterUnreadable as exc:
-            return _blocked("terminate", "termination_unverified", str(exc))
-        if left:
-            return _blocked(
-                "terminate", "termination_unverified", f"{left} object(s) of the job remain"
-            )
+        unverified = self._delete_and_verify(name, lease_id)
+        if unverified is not None:
+            return _blocked("terminate", "termination_unverified", unverified)
         return KubernetesJobCancelled(
             provider="byoc_kubernetes",
             status="TERMINATED",

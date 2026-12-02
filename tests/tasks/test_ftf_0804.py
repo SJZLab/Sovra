@@ -124,7 +124,7 @@ class FakeK8s:
         self.namespace: dict | None = {
             "metadata": {
                 "name": NS,
-                "uid": "ns-uid",
+                "uid": "ns-uid-1",
                 "labels": {
                     bk.ORGANIZATION_LABEL: ORG,
                     bk.PROJECT_LABEL: PROJ,
@@ -142,6 +142,7 @@ class FakeK8s:
         self.delete_keeps = False
         self.create_stdout: str | None = None
         self.race: dict | None = None
+        self.create_mutate = None  # a Job-level mutating webhook: changes the stored Job
         self.calls: list[tuple] = []
         self.uid = 0
 
@@ -197,6 +198,14 @@ class FakeK8s:
                 )
             self.uid += 1
             job["metadata"]["uid"] = f"job-uid-{self.uid}"
+            # Like the real API server: the Job controller's selector labels go on the template.
+            for key, field in bk._CONTROLLER_LABELS.items():
+                job["spec"]["template"]["metadata"]["labels"][key] = job["metadata"][field]
+            job["spec"]["selector"] = {
+                "matchLabels": {"batch.kubernetes.io/controller-uid": job["metadata"]["uid"]}
+            }
+            if self.create_mutate is not None:
+                self.create_mutate(job)
             job["metadata"]["creationTimestamp"] = "2026-12-01T12:00:00Z"
             self.jobs[name] = job
             return R(
@@ -265,14 +274,22 @@ def gpu_cluster(gpus: str = "2", **node_kw) -> FakeK8s:
 class Admit:
     """Records what the provider handed to admission and answers ADMITTED or BLOCKED."""
 
-    def __init__(self, admitted: bool = True, mutate=None) -> None:
+    def __init__(self, admitted: bool = True, during=None, evidence=None, mutate=None) -> None:
         self.admitted = admitted
         self.mutate = mutate  # a mutating webhook: changes the object the API server returns
+        self.during = during  # something that happens to the cluster while admission runs
+        self.evidence = evidence
         self.calls: list[tuple] = []
 
     def __call__(self, target, kubectl, *, job_manifest=None, clock=None):
         self.calls.append((target, kubectl, job_manifest, clock))
-        evidence = {"job_pod_admitted_digest": "d" * 64, "probe_run_id": "run1"}
+        if self.during is not None:
+            self.during()
+        evidence = self.evidence or {
+            "job_pod_admitted_digest": "d" * 64,
+            "probe_run_id": "run1",
+            "namespace": {"uid": "ns-uid-1"},
+        }
         if self.admitted:
             returned = copy.deepcopy(job_manifest)
             if self.mutate is not None:
@@ -324,6 +341,10 @@ def add_pod(
             "status": {"phase": phase},
         }
     )
+
+
+def _without_controller(labels: dict) -> dict:
+    return {k: v for k, v in labels.items() if k not in bk._CONTROLLER_LABELS}
 
 
 def is_refused(result, code: str, op: str) -> bool:
@@ -509,7 +530,6 @@ def section_a() -> None:
             "identical allowed and denied endpoints",
             dict(denied_egress=psp.Endpoint("10.0.0.5", 8080)),
         ),
-        ("A47", "a non-bool root filesystem flag", dict(read_only_root_filesystem="yes")),
     ):
         try:
             policy(**over)
@@ -546,7 +566,13 @@ def section_b() -> None:
         "the admission target carries the namespace, SA, labels, request image, gpu count and endpoints",
         target.namespace == NS
         and target.service_account == SA
-        and dict(target.job_labels) == JOB_LABELS
+        and dict(target.job_labels)
+        == {
+            **JOB_LABELS,
+            bk.ORGANIZATION_LABEL: ORG,
+            bk.PROJECT_LABEL: PROJ,
+            bk.LEASE_LABEL: lease.lease_id,
+        }
         and target.job_image == IMG
         and target.probe_image == PROBE_IMG
         and target.gpu_count == 0
@@ -559,8 +585,8 @@ def section_b() -> None:
     check("B5", "the Job's pod template spec IS the admitted pod spec", tmpl["spec"] == pod["spec"])
     check(
         "B6",
-        "the Job's template labels are the admitted pod labels",
-        tmpl["metadata"]["labels"] == pod["metadata"]["labels"],
+        "the Job's template labels are the admitted pod labels (plus only the controller's own)",
+        _without_controller(tmpl["metadata"]["labels"]) == pod["metadata"]["labels"],
     )
     labels = pod["metadata"]["labels"]
     check(
@@ -652,7 +678,7 @@ def section_b() -> None:
         "the lease reports what the API server returned",
         lease.job_uid == "job-uid-1"
         and lease.submitted_at == "2026-12-01T12:00:00Z"
-        and lease.admitted_pod_digest == "d" * 64
+        and lease.server_defaulted_pod_spec_digest == "d" * 64
         and lease.request_fingerprint == request().fingerprint(ORG, PROJ)
         and lease.organization_id == ORG
         and lease.project_id == PROJ
@@ -672,7 +698,12 @@ def section_b() -> None:
         "B19",
         "to_dict carries every field",
         set(d) == {f for f in bk.KubernetesJobLease.__dataclass_fields__}
-        and d["admission_evidence"] == {"job_pod_admitted_digest": "d" * 64, "probe_run_id": "run1"}
+        and d["admission_evidence"]
+        == {
+            "job_pod_admitted_digest": "d" * 64,
+            "probe_run_id": "run1",
+            "namespace": {"uid": "ns-uid-1"},
+        }
         and d["lease_id"] == lease.lease_id
         and d["replayed"] is False
         and d["job_uid"] == "job-uid-1",
@@ -810,16 +841,12 @@ def section_b() -> None:
             tag, f"{desc} -> {code}, no admission, no Job", ok and not aa.calls and not creates(kk)
         )
 
-    # A writable-root policy reaches admission unchanged.
-    k4, a4 = FakeK8s(), Admit()
-    provider(k4, a4, adm=policy(read_only_root_filesystem=False)).provision_now(request())
-    check(
-        "B32",
-        "read_only_root_filesystem=False reaches the admission target and the pod",
-        a4.calls[0][0].read_only_root_filesystem is False
-        and a4.calls[0][2]["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"]
-        is False,
-    )
+    # A BYOC job always has a read-only root filesystem (round 2: no writable option).
+    try:
+        policy(read_only_root_filesystem=False)
+        check("B32", "an admission policy cannot ask for a writable root filesystem", False)
+    except TypeError:
+        check("B32", "an admission policy cannot ask for a writable root filesystem", True)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1310,7 +1337,14 @@ def section_e() -> None:
     check(
         "E4",
         "kubectl logs is bounded by --limit-bytes in the bound namespace",
-        log_call == ("-n", NS, "logs", "pod-new", f"--limit-bytes={bk.DEFAULT_LOG_BYTES}"),
+        log_call
+        == (
+            "-n",
+            NS,
+            "logs",
+            "pod-new",
+            f"--limit-bytes={bk.DEFAULT_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES}",
+        ),
     )
     k.ignore_selector = True
     check(
@@ -1346,6 +1380,7 @@ def section_e() -> None:
             "byte_count": 6,
             "limit_bytes": bk.DEFAULT_LOG_BYTES,
             "truncated": False,
+            "redacted": True,
         },
     )
     for tag, lim in (("E10", 0), ("E11", bk.MAX_LOG_BYTES + 1), ("E12", "10"), ("E13", True)):
@@ -1714,7 +1749,7 @@ def section_g() -> None:
             "G3",
             "the CLI built the admission policy from its flags",
             target.service_account == SA
-            and dict(target.job_labels) == JOB_LABELS
+            and {k: v for k, v in target.job_labels.items() if k in JOB_LABELS} == JOB_LABELS
             and target.allowed_egress == psp.Endpoint("10.0.0.5", 8080)
             and target.denied_egress == psp.Endpoint("10.0.0.6", 8080)
             and target.read_only_root_filesystem is True
@@ -1830,14 +1865,11 @@ def section_g() -> None:
             "a usage error names itself on stderr",
             json.loads(err).get("status") == "USAGE_ERROR",
         )
-        rc, out10, _ = run_cli(
-            submit_argv(**{"--writable-root-filesystem": None}) + ["--writable-root-filesystem"],
-            FakeK8s(),
-        )
+        rc, out10, _ = run_cli(submit_argv() + ["--writable-root-filesystem"], FakeK8s())
         check(
             "G21",
-            "--writable-root-filesystem reaches the admission target",
-            admit.calls[-1][0].read_only_root_filesystem is False and rc == 0,
+            "byoc-kubernetes has no --writable-root-filesystem (usage error, nothing submitted)",
+            rc == 2 and out10 == {},
         )
         k3 = FakeK8s()
         rc, out11, _ = run_cli(
@@ -1995,7 +2027,7 @@ def section_i() -> None:
         check(
             tag,
             f"gpu_count={gpus}: the real admit_provisioning ADMITS the provider's pod and the Job is created",
-            isinstance(r, bk.KubernetesJobLease) and len(r.admitted_pod_digest) == 64,
+            isinstance(r, bk.KubernetesJobLease) and len(r.server_defaulted_pod_spec_digest) == 64,
         )
     fc = t0805.FakeCluster()
     fc.namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = "privileged"
@@ -2157,7 +2189,7 @@ def section_l() -> None:
         "Suspended False does not block: running",
         p.get_status_now(lease.lease_id).state == "running",
     )
-    job["status"] = {"conditions": [{"type": "FailureTarget", "status": "Unknown"}]}
+    job["status"] = {"conditions": [{"type": "PodDisruptionCondition", "status": "Unknown"}]}
     check(
         "L13",
         "Unknown on a non-decisive condition stays pending",
@@ -2366,6 +2398,582 @@ def section_l() -> None:
         "L32",
         "replay re-checks the namespace assignment first",
         is_refused(r, "namespace_not_assigned_to_tenant", "provision"),
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# Q  round 2 (L2 return): B1 admission sees the job pod's full labels, B2 redacted and bounded
+#    logs, B3 namespace re-check before create, live template read-back, 1.31 conditions
+# ------------------------------------------------------------------------------------------------
+
+
+def section_q() -> None:
+    t0805 = _load_0805()
+    # B1(a): the admission target, and so every probe pod, carries the job pod's full label set.
+    k, aa = FakeK8s(), Admit()
+    lease = submitted(k, aa)
+    target, _, pod, _ = aa.calls[0]
+    full = {
+        **JOB_LABELS,
+        bk.ORGANIZATION_LABEL: ORG,
+        bk.PROJECT_LABEL: PROJ,
+        bk.LEASE_LABEL: lease.lease_id,
+    }
+    check(
+        "Q1",
+        "admission's job_labels == the Job template's pod labels",
+        dict(target.job_labels)
+        == full
+        == pod["metadata"]["labels"]
+        == _without_controller(k.jobs[lease.job_name]["spec"]["template"]["metadata"]["labels"]),
+    )
+    fc = t0805.FakeCluster()
+    k = FakeK8s()
+    p = bk.BYOCKubernetesProvider(
+        kubectl=k,
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
+    )
+    r = p.provision_now(request())
+    probe_pods = [
+        json.loads(c[1]) for c in fc.calls if "create" in c[0] and "--dry-run=server" not in c[0]
+    ]
+    check(
+        "Q2",
+        "every probe pod FTF-0805 launched carries the tenant and lease labels too",
+        isinstance(r, bk.KubernetesJobLease)
+        and probe_pods
+        and all(
+            {k_: v for k_, v in pp["metadata"]["labels"].items() if k_ != psp.PROBE_LABEL}
+            == {
+                **JOB_LABELS,
+                bk.ORGANIZATION_LABEL: ORG,
+                bk.PROJECT_LABEL: PROJ,
+                bk.LEASE_LABEL: r.lease_id,
+            }
+            for pp in probe_pods
+        ),
+    )
+    # B1 scenario: a policy that selects only the tenant label and opens egress.
+    for tag, selector in (
+        ("Q3", {"matchLabels": {bk.ORGANIZATION_LABEL: ORG}}),
+        ("Q4", {"matchLabels": {"batch.kubernetes.io/job-name": "sovra-job-anything"}}),
+    ):
+        fc = t0805.FakeCluster()
+        fc.netpols.append(
+            {
+                "metadata": {"name": "tenant-open"},
+                "spec": {"podSelector": selector, "policyTypes": ["Egress"], "egress": [{}]},
+            }
+        )
+        k = FakeK8s()
+        p = bk.BYOCKubernetesProvider(
+            kubectl=k,
+            organization_id=ORG,
+            project_id=PROJ,
+            namespace=NS,
+            admission=policy(),
+            clock=Clock(),
+            admit=lambda t, _k, fc=fc, **kw: psp.admit_provisioning(t, fc, **kw),
+        )
+        r = p.provision_now(request())
+        check(
+            tag,
+            f"an open-egress policy selecting {list(selector['matchLabels'])[0]} -> admission_blocked, no Job",
+            is_blocked(r, "admission_blocked", "provision")
+            and any(
+                f["code"] == "network_policy_egress_open" and f["detail"] == "tenant-open"
+                for f in r.findings
+            )
+            and not creates(k),
+        )
+
+    # B2: redaction and a bound enforced by the provider itself.
+    k = FakeK8s()
+    lease = submitted(k)
+    add_pod(k, lease, "p", "t")
+    p = provider(k)
+    k.logs["p"] = "step 1\npassword=hunter2\naws AKIAIOSFODNN7EXAMPLE\ndone\n"
+    r = p.get_logs_now(lease.lease_id)
+    check(
+        "Q5",
+        "secrets in job output are redacted",
+        isinstance(r, bk.KubernetesJobLogs)
+        and "hunter2" not in r.text
+        and "AKIAIOSFODNN7EXAMPLE" not in r.text
+        and "[REDACTED]" in r.text
+        and "step 1" in r.text
+        and r.redacted is True,
+    )
+    orig = k.__call__
+
+    state_logs = {"size": 100_000}
+
+    def ignores_limit(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, ("y" * 49 + "\n") * (state_logs["size"] // 50), "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(ignores_limit).get_logs_now(lease.lease_id, 100)
+    check(
+        "Q6",
+        "a kubectl that returns more than the limit is cut by the provider",
+        r.text == ("y" * 49 + "\n") * 2 and r.byte_count == 100 and r.truncated is True,
+    )
+    k.logs["p"] = "x" * 9 + " AKIAIOSFODNN7EXAMPLE tail"
+    r = provider(k).get_logs_now(lease.lease_id, 20)
+    check(
+        "Q7",
+        "a secret straddling the limit is redacted before the cut (no prefix leaks)",
+        "AKIA" not in r.text
+        and r.text.startswith("x" * 9 + " ")
+        and r.truncated is True
+        and r.byte_count <= 20,
+    )
+    k.logs["p"] = "é" * 10
+    r = provider(k).get_logs_now(lease.lease_id, 5)
+    check(
+        "Q8",
+        "a cut inside a multi-byte character drops the partial character",
+        r.text == "éé" and r.byte_count == 4 and r.truncated is True,
+    )
+    k.logs["p"] = "short"
+    r = provider(k).get_logs_now(lease.lease_id, 5)
+    check(
+        "Q9",
+        "a log exactly at the limit is not truncated",
+        r.text == "short" and r.truncated is False,
+    )
+    saved = bk.redact_text
+
+    def boom(text):
+        raise bk.LogRedactionError
+
+    bk.redact_text = boom
+    try:
+        r = provider(k).get_logs_now(lease.lease_id)
+    finally:
+        bk.redact_text = saved
+    check(
+        "Q10",
+        "a redaction failure -> BLOCKED log_redaction_failed, no text",
+        is_blocked(r, "log_redaction_failed", "get_logs")
+        and "short" not in json.dumps(r.to_dict()),
+    )
+    k.logs["p"] = " AKIAIOSFODNN7EXAMPLE"
+    r = provider(k).get_logs_now(lease.lease_id, 12)
+    check(
+        "Q9b",
+        "a raw log over the limit whose redacted text fits whole is complete, not truncated",
+        r.text == " [REDACTED]" and r.truncated is False,
+    )
+    state_logs["size"] = 0
+
+    def many_keys(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, " AKIAIOSFODNN7EXAMPLE" * 1000, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(many_keys).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9c",
+        "an answer cut at the fetch bound inside a secret: the incomplete line is dropped, no partial key",
+        r.truncated is True and r.text == "" and "AKIA" not in r.text,
+    )
+    exact = (" AKIAIOSFODNN7EXAMPLE\n" * 458) + " AKIAIOSFODNN7EXAMPL"
+    assert len(exact.encode()) == 6000 + bk.LOG_FETCH_MARGIN_BYTES
+
+    def cut_exactly(args, *, stdin=None, timeout=60.0):
+        if "logs" in args:
+            return R(0, exact, "")
+        return orig(args, stdin=stdin, timeout=timeout)
+
+    r = provider(cut_exactly).get_logs_now(lease.lease_id, 6000)
+    check(
+        "Q9d",
+        "kubectl's own cut exactly at the fetch bound inside a key: the partial key is dropped",
+        "AKIA" not in r.text and r.truncated is True and r.text.endswith("[REDACTED]\n"),
+    )
+    from packages.security.log_redaction import MAX_TEXT_LENGTH
+
+    check(
+        "Q11",
+        "the largest fetch stays inside FTF-0904's redaction bound",
+        bk.MAX_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES <= MAX_TEXT_LENGTH,
+    )
+    state_logs["size"] = 400_000
+    r = provider(ignores_limit).get_logs_now(lease.lease_id, bk.MAX_LOG_BYTES)
+    check(
+        "Q12",
+        "the maximum limit with an oversized kubectl answer still redacts and bounds",
+        isinstance(r, bk.KubernetesJobLogs) and r.byte_count == bk.MAX_LOG_BYTES,
+    )
+    provider(k).get_logs_now(lease.lease_id)
+    log_call = [c for c in k.calls if "logs" in c[0]][-1][0]
+    check(
+        "Q13",
+        "kubectl is asked for limit + margin",
+        log_call[-1] == f"--limit-bytes={bk.DEFAULT_LOG_BYTES + bk.LOG_FETCH_MARGIN_BYTES}",
+    )
+
+    # B3: the namespace changes while admission runs.
+    def relabel(k, key, value):
+        return lambda: k.namespace["metadata"]["labels"].update({key: value})
+
+    for tag, desc, during in (
+        (
+            "Q14",
+            "relabelled to another organization",
+            lambda k: relabel(k, bk.ORGANIZATION_LABEL, OTHER_ORG),
+        ),
+        (
+            "Q15",
+            "relabelled to another project",
+            lambda k: relabel(k, bk.PROJECT_LABEL, OTHER_PROJ),
+        ),
+        (
+            "Q16",
+            "project label removed",
+            lambda k: (lambda: k.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)),
+        ),
+        (
+            "Q17",
+            "deleted and recreated (new uid)",
+            lambda k: (lambda: k.namespace["metadata"].update({"uid": "ns-uid-2"})),
+        ),
+        ("Q18", "deleted", lambda k: (lambda: setattr(k, "namespace", None))),
+    ):
+        k = FakeK8s()
+        r = provider(k, Admit(during=during(k))).provision_now(request())
+        check(
+            tag,
+            f"namespace {desc} during admission -> namespace_changed_during_admission, no Job",
+            is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+        )
+    for tag, desc, evidence in (
+        ("Q19", "admission ran against another namespace uid", {"namespace": {"uid": "elsewhere"}}),
+        ("Q20", "admission evidence names no namespace", {"job_pod_admitted_digest": "d" * 64}),
+        ("Q21", "admission namespace evidence is not an object", {"namespace": "ns-uid-1"}),
+    ):
+        k = FakeK8s()
+        r = provider(k, Admit(evidence=evidence)).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> namespace_changed_during_admission, no Job",
+            is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+        )
+    k = FakeK8s()
+
+    def replaced_before_admission_read():
+        k.namespace["metadata"]["uid"] = "ns-uid-2"  # same tenant labels, new object
+
+    r = provider(
+        k,
+        Admit(
+            during=replaced_before_admission_read,
+            evidence={"job_pod_admitted_digest": "d" * 64, "namespace": {"uid": "ns-uid-2"}},
+        ),
+    ).provision_now(request())
+    check(
+        "Q21b",
+        "namespace replaced after the first check (admission and re-check both see the new uid)"
+        " -> namespace_changed_during_admission, no Job",
+        is_refused(r, "namespace_changed_during_admission", "provision") and not creates(k),
+    )
+    k = FakeK8s()
+    k.namespace["metadata"]["uid"] = ""
+    r = provider(k).provision_now(request())
+    check(
+        "Q22b",
+        "a namespace with an empty uid -> BLOCKED, no admission",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(k),
+    )
+    k = FakeK8s()
+    k.namespace["metadata"].pop("uid")
+    r = provider(k).provision_now(request())
+    check(
+        "Q22",
+        "a namespace without a uid -> BLOCKED, no admission",
+        is_blocked(r, "cluster_unreachable", "provision") and "uid" in r.detail,
+    )
+    k = FakeK8s()
+
+    def unreachable():
+        k.fail["namespace"] = R(1, "", "The connection to the server was refused")
+
+    r = provider(k, Admit(during=unreachable)).provision_now(request())
+    check(
+        "Q23",
+        "the re-check unreadable -> BLOCKED cluster_unreachable, no Job",
+        is_blocked(r, "cluster_unreachable", "provision") and not creates(k),
+    )
+
+    # Live template read back after create; any drift -> the Job is deleted and verified gone.
+    def tmpl(job):
+        return job["spec"]["template"]
+
+    for tag, desc, mutate, field in (
+        (
+            "Q24",
+            "a privileged container injected",
+            lambda j: tmpl(j)["spec"]["containers"][0]["securityContext"].update(
+                {"privileged": True}
+            ),
+            "containers",
+        ),
+        (
+            "Q25",
+            "a hostPath volume injected",
+            lambda j: tmpl(j)["spec"]["volumes"].append({"name": "h", "hostPath": {"path": "/"}}),
+            "volumes",
+        ),
+        (
+            "Q26",
+            "hostNetwork turned on",
+            lambda j: tmpl(j)["spec"].update({"hostNetwork": True}),
+            "hostNetwork",
+        ),
+        (
+            "Q27",
+            "a toleration injected",
+            lambda j: tmpl(j)["spec"].update({"tolerations": [{"operator": "Exists"}]}),
+            "tolerations",
+        ),
+        (
+            "Q28",
+            "a pod label removed",
+            lambda j: tmpl(j)["metadata"]["labels"].pop("app"),
+            "labels",
+        ),
+        (
+            "Q29",
+            "the service account swapped",
+            lambda j: tmpl(j)["spec"].update({"serviceAccountName": "default"}),
+            "serviceAccountName",
+        ),
+        (
+            "Q30",
+            "a sidecar added",
+            lambda j: tmpl(j)["spec"]["containers"].append({"name": "side", "image": "x"}),
+            "containers",
+        ),
+        (
+            "Q31",
+            "a node selector added",
+            lambda j: tmpl(j)["spec"].update({"nodeSelector": {"a": "b"}}),
+            "nodeSelector",
+        ),
+        (
+            "Q32",
+            "the pod security context dropped",
+            lambda j: tmpl(j)["spec"].pop("securityContext"),
+            "securityContext",
+        ),
+        ("Q33", "the template removed", lambda j: j["spec"].pop("template"), "template"),
+    ):
+        k = FakeK8s()
+        k.create_mutate = mutate
+        r = provider(k).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> job_template_mutated naming {field}, Job deleted and verified gone",
+            is_blocked(r, "job_template_mutated", "provision")
+            and field in r.detail
+            and not k.jobs
+            and any("delete" in c[0] for c in k.calls),
+        )
+    for tag, desc, mutate in (
+        (
+            "Q33b",
+            "a controller label with another job's uid",
+            lambda j: tmpl(j)["metadata"]["labels"].update(
+                {"batch.kubernetes.io/controller-uid": "someone-else"}
+            ),
+        ),
+        (
+            "Q33c",
+            "a controller job-name label naming another job",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"job-name": "other"}),
+        ),
+        (
+            "Q33d",
+            "an unknown extra template label",
+            lambda j: tmpl(j)["metadata"]["labels"].update({"team": "x"}),
+        ),
+        (
+            "Q33e",
+            "a tenant label rewritten",
+            lambda j: tmpl(j)["metadata"]["labels"].update({bk.PROJECT_LABEL: OTHER_PROJ}),
+        ),
+    ):
+        k = FakeK8s()
+        k.create_mutate = mutate
+        r = provider(k).provision_now(request())
+        check(
+            tag,
+            f"{desc} -> job_template_mutated (labels), Job deleted",
+            is_blocked(r, "job_template_mutated", "provision")
+            and "labels" in r.detail
+            and not k.jobs,
+        )
+    k = FakeK8s()
+    k.create_mutate = lambda j: [
+        tmpl(j)["metadata"]["labels"].pop(key) for key in bk._CONTROLLER_LABELS
+    ]
+    check(
+        "Q33f",
+        "an API server that adds no controller labels (older clusters) is not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease),
+    )
+    k = FakeK8s()
+    check(
+        "Q33g",
+        "the controller's own labels, with this Job's name and uid, are not drift",
+        isinstance(provider(k).provision_now(request()), bk.KubernetesJobLease)
+        and all(
+            key in next(iter(k.jobs.values()))["spec"]["template"]["metadata"]["labels"]
+            for key in bk._CONTROLLER_LABELS
+        ),
+    )
+    k = FakeK8s()
+    k.create_mutate = lambda j: tmpl(j)["spec"].update({"hostPID": True})
+    k.delete_keeps = True
+    r = provider(k).provision_now(request())
+    check(
+        "Q34",
+        "drift and a deletion that does not take -> termination_unverified naming both",
+        is_blocked(r, "termination_unverified", "provision")
+        and "hostPID" in r.detail
+        and "remain" in r.detail,
+    )
+    k = FakeK8s()
+    orig_k = k.__call__
+    state = {"creates": 0}
+
+    def read_back_fails(args, *, stdin=None, timeout=60.0):
+        if "create" in args:
+            state["creates"] += 1
+        if "get" in args and "job" in args and state["creates"]:
+            return R(1, "", "The connection to the server was refused")
+        return orig_k(args, stdin=stdin, timeout=timeout)
+
+    r = provider(read_back_fails).provision_now(request())
+    check(
+        "Q35",
+        "the live Job cannot be read back -> treated as drift, Job deleted",
+        is_blocked(r, "job_template_mutated", "provision")
+        and "template" in r.detail
+        and not k.jobs,
+    )
+    k, aa = FakeK8s(), Admit()
+    r = provider(k, aa).provision_now(request())
+    check(
+        "Q36",
+        "no drift -> the lease, and the live Job was read back",
+        isinstance(r, bk.KubernetesJobLease)
+        and sum(1 for c in k.calls if c[0][:4] == ("-n", NS, "get", "job")) == 2,
+    )
+    check(
+        "Q36b",
+        "the controller labels map to the Job's own uid and name (as the API server sets them)",
+        bk._CONTROLLER_LABELS
+        == {
+            "controller-uid": "uid",
+            "batch.kubernetes.io/controller-uid": "uid",
+            "job-name": "name",
+            "batch.kubernetes.io/job-name": "name",
+        },
+    )
+    k = FakeK8s()
+    orig_r = k.__call__
+    seen_create = {"done": False}
+
+    def recreated(args, *, stdin=None, timeout=60.0):
+        out = orig_r(args, stdin=stdin, timeout=timeout)
+        if "create" in args:
+            seen_create["done"] = True
+        elif seen_create["done"] and "get" in args and "job" in args and out.returncode == 0:
+            job = json.loads(out.stdout)
+            job["metadata"]["uid"] = "recreated-uid"
+            seen_create["done"] = False
+            return R(0, json.dumps(job), "")
+        return out
+
+    r = provider(recreated).provision_now(request())
+    check(
+        "Q36c",
+        "a Job deleted and recreated under the same name before the read-back -> drift (uid)",
+        is_blocked(r, "job_template_mutated", "provision") and "uid" in r.detail and not k.jobs,
+    )
+    check(
+        "Q37",
+        "the compared fields include every Section 20 control",
+        {
+            "containers",
+            "initContainers",
+            "volumes",
+            "securityContext",
+            "serviceAccountName",
+            "automountServiceAccountToken",
+            "hostNetwork",
+            "hostPID",
+            "hostIPC",
+        }
+        <= set(bk._TEMPLATE_FIELDS),
+    )
+
+    # Kubernetes 1.31 Job conditions.
+    k = FakeK8s()
+    lease = submitted(k)
+    job = k.jobs[lease.job_name]
+    p = provider(k)
+
+    def conds(*pairs):
+        return {"conditions": [{"type": t, "status": v} for t, v in pairs], "active": 1, "ready": 1}
+
+    for tag, status, want in (
+        ("Q38", conds(("FailureTarget", "True")), "failing"),
+        ("Q39", conds(("SuccessCriteriaMet", "True")), "succeeding"),
+        ("Q40", conds(("FailureTarget", "True"), ("Failed", "True")), "failed"),
+        ("Q41", conds(("SuccessCriteriaMet", "True"), ("Complete", "True")), "succeeded"),
+        ("Q42", conds(("FailureTarget", "False"), ("SuccessCriteriaMet", "False")), "running"),
+    ):
+        job["status"] = status
+        r = p.get_status_now(lease.lease_id)
+        check(
+            tag,
+            f"{[c['type'] + '=' + c['status'] for c in status['conditions']]} -> {want}",
+            isinstance(r, bk.KubernetesJobStatus) and r.state == want,
+        )
+    for tag, status in (
+        ("Q43", conds(("Complete", "True"), ("FailureTarget", "True"))),
+        ("Q44", conds(("Failed", "True"), ("SuccessCriteriaMet", "True"))),
+        ("Q45", conds(("FailureTarget", "True"), ("SuccessCriteriaMet", "True"))),
+        ("Q46", conds(("FailureTarget", "Unknown"))),
+        ("Q47", conds(("SuccessCriteriaMet", "Unknown"))),
+        ("Q48", conds(("Complete", "False"), ("Complete", "True"))),
+    ):
+        job["status"] = status
+        check(
+            tag,
+            f"{[c['type'] + '=' + c['status'] for c in status['conditions']]} -> job_state_unknown",
+            is_blocked(p.get_status_now(lease.lease_id), "job_state_unknown", "get_status"),
+        )
+    check(
+        "Q49",
+        "the job states include failing and succeeding",
+        {"failing", "succeeding"} <= set(bk.JOB_STATES),
+    )
+    check(
+        "Q50",
+        "the server-defaulted pod spec digest is named as such",
+        bk.ADMISSION_ANNOTATION == "sovra.io/server-defaulted-pod-spec-digest"
+        and "server_defaulted_pod_spec_digest" in bk.KubernetesJobLease.__dataclass_fields__
+        and "admitted_pod_digest" not in bk.KubernetesJobLease.__dataclass_fields__,
     )
 
 
@@ -2836,12 +3444,19 @@ def section_p() -> None:
             and fragment in r.detail
             and not creates(kk),
         )
+    kk, aa = gpu_cluster("2"), Admit()
+    provider(kk, aa).provision_now(request(gpu_count=1))
+    pod = copy.deepcopy(aa.calls[0][2])
+    env("HF_HOME")(pod)
     kk = gpu_cluster("2")
     r = provider(kk, Admit(mutate=env("HF_HOME"))).provision_now(request(gpu_count=1))
     check(
         "P50",
-        "an ordinary env var is not an isolation finding",
-        isinstance(r, bk.KubernetesJobLease),
+        "an ordinary env var is not an isolation finding (the later template read-back still"
+        " reports the webhook's change as drift)",
+        bk._isolation_violations(pod, 1) == []
+        and is_blocked(r, "job_template_mutated", "provision")
+        and "containers" in r.detail,
     )
     check(
         "P51",
@@ -3112,6 +3727,7 @@ def main() -> None:
         section_k,
         section_l,
         section_p,
+        section_q,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

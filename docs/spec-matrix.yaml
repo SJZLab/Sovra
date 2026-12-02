@@ -9919,8 +9919,8 @@ FTF-0804:
   evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805. P1 (PR #1161, merge f25e2fe5): BYOCKubernetesProvider submit/status/logs/cancel for
-    a CPU job, every submission behind FTF-0805 admit_provisioning, namespace bound to organization and
+    FTF-0803, FTF-0805. P1 (PR #1161, merge f25e2fe5; L2 round 2 PR #1166, merge bf814fb4):
+    BYOCKubernetesProvider submit/status/logs/cancel for a CPU job, every submission behind FTF-0805 admit_provisioning, namespace bound to organization and
     project (Control-plane ruling 2026-12-01). P2 (PR #1164): validate() and the GPU qualification path
     (GPU node pool and NVIDIA device-plugin discovery from live objects, taint eligibility and exact
     tolerations, GPU isolation on the admitted pod). Worker entry byoc-kubernetes; real kind+Calico proof
@@ -13392,21 +13392,23 @@ FTF-1802:
   proving_symbol: ''
   proving_test: ''
 FTF-1803:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Security architecture
-  evidence_hash: ''
+  evidence_hash: 4e9c13c8c72c7371ea1042ad7fb8a48dea873e78
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001.
-    PR #1155. docs/operations/security_architecture.md (trust boundaries, threat model, 33-control map,
-    residual risk register) plus its machine-checked `security-controls` block; documentation only,
-    no production code (packet `files` and `database_changes`). Proof tests/documentation/test_ftf_1803.py
-    (packet path): every cited path::symbol and test exists, status never above the tracker, live /
-    operator-cli / library-only wiring checked on a reverse call graph, required areas covered, no
-    absolute no-leak claim; 16 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
-    precedent), so the product-true count is unchanged.
-  proof_state: L1-PROVEN
+    PR #1155 and round 2 PR #1162. docs/operations/security_architecture.md (trust boundaries, threat
+    model, control map, residual risk register) plus its machine-checked `security-controls` block;
+    documentation only, no production code. Proof tests/documentation/test_ftf_1803.py (packet path):
+    every cited path::symbol and test exists, a status above the tracker fails (a page behind the
+    tracker warns), live / operator-cli / library-only wiring checked on a reverse call graph,
+    required areas covered, no absolute no-leak claim, risks R01..Rn each with a row; the built-in
+    faults run against a tracker built inside the test. CERTIFIED 2026-12-01 by an independent L2
+    reviewer on round 2. proving_symbol blank (a document has no live caller; FTF-1807 precedent), so
+    the product-true count is unchanged. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
