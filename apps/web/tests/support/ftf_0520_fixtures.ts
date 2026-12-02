@@ -334,3 +334,45 @@ export function pendingRoutes(): RouteTable {
     [URLS.queues]: [200, { items: [], next_after: null }],
   };
 }
+
+// ---- FTF-0520-P2: review items and responses (review_queue_routes.list_items / respond) ----
+export const ITEM_A = "a1a1a1a1-0000-4000-8000-00000000000a";
+export const ITEM_B = "b2b2b2b2-0000-4000-8000-00000000000b";
+export const ITEM_C = "c3c3c3c3-0000-4000-8000-00000000000c";
+export const REVIEWS = `${P}/reviews`;
+export const ITEMS = (q: string, after: number | null = null) =>
+  `${P}/reviews/${q}/items?limit=50${after === null ? "" : `&after_position=${after}`}`;
+export const RESPONSES = (q: string) => `${P}/reviews/${q}/responses`;
+
+export function item(id: string, position: number, over: Record<string, unknown> = {}) {
+  return {
+    id,
+    record_id: `rec-${position}`,
+    batch_position: position,
+    status: "pending",
+    drift_reason: null,
+    record_sha256: sha("f"),
+    text: `user: where is my order ${position}?\nassistant: it shipped.`,
+    my_response: null,
+    ...over,
+  };
+}
+
+export function responseRow(
+  recordId: string,
+  decision: string,
+  rationale: string,
+  rowVersion: number,
+  itemId = ITEM_A,
+) {
+  return {
+    id: "d4d4d4d4-0000-4000-8000-00000000000d",
+    queue_id: QUEUE,
+    item_id: itemId,
+    record_id: recordId,
+    decision,
+    rationale,
+    response_sha256: sha("9"),
+    row_version: rowVersion,
+  };
+}

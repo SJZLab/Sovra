@@ -1,0 +1,855 @@
+/**
+ * Dataset review (FTF-0520-P2; Sections 8-10, 67, 72, 77-80; AF-30).
+ *
+ * The unified Factory screen for reviewing one dataset version's records through the Factory's
+ * own FTF-R006 adapter. Argilla is the reused review engine: this screen never links to, frames
+ * or embeds Argilla's UI (Sections 77-80); every call goes to the Factory API:
+ *
+ *   GET  .../reviews?limit&after              find this dataset's queue (scan, stated cap)
+ *   POST .../reviews {dataset_id}             queue it, or finish a build left `building`
+ *   GET  .../reviews/{q}/items?limit&after_position   the records, text read from Argilla now
+ *   POST .../reviews/{q}/responses            the session principal's accept / reject
+ *
+ * Masked text: an item the role may not see arrives as `{"masked": true, "chars": n}`; only the
+ * fact and the length are rendered, so the text is in neither the DOM nor a copy of it, and no
+ * decision control is offered for it (the API would refuse `reviewer_not_authorized`).
+ *
+ * Concurrency: a response carries `expected_version` = the row version the server last showed
+ * (0 for a first decision). A stale view is 409 `review_version_conflict`: the conflict is shown
+ * and the records are reloaded, never overwritten. A success is shown only when the reply names
+ * the record, decision and rationale sent and lands on expected + 1; anything else, and a lost
+ * reply, reloads the records and asks the user to check before trying again (Law 17).
+ *
+ * Every refusal is shown with its reason AND what to do next (REVIEW_ERRORS); setup refusals
+ * (Argilla not configured, no approved mapping, quality not clear, reviewer revoked, ...) read
+ * "Blocked — reason", never an empty success.
+ */
+
+import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from "react";
+
+import {
+  AlertMessage,
+  Breadcrumbs,
+  Button,
+  EmptyState,
+  StatusBadge,
+  kindForStatus,
+  networkError,
+  uiError,
+  useSingleFlight,
+  type UiError,
+} from "../ui";
+import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
+import { BLOCKING_CODES, reviewError, tR, type MRKey } from "./strings_0520_review";
+
+// ---------------------------------------------------------------------------------------------
+// URLs and caps
+// ---------------------------------------------------------------------------------------------
+export const QUEUE_PAGE = 200;
+export const QUEUE_SCAN_PAGES = 5;
+export const ITEM_PAGE = 50;
+export const ITEM_SCAN_PAGES = 4;
+export const RATIONALE_MAX = 2000;
+
+const trimBase = (b: string) => b.replace(/\/$/, "");
+const seg = encodeURIComponent;
+export const reviewsUrl = (api: string, org: string, project: string) =>
+  `${trimBase(api)}/api/v1/organizations/${seg(org)}/projects/${seg(project)}/reviews`;
+export const queuesUrl = (r: string, after: string | null) =>
+  `${r}?limit=${QUEUE_PAGE}${after ? `&after=${seg(after)}` : ""}`;
+export const itemsUrl = (r: string, q: string, after: number | null) =>
+  `${r}/${seg(q)}/items?limit=${ITEM_PAGE}${after === null ? "" : `&after_position=${after}`}`;
+export const responsesUrl = (r: string, q: string) => `${r}/${seg(q)}/responses`;
+
+// ---------------------------------------------------------------------------------------------
+// Strict parsing
+// ---------------------------------------------------------------------------------------------
+type Rec = Record<string, unknown>;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SHA = /^[0-9a-f]{64}$/;
+const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === "string";
+const isUuid = (v: unknown): v is string => typeof v === "string" && UUID.test(v);
+const isCount = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+export interface Queue {
+  id: string;
+  dataset_id: string;
+  status: string;
+  record_count: number;
+}
+
+export function parseQueue(v: unknown, projectId: string): Queue | null {
+  if (
+    !isRec(v) ||
+    !isUuid(v.id) ||
+    !isUuid(v.project_id) ||
+    !same(v.project_id, projectId) ||
+    !isUuid(v.dataset_id) ||
+    (v.status !== "building" && v.status !== "ready") ||
+    !isCount(v.record_count)
+  )
+    return null;
+  return { id: v.id, dataset_id: v.dataset_id, status: v.status, record_count: v.record_count };
+}
+
+export function parseQueuePage(
+  v: unknown,
+  projectId: string,
+): { items: Queue[]; next: string | null } | null {
+  if (!isRec(v) || !Array.isArray(v.items)) return null;
+  if (v.next_after !== null && !isUuid(v.next_after)) return null;
+  const items: Queue[] = [];
+  for (const raw of v.items) {
+    const q = parseQueue(raw, projectId);
+    if (q === null) return null;
+    items.push(q);
+  }
+  return { items, next: v.next_after as string | null };
+}
+
+export type ItemText =
+  { kind: "text"; text: string } | { kind: "masked"; chars: number } | { kind: "none" };
+
+export interface MyResponse {
+  decision: "accept" | "reject";
+  rationale: string;
+  row_version: number;
+}
+
+export interface Item {
+  id: string;
+  record_id: string;
+  batch_position: number;
+  status: "pending" | "drift";
+  drift_reason: string | null;
+  text: ItemText;
+  my_response: MyResponse | null;
+}
+
+function parseText(v: unknown): ItemText | null {
+  if (v === null) return { kind: "none" };
+  if (isStr(v)) return { kind: "text", text: v };
+  if (isRec(v) && v.masked === true && isCount(v.chars) && Object.keys(v).length === 2)
+    return { kind: "masked", chars: v.chars };
+  return null;
+}
+
+function parseMyResponse(v: unknown): MyResponse | null | undefined {
+  if (v === null) return null;
+  if (
+    !isRec(v) ||
+    (v.decision !== "accept" && v.decision !== "reject") ||
+    !isStr(v.rationale ?? "") ||
+    !isCount(v.row_version) ||
+    v.row_version < 1
+  )
+    return undefined;
+  return {
+    decision: v.decision,
+    rationale: (v.rationale ?? "") as string,
+    row_version: v.row_version,
+  };
+}
+
+export function parseItemPage(v: unknown): { items: Item[]; next: number | null } | null {
+  if (!isRec(v) || !Array.isArray(v.items)) return null;
+  if (v.next_after_position !== null && !isCount(v.next_after_position)) return null;
+  const items: Item[] = [];
+  for (const raw of v.items) {
+    if (!isRec(raw)) return null;
+    const text = parseText(raw.text);
+    const mine = parseMyResponse(raw.my_response);
+    if (
+      !isUuid(raw.id) ||
+      !isStr(raw.record_id) ||
+      raw.record_id === "" ||
+      !isCount(raw.batch_position) ||
+      (raw.status !== "pending" && raw.status !== "drift") ||
+      (raw.drift_reason !== null && raw.drift_reason !== undefined && !isStr(raw.drift_reason)) ||
+      text === null ||
+      mine === undefined
+    )
+      return null;
+    items.push({
+      id: raw.id,
+      record_id: raw.record_id,
+      batch_position: raw.batch_position,
+      status: raw.status,
+      drift_reason: (raw.drift_reason ?? null) as string | null,
+      text,
+      my_response: mine,
+    });
+  }
+  return { items, next: v.next_after_position as number | null };
+}
+
+export interface SentResponse {
+  recordId: string;
+  decision: "accept" | "reject";
+  rationale: string;
+  expectedVersion: number;
+}
+
+/** A recorded decision is shown only when the reply is exactly the decision that was sent. */
+export function responseMatches(v: unknown, sent: SentResponse, queueId: string): boolean {
+  return (
+    isRec(v) &&
+    isUuid(v.id) &&
+    isStr(v.queue_id) &&
+    same(v.queue_id, queueId) &&
+    v.record_id === sent.recordId &&
+    v.decision === sent.decision &&
+    (v.rationale ?? "") === sent.rationale &&
+    isStr(v.response_sha256) &&
+    SHA.test(v.response_sha256) &&
+    v.row_version === sent.expectedVersion + 1
+  );
+}
+
+/** The rationale as sent: trimmed, at most RATIONALE_MAX code points ("" means none). */
+export function sentRationale(raw: string): string | null {
+  const t = raw.trim();
+  return [...t].length <= RATIONALE_MAX ? t : null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fetching
+// ---------------------------------------------------------------------------------------------
+interface Reply {
+  status: number;
+  ok: boolean;
+  body: unknown;
+}
+
+async function send(url: string, init: RequestInit = {}): Promise<Reply> {
+  const response = await fetch(url, { credentials: "include", ...init });
+  if (response.ok) return { status: response.status, ok: true, body: await response.json() };
+  let body: unknown = undefined;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  return { status: response.status, ok: false, body };
+}
+
+const detailOf = (body: unknown): string | null =>
+  isRec(body) && isStr(body.detail) ? body.detail : null;
+
+export type Refusal = { code: string | null; status: number; blocking: boolean };
+
+function refusalOf(reply: Reply): Refusal {
+  const code = detailOf(reply.body);
+  return { code, status: reply.status, blocking: code !== null && BLOCKING_CODES.has(code) };
+}
+
+class Refused extends Error {
+  constructor(readonly refusal: Refusal) {
+    super(refusal.code ?? `HTTP ${refusal.status}`);
+  }
+}
+class Malformed extends Error {}
+
+async function must(url: string): Promise<unknown> {
+  const reply = await send(url);
+  if (!reply.ok) throw new Refused(refusalOf(reply));
+  return reply.body;
+}
+
+type Loaded<T> =
+  | { state: "loading" }
+  | { state: "ok"; value: T }
+  | { state: "refused"; refusal: Refusal }
+  | { state: "error"; error: UiError };
+
+// ---------------------------------------------------------------------------------------------
+// Component
+// ---------------------------------------------------------------------------------------------
+export interface DatasetReviewProps {
+  apiBaseUrl: string;
+  organizationId: string;
+  projectId: string;
+  datasetId: string;
+  locale?: Locale;
+}
+
+export function DatasetReview(props: DatasetReviewProps): ReactElement {
+  return (
+    <ReviewInner
+      key={`${props.apiBaseUrl}|${props.organizationId}|${props.projectId}|${props.datasetId}`}
+      {...props}
+    />
+  );
+}
+
+interface QueueScan {
+  queue: Queue | null;
+  checked: number;
+  next: string | null;
+}
+interface Items {
+  items: Item[];
+  next: number | null;
+}
+interface Draft {
+  decision: "accept" | "reject" | null;
+  rationale: string;
+}
+type Outcome =
+  | { kind: "recorded"; decision: "accept" | "reject" }
+  | { kind: "alert"; message: string; next: string; testKind: "conflict" | "refused" | "unknown" };
+
+function ReviewInner({
+  apiBaseUrl,
+  organizationId,
+  projectId,
+  datasetId,
+  locale = "en",
+}: DatasetReviewProps) {
+  const lang = resolveLocale(locale);
+  const dir = dirFor(locale);
+  const uid = useId();
+  const tr = (k: MRKey) => tR(k, locale);
+  const num = (n: number) => new Intl.NumberFormat(lang).format(n);
+  const reviews = reviewsUrl(apiBaseUrl, organizationId, projectId);
+
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const seq = useRef<Record<string, number>>({});
+  const guard = (name: string) => {
+    const n = (seq.current[name] = (seq.current[name] ?? 0) + 1);
+    return () => alive.current && seq.current[name] === n;
+  };
+
+  const [scan, setScan] = useState<Loaded<QueueScan>>({ state: "loading" });
+  const [items, setItems] = useState<Loaded<Items> | null>(null);
+  const [createState, setCreateState] = useState<
+    | { kind: "idle" }
+    | { kind: "pending" }
+    | { kind: "refused"; refusal: Refusal }
+    | { kind: "error"; error: UiError }
+  >({ kind: "idle" });
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
+  const [submitting, setSubmitting] = useState<string | null>(null);
+  const createFlight = useSingleFlight();
+  const respondFlight = useSingleFlight();
+
+  const failure = (caught: unknown): Loaded<never> => {
+    if (caught instanceof Refused) return { state: "refused", refusal: caught.refusal };
+    if (caught instanceof Malformed) return { state: "error", error: uiError(tr("malformed")) };
+    return { state: "error", error: networkError(caught, locale) };
+  };
+
+  const loadItems = useCallback(async (queue: Queue, from: Items | null) => {
+    const latest = guard("items");
+    setItems({ state: "loading" });
+    try {
+      let list = [...(from?.items ?? [])];
+      let next = from?.next ?? null;
+      for (let page = 0; page < ITEM_SCAN_PAGES; page++) {
+        const parsed = parseItemPage(await must(itemsUrl(reviews, queue.id, next)));
+        if (parsed === null) throw new Malformed();
+        list = [...list, ...parsed.items];
+        next = parsed.next;
+        if (next === null) break;
+      }
+      if (latest()) setItems({ state: "ok", value: { items: list, next } });
+    } catch (caught) {
+      if (latest()) setItems(failure(caught));
+    }
+  }, []);
+
+  const afterQueue = (queue: Queue | null) => {
+    if (queue && queue.status === "ready") void loadItems(queue, null);
+    else setItems(null);
+  };
+
+  const loadQueue = useCallback(async (from: QueueScan | null) => {
+    const latest = guard("queue");
+    setScan({ state: "loading" });
+    setItems(null);
+    try {
+      let checked = from?.checked ?? 0;
+      let next = from?.next ?? null;
+      let queue: Queue | null = null;
+      for (let page = 0; page < QUEUE_SCAN_PAGES && queue === null; page++) {
+        const parsed = parseQueuePage(await must(queuesUrl(reviews, next)), projectId);
+        if (parsed === null) throw new Malformed();
+        checked += parsed.items.length;
+        queue = parsed.items.find((q) => same(q.dataset_id, datasetId)) ?? null;
+        next = parsed.next;
+        if (next === null) break;
+      }
+      if (!latest()) return;
+      setScan({ state: "ok", value: { queue, checked, next: queue ? null : next } });
+      afterQueue(queue);
+    } catch (caught) {
+      if (latest()) setScan(failure(caught));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadQueue(null);
+  }, [loadQueue]);
+
+  const createQueue = async () => {
+    if (!createFlight.begin()) return;
+    setCreateState({ kind: "pending" });
+    try {
+      const reply = await send(reviews, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataset_id: datasetId.toLowerCase() }),
+      });
+      if (!alive.current) return;
+      if (!reply.ok) {
+        setCreateState({ kind: "refused", refusal: refusalOf(reply) });
+        // A partial build is left `building`; re-read so the screen shows the stored state.
+        if (reply.status === 503) void loadQueue(null);
+        return;
+      }
+      const queue = parseQueue(reply.body, projectId);
+      if (queue === null || !same(queue.dataset_id, datasetId)) {
+        setCreateState({ kind: "error", error: uiError(tr("malformed"), "verify-state") });
+        void loadQueue(null);
+        return;
+      }
+      setCreateState({ kind: "idle" });
+      setScan({ state: "ok", value: { queue, checked: 0, next: null } });
+      afterQueue(queue);
+    } catch (caught) {
+      if (alive.current) {
+        setCreateState({ kind: "error", error: networkError(caught, locale, { write: true }) });
+        void loadQueue(null);
+      }
+    } finally {
+      createFlight.end();
+    }
+  };
+
+  const respond = async (queue: Queue, item: Item) => {
+    const draft = drafts[item.id] ?? { decision: null, rationale: "" };
+    const rationale = sentRationale(draft.rationale);
+    if (draft.decision === null || rationale === null) return;
+    if (!respondFlight.begin()) return;
+    const sent: SentResponse = {
+      recordId: item.record_id,
+      decision: draft.decision,
+      rationale,
+      expectedVersion: item.my_response?.row_version ?? 0,
+    };
+    setSubmitting(item.id);
+    setOutcomes((o) => {
+      const { [item.id]: _drop, ...rest } = o;
+      void _drop;
+      return rest;
+    });
+    const alert = (message: string, next: string, testKind: "conflict" | "refused" | "unknown") =>
+      setOutcomes((o) => ({ ...o, [item.id]: { kind: "alert", message, next, testKind } }));
+    try {
+      const body: Record<string, unknown> = {
+        record_id: sent.recordId,
+        decision: sent.decision,
+        expected_version: sent.expectedVersion,
+      };
+      if (rationale !== "") body.rationale = rationale;
+      const reply = await send(responsesUrl(reviews, queue.id), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!alive.current) return;
+      if (reply.ok && responseMatches(reply.body, sent, queue.id)) {
+        setOutcomes((o) => ({ ...o, [item.id]: { kind: "recorded", decision: sent.decision } }));
+        setDrafts((d) => ({ ...d, [item.id]: { decision: null, rationale: "" } }));
+      } else if (reply.ok) {
+        alert(tr("unbound"), "", "unknown");
+      } else {
+        const code = detailOf(reply.body);
+        if (code === "review_version_conflict") {
+          alert(tr("conflict"), "", "conflict");
+        } else {
+          const text = code ? reviewError(code, locale) : null;
+          alert(
+            [tr("failedRespond"), text?.reason, `(${code ?? `HTTP ${reply.status}`})`]
+              .filter(Boolean)
+              .join(" "),
+            text?.next ?? "",
+            "refused",
+          );
+        }
+      }
+    } catch {
+      if (alive.current) alert(tr("unknownOutcome"), "", "unknown");
+    } finally {
+      respondFlight.end();
+      if (alive.current) setSubmitting(null);
+    }
+    // The stored state is the truth after any attempt: re-read the records (never overwrite).
+    if (alive.current) void loadItems(queue, null);
+  };
+
+  // ---- render --------------------------------------------------------------------------------
+  const rootStyle = { overflowWrap: "anywhere" as const, minInlineSize: 0, maxInlineSize: "100%" };
+  const busy = (key: MRKey, testId: string) => (
+    <p role="status" aria-busy="true" data-testid={testId}>
+      {tr(key)}
+    </p>
+  );
+  const blockedOrError = (r: Refusal, lead: MRKey, testId: string, retry: () => void) => {
+    const text = r.code ? reviewError(r.code, locale) : null;
+    const reason = text?.reason ?? r.code ?? `HTTP ${r.status}`;
+    return (
+      <div data-testid={testId} data-kind={r.blocking ? "blocked" : "error"}>
+        {r.blocking ? (
+          <p role="alert">
+            <StatusBadge state="blocked" detail={reason} locale={locale} />
+            {r.code ? (
+              <>
+                {" "}
+                (<bdi>{r.code}</bdi>)
+              </>
+            ) : null}
+          </p>
+        ) : (
+          <AlertMessage
+            error={uiError(
+              `${tr(lead)} ${reason}${r.code && text ? ` (${r.code})` : ""}`,
+              kindForStatus(r.status),
+            )}
+            locale={locale}
+          />
+        )}
+        {text ? <p data-testid={`${testId}-next`}>{text.next}</p> : null}
+        <Button data-testid={`${testId}-reload`} onClick={retry}>
+          {tr("reload")}
+        </Button>
+      </div>
+    );
+  };
+  const errorBlock = (error: UiError, testId: string, retry: () => void) => (
+    <div data-testid={testId} data-kind="error">
+      <AlertMessage error={error} locale={locale} />
+      <Button data-testid={`${testId}-reload`} onClick={retry}>
+        {tr("reload")}
+      </Button>
+    </div>
+  );
+
+  const createFeedback = () => {
+    if (createState.kind === "pending") return busy("queueing", "create-pending");
+    if (createState.kind === "refused")
+      return blockedOrError(
+        createState.refusal,
+        "failedCreate",
+        "create-refused",
+        () => void createQueue(),
+      );
+    if (createState.kind === "error")
+      return errorBlock(createState.error, "create-error", () => void loadQueue(null));
+    return null;
+  };
+
+  const queueBody = (() => {
+    if (scan.state === "loading") return busy("loadingQueue", "queue-loading");
+    if (scan.state === "refused")
+      return blockedOrError(
+        scan.refusal,
+        "failedQueue",
+        "queue-refused",
+        () => void loadQueue(null),
+      );
+    if (scan.state === "error")
+      return errorBlock(scan.error, "queue-error", () => void loadQueue(null));
+    const s = scan.value;
+    if (s.queue === null) {
+      if (s.next !== null)
+        return (
+          <div data-testid="queues-partial">
+            <p>
+              <StatusBadge state="validation_required" locale={locale} /> — {tr("partialBefore")}{" "}
+              {num(s.checked)} {tr("queuesPartialAfter")}
+            </p>
+            <Button data-testid="queues-more" onClick={() => void loadQueue(s)}>
+              {tr("checkMoreQueues")}
+            </Button>
+          </div>
+        );
+      return (
+        <div data-testid="queue-none">
+          <EmptyState
+            title={tr("noQueueTitle")}
+            why={tr("noQueueWhy")}
+            action={
+              <Button
+                variant="primary"
+                data-testid="queue-create"
+                disabled={createState.kind === "pending"}
+                onClick={() => void createQueue()}
+              >
+                {tr("queueAction")}
+              </Button>
+            }
+          />
+          {createFeedback()}
+        </div>
+      );
+    }
+    const q = s.queue;
+    return (
+      <div data-testid="queue-facts">
+        {q.status === "ready" ? (
+          <p data-testid="queue-status" data-status="ready">
+            {tr("ready")}
+          </p>
+        ) : (
+          <>
+            <p data-testid="queue-status">
+              <StatusBadge state="queued" locale={locale} /> — {tr("building")}
+            </p>
+            <p data-testid="queue-building-next">{tr("buildingNext")}</p>
+            <Button
+              variant="primary"
+              data-testid="queue-finish"
+              disabled={createState.kind === "pending"}
+              onClick={() => void createQueue()}
+            >
+              {tr("finishBuilding")}
+            </Button>
+            {createFeedback()}
+          </>
+        )}
+        <p data-testid="queue-records">
+          {tr("records")}: {num(q.record_count)}
+        </p>
+      </div>
+    );
+  })();
+
+  const itemText = (item: Item) => {
+    if (item.text.kind === "masked")
+      return (
+        <p data-testid={`item-masked-${item.id}`}>
+          {tr("maskedBefore")} ({num(item.text.chars)} {tr("maskedChars")})
+        </p>
+      );
+    if (item.text.kind === "none") return <p>{tr("noText")}</p>;
+    return (
+      <p data-testid={`item-text-${item.id}`} style={{ whiteSpace: "pre-wrap" }}>
+        <bdi>{item.text.text}</bdi>
+      </p>
+    );
+  };
+
+  const decisionWord = (d: "accept" | "reject") => tr(d);
+
+  const itemBlock = (queue: Queue, item: Item) => {
+    const draft = drafts[item.id] ?? { decision: null, rationale: "" };
+    const rationale = sentRationale(draft.rationale);
+    const outcome = outcomes[item.id];
+    const masked = item.text.kind === "masked";
+    const drift = item.status === "drift";
+    const problem =
+      draft.decision === null
+        ? tr("chooseDecision")
+        : rationale === null
+          ? tr("rationaleTooLong")
+          : null;
+    const fid = `${uid}-${item.id}`;
+    return (
+      <article
+        key={item.id}
+        data-testid={`item-${item.id}`}
+        aria-labelledby={`${fid}-h`}
+        style={{
+          borderBlockEnd: "1px solid var(--color-border, #CBD5E1)",
+          paddingBlock: "var(--space-3)",
+        }}
+      >
+        <h3 id={`${fid}-h`}>
+          {tr("position")} {num(item.batch_position + 1)} (<bdi>{item.record_id}</bdi>)
+        </h3>
+        {itemText(item)}
+        <p data-testid={`item-mine-${item.id}`}>
+          {tr("yourDecision")}{" "}
+          {item.my_response
+            ? `${decisionWord(item.my_response.decision)} (${tr("version")} ${num(item.my_response.row_version)})`
+            : tr("noDecisionYet")}
+        </p>
+        {outcome?.kind === "recorded" ? (
+          <p role="status" data-testid={`item-recorded-${item.id}`}>
+            {tr("recorded")} {decisionWord(outcome.decision)}
+          </p>
+        ) : outcome?.kind === "alert" ? (
+          <div data-testid={`item-alert-${item.id}`} data-alert={outcome.testKind}>
+            <p role="alert">
+              <bdi>{outcome.message}</bdi>
+            </p>
+            {outcome.next ? <p>{outcome.next}</p> : null}
+          </div>
+        ) : null}
+        {drift ? (
+          <div data-testid={`item-drift-${item.id}`}>
+            <p>
+              <StatusBadge state="blocked" detail={tr("drift")} locale={locale} />
+              {item.drift_reason ? (
+                <>
+                  {" "}
+                  (<bdi>{item.drift_reason}</bdi>)
+                </>
+              ) : null}
+            </p>
+            <p>{tr("driftNext")}</p>
+          </div>
+        ) : masked ? (
+          <p data-testid={`item-masked-next-${item.id}`}>{tr("maskedNext")}</p>
+        ) : (
+          <form
+            data-testid={`item-form-${item.id}`}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void respond(queue, item);
+            }}
+            style={{ display: "grid", gap: "var(--space-2)" }}
+          >
+            <fieldset>
+              <legend>{tr("decisionLegend")}</legend>
+              {(["accept", "reject"] as const).map((d) => (
+                <label key={d} style={{ marginInlineEnd: "var(--space-4)" }}>
+                  <input
+                    type="radio"
+                    name={`${fid}-decision`}
+                    value={d}
+                    data-testid={`item-${d}-${item.id}`}
+                    checked={draft.decision === d}
+                    onChange={() =>
+                      setDrafts((all) => ({ ...all, [item.id]: { ...draft, decision: d } }))
+                    }
+                    style={{ minInlineSize: "24px", minBlockSize: "24px" }}
+                  />{" "}
+                  {decisionWord(d)}
+                </label>
+              ))}
+            </fieldset>
+            <label htmlFor={`${fid}-rationale`}>
+              {tr("rationale")} <span>{tr("rationaleHelp")}</span>
+            </label>
+            <textarea
+              id={`${fid}-rationale`}
+              data-testid={`item-rationale-${item.id}`}
+              value={draft.rationale}
+              aria-invalid={rationale === null}
+              aria-describedby={rationale === null ? `${fid}-err` : undefined}
+              onChange={(e) =>
+                setDrafts((all) => ({ ...all, [item.id]: { ...draft, rationale: e.target.value } }))
+              }
+              style={{ inlineSize: "100%", boxSizing: "border-box", minBlockSize: "4rem" }}
+            />
+            {rationale === null ? (
+              <p id={`${fid}-err`} data-testid={`item-rationale-error-${item.id}`}>
+                {tr("rationaleTooLong")}
+              </p>
+            ) : null}
+            <div>
+              <Button
+                type="submit"
+                variant="primary"
+                data-testid={`item-submit-${item.id}`}
+                disabled={submitting !== null}
+                disabledReason={submitting === null && problem ? problem : undefined}
+              >
+                {submitting === item.id
+                  ? tr("recording")
+                  : item.my_response
+                    ? tr("changeDecision")
+                    : tr("recordDecision")}
+              </Button>
+            </div>
+          </form>
+        )}
+      </article>
+    );
+  };
+
+  const itemsBody = (() => {
+    if (
+      scan.state !== "ok" ||
+      scan.value.queue === null ||
+      scan.value.queue.status !== "ready" ||
+      items === null
+    )
+      return null;
+    const queue = scan.value.queue;
+    const reload = () => void loadItems(queue, null);
+    let body: ReactElement;
+    if (items.state === "loading") body = busy("loadingItems", "items-loading");
+    else if (items.state === "refused")
+      body = blockedOrError(items.refusal, "failedItems", "items-refused", reload);
+    else if (items.state === "error") body = errorBlock(items.error, "items-error", reload);
+    else if (items.value.items.length === 0)
+      body = (
+        <div data-testid="items-none">
+          <EmptyState
+            title={tr("noItemsTitle")}
+            why={tr("noItemsWhy")}
+            action={tr("noItemsAction")}
+          />
+        </div>
+      );
+    else {
+      const v = items.value;
+      body = (
+        <>
+          {v.items.map((item) => itemBlock(queue, item))}
+          {v.next !== null ? (
+            <div data-testid="items-partial">
+              <p>
+                <StatusBadge state="validation_required" locale={locale} /> — {tr("partialBefore")}{" "}
+                {num(v.items.length)} {tr("itemsPartialAfter")}
+              </p>
+              <Button data-testid="items-more" onClick={() => void loadItems(queue, v)}>
+                {tr("moreItems")}
+              </Button>
+            </div>
+          ) : null}
+        </>
+      );
+    }
+    return (
+      <section aria-labelledby={`${uid}-items`} data-testid="section-items">
+        <h2 id={`${uid}-items`}>{tr("itemsHeading")}</h2>
+        {body}
+      </section>
+    );
+  })();
+
+  const params = new URLSearchParams({ organizationId, projectId, datasetId }).toString();
+  return (
+    <div lang={lang} dir={dir} data-testid="dataset-review" style={rootStyle}>
+      <Breadcrumbs
+        locale={locale}
+        items={[
+          { label: tr("home"), href: "/" },
+          { label: tr("report"), href: `/dataset-report?${params}` },
+          { label: tr("title") },
+        ]}
+      />
+      <h1>{tr("title")}</h1>
+      <p>{tr("intro")}</p>
+      <section aria-labelledby={`${uid}-queue`} data-testid="section-queue">
+        <h2 id={`${uid}-queue`}>{tr("queueHeading")}</h2>
+        {queueBody}
+      </section>
+      {itemsBody}
+    </div>
+  );
+}
