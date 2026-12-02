@@ -41,7 +41,10 @@ still be in use.
 
 The controller's own `/health/live` and `/health/ready` (Section 36) are served on the declared
 bind address and health port while it supervises: live = the engine process is running, ready = the
-latest full probe succeeded within two probe intervals. Content-free JSON bodies.
+latest full probe succeeded and no more than one full probe round has passed since
+(`readiness_window_s`: the probe interval plus the probe's own bound, 4 x 10 s): a slow but healthy
+probe never lapses readiness, a failing probe ends it at once, a hung one within that bound.
+Content-free JSON bodies.
 
 `status` is read-only: the record plus what the controller's health endpoint answers now; a live
 record whose controller does not answer is reported `unknown` (`controller_unreachable`), never
@@ -120,6 +123,20 @@ _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
 _PROBE_TIMEOUT_S: Final = 10.0
+# one probe round makes this many requests (engine /health, /v1/models without and with the key,
+# one bounded completion), each bounded by _PROBE_TIMEOUT_S
+_PROBE_CALLS: Final = 4
+
+
+def readiness_window_s(probe_interval_s: float) -> float:
+    """How long one successful probe keeps the controller ready: a full probe round -- the wait
+    between probes plus the probe's own bound (`_PROBE_CALLS` requests of at most
+    `_PROBE_TIMEOUT_S` each). A healthy engine whose probe is slower than the interval therefore
+    stays ready; a probe that fails ends readiness at once, and one that hangs ends it within this
+    bound (interval + 40 s; 45 s at the default 5 s interval)."""
+    return probe_interval_s + _PROBE_CALLS * _PROBE_TIMEOUT_S
+
+
 _MAX_PROBE_BODY: Final = 1 << 20
 _RUN_FILE_MODE: Final = 0o600
 
@@ -947,7 +964,8 @@ class ServingController:
             return False, False
         live = supervision.process.poll() is None
         fresh = supervision.last_ready_at is not None and (
-            self._clock() - supervision.last_ready_at <= 2 * self._settings.probe_interval_s
+            self._clock() - supervision.last_ready_at
+            <= readiness_window_s(self._settings.probe_interval_s)
         )
         return live, live and fresh and supervision.ready
 

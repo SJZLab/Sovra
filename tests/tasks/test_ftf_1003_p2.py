@@ -949,6 +949,7 @@ def controller_suite() -> None:
             unverified_termination(fx, gate, factory)
             store_loss_and_run_file(fx, gate, factory)
             review_round_one(fx, gate, factory)
+            readiness_window(fx, gate, factory)
     finally:
         fx.close()
 
@@ -1931,18 +1932,19 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
         and case.result.deployment.state == "failed"
         and case.result.deployment.failure_code == "lease_release_failed",
     )
-    # (5) readiness is fresh: only within two probe intervals of the last full probe
+    # (5) readiness is fresh only within one probe round of the last full probe
+    #     (readiness_window_s: 0.05 + 40 = 40.05 s here)
     case = Case(fx, gate, factory)
     now = [100.0]
     case.controller._clock = lambda: now[0]
     alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         case.controller._supervision = vc._Supervision(
-            row, alive, 0, t803.LEASE_A, last_ready_at=99.9, ready=True, ever_ready=True
+            row, alive, 0, t803.LEASE_A, last_ready_at=60.0, ready=True, ever_ready=True
         )
-        check("fresh within two intervals", case.controller.health() == (True, True))
-        case.controller._supervision.last_ready_at = 99.89
-        check("stale beyond two intervals", case.controller.health() == (True, False))
+        check("fresh within one probe round", case.controller.health() == (True, True))
+        case.controller._supervision.last_ready_at = 59.9
+        check("stale beyond one probe round", case.controller.health() == (True, False))
         case.controller._supervision.last_ready_at = 100.0
         case.controller._supervision.ready = False
         check("not ready when the latest probe failed", case.controller.health() == (True, False))
@@ -2121,6 +2123,83 @@ print("ready", flush=True)
 time.sleep(0.3)
 ctypes.CDLL(None).pthread_exit(None)
 """
+
+
+class ShapedProbe:
+    """The controller's real probe, shaped: `slow` adds a delay, `fail` answers not ready, `hang`
+    blocks until released."""
+
+    def __init__(self, real: Any, delay: float) -> None:
+        self.real, self.delay, self.mode = real, delay, "slow"
+        self.release = threading.Event()
+
+    def probe(self, *args: Any, **kwargs: Any) -> Any:
+        if self.mode == "fail":
+            return vc.ProbeResult(False, "engine_health_unavailable")
+        if self.mode == "hang":
+            self.release.wait(30)
+        time.sleep(self.delay)
+        return self.real.probe(*args, **kwargs)
+
+
+def readiness_window(fx: Any, gate: Gate, factory: Any) -> None:
+    """P2-F1 (Control plane): readiness stays fresh for one whole probe round -- the interval plus
+    the probe's own bound (`readiness_window_s`) -- so a healthy engine whose probe takes longer
+    than the interval never flaps, and a probe that stops succeeding ends readiness within it."""
+    from unittest import mock
+
+    interval = 0.05
+    check(
+        "the window is one probe round: the interval plus 4 requests x the request bound",
+        vc.readiness_window_s(interval) == interval + 4 * vc._PROBE_TIMEOUT_S
+        and vc.readiness_window_s(5.0) == 45.0,
+    )
+    case = Case(fx, gate, factory)
+    shaped = ShapedProbe(case.controller._probe, 3 * interval)
+    case.controller._probe = shaped
+    thread = case.start_async("readiness-slow-probe")
+    check("slow healthy probe: ready", case.wait_event("ready"))
+    lapses, reads = 0, 0
+    end = time.monotonic() + 1.5
+    while time.monotonic() < end:
+        reads += 1
+        lapses += not case.controller.health()[1]
+        time.sleep(0.01)
+    check(
+        f"a healthy engine whose probe takes 3 x the interval stays ready throughout ({lapses} lapses in {reads} reads)",
+        lapses == 0 and reads > 50,
+    )
+    shaped.mode = "fail"
+    began = time.monotonic()
+    while case.controller.health()[1] and time.monotonic() - began < 5:
+        time.sleep(0.01)
+    took = time.monotonic() - began
+    check(
+        f"probes that stop succeeding: not ready within one round ({took:.2f}s)",
+        not case.controller.health()[1] and took < 1.0,
+    )
+    case.controller.request_stop()
+    thread.join(30)
+    # a probe that hangs: readiness ends within the stated window (bound patched small to test it)
+    with mock.patch.object(vc, "_PROBE_TIMEOUT_S", 0.1):
+        window = vc.readiness_window_s(interval)
+        case = Case(fx, gate, factory)
+        shaped = ShapedProbe(case.controller._probe, 0.0)
+        case.controller._probe = shaped
+        thread = case.start_async("readiness-hung-probe")
+        check("hung probe: ready first", case.wait_event("ready"))
+        shaped.mode = "hang"
+        began = time.monotonic()
+        while case.controller.health()[1] and time.monotonic() - began < 5:
+            time.sleep(0.01)
+        took = time.monotonic() - began
+        check(
+            f"a hung probe: not ready within the window ({took:.2f}s, window {window:.2f}s)",
+            not case.controller.health()[1] and took <= window + 0.3,
+        )
+        shaped.release.set()
+        case.controller.request_stop()
+        thread.join(30)
 
 
 def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
@@ -2540,7 +2619,8 @@ def edge_suite() -> None:
         provider=None,  # type: ignore[arg-type]
     )
     check("health before any launch: neither live nor ready", idle.health() == (False, False))
-    # readiness is fresh for exactly two probe intervals after the last ready probe
+    # readiness is fresh for exactly one probe round (0.5 + 4 x 10 = 40.5 s) after the last ready
+    # probe
     now = [0.0]
     timed = vc.ServingController(
         organization_id=ORG,
@@ -2554,7 +2634,7 @@ def edge_suite() -> None:
     )
     running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
     timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
-    for at, expected in ((10.0, (True, True)), (11.0, (True, True)), (11.0001, (True, False))):
+    for at, expected in ((10.0, (True, True)), (50.5, (True, True)), (50.5001, (True, False))):
         now[0] = at
         check(f"health freshness at {at}: {expected}", timed.health() == expected)
     timed._supervision.ready = False
