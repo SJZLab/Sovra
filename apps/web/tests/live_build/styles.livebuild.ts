@@ -452,12 +452,26 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
       );
       expect(overflow, `${where} sideways scroll`).toBeLessThanOrEqual(0);
       const heights = await page
-        .locator("main ul li button")
+        // Every native button on the screen: Load report, Review (one per issue), Load more.
+        .locator("main button")
         .evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
       expect(heights.length, where).toBeGreaterThanOrEqual(5);
       for (const h of heights)
         expect(h, `${where} Review button height`).toBeGreaterThanOrEqual(24);
       expect(await axeOn(page), where).toEqual([]);
+      // The decision form's Record decision button too.
+      await page.locator("main ul li button").first().click();
+      await page.waitForSelector('main button[type="submit"]');
+      const submit = await page
+        .locator('main button[type="submit"]')
+        .evaluate((e) => e.getBoundingClientRect().height);
+      expect(submit, `${where} Record decision height`).toBeGreaterThanOrEqual(24);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        ),
+        `${where} sideways scroll with the form open`,
+      ).toBeLessThanOrEqual(0);
       await context.close();
     }
   }
