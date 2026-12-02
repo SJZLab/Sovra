@@ -89,6 +89,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningTarget,
     admit_provisioning,
     build_job_pod_manifest,
+    validate_cluster_controls,
 )
 
 __all__ = [
@@ -156,6 +157,7 @@ BLOCKED_CODES: tuple[str, ...] = (
     "job_template_mutated",
     "log_redaction_failed",
     "gpu_isolation_violated",
+    "cluster_permission_denied",
 )
 ORGANIZATION_LABEL = "sovra.io/organization-id"
 PROJECT_LABEL = "sovra.io/project-id"
@@ -521,11 +523,13 @@ class KubernetesClusterValidation:
     gpu_pool: Mapping[str, object]
     gpu_toleration_keys: tuple[str, ...]
     observed_at: str
+    admission_controls: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
             "provider": self.provider,
             "status": self.status,
+            "admission_controls": dict(self.admission_controls),
             "organization_id": self.organization_id,
             "project_id": self.project_id,
             "namespace": self.namespace,
@@ -880,6 +884,10 @@ class _ClusterUnreadable(Exception):
     """A read the provider needed could not be made; the caller turns it into BLOCKED."""
 
 
+class _ClusterForbidden(_ClusterUnreadable):
+    """The API server answered Forbidden: this identity lacks the RBAC verb, the cluster is up."""
+
+
 # --------------------------------------------------------------------------------------------
 # Provider
 # --------------------------------------------------------------------------------------------
@@ -903,6 +911,7 @@ class BYOCKubernetesProvider:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         admit: Callable[..., object] = admit_provisioning,
         gpu_toleration_keys: tuple[str, ...] = (GPU_RESOURCE,),
+        controls: Callable[..., object] = validate_cluster_controls,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -924,6 +933,7 @@ class BYOCKubernetesProvider:
         self._admission = admission
         self._clock = clock
         self._admit = admit
+        self._controls = controls
         self._tolerated = gpu_toleration_keys
 
     # -- helpers -------------------------------------------------------------------------------
@@ -937,6 +947,8 @@ class BYOCKubernetesProvider:
         if result.returncode != 0:
             if _api_error(result, "NotFound"):
                 return None
+            if _api_error(result, "Forbidden"):
+                raise _ClusterForbidden(_first_line(result))
             raise _ClusterUnreadable(_first_line(result))
         try:
             parsed = json.loads(result.stdout)
@@ -1049,6 +1061,14 @@ class BYOCKubernetesProvider:
         try:
             nodes = self._get_json(("get", "nodes"))
             daemonsets = self._get_json(("get", "daemonsets", "--all-namespaces"))
+        except _ClusterForbidden as exc:
+            # GPU discovery lists nodes and DaemonSets cluster-wide; a tenant identity without
+            # those list rights is a permission gap to fix in RBAC, not an unreachable cluster.
+            return _blocked(
+                operation,
+                "cluster_permission_denied",
+                f"list nodes and daemonsets (all namespaces) is forbidden: {exc}",
+            )
         except _ClusterUnreadable as exc:
             return _blocked(operation, "cluster_unreachable", str(exc))
         try:
@@ -1232,6 +1252,9 @@ class BYOCKubernetesProvider:
         pool = self._discover_gpu_pool("validate")
         if not isinstance(pool, GpuPool):
             return pool
+        controls = self._admission_controls()
+        if not isinstance(controls, dict):
+            return controls
         return KubernetesClusterValidation(
             provider="byoc_kubernetes",
             status="AVAILABLE",
@@ -1243,7 +1266,49 @@ class BYOCKubernetesProvider:
             gpu_pool=pool.to_dict(1),
             gpu_toleration_keys=self._tolerated,
             observed_at=self._now(),
+            admission_controls=controls,
         )
+
+    def _admission_controls(self) -> dict[str, object] | Unsuccessful:
+        """FTF-0805's read-only control check (no probe pods) on the pod a CPU job would get, so
+        `validate` never reports AVAILABLE for a namespace that `provision` would refuse at
+        admission: its pod security, quotas, NetworkPolicies, service account, RBAC and the
+        server-side dry run of the job pod."""
+        if self._admission is None:
+            return _blocked(
+                "validate", "admission_not_configured", "no admission policy is configured"
+            )
+        sample = KubernetesJobRequest(
+            holder_ref="sovra-validate",
+            image=self._admission.probe_image,
+            command=("true",),
+            cpu_millicores=100,
+            memory_mib=64,
+            ephemeral_storage_mib=32,
+            gpu_count=0,
+            active_deadline_seconds=60,
+        )
+        name = self._job_name(sample.holder_ref)
+        try:
+            target, pod = self._pod_manifest(self._admission, sample, name, str(uuid.uuid4()), None)
+            checked = self._controls(target, self._kubectl, job_manifest=pod, clock=self._clock)
+            findings, evidence = cast(tuple, checked)
+            listed = [f.to_dict() for f in findings]
+        except Exception as exc:  # noqa: BLE001 -- an unfinished check is BLOCKED, never AVAILABLE
+            detail = f"the admission control check did not complete: {type(exc).__name__}"
+            return _blocked("validate", "admission_blocked", detail)
+        if listed:
+            return _blocked(
+                "validate",
+                "admission_blocked",
+                f"namespace {self._namespace} would not be admitted",
+                findings=tuple(listed),
+                evidence=dict(evidence),
+            )
+        digest = hashlib.sha256(
+            json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        return {"checked": "read_only", "findings": [], "evidence_sha256": digest}
 
     async def estimate(
         self, gpu_count: int, request: EstimateRequest

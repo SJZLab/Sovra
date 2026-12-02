@@ -307,7 +307,26 @@ class Admit:
         return psp.ProvisioningBlocked("BLOCKED", target.namespace, (finding,), evidence)
 
 
-def provider(k: FakeK8s, admit: Admit | None = None, org=ORG, proj=PROJ, adm="default"):
+class Controls:
+    """FTF-0805's read-only validate_cluster_controls double: records what validate handed it and
+    answers with findings (empty = every control held) and evidence."""
+
+    def __init__(self, findings=(), evidence=None, raises=None) -> None:
+        self.findings = findings
+        self.evidence = {"namespace": {"uid": "ns-uid-1"}} if evidence is None else evidence
+        self.raises = raises
+        self.calls: list[tuple] = []
+
+    def __call__(self, target, kubectl, *, job_manifest=None, clock=None):
+        self.calls.append((target, kubectl, job_manifest, clock))
+        if self.raises is not None:
+            raise self.raises
+        return tuple(self.findings), dict(self.evidence)
+
+
+def provider(
+    k: FakeK8s, admit: Admit | None = None, org=ORG, proj=PROJ, adm="default", controls=None
+):
     return bk.BYOCKubernetesProvider(
         kubectl=k,
         organization_id=org,
@@ -316,6 +335,7 @@ def provider(k: FakeK8s, admit: Admit | None = None, org=ORG, proj=PROJ, adm="de
         admission=policy() if adm == "default" else adm,
         clock=Clock(),
         admit=admit or Admit(),
+        controls=controls or Controls(),
     )
 
 
@@ -1043,8 +1063,11 @@ def section_c() -> None:
     r = provider(kk).provision_now(request(gpu_count=1))
     check(
         "C30",
-        "nodes unreadable -> cluster_unreachable, not a guess",
-        is_blocked(r, "cluster_unreachable", "provision") and not creates(kk),
+        "nodes forbidden -> cluster_permission_denied, not a guess",
+        is_blocked(r, "cluster_permission_denied", "provision")
+        and "forbidden" in r.detail
+        and r.blocked_external is False
+        and not creates(kk),
     )
     kk = gpu_cluster("1")
     r = provider(kk).provision_now(request(gpu_count=2))
@@ -1683,8 +1706,9 @@ def section_f() -> None:
 # ------------------------------------------------------------------------------------------------
 
 
-def run_cli(argv: list[str], k: FakeK8s) -> tuple[int, dict, str]:
+def run_cli(argv: list[str], k: FakeK8s, controls=None) -> tuple[int, dict, str]:
     worker.KUBECTL_FACTORY = lambda context: k
+    worker.BYOC_CONTROLS = controls or Controls()
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         rc = worker.main(argv, env={})
@@ -1705,6 +1729,21 @@ def scope(org: str = ORG) -> list[str]:
         org,
         "--project-id",
         PROJ,
+    ]
+
+
+def policy_args() -> list[str]:
+    return [
+        "--service-account",
+        SA,
+        "--job-label",
+        "app=sovra-training-job",
+        "--probe-image",
+        PROBE_IMG,
+        "--allowed-egress",
+        "10.0.0.5:8080",
+        "--denied-egress",
+        "10.0.0.6:8080",
     ]
 
 
@@ -3131,10 +3170,11 @@ def section_p() -> None:
         kk = FakeK8s()
         kk.fail[key] = res
         r = provider(kk).validate_now()
+        code = "cluster_permission_denied" if "(Forbidden)" in res.stderr else "cluster_unreachable"
         check(
             tag,
-            f"validate: {desc} -> BLOCKED cluster_unreachable",
-            is_blocked(r, "cluster_unreachable", "validate"),
+            f"validate: {desc} -> BLOCKED {code}",
+            is_blocked(r, code, "validate"),
         )
     kk = FakeK8s()
     kk.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)
@@ -3649,7 +3689,7 @@ def section_p() -> None:
     saved = worker.KUBECTL_FACTORY
     try:
         k = gpu_cluster("2", taints=[{"key": "dedicated", "value": "ml", "effect": "NoSchedule"}])
-        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope()], k)
+        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope(), *policy_args()], k)
         check(
             "P79",
             "CLI validate -> exit 0, AVAILABLE, the default toleration key",
@@ -3663,6 +3703,7 @@ def section_p() -> None:
                 "byoc-kubernetes",
                 "validate",
                 *scope(),
+                *policy_args(),
                 "--gpu-toleration-key",
                 "nvidia.com/gpu",
                 "--gpu-toleration-key",
@@ -3677,14 +3718,22 @@ def section_p() -> None:
             and out["gpu_toleration_keys"] == ["nvidia.com/gpu", "dedicated"]
             and out["gpu_pool"]["ready"] is True,
         )
-        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope(OTHER_ORG)], k)
+        rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope(OTHER_ORG), *policy_args()], k)
         check(
             "P81",
             "CLI validate for another organization -> exit 3",
             rc == 3 and out.get("code") == "namespace_not_assigned_to_tenant",
         )
         rc, out, _ = run_cli(
-            ["byoc-kubernetes", "validate", *scope(), "--gpu-toleration-key", "bad key"], k
+            [
+                "byoc-kubernetes",
+                "validate",
+                *scope(),
+                *policy_args(),
+                "--gpu-toleration-key",
+                "bad key",
+            ],
+            k,
         )
         check("P82", "a malformed toleration key -> exit 2", rc == 2 and out == {})
         kk = gpu_cluster("2", taints=[{"key": "dedicated", "value": "ml", "effect": "NoSchedule"}])
@@ -4015,8 +4064,8 @@ def section_r() -> None:
     forbidden = estimate(k)
     check(
         "R28",
-        "a node list the cluster refuses -> cluster_unreachable, not external, never a guess",
-        forbidden.code == "cluster_unreachable" and forbidden.blocked_external is False,
+        "a node list the cluster forbids -> cluster_permission_denied, not external, never a guess",
+        forbidden.code == "cluster_permission_denied" and forbidden.blocked_external is False,
     )
     k = gfd_cluster()
     k.nodes = [{"metadata": {}, "spec": {}, "status": {}}]
@@ -4365,6 +4414,199 @@ def section_r() -> None:
         worker._stored_inputs_loader = saved
 
 
+# ------------------------------------------------------------------------------------------------
+# S P3b: validate runs FTF-0805's read-only admission controls (P2 L2 advisory 1)
+# ------------------------------------------------------------------------------------------------
+
+
+def section_s() -> None:
+    t0805 = _load_0805()
+    c = Controls()
+    v = provider(FakeK8s(), controls=c).validate_now()
+    d = v.to_dict()
+    check(
+        "S1",
+        "validate with every control held -> AVAILABLE, the read-only check reported",
+        isinstance(v, bk.KubernetesClusterValidation)
+        and d["admission_controls"]["checked"] == "read_only"
+        and d["admission_controls"]["findings"] == []
+        and len(d["admission_controls"]["evidence_sha256"]) == 64,
+    )
+    target, kubectl, pod, clock = c.calls[0]
+    labels = pod["metadata"]["labels"]
+    check(
+        "S2",
+        "the check sees the CPU job pod provision would build: tenant labels, the namespace, the SA",
+        target.namespace == NS
+        and target.service_account == SA
+        and labels[bk.ORGANIZATION_LABEL] == ORG
+        and labels[bk.PROJECT_LABEL] == PROJ
+        and labels["app"] == "sovra-training-job"
+        and target.job_labels == labels
+        and target.read_only_root_filesystem is True
+        and target.gpu_count == 0
+        and pod["spec"]["containers"][0]["image"] == PROBE_IMG
+        and "nvidia.com/gpu" not in str(pod["spec"]["containers"][0]["resources"])
+        and kubectl is not None
+        and clock is not None,
+    )
+    finding = psp.ControlFinding(
+        "network_policy", "network_policy_egress_open", "violated", "allow-all"
+    )
+    k = FakeK8s()
+    blocked = provider(k, controls=Controls(findings=(finding,))).validate_now()
+    check(
+        "S3",
+        "a control finding -> BLOCKED admission_blocked with the findings, never AVAILABLE",
+        is_blocked(blocked, "admission_blocked", "validate")
+        and [f["code"] for f in blocked.findings] == ["network_policy_egress_open"]
+        and blocked.evidence == {"namespace": {"uid": "ns-uid-1"}},
+    )
+    check(
+        "S4",
+        "no admission policy -> BLOCKED admission_not_configured (provision would refuse too)",
+        is_blocked(
+            provider(FakeK8s(), adm=None).validate_now(), "admission_not_configured", "validate"
+        ),
+    )
+    for i, exc in enumerate((RuntimeError("x"), ValueError("y"), KeyError("z"))):
+        r = provider(FakeK8s(), controls=Controls(raises=exc)).validate_now()
+        check(
+            "S5",
+            f"a check that does not complete -> BLOCKED admission_blocked ({i})",
+            is_blocked(r, "admission_blocked", "validate") and type(exc).__name__ in r.detail,
+        )
+    r = provider(FakeK8s(), controls=lambda *a, **kw: None).validate_now()
+    check(
+        "S6",
+        "a check returning no result -> BLOCKED",
+        is_blocked(r, "admission_blocked", "validate"),
+    )
+    k = FakeK8s()
+    k.namespace["metadata"]["labels"][bk.ORGANIZATION_LABEL] = OTHER_ORG
+    c = Controls()
+    check(
+        "S7",
+        "another tenant's namespace is refused before any control check",
+        is_refused(
+            provider(k, controls=c).validate_now(), "namespace_not_assigned_to_tenant", "validate"
+        )
+        and c.calls == [],
+    )
+    e1 = provider(FakeK8s(), controls=Controls(evidence={"a": 1})).validate_now().to_dict()
+    e2 = provider(FakeK8s(), controls=Controls(evidence={"a": 2})).validate_now().to_dict()
+    check(
+        "S8",
+        "the evidence digest binds the controls' evidence",
+        e1["admission_controls"]["evidence_sha256"] != e2["admission_controls"]["evidence_sha256"],
+    )
+    # The REAL validate_cluster_controls on FTF-0805's scripted cluster.
+    fc = t0805.FakeCluster()
+    real = bk.BYOCKubernetesProvider(
+        kubectl=FakeK8s(),
+        organization_id=ORG,
+        project_id=PROJ,
+        namespace=NS,
+        admission=policy(),
+        clock=Clock(),
+        controls=lambda t, _k, **kw: psp.validate_cluster_controls(t, fc, **kw),
+    ).validate_now()
+    check(
+        "S9",
+        "the real read-only check on a compliant namespace -> AVAILABLE",
+        isinstance(real, bk.KubernetesClusterValidation),
+    )
+    probes = (
+        [a for a in fc.calls if "create" in a[0] and "--dry-run=server" not in a[0]]
+        if hasattr(fc, "calls")
+        else []
+    )
+    check("S10", "the read-only check creates no probe pod", probes == [])
+    for tag, mutate, code in (
+        (
+            "S11",
+            lambda f: f.namespace["metadata"]["labels"].update(
+                {"pod-security.kubernetes.io/enforce": "privileged"}
+            ),
+            "psa_enforce_not_restricted",
+        ),
+    ):
+        fc = t0805.FakeCluster()
+        mutate(fc)
+        r = bk.BYOCKubernetesProvider(
+            kubectl=FakeK8s(),
+            organization_id=ORG,
+            project_id=PROJ,
+            namespace=NS,
+            admission=policy(),
+            clock=Clock(),
+            controls=lambda t, _k, fc=fc, **kw: psp.validate_cluster_controls(t, fc, **kw),
+        ).validate_now()
+        check(
+            tag,
+            f"the real check on a namespace admission would block -> BLOCKED ({code})",
+            is_blocked(r, "admission_blocked", "validate")
+            and code in {f["code"] for f in r.findings},
+        )
+    check(
+        "S12",
+        "the provider's default control check is FTF-0805's validate_cluster_controls",
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["controls"]
+        is psp.validate_cluster_controls
+        and worker.BYOC_CONTROLS is not None,
+    )
+    # P2 L2 advisory 2: a forbidden cluster-wide list is a permission gap, typed apart.
+    for i, (key, err, code) in enumerate(
+        (
+            (
+                "daemonsets",
+                'Error from server (Forbidden): daemonsets.apps is forbidden: User "t" cannot list resource',
+                "cluster_permission_denied",
+            ),
+            (
+                "nodes",
+                "Error from server (Forbidden): nodes is forbidden",
+                "cluster_permission_denied",
+            ),
+            ("daemonsets", "Unable to connect to the server: dial tcp", "cluster_unreachable"),
+            ("daemonsets", " Error from server (Forbidden): leading space", "cluster_unreachable"),
+            ("daemonsets", "Error from server (Forbiddenish): x", "cluster_unreachable"),
+            (
+                "daemonsets",
+                "Error from server (InternalError): forbidden word",
+                "cluster_unreachable",
+            ),
+        )
+    ):
+        kk = gpu_cluster("2")
+        kk.fail[key] = R(1, "", err)
+        for op, r in (
+            ("validate", provider(kk).validate_now()),
+            ("provision", provider(kk).provision_now(request(gpu_count=1))),
+        ):
+            check(
+                "S15",
+                f"{op}: {key} answer {i} -> {code}",
+                is_blocked(r, code, op) and not creates(kk),
+            )
+    kk = FakeK8s()
+    kk.fail["namespace"] = R(1, "", "Error from server (Forbidden): namespaces is forbidden")
+    check(
+        "S16",
+        "a forbidden namespace read stays cluster_unreachable (only the cluster-wide lists are typed)",
+        is_blocked(provider(kk).validate_now(), "cluster_unreachable", "validate"),
+    )
+    rc, out, err = run_cli(["byoc-kubernetes", "validate", *scope()], FakeK8s())
+    check("S13", "CLI validate without the admission policy is a usage error (exit 2)", rc == 2)
+    c = Controls(findings=(finding,))
+    rc, out, _ = run_cli(["byoc-kubernetes", "validate", *scope(), *policy_args()], FakeK8s(), c)
+    check(
+        "S14",
+        "CLI validate on a namespace admission would block -> exit 3, admission_blocked",
+        rc == 3 and out["code"] == "admission_blocked" and len(c.calls) == 1,
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -4383,6 +4625,7 @@ def main() -> None:
         section_p,
         section_q,
         section_r,
+        section_s,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")

@@ -172,6 +172,7 @@ x-byoc-kubernetes:
     - job_template_mutated
     - log_redaction_failed
     - gpu_isolation_violated
+    - cluster_permission_denied
 components:
   schemas:
     ProviderValidation:
