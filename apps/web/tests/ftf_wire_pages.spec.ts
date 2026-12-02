@@ -572,3 +572,18 @@ test("[WIRE-LANG] an English-only journey asked for ar has nothing right-to-left
     cleanup();
   }
 });
+
+test("[WIRE-LANG] N2: under lang=ar every bilingual journey's page title is Arabic; English-only journeys keep the English title", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  for (const j of JOURNEYS) {
+    expect(ARABIC.test(j.titleAr), `${j.slug}: titleAr`).toBe(true);
+    router.query = Object.fromEntries([
+      ...j.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
+      [LANG_PARAM, "ar"],
+    ]);
+    await openPage(j.slug);
+    const want = journeyLocales(j).includes("ar") ? j.titleAr : j.title;
+    expect(screen.getByTestId("head").textContent, j.slug).toBe(`${want} · Sovra Factory`);
+    cleanup();
+  }
+});

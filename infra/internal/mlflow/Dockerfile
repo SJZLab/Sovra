@@ -10,7 +10,7 @@ RUN --mount=type=secret,id=build_ca,required=false \
     if [ -s /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi \
     && pip install --no-cache-dir --no-deps --require-hashes -r /opt/mlflow/requirements.txt \
     && pip check
-COPY entrypoint.sh /opt/mlflow/entrypoint.sh
+COPY entrypoint.sh bucket.py /opt/mlflow/
 # Unprivileged: no root, no writable image layer needed (state lives in Postgres and object storage).
 USER 65534:65534
 ENV HOME=/tmp MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true

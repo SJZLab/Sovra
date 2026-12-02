@@ -20,6 +20,13 @@ understood and refused -- never retried as-is), `MlflowNotFoundError` and
 branches on). A malformed, duplicate-key, NaN/Infinity or oversized body is
 `TrackingRejectedError`, never repaired.
 
+Authentication (FTF-R008-P1b, Control-plane ruling 2026-12-02): the adapter follows what the
+pinned MLflow server really supports, chosen by the deployment. A Bearer `token`, or HTTP Basic
+`basic=(username, password)` -- the mode MLflow's built-in auth app accepts. Never both. Each
+credential is refused before any header is built when it holds a control character (and a Basic
+username a colon), and every form of it -- the token, the password, the encoded Basic value -- is
+redacted from every error text.
+
 Authority: nothing read back from MLflow (tags, aliases, stages) is ever an
 approval. This client exposes no alias or stage write at all (Section 78.3:
 "no writable promotion alias from normal UI").
@@ -27,6 +34,7 @@ approval. This client exposes no alias or stage write at all (Section 78.3:
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -91,11 +99,13 @@ _MAX_METRICS, _MAX_PARAMS, _MAX_TAGS = 1000, 100, 100
 _ERROR_CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
-def _redact(text: str, token: str | None) -> str:
-    """Never let the bearer token reach an error message, a log line or an
-    outbox `last_error`, even if a server or a transport error echoes it."""
-    if token:
-        return text.replace(token, "[redacted]")
+def _redact(text: str, *secrets: str | None) -> str:
+    """Never let a credential (the bearer token, the Basic password or its encoded header value)
+    reach an error message, a log line or an outbox `last_error`, even if a server or a transport
+    error echoes it."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
     return text
 
 
@@ -181,6 +191,7 @@ class MlflowClient:
         policy: ConnectionPolicy,
         *,
         token: str | None = None,
+        basic: tuple[str, str] | None = None,
         timeout: float = 10.0,
     ) -> None:
         parts = urlsplit(base_url)
@@ -188,6 +199,22 @@ class MlflowClient:
             raise ValueError("base_url must be scheme://host[:port] only")
         if not isinstance(timeout, int | float) or isinstance(timeout, bool) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
+        if token is not None and basic is not None:
+            raise ValueError("choose one MLflow authentication mode: token or basic")
+        self._basic_value: str | None = None
+        self._basic_password: str | None = None
+        if basic is not None:
+            if (
+                not isinstance(basic, tuple)
+                or len(basic) != 2
+                or not all(isinstance(part, str) and part for part in basic)
+            ):
+                raise ValueError("basic must be a (username, password) pair of non-empty strings")
+            username, password = basic
+            if ":" in username or _UNSAFE_TOKEN_CHARS.search(username + password):
+                raise ValueError("basic credentials contain a forbidden character")
+            self._basic_password = password
+            self._basic_value = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
         self._base = f"{parts.scheme}://{parts.netloc}"
         self._policy = policy
         self._token = token
@@ -216,6 +243,8 @@ class MlflowClient:
                 # a static message that never carries the token.
                 raise TrackingRejectedError("token contains control characters")
             headers["Authorization"] = f"Bearer {self._token}"
+        elif self._basic_value:
+            headers["Authorization"] = f"Basic {self._basic_value}"
         failure: MlflowClientError | None = None
         try:
             response = _registry_fetch(
@@ -266,7 +295,7 @@ class MlflowClient:
         raise failure
 
     def _scrub(self, text: str) -> str:
-        return _redact(text, self._token)
+        return _redact(text, self._token, self._basic_password, self._basic_value)
 
     # -- experiments -------------------------------------------------------
 

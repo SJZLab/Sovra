@@ -42,27 +42,30 @@ entries:
     placement: isolated
     compose_services: [mlflow]
     image: build:infra/internal/mlflow
-    auth: {method: http_basic, principals: [sovra-admin], tls: false}
-    factory_reachable: false
+    auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
+    factory_reachable: true
     database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 30}}
     backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
     license: Apache-2.0
     notes: >-
-      Built-in basic-auth app, default permission NO_PERMISSIONS. THE FACTORY CANNOT REACH THIS MLFLOW
-      YET: its client (packages/integrations/mlflow/client.py) sends only a Bearer token, which this
-      server refuses. HTTP Basic is added to that client as a deployment-selected mode in
-      FTF-R008-P1b (Control-plane ruling); no auth-translating proxy. The placement test keeps this
-      flag equal to what the client supports.
+      Built-in basic-auth app, default permission NO_PERMISSIONS. The Factory reaches it with its own
+      client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
+      {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
+      this flag equal to what the client supports.
   - id: vllm
     kind: component_service
     owner: vllm
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: api_key}
-    backup: none (serves verified artifacts from private storage)
+    compose_services: [vllm]
+    image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
+    auth: {method: api_key, principals: [sovra-vllm], tls: false}
+    backup: none (serves verified artifacts from the read-only model volume)
     license: Apache-2.0
-    notes: Private serving behind the organization's LiteLLM routes; compose profile `gpu` (P1b).
+    notes: >-
+      v0.34.0 (the version workers/deploy/vllm_engine locks), compose profile `gpu`: started only on
+      an NVIDIA host, so its live probe is owed on real hardware (docs/certifications/gpu-owed.md).
+      No published port; the organization's LiteLLM route to it is P2 (FTF-0902 network policy).
   - id: temporal
     kind: component_service
     owner: temporal
@@ -101,38 +104,67 @@ entries:
   - id: factory-api
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: organization_managed}
-    database: {databases: [factory], roles: {factory_migrate: 5, factory_app: 40}}
+    compose_services: [factory-api]
+    image: build:infra/internal/factory
+    front_door:
+      port: 8080
+      bind_setting: SOVRA_FRONT_DOOR_ADDRESS
+      bind_default: 127.0.0.1
+      public_url_setting: SOVRA_PUBLIC_API_URL
+      allowed_origin_from: factory-web
+    auth: {method: organization_managed, tls: false}
+    database:
+      databases: [factory]
+      roles: {factory_migrate: 5}
+      role_creator: factory_migrate
+      migration_roles: {sovra_app: 40}
     backup: Postgres database factory
     license: proprietary
-    notes: The only published front door; its database roles already exist in the shared cluster.
+    notes: >-
+      One of the two declared front doors (with factory-web; Control-plane ruling (A)). Grants CORS
+      to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
+      so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
+      termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
   - id: factory-web
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: organization_managed}
+    compose_services: [factory-web]
+    image: build:infra/internal/web
+    front_door:
+      port: 3000
+      bind_setting: SOVRA_FRONT_DOOR_ADDRESS
+      bind_default: 127.0.0.1
+      public_url_setting: SOVRA_PUBLIC_WEB_ORIGIN
+    auth: {method: organization_managed, tls: false}
     backup: none (static build; state is in the API)
     license: proprietary
   - id: training-worker
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
+    compose_services: [training-worker]
+    image: build:infra/internal/factory
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
+    notes: >-
+      GPU training cannot run inside this placement: the training worker holds no device (FTF-0803
+      keeps GPU access off the Factory's product services; only vllm holds the one NVIDIA
+      reservation). Here it runs its CPU commands and reports BLOCKED (nvidia_smi_not_found) for a
+      GPU job. Wiring a GPU worker into the placement is FTF-R008-P2, under the same exact-value
+      rule FTF-0803 applies to vllm.
   - id: evaluation-worker
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
+    compose_services: [evaluation-worker]
+    image: build:infra/internal/factory
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
@@ -198,6 +230,26 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (creates the mlflow-artifacts bucket and exits)
     license: Apache-2.0
+  - id: factory-migrate
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    compose_services: [factory-migrate]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (migrates the factory database and grants sovra_app CONNECT, then exits)
+    license: proprietary
+  - id: factory-buckets
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    compose_services: [factory-buckets]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (creates the sovra-training and sovra-evaluation buckets and exits)
+    license: proprietary
   - id: opensearch
     kind: search_engine
     owner: argilla
