@@ -349,6 +349,11 @@ def _fetch_page(
                 body += data
                 if len(body) > MAX_PAGE_BYTES:
                     raise SourceIngestionError("source_page_too_large")
+            # A connection dropped mid-body can end the stream quietly: the declared length is the
+            # check that the page arrived whole (a cut body is an outage, not a contract change).
+            declared = stream.header("content-length")
+            if declared is not None and (not declared.isdigit() or int(declared) != len(body)):
+                raise SourceIngestionError("source_truncated", transient=True)
         finally:
             stream.close()
         return _page(grant, version, bytes(body))
