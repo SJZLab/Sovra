@@ -34,13 +34,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
-import uuid
 import importlib.util
 import io
 import json
 import os
 import sys
 import tempfile
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -49,8 +49,10 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 import workers.training.__main__ as worker  # noqa: E402
-import workers.training.local_nvidia_provider as lp  # noqa: E402
 import workers.training.byoc_kubernetes_provider as bk  # noqa: E402
+import workers.training.local_nvidia_provider as lp  # noqa: E402
+
+ORIGINAL_JOB_LEASES = worker.BYOC_JOB_LEASES
 import workers.training.provisioning_security_policies as psp  # noqa: E402
 import yaml  # noqa: E402
 
@@ -5344,6 +5346,269 @@ def section_t() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# U P3c: durable job leases (FTF-0803-P2 table, byoc_kubernetes rows)
+# ------------------------------------------------------------------------------------------------
+
+
+def section_u() -> None:
+    k = FakeK8s()
+    store = leases_of(k)
+    lease = provider(k).provision_now(request())
+    job = k.jobs[lease.job_name]
+    ann = job["metadata"]["annotations"]
+    row = store.rows[lease.lease_record_id]
+    check(
+        "U1",
+        "submit takes one durable lease on this Job before creating it; the Job carries record and epoch",
+        isinstance(lease, bk.KubernetesJobLease)
+        and store.calls[0] == ("acquire", request().holder_ref, lease.lease_id)
+        and (row.holder_ref, row.resource_id, row.state)
+        == (request().holder_ref, lease.lease_id, "active")
+        and ann[bk.LEASE_RECORD_ANNOTATION] == lease.lease_record_id
+        and ann[bk.EPOCH_ANNOTATION] == str(lease.fencing_epoch) == str(row.fencing_epoch)
+        and lease.to_dict()["fencing_epoch"] == row.fencing_epoch,
+    )
+    again = provider(k).provision_now(request())
+    check(
+        "U2",
+        "a replay returns the same lease record and epoch, no second lease",
+        again.replayed is True
+        and (again.lease_record_id, again.fencing_epoch)
+        == (lease.lease_record_id, lease.fencing_epoch)
+        and len(store.rows) == 1,
+    )
+    kk, aa = FakeK8s(), Admit()
+    p = provider(kk, aa)
+    p._job_leases = None
+    r = p.provision_now(request())
+    check(
+        "U3",
+        "no lease store -> BLOCKED lease_store_not_configured before admission, no Job",
+        is_blocked(r, "lease_store_not_configured", "provision")
+        and aa.calls == []
+        and not creates(kk),
+    )
+    for i, exc in enumerate((RuntimeError("db down"), lp.LeaseStoreRefused("invalid_request"))):
+        kk = FakeK8s()
+        r = provider(kk, leases=JobLeases(fail=exc)).provision_now(request())
+        check(
+            "U4",
+            f"a store fault or refusal -> BLOCKED lease_store_unavailable, no Job ({i})",
+            is_blocked(r, "lease_store_unavailable", "provision") and not creates(kk),
+        )
+    kk = FakeK8s()
+    st = leases_of(kk)
+    st.acquire(request().holder_ref, str(uuid.uuid4()))
+    r = provider(kk).provision_now(request())
+    check(
+        "U5",
+        "the holder holds a lease on another job and no Job of it exists -> holder_conflict, no Job",
+        is_refused(r, "holder_conflict", "provision") and not creates(kk),
+    )
+
+    class Racing(JobLeases):
+        """The holder's other submission creates its Job while ours waits on the lease."""
+
+        def __init__(self, kk, winner_job, winner_lease):
+            super().__init__()
+            self.kk, self.winner_job = kk, winner_job
+            self.rows[winner_lease.lease_record_id] = bk.JobLeaseRow(
+                winner_lease.lease_record_id,
+                winner_lease.holder_ref,
+                winner_lease.lease_id,
+                "active",
+                7,
+            )
+
+        def acquire(self, holder_ref, resource_id):
+            self.kk.jobs[self.winner_job["metadata"]["name"]] = self.winner_job
+            return super().acquire(holder_ref, resource_id)
+
+    kw = FakeK8s()
+    wl = submitted(kw)
+    kk = FakeK8s()
+    r = provider(kk, leases=Racing(kk, copy.deepcopy(kw.jobs[wl.job_name]), wl)).provision_now(
+        request()
+    )
+    check(
+        "U6",
+        "the holder's other submission won the lease and its Job exists -> replay of that Job",
+        isinstance(r, bk.KubernetesJobLease)
+        and r.replayed is True
+        and r.lease_id == wl.lease_id
+        and r.fencing_epoch == 7
+        and not creates(kk),
+    )
+
+    class Wrong(JobLeases):
+        def acquire(self, holder_ref, resource_id):
+            row, replayed = super().acquire(holder_ref, resource_id)
+            return dataclasses.replace(row, resource_id=str(uuid.uuid4())), replayed
+
+    kk = FakeK8s()
+    r = provider(kk, leases=Wrong()).provision_now(request())
+    check(
+        "U7",
+        "a lease row for another job -> BLOCKED lease_store_unavailable, no Job",
+        is_blocked(r, "lease_store_unavailable", "provision") and not creates(kk),
+    )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", "Error from server (Forbidden): jobs.batch is forbidden")
+    st = leases_of(kk)
+    r = provider(kk).provision_now(request())
+    check(
+        "U8",
+        "the create fails -> its lease is released, the result is the create failure",
+        is_blocked(r, "job_create_failed", "provision") and st.active() == [] and len(st.rows) == 1,
+    )
+    kk = FakeK8s()
+    kk.create_mutate = lambda job: job["spec"]["template"]["spec"].update(hostNetwork=True)
+    st = leases_of(kk)
+    r = provider(kk).provision_now(request())
+    check(
+        "U9",
+        "a mutated Job is deleted and its lease released",
+        is_blocked(r, "job_template_mutated", "provision") and st.active() == [] and not kk.jobs,
+    )
+    kk = FakeK8s()
+    kk.fail["create"] = R(1, "", "Error from server (Forbidden): jobs.batch is forbidden")
+    r = provider(kk, leases=JobLeases(release_fails=RuntimeError("db down"))).provision_now(
+        request()
+    )
+    check(
+        "U10",
+        "the lease cannot be released after a failed create -> BLOCKED naming both",
+        is_blocked(r, "lease_store_unavailable", "provision")
+        and "job_create_failed" in r.detail
+        and "RuntimeError" in r.detail,
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    lease = provider(k).provision_now(request())
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U11",
+        "terminate deletes the Job, verifies it, then releases its lease",
+        isinstance(t, bk.KubernetesJobCancelled)
+        and t.lease_released is True
+        and t.lease_record_id == lease.lease_record_id
+        and st.rows[lease.lease_record_id].state == "released"
+        and ("release", uuid.UUID(lease.lease_record_id)) in st.calls,
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    lease = provider(k).provision_now(request())
+    st.release_fails = RuntimeError("db down")
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U12",
+        "a release failure after a verified deletion -> BLOCKED lease_store_unavailable, the Job is gone",
+        is_blocked(t, "lease_store_unavailable", "terminate")
+        and not k.jobs
+        and "deleted and verified" in t.detail,
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    lease = provider(k).provision_now(request())
+    other = st.acquire("other-holder", str(uuid.uuid4()))[0]
+    k.jobs[lease.job_name]["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION] = (
+        other.lease_record_id
+    )
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U13",
+        "a Job whose annotation names another job's lease: deleted, that lease is NOT released",
+        is_blocked(t, "lease_store_unavailable", "terminate")
+        and st.rows[other.lease_record_id].state == "active"
+        and not k.jobs,
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    lease = provider(k).provision_now(request())
+    for key in (bk.LEASE_RECORD_ANNOTATION,):
+        del k.jobs[lease.job_name]["metadata"]["annotations"][key]
+    before = len(st.calls)
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U14",
+        "a Job with no lease record (submitted before leases) -> TERMINATED, no store call",
+        isinstance(t, bk.KubernetesJobCancelled)
+        and t.lease_record_id == ""
+        and t.lease_released is False
+        and len(st.calls) == before,
+    )
+    k = FakeK8s()
+    lease = provider(k).provision_now(request())
+    p = provider(k)
+    p._job_leases = None
+    t = p.terminate_now(lease.lease_id)
+    check(
+        "U15",
+        "terminate without a store still deletes the Job, then reports the lease not released",
+        is_blocked(t, "lease_store_not_configured", "terminate") and not k.jobs,
+    )
+    k = FakeK8s()
+    lease = provider(k).provision_now(request())
+    k.jobs[lease.job_name]["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION] = "not-a-uuid"
+    t = provider(k).terminate_now(lease.lease_id)
+    check(
+        "U16",
+        "a malformed lease record -> BLOCKED after the deletion",
+        is_blocked(t, "lease_store_unavailable", "terminate") and not k.jobs,
+    )
+    import inspect
+
+    check(
+        "U17",
+        "the provider never supplies a fencing epoch: acquire takes only holder and Job",
+        list(inspect.signature(bk.JobLeaseStore.acquire).parameters)
+        == ["self", "holder_ref", "resource_id"],
+    )
+    k = FakeK8s()
+    st = leases_of(k)
+    a = provider(k).provision_now(request(holder_ref="h-a"))
+    b = provider(k).provision_now(request(holder_ref="h-b"))
+    check(
+        "U18", "each new lease carries a strictly larger epoch", b.fencing_epoch > a.fencing_epoch
+    )
+    kk = FakeK8s()
+    saved_admit = bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"]
+    bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = Admit()
+    try:
+        rc, out, _ = run_cli(submit_argv(), kk)
+    finally:
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+    check(
+        "U19",
+        "CLI submit records a lease (exit 0, epoch in the result)",
+        rc == 0 and out["fencing_epoch"] > 0 and len(leases_of(kk).rows) == 1,
+    )
+    saved = worker.BYOC_JOB_LEASES
+    try:
+        worker.BYOC_JOB_LEASES = lambda environ, org: None
+        worker.KUBECTL_FACTORY = lambda context: kk
+        worker.BYOC_CONTROLS = Controls()
+        out_io, err_io = io.StringIO(), io.StringIO()
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = Admit()
+        with redirect_stdout(out_io), redirect_stderr(err_io):
+            rc = worker.main(submit_argv(**{"--holder-ref": "cli-nolease"}), env={})
+        bk.BYOCKubernetesProvider.__init__.__kwdefaults__["admit"] = saved_admit
+        check(
+            "U20",
+            "CLI submit without a database -> exit 3, lease_store_not_configured",
+            rc == 3 and json.loads(out_io.getvalue())["code"] == "lease_store_not_configured",
+        )
+    finally:
+        worker.BYOC_JOB_LEASES = saved
+    check(
+        "U21",
+        "the worker's job lease store is the database one, absent without SOVRA_DATABASE_URL",
+        ORIGINAL_JOB_LEASES is worker._sql_job_lease_store
+        and worker._sql_job_lease_store({}, uuid.UUID(ORG)) is None,
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -5364,6 +5629,7 @@ def main() -> None:
         section_r,
         section_s,
         section_t,
+        section_u,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
