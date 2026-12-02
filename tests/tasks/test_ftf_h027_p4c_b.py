@@ -509,6 +509,15 @@ def test_postgres_source() -> None:
         == [(config.conninfo, {"autocommit": False, "hostaddr": "127.0.0.1", "port": "5432"})],
     )
     calls.clear()
+    on_6000 = "host=127.0.0.1 port=6000 dbname=d"
+    with _ProcessBoundary(_boundary(source=[{**pg, "port": 6000}])):
+        run(trace.PostgresSourceConfig(**{**config.__dict__, "conninfo": on_6000}))
+    check(
+        cid,
+        f"a source declared on a non-default port is pinned to that port ({calls})",
+        calls == [(on_6000, {"autocommit": False, "hostaddr": "127.0.0.1", "port": "6000"})],
+    )
+    calls.clear()
     bare = "host=127.0.0.1 dbname=d user=u"
     os.environ["PGPORT"] = "6000"
     try:
@@ -626,6 +635,8 @@ def test_platform_database() -> None:
     try:
         with _ProcessBoundary(_boundary(data=[pg])):
             portless = _outcome(lambda: args("postgresql+psycopg://app@127.0.0.1/sovra"))
+        with _ProcessBoundary(_boundary(data=[{**pg, "port": 6000}])):
+            on_6000 = _outcome(lambda: args("postgresql+psycopg://app@127.0.0.1:6000/sovra"))
     finally:
         os.environ.pop("PGPORT", None)
     with _ProcessBoundary(None):
@@ -639,7 +650,8 @@ def test_platform_database() -> None:
         cid,
         f"a URL naming no port is checked and pinned at the default port, never libpq's "
         f"PGPORT ({portless!r})",
-        portless == {"hostaddr": "127.0.0.1", "port": 5432},
+        portless == {"hostaddr": "127.0.0.1", "port": 5432}
+        and on_6000 == {"hostaddr": "127.0.0.1", "port": 6000},
     )
     sites = {
         "apps/api/app/main.py": "create_platform_engine(app_settings.database_url)",
@@ -652,6 +664,17 @@ def test_platform_database() -> None:
             'connect_args=platform_database_connect_args(configuration["sqlalchemy.url"])'
         ),
     }
+    import inspect
+
+    from workers.training import base_artifact_loading, training_run
+
+    check(
+        "FTF-H027-P4C-B-TRAINING",
+        "a training run fetches its base artifact through the boundary-routed default, never "
+        "a raw override of prepare_training_job's",
+        inspect.signature(training_run.run_training_job).parameters["fetch"].default
+        is base_artifact_loading._fetch_in_boundary,
+    )
     for path, call in sites.items():
         check(
             cid,
@@ -718,6 +741,136 @@ def test_deadline_through_boundary() -> None:
         cid,
         "a call inside its deadline completes, and the timer never fires afterwards",
         stream.status == 200 and body == b'{"version": "2.8.0"}',
+    )
+
+
+# -- a training run's base-artifact fetch on `training` --------------------------------------
+
+
+def test_training_run() -> None:
+    """Control-plane ruling: routed against refused through `run_training_job` itself (its
+    default fetch), not only through `prepare_training_job`."""
+    import tempfile
+
+    sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+    import test_ftf_0706 as t6
+    from workers.training import training_run
+    from workers.training.nvidia_environment_validation import EnvironmentRequirements
+
+    from app.artifacts.private_s3_artifact_resolver import PrivateS3ConnectionConfig
+
+    cid = "FTF-H027-P4C-B-TRAINING"
+    case = t6.build_case()
+    # A CPU-proof run takes fp32 LoRA only; the fetch happens before anything needs a GPU.
+    config = t6.rehash(
+        case.config, lambda doc: doc["precision"].__setitem__("compute_dtype", "fp32")
+    )
+    connection = PrivateS3ConnectionConfig(
+        endpoint=S3Endpoint(scheme="http", host="127.0.0.1", port=PORT),
+        credentials=S3Credentials(access_key="worker", secret_key="worker-secret"),
+        expected_bucket=t6.BUCKET,
+        tenant_key_prefix=t6.TENANT,
+    )
+
+    def run() -> Any:
+        root = Path(tempfile.mkdtemp(prefix="p4cb-train-"))
+        return _outcome(
+            lambda: training_run.run_training_job(
+                config,
+                case.artifact,
+                profile="cpu_proof",
+                environment=EnvironmentRequirements(
+                    min_gpu_vram_gb=1,
+                    require_bf16=False,
+                    storage_path=str(root),
+                    min_free_storage_bytes=1,
+                    object_store=None,
+                ),
+                connection=connection,
+                workspace_root=root,
+                mount_datasets=lambda data_dir: data_dir.mkdir(mode=0o700),
+                splits_of=lambda _mounted: (),
+                policy=POLICY,
+            )
+        )
+
+    seen: list[str] = []
+    real_open = pb.open_boundary_stream
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        seen.append(str(args[1]))
+        return real_open(*args, **kwargs)
+
+    pb.open_boundary_stream = counting
+    try:
+        with _ProcessBoundary(_boundary(training=[EP])):
+            before_req, before_seen = SERVER.requests, len(seen)
+            routed = run()
+        check(
+            cid,
+            f"declared on training: run_training_job's default fetch reaches the store through "
+            f"the boundary on training only ({routed!r})",
+            SERVER.requests > before_req
+            and set(seen[before_seen:]) == {"training"}
+            and getattr(routed, "code", None) != "artifact_location_denied",
+        )
+        for label, boundary in (
+            ("nothing declared", _boundary()),
+            ("declared only on data", _boundary(data=[EP])),
+        ):
+            with _ProcessBoundary(boundary):
+                before = SERVER.requests
+                events_before = len(pb.refusal_events())
+                refused = run()
+                events = pb.refusal_events()[events_before:]
+            check(
+                cid,
+                f"{label}: the run fails closed as artifact_location_denied with no request "
+                f"and one refusal event on training ({refused!r}, {events})",
+                getattr(refused, "code", None) == "artifact_location_denied"
+                and SERVER.requests == before
+                and len(events) == 1
+                and events[0][0] == "training",
+            )
+    finally:
+        pb.open_boundary_stream = real_open
+
+
+# Raw transports that must never be handed around as a value (a parameter default or a call
+# argument) where a boundary-routed helper exists: passing one silently replaces the routed
+# default of whatever receives it (the run_training_job finding).
+_RAW_VALUES = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_raw_transport_not_passed() -> None:
+    cid = "FTF-H027-P4C-B-SWEEP"
+    found: list[tuple[str, int, str]] = []
+    for top in ("apps", "workers", "packages"):
+        for path in sorted((ROOT / top).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            if "/tests/" in rel or "/node_modules/" in rel or rel in SWEEP_EXCLUDED_MODULES:
+                continue
+            values: list[ast.expr] = []
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+                    values += [d for d in node.args.defaults + node.args.kw_defaults if d]
+                elif isinstance(node, ast.Call):
+                    values += list(node.args) + [k.value for k in node.keywords]
+            for value in values:
+                name = (
+                    value.id
+                    if isinstance(value, ast.Name)
+                    else value.attr
+                    if isinstance(value, ast.Attribute)
+                    else None
+                )
+                if name in _RAW_VALUES:
+                    found.append((rel, value.lineno, str(name)))
+    check(
+        cid,
+        "no product module passes a raw transport as a parameter default or call argument "
+        f"outside the named exclusions: {found}",
+        not found,
     )
 
 
@@ -860,6 +1013,13 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ): "routed: source",
     ("packages/security/boundary_database.py", "create_platform_engine"): "routed: data",
     ("apps/api/alembic/env.py", "run_migrations_online"): "routed: data (pinned connect_args)",
+    ("apps/api/app/datasets/source_s3.py", "fetch"): (
+        "routed: source (boundary_fetch with a boundary; the raw call is its no-boundary path)"
+    ),
+    ("apps/api/app/datasets/source_s3.py", "open"): (
+        "routed: source (open_boundary_stream with a boundary; the raw call is its no-boundary "
+        "path)"
+    ),
     (
         "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
         "validate_and_preview_postgres_source",
@@ -977,6 +1137,7 @@ TARGETS = {
     / "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
     "database": ROOT / "packages" / "security" / "boundary_database.py",
     "alembic": ROOT / "apps" / "api" / "alembic" / "env.py",
+    "training_run": ROOT / "workers" / "training" / "training_run.py",
 }
 
 FAULTS: list[tuple[str, str, str, str]] = [
@@ -1172,6 +1333,19 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "        raise TraceSourceDestinationRefusedError() from None",
     ),
     (
+        "training_run",
+        "a training run overriding the routed fetch with the raw transport",
+        r"    fetch: Callable\[\.\.\., GuardedResponse\] = _fetch_in_boundary,",
+        "    fetch: Callable[..., GuardedResponse] = __import__("
+        '"packages.security.outbound_guard", fromlist=["x"]).guarded_fetch,',
+    ),
+    (
+        "trace",
+        "the Postgres source pinned to a fixed port",
+        r'    return \{"hostaddr": pinned, "port": str\(port\)\}',
+        '    return {"hostaddr": pinned, "port": "5432"}',
+    ),
+    (
         "alembic",
         "migrations opening an unpinned engine",
         r"        connect_args=platform_database_connect_args\("
@@ -1230,6 +1404,8 @@ def main() -> int:
     test_platform_database()
     test_deadline_through_boundary()
     test_env_gate()
+    test_training_run()
+    test_raw_transport_not_passed()
     test_sweep()
     if os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1" and not FAILURES:
         run_faults()

@@ -40,7 +40,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-from packages.security.outbound_guard import GuardedResponse, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import TrainableArtifact
@@ -54,6 +54,7 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
     EngineRunReceipt,
     supervise_axolotl_run,
 )
+from workers.training.base_artifact_loading import _fetch_in_boundary
 from workers.training.chat_template_validation import TrainingConversation
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -115,7 +116,10 @@ def run_training_job(
     splits_of: Callable[[MountT], Sequence[DatasetSplit]],
     host: HostAccess | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: Callable[..., GuardedResponse] = guarded_fetch,
+    # FTF-H027-P4c-B: the base artifact is fetched through the declared private boundary's
+    # `training` surface when one is configured (plain FTF-H006 `guarded_fetch` when not) --
+    # the same default as `prepare_training_job`, never a raw override of it.
+    fetch: Callable[..., GuardedResponse] = _fetch_in_boundary,
     interpreter: str = sys.executable,
 ) -> TrainingRun:
     """Preflights, prepares, compiles and runs one job; see the module docstring."""
