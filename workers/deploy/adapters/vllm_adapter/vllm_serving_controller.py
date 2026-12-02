@@ -113,6 +113,9 @@ LAUNCH_VARIABLES: Final = frozenset(
 )
 FIXED_PATH: Final = "/usr/bin:/bin"
 _KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_CONTROLLER_KEYS: Final = frozenset(
+    {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
+)
 _PROBE_TIMEOUT_S: Final = 10.0
 _MAX_PROBE_BODY: Final = 1 << 20
 _RUN_FILE_MODE: Final = 0o600
@@ -345,8 +348,8 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
 def _http(
     method: str, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None
 ) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
     try:
+        request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
         with _no_proxy_opener().open(request, timeout=_PROBE_TIMEOUT_S) as response:
             return response.status, response.read(_MAX_PROBE_BODY)
     except urllib.error.HTTPError as exc:
@@ -414,7 +417,9 @@ def process_start_time(pid: int) -> int | None:
     except (OSError, ValueError):
         return None
     fields = stat.rsplit(")", 1)[-1].split()
-    return int(fields[19]) if len(fields) > 19 else None
+    if len(fields) < 20 or fields[0] in {"Z", "X"}:
+        return None  # an exited (zombie / dead) process is not running
+    return int(fields[19])
 
 
 def _alive(pid: int, start_time: int) -> bool:
@@ -544,6 +549,9 @@ class ServingController:
     def _compile(
         self, approved: ApprovedVersion, deployment_key: str, serving: Mapping[str, object]
     ) -> CompiledServingInputs | ServingOutcome:
+        if set(serving) & _CONTROLLER_KEYS:
+            # identity, address and port come from the record and the host declaration only
+            return ServingOutcome("REFUSED", "serving_flag_not_allowed")
         roots = [r for r in self._settings.approved_roots if (r / approved.source_uri).exists()]
         if len(roots) != 1:
             return ServingOutcome("REFUSED", "path_not_approved")

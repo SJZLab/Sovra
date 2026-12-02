@@ -337,10 +337,7 @@ def transition_deployment(
         with session.begin_nested():
             result = execute_tenant_scoped(session, context.organization_id, statement)
     except DBAPIError as exc:
-        if "serving_deployment_transition_refused" in str(exc.orig) or _constraint(exc) in {
-            "ck_serving_deployments_failure_code",
-            "ck_serving_deployments_terminated",
-        }:
+        if "serving_deployment_transition_refused" in str(exc.orig):
             raise ServingDeploymentError("transition_refused") from None
         raise
     if result.rowcount != 1:

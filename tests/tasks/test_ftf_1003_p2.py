@@ -1,0 +1,1905 @@
+#!/usr/bin/env python3
+"""FTF-1003-P2 -- serving deployment record, local-provider serving controller, CLI (no network,
+no database, no engine).
+
+Isolated tests of the real modules: the record store and its binding run on a real SQLite
+database built with the migration's partial unique indexes and an equivalent lifecycle trigger;
+the approval gate's database reads are scenario doubles (the real gate on Postgres is
+tests/integration/test_ftf_1003_p2_serving.py); the controller runs the REAL local provider
+(FTF-0803) on FTF-0705's recorded host double (simulated GPU, CLAUDE.md "GPU evidence until
+release"), launches a REAL process -- the stand-in engine (tests/tasks/ftf_1003_stand_in_engine.py)
+-- and supervises it through its real HTTP API, signals and exit. The pinned engine itself is
+launched by the integration test.
+
+Acceptance (P2 part): "Deploy actual pinned private vLLM from approved artifact with controlled
+lifecycle and resources." Negative (P2 part): "arbitrary remote code/model load are denied" (an
+unapproved, unverified or foreign version never starts a process).
+
+Run: uv run python3 tests/tasks/test_ftf_1003_p2.py
+"""
+
+# mypy: disable-error-code="misc,arg-type,assignment,return-value,method-assign"
+# mypy: disable-error-code="union-attr,index,attr-defined,operator"
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
+
+import test_ftf_0705 as t5  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
+from sqlalchemy.exc import DBAPIError, IntegrityError  # noqa: E402
+from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from workers.deploy import __main__ as cli  # noqa: E402
+from workers.deploy import serving_store_binding as binding  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_config_compiler as sc  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
+from workers.training import local_nvidia_provider as lp  # noqa: E402
+
+from app.db.tenant_context import TenantContext  # noqa: E402
+from app.serving import serving_deployment_store as store  # noqa: E402
+
+
+def _load(name: str, path: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+p1 = _load("ftf1003p1_for_p2", "tests/tasks/test_ftf_1003_p1.py")
+t803 = _load("ftf0803_for_1003", "tests/tasks/test_ftf_0803.py")
+
+CID = "FTF-1003-P2"
+FAILURES: list[str] = []
+ORG = uuid.UUID("1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e")
+ORG2 = uuid.UUID("2a2a2a2a-3b3b-4c3c-8d4d-6e6e6e6e6e6e")
+PROJECT = uuid.UUID("3a3a3a3a-4b4b-4c4c-8d4d-7e7e7e7e7e7e")
+PROJECT2 = uuid.UUID("4a4a4a4a-5b5b-4c4c-8d4d-8e8e8e8e8e8e")
+VERSION = uuid.UUID("5a5a5a5a-6b6b-4c4c-8d4d-9e9e9e9e9e9e")
+ACTOR = store.ServingDeploymentActor("worker", "vllm-serving-controller", "req-p2")
+STAND_IN = ROOT / "tests" / "tasks" / "ftf_1003_stand_in_engine.py"
+DIGEST = "sha256:" + "a" * 64
+CONFIG_SHA = "b" * 64
+
+
+def check(description: str, condition: object) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def code_of(action: Callable[[], object]) -> str | None:
+    try:
+        action()
+    except store.ServingDeploymentError as exc:
+        check(f"refusal text is its code ({exc})", str(exc) == exc.code)
+        return exc.code
+    return None
+
+
+# -- the record store on SQLite ----------------------------------------------------------------
+
+DDL = """
+CREATE TABLE serving_deployments (
+  id CHAR(32) PRIMARY KEY, organization_id CHAR(32) NOT NULL, project_id CHAR(32) NOT NULL,
+  model_version_id CHAR(32) NOT NULL, deployment_key VARCHAR(64) NOT NULL,
+  serving_provider VARCHAR(32) NOT NULL, serving_config_sha256 VARCHAR(64) NOT NULL,
+  weights_digest VARCHAR(71) NOT NULL, vllm_version VARCHAR(32) NOT NULL,
+  endpoint VARCHAR(128) NOT NULL, health_endpoint VARCHAR(128) NOT NULL,
+  provider_ref VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, failure_code VARCHAR(64),
+  created_by VARCHAR(200) NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, terminated_at DATETIME)
+"""
+TRIGGER = """
+CREATE TRIGGER serving_deployments_lifecycle BEFORE UPDATE ON serving_deployments
+WHEN NOT ((OLD.state = NEW.state AND OLD.state IN ('ready', 'unknown', 'starting'))
+  OR (OLD.state = 'starting' AND NEW.state IN ('ready', 'failed', 'unknown', 'terminated'))
+  OR (OLD.state = 'ready' AND NEW.state IN ('failed', 'unknown', 'terminated'))
+  OR (OLD.state = 'unknown' AND NEW.state IN ('ready', 'failed', 'terminated'))
+  OR (OLD.state = 'failed' AND NEW.state = 'terminated'))
+BEGIN SELECT RAISE(ABORT, 'serving_deployment_transition_refused'); END
+"""
+
+
+class PgOrig:
+    def __init__(self, name: str | None, message: str) -> None:
+        self.diag = type("Diag", (), {"constraint_name": name})()
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def pg_name(message: str) -> str | None:
+    if "serving_deployments.deployment_key" in message:
+        return "uq_serving_deployments_live_key"
+    if "serving_deployments.endpoint" in message:
+        return "uq_serving_deployments_live_endpoint"
+    return None
+
+
+class PgLikeSession(Session):
+    """A real SQLite session whose refused flush reports its index the way psycopg does."""
+
+    def flush(self, objects: Any = None) -> None:
+        try:
+            super().flush(objects)
+        except IntegrityError as exc:
+            message = str(exc.orig)
+            raise IntegrityError(
+                exc.statement, exc.params, PgOrig(pg_name(message), message)
+            ) from None
+
+
+def passthrough(
+    session: Session, organization_id: uuid.UUID, statement: Any, params: Any = None
+) -> Any:
+    return session.execute(statement)
+
+
+class Audit:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def __call__(self, session: Session, **kwargs: Any) -> None:
+        self.events.append(kwargs)
+
+
+class Gate:
+    """Scenario doubles for the approval gate's database reads (each from model_role_crud /
+    model_version_crud); the real reads run on Postgres in the integration test."""
+
+    def __init__(self) -> None:
+        self.version = types.SimpleNamespace(
+            id=VERSION,
+            project_id=PROJECT,
+            import_kind="full_weight",
+            adapter_only=False,
+            trainable_artifact_id=uuid.uuid4(),
+            weights_digest=DIGEST,
+        )
+        self.artifact = types.SimpleNamespace(source_type="local_filesystem", source_uri="m/x")
+        self.missing = False
+        self.validated = True
+        self.roles: frozenset[str] = frozenset({"candidate"})
+        self.usable = True
+        self.license = True
+        self.artifact_found = True
+        self.calls: list[tuple[Any, ...]] = []
+
+    def install(self) -> Callable[[], None]:
+        saved = {
+            n: getattr(store, n)
+            for n in (
+                "get_model_version",
+                "is_validated",
+                "_active_roles",
+                "_artifact_of",
+                "_weights_artifact_usable",
+                "_license_accepted",
+            )
+        }
+
+        def get_model_version(session: Any, context: Any, project_id: Any, version_id: Any) -> Any:
+            self.calls.append(("get", context.organization_id, project_id, version_id))
+            if self.missing or project_id != PROJECT or version_id != VERSION:
+                raise store.ModelVersionNotFoundError("x")
+            return self.version
+
+        store.get_model_version = get_model_version
+        store.is_validated = lambda s, c, v: self.validated and v is self.version
+        store._active_roles = lambda s, c, v: self.roles if v is self.version else frozenset()
+        store._artifact_of = lambda s, c, i: (
+            self.artifact
+            if self.artifact_found and i == self.version.trainable_artifact_id
+            else None
+        )
+        store._weights_artifact_usable = lambda v, a: self.usable and a is self.artifact
+        store._license_accepted = lambda a: self.license and a is self.artifact
+
+        def restore() -> None:
+            for name, value in saved.items():
+                setattr(store, name, value)
+
+        return restore
+
+
+@contextlib.contextmanager
+def sqlite_world() -> Iterator[tuple[sessionmaker[Session], Audit, Gate]]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=__import__("sqlalchemy.pool", fromlist=["StaticPool"]).StaticPool,
+    )
+    with engine.begin() as conn:
+        conn.execute(text(DDL))
+        conn.execute(text(TRIGGER))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_key ON serving_deployments "
+                "(organization_id, project_id, deployment_key) WHERE state <> 'terminated'"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_endpoint ON serving_deployments (endpoint) "
+                "WHERE state <> 'terminated'"
+            )
+        )
+    audit, gate = Audit(), Gate()
+    saved = (store.execute_tenant_scoped, store.write_audit_event)
+    store.execute_tenant_scoped = passthrough
+    store.write_audit_event = audit
+    restore = gate.install()
+    try:
+        yield sessionmaker(bind=engine, class_=PgLikeSession, expire_on_commit=False), audit, gate
+    finally:
+        store.execute_tenant_scoped, store.write_audit_event = saved
+        restore()
+        engine.dispose()
+
+
+def fields(**over: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "project_id": PROJECT,
+        "model_version_id": VERSION,
+        "deployment_key": "support-prod",
+        "serving_provider": "local_nvidia",
+        "serving_config_sha256": CONFIG_SHA,
+        "weights_digest": DIGEST,
+        "vllm_version": "0.34.0",
+        "endpoint": "127.0.0.1:8100",
+        "health_endpoint": "127.0.0.1:8101",
+        "provider_ref": "lease-1",
+    }
+    values.update(over)
+    return values
+
+
+def store_suite() -> None:
+    check(
+        "error codes are declared",
+        set(store.ERROR_CODES)
+        >= {
+            "model_version_not_found",
+            "model_version_not_approved",
+            "artifact_not_usable",
+            "license_not_accepted",
+            "transition_refused",
+            "state_changed",
+        },
+    )
+    try:
+        store.ServingDeploymentError("nope")
+        check("unknown code refused", False)
+    except ValueError:
+        pass
+    check("states", store.STATES == ("starting", "ready", "failed", "unknown", "terminated"))
+    check("providers", store.PROVIDERS == ("local_nvidia", "byoc_kubernetes"))
+    ctx = TenantContext(organization_id=ORG)
+    with sqlite_world() as (factory, audit, gate):
+        s = factory()
+        # approval gate
+        approve = lambda: store.approve_for_serving(s, ctx, PROJECT, VERSION)  # noqa: E731
+        approved = approve()
+        check(
+            "approved version",
+            approved.version is gate.version and approved.artifact is gate.artifact,
+        )
+        check("gate reads this org", gate.calls[-1] == ("get", ORG, PROJECT, VERSION))
+        check(
+            "invalid ids",
+            code_of(lambda: store.approve_for_serving(s, ctx, str(PROJECT), VERSION))
+            == "invalid_request",
+        )
+        check(
+            "invalid version id",
+            code_of(lambda: store.approve_for_serving(s, ctx, PROJECT, str(VERSION)))
+            == "invalid_request",
+        )
+        check(
+            "other project = missing",
+            code_of(lambda: store.approve_for_serving(s, ctx, PROJECT2, VERSION))
+            == "model_version_not_found",
+        )
+        for attr, value, code in (
+            ("missing", True, "model_version_not_found"),
+            ("validated", False, "model_version_not_approved"),
+            ("roles", frozenset(), "model_version_not_approved"),
+            ("usable", False, "artifact_not_usable"),
+            ("artifact_found", False, "artifact_not_usable"),
+            ("license", False, "license_not_accepted"),
+        ):
+            saved = getattr(gate, attr)
+            setattr(gate, attr, value)
+            check(f"gate {attr}={value!r} -> {code}", code_of(approve) == code)
+            setattr(gate, attr, saved)
+        for attr, value, code in (
+            ("import_kind", "adapter", "adapter_serving_not_in_this_slice"),
+            ("adapter_only", True, "adapter_serving_not_in_this_slice"),
+            ("import_kind", "endpoint", "not_weight_backed"),
+            ("trainable_artifact_id", None, "not_weight_backed"),
+        ):
+            saved = getattr(gate.version, attr)
+            setattr(gate.version, attr, value)
+            check(f"version {attr}={value!r} -> {code}", code_of(approve) == code)
+            setattr(gate.version, attr, saved)
+        for source in ("private_s3", "huggingface", "private_registry"):
+            gate.artifact.source_type = source
+            check(
+                f"source {source} not served here",
+                code_of(approve) == "artifact_source_not_supported",
+            )
+        gate.artifact.source_type = "local_filesystem"
+
+        # create
+        for name, value in (
+            ("deployment_key", "Bad"),
+            ("deployment_key", 1),
+            ("deployment_key", "x" * 65),
+            ("serving_config_sha256", "B" * 64),
+            ("serving_config_sha256", "b" * 63),
+            ("weights_digest", "a" * 64),
+            ("vllm_version", ""),
+            ("vllm_version", "a b"),
+            ("endpoint", ""),
+            ("endpoint", "x" * 129),
+            ("health_endpoint", " "),
+            ("provider_ref", "l\x00"),
+            ("provider_ref", ""),
+            ("serving_provider", "local"),
+        ):
+            check(
+                f"create {name}={value!r} invalid",
+                code_of(
+                    lambda n=name, v=value: store.create_deployment(
+                        s, ctx, ACTOR, **fields(**{n: v})
+                    )
+                )
+                == "invalid_request",
+            )
+        check(
+            "create re-runs the gate",
+            code_of(lambda: store.create_deployment(s, ctx, ACTOR, **fields(project_id=PROJECT2)))
+            == "model_version_not_found",
+        )
+        check(
+            "create refuses a digest other than the version's",
+            code_of(
+                lambda: store.create_deployment(
+                    s, ctx, ACTOR, **fields(weights_digest="sha256:" + "c" * 64)
+                )
+            )
+            == "artifact_not_usable",
+        )
+        row = store.create_deployment(s, ctx, ACTOR, **fields())
+        check("created starting", row.state == "starting" and row.failure_code is None)
+        check(
+            "created identity",
+            (
+                row.organization_id,
+                row.project_id,
+                row.model_version_id,
+                row.deployment_key,
+                row.serving_provider,
+                row.serving_config_sha256,
+                row.weights_digest,
+                row.vllm_version,
+                row.endpoint,
+                row.health_endpoint,
+                row.provider_ref,
+                row.created_by,
+            )
+            == (
+                ORG,
+                PROJECT,
+                VERSION,
+                "support-prod",
+                "local_nvidia",
+                CONFIG_SHA,
+                DIGEST,
+                "0.34.0",
+                "127.0.0.1:8100",
+                "127.0.0.1:8101",
+                "lease-1",
+                "vllm-serving-controller",
+            ),
+        )
+        event = audit.events[-1]
+        check(
+            "create audit",
+            event["action"] == "serving_deployment.create"
+            and event["resource_type"] == "serving_deployment"
+            and event["resource_id"] == str(row.id)
+            and event["organization_id"] == ORG
+            and event["actor_id"] == "vllm-serving-controller"
+            and event["actor_type"] == "worker"
+            and event["request_id"] == "req-p2"
+            and event["details"]
+            == {
+                "model_version_id": str(VERSION),
+                "serving_provider": "local_nvidia",
+                "serving_config_sha256": CONFIG_SHA,
+            },
+        )
+        s.commit()
+        check(
+            "live key in use",
+            code_of(
+                lambda: store.create_deployment(s, ctx, ACTOR, **fields(endpoint="127.0.0.1:9100"))
+            )
+            == "deployment_key_in_use",
+        )
+        check(
+            "live endpoint in use",
+            code_of(
+                lambda: store.create_deployment(s, ctx, ACTOR, **fields(deployment_key="other"))
+            )
+            == "endpoint_in_use",
+        )
+        check(
+            "the refused inserts left one row",
+            s.execute(text("SELECT count(*) FROM serving_deployments")).scalar() == 1,
+        )
+        original_flush = PgLikeSession.flush
+
+        def unrelated(self: Session, objects: Any = None) -> None:
+            raise IntegrityError("x", {}, PgOrig("fk_serving_deployments_project", "fk"))
+
+        PgLikeSession.flush = unrelated  # type: ignore[method-assign]
+        try:
+            store.create_deployment(s, ctx, ACTOR, **fields(deployment_key="k2", endpoint="e2"))
+            check("an unrelated integrity error propagates", False)
+        except IntegrityError:
+            pass
+        finally:
+            PgLikeSession.flush = original_flush  # type: ignore[method-assign]
+        s.rollback()
+
+        # get
+        got = store.get_deployment(s, ctx, PROJECT, row.id)
+        check("get", got.id == row.id)
+        check(
+            "get invalid",
+            code_of(lambda: store.get_deployment(s, ctx, PROJECT, str(row.id)))
+            == "invalid_request",
+        )
+        check(
+            "get invalid project",
+            code_of(lambda: store.get_deployment(s, ctx, "p", row.id)) == "invalid_request",
+        )
+        check(
+            "get other project = missing",
+            code_of(lambda: store.get_deployment(s, ctx, PROJECT2, row.id))
+            == "deployment_not_found",
+        )
+        other = TenantContext(organization_id=ORG2)
+        check(
+            "get other org = missing",
+            code_of(lambda: store.get_deployment(s, other, PROJECT, row.id))
+            == "deployment_not_found",
+        )
+        check(
+            "get unknown id",
+            code_of(lambda: store.get_deployment(s, ctx, PROJECT, uuid.uuid4()))
+            == "deployment_not_found",
+        )
+
+        # transitions
+        def move(observed: str, state: str, code: str | None = None, deployment: Any = row) -> Any:
+            return store.transition_deployment(
+                s,
+                ctx,
+                ACTOR,
+                project_id=PROJECT,
+                deployment_id=deployment.id,
+                observed=observed,
+                state=state,
+                failure_code=code,
+            )
+
+        for observed, state, code in (
+            ("nope", "ready", None),
+            ("starting", "gone", None),
+            ("starting", "failed", None),
+            ("starting", "ready", "x"),
+            ("starting", "unknown", "engine_exited"),
+            ("starting", "failed", "Bad"),
+            ("starting", "failed", "_x"),
+            ("starting", "failed", "a" * 65),
+        ):
+            check(
+                f"transition {observed}->{state} ({code}) invalid",
+                code_of(lambda o=observed, st=state, c=code: move(o, st, c)) == "invalid_request",
+            )
+        check(
+            "observed state must match",
+            code_of(lambda: move("ready", "unknown")) == "state_changed",
+        )
+        ready = move("starting", "ready")
+        check("starting -> ready", ready.state == "ready" and ready.terminated_at is None)
+        check(
+            "transition audit",
+            audit.events[-1]["action"] == "serving_deployment.transition"
+            and audit.events[-1]["details"]
+            == {"from": "starting", "to": "ready", "failure_code": None}
+            and audit.events[-1]["resource_id"] == str(row.id),
+        )
+        check(
+            "ready -> starting refused",
+            code_of(lambda: move("ready", "starting")) == "transition_refused",
+        )
+        s.rollback()
+        unknown = move("ready", "unknown")
+        check("ready -> unknown", unknown.state == "unknown")
+        check("unknown -> ready", move("unknown", "ready").state == "ready")
+        failed = move("ready", "failed", "engine_exited")
+        check(
+            "ready -> failed with its code",
+            failed.state == "failed" and failed.failure_code == "engine_exited",
+        )
+        check(
+            "failed -> ready refused",
+            code_of(lambda: move("failed", "ready")) == "transition_refused",
+        )
+        s.rollback()
+        done = move("failed", "terminated")
+        check(
+            "failed -> terminated keeps the code",
+            done.state == "terminated"
+            and done.failure_code == "engine_exited"
+            and done.terminated_at is not None,
+        )
+        check(
+            "terminated is final",
+            code_of(lambda: move("terminated", "ready")) == "transition_refused",
+        )
+        s.rollback()
+        second = store.create_deployment(s, ctx, ACTOR, **fields())
+        check("a terminated deployment frees its key and endpoint", second.state == "starting")
+        closed = move("starting", "terminated", "controller_lost", second)
+        check("starting -> terminated may carry a code", closed.failure_code == "controller_lost")
+        original_execute = PgLikeSession.execute
+
+        def other_error(self: Session, *a: Any, **k: Any) -> Any:
+            raise DBAPIError("x", {}, PgOrig(None, "deadlock detected"))
+
+        third = store.create_deployment(s, ctx, ACTOR, **fields())
+        PgLikeSession.execute = other_error  # type: ignore[method-assign]
+        try:
+            store.transition_deployment(
+                s,
+                ctx,
+                ACTOR,
+                project_id=PROJECT,
+                deployment_id=third.id,
+                observed="starting",
+                state="ready",
+            )
+            check("an unrelated database error propagates", False)
+        except (DBAPIError, store.ServingDeploymentError) as exc:
+            check(
+                "an unrelated database error propagates as itself",
+                isinstance(exc, DBAPIError) and not isinstance(exc, store.ServingDeploymentError),
+            )
+        finally:
+            PgLikeSession.execute = original_execute  # type: ignore[method-assign]
+        s.close()
+
+
+def binding_suite() -> None:
+    try:
+        binding.SqlServingStore.from_environment({}, ORG, request_id="r")
+        check("from_environment needs a URL", False)
+    except ValueError as exc:
+        check("from_environment names the variable", "SOVRA_DATABASE_URL" in str(exc))
+    check("binding variable", binding.DATABASE_URL_ENV == "SOVRA_DATABASE_URL")
+    with sqlite_world() as (factory, _audit, gate):
+        contexts: list[Any] = []
+
+        @contextlib.contextmanager
+        def scoped(session_factory: Any, context: Any) -> Iterator[Session]:
+            contexts.append(context)
+            session = session_factory()
+            try:
+                yield session
+                session.commit()
+            finally:
+                session.close()
+
+        saved = binding.tenant_scoped_session_for
+        binding.tenant_scoped_session_for = scoped
+        try:
+            sql = binding.SqlServingStore(factory, ORG, request_id="req-b")
+            approved = sql.approve(PROJECT, VERSION)
+            check(
+                "binding approve",
+                approved == vc.ApprovedVersion(str(ORG), str(PROJECT), str(VERSION), DIGEST, "m/x"),
+            )
+            row = sql.create(**fields())
+            check(
+                "binding create row",
+                isinstance(row, vc.DeploymentRow)
+                and row.state == "starting"
+                and row.project_id == str(PROJECT)
+                and row.model_version_id == str(VERSION)
+                and row.deployment_key == "support-prod"
+                and row.serving_provider == "local_nvidia"
+                and row.serving_config_sha256 == CONFIG_SHA
+                and row.weights_digest == DIGEST
+                and row.vllm_version == "0.34.0"
+                and row.endpoint == "127.0.0.1:8100"
+                and row.health_endpoint == "127.0.0.1:8101"
+                and row.provider_ref == "lease-1"
+                and row.failure_code is None,
+            )
+            got = sql.get(PROJECT, uuid.UUID(row.id))
+            check("binding get", got == row)
+            moved = sql.transition(
+                PROJECT,
+                uuid.UUID(row.id),
+                observed="starting",
+                state="failed",
+                failure_code="engine_exited",
+            )
+            check(
+                "binding transition",
+                moved.state == "failed" and moved.failure_code == "engine_exited",
+            )
+            check(
+                "binding uses the org context",
+                all(c.organization_id == ORG for c in contexts) and len(contexts) == 4,
+            )
+            check(
+                "binding actor",
+                sql._actor
+                == store.ServingDeploymentActor("worker", "vllm-serving-controller", "req-b"),
+            )
+        finally:
+            binding.tenant_scoped_session_for = saved
+
+
+# -- the controller ----------------------------------------------------------------------------
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class MemoryStore:
+    """The `ServingStore` port over the REAL store module on SQLite (via the real binding)."""
+
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        @contextlib.contextmanager
+        def scoped(session_factory: Any, context: Any) -> Iterator[Session]:
+            session = session_factory()
+            try:
+                yield session
+                session.commit()
+            finally:
+                session.close()
+
+        binding.tenant_scoped_session_for = scoped
+        self.inner = binding.SqlServingStore(factory, ORG, request_id="req-c")
+        self.approve_error: str | None = None
+        self.create_error: str | None = None
+
+    def approve(self, project_id: uuid.UUID, version_id: uuid.UUID) -> vc.ApprovedVersion:
+        if self.approve_error:
+            raise store.ServingDeploymentError(self.approve_error)
+        return self.inner.approve(project_id, version_id)
+
+    def create(self, **kw: Any) -> vc.DeploymentRow:
+        if self.create_error:
+            raise store.ServingDeploymentError(self.create_error)
+        return self.inner.create(**kw)
+
+    def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> vc.DeploymentRow:
+        return self.inner.get(project_id, deployment_id)
+
+    def transition(self, *a: Any, **kw: Any) -> vc.DeploymentRow:
+        return self.inner.transition(*a, **kw)
+
+
+class Secret:
+    def __init__(self, value: str | Exception = "sk-test-key") -> None:
+        self.value = value
+        self.asked: list[str] = []
+
+    def resolve(self, reference: str) -> str:
+        self.asked.append(reference)
+        if isinstance(self.value, Exception):
+            raise self.value
+        return self.value
+
+
+class Case:
+    """One controller under test: real provider on the host double, real compile, real process."""
+
+    def __init__(
+        self,
+        fx: Any,
+        gate: Gate,
+        factory: sessionmaker[Session],
+        *,
+        mode: str = "serve",
+        host: Any = None,
+        lease_store: Any = None,
+        secret: Secret | None = None,
+        validate: Callable[[Any], object] | None = None,
+        startup: float = 5.0,
+        grace: float = 0.5,
+        command: list[str] | None = None,
+    ) -> None:
+        gate.artifact.source_uri = fx.model_uri
+        gate.version.weights_digest = fx.artifact.registry_weights_digest
+        self.store = MemoryStore(factory)
+        self.run_dir = Path(tempfile.mkdtemp(dir=fx.base))
+        self.port, self.health_port = free_port(), free_port()
+        self.settings = vc.ServingSettings(
+            bind_host="127.0.0.1",
+            port=self.port,
+            health_port=self.health_port,
+            api_key_secret_ref=p1.SECRET_REF,
+            approved_roots=(fx.root,),
+            run_dir=self.run_dir,
+            min_vram_bytes=8 << 30,
+            startup_timeout_s=startup,
+            probe_interval_s=0.05,
+            stop_grace_s=grace,
+        )
+        self.host = host or t5.Host()
+        self.host.work_dirs.add(os.path.realpath(self.run_dir))
+        self.host.existing.add(os.path.realpath(self.run_dir))
+        self.leases = lease_store or t803.FakeLeaseStore()
+        self.provider = lp.LocalNvidiaProvider(
+            approved_paths=lp.ApprovedLocalPaths((str(fx.base),)),
+            work_dir=str(self.run_dir),
+            min_free_storage_bytes=1,
+            object_store=t5.Store(),
+            host=self.host,
+            lease_store=self.leases,
+        )
+        self.secret = secret or Secret()
+        self.events: list[dict[str, object]] = []
+        self.validated: list[Any] = []
+
+        def default_validate(compiled: Any) -> None:
+            self.validated.append(compiled)
+
+        self.controller = vc.ServingController(
+            organization_id=ORG,
+            settings=self.settings,
+            store=self.store,
+            secrets_source=self.secret,
+            provider=self.provider,
+            engine_command=command or [sys.executable, str(STAND_IN), mode],
+            validate=validate or default_validate,
+            emit=self.events.append,
+        )
+        self.result: Any = None
+
+    def start(self, key: str = "support-prod", serving: dict[str, object] | None = None) -> Any:
+        return self.controller.start(
+            project_id=PROJECT,
+            model_version_id=VERSION,
+            deployment_key=key,
+            serving=serving if serving is not None else SERVING,
+        )
+
+    def start_async(self) -> threading.Thread:
+        thread = threading.Thread(target=lambda: setattr(self, "result", self.start()), daemon=True)
+        thread.start()
+        return thread
+
+    def wait_event(self, name: str, timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(e.get("event") == name for e in self.events):
+                return True
+            time.sleep(0.02)
+        return False
+
+    def record(self, deployment_id: str) -> dict[str, Any]:
+        path = self.run_dir / deployment_id / "stand-in-record.json"
+        for _ in range(100):
+            if path.exists():
+                with contextlib.suppress(ValueError):
+                    return json.loads(path.read_text())
+            time.sleep(0.02)
+        return {}
+
+
+SERVING: dict[str, object] = {
+    "served_model_name": "support-agent-v7",
+    "max_model_len": 4096,
+    "max_num_seqs": 16,
+    "gpu_memory_utilization": 0.85,
+    "dtype": "bfloat16",
+    "tensor_parallel_size": 1,
+    "seed": 7,
+}
+
+
+def get_status(url: str) -> int:
+    return vc._http("GET", url)[0]
+
+
+def controller_suite() -> None:
+    fx = p1.Fixture()
+    try:
+        with sqlite_world() as (factory, _audit, gate):
+            happy_path(fx, gate, factory)
+            failure_modes(fx, gate, factory)
+            refusals_before_launch(fx, gate, factory)
+            stop_paths(fx, gate, factory)
+    finally:
+        fx.close()
+
+
+def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
+    case = Case(fx, gate, factory)
+    thread = case.start_async()
+    check("happy: starting emitted", case.wait_event("starting"))
+    check("happy: ready emitted", case.wait_event("ready"))
+    first = case.events[0]["deployment"]
+    assert isinstance(first, dict)
+    deployment_id = str(first["id"])
+    check(
+        "happy: starting row",
+        first["state"] == "starting"
+        and first["provider_ref"] == t803.LEASE_A
+        and first["endpoint"] == f"127.0.0.1:{case.port}"
+        and first["health_endpoint"] == f"127.0.0.1:{case.health_port}"
+        and first["vllm_version"] == "0.34.0"
+        and first["serving_provider"] == "local_nvidia"
+        and first["weights_digest"] == fx.artifact.registry_weights_digest,
+    )
+    compiled = case.validated[0]
+    check(
+        "happy: pinned validation ran on the compiled inputs",
+        len(case.validated) == 1
+        and first["serving_config_sha256"] == compiled.serving_config_sha256,
+    )
+    check("happy: the key reference was resolved", case.secret.asked == [p1.SECRET_REF])
+    holder = f"serving:{PROJECT}:support-prod"
+    check(
+        "happy: one GPU lease for this deployment",
+        [c[0] for c in case.leases.calls] == ["acquire"]
+        and case.leases.calls[0][1][0] == holder
+        and case.leases.calls[0][1][1] == 8 << 30,
+    )
+    seen = case.record(deployment_id)
+    env = seen.get("env", {})
+    allowed = set(sc.ENGINE_ENVIRONMENT) | set(vc.LAUNCH_VARIABLES)
+    check(
+        f"happy: engine environment is exactly the allow-list ({sorted(set(env) - allowed)})",
+        set(env) - {"PWD", "SHLVL", "_", "LC_CTYPE"} == allowed,
+    )
+    base = case.run_dir / deployment_id
+    check(
+        "happy: launch variables",
+        env.get("VLLM_API_KEY") == "sk-test-key"
+        and env.get("CUDA_VISIBLE_DEVICES") == t803.REAL_UUID
+        and env.get("PATH") == "/usr/bin:/bin"
+        and env.get("HOME") == str(base / "home")
+        and env.get("TMPDIR") == str(base / "tmp")
+        and env.get("XDG_CACHE_HOME") == str(base / "cache"),
+    )
+    check(
+        "happy: compiled engine variables",
+        all(env.get(k) == v for k, v in sc.ENGINE_ENVIRONMENT.items()),
+    )
+    check("happy: argv is exactly the compiled argv", seen.get("argv") == list(compiled.argv))
+    check("happy: the engine runs in its own directory", seen.get("cwd") == str(base))
+    for sub in ("home", "tmp", "cache"):
+        check(f"happy: private {sub} is 0700", (base / sub).stat().st_mode & 0o777 == 0o700)
+    run_file = case.run_dir / f"{deployment_id}.json"
+    doc = json.loads(run_file.read_text())
+    check(
+        "happy: run file",
+        doc["deployment_id"] == deployment_id
+        and doc["lease_id"] == t803.LEASE_A
+        and doc["controller_pid"] == os.getpid()
+        and doc["controller_start_time"] == vc.process_start_time(os.getpid())
+        and vc.process_start_time(doc["engine_pid"]) == doc["engine_start_time"]
+        and doc["project_id"] == str(PROJECT),
+    )
+    check("happy: run file is private", run_file.stat().st_mode & 0o777 == 0o600)
+    requests = seen.get("requests", [])
+    paths = [
+        (r["method"], r["path"], r["auth"]) for r in case.record(deployment_id).get("requests", [])
+    ]
+    check(
+        "happy: probe order: health, unauthenticated models, models, completion",
+        paths[:4]
+        == [
+            ("GET", "/health", False),
+            ("GET", "/v1/models", False),
+            ("GET", "/v1/models", True),
+            ("POST", "/v1/chat/completions", True),
+        ],
+    )
+    posts = [r for r in case.record(deployment_id)["requests"] if r["method"] == "POST"]
+    bodies = [p["body"] for p in posts]
+    check(
+        "happy: bounded uncached probe",
+        bodies
+        and all(
+            b["max_tokens"] == 1 and b["temperature"] == 0 and b["model"] == "support-agent-v7"
+            for b in bodies
+        )
+        and len({b["messages"][0]["content"] for b in bodies}) == len(bodies),
+    )
+    del requests
+    base_url = f"http://127.0.0.1:{case.health_port}"
+    check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
+    check("happy: /health/ready 200", get_status(f"{base_url}/health/ready") == 200)
+    check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
+    live, ready = case.controller.health()
+    check("happy: health() live and ready", live and ready)
+    status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
+    check(
+        "happy: status observes the controller",
+        isinstance(status, vc.ServingStatus)
+        and status.observed_state == "ready"
+        and status.observation == "controller_ready"
+        and status.to_dict()["status"] == "STATUS",
+    )
+    health = case.controller.observe_health(PROJECT, uuid.UUID(deployment_id))
+    check(
+        "happy: observe_health",
+        isinstance(health, vc.ServingHealth)
+        and health.to_dict()
+        == {
+            "provider": "local_nvidia",
+            "status": "HEALTH",
+            "deployment_id": deployment_id,
+            "live": True,
+            "ready": True,
+            "live_status": 200,
+            "ready_status": 200,
+        },
+    )
+    engine_pid = doc["engine_pid"]
+    case.controller.request_stop()
+    thread.join(20)
+    result = case.result
+    check(
+        "happy: stop -> TERMINATED",
+        isinstance(result, vc.ServingOutcome)
+        and result.status == "TERMINATED"
+        and result.code is None
+        and result.ok
+        and result.deployment is not None
+        and result.deployment.state == "terminated",
+    )
+    check("happy: engine is gone", vc.process_start_time(engine_pid) is None)
+    check(
+        "happy: lease released",
+        [c[0] for c in case.leases.calls] == ["acquire", "release"]
+        and str(case.leases.calls[1][1][0]) == t803.LEASE_A,
+    )
+    check("happy: run file removed", not run_file.exists())
+    check("happy: health endpoint closed", get_status(f"{base_url}/health/live") == 0)
+    check("happy: events", [e["event"] for e in case.events] == ["starting", "ready", "terminated"])
+    final = case.controller.status(PROJECT, uuid.UUID(deployment_id))
+    check(
+        "happy: status of a terminated deployment is recorded",
+        isinstance(final, vc.ServingStatus)
+        and final.observed_state == "terminated"
+        and final.observation == "recorded",
+    )
+    check("happy: health after stop", case.controller.health() == (False, False))
+    replay = case.controller.stop(PROJECT, uuid.UUID(deployment_id))
+    check("happy: stop replay", replay.status == "TERMINATED" and replay.deployment is not None)
+    check(
+        "happy: outcome dict",
+        result.to_dict()["status"] == "TERMINATED"
+        and "code" not in result.to_dict()
+        and result.to_dict()["deployment"]["state"] == "terminated",
+    )
+
+
+def run_mode(fx: Any, gate: Gate, factory: Any, mode: str, **kw: Any) -> tuple[Case, Any]:
+    case = Case(fx, gate, factory, mode=mode, **kw)
+    thread = case.start_async()
+    thread.join(30)
+    check(f"{mode}: controller returned", not thread.is_alive())
+    return case, case.result
+
+
+def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
+    for mode, code, events in (
+        ("exit", "engine_exited", ["starting", "failed", "terminated"]),
+        ("no_auth", "authentication_not_enforced", ["starting", "failed", "terminated"]),
+        ("wrong_model", "startup_timeout", ["starting", "failed", "terminated"]),
+        ("never_ready", "startup_timeout", ["starting", "failed", "terminated"]),
+    ):
+        case, result = run_mode(fx, gate, factory, mode, startup=1.0)
+        check(
+            f"{mode}: FAILED {code} (got {getattr(result, 'code', None)})",
+            isinstance(result, vc.ServingOutcome)
+            and result.status == "FAILED"
+            and result.code == code
+            and not result.ok,
+        )
+        check(
+            f"{mode}: record failed then terminated with the code",
+            result.deployment is not None
+            and result.deployment.state == "terminated"
+            and result.deployment.failure_code == code,
+        )
+        check(f"{mode}: events {events}", [e["event"] for e in case.events] == events)
+        check(
+            f"{mode}: lease released", [c[0] for c in case.leases.calls] == ["acquire", "release"]
+        )
+        check(f"{mode}: never reported ready", not any(e["event"] == "ready" for e in case.events))
+        check(f"{mode}: outcome dict", result.to_dict()["code"] == code)
+    # flap: ready, then the engine stops answering -> unknown, never failed while it runs
+    case = Case(fx, gate, factory, mode="flap", startup=5.0)
+    thread = case.start_async()
+    check("flap: ready", case.wait_event("ready"))
+    check("flap: unknown after the engine stops answering", case.wait_event("unknown"))
+    live, ready = case.controller.health()
+    check("flap: live but not ready", live and not ready)
+    case.controller.request_stop()
+    thread.join(20)
+    check("flap: stop -> TERMINATED", case.result.status == "TERMINATED")
+    check(
+        "flap: events",
+        [e["event"] for e in case.events] == ["starting", "ready", "unknown", "terminated"],
+    )
+    # ignore_term: TERM is ignored, KILL after the grace
+    case = Case(fx, gate, factory, mode="ignore_term", grace=0.3)
+    thread = case.start_async()
+    check("ignore_term: ready", case.wait_event("ready"))
+    case.controller.request_stop()
+    thread.join(20)
+    check("ignore_term: killed after the grace -> TERMINATED", case.result.status == "TERMINATED")
+    # launch failure: no process at all
+    case, result = run_mode(fx, gate, factory, "serve", command=[str(fx.base / "no-such-engine")])
+    check(
+        "launch failure: FAILED engine_launch_failed",
+        result.status == "FAILED"
+        and result.code == "engine_launch_failed"
+        and result.deployment.state == "terminated",
+    )
+    check(
+        "launch failure: lease released",
+        [c[0] for c in case.leases.calls] == ["acquire", "release"],
+    )
+    check(
+        "launch failure: no starting event",
+        [e["event"] for e in case.events] == ["failed", "terminated"],
+    )
+    # lease release failure is visible
+    case = Case(fx, gate, factory, mode="exit")
+    case.leases.release_result = lp.LeaseStoreRefused("lease_not_found")
+    thread = case.start_async()
+    thread.join(30)
+    check(
+        "release failure: FAILED lease_release_failed",
+        case.result.status == "FAILED"
+        and case.result.code == "lease_release_failed"
+        and case.result.deployment.state == "failed",
+    )
+
+
+def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
+    def refused(
+        label: str,
+        case: Case,
+        status: str,
+        code: str,
+        *,
+        key: str = "support-prod",
+        serving: dict[str, object] | None = None,
+        leased: bool = False,
+        calls_expected: list[str] | None = None,
+    ) -> None:
+        result = case.start(key, serving)
+        check(
+            f"{label}: {status} {code} (got {result.status} {result.code})",
+            isinstance(result, vc.ServingOutcome)
+            and result.status == status
+            and result.code == code
+            and not result.ok,
+        )
+        check(
+            f"{label}: no process, no event", case.events == [] and not any(case.run_dir.iterdir())
+        )
+        calls = [c[0] for c in case.leases.calls]
+        expected = (
+            calls_expected
+            if calls_expected is not None
+            else (["acquire", "release"] if leased else [])
+        )
+        check(f"{label}: lease calls {calls}", calls == expected)
+
+    for key in ("Bad", "", "a" * 65, "with_underscore", "dot.ted"):
+        refused(f"key {key!r}", Case(fx, gate, factory), "REFUSED", "invalid_request", key=key)
+    case = Case(fx, gate, factory)
+    case.store.approve_error = "model_version_not_approved"
+    refused("unapproved version", case, "REFUSED", "model_version_not_approved")
+    saved_digest = gate.version.weights_digest
+    case = Case(fx, gate, factory)
+    gate.version.weights_digest = "sha256:" + "0" * 64
+    refused("digest differs from the registry", case, "REFUSED", "artifact_digest_mismatch")
+    gate.version.weights_digest = saved_digest
+    case = Case(fx, gate, factory)
+    gate.artifact.source_uri = "models/absent"
+    refused("artifact under no approved root", case, "REFUSED", "path_not_approved")
+    case = Case(fx, gate, factory)
+    case.settings = vc.ServingSettings(
+        **{**case.settings.__dict__, "approved_roots": (fx.root, fx.root)}
+    )
+    case.controller._settings = case.settings
+    refused("artifact under two roots", case, "REFUSED", "path_not_approved")
+    refused(
+        "remote code key in the serving config",
+        Case(fx, gate, factory),
+        "REFUSED",
+        "remote_code_refused",
+        serving={**SERVING, "trust_remote_code": True},
+    )
+    refused(
+        "arbitrary flag in the serving config",
+        Case(fx, gate, factory),
+        "REFUSED",
+        "serving_flag_not_allowed",
+        serving={**SERVING, "extra_args": ["--x"]},
+    )
+    refused(
+        "runtime adapter flag in the serving config",
+        Case(fx, gate, factory),
+        "REFUSED",
+        "adapter_not_approved",
+        serving={**SERVING, "--enable-lora": True},
+    )
+    for key, value in (
+        ("host", "0.0.0.0"),
+        ("port", 80),
+        ("organization_id", str(ORG2)),
+        ("project_id", str(PROJECT2)),
+        ("model_version_id", "x"),
+        ("deployment_id", "x"),
+    ):
+        refused(
+            f"serving config cannot set {key}",
+            Case(fx, gate, factory),
+            "REFUSED",
+            "serving_flag_not_allowed",
+            serving={**SERVING, key: value},
+        )
+
+    def blocked_validate(compiled: Any) -> None:
+        raise sc.VllmServingConfigError("vllm_engine_not_installed", "x", state="blocked")
+
+    def refused_validate(compiled: Any) -> None:
+        raise sc.VllmServingConfigError("vllm_config_drifted", "x")
+
+    refused(
+        "no engine environment",
+        Case(fx, gate, factory, validate=blocked_validate),
+        "BLOCKED",
+        "vllm_engine_not_installed",
+    )
+    result = Case(fx, gate, factory, validate=blocked_validate).start()
+    check(
+        "no engine environment is blocked_external",
+        result.blocked_external and result.to_dict()["blocked_external"] is True,
+    )
+    refused(
+        "pinned parser drift",
+        Case(fx, gate, factory, validate=refused_validate),
+        "REFUSED",
+        "vllm_config_drifted",
+    )
+    check(
+        "drift is not blocked_external",
+        not Case(fx, gate, factory, validate=refused_validate).start().blocked_external,
+    )
+    refused(
+        "secret backend failure",
+        Case(fx, gate, factory, secret=Secret(RuntimeError("down"))),
+        "BLOCKED",
+        "secret_unavailable",
+    )
+    refused(
+        "empty secret", Case(fx, gate, factory, secret=Secret("")), "BLOCKED", "secret_unavailable"
+    )
+    no_gpu = t5.Host()
+    no_gpu.commands["nvidia-smi"] = t5.nv.CommandResult(127, "", "nvidia-smi: not found")
+    case = Case(fx, gate, factory, host=no_gpu)
+    result = case.start()
+    check(
+        f"no GPU: BLOCKED nvidia_smi_failed (got {result.status} {result.code})",
+        result.status == "BLOCKED" and result.code == "nvidia_smi_failed",
+    )
+    check("no GPU: no process, no record", case.events == [] and not any(case.run_dir.iterdir()))
+    busy = t803.FakeLeaseStore()
+    busy.acquire_result = lp.LeaseStoreRefused("device_busy")
+    refused(
+        "device busy",
+        Case(fx, gate, factory, lease_store=busy),
+        "REFUSED",
+        "device_busy",
+        calls_expected=["acquire"],
+    )
+    case = Case(fx, gate, factory)
+    case.store.create_error = "deployment_key_in_use"
+    refused(
+        "live key in use: the lease is released",
+        case,
+        "REFUSED",
+        "deployment_key_in_use",
+        leased=True,
+    )
+
+
+def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
+    # unknown deployment / other project
+    case = Case(fx, gate, factory)
+    for action in (case.controller.stop, case.controller.status, case.controller.observe_health):
+        result = action(PROJECT, uuid.uuid4())
+        check(
+            f"{action.__name__}: unknown deployment refused",
+            isinstance(result, vc.ServingOutcome)
+            and result.status == "REFUSED"
+            and result.code == "deployment_not_found",
+        )
+    # a live record whose controller and engine are gone: stop needs the run file
+    row = case.store.create(
+        **fields(
+            serving_config_sha256=CONFIG_SHA,
+            weights_digest=gate.version.weights_digest,
+            endpoint=f"127.0.0.1:{case.port}",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            provider_ref=t803.LEASE_A,
+            deployment_key="orphan",
+        )
+    )
+    deployment_id = uuid.UUID(row.id)
+    status = case.controller.status(PROJECT, deployment_id)
+    check(
+        "status: no controller answering -> unknown",
+        isinstance(status, vc.ServingStatus)
+        and status.observed_state == "unknown"
+        and status.observation == "controller_unreachable"
+        and status.deployment.state == "starting",
+    )
+    health = case.controller.observe_health(PROJECT, deployment_id)
+    check(
+        "health: no answer",
+        isinstance(health, vc.ServingHealth)
+        and health.to_dict()["live"] is False
+        and health.live_status == 0
+        and health.ready_status == 0,
+    )
+    blocked = case.controller.stop(PROJECT, deployment_id)
+    check(
+        "stop without a run file: engine_state_unknown, lease kept",
+        blocked.status == "BLOCKED"
+        and blocked.code == "engine_state_unknown"
+        and case.leases.calls == [],
+    )
+    run_file = case.run_dir / f"{row.id}.json"
+    run_file.write_text("{not json")
+    check(
+        "stop with a broken run file: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
+    run_file.write_text(json.dumps({"deployment_id": str(uuid.uuid4()), "lease_id": t803.LEASE_A}))
+    check(
+        "stop with another deployment's run file: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
+    run_file.write_text(json.dumps({"deployment_id": row.id, "lease_id": "other"}))
+    check(
+        "stop with another lease's run file: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
+    run_file.write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+            }
+        )
+    )
+    check(
+        "stop with no engine identity: engine_state_unknown",
+        case.controller.stop(PROJECT, deployment_id).code == "engine_state_unknown",
+    )
+    # an orphaned engine (its controller died): stop kills the recorded group, releases, closes
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    start_time = vc.process_start_time(orphan.pid)
+    run_file.write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": orphan.pid,
+                "engine_start_time": start_time,
+            }
+        )
+    )
+    result = case.controller.stop(PROJECT, deployment_id)
+    orphan.wait(10)
+    check(
+        f"orphan stop: FAILED controller_lost (got {result.status} {result.code})",
+        result.status == "FAILED"
+        and result.code == "controller_lost"
+        and result.deployment.state == "terminated",
+    )
+    check(
+        "orphan stop: process gone, lease released, run file removed",
+        orphan.returncode is not None
+        and [c[0] for c in case.leases.calls] == ["release"]
+        and not run_file.exists(),
+    )
+    # a reused pid (start time differs) is never signalled
+    row2 = case.store.create(
+        **fields(
+            weights_digest=gate.version.weights_digest,
+            endpoint="127.0.0.1:1",
+            health_endpoint="127.0.0.1:2",
+            deployment_key="reused",
+            provider_ref=t803.LEASE_A,
+        )
+    )
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    run2 = case.run_dir / f"{row2.id}.json"
+    run2.write_text(
+        json.dumps(
+            {
+                "deployment_id": row2.id,
+                "lease_id": t803.LEASE_A,
+                "engine_pid": bystander.pid,
+                "engine_start_time": (vc.process_start_time(bystander.pid) or 0) + 1,
+            }
+        )
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row2.id))
+    check(
+        "reused pid: the bystander is not signalled",
+        bystander.poll() is None and result.status == "FAILED" and result.code == "controller_lost",
+    )
+    bystander.kill()
+    bystander.wait()
+    # a live controller is signalled and stop waits for the record
+    row3 = case.store.create(
+        **fields(
+            weights_digest=gate.version.weights_digest,
+            endpoint="127.0.0.1:3",
+            health_endpoint="127.0.0.1:4",
+            deployment_key="live",
+            provider_ref=t803.LEASE_A,
+        )
+    )
+    controller = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    run3 = case.run_dir / f"{row3.id}.json"
+    run3.write_text(
+        json.dumps(
+            {
+                "deployment_id": row3.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": controller.pid,
+                "controller_start_time": vc.process_start_time(controller.pid),
+            }
+        )
+    )
+
+    def close_when_signalled() -> None:
+        controller.wait(20)
+        case.store.transition(PROJECT, uuid.UUID(row3.id), observed="starting", state="terminated")
+
+    closer = threading.Thread(target=close_when_signalled, daemon=True)
+    closer.start()
+    result = case.controller.stop(PROJECT, uuid.UUID(row3.id), wait_s=20)
+    closer.join(20)
+    check(
+        "live controller: SIGTERM, then TERMINATED from the record",
+        controller.returncode == -signal.SIGTERM
+        and result.status == "TERMINATED"
+        and result.deployment.state == "terminated",
+    )
+    row4 = case.store.create(
+        **fields(
+            weights_digest=gate.version.weights_digest,
+            endpoint="127.0.0.1:5",
+            health_endpoint="127.0.0.1:6",
+            deployment_key="stuck",
+            provider_ref=t803.LEASE_A,
+        )
+    )
+    stuck = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ]
+    )
+    time.sleep(0.3)
+    run4 = case.run_dir / f"{row4.id}.json"
+    run4.write_text(
+        json.dumps(
+            {
+                "deployment_id": row4.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": stuck.pid,
+                "controller_start_time": vc.process_start_time(stuck.pid),
+            }
+        )
+    )
+    result = case.controller.stop(PROJECT, uuid.UUID(row4.id), wait_s=0.5)
+    check(
+        "a controller that does not close the record: stop_unconfirmed",
+        result.status == "BLOCKED"
+        and result.code == "stop_unconfirmed"
+        and result.deployment.state == "starting",
+    )
+    stuck.kill()
+    stuck.wait()
+
+
+# -- probe, settings, helpers ------------------------------------------------------------------
+
+
+def probe_suite() -> None:
+    def fake(answers: dict[tuple[str, str, bool], tuple[int, bytes]], calls: list[Any]) -> Any:
+        def http(
+            method: str, url: str, *, headers: Any = None, body: Any = None
+        ) -> tuple[int, bytes]:
+            auth = bool(headers and headers.get("Authorization") == "Bearer k")
+            calls.append((method, url, auth, headers, body))
+            return answers.get((method, url.split("127.0.0.1:1")[1], auth), (500, b""))
+
+        return http
+
+    good = {
+        ("GET", "/health", False): (200, b""),
+        ("GET", "/v1/models", False): (401, b""),
+        ("GET", "/v1/models", True): (200, json.dumps({"data": [{"id": "m"}]}).encode()),
+        ("POST", "/v1/chat/completions", True): (
+            200,
+            json.dumps({"choices": [{"index": 0}]}).encode(),
+        ),
+    }
+    calls: list[Any] = []
+    result = vc.HttpEngineProbe(fake(good, calls)).probe("127.0.0.1:1", "m", "k")
+    check("probe: ready", result == vc.ProbeResult(True, "ready"))
+    body = json.loads(calls[-1][4])
+    check(
+        "probe: completion request",
+        calls[-1][3]["Content-Type"] == "application/json"
+        and body["max_tokens"] == 1
+        and body["temperature"] == 0
+        and body["model"] == "m"
+        and body["messages"][0]["role"] == "user"
+        and body["messages"][0]["content"].startswith("readiness probe ")
+        and len(body["messages"][0]["content"]) == len("readiness probe ") + 32,
+    )
+    for label, change, code in (
+        ("health down", {("GET", "/health", False): (503, b"")}, "engine_health_unavailable"),
+        ("no auth", {("GET", "/v1/models", False): (200, b"{}")}, "authentication_not_enforced"),
+        ("api down", {("GET", "/v1/models", False): (0, b"")}, "engine_api_unavailable"),
+        ("models fail", {("GET", "/v1/models", True): (500, b"")}, "served_model_missing"),
+        ("models not json", {("GET", "/v1/models", True): (200, b"x")}, "served_model_missing"),
+        ("models list", {("GET", "/v1/models", True): (200, b"[]")}, "served_model_missing"),
+        (
+            "two models",
+            {
+                ("GET", "/v1/models", True): (
+                    200,
+                    json.dumps({"data": [{"id": "m"}, {"id": "n"}]}).encode(),
+                )
+            },
+            "served_model_missing",
+        ),
+        (
+            "other model",
+            {("GET", "/v1/models", True): (200, json.dumps({"data": [{"id": "n"}]}).encode())},
+            "served_model_missing",
+        ),
+        (
+            "completion fails",
+            {("POST", "/v1/chat/completions", True): (500, b"")},
+            "inference_probe_failed",
+        ),
+        (
+            "completion not json",
+            {("POST", "/v1/chat/completions", True): (200, b"x")},
+            "inference_probe_failed",
+        ),
+        (
+            "completion no choices",
+            {("POST", "/v1/chat/completions", True): (200, b'{"choices": []}')},
+            "inference_probe_failed",
+        ),
+        (
+            "completion list",
+            {("POST", "/v1/chat/completions", True): (200, b"[1]")},
+            "inference_probe_failed",
+        ),
+        (
+            "choices not list",
+            {("POST", "/v1/chat/completions", True): (200, b'{"choices": {"a": 1}}')},
+            "inference_probe_failed",
+        ),
+    ):
+        got = vc.HttpEngineProbe(fake({**good, **change}, [])).probe("127.0.0.1:1", "m", "k")
+        check(f"probe {label}: {code} (got {got.code})", got == vc.ProbeResult(False, code))
+    # the real HTTP helper: no proxy, bounded, errors as status codes
+    check(
+        "http: refused connection is 0",
+        vc._http("GET", f"http://127.0.0.1:{free_port()}/x")[0] == 0,
+    )
+    check("http: malformed URL is 0", vc._http("GET", "not a url")[0] == 0)
+    # a recording proxy on a local port: the helper must never connect to it, whatever the env says
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(8)
+    proxy.settimeout(0.5)
+    target = socket.socket()
+    target.bind(("127.0.0.1", 0))
+    target.listen(8)
+    port = target.getsockname()[1]
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        os.environ[name] = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+    os.environ.pop("NO_PROXY", None)
+    os.environ.pop("no_proxy", None)
+    try:
+        threading.Thread(
+            target=lambda: vc._http("GET", f"http://127.0.0.1:{port}/x"), daemon=True
+        ).start()
+        try:
+            proxy.accept()[0].close()
+            proxied = True
+        except TimeoutError:
+            proxied = False
+        direct = target.accept()[0]
+        direct.close()
+        check("http: never through a proxy, straight to the declared address", not proxied)
+    finally:
+        for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+            os.environ.pop(name, None)
+        proxy.close()
+        target.close()
+    check("json helper", vc._json(b"{") is None and vc._json(b"[1]") == [1])
+    check("address v4", vc._address("10.0.0.1", 80) == "10.0.0.1:80")
+    check("address v6", vc._address("::1", 80) == "[::1]:80")
+    check("process start time of a missing pid", vc.process_start_time(2**22 + 1) is None)
+    check("process start time of self", isinstance(vc.process_start_time(os.getpid()), int))
+    check(
+        "launch variables",
+        vc.LAUNCH_VARIABLES
+        == frozenset(
+            {"VLLM_API_KEY", "CUDA_VISIBLE_DEVICES", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PATH"}
+        ),
+    )
+    check("engine module", vc.ENGINE_MODULE == ("-I", "-m", "vllm.entrypoints.cli.main", "serve"))
+    check(
+        "no launch variable overrides a compiled one",
+        not vc.LAUNCH_VARIABLES & set(sc.ENGINE_ENVIRONMENT),
+    )
+
+
+def settings_suite() -> None:
+    base = {
+        "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+        "SOVRA_SERVING_PORT": "8100",
+        "SOVRA_SERVING_HEALTH_PORT": "8101",
+        "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
+        "SOVRA_SERVING_APPROVED_ROOTS": f"/srv/a{os.pathsep}/srv/b",
+        "SOVRA_SERVING_RUN_DIR": "/run/x",
+        "SOVRA_SERVING_MIN_VRAM_GB": "8",
+    }
+    got = vc.ServingSettings.from_environment(base)
+    check(
+        "settings",
+        got
+        == vc.ServingSettings(
+            "127.0.0.1",
+            8100,
+            8101,
+            p1.SECRET_REF,
+            (Path("/srv/a"), Path("/srv/b")),
+            Path("/run/x"),
+            8 << 30,
+            900.0,
+            5.0,
+            30.0,
+        ),
+    )
+    declared = got.declaration()
+    check(
+        "declaration",
+        declared
+        == sc.ServingDeclaration(
+            "127.0.0.1", (8100,), p1.SECRET_REF, (Path("/srv/a"), Path("/srv/b"))
+        ),
+    )
+    tuned = vc.ServingSettings.from_environment(
+        {
+            **base,
+            "SOVRA_SERVING_STARTUP_TIMEOUT_S": "1",
+            "SOVRA_SERVING_PROBE_INTERVAL_S": "60",
+            "SOVRA_SERVING_STOP_GRACE_S": "600",
+        }
+    )
+    check(
+        "bounds inclusive",
+        (tuned.startup_timeout_s, tuned.probe_interval_s, tuned.stop_grace_s) == (1.0, 60.0, 600.0),
+    )
+    for name in list(base):
+        try:
+            vc.ServingSettings.from_environment({k: v for k, v in base.items() if k != name})
+            check(f"settings without {name} refused", False)
+        except ValueError as exc:
+            check(f"settings without {name} names it", name in str(exc))
+    for name, value in (
+        ("SOVRA_SERVING_APPROVED_ROOTS", "relative"),
+        ("SOVRA_SERVING_RUN_DIR", "run"),
+        ("SOVRA_SERVING_PORT", "x"),
+        ("SOVRA_SERVING_STARTUP_TIMEOUT_S", "0.5"),
+        ("SOVRA_SERVING_STARTUP_TIMEOUT_S", "7201"),
+        ("SOVRA_SERVING_PROBE_INTERVAL_S", "0.01"),
+        ("SOVRA_SERVING_STOP_GRACE_S", "601"),
+        ("SOVRA_SERVING_MIN_VRAM_GB", "x"),
+    ):
+        try:
+            vc.ServingSettings.from_environment({**base, name: value})
+            check(f"settings {name}={value} refused", False)
+        except ValueError:
+            pass
+    check("v6 health server class", vc._V6Server.address_family == socket.AF_INET6)
+
+
+# -- the CLI ------------------------------------------------------------------------------------
+
+
+def cli_suite() -> None:
+    org, project, other = str(ORG), str(PROJECT), str(uuid.uuid4())
+    check("usage: no arguments", cli.main([], {}) == cli.EXIT_USAGE)
+    check("usage: unknown command", cli.main(["serving", "restart"], {}) == cli.EXIT_USAGE)
+    check(
+        "usage: non-canonical uuid",
+        cli.main(
+            [
+                "serving",
+                "status",
+                "--organization-id",
+                org.upper(),
+                "--project-id",
+                project,
+                "--deployment-id",
+                other,
+            ],
+            {},
+        )
+        == cli.EXIT_USAGE,
+    )
+    check(
+        "usage: missing settings",
+        cli.main(
+            [
+                "serving",
+                "status",
+                "--organization-id",
+                org,
+                "--project-id",
+                project,
+                "--deployment-id",
+                other,
+            ],
+            {},
+        )
+        == cli.EXIT_USAGE,
+    )
+    fx = p1.Fixture()
+    try:
+        with sqlite_world() as (factory, _audit, gate):
+            gate.artifact.source_uri = fx.model_uri
+            gate.version.weights_digest = fx.artifact.registry_weights_digest
+            run_dir = Path(tempfile.mkdtemp(dir=fx.base))
+            port, health_port = free_port(), free_port()
+            env = {
+                "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+                "SOVRA_SERVING_PORT": str(port),
+                "SOVRA_SERVING_HEALTH_PORT": str(health_port),
+                "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
+                "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
+                "SOVRA_SERVING_RUN_DIR": str(run_dir),
+                "SOVRA_SERVING_MIN_VRAM_GB": "8",
+                "SOVRA_SERVING_PROBE_INTERVAL_S": "0.1",
+                "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
+            }
+            config = fx.base / "serving.json"
+            config.write_text(json.dumps(SERVING))
+            host = t5.Host()
+            host.work_dirs.add(os.path.realpath(run_dir))
+            host.existing.add(os.path.realpath(run_dir))
+            memory = MemoryStore(factory)
+            leases = t803.FakeLeaseStore()
+            parts = {
+                "host": host,
+                "lease_store": leases,
+                "store": memory,
+                "secrets_source": Secret(),
+                "object_store": t5.Store(),
+                "controller_options": {
+                    "engine_command": [sys.executable, str(STAND_IN), "serve"],
+                    "validate": lambda compiled: None,
+                },
+            }
+            start = [
+                "serving",
+                "start",
+                "--organization-id",
+                org,
+                "--project-id",
+                project,
+                "--model-version-id",
+                str(VERSION),
+                "--deployment-key",
+                "cli-prod",
+                "--config",
+                str(config),
+            ]
+            bad = fx.base / "bad.json"
+            bad.write_text("[1]")
+            check(
+                "usage: config not an object",
+                cli.main([*start[:-1], str(bad)], env, **parts) == cli.EXIT_USAGE,
+            )
+            check(
+                "usage: config missing",
+                cli.main([*start[:-1], str(fx.base / "nope")], env, **parts) == cli.EXIT_USAGE,
+            )
+            out = io_capture()
+            stopper = threading.Timer(3.0, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            stopper.start()
+            with out:
+                rc = cli.main(start, env, **parts)
+            stopper.cancel()
+            lines = [json.loads(line) for line in out.text().splitlines() if line.strip()]
+            check(f"cli start: exit 0 after SIGTERM (got {rc})", rc == cli.EXIT_OK)
+            check(
+                "cli start: JSON event lines then the result",
+                [line.get("event") for line in lines[:-1]] == ["starting", "ready", "terminated"]
+                and lines[-1]["status"] == "TERMINATED",
+            )
+            check(
+                "cli start: signal handlers restored",
+                signal.getsignal(signal.SIGTERM) == signal.SIG_DFL,
+            )
+            deployment_id = lines[-1]["deployment"]["id"]
+            ids = [
+                "--organization-id",
+                org,
+                "--project-id",
+                project,
+                "--deployment-id",
+                deployment_id,
+            ]
+            for command, status in (
+                ("status", "STATUS"),
+                ("health", "HEALTH"),
+                ("stop", "TERMINATED"),
+            ):
+                out = io_capture()
+                with out:
+                    rc = cli.main(["serving", command, *ids], env, **parts)
+                doc = json.loads(out.text())
+                check(
+                    f"cli {command}: exit 0 and {status}",
+                    rc == cli.EXIT_OK and doc["status"] == status,
+                )
+            out = io_capture()
+            with out:
+                rc = cli.main(
+                    [
+                        "serving",
+                        "status",
+                        "--organization-id",
+                        org,
+                        "--project-id",
+                        project,
+                        "--deployment-id",
+                        other,
+                    ],
+                    env,
+                    **parts,
+                )
+            check(
+                "cli status of an unknown deployment: exit 3",
+                rc == cli.EXIT_BLOCKED and json.loads(out.text())["code"] == "deployment_not_found",
+            )
+            refused = dict(parts)
+            refused["secrets_source"] = Secret("")
+            out = io_capture()
+            with out:
+                rc = cli.main(
+                    [*start[:8], "--deployment-key", "cli-two", *start[10:]], env, **refused
+                )
+            check(
+                "cli start blocked: exit 3",
+                rc == cli.EXIT_BLOCKED
+                and json.loads(out.text().splitlines()[-1])["code"] == "secret_unavailable",
+            )
+            check(
+                "cli secret source class",
+                isinstance(cli.OpenBaoSecretSource(env), cli.OpenBaoSecretSource),
+            )
+            try:
+                cli.OpenBaoSecretSource({}).resolve(p1.SECRET_REF)
+                check("openbao source needs its configuration", False)
+            except Exception as exc:  # noqa: BLE001
+                check(
+                    "openbao source refuses without SOVRA_OPENBAO_ADDR",
+                    "SOVRA_OPENBAO_ADDR" in str(exc),
+                )
+    finally:
+        fx.close()
+
+
+class io_capture:  # noqa: N801
+    def __enter__(self) -> io_capture:
+        self._saved = sys.stdout
+        self._buffer = __import__("io").StringIO()
+        sys.stdout = self._buffer
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sys.stdout = self._saved
+
+    def text(self) -> str:
+        return self._buffer.getvalue()
+
+
+def main() -> None:
+    store_suite()
+    binding_suite()
+    probe_suite()
+    settings_suite()
+    controller_suite()
+    cli_suite()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID}: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
