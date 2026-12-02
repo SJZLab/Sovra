@@ -40,7 +40,9 @@ import {
   type UiError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
-import { BLOCKING_CODES, reviewError, tR, type MRKey } from "./strings_0520_review";
+import { Malformed, Refused, detailOf, must, refusalOf, send, type Refusal } from "./review_http";
+import { ExportSection } from "./dataset_review_export_ui";
+import { reviewError, tR, type MRKey } from "./strings_0520_review";
 
 // ---------------------------------------------------------------------------------------------
 // URLs and caps
@@ -268,47 +270,6 @@ export function sentRationale(raw: string): string | null {
 // ---------------------------------------------------------------------------------------------
 // Fetching
 // ---------------------------------------------------------------------------------------------
-interface Reply {
-  status: number;
-  ok: boolean;
-  body: unknown;
-}
-
-async function send(url: string, init: RequestInit = {}): Promise<Reply> {
-  const response = await fetch(url, { credentials: "include", ...init });
-  if (response.ok) return { status: response.status, ok: true, body: await response.json() };
-  let body: unknown = undefined;
-  try {
-    body = await response.json();
-  } catch {
-    body = undefined;
-  }
-  return { status: response.status, ok: false, body };
-}
-
-const detailOf = (body: unknown): string | null =>
-  isRec(body) && isStr(body.detail) ? body.detail : null;
-
-export type Refusal = { code: string | null; status: number; blocking: boolean };
-
-function refusalOf(reply: Reply): Refusal {
-  const code = detailOf(reply.body);
-  return { code, status: reply.status, blocking: code !== null && BLOCKING_CODES.has(code) };
-}
-
-class Refused extends Error {
-  constructor(readonly refusal: Refusal) {
-    super(refusal.code ?? `HTTP ${refusal.status}`);
-  }
-}
-class Malformed extends Error {}
-
-async function must(url: string): Promise<unknown> {
-  const reply = await send(url);
-  if (!reply.ok) throw new Refused(refusalOf(reply));
-  return reply.body;
-}
-
 type Loaded<T> =
   | { state: "loading" }
   | { state: "ok"; value: T }
@@ -521,6 +482,7 @@ function ReviewInner({
   const createQueue = async () => {
     if (!createFlight.begin()) return;
     setCreateState({ kind: "pending" });
+    let created = false;
     try {
       const reply = await send(reviews, {
         method: "POST",
@@ -543,6 +505,7 @@ function ReviewInner({
       setCreateState({ kind: "idle" });
       setScan({ state: "ok", value: { queue, checked: 0, next: null } });
       afterQueue(queue);
+      created = true;
     } catch (caught) {
       if (alive.current) {
         setCreateState({ kind: "error", error: networkError(caught, locale, { write: true }) });
@@ -550,7 +513,8 @@ function ReviewInner({
       }
     } finally {
       createFlight.end();
-      if (alive.current) setFocusTo(`${uid}-create-outcome`);
+      // The create outcome unmounts with the empty state on success: focus the queue heading.
+      if (alive.current) setFocusTo(created ? `${uid}-queue` : `${uid}-create-outcome`);
     }
   };
 
@@ -1085,6 +1049,20 @@ function ReviewInner({
         {queueBody}
       </section>
       {itemsBody}
+      {scan.state === "ok" && scan.value.queue !== null && scan.value.queue.status === "ready" ? (
+        <ExportSection
+          reviews={reviews}
+          queueId={scan.value.queue.id}
+          canExport={
+            myRole.state === "ok" && (ADMIN_ROLES as readonly string[]).includes(myRole.role)
+          }
+          reportHref={(id) =>
+            `/dataset-report?${new URLSearchParams({ organizationId, projectId, datasetId: id }).toString()}`
+          }
+          locale={locale}
+          num={num}
+        />
+      ) : null}
       {adminBody}
     </div>
   );
