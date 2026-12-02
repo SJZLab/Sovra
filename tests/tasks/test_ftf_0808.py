@@ -243,6 +243,14 @@ def part_a_validation() -> None:
         request(provider="local_nvidia", holder_ref="holder-1"), Provider([OK], [mine, ABSENT])
     )
     check("A-holder", "a valid holder is accepted", result.status == vt.CLEARED)
+    for bad_holder in ("", "a b", 5, "x" * 129, "h\n"):
+        p = Provider([OK], [mine, ABSENT])
+        result, *_ = go(request(provider="local_nvidia", holder_ref=bad_holder), p)
+        check(
+            f"A-holder-bad-{bad_holder!r}",
+            "a malformed holder is invalid_request",
+            result.code == "invalid_request" and p.order == [],
+        )
     for kw in ({"provider": "local_nvidia"}, {"holder_ref": "holder-1"}):
         p = Provider([OK], [mine, ABSENT])
         result, store, *_ = go(request(**kw), p)

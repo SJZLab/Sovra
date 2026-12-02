@@ -75,7 +75,7 @@ REFUSED: Final = "REFUSED"
 TERMINATING: Final = "TERMINATING"
 STATES: Final = (TERMINATING, CLEARED, RECONCILIATION_REQUIRED)
 
-PROVIDERS: Final = ("local_nvidia", "byoc_kubernetes")
+_NEEDS_HOLDER: Final = {"local_nvidia": True, "byoc_kubernetes": False}
 MAX_ATTEMPTS_CAP: Final = 5
 DEADLINE_CAP_SECONDS: Final = 900.0
 BACKOFF_CAP_SECONDS: Final = 60.0
@@ -149,10 +149,9 @@ class TerminationRequest:
             not isinstance(self.holder_ref, str) or _ID.fullmatch(self.holder_ref) is None
         ):
             raise TerminationRequestError("invalid_request")
-        if self.provider not in PROVIDERS:
-            raise TerminationRequestError("invalid_request")
         # A local lease needs its holder; a BYOC Job's authority is the provider's signed identity.
-        if (self.provider == "local_nvidia") != (self.holder_ref is not None):
+        needs_holder = _NEEDS_HOLDER.get(self.provider)
+        if needs_holder is None or needs_holder != (self.holder_ref is not None):
             raise TerminationRequestError("invalid_request")
         if (
             isinstance(self.max_attempts, bool)
@@ -383,7 +382,7 @@ async def terminate_and_verify(
 
     # Cleanup authority (fail closed): a local lease is terminated only when the pre-read is
     # readable and its holder is exactly the request's. An unreadable owner is not ours to release.
-    if request.provider == "local_nvidia":
+    if request.holder_ref is not None:
         pre = await _safe_inventory(provider, request.lease_id)
         if pre.kind is InventoryKind.UNKNOWN or pre.holder_ref != request.holder_ref:
             code = (
