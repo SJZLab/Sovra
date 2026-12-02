@@ -853,29 +853,24 @@ def lock_suite() -> None:
         "component_lock_mismatch",
     )
 
+    # The real install is never written: its bytes are altered only as the lock check reads them
+    # (an unrecorded file in the real package is covered by the synthetic suite below).
     site = Path(str(lock._installed_distribution().locate_file("")))
-    planted = site / "axolotl" / "planted_by_test.py"
-    planted.write_text("x = 1\n")
-    try:
-        expect(
-            "unrecorded file in the installed package",
-            lock.verify_installed_axolotl_lock,
-            "component_lock_mismatch",
-        )
-    finally:
-        planted.unlink()
     target = site / "axolotl" / "__init__.py"
-    before = target.read_bytes()
-    target.write_bytes(before + b"\n# tampered\n")
-    try:
+    real_read_bytes = Path.read_bytes
+
+    def tampered_read(self: Path) -> bytes:
+        data = real_read_bytes(self)
+        return data + b"\n# tampered\n" if self == target else data
+
+    with unittest.mock.patch.object(Path, "read_bytes", tampered_read):
         expect(
-            "installed file differs from RECORD",
+            "installed file differs from RECORD (as read)",
             lock.verify_installed_axolotl_lock,
             "component_lock_mismatch",
+            "installed file differs from RECORD",
         )
-    finally:
-        target.write_bytes(before)
-    check("installed package restored", lock.verify_installed_axolotl_lock() == verified)
+    check("the real install verifies unchanged", lock.verify_installed_axolotl_lock() == verified)
 
 
 # -- the lock checks against a synthetic installed distribution ----------------------------------
