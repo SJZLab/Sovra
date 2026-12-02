@@ -37,6 +37,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import uuid
@@ -1437,6 +1438,7 @@ def view_expected(w: World, run_id: uuid.UUID) -> dict[str, Any]:
         "log_sha256": raw["log_sha256"],
         "suite_sha256": raw["suite_sha256"],
         "final_test_restricted": False,
+        "case_artifacts_restricted": True,  # FTF-0614-P1: no role given -> no artifact references
         "model_version_id": _uuid_text(raw["model_version_id"]),
         "baseline_catalog_entry_id": _uuid_text(raw["baseline_catalog_entry_id"]),
         "bridge_run_id": raw["bridge_run_id"],
@@ -1754,6 +1756,7 @@ VIEW = {"id": str(RUN), "purpose": "development", "final_test_restricted": False
 class Stub:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.roles: list[Any] = []
         self.raise_exc: BaseException | None = None
         self.body: dict[str, Any] = dict(VIEW)
         self.principals = {
@@ -1779,7 +1782,11 @@ class Stub:
     def session_for(self, factory: Any, context: Any) -> Iterator[Any]:
         yield SimpleNamespace(factory=factory, context=context)
 
-    def get(self, session: Any, context: Any, project_id: Any, run_id: Any) -> Any:
+    def get(
+        self, session: Any, context: Any, project_id: Any, run_id: Any, *, role: Any = None
+    ) -> Any:
+        # FTF-0614-P1: the route passes the caller's role (case artifact references)
+        self.roles.append(role)
         self.calls.append((session, context, project_id, run_id))
         if self.raise_exc is not None:
             raise self.raise_exc
@@ -1926,10 +1933,13 @@ def part_c() -> None:
         == set(restricted)
         == set(schemas["EvaluationEngineEvidenceRestricted"]["required"]),
     )
+    # FTF-0614-P1: the four case-artifact fields are optional (served to artifact reader roles)
+    artifact_keys = {f"{k}_{p}" for k in ("raw_output", "tool_trace") for p in ("uri", "sha256")}
     check(
         "CONTRACT",
         "the case schema's properties are the case view keys",
-        set(schemas["EvaluationCaseResult"]["properties"]) == set(full["cases"][0]),
+        set(schemas["EvaluationCaseResult"]["properties"]) == set(full["cases"][0]) | artifact_keys
+        and set(schemas["EvaluationCaseResult"]["required"]) == set(full["cases"][0]),
     )
     check(
         "CONTRACT",
@@ -1951,9 +1961,10 @@ def part_c() -> None:
     )
     check(
         "CONTRACT",
-        "no raw output or tool trace field anywhere in the contract",
-        "raw_output" not in OPENAPI_PATH.read_text()
-        and 'tool_trace_uri"' not in SCHEMA_PATH.read_text(),
+        "raw output / tool trace appear only as the optional FTF-0614-P1 reference fields",
+        all(k not in schemas["EvaluationCaseResult"]["required"] for k in artifact_keys)
+        and "raw_output_text" not in OPENAPI_PATH.read_text()
+        and '"raw_output"' not in SCHEMA_PATH.read_text(),
     )
 
 
@@ -2094,8 +2105,25 @@ def part_k() -> None:
 
     session, ctx = object(), TenantContext(organization_id=ORG1)
     version = uuid.uuid4()
+    opened: list[Any] = []
+    held: list[Any] = []
+
+    @contextlib.contextmanager
+    def open_session() -> Iterator[Any]:
+        # stands in for a tenant session: it holds a connected inet socket while open, so the
+        # composer only succeeds if it opens the session AFTER the guarded normalization
+        listener = socket.create_server(("127.0.0.1", 0))
+        conn = socket.create_connection(listener.getsockname())
+        held.append(conn)
+        opened.append(session)
+        try:
+            yield session
+        finally:
+            conn.close()
+            listener.close()
+
     got = recorder.record_bridge_run(
-        session,
+        open_session,
         ctx,
         result,
         case_set,
@@ -2107,8 +2135,11 @@ def part_k() -> None:
     )
     check(
         "COMPOSE",
-        "the sink's result is returned, called once with the session, context and actor",
+        "the sink's result is returned, called once with the session (opened once, after the "
+        "guarded normalization, while it holds a connection), context and actor",
         got is sentinel
+        and opened == [session]
+        and len(held) == 1
         and len(sink_calls) == 1
         and sink_calls[0][0] is session
         and sink_calls[0][1] is ctx
@@ -2161,7 +2192,7 @@ def part_k() -> None:
     )
     catalog = uuid.uuid4()
     recorder.record_bridge_run(
-        session,
+        open_session,
         ctx,
         result,
         case_set,
@@ -2181,9 +2212,10 @@ def part_k() -> None:
     original = Path(result.log_path).read_bytes()
     Path(result.log_path).write_bytes(original + b"x")
     calls_before = len(sink_calls)
+    opened_before = len(opened)
     try:
         recorder.record_bridge_run(
-            session,
+            open_session,
             ctx,
             result,
             case_set,
@@ -2200,8 +2232,43 @@ def part_k() -> None:
         Path(result.log_path).write_bytes(original)
     check(
         "COMPOSE",
-        f"a tampered log is refused by P4 and nothing reaches the store ({refused})",
-        refused == "score_log_tampered" and len(sink_calls) == calls_before,
+        f"a tampered log is refused by P4, the session is never opened and nothing reaches the "
+        f"store ({refused})",
+        refused == "score_log_tampered"
+        and len(sink_calls) == calls_before
+        and len(opened) == opened_before,
+    )
+    # a connection already open when the composer is called (a pooled or open database
+    # connection) is refused by the network guard: no session opened, nothing written
+    from workers.evaluation.adapters.inspect_adapter.runtime_bridge import BridgeError
+
+    proc, port = p3._external_peer()
+    open_conn = socket.create_connection(("127.0.0.1", port))
+    try:
+        recorder.record_bridge_run(
+            open_session,
+            ctx,
+            result,
+            case_set,
+            adapter,
+            purpose="development",
+            actor=WRITER,
+            model_version_id=version,
+            recorder=sink,
+        )
+        blocked = "NO_RAISE"
+    except BridgeError as exc:
+        blocked = exc.code
+    finally:
+        open_conn.close()
+        p3._peer_received(proc)
+    check(
+        "COMPOSE",
+        f"called while a connection is open -> outbound_call_blocked, the session is never opened "
+        f"and nothing reaches the store ({blocked})",
+        blocked == "outbound_call_blocked"
+        and len(sink_calls) == calls_before
+        and len(opened) == opened_before,
     )
     check(
         "COMPOSE",
