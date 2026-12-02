@@ -34,7 +34,8 @@ Live part (Docker): `docker compose build` and `up --wait` on the real images, t
 separate container on each private network, every store refuses a client with no credential and
 one with a wrong credential, and each component's identity is held to its own scope:
   P01 Postgres: own database yes; another component's database, a wrong or missing password, and
-      the superuser over TCP refused; the role's connection limit enforced.
+      the superuser over TCP refused; a role's connection limit enforced (factory_app, unused by the
+      running services, so its count is exact).
   P02 SeaweedFS: unsigned and wrong-secret requests refused; each identity only its own buckets.
   P03 OpenBao: starts sealed and uninitialized; once unsealed, no token and a wrong token refused.
   P04 MLflow: no credential, a wrong password and a Bearer token refused; the admin answered.
@@ -794,7 +795,7 @@ def run_in(
         args += ["-v", vol]
     if user:
         args += ["--user", user]
-    if entrypoint:
+    if entrypoint is not None:
         args += ["--entrypoint", entrypoint]
     out = sh([*args, image, *script], timeout=300)
     return (out.stdout + out.stderr).strip()
@@ -852,15 +853,15 @@ def live(secrets_env: dict[str, str]) -> None:
     limit = run_in(
         "data",
         f"{PROJECT}-mlflow",
-        {"PW": secrets_env["SOVRA_DB_MLFLOW_PASSWORD"]},
+        {"PW": secrets_env["SOVRA_DB_FACTORY_APP_PASSWORD"]},
         [
             "-c",
             """
 import os, psycopg2
 cons = []
 try:
-    for _ in range(11):
-        cons.append(psycopg2.connect(host='postgres', dbname='mlflow', user='mlflow', password=os.environ['PW']))
+    for _ in range(41):
+        cons.append(psycopg2.connect(host='postgres', dbname='factory', user='factory_app', password=os.environ['PW']))
     print('opened', len(cons))
 except Exception as e:
     print('refused-at', len(cons), str(e).strip().splitlines()[0])
@@ -870,8 +871,8 @@ except Exception as e:
     )
     live_check(
         "P01",
-        "Postgres: the role's connection limit (10) refuses the 11th connection",
-        "refused-at 10" in limit and "too many connections for role" in limit,
+        "Postgres: the role's connection limit (40) refuses the 41st connection",
+        "refused-at 40" in limit and "too many connections for role" in limit,
         limit,
     )
 

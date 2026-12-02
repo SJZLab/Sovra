@@ -37,6 +37,10 @@ MLFLOW_FLASK_SERVER_SECRET_KEY=$(secret sovra_mlflow_flask_secret_key)
 export MLFLOW_FLASK_SERVER_SECRET_KEY
 unset admin_password
 
+# Create or upgrade the auth store once, before the web workers start: several workers migrating
+# a fresh auth database at the same time race, and a worker that loses fails the server's boot.
+MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth" python3 -c \
+	'import os; from mlflow.server.auth.sqlalchemy_store import SqlAlchemyStore; SqlAlchemyStore().init_db(os.environ["MLFLOW_AUTH_DB_URI"])'
 unset db_password
 exec mlflow server \
 	--app-name basic-auth \
