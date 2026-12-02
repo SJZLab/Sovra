@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """FTF-0802 real proof: worker heartbeats and the reaping of leases that stopped beating, on
 PostgreSQL 16 as the restricted `sovra_app` role (migration `0057_compute_lease_heartbeats`).
 
@@ -73,7 +74,7 @@ from workers.training.heartbeat_binding import SqlHeartbeatStore  # noqa: E402
 
 from app.auth.organization_workspace_schema import Organization  # noqa: E402
 from app.compute.lease_heartbeat_store import HeartbeatSettings  # noqa: E402
-from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
+from app.db.tenant_context import TenantContext  # noqa: E402
 
 CID = "FTF-0802"
 REVISION = "0057_compute_lease_heartbeats"
@@ -278,7 +279,7 @@ def main() -> None:
             ),
         )
 
-    def row(lease_id: str) -> dict[str, Any] | None:
+    def row(lease_id: str) -> Any:
         found = env.rows(f"SELECT * FROM {TABLE} WHERE lease_id = CAST(:l AS uuid)", l=lease_id)
         return found[0] if found else None
 
@@ -516,7 +517,7 @@ def main() -> None:
     )
     expired = {e.lease_id: e for e in a_store.expired("local_nvidia")}
     check(
-        f"expired leases include l1 and l2 and l4 (their recorded 10 s window), unclaimed",
+        "expired leases include l1 and l2 and l4 (their recorded 10 s window), unclaimed",
         {lid, l2.lease_id, l4.lease_id} <= set(expired)
         and not expired[lid].claimed
         and expired[lid].project_id == project,
