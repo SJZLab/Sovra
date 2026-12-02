@@ -347,7 +347,8 @@ def _fetch_page(
 ) -> _Page:
     url = _url(grant, cursor)
     headers = {grant.auth_header: grant.credential, "accept": "application/json"}
-    for attempt in range(RATE_LIMIT_RETRIES + 1):
+    retries = 0
+    while True:
         try:
             stream = transport.open(url, headers)
         except OutboundGuardError as exc:
@@ -366,7 +367,8 @@ def _fetch_page(
         ) as exc:
             raise _refusal(exc) from None
         try:
-            if stream.status == 429 and attempt < RATE_LIMIT_RETRIES:
+            if stream.status == 429 and retries < RATE_LIMIT_RETRIES:
+                retries += 1
                 wait = _retry_after(stream.header("retry-after"))
                 stream.close()
                 sleep(wait)
@@ -395,11 +397,10 @@ def _fetch_page(
         finally:
             stream.close()
         return _page(grant, version, bytes(body))
-    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _page(grant: RestSourceGrant, version: str | None, body: bytes) -> _Page:
-    if not version or not version.strip():
+    if not version or version.isspace():
         raise SourceIngestionError("snapshot_unstable")
     try:
         document = json.loads(body.decode("utf-8"))

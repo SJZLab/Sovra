@@ -802,7 +802,7 @@ def part_r() -> None:
     try:
         # A name answering one private and one public address: `require` needs every address
         # inside a declared private network; verify-full does not.
-        pg.resolve_and_validate = lambda host, port, policy: [(2, "10.20.0.5"), (2, public)]
+        pg.resolve_and_validate = lambda hostname, port, policy: [(2, "10.20.0.5"), (2, public)]
         for mode, want in (("require", "source_config_invalid"), ("verify-full", None)):
             got = code_of(
                 lambda mode=mode: pg.resolve_source_address(

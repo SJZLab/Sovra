@@ -123,6 +123,8 @@ class FakeAPI:
         self.body_override: bytes | None = None
         # The version served for the page starting at a given offset (overrides `version`).
         self.version_at: dict[str, str] = {}
+        # A non-numeric cursor the API hands out, and the offset it stands for.
+        self.aliases: dict[str, str] = {}
 
     def handle(self, url: str, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
         self.requests.append((url, dict(headers)))
@@ -130,7 +132,8 @@ class FakeAPI:
             status, extra = self.statuses.pop(0)
             return status, extra, b"{}"
         query = parse_qs(urlsplit(url).query)
-        start = int(query.get("after", ["0"])[0])
+        after = query.get("after", ["0"])[0]
+        start = int(self.aliases.get(after, after))
         limit = int(query.get("limit", [str(self.page)])[0])
         chunk = self.records[start : start + limit]
         following: Any = str(start + limit) if start + limit < len(self.records) else None
@@ -814,6 +817,23 @@ def part_e() -> None:
         "E-LOOP",
         'a first page whose cursor is the first page again ("0" after none) is followed once, then a loop',
         got == "source_cursor_loop",
+    )
+    cased = FakeAPI(n=250)
+    cased.cursor_override = {"0": "abc", "50": "ABC", "100": "x", "150": "Abc"}
+    cased.aliases = {"abc": "50", "ABC": "100", "x": "150", "Abc": "200"}
+    cased_chunks: list[Any] = []
+    with h1.wire(cased):
+        got = code_of(
+            lambda: cased_chunks.extend(
+                rest.rest_extract_chunks(g, snap, transport(), None, sleep=lambda s: None)
+            )
+        )
+    lines = b"".join(c.data for c in cased_chunks).splitlines()
+    check(
+        "E-LOOP",
+        "cursors that differ only in letter case are distinct pages, never a loop "
+        f"(abc -> ABC -> x -> Abc: {got}, {len(lines)} records)",
+        got is None and len(lines) == 250,
     )
     api.cursor_override = {}
     saved = rest.MAX_PAGES
