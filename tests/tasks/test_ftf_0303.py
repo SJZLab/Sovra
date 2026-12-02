@@ -295,6 +295,29 @@ def test_bucket_mismatch_fails_load_before_any_network_request() -> None:
     )
 
 
+def test_bucket_match_is_exact_not_case_or_whitespace_tolerant() -> None:
+    """The expected bucket is compared exactly (FTF-H027-P4b requalification): a
+    connection configured for a bucket spelled differently is a mismatch, refused
+    before any request, never normalised into a match."""
+    for spelling in ("ACME-bucket", " acme-bucket", "acme-bucket "):
+        before = len(REQUEST_LOG)
+        raised = False
+        try:
+            s3_resolver.resolve_private_s3_object(
+                "s3://acme-bucket/org-42/models/tiny.safetensors",
+                "v1.0-real-version-id",
+                connection=_connection(expected_bucket=spelling),
+                policy=_policy(),
+            )
+        except s3_resolver.BucketMismatchError:
+            raised = True
+        check(
+            "FTF-0303",
+            f"expected bucket {spelling!r} does not match 'acme-bucket'",
+            raised and len(REQUEST_LOG) == before,
+        )
+
+
 def test_cross_tenant_prefix_fails_load_before_any_network_request() -> None:
     before = len(REQUEST_LOG)
     raised = False

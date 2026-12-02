@@ -190,6 +190,21 @@ response-time rules, and WCAG 2.2 AA - all inside FINE_TUNING_FACTORY_RELEASE_1.
 component pattern are fixed; the skill never picks a new palette, font or style). A UI slice's DoD includes
 the UX_STANDARD.md §4 evidence; a severity 3-4 finding blocks certification.
 
+## GPU evidence until release (owner instruction, 2026-12-02, live)
+The owner instructed: mock the GPU until the end, and count the affected tasks now. Until the
+release gate, a clause that needs a real NVIDIA GPU is proven against a simulated GPU (scripted probe
+results in the proofs), and a task whose only unproven clauses are real-GPU clauses may be certified
+and counted. Three conditions keep this honest:
+1. Production code never fakes a GPU. With no real GPU the live path still returns its typed blocked
+   result (Law 11 is unchanged). A simulation profile for end-to-end runs, where one is built, is
+   explicit, refused in a production deployment, and marks every profile, lease, estimate and artifact
+   it produces as simulated. A simulated result is never called GPU qualification.
+2. Every clause proven this way is listed in docs/certifications/gpu-owed.md with its task, the clause
+   and the command that proves it on real hardware.
+3. The L4 ship gate cannot pass while docs/certifications/gpu-owed.md lists an open clause.
+For real-GPU clauses only, this replaces the earlier practice of leaving such tasks PROVISIONAL
+(Laws 2 and 8); every other clause is still proven on the live path.
+
 ## Definition of Done (per criterion)
 □ Test written and shown able to fail (failure output bound to criterion ID)
 □ Test passes — evidence bound (criterion ID, test ID, commit, hash)

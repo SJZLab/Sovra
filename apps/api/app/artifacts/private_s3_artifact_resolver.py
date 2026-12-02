@@ -121,9 +121,11 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
+from packages.security.privacy_boundary import guarded_fetch_in_boundary
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import TrainableArtifact, validate_source_uri
@@ -145,6 +147,12 @@ __all__ = [
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 
 GuardedFetchFn = Callable[..., GuardedResponse]
+
+
+def _fetch_in_boundary(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+    """FTF-H006 `guarded_fetch` when no private boundary is configured; through the
+    declared boundary on the `registry` surface when one is (FTF-H027-P4b)."""
+    return guarded_fetch_in_boundary(url, policy, surface="registry", **kwargs)
 
 
 class PrivateS3ResolutionError(ValueError):
@@ -256,16 +264,19 @@ def resolve_private_s3_object(
     connection: PrivateS3ConnectionConfig,
     expected_size_bytes: int | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = _fetch_in_boundary,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PrivateS3ResolutionResult:
     """Resolves and verifies exactly one pinned object version from a real
     S3-compatible endpoint. Raises one of this module's own error classes
     for every negative_acceptance case; never returns a partial or
     fabricated result."""
-    bucket, key = _parse_bucket_and_key(source_uri)
+    parsed = _parse_bucket_and_key(source_uri)
+    bucket, key = parsed
 
-    if bucket != connection.expected_bucket:
+    # `parsed[0]` is the URI host, already lower-cased by `urlsplit`; the comparison is
+    # exact against the connection's own expected bucket.
+    if parsed[0] != connection.expected_bucket:
         raise BucketMismatchError(
             f"source_uri bucket {bucket!r} does not match this connection's own expected "
             f"bucket {connection.expected_bucket!r}"
@@ -275,7 +286,7 @@ def resolve_private_s3_object(
             f"source_uri key {key!r} does not start with this connection's own tenant key "
             f"prefix {connection.tenant_key_prefix!r} at a real path-segment boundary"
         )
-    if not version_id or not version_id.strip():
+    if not version_id or version_id.isspace():
         raise ObjectVersionUnavailableError(
             "base_model_revision must name a real, non-blank S3 object versionId"
         )
@@ -343,7 +354,7 @@ def resolve_and_verify_private_s3_artifact(
     connection: PrivateS3ConnectionConfig,
     expected_size_bytes: int | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: GuardedFetchFn = guarded_fetch,
+    fetch: GuardedFetchFn = _fetch_in_boundary,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PrivateS3ResolutionResult:
     """The approved-artifact entry point, mirroring
@@ -352,10 +363,13 @@ def resolve_and_verify_private_s3_artifact(
     the database -- that composition is `FTF-0306`'s own separately
     dependency-gated job, the same disclosed boundary FTF-0302 already
     established for the identical reason."""
-    if artifact.source_type != "private_s3":
-        raise PrivateS3ResolutionError(
-            f"artifact {artifact.id} has source_type {artifact.source_type!r}, not 'private_s3'"
-        )
+    match artifact.source_type:
+        case "private_s3":
+            pass
+        case other:
+            raise PrivateS3ResolutionError(
+                f"artifact {artifact.id} has source_type {other!r}, not 'private_s3'"
+            )
     return resolve_private_s3_object(
         artifact.source_uri,
         artifact.base_model_revision,

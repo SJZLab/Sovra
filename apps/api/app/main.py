@@ -121,9 +121,11 @@ keeps a default resolver or role lookup.
 
 from __future__ import annotations
 
+import logging
 import os
 
 from fastapi import FastAPI
+from packages.security.privacy_boundary import runtime_private_boundary
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -186,11 +188,24 @@ from app.tools.tool_definition_routes import build_tool_definition_router
 from app.training.training_estimate_routes import build_training_estimate_router
 from app.training.training_experiment_routes import build_training_experiment_router
 
+_log = logging.getLogger("sovra.api")
+
 
 def create_app() -> FastAPI:
     # FTF-0904-W1: redact every log record (incl. uvicorn's access log) before
     # anything else can log a request line, a secret setting or a traceback.
     install_api_log_redaction()
+    # FTF-H027-P4b: the private boundary is loaded once, here, at process start. When
+    # SOVRA_PRIVATE_BOUNDARY is set, a missing, unreadable or invalid manifest stops
+    # the API from starting. When it is unset the routed calls work as before, and
+    # that state is logged on every start: it is never reported as qualified.
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        _log.warning("private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset")
+    else:
+        _log.info(
+            "private boundary enforced: %s (digest %s)", boundary.boundary_id, boundary.digest
+        )
     production = os.environ.get("SOVRA_ENVIRONMENT") == "production"
     settings = OidcSettings.from_env(production=production)
     app_settings = Settings.from_env()
