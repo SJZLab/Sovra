@@ -298,6 +298,10 @@ export function ExportSection({
           code,
           status: reply.status,
         });
+      } else if (reply.status >= 500 && code === null) {
+        // A 5xx with no code of the route's own (a proxy timeout, a gateway error) says nothing
+        // about the export: treat it as a lost reply -- keep the attempt and its key.
+        setOutcome({ kind: "resumable", lost: true, message: tr("exportLost"), code: null });
       } else {
         attempt.current = null;
         setOutcome({

@@ -683,3 +683,50 @@ test("P4-F4 an unknown code on a failed (409 + row) or pending (503 + row) expor
     cleanup();
   }
 });
+
+test("P4-X1 an unbound reply gates new attempts too; Discard is offered; Discard (lost or unbound) moves focus to the export heading", async () => {
+  const heading = () =>
+    within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0]!;
+  for (const [label, reply] of [
+    ["lost", [-1, null]],
+    [
+      "unbound",
+      [
+        201,
+        {
+          ...exportRow(EXPORT_DONE, "completed", { target_dataset_name: "other" }),
+          replayed: false,
+        },
+      ],
+    ],
+    ["code-less 504", [504, "gateway timeout"]],
+  ] as Array<[string, [number, unknown]]>) {
+    install(base(), [reply]);
+    mount();
+    await settled();
+    await startExport();
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("export-unbound") ?? screen.queryByTestId("export-resumable"),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByTestId("export-refused"), label).toBeNull();
+    const open = screen.getByTestId("export-open") as HTMLButtonElement;
+    expect(open.disabled, label).toBe(true);
+    expect(
+      document.getElementById(open.getAttribute("aria-describedby")!.split(" ").at(-1)!)
+        ?.textContent,
+      label,
+    ).toBe("Resume or discard the unfinished export first.");
+    fireEvent.submit(screen.getByTestId("export-form"));
+    expect(screen.queryByTestId("export-confirm"), label).toBeNull();
+    const discard = screen.getByTestId("export-discard");
+    discard.focus();
+    fireEvent.click(discard);
+    await waitFor(() => expect(screen.queryByTestId("export-discard")).toBeNull());
+    expect(document.activeElement, label).toBe(heading());
+    expect((screen.getByTestId("export-open") as HTMLButtonElement).disabled, label).toBe(false);
+    expect(posts().length, label).toBe(1);
+    cleanup();
+  }
+});
