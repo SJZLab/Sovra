@@ -1491,6 +1491,53 @@ def advisory_suite() -> None:
             reason,
         )
     reset()
+    tcs = compiled.training_config_sha256
+    for label, edit, step, reason in (
+        (
+            "publication's training config in capitals",
+            lambda d: d.update(training_config_sha256=tcs.upper()),
+            4,
+            "checkpoint_from_another_training_config",
+        ),
+        (
+            "publication's training config not a string",
+            lambda d: d.update(training_config_sha256=None),
+            4,
+            "checkpoint_from_another_training_config",
+        ),
+        (
+            "published checkpoint directory gone",
+            lambda d: d["checkpoints"].append({**d["checkpoints"][0], "step": 12}),
+            12,
+            "published_checkpoint_missing",
+        ),
+        (
+            "checkpoint published twice",
+            lambda d: d["checkpoints"].append(d["checkpoints"][0]),
+            4,
+            "checkpoint_not_published",
+        ),
+        (
+            "publication not an object",
+            lambda d: d.clear(),
+            4,
+            "checkpoint_from_another_training_config",
+        ),
+    ):
+        document = json.loads(published)
+        edit(document)
+        publication.write_text(json.dumps(document if document else []))
+        expect(
+            f"trusted_resume_checkpoint: {label}",
+            functools.partial(sv.trusted_resume_checkpoint, job, step, tcs),
+            "resume_incompatible",
+            reason,
+        )
+    reset()
+    check(
+        "trusted_resume_checkpoint returns this job's own checkpoint",
+        sv.trusted_resume_checkpoint(job, 8, tcs) == out / "checkpoint-8",
+    )
     check("an untrusted resume never launched the trainer", not (record / "launched").exists())
     expect(
         "resume from this job's own unchanged published checkpoint reaches the launch",
@@ -1513,6 +1560,26 @@ def advisory_suite() -> None:
         (
             "declared identity differs from the served rows",
             lambda t: cc.DatasetSplit("train", "d" * 64, t, rows),
+            "declared_identity_differs_from_rows",
+        ),
+        (
+            "declared identity is the computed one in capitals",
+            lambda t: cc.DatasetSplit("train", server_train.upper(), t, rows),
+            "declared_identity_differs_from_rows",
+        ),
+        (
+            "declared identity is the computed one with a trailing space",
+            lambda t: cc.DatasetSplit("train", server_train + " ", t, rows),
+            "declared_identity_differs_from_rows",
+        ),
+        (
+            "declared identity is not a string",
+            lambda t: cc.DatasetSplit("train", None, t, rows),  # type: ignore[arg-type]
+            "declared_identity_differs_from_rows",
+        ),
+        (
+            "declared identity is not ASCII",
+            lambda t: cc.DatasetSplit("train", "\u00e9" * 64, t, rows),
             "declared_identity_differs_from_rows",
         ),
         (

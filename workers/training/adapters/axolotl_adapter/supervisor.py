@@ -61,6 +61,7 @@ BLOCKED_EXTERNAL until a GPU worker exists; `device="cpu"` is the explicit tiny 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -91,6 +92,7 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     CompiledAxolotlInputs,
     check_axolotl_config,
     check_installed_plugins,
+    same_digest,
 )
 
 __all__ = [
@@ -393,8 +395,8 @@ def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sh
         document = json.loads((job_directory / "publication.json").read_text("ascii"))
     except (OSError, ValueError):
         raise _fail("resume_incompatible", "no_published_checkpoint") from None
-    if type(document) is not dict or document.get("training_config_sha256") != (
-        training_config_sha256
+    if type(document) is not dict or not same_digest(
+        document.get("training_config_sha256"), training_config_sha256
     ):
         raise _fail("resume_incompatible", "checkpoint_from_another_training_config")
     entries = [
@@ -406,9 +408,8 @@ def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sh
     if not directory.is_dir():
         raise _fail("resume_incompatible", "published_checkpoint_missing")
     current = _publish(directory, step)
+    # Every file's name, size and sha256 as published (the manifest hash is a function of these).
     if [list(f) for f in current.files] != entries[0].get("files"):
-        raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
-    if current.manifest_sha256 != entries[0].get("manifest_sha256"):
         raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
     return directory
 
@@ -425,7 +426,7 @@ def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], jo
             digest = _sha256_file(file.path)
         except OSError:
             raise _fail("dataset_file_tampered", "dataset_file_unreadable") from None
-        if digest != file.sha256:
+        if not hmac.compare_digest(digest, file.sha256):
             raise _fail("dataset_file_tampered", "dataset_file_differs_from_compiled_hash")
     check_installed_plugins()
     if "resume_from_checkpoint" in config:

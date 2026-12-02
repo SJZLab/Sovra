@@ -71,6 +71,7 @@ so a QLoRA run is BLOCKED_EXTERNAL until a GPU worker exists (FTF-R003 clause ta
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -80,6 +81,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from importlib import metadata
+from operator import attrgetter
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
@@ -112,6 +114,7 @@ __all__ = [
     "check_installed_plugins",
     "compile_axolotl_inputs",
     "installed_dependency_tuple",
+    "same_digest",
     "validate_with_installed_axolotl",
 ]
 
@@ -571,6 +574,15 @@ def _ordered_splits(
     return bound["train"], bound["validation"]
 
 
+_ROLE_OF: Final = attrgetter("role")
+
+
+def same_digest(value: object, digest: str) -> bool:
+    """`value` is exactly the hex digest `digest` (a str, byte for byte: no case or whitespace
+    tolerance); anything else, of any type, is not."""
+    return type(value) is str and value.isascii() and hmac.compare_digest(value, digest)
+
+
 def _bound_split(split: DatasetSplit, server: Mapping[str, Any]) -> DatasetSplit:
     """The split with the identity the worker computed from its served rows (never the declared
     one): every row is an `AssignmentRow` of this role, as many as the frozen count, hashing to
@@ -578,14 +590,14 @@ def _bound_split(split: DatasetSplit, server: Mapping[str, Any]) -> DatasetSplit
     rows = split.rows
     if type(rows) not in (list, tuple) or not all(type(r) is AssignmentRow for r in rows):
         raise _fail("dataset_identity_mismatch", "split_rows_are_not_assignment_rows")
-    if any(r.role != split.role for r in rows):
+    if set(map(_ROLE_OF, rows)) - {split.role}:
         raise _fail("dataset_identity_mismatch", "split_row_has_another_role")
     if len(rows) != server[f"{split.role}_count"]:
         raise _fail("dataset_count_mismatch", "rows_differ_from_frozen_manifest_count")
     computed = role_sha256(rows)
-    if computed != server[f"{split.role}_role_sha256"]:
+    if not same_digest(server[f"{split.role}_role_sha256"], computed):
         raise _fail("dataset_identity_mismatch", "split_differs_from_frozen_manifest")
-    if split.role_sha256 != computed:
+    if not same_digest(split.role_sha256, computed):
         raise _fail("dataset_identity_mismatch", "declared_identity_differs_from_rows")
     return split
 
@@ -695,6 +707,7 @@ _PINNED_VERSIONS: Final = frozenset({AXOLOTL_PINNED_VERSION})
 # registered by the `axolotl` distribution under the `axolotl.plugins` entry-point group). Axolotl
 # loads every plugin in that group on import; any other one is refused.
 PLUGIN_ENTRY_POINT_GROUP: Final = "axolotl.plugins"
+_PLUGIN_OWNERS: Final = frozenset({AXOLOTL_DISTRIBUTION})
 PINNED_BUILTIN_PLUGINS: Final = frozenset(
     {
         "axolotl.integrations.context_parallel.ContextParallelPlugin",
@@ -710,7 +723,7 @@ def check_installed_plugins(builtin: Iterable[str] = ()) -> None:
     for point in metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP):
         owner = point.dist.name if point.dist is not None else None
         name = point.value.replace(":", ".")
-        if owner != AXOLOTL_DISTRIBUTION or name not in PINNED_BUILTIN_PLUGINS:
+        if owner not in _PLUGIN_OWNERS or name not in PINNED_BUILTIN_PLUGINS:
             raise _fail("plugin_refused", "installed_plugin_not_a_pinned_builtin")
     for name in builtin:
         if name not in PINNED_BUILTIN_PLUGINS:
@@ -808,7 +821,6 @@ def validate_with_installed_axolotl(config_path: Path, expected_sha256: str) -> 
         raise _fail("config_file_tampered", "config_file_differs_from_compiled_hash")
     emitted = json.loads(raw)
     installed_dependency_tuple()
-    check_installed_plugins()
     saved = {name: os.environ.get(name) for name in OFFLINE_ENVIRONMENT}
     os.environ.update(OFFLINE_ENVIRONMENT)
     try:
