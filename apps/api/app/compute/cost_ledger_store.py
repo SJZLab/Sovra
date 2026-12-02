@@ -32,6 +32,7 @@ from typing import Any, Final
 
 from sqlalchemy import (
     ARRAY,
+    JSON,
     BigInteger,
     Boolean,
     DateTime,
@@ -39,11 +40,11 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    func,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth.organization_workspace_schema import Base
@@ -108,7 +109,9 @@ class ComputeCostBinding(Base):
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     cost_profile_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     gpu_count: Mapped[int] = mapped_column(Integer, nullable=False)
-    bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    bound_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class ComputeCostLedgerEntry(Base):
@@ -116,7 +119,9 @@ class ComputeCostLedgerEntry(Base):
 
     __tablename__ = "compute_cost_ledger"
 
-    seq: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    seq: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), Identity(always=True), primary_key=True
+    )
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     lease_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
@@ -129,13 +134,19 @@ class ComputeCostLedgerEntry(Base):
     accrued_cost: Mapped[Decimal] = mapped_column(Numeric(24, 4), nullable=False)
     settled_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 4), nullable=True)
     outstanding: Mapped[Decimal] = mapped_column(Numeric(24, 4), nullable=False)
-    pending_reasons: Mapped[list[str]] = mapped_column(ARRAY(String(32)), nullable=False)
+    pending_reasons: Mapped[list[str]] = mapped_column(
+        ARRAY(String(32)).with_variant(JSON(), "sqlite"), nullable=False
+    )
     basis: Mapped[str] = mapped_column(String(64), nullable=False)
     instance_seconds: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cancelled: Mapped[bool] = mapped_column(Boolean, nullable=False)
     rate_profile_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
-    components: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    components: Mapped[dict[str, Any]] = mapped_column(
+        JSONB().with_variant(JSON(), "sqlite"), nullable=False
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 def record_key_for(lease_id: uuid.UUID, identity: dict[str, object]) -> str:
@@ -196,24 +207,27 @@ def bind_cost_profile(
             get_cost_profile(session, context, cost_profile_id)
         except CostProfileNotFoundError:
             raise CostLedgerError("cost_profile_not_found") from None
-        values = {
-            "lease_id": lease_id,
-            "organization_id": context.organization_id,
-            "project_id": project_id,
-            "job_id": job_id,
-            "provider": provider,
-            "cost_profile_id": cost_profile_id,
-            "gpu_count": gpu_count,
-        }
+        row = ComputeCostBinding(
+            lease_id=lease_id,
+            organization_id=context.organization_id,
+            project_id=project_id,
+            job_id=job_id,
+            provider=provider,
+            cost_profile_id=cost_profile_id,
+            gpu_count=gpu_count,
+        )
         try:
             with session.begin_nested():
-                execute_tenant_scoped(
-                    session,
-                    context.organization_id,
-                    pg_insert(ComputeCostBinding)
-                    .values(**values)
-                    .on_conflict_do_nothing(index_elements=["lease_id"]),
-                )
+                session.add(row)
+                session.flush()
+        except IntegrityError as exc:
+            # A concurrent first record won the primary key: compare with ITS binding below. Any
+            # other violation is the migration's own code or a real fault.
+            code = _database_code(exc)
+            if code is not None:
+                raise CostLedgerError(code) from None
+            if get_cost_binding(session, context, lease_id) is None:
+                raise
         except DBAPIError as exc:
             code = _database_code(exc)
             if code is None:
@@ -254,50 +268,60 @@ def append_cost_entry(
     """Append one reconciliation; `(row, True)` when new, `(existing row, False)` for a replay."""
     if status not in STATUSES or not isinstance(record_key, str) or not _KEY.fullmatch(record_key):
         raise CostLedgerError("invalid_request")
-    values = {
-        "organization_id": context.organization_id,
-        "lease_id": binding.lease_id,
-        "project_id": binding.project_id,
-        "job_id": binding.job_id,
-        "provider": binding.provider,
-        "gpu_count": binding.gpu_count,
-        "record_key": record_key,
-        "status": status,
-        "currency": currency,
-        "accrued_cost": accrued_cost,
-        "settled_cost": settled_cost,
-        "outstanding": outstanding,
-        "pending_reasons": list(pending_reasons),
-        "basis": basis,
-        "instance_seconds": instance_seconds,
-        "cancelled": cancelled,
-        "rate_profile_id": rate_profile_id,
-        "components": components,
-    }
+    existing = _entry_by_key(session, context, binding.lease_id, record_key)
+    if existing is not None:
+        return existing, False
+    row = ComputeCostLedgerEntry(
+        organization_id=context.organization_id,
+        lease_id=binding.lease_id,
+        project_id=binding.project_id,
+        job_id=binding.job_id,
+        provider=binding.provider,
+        gpu_count=binding.gpu_count,
+        record_key=record_key,
+        status=status,
+        currency=currency,
+        accrued_cost=accrued_cost,
+        settled_cost=settled_cost,
+        outstanding=outstanding,
+        pending_reasons=list(pending_reasons),
+        basis=basis,
+        instance_seconds=instance_seconds,
+        cancelled=cancelled,
+        rate_profile_id=rate_profile_id,
+        components=components,
+    )
     try:
         with session.begin_nested():
-            inserted = execute_tenant_scoped(
-                session,
-                context.organization_id,
-                pg_insert(ComputeCostLedgerEntry)
-                .values(**values)
-                .on_conflict_do_nothing(constraint="uq_compute_cost_ledger_record")
-                .returning(ComputeCostLedgerEntry.seq),
-            ).first()
+            session.add(row)
+            session.flush()
+    except IntegrityError as exc:
+        code = _database_code(exc)
+        if code is not None:
+            raise CostLedgerError(code) from None
+        # The same reconciliation committed concurrently: it is the same row, never a second one.
+        raced = _entry_by_key(session, context, binding.lease_id, record_key)
+        if raced is None:
+            raise
+        return raced, False
     except DBAPIError as exc:
         code = _database_code(exc)
         if code is None:
             raise
         raise CostLedgerError(code) from None
+    return row, True
+
+
+def _entry_by_key(
+    session: Session, context: TenantContext, lease_id: uuid.UUID, record_key: str
+) -> ComputeCostLedgerEntry | None:
     statement = select(ComputeCostLedgerEntry).filter_by(
-        organization_id=context.organization_id, lease_id=binding.lease_id, record_key=record_key
+        organization_id=context.organization_id, lease_id=lease_id, record_key=record_key
     )
-    row: ComputeCostLedgerEntry | None = (
+    found: ComputeCostLedgerEntry | None = (
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
     )
-    if row is None:
-        raise CostLedgerError("lease_not_found")
-    return row, inserted is not None
+    return found
 
 
 def read_cost_entries(

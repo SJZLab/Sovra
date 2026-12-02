@@ -22,7 +22,7 @@ import json
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
@@ -39,18 +39,24 @@ from app.compute.reconciliation_store import read_record
 from app.costs.cost_profile_crud import CostProfileNotFoundError, get_cost_profile
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from workers.training.actual_compute_cost import (
+    INVOICE_REQUIRED,
     ActualCost,
+    BlockedCost,
     CommittedMinimum,
+    CostQuery,
+    CostReaderRefused,
     CostRequest,
     InstanceLifetime,
     ProviderInvoice,
     ProviderMeter,
+    reconcile_actual_cost,
 )
 from workers.training.compute_estimation import EstimatedMoney, RateProfile
 
 __all__ = [
     "DeclaredFacts",
     "RecordedCost",
+    "SqlCostReader",
     "StoredCostInputs",
     "load_cost_inputs",
     "parse_declared_facts",
@@ -68,9 +74,9 @@ class StoredCostInputs:
     lifetime: InstanceLifetime
     rate_profile: RateProfile | None
     pending_charges_open: bool
-    cost_profile_id: uuid.UUID
-    gpu_count: int
-    bound: bool
+    cost_profile_id: uuid.UUID | None = None
+    gpu_count: int = 1
+    bound: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,9 +154,9 @@ def load_cost_inputs(
     provider: str,
     job_id: str,
     lease_id: uuid.UUID,
-    project_id: uuid.UUID,
     cost_profile_id: uuid.UUID | None,
-    gpu_count: int | None,
+    project_id: uuid.UUID | None = None,
+    gpu_count: int | None = None,
 ) -> StoredCostInputs:
     context = TenantContext(organization_id=organization_id)
     getter = {"local_nvidia": get_device_lease, "byoc_kubernetes": get_job_lease}.get(provider)
@@ -170,14 +176,16 @@ def load_cost_inputs(
             if (
                 (cost_profile_id is not None and cost_profile_id != binding.cost_profile_id)
                 or (gpu_count is not None and gpu_count != binding.gpu_count)
-                or binding.project_id != project_id
+                or (project_id is not None and binding.project_id != project_id)
                 or binding.job_id != job_id
                 or binding.provider != provider
             ):
                 raise ValueError("cost ledger refused: cost_binding_mismatch")
             cost_profile_id, gpu_count = binding.cost_profile_id, binding.gpu_count
         elif cost_profile_id is None:
-            raise ValueError("a cost profile id is required until the lease has a cost binding")
+            raise ValueError(
+                "cost_profile_required: a cost profile id is needed until the lease is bound"
+            )
         record = read_record(session, context, f"{organization_id}/{job_id}/{lease_id}")
         verified = record is not None and record.state == "CLEARED"
         pending = record.pending_charges_open if record is not None else False
@@ -230,6 +238,8 @@ def record_actual_cost(
 ) -> RecordedCost:
     """Bind the lease's cost profile (first record only) and append the reconciliation, in one
     unit of work. A BLOCKED cost is never passed here: it writes nothing."""
+    if stored.cost_profile_id is None:
+        raise ValueError("a cost profile is required to record a cost")
     context = TenantContext(organization_id=organization_id)
     key = record_key_for(lease_id, _identity(request, result))
     with tenant_scoped_session_for(session_factory, context) as session:
@@ -266,3 +276,65 @@ def record_actual_cost(
         except CostLedgerError as refused:
             raise ValueError(f"cost ledger refused: {refused}") from None
         return RecordedCost(seq=row.seq, appended=appended, record_key=key)
+
+
+def _store_code(refusal: str) -> str:
+    """The code of a `ValueError` this module raised for a stored-fact refusal."""
+    for code in ("lease_not_found", "cost_binding_mismatch", "cost_profile_required"):
+        if code in refusal:
+            return code
+    return "lease_not_found" if "lease refused" in refusal else "cost_store_unavailable"
+
+
+class SqlCostReader:
+    """The `CostReader` port of both providers' `get_cost`, for ONE organization: reads the
+    lease, its reconciliation record and its cost binding under row-level security and
+    reconciles them. It writes nothing; `record_actual_cost` is the only writer."""
+
+    def __init__(self, session_factory: Callable[[], Session], organization_id: uuid.UUID) -> None:
+        self._factory = session_factory
+        self._organization_id = organization_id
+
+    def read(self, provider: str, query: CostQuery) -> ActualCost | BlockedCost:
+        invoice_required = INVOICE_REQUIRED.get(provider)
+        if invoice_required is None:
+            raise CostReaderRefused("cost_store_unavailable")
+        try:
+            lease_id = uuid.UUID(query.lease_id)
+            project_id = uuid.UUID(query.project_id)
+            profile_id = None if query.cost_profile_id is None else uuid.UUID(query.cost_profile_id)
+        except ValueError:
+            return BlockedCost("invalid_request", "an id is not a canonical uuid")
+        try:
+            stored = load_cost_inputs(
+                self._factory,
+                self._organization_id,
+                provider=provider,
+                job_id=query.job_id,
+                lease_id=lease_id,
+                project_id=project_id,
+                cost_profile_id=profile_id,
+                gpu_count=query.gpu_count,
+            )
+        except ValueError as refused:
+            raise CostReaderRefused(_store_code(str(refused))) from None
+        return reconcile_actual_cost(
+            CostRequest(
+                organization_id=str(self._organization_id),
+                project_id=query.project_id,
+                job_id=query.job_id,
+                lease_id=query.lease_id,
+                provider=provider,
+                invoice_required=invoice_required,
+                lifetime=stored.lifetime,
+                as_of=datetime.now(UTC),
+                gpu_count=stored.gpu_count,
+                rate_profile=stored.rate_profile,
+                meter=query.meter,
+                invoice=query.invoice,
+                committed_minimum=query.committed_minimum,
+                pending_charges_open=stored.pending_charges_open,
+                cancelled=query.cancelled,
+                estimate=query.estimate,
+            )
+        )

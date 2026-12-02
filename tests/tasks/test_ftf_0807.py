@@ -594,13 +594,16 @@ def part_k_binding_and_facts() -> None:
             raise CostProfileNotFoundError(str(profile_id))
         return state["profile"]
 
+    state["binding"] = None
     saved = (
         binding.tenant_scoped_session_for,
         binding.get_device_lease,
         binding.get_job_lease,
         binding.read_record,
         binding.get_cost_profile,
+        binding.get_cost_binding,
     )
+    binding.get_cost_binding = lambda session, context, lease_id: state["binding"]
     binding.tenant_scoped_session_for = scoped
     binding.get_device_lease, binding.get_job_lease = make_getter("local"), make_getter("byoc")
     binding.read_record, binding.get_cost_profile = read, get_profile
@@ -715,6 +718,7 @@ def part_k_binding_and_facts() -> None:
             binding.get_job_lease,
             binding.read_record,
             binding.get_cost_profile,
+            binding.get_cost_binding,
         ) = saved
 
     facts = binding.parse_declared_facts(
@@ -770,7 +774,12 @@ def part_l_entry() -> None:
     def loader(environ: Any) -> Any:
         def load(organization_id: Any, **ids: Any) -> Any:
             seen.append((str(organization_id), ids))
-            return stored["value"]
+            import dataclasses
+
+            value = stored["value"]
+            if ids.get("gpu_count") is not None and not value.bound:
+                value = dataclasses.replace(value, gpu_count=ids["gpu_count"])
+            return value
 
         return load
 
@@ -915,7 +924,8 @@ def part_m_survivors() -> None:
             "currency": "USD",
             "accrued_cost": "2.0000",
             "settled_cost": "2.0000",
-            "outstanding": "0",
+            "outstanding": "0.0000",
+            "unbounded_pending": False,
             "pending_reasons": [],
             "components": {
                 "lifetime": "2.0000",
@@ -1030,6 +1040,7 @@ def part_m_survivors() -> None:
             gpu_count=1,
             cancelled=False,
             facts=None,
+            record=False,
         )
         saved_loader = entry._cost_inputs_loader
         entry._cost_inputs_loader = lambda environ: (

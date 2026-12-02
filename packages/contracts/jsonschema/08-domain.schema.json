@@ -1383,6 +1383,359 @@
           "$ref": "#/$defs/BlockedEstimate"
         }
       ]
+    },
+    "ActualCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "FTF-0807: the reconciled ACTUAL cost of one lease (kind `actual`, never an estimate). SETTLED needs a verified termination, a known end of life, no open pending charge and, for a provider that invoices, a FINAL invoice that does not undercut the accrual; anything less is PENDING with the part no final invoice covers in `outstanding`. `unbounded_pending` is true while the accrual itself can still grow (lifetime open, termination unverified, open pending charge), so `outstanding` is then a floor, not the amount left to pay.",
+      "required": [
+        "kind",
+        "status",
+        "currency",
+        "accrued_cost",
+        "settled_cost",
+        "outstanding",
+        "unbounded_pending",
+        "pending_reasons",
+        "components",
+        "basis",
+        "instance_seconds",
+        "gpu_count",
+        "cancelled",
+        "rate_profile_id",
+        "variance_to_estimate"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "actual"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "SETTLED",
+            "PENDING"
+          ]
+        },
+        "currency": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accrued_cost": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]{4}$"
+        },
+        "settled_cost": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]{4}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outstanding": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]{4}$"
+        },
+        "unbounded_pending": {
+          "type": "boolean"
+        },
+        "pending_reasons": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "invoice_below_accrual",
+              "termination_unverified",
+              "lifetime_open",
+              "pending_charges_open",
+              "invoice_missing",
+              "invoice_not_final"
+            ]
+          }
+        },
+        "components": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lifetime",
+            "meter",
+            "invoice",
+            "invoice_final",
+            "committed_minimum"
+          ],
+          "properties": {
+            "lifetime": {
+              "type": "string"
+            },
+            "meter": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "invoice": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "invoice_final": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "true",
+                    "false"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "committed_minimum": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "committed_minimum",
+            "final_invoice",
+            "final_invoice+committed_minimum",
+            "lifetime_and_meter",
+            "lifetime_and_meter+committed_minimum",
+            "never_started",
+            "partial_invoice_and_accrual",
+            "partial_invoice_and_accrual+committed_minimum"
+          ]
+        },
+        "instance_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gpu_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "rate_profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variance_to_estimate": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "BlockedCostCode": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "rate_profile_unavailable",
+        "rate_profile_wrong_unit",
+        "rate_profile_invalid",
+        "rate_profile_zero",
+        "rate_profile_not_yet_effective",
+        "rate_profile_expired",
+        "currency_mismatch",
+        "lifetime_invalid",
+        "amount_invalid",
+        "invoice_invalid",
+        "cost_store_not_configured",
+        "cost_store_unavailable",
+        "lease_not_found",
+        "cost_binding_mismatch",
+        "cost_profile_required"
+      ]
+    },
+    "BlockedCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "FTF-0807: a cost that cannot be reconciled (a missing or wrong rate, a currency that disagrees, a malformed amount, an impossible lifetime, an unconfigured or failing cost store). It carries its code, writes nothing to the ledger and is never a zero cost.",
+      "required": [
+        "kind",
+        "status",
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "actual"
+        },
+        "status": {
+          "type": "string",
+          "const": "BLOCKED"
+        },
+        "code": {
+          "$ref": "#/$defs/BlockedCostCode"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "CostResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ActualCost"
+        },
+        {
+          "$ref": "#/$defs/BlockedCost"
+        }
+      ]
+    },
+    "CostQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "FTF-0807: what a caller of `get_cost` declares. When the lease is already bound, `cost_profile_id` and `gpu_count` must equal the lease's own binding or the call is BLOCKED `cost_binding_mismatch`; the first record of a lease must name the profile.",
+      "required": [
+        "lease_id",
+        "project_id",
+        "job_id"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "cost_profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gpu_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "meter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amount",
+            "currency",
+            "as_of"
+          ],
+          "properties": {
+            "amount": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?$"
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            },
+            "as_of": {
+              "type": "string"
+            }
+          }
+        },
+        "invoice": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amount",
+            "currency",
+            "invoice_id",
+            "final"
+          ],
+          "properties": {
+            "amount": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?$"
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            },
+            "invoice_id": {
+              "type": "string"
+            },
+            "final": {
+              "type": "boolean"
+            }
+          }
+        },
+        "committed_minimum": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amount",
+            "currency"
+          ],
+          "properties": {
+            "amount": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?$"
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            }
+          }
+        },
+        "estimate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amount",
+            "currency"
+          ],
+          "properties": {
+            "amount": {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?$"
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            }
+          }
+        }
+      }
     }
   }
 }
