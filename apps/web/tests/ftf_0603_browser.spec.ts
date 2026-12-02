@@ -459,6 +459,17 @@ describe("[0603-BROWSER] behaviour in a real layout engine", () => {
       "light",
     );
     try {
+      // The component moves focus in an effect that runs after the alert is rendered. One read
+      // taken right after the page opens can land before that effect (2026-12-02: red twice in
+      // CI on pull requests that change nothing in apps/web). Wait for the focus, bounded, then
+      // assert it: if focus never reaches the alert the assertion below still fails.
+      await page
+        .waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "suite-lock-error",
+          undefined,
+          { timeout: 3000 },
+        )
+        .catch(() => undefined);
       expect(await page.evaluate(() => document.activeElement?.getAttribute("data-testid"))).toBe(
         "suite-lock-error",
       );
