@@ -118,6 +118,8 @@ COLLECTION_KINDS: dict[str, str] = {
     "models": "model_name",
     "experiments": "training_experiment",
     "evaluations": "evaluation_run",
+    "reviews": "review_queue",
+    "exports": "review_export",
 }
 
 #: Request-body id properties, by leaf name. `resolves_row` is False for a
@@ -235,6 +237,7 @@ _SUITE = _PP + "/evaluation-suites/{suite_id}"
 _MANIFEST = _PP + "/manifests/{manifest_id}"
 _DATASET = _PP + "/datasets/{dataset_id}"
 _UPLOAD = _PP + "/upload-sessions/{upload_session_id}"
+_EXPORTS = _PP + "/reviews/{queue_id}/exports"
 
 #: (method, template, query id slots, cursor query slots, body id slots).
 #: Body slots are dotted property paths; nested array items use `[]`.
@@ -363,6 +366,9 @@ _ROWS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
     ),
     ("POST", _PP + "/dataset-splits/{manifest_id}/reject", (), (), ()),
     ("GET", _PP + "/requirements", (), (), ()),
+    ("GET", _EXPORTS, (), ("after",), ()),
+    ("POST", _EXPORTS, (), (), ()),
+    ("GET", _EXPORTS + "/{export_id}", (), (), ()),
     ("GET", _PP + "/target-connections", (), (), ()),
     ("POST", _PP + "/target-connections", (), (), ()),
     (
