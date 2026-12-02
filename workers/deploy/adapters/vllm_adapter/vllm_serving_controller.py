@@ -66,7 +66,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -226,8 +226,8 @@ class ServingSettings:
             raise ValueError("SOVRA_SERVING_RUN_DIR must be an absolute path")
         return cls(
             bind_host=required("SOVRA_SERVING_BIND_HOST"),
-            port=int(required("SOVRA_SERVING_PORT")),
-            health_port=int(required("SOVRA_SERVING_HEALTH_PORT")),
+            port=_port(required("SOVRA_SERVING_PORT")),
+            health_port=_port(required("SOVRA_SERVING_HEALTH_PORT")),
             api_key_secret_ref=required("SOVRA_SERVING_API_KEY_REF"),
             approved_roots=roots,
             run_dir=run_dir,
@@ -251,6 +251,13 @@ def _bounded(env: Mapping[str, str], name: str, default: float, low: float, high
     value = default if raw is None else float(raw)
     if not low <= value <= high:
         raise ValueError(f"{name} must lie in [{low}, {high}]")
+    return value
+
+
+def _port(raw: str) -> int:
+    value = int(raw)
+    if not 1 <= value <= 65535:
+        raise ValueError("a serving port must lie in [1, 65535]")
     return value
 
 
@@ -366,7 +373,10 @@ def _http(
         with _no_proxy_opener().open(request, timeout=_PROBE_TIMEOUT_S) as response:
             return response.status, response.read(_MAX_PROBE_BODY)
     except urllib.error.HTTPError as exc:
-        return exc.code, b""
+        try:
+            return exc.code, exc.read(_MAX_PROBE_BODY)
+        except OSError:
+            return exc.code, b""
     except (urllib.error.URLError, OSError, ValueError):
         return 0, b""
 
@@ -455,6 +465,23 @@ def engine_environment(
     return {**compiled.environment, **launch}
 
 
+_FOREIGN: Final = -1
+# what a live-but-not-ready controller means for each recorded state
+_NOT_READY: Final[Mapping[str, str]] = {"starting": "starting"}
+
+
+def _own_health(row: DeploymentRow, which: str) -> int:
+    """The controller's `/health/<which>` status for THIS deployment: the HTTP status when the
+    answer names this deployment, `_FOREIGN` (-1) when another controller answers on that address,
+    0 when nothing answers."""
+    status, body = _http("GET", f"http://{row.health_endpoint}/health/{which}")
+    if status == 0:
+        return 0
+    answer = _json(body)
+    named = answer.get("deployment_id") if isinstance(answer, dict) else None
+    return status if named == row.id else _FOREIGN
+
+
 class _V6Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
@@ -471,7 +498,6 @@ class _Supervision:
     last_ready_at: float | None = None
     ready: bool = False
     ever_ready: bool = False
-    stop: threading.Event = field(default_factory=threading.Event)
 
 
 class ServingController:
@@ -502,6 +528,7 @@ class ServingController:
         self._sleep = sleep
         self._emit = emit
         self._supervision: _Supervision | None = None
+        self._stop = threading.Event()
 
     # -- start -----------------------------------------------------------------------------------
 
@@ -535,12 +562,41 @@ class ServingController:
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
         if not api_key:
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
+        try:
+            # bound before anything is leased or launched: a port clash starts nothing
+            server = self._serve_health()
+        except OSError:
+            return ServingOutcome("REFUSED", "health_port_unavailable")
+        try:
+            return self._lease_and_launch(
+                project_id, model_version_id, deployment_key, compiled, api_key
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def _lease_and_launch(
+        self,
+        project_id: uuid.UUID,
+        model_version_id: uuid.UUID,
+        deployment_key: str,
+        compiled: CompiledServingInputs,
+        api_key: str,
+    ) -> ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        if self._stop.is_set():
+            return ServingOutcome("REFUSED", "stop_requested")
         holder = f"serving:{project_id}:{deployment_key}"
         lease = self._provider.provision_now(ComputeRequest(holder, self._settings.min_vram_bytes))
         if isinstance(lease, ProviderBlocked):
             return ServingOutcome("BLOCKED", lease.code, blocked_external=lease.blocked_external)
         if isinstance(lease, LeaseRefused):
             return ServingOutcome("REFUSED", lease.code)
+        if lease.replayed:
+            # this key's lease is held by a live (or not verifiably stopped) deployment: never
+            # release a lease this call did not create
+            return ServingOutcome("REFUSED", "deployment_key_in_use")
         try:
             row = self._store.create(
                 project_id=project_id,
@@ -557,6 +613,8 @@ class ServingController:
         except ServingDeploymentError as exc:
             self._provider.terminate_now(lease.lease_id)
             return ServingOutcome("REFUSED", exc.code)
+        if self._stop.is_set():
+            return self._close(row, lease.lease_id, None)
         return self._launch_and_supervise(row, compiled, api_key, lease)
 
     def _compile(
@@ -630,12 +688,7 @@ class ServingController:
         self._write_run_file(run_file, row, process.pid, start_time)
         self._supervision = _Supervision(row, process, start_time, lease.lease_id)
         self._emit({"event": "starting", "deployment": _row_dict(row)})
-        server = self._serve_health()
-        try:
-            return self._supervise(compiled, api_key)
-        finally:
-            server.shutdown()
-            server.server_close()
+        return self._supervise(compiled, api_key)
 
     def _write_run_file(self, path: Path, row: DeploymentRow, pid: int, start_time: int) -> None:
         own = process_start_time(os.getpid())
@@ -654,8 +707,9 @@ class ServingController:
         temporary.replace(path)
 
     def request_stop(self) -> None:
-        if self._supervision is not None:
-            self._supervision.stop.set()
+        """A stop at any point: before the lease it refuses the start, before the launch it closes
+        the record without starting a process, afterwards it stops the engine."""
+        self._stop.set()
 
     def _move(
         self, row: DeploymentRow, state: str, failure_code: str | None = None
@@ -680,7 +734,7 @@ class ServingController:
         assert supervision is not None
         started = self._clock()
         served = str(compiled.expected_namespace["served_model_name"][0])
-        while not supervision.stop.is_set():
+        while not self._stop.is_set():
             if supervision.process.poll() is not None:
                 return self._terminate_and_close("engine_exited")
             result = self._probe.probe(supervision.row.endpoint, served, api_key)
@@ -698,7 +752,7 @@ class ServingController:
                 self._clock() - started > self._settings.startup_timeout_s
             ):
                 return self._terminate_and_close("startup_timeout")
-            supervision.stop.wait(self._settings.probe_interval_s)
+            self._stop.wait(self._settings.probe_interval_s)
         return self._terminate_and_close(None)
 
     def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
@@ -740,6 +794,8 @@ class ServingController:
             row = self._move(row, "failed", failure_code)
         released = self._provider.terminate_now(lease_id)
         if not isinstance(released, TerminationResult):
+            if row.failure_code is None:
+                row = self._move(row, "failed", "lease_release_failed")
             return ServingOutcome("FAILED", "lease_release_failed", row)
         row = self._move(row, "terminated")
         _, run_file = self._run_paths(row.id)
@@ -747,6 +803,11 @@ class ServingController:
         return ServingOutcome("FAILED" if row.failure_code else "TERMINATED", row.failure_code, row)
 
     # -- the controller's own health endpoint ----------------------------------------------------
+
+    def serving_id(self) -> str | None:
+        """The deployment this controller supervises (None before the launch)."""
+        supervision = self._supervision
+        return None if supervision is None else supervision.row.id
 
     def health(self) -> tuple[bool, bool]:
         """(live, ready) as the controller knows them right now."""
@@ -772,7 +833,12 @@ class ServingController:
                 else:
                     self.send_error(404)
                     return
-                body = json.dumps({"status": "ok" if ok else "unavailable"}).encode()
+                body = json.dumps(
+                    {
+                        "status": "ok" if ok else "unavailable",
+                        "deployment_id": controller.serving_id(),
+                    }
+                ).encode()
                 self.send_response(200 if ok else 503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -802,15 +868,16 @@ class ServingController:
             return ServingOutcome("REFUSED", exc.code)
         if _RECORDED_FINAL.get(row.state, False):
             return ServingStatus(row, row.state, "recorded")
-        ready, _ = _http("GET", f"http://{row.health_endpoint}/health/ready")
-        live, _ = _http("GET", f"http://{row.health_endpoint}/health/live")
+        live = _own_health(row, "live")
+        ready = _own_health(row, "ready")
+        if live == _FOREIGN or ready == _FOREIGN:
+            return ServingStatus(row, "unknown", "health_endpoint_foreign")
         if live == 0:
             return ServingStatus(row, "unknown", "controller_unreachable")
         if ready == 200:
             return ServingStatus(row, "ready", "controller_ready")
-        return ServingStatus(
-            row, row.state if live == 200 else "unknown", f"controller_live_{live}"
-        )
+        # this deployment's controller answers but its readiness does not: never ready
+        return ServingStatus(row, _NOT_READY.get(row.state, "unknown"), f"controller_live_{live}")
 
     def observe_health(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID
@@ -822,9 +889,7 @@ class ServingController:
             row = self._store.get(project_id, deployment_id)
         except ServingDeploymentError as exc:
             return ServingOutcome("REFUSED", exc.code)
-        live, _ = _http("GET", f"http://{row.health_endpoint}/health/live")
-        ready, _ = _http("GET", f"http://{row.health_endpoint}/health/ready")
-        return ServingHealth(row.id, live, ready)
+        return ServingHealth(row.id, _own_health(row, "live"), _own_health(row, "ready"))
 
     def stop(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID, *, wait_s: float = 60.0

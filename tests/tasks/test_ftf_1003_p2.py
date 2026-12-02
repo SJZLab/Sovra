@@ -134,6 +134,8 @@ def pg_name(message: str) -> str | None:
         return "uq_serving_deployments_live_key"
     if "serving_deployments.endpoint" in message:
         return "uq_serving_deployments_live_endpoint"
+    if "serving_deployments.health_endpoint" in message:
+        return "uq_serving_deployments_live_health_endpoint"
     return None
 
 
@@ -242,6 +244,12 @@ def sqlite_world() -> Iterator[tuple[sessionmaker[Session], Audit, Gate]]:
         conn.execute(
             text(
                 "CREATE UNIQUE INDEX uq_endpoint ON serving_deployments (endpoint) "
+                "WHERE state <> 'terminated'"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_health ON serving_deployments (health_endpoint) "
                 "WHERE state <> 'terminated'"
             )
         )
@@ -474,14 +482,33 @@ def store_suite() -> None:
         check(
             "live key in use",
             code_of(
-                lambda: store.create_deployment(s, ctx, ACTOR, **fields(endpoint="127.0.0.1:9100"))
+                lambda: store.create_deployment(
+                    s,
+                    ctx,
+                    ACTOR,
+                    **fields(endpoint="127.0.0.1:9100", health_endpoint="127.0.0.1:9101"),
+                )
             )
             == "deployment_key_in_use",
         )
         check(
             "live endpoint in use",
             code_of(
-                lambda: store.create_deployment(s, ctx, ACTOR, **fields(deployment_key="other"))
+                lambda: store.create_deployment(
+                    s,
+                    ctx,
+                    ACTOR,
+                    **fields(deployment_key="other", health_endpoint="127.0.0.1:9102"),
+                )
+            )
+            == "endpoint_in_use",
+        )
+        check(
+            "live health endpoint in use",
+            code_of(
+                lambda: store.create_deployment(
+                    s, ctx, ACTOR, **fields(deployment_key="other2", endpoint="127.0.0.1:9200")
+                )
             )
             == "endpoint_in_use",
         )
@@ -844,8 +871,10 @@ class Case:
             serving=serving if serving is not None else SERVING,
         )
 
-    def start_async(self) -> threading.Thread:
-        thread = threading.Thread(target=lambda: setattr(self, "result", self.start()), daemon=True)
+    def start_async(self, key: str = "support-prod") -> threading.Thread:
+        thread = threading.Thread(
+            target=lambda: setattr(self, "result", self.start(key)), daemon=True
+        )
         thread.start()
         return thread
 
@@ -890,6 +919,7 @@ def controller_suite() -> None:
             failure_modes(fx, gate, factory)
             refusals_before_launch(fx, gate, factory)
             stop_paths(fx, gate, factory)
+            review_fixes(fx, gate, factory)
     finally:
         fx.close()
 
@@ -1524,6 +1554,211 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
     stuck.wait()
 
 
+class FakeHealth:
+    """A controller-shaped HTTP answerer on a port (isolated fault test for status/health)."""
+
+    def __init__(self, port: int, answers: dict[str, tuple[int, object]]) -> None:
+        import http.server
+
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                status, body = outer.answers.get(self.path, (404, {}))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self.answers = answers
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
+    # (1) a replayed lease belongs to a live deployment of this key: refused, never released
+    replaying = t803.FakeLeaseStore()
+    replaying.acquire_result = (t803.lease_row(), True)
+    case = Case(fx, gate, factory, lease_store=replaying)
+    result = case.start("replayed")
+    check(
+        f"replayed lease: REFUSED deployment_key_in_use (got {result.status} {result.code})",
+        result.status == "REFUSED" and result.code == "deployment_key_in_use",
+    )
+    check(
+        "replayed lease: never released, no record, no process",
+        [c[0] for c in replaying.calls] == ["acquire"]
+        and case.events == []
+        and not any(case.run_dir.iterdir()),
+    )
+    # (2a) the health port is taken: nothing is leased, recorded or launched
+    case = Case(fx, gate, factory)
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", case.health_port))
+    blocker.listen(1)
+    try:
+        result = case.start("health-port-taken")
+    finally:
+        blocker.close()
+    check(
+        f"health port taken: REFUSED health_port_unavailable (got {result.status} {result.code})",
+        result.status == "REFUSED" and result.code == "health_port_unavailable",
+    )
+    check(
+        "health port taken: no lease, no record, no process",
+        case.leases.calls == [] and case.events == [] and not any(case.run_dir.iterdir()),
+    )
+    # (2b) status / health answer only from THIS deployment's controller
+    case = Case(fx, gate, factory)
+    row = case.store.create(
+        **fields(
+            weights_digest=gate.version.weights_digest,
+            endpoint="127.0.0.1:41",
+            health_endpoint=f"127.0.0.1:{case.health_port}",
+            deployment_key="probe-fix",
+            provider_ref=t803.LEASE_A,
+        )
+    )
+    rid = uuid.UUID(row.id)
+    own = {"deployment_id": row.id}
+    fake = FakeHealth(
+        case.health_port,
+        {
+            "/health/live": (200, {"deployment_id": str(uuid.uuid4())}),
+            "/health/ready": (200, {"deployment_id": str(uuid.uuid4())}),
+        },
+    )
+    try:
+        status = case.controller.status(PROJECT, rid)
+        check(
+            "foreign controller: unknown, health_endpoint_foreign",
+            status.observed_state == "unknown" and status.observation == "health_endpoint_foreign",
+        )
+        health = case.controller.observe_health(PROJECT, rid)
+        check(
+            "foreign controller: health is neither live nor ready",
+            health.to_dict()["live"] is False
+            and health.to_dict()["ready"] is False
+            and health.live_status == -1
+            and health.ready_status == -1,
+        )
+        fake.answers = {"/health/live": (200, own), "/health/ready": (200, {"deployment_id": None})}
+        check(
+            "ready answered by a controller without this id: foreign",
+            case.controller.status(PROJECT, rid).observation == "health_endpoint_foreign",
+        )
+        fake.answers = {"/health/live": (200, own), "/health/ready": (200, ["x"])}
+        check(
+            "ready body not an object: foreign",
+            case.controller.status(PROJECT, rid).observation == "health_endpoint_foreign",
+        )
+        fake.answers = {"/health/live": (200, own), "/health/ready": (503, own)}
+        status = case.controller.status(PROJECT, rid)
+        check(
+            f"own controller live, not ready, record starting -> starting ({status.observed_state})",
+            status.observed_state == "starting" and status.observation == "controller_live_200",
+        )
+        moved = case.store.transition(PROJECT, rid, observed="starting", state="ready")
+        status = case.controller.status(PROJECT, rid)
+        check(
+            "own controller live, not ready, record ready -> unknown (never the recorded ready)",
+            status.observed_state == "unknown" and status.deployment.state == "ready",
+        )
+        fake.answers = {"/health/live": (503, own), "/health/ready": (503, own)}
+        status = case.controller.status(PROJECT, rid)
+        check(
+            "own controller not live -> unknown",
+            status.observed_state == "unknown" and status.observation == "controller_live_503",
+        )
+        fake.answers = {"/health/live": (200, own), "/health/ready": (200, own)}
+        status = case.controller.status(PROJECT, rid)
+        check(
+            "own controller ready -> ready",
+            status.observed_state == "ready" and status.observation == "controller_ready",
+        )
+        health = case.controller.observe_health(PROJECT, rid)
+        check("own controller health", health.live_status == 200 and health.ready_status == 200)
+        del moved
+    finally:
+        fake.close()
+    # (3) a stop before the lease starts nothing; a stop between record and launch closes cleanly
+    case = Case(fx, gate, factory)
+    case.controller.request_stop()
+    result = case.start()
+    check(
+        "stop before the lease: REFUSED stop_requested, nothing leased",
+        result.status == "REFUSED" and result.code == "stop_requested" and case.leases.calls == [],
+    )
+    case = Case(fx, gate, factory)
+    original_create = case.store.create
+
+    def create_then_stop(**kw: Any) -> Any:
+        created = original_create(**kw)
+        case.controller.request_stop()
+        return created
+
+    case.store.create = create_then_stop
+    result = case.start("stop-before-launch")
+    check(
+        f"stop before the launch: TERMINATED, lease released, no process ({result.status} {result.code} {case.events})",
+        result.status == "TERMINATED"
+        and result.deployment.state == "terminated"
+        and result.deployment.failure_code is None
+        and [c[0] for c in case.leases.calls] == ["acquire", "release"]
+        and [e["event"] for e in case.events] == ["terminated"]
+        and not (case.run_dir / result.deployment.id / "stand-in-record.json").exists(),
+    )
+    # (4) a failed lease release after a clean stop is recorded as failed, never left ready
+    case = Case(fx, gate, factory)
+    case.leases.release_result = lp.LeaseStoreRefused("lease_not_found")
+    thread = case.start_async("release-fails-after-stop")
+    check(
+        f"release failure after stop: ready first ({case.events[:2]} {case.result})",
+        case.wait_event("ready"),
+    )
+    case.controller.request_stop()
+    thread.join(20)
+    check(
+        "release failure after stop: FAILED lease_release_failed, record failed",
+        case.result.status == "FAILED"
+        and case.result.code == "lease_release_failed"
+        and case.result.deployment.state == "failed"
+        and case.result.deployment.failure_code == "lease_release_failed",
+    )
+    # (5) readiness is fresh: only within two probe intervals of the last full probe
+    case = Case(fx, gate, factory)
+    now = [100.0]
+    case.controller._clock = lambda: now[0]
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        case.controller._supervision = vc._Supervision(
+            row, alive, 0, t803.LEASE_A, last_ready_at=99.9, ready=True, ever_ready=True
+        )
+        check("fresh within two intervals", case.controller.health() == (True, True))
+        case.controller._supervision.last_ready_at = 99.89
+        check("stale beyond two intervals", case.controller.health() == (True, False))
+        case.controller._supervision.last_ready_at = 100.0
+        case.controller._supervision.ready = False
+        check("not ready when the latest probe failed", case.controller.health() == (True, False))
+        case.controller._supervision.last_ready_at = None
+        case.controller._supervision.ready = True
+        check("never probed is not ready", case.controller.health() == (True, False))
+        check("serving id", case.controller.serving_id() == row.id)
+    finally:
+        alive.kill()
+        alive.wait()
+    check("dead engine is not live", case.controller.health() == (False, False))
+    check("no supervision, no id", Case(fx, gate, factory).controller.serving_id() is None)
+
+
 # -- probe, settings, helpers ------------------------------------------------------------------
 
 
@@ -1749,6 +1984,19 @@ def settings_suite() -> None:
         except ValueError:
             pass
     check("v6 health server class", vc._V6Server.address_family == socket.AF_INET6)
+    for name in ("SOVRA_SERVING_PORT", "SOVRA_SERVING_HEALTH_PORT"):
+        for value, ok in (
+            ("0", False),
+            ("65536", False),
+            ("1", True),
+            ("65535", True),
+            ("-1", False),
+        ):
+            try:
+                vc.ServingSettings.from_environment({**base, name: value})
+                check(f"{name}={value} accepted", ok)
+            except ValueError:
+                check(f"{name}={value} refused", not ok)
 
 
 # -- the CLI ------------------------------------------------------------------------------------
@@ -1991,6 +2239,7 @@ EXPECTED_UP: tuple[str, ...] = (
     "CREATE INDEX ix_serving_deployments_organization_id ON serving_deployments (organization_id);",
     "CREATE UNIQUE INDEX uq_serving_deployments_live_key ON serving_deployments (organization_id, project_id, deployment_key) WHERE state <> 'terminated';",
     "CREATE UNIQUE INDEX uq_serving_deployments_live_endpoint ON serving_deployments (endpoint) WHERE state <> 'terminated';",
+    "CREATE UNIQUE INDEX uq_serving_deployments_live_health_endpoint ON serving_deployments (health_endpoint) WHERE state <> 'terminated';",
     "CREATE FUNCTION serving_deployments_lifecycle() RETURNS trigger AS $$ BEGIN IF NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id OR NEW.project_id <> OLD.project_id OR NEW.model_version_id <> OLD.model_version_id OR NEW.deployment_key <> OLD.deployment_key OR NEW.serving_provider <> OLD.serving_provider OR NEW.serving_config_sha256 <> OLD.serving_config_sha256 OR NEW.weights_digest <> OLD.weights_digest OR NEW.vllm_version <> OLD.vllm_version OR NEW.endpoint <> OLD.endpoint OR NEW.health_endpoint <> OLD.health_endpoint OR NEW.provider_ref <> OLD.provider_ref OR NEW.created_by <> OLD.created_by OR NEW.created_at <> OLD.created_at OR NOT ((OLD.state = NEW.state AND OLD.state IN ('ready', 'unknown', 'starting')) OR (OLD.state = 'starting' AND NEW.state IN ('ready', 'failed', 'unknown', 'terminated')) OR (OLD.state = 'ready' AND NEW.state IN ('failed', 'unknown', 'terminated')) OR (OLD.state = 'unknown' AND NEW.state IN ('ready', 'failed', 'terminated')) OR (OLD.state = 'failed' AND NEW.state = 'terminated')) OR (OLD.failure_code IS NOT NULL AND NEW.failure_code IS DISTINCT FROM OLD.failure_code) THEN RAISE EXCEPTION 'serving_deployment_transition_refused' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
     "CREATE TRIGGER serving_deployments_lifecycle BEFORE UPDATE ON serving_deployments FOR EACH ROW EXECUTE FUNCTION serving_deployments_lifecycle();",
     'GRANT SELECT, INSERT ON serving_deployments TO "sovra_app";',
@@ -2006,6 +2255,7 @@ EXPECTED_DOWN: tuple[str, ...] = (
     'REVOKE ALL ON serving_deployments FROM "sovra_app";',
     "DROP TRIGGER IF EXISTS serving_deployments_lifecycle ON serving_deployments;",
     "DROP FUNCTION IF EXISTS serving_deployments_lifecycle();",
+    "DROP INDEX uq_serving_deployments_live_health_endpoint;",
     "DROP INDEX uq_serving_deployments_live_endpoint;",
     "DROP INDEX uq_serving_deployments_live_key;",
     "DROP INDEX ix_serving_deployments_organization_id;",

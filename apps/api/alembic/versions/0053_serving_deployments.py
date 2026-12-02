@@ -14,7 +14,8 @@ and its lifecycle state as observed from the real engine process and its real he
   an identity column; `sovra_app` has SELECT, INSERT and a column-level UPDATE on `state`,
   `failure_code`, `updated_at` and `terminated_at` only, and no DELETE.
 - Exclusive: one live (non-terminated) deployment per (organization, project, deployment key), and
-  one live deployment per internal endpoint whichever organization asks (a unique index is
+  one live deployment per internal endpoint and per controller health endpoint whichever
+  organization asks (a unique index is
   enforced across tenants even though row-level security hides the other tenant's row).
 - Content-free: ids, digests, a printable key and endpoint, a typed failure code, timestamps.
 - ENABLE + FORCE row-level security with the `tenant_isolation` policy every prior migration uses
@@ -139,6 +140,13 @@ def upgrade() -> None:
         unique=True,
         postgresql_where=sa.text("state <> 'terminated'"),
     )
+    op.create_index(
+        "uq_serving_deployments_live_health_endpoint",
+        TABLE,
+        ["health_endpoint"],
+        unique=True,
+        postgresql_where=sa.text("state <> 'terminated'"),
+    )
     op.execute(
         "CREATE FUNCTION serving_deployments_lifecycle() RETURNS trigger AS $$ BEGIN "
         "IF NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id "
@@ -182,6 +190,7 @@ def downgrade() -> None:
     op.execute(f'REVOKE ALL ON {TABLE} FROM "{APP_ROLE_NAME}"')
     op.execute(f"DROP TRIGGER IF EXISTS serving_deployments_lifecycle ON {TABLE}")
     op.execute("DROP FUNCTION IF EXISTS serving_deployments_lifecycle()")
+    op.drop_index("uq_serving_deployments_live_health_endpoint", table_name=TABLE)
     op.drop_index("uq_serving_deployments_live_endpoint", table_name=TABLE)
     op.drop_index("uq_serving_deployments_live_key", table_name=TABLE)
     op.drop_index(f"ix_{TABLE}_organization_id", table_name=TABLE)

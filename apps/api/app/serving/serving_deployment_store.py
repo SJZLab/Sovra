@@ -90,6 +90,7 @@ _PRINTABLE: Final = re.compile(r"[\x21-\x7e]{1,128}")
 _INDEX_CODES: Final[Mapping[str, str]] = {
     "uq_serving_deployments_live_key": "deployment_key_in_use",
     "uq_serving_deployments_live_endpoint": "endpoint_in_use",
+    "uq_serving_deployments_live_health_endpoint": "endpoint_in_use",
 }
 # per target state: (a failure code is required, a failure code is allowed, it closes the record)
 _TARGETS: Final[Mapping[str, tuple[bool, bool, bool]]] = {

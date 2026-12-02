@@ -577,8 +577,8 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
     config.write_text(json.dumps(SERVING))
     org1, p1_ = str(ids["org1"]), str(ids["p1"])
 
-    def start(key: str, engine: list[str] | None) -> subprocess.Popen[str]:
-        penv = dict(env)
+    def start(key: str, engine: list[str] | None, **ports: str) -> subprocess.Popen[str]:
+        penv = {**env, **ports}
         if engine is not None:
             penv["FTF1003_ENGINE_COMMAND"] = json.dumps(engine)
         return subprocess.Popen(
@@ -639,6 +639,46 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
         check(
             f"lifecycle: health live and ready ({out})",
             rc == 0 and out[-1]["live"] is True and out[-1]["ready"] is True,
+        )
+        # review probe A: a second start with the same key while it is live is refused and the
+        # live deployment's lease stays active
+        again = start(
+            "integration-standin",
+            [sys.executable, str(STAND_IN), "serve"],
+            SOVRA_SERVING_PORT=str(free_port()),
+            SOVRA_SERVING_HEALTH_PORT=str(free_port()),
+        )
+        output, _ = again.communicate(timeout=120)
+        last = json.loads(output.splitlines()[-1])
+        with owner.connect() as conn:
+            lease_now = conn.execute(
+                text("SELECT state FROM compute_device_leases WHERE id = :i"), {"i": row[3]}
+            ).scalar()
+        check(
+            f"review A: same key while live -> REFUSED deployment_key_in_use, lease still active ({last} {lease_now})",
+            again.returncode == 3
+            and last.get("code") == "deployment_key_in_use"
+            and lease_now == "active",
+        )
+        # review probe B: another key on this deployment's health port starts nothing and status
+        # never borrows another controller's readiness
+        clash = start(
+            "integration-clash",
+            [sys.executable, str(STAND_IN), "serve"],
+            SOVRA_SERVING_PORT=str(free_port()),
+            SOVRA_SERVING_HEALTH_PORT=str(health_port),
+        )
+        output, _ = clash.communicate(timeout=120)
+        last = json.loads(output.splitlines()[-1])
+        with owner.connect() as conn:
+            clash_rows = conn.execute(
+                text(f"SELECT count(*) FROM {TABLE} WHERE deployment_key = 'integration-clash'")
+            ).scalar()
+        check(
+            f"review B: health port in use -> REFUSED health_port_unavailable, no record ({last} {clash_rows})",
+            clash.returncode == 3
+            and last.get("code") == "health_port_unavailable"
+            and clash_rows == 0,
         )
         for command in ("status", "health", "stop"):
             rc, out = run_cli(
