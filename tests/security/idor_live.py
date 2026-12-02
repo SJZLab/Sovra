@@ -635,7 +635,9 @@ def seed_ingestion_source_connection(
                 credential=None,
                 connection_config=None,
                 secret_manager_config=None,
-                actor=crud.ActorInfo(*SEED_ACTOR, request_id=marker(tag, "ingestsourcereq")),
+                actor=crud.ActorInfo(
+                    SEED_ACTOR[0], SEED_ACTOR[1], request_id=marker(tag, "ingestsourcereq")
+                ),
             )
             return row.id
         finally:
@@ -663,7 +665,7 @@ def seed_ingestion(
 
     context = TenantContext(uuid.UUID(str(tenant["organization_id"])))
     project_id, connection_id = uuid.UUID(str(project_id)), uuid.UUID(str(connection_id))
-    actor = UploadActor(*SEED_ACTOR, request_id=marker(tag, "ingestreqid"))
+    actor = UploadActor(SEED_ACTOR[0], SEED_ACTOR[1], request_id=marker(tag, "ingestreqid"))
     now = datetime.now(UTC)
     with Session(bind=conn) as session:  # joins the seeding transaction, never commits it
         set_tenant_context(session, context.organization_id)
