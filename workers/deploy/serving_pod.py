@@ -54,6 +54,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     EngineProbe,
     engine_environment,
     process_start_time,
+    readiness_window_s,
     stop_process_group,
 )
 
@@ -265,13 +266,14 @@ def run_pod(
     def health(which: str) -> tuple[int, bytes]:
         fresh = (
             state.last_ready_at is not None
-            and clock() - state.last_ready_at <= 2 * probe_interval_s
+            and clock() - state.last_ready_at <= readiness_window_s(probe_interval_s)
         )
         live = state.live and state.engine_running()
         ok = live if which == "live" else live and state.ready and fresh
         # Unauthenticated (the kubelet's probe): a status only -- no model name, path, digest,
         # identity or key -- and never an engine request: it reads the last answer of the
-        # bounded-cadence authenticated probe (`_supervise`), stale after two intervals.
+        # bounded-cadence authenticated probe (`_supervise`), stale after one whole probe round
+        # (`readiness_window_s`: the interval plus the probe's own bound).
         return (200 if ok else 503), json.dumps({"status": "ok" if ok else "unavailable"}).encode()
 
     limits = compiled.front_limits

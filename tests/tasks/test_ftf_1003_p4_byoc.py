@@ -985,18 +985,18 @@ def cli_suite(factory: Any) -> None:
         w = World(factory, k=k)
         w.ready_on_first_poll()
         live = w.start(key="cli-live").deployment
-        for command, expected_status in (("status", "ready"), ("stop", "TERMINATED")):
+        for action, expected_status in (("status", "ready"), ("stop", "TERMINATED")):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main(
-                    ["serving", command, *scope, "--deployment-id", live.id],
+                    ["serving", action, *scope, "--deployment-id", live.id],
                     env,
                     store=p2.MemoryStore(factory),
                 )
             answer = json.loads(out.getvalue().splitlines()[-1])
             observed = answer.get("observed_state") or answer.get("status")
             check(
-                f"cli byoc {command} on a live deployment -> {expected_status} ({rc} {observed})",
+                f"cli byoc {action} on a live deployment -> {expected_status} ({rc} {observed})",
                 rc == cli.EXIT_OK and observed == expected_status,
             )
         check("cli byoc stop: the Job and its objects are gone", not k.jobs and not k.objects)
