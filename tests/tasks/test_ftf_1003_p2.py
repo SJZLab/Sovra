@@ -2472,7 +2472,47 @@ def scripted_stop(
     return verdict, calls
 
 
+def scripted_group_emptied(members: list[bool], clock: list[float]) -> tuple[bool, list[str]]:
+    """`_group_emptied` with the scans, clock and sleep scripted: the exact sequence pins the
+    deadline (no scan after it) and the final verdict."""
+    from unittest import mock
+
+    calls: list[str] = []
+    members_it, clock_it = iter(members), iter(clock)
+    settings = vc.ServingSettings(
+        "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+    )
+    controller = vc.ServingController(
+        organization_id=ORG,
+        settings=settings,
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: next(clock_it),
+        sleep=lambda seconds: calls.append("sleep"),
+    )
+
+    def scan(pgid: int, start: int | None) -> list[int]:
+        calls.append("scan")
+        return [pgid] if next(members_it) else []
+
+    with mock.patch.object(vc, "group_members", scan):
+        verdict = controller._group_emptied(4242, wait=10.0)
+    return verdict, calls
+
+
 def edge_suite() -> None:
+    # _group_emptied: deadline at 0 + 10; the clock reads 0 (start), 5, then exactly 10
+    verdict, calls = scripted_group_emptied([True, True], [0.0, 5.0, 10.0])
+    check(
+        f"group emptied: still a member at the deadline -> False, no scan or sleep past it ({verdict} {calls})",
+        verdict is False and calls == ["scan", "sleep", "scan"],
+    )
+    verdict, calls = scripted_group_emptied([True, False], [0.0, 5.0, 9.0])
+    check(
+        f"group emptied: empty before the deadline -> True at once ({verdict} {calls})",
+        verdict is True and calls == ["scan", "sleep", "scan"],
+    )
     # /proc/<pid>/stat parsing: the start time is field 22; comm may hold spaces and ')'
     after = ["S"] + [str(i) for i in range(1, 19)] + ["987"]
     check(

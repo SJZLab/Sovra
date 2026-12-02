@@ -893,12 +893,13 @@ class ServingController:
         return self._close(supervision.row, supervision.lease_id, failure_code)
 
     def _group_emptied(self, pgid: int, wait: float = 10.0) -> bool:
+        """True once the group has no running member, checked until `wait` has passed."""
         deadline = self._clock() + wait
-        while group_members(pgid, None):
-            if self._clock() >= deadline:
-                return False
+        while self._clock() < deadline:
+            if not group_members(pgid, None):
+                return True
             self._sleep(0.2)
-        return True
+        return not group_members(pgid, None)
 
     def _stop_engine(self, pid: int, start_time: int) -> bool:
         """TERM the engine's process group, then KILL it after the grace; True only once the GROUP
