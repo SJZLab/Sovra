@@ -751,10 +751,19 @@ def binding_suite() -> None:
 # -- the controller ----------------------------------------------------------------------------
 
 
+_ISSUED_PORTS: set[int] = set()
+
+
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """A free port never handed out before in this run: records left live by earlier cases keep
+    their endpoints, so a port the kernel reissues would collide (`endpoint_in_use`)."""
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in _ISSUED_PORTS:
+            _ISSUED_PORTS.add(port)
+            return port
 
 
 class MemoryStore:
