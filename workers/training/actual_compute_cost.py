@@ -1,6 +1,7 @@
 """Actual compute cost (FTF-0807; FINE_TUNING_FACTORY_RELEASE_1.md Sections 18, 19, 20, 70.2, 70.3).
 
-`reconcile_actual_cost` is the pure, deterministic body of the body behind a Section 18 `get_cost` (the provider methods and the 08 contract entry are the next slice): it
+`reconcile_actual_cost` is the pure, deterministic body behind a Section 18 `get_cost` (the provider methods and the 08
+contract entry are the next slice): it
 reconciles the THREE things a job's real cost is made of, and never one of them alone:
 
 - the instance lifetime (the lease's own acquisition and release, FTF-0803 / FTF-0804) priced with
@@ -369,10 +370,11 @@ def reconcile_actual_cost(request: CostRequest) -> ActualCost | BlockedCost:
     final = invoice is not None and invoice.final and ended
     partial = invoice is not None and not final
     below = final and invoice is not None and started and invoice.amount < accrued
-    if invoice is not None and final and not below:
-        base = invoice.amount
-    elif invoice is not None and (partial or below):
-        base = max(accrued, invoice.amount)
+    invoiced = Decimal(0) if invoice is None else invoice.amount
+    if final and not below:
+        base = invoiced
+    elif partial or below:
+        base = max(accrued, invoiced)
     elif started:
         base = accrued
     else:
