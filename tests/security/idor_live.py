@@ -19,6 +19,7 @@ otherwise exits 1 with BLOCKED_EXTERNAL (never skipped).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -33,7 +34,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -51,6 +52,7 @@ from idor_suite import (  # noqa: E402
     assert_digest_covers,
     evaluate_cell,
     evaluate_positive_control,
+    evaluate_refused_role,
 )
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import Engine  # noqa: E402
@@ -59,12 +61,6 @@ from sqlalchemy.orm import Session  # noqa: E402
 ISSUER = "https://idor-suite.invalid/"
 SIGNING_KEY = "idor-suite-only-signing-key-not-a-real-secret"
 TENANTS = ("alpha", "bravo")
-ROLES = ("organization_admin",)
-#: Observed 2026-11-21 on this harness: a `workspace_admin` membership scoped to
-#: the first workspace gets 403 on every project route, including its own project,
-#: so no workspace-scoped role can serve as the `foreign_project` positive control
-#: yet. `foreign_project` is therefore not driven for an organization admin (it
-#: legitimately reaches every project of its organization).
 
 
 def required_env(name: str) -> str:
@@ -103,6 +99,10 @@ def migrate(migration_url: str) -> None:
         raise IdorSuiteError(f"alembic upgrade head failed: {done.stderr[-800:]}")
 
 
+#: The app object `serve_real_app` is serving (its guards are introspected for the role sets).
+SERVED_APP: list[Any] = []
+
+
 def free_port() -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
@@ -112,7 +112,7 @@ def free_port() -> int:
 
 
 @contextlib.contextmanager
-def serve_real_app(app_url: str) -> Iterator[str]:
+def serve_real_app(app_url: str, extra_env: dict[str, str] | None = None) -> Iterator[str]:
     """The REAL `create_app()`, configured through the environment the way
     production configures it, on a real socket."""
     port = free_port()
@@ -137,16 +137,17 @@ def serve_real_app(app_url: str) -> Iterator[str]:
         "SOVRA_OIDC_CLIENT_SECRET_VALUE": "idor-suite-client-secret",
         "SOVRA_SESSION_SIGNING_KEY_VALUE": SIGNING_KEY,
         "SOVRA_SESSION_TTL_SECONDS": "3600",
+        **(extra_env or {}),
     }
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
     try:
         import app.main as main_module
 
+        app = main_module.create_app()
+        SERVED_APP[:] = [app]
         server = uvicorn.Server(
-            uvicorn.Config(
-                main_module.create_app(), host="127.0.0.1", port=port, log_level="warning"
-            )
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
         )
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
@@ -187,9 +188,10 @@ def send(
     subject: str | None = None,
     body: bytes | None = None,
     content_type: str = "application/json",
+    headers: dict[str, str] | None = None,
 ) -> Observed:
     """One raw request; status, every header and the exact body bytes."""
-    headers: dict[str, str] = {}
+    headers = dict(headers or {})
     if subject is not None:
         token, csrf = session_cookie(subject)
         headers["Cookie"] = f"sovra_session={token}"
@@ -235,16 +237,20 @@ def db_digest(owner: Engine, tables: list[str]) -> dict[str, str]:
     return digest
 
 
-def snapshot(owner: Engine, tables: list[str]) -> StateSnapshot:
-    return StateSnapshot(db=db_digest(owner, tables), storage="", outbound={})
+def snapshot(owner: Engine, tables: list[str], storage: Any = None) -> StateSnapshot:
+    """`storage()` (when the run has object storage) digests the bucket: every object version,
+    every in-progress multipart upload and its parts."""
+    return StateSnapshot(
+        db=db_digest(owner, tables), storage="" if storage is None else storage(), outbound={}
+    )
 
 
 # -- Tenants ----------------------------------------------------------------
 
 
 def seed_tenants(owner: Engine) -> dict[str, dict[str, Any]]:
-    """Two organisations, each with a workspace, a project and one
-    organization_admin member, created through the production
+    """Two organisations, each with two workspaces and a project in each, and one
+    organization-level member per role, created through the production
     `grant_membership` write path."""
     from app.auth.membership_store import grant_membership
     from app.auth.organization_workspace_schema import Organization, Workspace
@@ -286,25 +292,28 @@ def seed_tenants(owner: Engine) -> dict[str, dict[str, Any]]:
             )
             session.add(project2)
             session.flush()
-            subject = f"user-{name}"
-            grant_membership(
-                session,
-                organization_id=org.id,
-                issuer=ISSUER,
-                subject=subject,
-                role="organization_admin",
-            )
-            ws_subject = f"user-{name}-ws"
-            grant_membership(
-                session,
-                organization_id=org.id,
-                issuer=ISSUER,
-                subject=ws_subject,
-                role="workspace_admin",
-                workspace_id=ws.id,
-            )
+            subjects: dict[str, str] = {}
+            for role in (
+                "organization_admin",
+                "workspace_admin",
+                "ml_engineer",
+                "evaluator",
+                "approver",
+                "viewer",
+            ):
+                subjects[role] = (
+                    f"user-{name}" if role == "organization_admin" else f"user-{name}-{role}"
+                )
+                grant_membership(
+                    session,
+                    organization_id=org.id,
+                    issuer=ISSUER,
+                    subject=subjects[role],
+                    role=role,
+                )
+            subject = subjects["organization_admin"]
             out[name] = {
-                "subjects": {"organization_admin": subject, "workspace_admin": ws_subject},
+                "subjects": subjects,
                 "organization_id": org.id,
                 "workspace_id": ws.id,
                 "project_id": project.id,
@@ -352,18 +361,39 @@ PROJECT_KINDS = (
     "model_import_job",
     "training_experiment",
     "evaluation_run",
+    "review_queue",
+    "review_export",
 )
 
 
+#: Every marker a seeder planted, by seed tag. The leak scan of a cell is GENERATED from this
+#: (never a hand-kept word list): a new seeder's free text is scanned the moment it is written.
+ISSUED_MARKERS: dict[str, set[str]] = {}
+
+
 def marker(tenant: str, what: str) -> str:
-    return f"MARK-{tenant}-{what}-{uuid.uuid5(uuid.NAMESPACE_URL, tenant + what).hex[:10]}"
+    value = f"MARK-{tenant}-{what}-{uuid.uuid5(uuid.NAMESPACE_URL, tenant + what).hex[:10]}"
+    ISSUED_MARKERS.setdefault(tenant, set()).add(value)
+    return value
 
 
 def marker_sha256(tenant: str, what: str) -> str:
     """A well-formed, deterministic sha256 hex digest per (tenant, what), for
     columns whose CHECK demands `^[0-9a-f]{64}$`; the digest itself is the
     leak marker (`marker_sha256` is scanned for in foreign responses)."""
-    return hashlib.sha256(marker(tenant, what).encode()).hexdigest()
+    value = hashlib.sha256(marker(tenant, what).encode()).hexdigest()
+    ISSUED_MARKERS.setdefault(tenant, set()).add(value)
+    return value
+
+
+def issued_markers(id_class: str) -> list[str]:
+    """The markers a response to this class must never carry: org B's (every `bravo*` tag) for
+    `foreign_org`, project P2's of the acting organization (`alpha-p2`) for `foreign_project`."""
+    if id_class == "foreign_project":
+        tags = [t for t in ISSUED_MARKERS if t == "alpha-p2"]
+    else:
+        tags = [t for t in ISSUED_MARKERS if t.startswith("bravo")]
+    return sorted(m for t in tags for m in ISSUED_MARKERS[t])
 
 
 def _insert(
@@ -590,6 +620,7 @@ def seed_project_kind(
                 "created_by": "seed",
             },
         )
+        deps["dataset_quality_report"] = report_id  # the resolve-issue body names it
         issue_hex = marker_sha256(tag, "issue")
         _insert(
             conn,
@@ -976,6 +1007,72 @@ def seed_project_kind(
         )
         _insert(conn, "evaluation_case_results", case_values)
         return run_id
+    if kind == "review_queue":
+        binding = conn.execute(
+            text(
+                "SELECT id FROM component_bindings WHERE organization_id = :o ORDER BY id LIMIT 1"
+            ),
+            {"o": org},
+        ).scalar()
+        scope_id = conn.execute(
+            text(
+                "SELECT id FROM argilla_review_scopes "
+                "WHERE organization_id = :o AND project_id = :p"
+            ),
+            {"o": org, "p": project_id},
+        ).scalar()
+        if scope_id is None:
+            scope_id = _insert(
+                conn,
+                "argilla_review_scopes",
+                {
+                    "organization_id": org,
+                    "project_id": project_id,
+                    "component_binding_id": binding,
+                    "argilla_workspace_id": str(uuid.uuid4()),
+                    "argilla_workspace_name": marker(tag, "rvscope")[:64],
+                },
+            )
+        return _insert(
+            conn,
+            "review_queues",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "dataset_id": deps["dataset"],
+                "dataset_name": marker(tag, "dataset"),
+                "dataset_purpose": "training",
+                "dataset_version": 1,
+                "dataset_sha256": marker_sha256(tag, "dataset"),
+                "scope_id": scope_id,
+                "argilla_dataset_name": "sovra-rq-" + uuid.uuid4().hex[:24],
+                "quality_report_id": uuid.uuid4(),
+                "quality_report_sha256": marker_sha256(tag, "rqreport"),
+                "excluded_positions_sha256": marker_sha256(tag, "rqexcluded"),
+                "queue_snapshot_sha256": marker_sha256(tag, "rqsnapshot"),
+                "record_count": 1,
+                "schema_version": "1",
+                "created_by": marker(tag, "rqby"),
+            },
+        )
+    if kind == "review_export":
+        # A `failed` export: final (0046 trigger), served by GET without any Argilla call.
+        return _insert(
+            conn,
+            "review_exports",
+            {
+                "organization_id": org,
+                "project_id": project_id,
+                "queue_id": deps["review_queue"],
+                "idempotency_key": marker(tag, "rxkey"),
+                "target_purpose": "training",
+                "target_dataset_name": marker(tag, "rxname"),
+                "export_mapping_sha256": marker_sha256(tag, "rxmapping"),
+                "status": "failed",
+                "failure_code": "argilla_unavailable",
+                "created_by": marker(tag, "rxby"),
+            },
+        )
     raise IdorSuiteError(f"no project-level seeder for kind {kind!r}")
 
 
@@ -1001,6 +1098,49 @@ def seed_project_extras(
     )
 
 
+def seed_model_catalog_entry(
+    conn: Any, tenant: dict[str, Any], ids: dict[str, Any], tag: str
+) -> str:
+    """One catalog entry (a public model name under the tenant's own LiteLLM connection, mapped
+    to its own artifact) and its mapping change. The model NAME is the path slot: org B's name
+    under org A's connection is the `foreign_name` probe (run as `foreign_org`)."""
+    org = tenant["organization_id"]
+    name = f"idor-{tag}-model"
+    now = datetime.now(UTC)
+    entry_id = _insert(
+        conn,
+        "model_catalog_entries",
+        {
+            "organization_id": org,
+            "litellm_connection_id": ids["litellm_connection"],
+            "public_model_name": name,
+            "trainable_artifact_id": ids["trainable_artifact"],
+            "catalog_version": 2,
+            "first_seen_at": now,
+            "last_verified_accessible_at": now,
+            "mapped_by": marker(tag, "mappedby"),
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    _insert(
+        conn,
+        "model_catalog_mapping_changes",
+        {
+            "organization_id": org,
+            "model_catalog_entry_id": entry_id,
+            "previous_trainable_artifact_id": None,
+            "new_trainable_artifact_id": ids["trainable_artifact"],
+            "previous_catalog_version": 1,
+            "new_catalog_version": 2,
+            "actor": marker(tag, "mapactor"),
+            "request_id": marker(tag, "mapreq"),
+            "created_at": now,
+        },
+    )
+    return name
+
+
 def seed_kinds(owner: Engine, tenants: dict[str, dict[str, Any]]) -> None:
     """Add, per tenant, one row of every seeded kind: org-level rows, and
     project-level rows in the tenant's project and in its second project
@@ -1016,6 +1156,7 @@ def seed_kinds(owner: Engine, tenants: dict[str, dict[str, Any]]) -> None:
                 second[kind] = seed_project_kind(
                     conn, kind, tenant, tenant["project2_id"], name + "-p2", second
                 )
+            ids["model_name"] = seed_model_catalog_entry(conn, tenant, ids, name)
             tenant["ids"] = ids
             tenant["ids_project2"] = second
             seed_project_extras(conn, tenant, tenant["project_id"], name, ids)
@@ -1024,37 +1165,235 @@ def seed_kinds(owner: Engine, tenants: dict[str, dict[str, Any]]) -> None:
 
 # -- Matrix -----------------------------------------------------------------------
 
-SEEDED_KINDS = frozenset(("organization", "project", *ORG_KINDS, *PROJECT_KINDS))
+SEEDED_KINDS = frozenset(
+    ("organization", "project", "model_name", "model_role_assignment", *ORG_KINDS, *PROJECT_KINDS)
+)
 
+#: The org-level roles a membership can hold (`Role` of rbac_middleware). Each tenant gets one
+#: organization-level member per role; a route is driven with every role its guard admits
+#: (read from the guard's own closure, never hand-trimmed) and with one role it refuses.
+ALL_ROLES = (
+    "organization_admin",
+    "workspace_admin",
+    "ml_engineer",
+    "evaluator",
+    "approver",
+    "viewer",
+)
 
-#: Request body per non-GET route-verb (default `{}`). A write is compared exactly like a read:
-#: the own id must answer differently from a missing one (the route reached its row, even if only
-#: to refuse the body), and a foreign id must answer and change state like a missing one.
-WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {}
+#: Request body per non-GET route-verb (default `{}`), keyed by (METHOD, template). A string
+#: value "$own:<kind>" is replaced by the acting tenant's own id of that kind. A write is compared
+#: exactly like a read: the own id must answer differently from a missing one (the route reached
+#: its row, even if only to refuse the body), and a foreign id must answer and change state like a
+#: missing one.
+_ORG = "/api/v1/organizations/{organization_id}"
+_ZERO_SHA = "0" * 64
+WRITE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", _ORG + "/connections/litellm/{connection_id}/models/{model_name}/training-artifact"): {
+        "trainable_artifact_id": "$own:trainable_artifact"
+    },
+    ("POST", _ORG + "/connections/litellm/{connection_id}/models/{model_id}/probe"): {
+        "probe_type": "chat"
+    },
+    ("POST", _ORG + "/projects/{project_id}/budget-policy/reserve"): {
+        "amount": "1",
+        "scope": "training",
+    },
+    ("POST", _ORG + "/projects/{project_id}/budget-policy/release"): {
+        "amount": "1",
+        "scope": "training",
+    },
+    ("POST", _ORG + "/projects/{project_id}/dataset-sources/{connection_id}/authorize"): {
+        "purpose": "training"
+    },
+    ("POST", _ORG + "/projects/{project_id}/upload-sessions/{upload_session_id}/finalize"): {
+        "dataset_name": "idor-finalize"
+    },
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/resolve-issue"): {
+        "quality_report_id": "$own:dataset_quality_report",
+        "resolutions": [
+            {
+                "issue_id": "$own:dataset_quality_issue",
+                "action": "exclude",
+                "reason": "idor probe",
+                "expected_before_evidence_sha256": _ZERO_SHA,
+            }
+        ],
+        "expected_resolution_version": 0,
+        "idempotency_key": "idor-resolve-1",
+    },
+    ("PATCH", _ORG + "/component-bindings/{binding_id}"): {
+        "expected_row_version": 999,
+        "secret_reference": "openbao://x",
+    },
+    ("PATCH", _ORG + "/projects/{project_id}"): {"expected_row_version": 999, "description": "x"},
+    ("PATCH", _ORG + "/projects/{project_id}/budget-policy"): {
+        "expected_row_version": 999,
+        "total_amount": "50",
+    },
+    ("PATCH", _ORG + "/projects/{project_id}/evaluation-suites/{suite_id}/cases/{case_id}"): {
+        "category": "other"
+    },
+    ("POST", _ORG + "/projects/{project_id}/budget-policy"): {
+        "total_amount": "100",
+        "currency": "USD",
+        "scopes": ["training"],
+    },
+    ("POST", _ORG + "/projects/{project_id}/dataset-sources"): {
+        "source_type": "not_a_source",
+        "display_name": "idor",
+        "allowed_purposes": ["training"],
+        "security_classification": "internal",
+    },
+    ("POST", _ORG + "/projects/{project_id}/dataset-splits/{manifest_id}/approve"): {
+        "expected_proposal_sha256": _ZERO_SHA,
+        "leakage_reviews": [],
+    },
+    ("POST", _ORG + "/projects/{project_id}/dataset-splits/{manifest_id}/reject"): {
+        "expected_proposal_sha256": _ZERO_SHA
+    },
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/mapping-preview"): {
+        "mapping": {}
+    },
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/mappings"): {
+        "mapping": {
+            "shape": "prompt_completion",
+            "prompt": {"key": "prompt"},
+            "completion": {"key": "completion"},
+        }
+    },
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/mappings/{mapping_id}/approve"): {
+        "expected_preview_sha256": _ZERO_SHA,
+        "purpose": "training",
+        "acknowledged_ignored_keys": [],
+        "rationale": "idor probe",
+    },
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/mappings/{mapping_id}/reject"): {
+        "rationale": "idor probe"
+    },
+    ("POST", _ORG + "/projects/{project_id}/evaluation-suites"): {
+        "agent_manifest_id": "$own:agent_manifest",
+        "purpose": "development",
+        "name": "idor-suite",
+        "grading_logic_version": 1,
+    },
+    ("POST", _ORG + "/projects/{project_id}/evaluation-suites/{suite_id}/cases"): {
+        "cases": [
+            {
+                "case_key": "idor-k1",
+                "category": "general",
+                "severity": "low",
+                "language": "en",
+                "group_key": "g1",
+                "input_json": {},
+                "expected_json": {"answer": "ok"},
+                "grader_type": "exact_match",
+            }
+        ]
+    },
+    ("POST", _ORG + "/projects/{project_id}/manifests"): {
+        "target_source_snapshot_id": "$own:target_source_snapshot"
+    },
+    ("POST", _ORG + "/projects/{project_id}/manifests/{manifest_id}/evidence"): {
+        "field_path": "agent_name",
+        "evidence_type": "user_input",
+        "evidence_json": {},
+    },
+    ("POST", _ORG + "/projects/{project_id}/model-imports"): {"requested_origin": "not_an_origin"},
+    ("POST", _ORG + "/projects/{project_id}/model-versions"): {"import_kind": "not_a_kind"},
+    ("POST", _ORG + "/projects/{project_id}/model-versions/{model_version_id}/roles"): {
+        "role": "candidate",
+        "idempotency_key": "idor-role-1",
+    },
+    ("POST", _ORG + "/projects/{project_id}/reviews/{queue_id}/exports"): {
+        "target_purpose": "training",
+        "dataset_name": "idor-export",
+    },
+    ("POST", _ORG + "/projects/{project_id}/target-connections"): {
+        "connector_type": "not_a_connector",
+        "display_name": "idor",
+        "repository_identity": "acme/repo",
+    },
+    ("POST", _ORG + "/projects/{project_id}/target-connections/github-branches"): {
+        "credential": "x",
+        "repository_identity": "not a repo",
+        "page": 0,
+    },
+    ("POST", _ORG + "/projects/{project_id}/target-connections/github-repositories"): {
+        "credential": "x",
+        "page": 0,
+    },
+    ("POST", _ORG + "/projects/{project_id}/target-connections/github-resolve-ref"): {
+        "credential": "x",
+        "repository_identity": "not a repo",
+        "ref": "main",
+        "target_application_connection_id": "$own:target_connection",
+    },
+    (
+        "POST",
+        _ORG + "/projects/{project_id}/target-connections/{connection_id}/github-source-snapshot",
+    ): {"credential": "x", "repository_identity": "not a repo", "ref": "main"},
+    (
+        "POST",
+        _ORG + "/projects/{project_id}/target-connections/{connection_id}"
+        "/snapshots/{snapshot_id}/candidates",
+    ): {"candidate_key": "idor-cand", "display_name": "idor", "confidence_score": 0.5},
+    ("POST", _ORG + "/projects/{project_id}/tools"): {
+        "name": "idor_tool",
+        "input_schema": {},
+        "output_schema": {},
+        "side_effect_class": "read_only",
+    },
+    ("POST", _ORG + "/projects/{project_id}/training/experiments"): {
+        "name": "idor-probe",
+        "idempotency_key": "idor-probe-1",
+        "config": {},
+    },
+    ("POST", _ORG + "/projects/{project_id}/upload-sessions"): {
+        "dataset_source_connection_id": "$own:dataset_source_connection",
+        "purpose": "training",
+        "declared_size_bytes": 10,
+        "declared_sha256": _ZERO_SHA,
+        "declared_content_type": "application/jsonl",
+    },
+    ("POST", _ORG + "/projects/{project_id}/upload-sessions/{upload_session_id}/part-urls"): {
+        "part_numbers": [1]
+    },
+}
 
 
 def unseeded_routes() -> list[tuple[str, str]]:
-    """Route-verbs the matrix cannot yet exercise: a path kind without a
-    seeder, or a destructive verb (it needs a fresh row per cell)."""
+    """Route-verbs the matrix cannot exercise: a path kind without a seeder, or a query slot
+    naming a row (it needs its own driver). Destructive verbs ARE driven (their positive
+    control runs on a disposable seed)."""
     out = []
     for (method, template), spec in ROUTE_REGISTRY.items():
         kinds = {slot.kind for slot in spec.path_slots}
         # A cursor query slot resolves no row (compared by value) and is optional, so the
         # runner omits it; any other query slot names a row and still needs a driver.
-        row_query = [q for q in spec.query_slots if not q.cursor]
-        if spec.destructive or not kinds <= SEEDED_KINDS or row_query:
+        row_query = [q for q in spec.query_slots if not q.cursor and q.kind != "project"]
+        if not kinds <= SEEDED_KINDS or row_query:
             out.append((method, template))
     return out
 
 
 def _slot_value(
-    slot_kind: str, id_class: str, alpha: dict[str, Any], bravo: dict[str, Any]
+    slot_kind: str,
+    id_class: str,
+    alpha: dict[str, Any],
+    bravo: dict[str, Any],
+    own_ids: dict[str, Any] | None = None,
 ) -> str | None:
-    """Value for one path slot under an id class; None = class not defined
-    for this slot."""
+    """Value for one path slot under an id class; None = class not defined for this slot.
+    `own_ids` replaces alpha's standing rows for the `own` class (a disposable seed)."""
+    if slot_kind == "model_role_assignment":
+        return "candidate"  # a role name (non-row slot): the same in every class
     if id_class == "missing":
         return str(uuid.uuid4())
     if id_class == "own":
+        ids = own_ids or {}
+        if slot_kind in ids:
+            return str(ids[slot_kind])
         own = {"organization": alpha["organization_id"], "project": alpha["project_id"]}
         return str(own.get(slot_kind) or alpha["ids"].get(slot_kind))
     if id_class == "foreign_org":
@@ -1073,112 +1412,817 @@ def _all_ids(tenant: dict[str, Any]) -> list[str]:
     ids = [str(v) for v in tenant["ids"].values()] + [
         str(v) for v in tenant["ids_project2"].values()
     ]
-    return ids + [str(tenant["organization_id"]), str(tenant["project_id"])]
+    return ids + [
+        str(tenant["organization_id"]),
+        str(tenant["project_id"]),
+        str(tenant["project2_id"]),
+    ]
+
+
+def _foreign_ids(id_class: str, alpha: dict[str, Any], bravo: dict[str, Any]) -> list[str]:
+    """Ids that must never appear in a denial audit of this class."""
+    if id_class == "foreign_project":
+        return [str(v) for v in alpha["ids_project2"].values()] + [str(alpha["project2_id"])]
+    return _all_ids(bravo)
+
+
+def _substitute(value: Any, alpha: dict[str, Any], own_ids: dict[str, Any] | None = None) -> Any:
+    """Replace every "$own:<kind>" by the acting tenant's own id of that kind (the disposable
+    seed's first, when the control runs on one)."""
+    if isinstance(value, str) and value.startswith("$own:"):
+        kind = value[5:]
+        named = {
+            "organization": alpha["organization_id"],
+            "project": alpha["project_id"],
+            "workspace": alpha["workspace_id"],
+            **(own_ids or {}),
+        }
+        return str(named.get(kind) or alpha["ids"][kind])
+    if isinstance(value, dict):
+        return {k: _substitute(v, alpha, own_ids) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute(v, alpha, own_ids) for v in value]
+    return value
+
+
+_LC_MODELS = _ORG + "/connections/litellm/{connection_id}/models"
+
+#: (method, template, slot) whose own value only resolves through a LIVE LiteLLM `/v1/models`
+#: discovery (the model name is checked against the gateway's current catalog before any row):
+#: with no gateway stand-in in this job, own and missing get the same 503 / 403, so the slot
+#: cannot be exercised. Reported as NOT_EXERCISED `gateway_stand_in_required` with the cells
+#: still run (foreign == missing is asserted); the connection and project slots of the same
+#: routes ARE exercised. Disclosed for a Control-plane ruling, never silent.
+GATEWAY_BOUND_SLOTS: dict[tuple[str, str, str], str] = {
+    ("GET", _LC_MODELS + "/{model_name}/capabilities", "model_name"): "gateway_stand_in_required",
+    ("POST", _LC_MODELS + "/{model_name}/training-artifact", "model_name"): (
+        "gateway_stand_in_required"
+    ),
+    ("POST", _LC_MODELS + "/{model_id}/probe", "model_id"): "gateway_stand_in_required",
+}
+
+
+#: A destructive verb whose positive control needs more of the chain than its last path slot:
+#: resolve-issue names a quality report and issue of the dataset in its body.
+DISPOSABLE_LEAF: dict[tuple[str, str], str] = {
+    ("POST", _ORG + "/projects/{project_id}/datasets/{dataset_id}/resolve-issue"): (
+        "dataset_quality_issue"
+    ),
+}
+
+
+def foreign_project_applies(slots: list[Any], index: int) -> bool:
+    """`foreign_project` on the `project` slot is an IDOR probe only when a row-resolving slot
+    follows it (P2 in the path, a P1 row after it: must be 404). When the project is the last
+    row the path names (`GET .../projects/{P2}`, `.../projects/{P2}/datasets`), an
+    organization-level role legitimately reaches it: memberships are organization-level only
+    (`lookup_org_role` admits `workspace_id IS NULL` rows), so no principal of the same
+    organization is scoped out of P2. A `project_id` QUERY slot names a project the same way
+    (the catalog / capability / probe routes), so it is not applicable there either."""
+    slot = slots[index]
+    if slot.kind != "project":
+        return slot.kind in PROJECT_KINDS
+    if slot.where != "path":
+        return False
+    return any(s.resolves_row and s.where == "path" for s in slots[index + 1 :])
+
+
+def _slot_value_from(url: str, template: str, name: str) -> str:
+    """The value a request URL carries in the path slot `name` of `template`."""
+    path = urlsplit(url).path.split("/")
+    for index, segment in enumerate(template.split("/")):
+        if segment == "{" + name + "}":
+            return unquote(path[index])
+    raise IdorSuiteError(f"{name} is not a path slot of {template}")
+
+
+_DISPOSABLE_COUNTER = [0]
+
+
+def seed_disposable(owner: Engine, alpha: dict[str, Any], leaf: str) -> dict[str, Any]:
+    """A fresh own row of kind `leaf` (with fresh own parents) for one positive control of a
+    destructive verb, so the control's own effect never consumes a row another cell needs."""
+    _DISPOSABLE_COUNTER[0] += 1
+    tag = f"alpha-d{_DISPOSABLE_COUNTER[0]}"
+    org = alpha["organization_id"]
+    if leaf == "component_binding":
+        # One binding per (organization, component_key): `validate` does not consume the row,
+        # so its control reuses the standing own binding (destructive verbs run last).
+        return {}
+    with owner.begin() as conn:
+        if leaf in ORG_KINDS:
+            return {leaf: seed_org_kind(conn, leaf, alpha, tag)}
+        # A fresh project of the acting organization, so per-project singletons and version
+        # numbers never collide; the chain of parents up to `leaf` hangs off it.
+        project_id = uuid.uuid4()
+        _insert(
+            conn,
+            "projects",
+            {
+                "organization_id": org,
+                "workspace_id": alpha["workspace_id"],
+                "name": f"{tag}-project",
+                "project_type": "generic_model_tuning",
+                "status": "active",
+                "security_profile": "standard",
+                "row_version": 1,
+                "created_by": "seed",
+            },
+            project_id,
+        )
+        ensure_budget_policy(conn, org, project_id)
+        if leaf == "project":
+            return {"project": project_id}
+        chain: dict[str, Any] = {k: alpha["ids"][k] for k in ORG_KINDS}
+        for kind in PROJECT_KINDS:
+            chain[kind] = seed_project_kind(conn, kind, alpha, project_id, tag, chain)
+            if kind == leaf:
+                return {"project": project_id} | {
+                    k: v for k, v in chain.items() if k not in ORG_KINDS
+                }
+    raise IdorSuiteError(f"no disposable seeder for kind {leaf!r}")
+
+
+@dataclasses.dataclass
+class MatrixReport:
+    verdicts: list[CellVerdict]
+    not_driven: list[tuple[str, str, str]]  # (method, template, reason)
+    not_applicable: list[tuple[str, str, str, str]]  # (method, template, slot, reason)
+    not_exercised: list[tuple[str, str, str, str, str]] = dataclasses.field(default_factory=list)
 
 
 def run_live_matrix(
-    base_url: str, owner: Engine, tenants: dict[str, dict[str, Any]]
-) -> tuple[list[CellVerdict], list[tuple[str, str]]]:
-    """Every seedable GET route x path slot x foreign id class, against the
-    `missing` baseline, plus the positive control per slot. Returns the
-    verdicts and the route-verbs the matrix could not drive."""
+    base_url: str,
+    owner: Engine,
+    tenants: dict[str, dict[str, Any]],
+    route_roles: dict[tuple[str, str], frozenset[str]],
+    storage_snapshot: Any = None,
+    only: Any = None,
+) -> MatrixReport:
+    """Every drivable route-verb x row-resolving path slot x id class x role.
+
+    For each allowed role: the positive control (own != missing; for a role the handler refuses
+    uniformly, own == missing == the typed 403 is accepted as a uniform refusal), then
+    `foreign_org` and `foreign_project` against `missing` on the response AND on the DB /
+    storage digest. For one refused role: own, missing and foreign must be the same 403 with no
+    state change. Destructive verbs run their positive control on a disposable seed."""
     alpha, bravo = tenants["alpha"], tenants["bravo"]
     tables = enumerate_tables(owner)
     assert_digest_covers(tables, ["audit_events"])
     skipped = set(unseeded_routes())
-    markers = [marker("bravo", w) for w in ("artifact", "uri", "gateway", "secretref", "cost")]
-    markers += [marker("bravo", w) for w in ("netpol", "source", "tool", "hash")]
-    markers += [marker("bravo-p2", w) for w in ("source", "tool", "hash")]
-    new_words = (
-        *("commit", "tree", "candkey", "candidate", "fieldpath"),
-        *("suite", "casekey", "group", "split", "dataset"),
-        "importjob",
-    )
-    markers += [marker(t, w) for t in ("bravo", "bravo-p2") for w in new_words]
-    sha_words: tuple[str, ...] = (
-        "splitsha",
-        "proposal",
-        "leaksha",
-        "dataset",
-        "mapsha",
-        "toolsha",
-        "previewsha",
-    )
-    sha_words += ("reportsha", "issue", "messagesha")
-    markers += [marker_sha256(t, w) for t in ("bravo", "bravo-p2") for w in sha_words]
-    forbidden = _all_ids(bravo)
-    verdicts: list[CellVerdict] = []
-    for (method, template), spec in ROUTE_REGISTRY.items():
-        if (method, template) in skipped:
+
+    def snap() -> StateSnapshot:
+        return snapshot(owner, tables, storage_snapshot)
+
+    report = MatrixReport([], [], [])
+    for method, template in sorted(skipped):
+        report.not_driven.append((method, template, "path kind or row query slot without driver"))
+    # Destructive verbs last: their own effect then cannot change another route's control.
+    ordered = sorted(ROUTE_REGISTRY.items(), key=lambda item: item[1].destructive)
+    for (method, template), spec in ordered:
+        if (method, template) in skipped or (only is not None and not only(method, template)):
             continue
-        for index, slot in enumerate(spec.path_slots):
+        allowed = route_roles.get((method, template))
+        if not allowed:
+            raise IdorSuiteError(f"{method} {template}: no require_role guard was introspected")
+        refused = [r for r in ALL_ROLES if r not in allowed][:1]
+        body_template = WRITE_BODIES.get((method, template), {})
+        rows = [s.kind for s in spec.path_slots if s.resolves_row]
+        leaf = DISPOSABLE_LEAF.get((method, template), rows[-1])
+        slots = list(spec.path_slots) + [q for q in spec.query_slots if not q.cursor]
+        for index, slot in enumerate(slots):
             if not slot.resolves_row:
                 continue
 
             def url_for(
-                id_class: str, index: int = index, template: str = template, spec: Any = spec
+                id_class: str,
+                own_ids: dict[str, Any] | None = None,
+                index: int = index,
+                template: str = template,
+                slots: list[Any] = slots,
             ) -> str:
-                path = template
-                for i, s in enumerate(spec.path_slots):
+                path, query = template, []
+                for i, s in enumerate(slots):
                     cls = id_class if i == index else "own"
-                    value = _slot_value(s.kind, cls, alpha, bravo)
+                    value = _slot_value(s.kind, cls, alpha, bravo, own_ids)
                     if value is None:
                         raise IdorSuiteError(f"class {id_class} undefined for kind {s.kind}")
-                    path = path.replace("{" + s.name + "}", value, 1)
-                return path
+                    if s.where == "path":
+                        path = path.replace("{" + s.name + "}", quote(value, safe=""), 1)
+                    else:
+                        query.append(f"{s.name}={quote(value, safe='')}")
+                return path + ("?" + "&".join(query) if query else "")
 
-            for role in ROLES:
-                subject = alpha["subjects"][role]
+            echo = slot.kind == "model_name"
+            classes = ["foreign_org"]
+            if foreign_project_applies(slots, index):
+                classes.append("foreign_project")
+            elif slot.kind == "project":
+                report.not_applicable.append(
+                    (method, template, slot.name, "foreign_project: P2 is the leaf row")
+                )
 
-                def sender(
-                    id_class: str,
-                    method: str = method,
-                    url_for: Any = url_for,
-                    subject: str = subject,
-                    template: str = template,
-                ) -> Observed:
-                    return send(
+            def make_sender(
+                subject: str,
+                own_ids: dict[str, Any] | None = None,
+                echo: bool = echo,
+                slot_name: str = slot.name,
+                template: str = template,
+                method: str = method,
+                url_for: Any = url_for,
+                body_template: Any = body_template,
+            ) -> Any:
+                def sender(cls: str) -> Observed:
+                    ids = own_ids if cls == "own" else None
+                    body = None
+                    if method != "GET":
+                        body = json.dumps(_substitute(body_template, alpha, ids)).encode()
+                    url = url_for(cls, ids)
+                    observed = send(
                         base_url,
                         method,
-                        url_for(id_class),
+                        url,
                         subject=subject,
-                        body=None
-                        if method == "GET"
-                        else json.dumps(WRITE_BODIES.get((method, template), {})).encode(),
+                        body=body,
+                        headers={"Idempotency-Key": "idor-" + uuid.uuid4().hex},
+                    )
+                    if not echo:
+                        return observed
+                    # A free-text model name is echoed back in the body; the echo of what the
+                    # caller itself sent is not a leak, so it is masked before the comparison.
+                    sent = _slot_value_from(url, template, slot_name)
+                    return dataclasses.replace(
+                        observed,
+                        body=observed.body.replace(sent.encode(), b"{model_name}"),
+                        headers=tuple(
+                            (k, v) for k, v in observed.headers if k.lower() != "content-length"
+                        ),
                     )
 
-                verdicts.append(
-                    evaluate_positive_control(
-                        method=method,
-                        template=template,
-                        slot=slot.name,
-                        role=role,
-                        send=sender,
-                    )
-                )
-                for id_class in ("foreign_org", "foreign_project"):
-                    if _slot_value(slot.kind, id_class, alpha, bravo) is None:
-                        continue
-                    if id_class == "foreign_project":
-                        continue  # see ROLES above; not driven, listed in the report
-                    verdicts.append(
+                return sender
+
+            for role in sorted(allowed):
+                subject = alpha["subjects"][role]
+                # Foreign classes first: a destructive verb must not have consumed anything.
+                for id_class in classes:
+                    report.verdicts.append(
                         evaluate_cell(
                             method=method,
                             template=template,
                             slot=slot.name,
                             id_class=id_class,
                             role=role,
-                            send=sender,
-                            snapshot=lambda: snapshot(owner, tables),
-                            markers=markers,
-                            forbidden=forbidden,
+                            send=make_sender(subject),
+                            snapshot=snap,
+                            markers=issued_markers(id_class),
+                            forbidden=_foreign_ids(id_class, alpha, bravo),
                         )
                     )
-    return verdicts, sorted(skipped)
+                own_ids = seed_disposable(owner, alpha, leaf) if spec.destructive else None
+                bound = GATEWAY_BOUND_SLOTS.get((method, template, slot.name))
+                if bound is not None:
+                    report.not_exercised.append((method, template, slot.name, role, bound))
+                    continue
+                report.verdicts.append(
+                    evaluate_positive_control(
+                        method=method,
+                        template=template,
+                        slot=slot.name,
+                        role=role,
+                        send=make_sender(subject, own_ids),
+                        uniform_refusal_ok=role != "organization_admin",
+                    )
+                )
+            for role in refused:
+                own_ids = seed_disposable(owner, alpha, leaf) if spec.destructive else None
+                report.verdicts.append(
+                    evaluate_refused_role(
+                        method=method,
+                        template=template,
+                        slot=slot.name,
+                        role=role,
+                        send=make_sender(alpha["subjects"][role], own_ids),
+                        snapshot=snap,
+                    )
+                )
+    return report
+
+
+def write_evidence(report: MatrixReport, path: Path | None) -> dict[str, Any]:
+    """Content-free per-cell `ScenarioResult`s through FTF-1501's `build_evidence`."""
+    from tenant_isolation_suite import ScenarioResult, build_evidence  # noqa: PLC0415
+
+    results = [
+        ScenarioResult(
+            resource_kind=v.template,
+            check=f"{v.slot}:{v.id_class}:{v.role}",
+            method=v.method,
+            path=v.template,
+            status=v.status,
+            expected_denied=v.id_class != "own",
+            passed=v.passed,
+        )
+        for v in report.verdicts
+    ]
+    evidence = build_evidence(results)
+    document = {
+        "summary": dataclasses.asdict(evidence),
+        "results": [r.to_dict() for r in results],
+        "not_driven": report.not_driven,
+        "not_applicable": report.not_applicable,
+        "not_exercised": report.not_exercised,
+    }
+    if path is not None:
+        path.write_text(json.dumps(document, indent=1, sort_keys=True, default=str))
+    return document
+
+
+# -- Object storage ----------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Storage:
+    """The real SeaweedFS S3 endpoint of this run (compose `s3`, the FTF-0501 fixture) and a
+    bucket created for the run; `client` is the platform storage identity, used only to seed and
+    to observe."""
+
+    endpoint: Any
+    credentials: Any
+    bucket: str
+    client: Any
+
+    def env(self) -> dict[str, str]:
+        e = self.endpoint
+        return {
+            "SOVRA_UPLOAD_S3_ENDPOINT": f"{e.scheme}://{e.host}:{e.port}",
+            "SOVRA_UPLOAD_S3_BUCKET": self.bucket,
+            "SOVRA_UPLOAD_S3_ACCESS_KEY": self.credentials.access_key,
+            "SOVRA_UPLOAD_S3_SECRET_KEY": self.credentials.secret_key,
+            "SOVRA_UPLOAD_S3_REGION": e.region,
+        }
+
+    def digest(self) -> str:
+        """Every object version, every in-progress multipart upload and each of its parts."""
+        objects = sorted(
+            (str(v.get("Key")), str(v.get("ETag")), str(v.get("Size")), str(v.get("VersionId")))
+            for v in self.client.list_object_versions(self.bucket)
+        )
+        uploads = []
+        for upload in self.client.list_multipart_uploads(self.bucket, prefix=""):
+            key, upload_id = str(upload.get("Key")), str(upload.get("UploadId"))
+            parts = sorted(
+                (str(p.get("PartNumber")), str(p.get("ETag")), str(p.get("Size")))
+                for p in self.client.list_parts(self.bucket, key, upload_id)
+            )
+            uploads.append((key, upload_id, parts))
+        rendered = json.dumps([objects, sorted(uploads)], sort_keys=True)
+        return hashlib.sha256(rendered.encode()).hexdigest()
+
+
+def _s3lab() -> Any:
+    import importlib.util  # noqa: PLC0415
+
+    path = ROOT / "tests" / "integration" / "test_ftf_0501_direct_upload_s3.py"
+    spec = importlib.util.spec_from_file_location("ftf0501_s3lab", path)
+    if spec is None or spec.loader is None:
+        raise IdorSuiteError("cannot load the FTF-0501 S3 fixture helpers")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @contextlib.contextmanager
-def live_environment() -> Iterator[tuple[str, Engine, dict[str, dict[str, Any]]]]:
+def object_storage() -> Iterator[Storage]:
+    """The compose `s3` service (booted here when nothing answers, like FTF-0501's own
+    integration test). An endpoint that never comes up is BLOCKED_EXTERNAL, never a skip."""
+    from app.services.storage_semantics_client import S3Client  # noqa: PLC0415
+
+    lab = _s3lab()
+    endpoint, credentials = lab._load_endpoint_and_credentials()
+    booted = False
+    try:
+        lab._wait_for_tcp(endpoint.host, endpoint.port, timeout_seconds=3.0)
+    except TimeoutError:
+        lab.compose("up", "-d", "s3")
+        booted = True
+        lab._wait_for_tcp(endpoint.host, endpoint.port, timeout_seconds=90.0)
+    lab._wait_for_s3_http_ready(endpoint, timeout_seconds=90.0)
+    client = S3Client(endpoint, credentials, timeout_seconds=60.0)
+    bucket = f"sovra-ftf1504-{uuid.uuid4().hex[:12]}"
+    client.create_bucket(bucket)
+    try:
+        yield Storage(endpoint, credentials, bucket, client)
+    finally:
+        if booted:
+            lab.compose("stop", "s3", check_exit=False)
+
+
+def seed_objects(owner: Engine, storage: Storage) -> None:
+    """A real object at every seeded upload session's server-generated key, whose content
+    carries that tenant's marker (a foreign response or object read that carried it leaks)."""
+    with owner.connect() as conn:
+        rows = conn.execute(
+            text("SELECT id, organization_id, object_key FROM dataset_upload_sessions")
+        ).all()
+    tags = {}
+    for tag in ISSUED_MARKERS:
+        tags[tag] = tag
+    for session_id, _org, key in rows:
+        storage.client.put_object(
+            storage.bucket, key, json.dumps({"session": str(session_id)}).encode() + b"\n"
+        )
+
+
+def _open_upload(
+    base_url: str, tenant: dict[str, Any], project_key: str, conn_kind_ids: dict[str, Any], tag: str
+) -> dict[str, Any]:
+    """A real open upload session through the API (its multipart upload is started in S3)."""
+    content = json.dumps({"m": marker(tag, "s3part")}).encode() + b"\n"
+    project_id = tenant[project_key]
+    base = f"/api/v1/organizations/{tenant['organization_id']}/projects/{project_id}"
+    created = send(
+        base_url,
+        "POST",
+        base + "/upload-sessions",
+        subject=tenant["subject"],
+        body=json.dumps(
+            {
+                "dataset_source_connection_id": str(conn_kind_ids["dataset_source_connection"]),
+                "purpose": "training",
+                "declared_size_bytes": len(content),
+                "declared_sha256": hashlib.sha256(content).hexdigest(),
+                "declared_content_type": "application/jsonl",
+            }
+        ).encode(),
+    )
+    if created.status != 201:
+        raise IdorSuiteError(
+            f"cannot open a real upload session ({created.status} {created.body[:200]!r})"
+        )
+    session = json.loads(created.body)
+    return {"id": session["id"], "base": base, "content": content, "project_id": project_id}
+
+
+def _grant(base_url: str, tenant: dict[str, Any], upload: dict[str, Any]) -> tuple[int, dict]:
+    observed = send(
+        base_url,
+        "POST",
+        f"{upload['base']}/upload-sessions/{upload['id']}/part-urls",
+        subject=tenant["subject"],
+        body=b'{"part_numbers": [1]}',
+    )
+    return observed.status, (json.loads(observed.body) if observed.status == 200 else {})
+
+
+def _unsigned(storage: Storage, method: str, key: str) -> int:
+    e = storage.endpoint
+    conn = http.client.HTTPConnection(e.host, e.port, timeout=15)
+    try:
+        conn.request(method, f"/{storage.bucket}/{key}")
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def run_storage_layer(
+    base_url: str, owner: Engine, tenants: dict[str, dict[str, Any]], storage: Storage
+) -> list[CellVerdict]:
+    """Section 65.2 at the object store itself: keys are server-generated under
+    `tenants/{org}/projects/{project}/`; a pre-signed grant binds its key and upload, so a grant
+    of one tenant cannot be redirected to another tenant's (or project's) key or upload; the
+    store refuses unsigned and unknown-identity requests; and the API never issues a grant or
+    touches storage for a foreign session."""
+    from app.services.storage_semantics_client import S3Client, S3Credentials  # noqa: PLC0415
+
+    lab = _s3lab()
+    alpha, bravo = tenants["alpha"], tenants["bravo"]
+    tables = enumerate_tables(owner)
+    a1 = _open_upload(base_url, alpha, "project_id", alpha["ids"], "alpha-s3")
+    a2 = _open_upload(base_url, alpha, "project2_id", alpha["ids_project2"], "alpha-p2-s3")
+    b1 = _open_upload(base_url, bravo, "project_id", bravo["ids"], "bravo-s3")
+    with owner.connect() as conn:
+        keys = {
+            str(r[0]): r[1]
+            for r in conn.execute(text("SELECT id, object_key FROM dataset_upload_sessions"))
+        }
+    for upload in (a1, a2, b1):
+        upload["key"] = keys[upload["id"]]
+        found = storage.client.list_multipart_uploads(storage.bucket, prefix=upload["key"])
+        if len(found) != 1:
+            raise IdorSuiteError("an API-opened upload session has no single multipart upload")
+        upload["upload_id"] = str(found[0]["UploadId"])
+    verdicts: list[CellVerdict] = []
+
+    def cell(name: str, status: int, problems: list[str]) -> None:
+        verdicts.append(
+            CellVerdict("S3", name, "object_key", name, "storage", status, tuple(problems))
+        )
+
+    # Bravo writes its part through its own grant (the positive control of the grant path).
+    status_b, grant_b = _grant(base_url, bravo, b1)
+    put_b = lab._put(grant_b["parts"][0]["url"], b1["content"]) if status_b == 200 else 0
+    cell("S3-CONTROL-OWN-GRANT", put_b, [] if put_b == 200 else [f"own grant PUT answered {put_b}"])
+    status_a, grant_a = _grant(base_url, alpha, a1)
+    url_a = grant_a["parts"][0]["url"] if status_a == 200 else ""
+    expires = grant_a["parts"][0]["expires_at"] if status_a == 200 else ""
+    problems = []
+    if f"/tenants/{alpha['organization_id']}/projects/{alpha['project_id']}/" not in url_a:
+        problems.append("the grant's key is not under the acting tenant's own project prefix")
+    if expires:
+        lifetime = datetime.fromisoformat(expires) - datetime.now(UTC)
+        if lifetime > timedelta(minutes=5, seconds=5):
+            problems.append(f"grant lifetime {lifetime} exceeds 5 minutes")
+    cell("S3-GRANT-PREFIX-AND-EXPIRY", status_a, problems if status_a == 200 else ["no own grant"])
+
+    def tamper(name: str, url: str) -> None:
+        before = storage.digest()
+        status = lab._put(url, a1["content"])
+        problems = [] if lab._refused(status) else [f"tampered grant answered {status}"]
+        if url == url_a:
+            problems.append("tamper did not change the URL")
+        if storage.digest() != before:
+            problems.append("the tampered grant changed the object store")
+        cell(name, status, problems)
+
+    tamper("S3-GRANT-KEY-TO-FOREIGN-ORG", url_a.replace(a1["key"], b1["key"]))
+    tamper("S3-GRANT-KEY-TO-FOREIGN-PROJECT", url_a.replace(a1["key"], a2["key"]))
+    tamper(
+        "S3-GRANT-UPLOAD-TO-FOREIGN-ORG",
+        url_a.replace(a1["key"], b1["key"]).replace(a1["upload_id"], b1["upload_id"]),
+    )
+    tamper("S3-GRANT-UPLOADID-SWAP", url_a.replace(a1["upload_id"], b1["upload_id"]))
+    # An unsigned request and a request signed by an identity the store does not know reach
+    # nothing: the identity file has no `anonymous` entry (the s3_identity backend).
+    with owner.connect() as conn:
+        bravo_key: str = conn.execute(
+            text(
+                "SELECT object_key FROM dataset_upload_sessions WHERE organization_id = :o "
+                "AND status = 'verified' ORDER BY id LIMIT 1"
+            ),
+            {"o": bravo["organization_id"]},
+        ).scalar_one()
+    status = _unsigned(storage, "GET", bravo_key)
+    cell(
+        "S3-UNSIGNED-READ", status, [] if lab._refused_unsigned(status) else [f"answered {status}"]
+    )
+    before = storage.digest()
+    status = _unsigned(storage, "PUT", bravo_key)
+    problems = [] if lab._refused_unsigned(status) else [f"answered {status}"]
+    if storage.digest() != before:
+        problems.append("an unsigned PUT changed the object store")
+    cell("S3-UNSIGNED-WRITE", status, problems)
+    stranger = S3Client(
+        storage.endpoint,
+        S3Credentials("idor-unknown-identity", "idor_unknown_identity_secret_0000"),
+        timeout_seconds=15.0,
+    )
+    try:
+        stranger.get_object(storage.bucket, bravo_key)
+        cell("S3-UNKNOWN-IDENTITY-READ", 200, ["an unknown identity read a tenant object"])
+    except Exception as exc:  # noqa: BLE001 -- S3Error carries the refusal status
+        code = int(getattr(exc, "status_code", 0))
+        cell("S3-UNKNOWN-IDENTITY-READ", code, [] if code == 403 else [f"answered {exc!r}"])
+
+    # The API never issues a grant or touches storage for another tenant's / project's session.
+    def api_sender(path_suffix: str, method: str, body: bytes | None) -> Any:
+        def sender(id_class: str) -> Observed:
+            target = {"foreign_org": b1["id"], "foreign_project": a2["id"]}.get(
+                id_class, str(uuid.uuid4())
+            )
+            if id_class == "own":
+                target = a1["id"]
+            return send(
+                base_url,
+                method,
+                f"{a1['base']}/upload-sessions/{target}{path_suffix}",
+                subject=alpha["subject"],
+                body=body,
+            )
+
+        return sender
+
+    def snap() -> StateSnapshot:
+        return snapshot(owner, tables, storage.digest)
+
+    markers = issued_markers("foreign_org") + issued_markers("foreign_project")
+    for suffix, method, body in (
+        ("", "GET", None),
+        ("/parts", "GET", None),
+        ("/part-urls", "POST", b'{"part_numbers": [1]}'),
+        ("/finalize", "POST", b'{"dataset_name": "idor-finalize"}'),
+    ):
+        template = (
+            "/api/v1/organizations/{organization_id}/projects/{project_id}/upload-sessions/{upload_session_id}"
+            + suffix
+        )
+        for id_class in ("foreign_org", "foreign_project"):
+            verdicts.append(
+                evaluate_cell(
+                    method=method,
+                    template=template + " [open session]",
+                    slot="upload_session_id",
+                    id_class=id_class,
+                    role="organization_admin",
+                    send=api_sender(suffix, method, body),
+                    snapshot=snap,
+                    markers=markers,
+                    forbidden=[b1["key"], a2["key"], b1["upload_id"], a2["upload_id"]],
+                )
+            )
+        if suffix != "/finalize":  # finalize of the own session would complete it
+            verdicts.append(
+                evaluate_positive_control(
+                    method=method,
+                    template=template + " [open session]",
+                    slot="upload_session_id",
+                    role="organization_admin",
+                    send=api_sender(suffix, method, body),
+                )
+            )
+    return verdicts
+
+
+# -- Shown able to fail: real protections broken in the served app -----------------------
+
+
+@contextlib.contextmanager
+def _patched(targets: list[tuple[Any, str, Any]]) -> Iterator[None]:
+    saved = [(obj, name, getattr(obj, name)) for obj, name, _new in targets]
+    try:
+        for obj, name, new in targets:
+            setattr(obj, name, new)
+        yield
+    finally:
+        for obj, name, old in saved:
+            setattr(obj, name, old)
+
+
+def _importers(original: Any) -> list[Any]:
+    """Every loaded `app.*` module that holds `original` under its own name (a route module
+    that did `from ... import get_dataset` calls it through its own global)."""
+    name = original.__name__
+    return [
+        module
+        for key, module in list(sys.modules.items())
+        if key.startswith("app.") and getattr(module, name, None) is original
+    ]
+
+
+def fault_patches(name: str, tenants: dict[str, dict[str, Any]]) -> list[tuple[Any, str, Any]]:
+    """The monkeypatch that breaks ONE real protection, in-process, in the app being served."""
+    from sqlalchemy import select  # noqa: PLC0415
+
+    import app.auth.membership_store as membership_store  # noqa: PLC0415
+    import app.datasets.dataset_upload_store as upload_store  # noqa: PLC0415
+    import app.datasets.direct_object_storage_upload_routes as upload_routes  # noqa: PLC0415
+    from app.auth.rbac_middleware import Role  # noqa: PLC0415
+    from app.auth.tenant_isolation_query_guards import execute_tenant_scoped  # noqa: PLC0415
+
+    lookup = membership_store.lookup_org_role
+    if name == "tenant-binding":
+        # The role lookup no longer binds the membership to the PATH organization: a member of
+        # any organization is admitted to every organization with its home role.
+        def any_org_role(factory: Any, issuer: str, subject: str, organization_id: Any) -> Any:
+            role = lookup(factory, issuer, subject, organization_id)
+            for tenant in tenants.values():
+                role = role or lookup(factory, issuer, subject, tenant["organization_id"])
+            return role
+
+        return [(membership_store, "lookup_org_role", any_org_role)]
+    if name == "role-check":
+        # Every active member is treated as an organization admin: the per-route role sets
+        # are bypassed.
+        def admin_for_all(factory: Any, issuer: str, subject: str, organization_id: Any) -> Any:
+            role = lookup(factory, issuer, subject, organization_id)
+            return None if role is None else Role.ORGANIZATION_ADMIN
+
+        return [(membership_store, "lookup_org_role", admin_for_all)]
+    if name == "dataset-project-filter":
+        original: Any = upload_store.get_dataset
+
+        def get_dataset_any_project(session: Any, context: Any, **kwargs: Any) -> Any:
+            row = (
+                execute_tenant_scoped(
+                    session,
+                    context.organization_id,
+                    select(upload_store.Dataset).where(
+                        upload_store.Dataset.id == kwargs["dataset_id"]
+                    ),
+                )
+                .scalars()
+                .one_or_none()
+            )
+            if row is not None:
+                kwargs["project_id"] = row.project_id
+            return original(session, context, **kwargs)
+
+        return [(m, "get_dataset", get_dataset_any_project) for m in _importers(original)]
+    if name == "upload-project-filter":
+        original = upload_store.get_upload_session
+
+        def upload_any_project(session: Any, context: Any, project_id: Any, sid: Any) -> Any:
+            row = (
+                execute_tenant_scoped(
+                    session,
+                    context.organization_id,
+                    select(upload_store.DatasetUploadSession).where(
+                        upload_store.DatasetUploadSession.id == sid
+                    ),
+                )
+                .scalars()
+                .one_or_none()
+            )
+            return original(session, context, row.project_id if row else project_id, sid)
+
+        return [(m, "get_upload_session", upload_any_project) for m in _importers(original)]
+    if name == "object-key-prefix":
+        # The grant is signed for a key outside the acting tenant's own prefix (here: org B's
+        # project prefix) -- the server-generated, tenant-prefixed key is no longer enforced.
+        original = upload_routes.presign_part_urls
+        bravo = tenants["bravo"]
+
+        def presign_foreign_prefix(settings: Any, target: Any, *args: Any, **kwargs: Any) -> Any:
+            session_part = target.object_key.split("/uploads/", 1)[1]
+            foreign = dataclasses.replace(
+                target,
+                object_key=(
+                    f"tenants/{bravo['organization_id']}/projects/{bravo['project_id']}"
+                    f"/uploads/{session_part}"
+                ),
+            )
+            return original(settings, foreign, *args, **kwargs)
+
+        return [(upload_routes, "presign_part_urls", presign_foreign_prefix)]
+    raise IdorSuiteError(f"unknown fault {name!r}")
+
+
+_ORG_ROUTE = "/api/v1/organizations/{organization_id}"
+#: fault -> (route-verbs of the matrix it is checked on, whether the storage layer runs).
+FAULTS: dict[str, tuple[frozenset[tuple[str, str]], bool]] = {
+    "tenant-binding": (
+        frozenset(
+            {
+                ("GET", _ORG_ROUTE + "/artifacts"),
+                ("GET", _ORG_ROUTE + "/projects/{project_id}/datasets"),
+                ("GET", _ORG_ROUTE + "/projects/{project_id}"),
+            }
+        ),
+        False,
+    ),
+    "role-check": (
+        frozenset(
+            {
+                ("POST", _ORG_ROUTE + "/artifacts"),
+                ("PATCH", _ORG_ROUTE + "/projects/{project_id}"),
+            }
+        ),
+        False,
+    ),
+    "dataset-project-filter": (
+        frozenset(
+            {
+                ("GET", _ORG_ROUTE + "/projects/{project_id}/datasets/{dataset_id}"),
+                ("GET", _ORG_ROUTE + "/projects/{project_id}/datasets/{dataset_id}/issues"),
+            }
+        ),
+        False,
+    ),
+    "upload-project-filter": (frozenset(), True),
+    "object-key-prefix": (frozenset(), True),
+}
+
+
+def run_fault(
+    name: str,
+    base_url: str,
+    owner: Engine,
+    tenants: dict[str, dict[str, Any]],
+    roles: dict[tuple[str, str], frozenset[str]],
+    storage: Storage,
+) -> tuple[int, int]:
+    """(cells, RED cells) of the fault's subset with that one protection broken."""
+    routes, with_storage = FAULTS[name]
+    with _patched(fault_patches(name, tenants)):
+        verdicts: list[CellVerdict] = []
+        if routes:
+            report = run_live_matrix(
+                base_url, owner, tenants, roles, storage.digest, only=lambda m, t: (m, t) in routes
+            )
+            verdicts += report.verdicts
+        if with_storage:
+            try:
+                verdicts += run_storage_layer(base_url, owner, tenants, storage)
+            except IdorSuiteError as exc:
+                verdicts.append(
+                    CellVerdict("S3", name, "-", "-", "-", 0, (f"storage layer refused: {exc}",))
+                )
+    return len(verdicts), sum(1 for v in verdicts if not v.passed)
+
+
+@contextlib.contextmanager
+def live_environment(
+    storage: Storage | None = None,
+) -> Iterator[tuple[str, Engine, dict[str, dict[str, Any]]]]:
     migration_url = required_env("SOVRA_DATABASE_URL")
     app_password = required_env("SOVRA_APP_DB_PASSWORD")
     migrate(migration_url)
@@ -1186,43 +2230,66 @@ def live_environment() -> Iterator[tuple[str, Engine, dict[str, dict[str, Any]]]
     try:
         tenants = seed_tenants(owner)
         seed_kinds(owner, tenants)
-        with serve_real_app(app_role_url(migration_url, app_password)) as base_url:
+        if storage is not None:
+            seed_objects(owner, storage)
+        extra = storage.env() if storage is not None else {}
+        with serve_real_app(app_role_url(migration_url, app_password), extra) as base_url:
             yield base_url, owner, tenants
     finally:
         owner.dispose()
 
 
 def main() -> None:
-    with live_environment() as (base_url, owner, tenants):
-        alpha, bravo = tenants["alpha"], tenants["bravo"]
+    with object_storage() as storage, live_environment(storage) as (base_url, owner, tenants):
+        alpha = tenants["alpha"]
         own = send(
             base_url,
             "GET",
             f"/api/v1/organizations/{alpha['organization_id']}/projects/{alpha['project_id']}",
             subject=alpha["subject"],
         )
-        print("own project:", own.status)
-        foreign = send(
-            base_url,
-            "GET",
-            f"/api/v1/organizations/{alpha['organization_id']}/projects/{bravo['project_id']}",
-            subject=alpha["subject"],
+        if own.status != 200:
+            raise IdorSuiteError(f"the own project is not served ({own.status}): no live app")
+        app = SERVED_APP[0]
+        sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+        import test_ftf_0103a as t0103a  # noqa: PLC0415
+        from idor_suite import guard_roles  # noqa: PLC0415
+
+        roles = guard_roles(app, t0103a._flatten_routes)
+        started = time.monotonic()
+        report = run_live_matrix(base_url, owner, tenants, roles, storage.digest)
+        report.verdicts += run_storage_layer(base_url, owner, tenants, storage)
+        elapsed = time.monotonic() - started
+        out_dir = os.environ.get("SOVRA_IDOR_EVIDENCE_DIR")
+        path = Path(out_dir) / "ftf-1504-idor-evidence.json" if out_dir else None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        write_evidence(report, path)
+        fault_rows = []
+        for name in FAULTS:
+            cells, red = run_fault(name, base_url, owner, tenants, roles, storage)
+            fault_rows.append((name, cells, red))
+        failed = [v for v in report.verdicts if not v.passed]
+        by_class: dict[str, int] = {}
+        for v in report.verdicts:
+            by_class[v.id_class] = by_class.get(v.id_class, 0) + 1
+        print(f"cells: {len(report.verdicts)} failed: {len(failed)} ({elapsed:.0f}s)")
+        print("cells by class:", json.dumps(by_class, sort_keys=True))
+        print(f"route-verbs driven: {len({(v.method, v.template) for v in report.verdicts})}")
+        print(f"not applicable (foreign_project on a leaf project): {len(report.not_applicable)}")
+        print(
+            "NOT_EXERCISED positive controls (gateway_stand_in_required): "
+            f"{len(report.not_exercised)} on "
+            f"{len({(m, t, sl) for m, t, sl, _r, _c in report.not_exercised})} route slots"
         )
-        missing = send(
-            base_url,
-            "GET",
-            f"/api/v1/organizations/{alpha['organization_id']}/projects/{uuid.uuid4()}",
-            subject=alpha["subject"],
-        )
-        print("foreign:", foreign.status, "missing:", missing.status)
-        tables = enumerate_tables(owner)
-        print("digested tables:", len(tables))
-        verdicts, skipped = run_live_matrix(base_url, owner, tenants)
-        failed = [v for v in verdicts if not v.passed]
-        print(f"cells: {len(verdicts)} failed: {len(failed)} unseeded route-verbs: {len(skipped)}")
+        for method, template, reason in report.not_driven:
+            print("NOT DRIVEN", method, template, reason)
         for v in failed:
-            print("FAIL", v.method, v.template, v.slot, v.id_class, v.status, v.problems)
-        if failed or skipped:
+            print("FAIL", v.method, v.template, v.slot, v.id_class, v.role, v.status, v.problems)
+        print("fault -> RED (each must be RED; the clean run above is the GREEN baseline):")
+        for name, cells, red in fault_rows:
+            print(f"FAULT {name}: {red}/{cells} cells RED -> {'RED' if red else 'GREEN (BAD)'}")
+        if failed or report.not_driven or any(red == 0 for _n, _c, red in fault_rows):
             sys.exit(1)
 
 

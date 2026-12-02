@@ -204,6 +204,13 @@ def _normalise_template(path: str) -> str:
 
 # -- The registry -----------------------------------------------------------
 
+#: Path parameters that name no stored row, by (collection, param), with the reason. They are
+#: registered (and must keep a kind) but generate no foreign id classes.
+NON_ROW_PATH_PARAMS: dict[tuple[str, str], str] = {
+    ("roles", "role"): "a model role name from the fixed role enum, not a row id; the row is "
+    "the {model_version_id} before it",
+}
+
 _CURSOR_REASON = "pagination cursor: compared by value, resolves no row"
 
 #: Verbs whose last path segment is an action that changes state; they run
@@ -219,6 +226,7 @@ _DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset(
         "finalize",
         "reserve",
         "release",
+        "revoke",
         "authorize",
         "resolve-issue",
         "submit-for-review",
@@ -442,7 +450,14 @@ def build_registry(
         if key in registry:
             raise IdorSuiteError(f"duplicate registry row {key}")
         path_slots = tuple(
-            SlotSpec("path", param, _kind_for_param(param, collection, template))
+            SlotSpec(
+                "path",
+                param,
+                _kind_for_param(param, collection, template),
+                (collection, param) not in NON_ROW_PATH_PARAMS,
+                False,
+                NON_ROW_PATH_PARAMS.get((collection, param), ""),
+            )
             for param, collection in template_path_params(template)
         )
         query_slots = tuple(
@@ -930,15 +945,79 @@ def evaluate_positive_control(
     slot: str,
     role: str,
     send: Callable[[str], Observed],
+    uniform_refusal_ok: bool = False,
 ) -> CellVerdict:
+    """`own` must differ from `missing`. With `uniform_refusal_ok` (a role the route's guard
+    admits but whose handler refuses it for this action), own == missing is accepted only when
+    both are the same typed authorisation refusal (403): the role learns nothing, and the
+    foreign cells for that role are still compared byte-for-byte with `missing`."""
     own = send("own")
     missing = send("missing")
+    problems = positive_control_problems(own, missing)
+    if problems and uniform_refusal_ok and own.status == 403:
+        return CellVerdict(method, template, slot, "own:uniform_refusal", role, own.status, ())
+    return CellVerdict(method, template, slot, "own", role, own.status, tuple(problems))
+
+
+def evaluate_refused_role(
+    *,
+    method: str,
+    template: str,
+    slot: str,
+    role: str,
+    send: Callable[[str], Observed],
+    snapshot: Callable[[], StateSnapshot],
+) -> CellVerdict:
+    """A role the route's guard refuses: `own`, `foreign_org` and `missing` must be the same
+    typed 403, byte for byte, and none may change any observable state (the refusal comes
+    before any lookup, so it can neither reveal nor touch a row)."""
+    problems: list[str] = []
+    observed: dict[str, Observed] = {}
+    for id_class in ("missing", "own", "foreign_org"):
+        before = snapshot()
+        observed[id_class] = send(id_class)
+        delta = state_delta(before, snapshot())
+        if delta:
+            problems.append(f"refused role changed state on {id_class}: {delta!r}")
+    missing = observed["missing"]
+    if missing.status != 403:
+        problems.append(f"refused role answered {missing.status}, not the typed 403")
+    for id_class in ("own", "foreign_org"):
+        for problem in indistinguishability_problems(observed[id_class], missing, ()):
+            problems.append(f"{id_class}: {problem}")
     return CellVerdict(
-        method,
-        template,
-        slot,
-        "own",
-        role,
-        own.status,
-        tuple(positive_control_problems(own, missing)),
+        method, template, slot, "refused_role", role, missing.status, tuple(problems)
     )
+
+
+def _walk_dependants(dependant: Any) -> Iterable[Any]:
+    yield dependant
+    for sub in getattr(dependant, "dependencies", ()):
+        yield from _walk_dependants(sub)
+
+
+def guard_roles(app: Any, flatten_routes: Any) -> dict[tuple[str, str], frozenset[str]]:
+    """The role set each `/api/v1` route-verb's `require_role` guard admits, read from the
+    guard closure's own `allowed` (FTF-0103A's introspection), never hand-listed. A route with
+    no guard or with two guards is refused (the matrix would not know whom to drive)."""
+    import inspect  # noqa: PLC0415
+
+    out: dict[tuple[str, str], frozenset[str]] = {}
+    for path, route in flatten_routes(list(app.routes)):
+        if not path.startswith("/api/v1"):
+            continue
+        sets = []
+        for dependant in _walk_dependants(route.dependant):
+            call = getattr(dependant, "call", None)
+            if call is None or not inspect.isfunction(call):
+                continue
+            nonlocals = inspect.getclosurevars(call).nonlocals
+            if "allowed" in nonlocals and "role_lookup" in nonlocals:
+                sets.append(frozenset(str(getattr(r, "value", r)) for r in nonlocals["allowed"]))
+        if len(sets) != 1:
+            raise IdorSuiteError(
+                f"{path}: expected exactly one require_role guard, got {len(sets)}"
+            )
+        for method in route.methods - {"HEAD", "OPTIONS"}:
+            out[(method, _normalise_template(path))] = sets[0]
+    return out

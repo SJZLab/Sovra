@@ -567,6 +567,167 @@ def test_allow_list_scan_ignores_response_view_fields() -> None:
     )
 
 
+def _obs(status: int, body: bytes) -> suite.Observed:
+    return suite.Observed(status, (("content-type", "application/json"),), body)
+
+
+def test_role_and_refusal_units() -> None:
+    """Layer 2 of the role matrix (no database): the refused-role comparator, the uniform
+    refusal rule of the positive control, the guard introspection and the foreign_project
+    leaf rule, each shown able to fail."""
+    forbidden = _obs(403, b'{"detail":"role_not_authorized"}')
+    state = {"n": 0}
+
+    def snap() -> suite.StateSnapshot:
+        return suite.StateSnapshot(db={"t": str(state["n"])}, storage="", outbound={})
+
+    def refused(outcome: dict[str, suite.Observed], write_on: str = "") -> suite.CellVerdict:
+        def send(cls: str) -> suite.Observed:
+            if cls == write_on:
+                state["n"] += 1
+            return outcome.get(cls, forbidden)
+
+        return suite.evaluate_refused_role(
+            method="POST", template="/x/{id}", slot="id", role="viewer", send=send, snapshot=snap
+        )
+
+    check("FTF-1504-ROLE", "a uniform 403 for a refused role passes", refused({}).passed)
+    check(
+        "FTF-1504-F-ROLE-LEAK",
+        "a refused role that is told the own row exists (404 vs 403) is RED",
+        not refused({"own": _obs(404, b'{"detail":"not_found"}')}).passed,
+    )
+    check(
+        "FTF-1504-F-ROLE-WRITE",
+        "a refused role whose request still writes is RED",
+        not refused({}, write_on="foreign_org").passed,
+    )
+    check(
+        "FTF-1504-F-ROLE-NOT-403",
+        "a refused role answered with anything but the typed 403 is RED",
+        not refused({k: _obs(404, b"{}") for k in ("own", "missing", "foreign_org")}).passed,
+    )
+
+    def control(own: suite.Observed, missing: suite.Observed, uniform: bool) -> bool:
+        return suite.evaluate_positive_control(
+            method="GET",
+            template="/x/{id}",
+            slot="id",
+            role="viewer",
+            send=lambda cls: own if cls == "own" else missing,
+            uniform_refusal_ok=uniform,
+        ).passed
+
+    check(
+        "FTF-1504-ROLE",
+        "a uniform 403 is accepted for a non-admin role",
+        control(forbidden, forbidden, True),
+    )
+    check(
+        "FTF-1504-F-UNIFORM-ADMIN",
+        "the organization admin never gets the uniform-refusal pass (vacuous stays RED)",
+        not control(forbidden, forbidden, False),
+    )
+    bad_body = _obs(400, b'{"detail":"invalid_body"}')
+    check(
+        "FTF-1504-F-UNIFORM-400",
+        "a body refusal (400) is never accepted as a uniform refusal",
+        not control(bad_body, bad_body, True),
+    )
+
+    # Guard introspection: the real app's role sets, generated from the guard closures.
+    import test_ftf_0103a as t0103a
+
+    from app.auth.rbac_middleware import Role, require_role
+
+    app = t0103a._build_real_app()
+    roles = suite.guard_roles(app, t0103a._flatten_routes)
+    check(
+        "FTF-1504-ROLE",
+        "every registered route-verb has an introspected role set",
+        set(suite.ROUTE_REGISTRY) <= set(roles),
+    )
+    check(
+        "FTF-1504-ROLE",
+        "the role sets are not trimmed to organization_admin",
+        any(len(r) > 1 for r in roles.values()) and all(roles.values()),
+    )
+    demo = FastAPI()
+
+    def resolver(request: Any) -> None:
+        return None
+
+    guard = require_role(
+        {Role.ORGANIZATION_ADMIN, Role.VIEWER},
+        principal_resolver=resolver,
+        role_lookup=lambda *a: None,
+    )
+    from fastapi import Depends
+
+    guard_dependency = Depends(guard)
+
+    @demo.get("/api/v1/organizations/{organization_id}/demo")
+    def _demo(ctx: Any = guard_dependency) -> None:
+        return None
+
+    got = suite.guard_roles(demo, t0103a._flatten_routes)
+    check(
+        "FTF-1504-ROLE",
+        f"guard_roles reads the guard's own allowed set ({got})",
+        got
+        == {
+            ("GET", "/api/v1/organizations/{organization_id}/demo"): frozenset(
+                {"organization_admin", "viewer"}
+            )
+        },
+    )
+
+    @demo.get("/api/v1/organizations/{organization_id}/unguarded")
+    def _unguarded() -> None:
+        return None
+
+    try:
+        suite.guard_roles(demo, t0103a._flatten_routes)
+        refused_unguarded = False
+    except suite.IdorSuiteError:
+        refused_unguarded = True
+    check(
+        "FTF-1504-F-UNGUARDED", "a route with no require_role guard is refused", refused_unguarded
+    )
+
+    # foreign_project leaf rule.
+    sys.path.insert(0, str(ROOT / "tests" / "security"))
+    import idor_live
+
+    base = "/api/v1/organizations/{organization_id}/projects/{project_id}"
+    leaf = suite.ROUTE_REGISTRY[("GET", base + "/datasets")]
+    nested = suite.ROUTE_REGISTRY[("GET", base + "/datasets/{dataset_id}")]
+    check(
+        "FTF-1504-ROLE",
+        "foreign_project is not applicable when P2 is the leaf row, and applies under it",
+        not idor_live.foreign_project_applies(list(leaf.path_slots), 1)
+        and idor_live.foreign_project_applies(list(nested.path_slots), 1)
+        and idor_live.foreign_project_applies(list(nested.path_slots), 2),
+    )
+    revoke = suite.ROUTE_REGISTRY[
+        ("POST", base + "/model-versions/{model_version_id}/roles/{role}/revoke")
+    ]
+    role_slot = revoke.path_slots[-1]
+    check(
+        "FTF-1504-SHAPE",
+        "the {role} path slot is registered as a non-row slot with a reason",
+        not role_slot.resolves_row and bool(role_slot.reason) and revoke.destructive,
+    )
+    check(
+        "FTF-1504-ROLE",
+        "every leak marker a seeder plants is generated into the scan",
+        idor_live.marker("bravo", "unit-probe") in idor_live.issued_markers("foreign_org")
+        and idor_live.marker("alpha-p2", "unit-probe")
+        in idor_live.issued_markers("foreign_project")
+        and idor_live.marker("alpha", "unit-probe") not in idor_live.issued_markers("foreign_org"),
+    )
+
+
 def main() -> None:
     live = test_registry_covers_live_surface()
     test_completeness_gate_is_able_to_fail(live)
@@ -574,6 +735,7 @@ def main() -> None:
     test_comparator_units()
     test_comparators()
     test_allow_list_scan_ignores_response_view_fields()
+    test_role_and_refusal_units()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
