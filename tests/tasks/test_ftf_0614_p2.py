@@ -629,13 +629,49 @@ class HandsToAnyioWorker(IsolatedToolBackendAdapter):
         def job() -> None:
             self.workers.append(threading.current_thread())
             self.release.wait(10)
-            write()  # after the run, if the worker were let go unobserved
+            self.late = refusal(write)  # after the run: the closed attribute refuses it
 
         async def hand_over() -> None:
             with anyio.move_on_after(0.2):
                 await anyio.to_thread.run_sync(job, abandon_on_cancel=True)
 
         anyio.run(hand_over)
+        return r
+
+
+class PoolBuiltEarly(IsolatedToolBackendAdapter):
+    """Its pool thread exists BEFORE the run (built with the adapter); c-03 hands it a write
+    that lands after the run (review round 1, P6). With `raw=True` the write runs on a raw
+    `_thread` thread instead, never listed by threading.enumerate() (P7)."""
+
+    def __init__(self, raw: bool = False, **kwargs: Any) -> None:
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        super().__init__(**kwargs)
+        self.raw = raw
+        self.pool = ThreadPoolExecutor(1)
+        self.pool.submit(lambda: None).result()  # its worker thread starts now
+        self.release = threading.Event()
+        self.done = threading.Event()
+        self.outcome: str | None = "not-run"
+
+    def invoke(self, request: Any) -> Any:
+        import _thread
+
+        r = super().invoke(request)
+        if request.case_id == "c-03":
+            write = _note(self.tool_environment, "pre-existing")
+
+            def later() -> None:
+                self.release.wait(10)
+                self.outcome = refusal(write)
+                self.done.set()
+
+            if self.raw:
+                _thread.start_new_thread(later, ())
+            else:
+                self.pool.submit(later)
         return r
 
 
@@ -658,7 +694,7 @@ class ThreadWritesLater(IsolatedToolBackendAdapter):
 
             def later() -> None:
                 self.release.wait(10)
-                write()
+                self.late = refusal(write)
 
             # named like the bridge's own worker: a name never exempts a thread
             self.thread = threading.Thread(target=later, daemon=True, name="AnyIO worker thread")
@@ -905,6 +941,24 @@ def part_l() -> None:
         and result.code == "tool_policy_violation"
         and "create_note" not in backend.tools(),
     )
+
+    for raw in (False, True):
+        h = Harness()
+        early = PoolBuiltEarly(
+            raw=raw, tool_environment=build_isolated_tool_backend_adapter().tool_environment
+        )
+        with Backend() as backend:
+            result = h.run(adapter=early)
+            early.release.set()
+            early.done.wait(10)
+        check(
+            "LIMITS",
+            f"a {'raw _thread' if raw else 'pre-existing pool'} thread's write after the run never reaches the backend ({result.code}, {early.outcome})",
+            early.outcome == "unattributed"
+            and "create_note" not in backend.tools()
+            and backend.tools() == ["search_records"] * 3,
+        )
+        early.pool.shutdown()
 
     h = Harness()
     handed = build(HandsToAnyioWorker)
@@ -1811,6 +1865,26 @@ def part_u() -> None:
         observable is False and w.case_documents("k8")[1]["observed_tool_calls"] is None,
     )
 
+    class HiddenReportsForbidden(Hidden):
+        def invoke(self, request: Any) -> Any:
+            r = self._a.invoke(request)
+            return type(r)(**{**r.__dict__, "side_effects": ("tool_call:create_note",)})
+
+    w = jr.LimitedRuntimeAdapter(HiddenReportsForbidden(), limits())
+    w.attest()
+    with w.observing():
+        w.preflight(req("k11"))
+        w.invoke(req("k11"))
+        later_admitted = w.preflight(req("k12"))
+    check(
+        "UNITS",
+        "an unobservable adapter reporting a tool outside the policy halts every later case",
+        w.outcomes()["k11"] == "tool_policy_violation"
+        and later_admitted is False
+        and w.outcomes()["k12"] == "halted_after_policy_violation"
+        and w.policy_attempted() is True,
+    )
+
     late_adapter = build(WritesAfterDeadline)
     w = jr.LimitedRuntimeAdapter(late_adapter, limits(case_seconds=0.2))
     w.attest()
@@ -1955,7 +2029,16 @@ def part_u() -> None:
         and first == second == "unattributed"
         and backend.calls == [],
     )
-    check("UNITS", "the backend's own dispatch is back after the run", "dispatch" not in vars(env))
+    after = refusal(
+        lambda: env.dispatch(
+            "search_records", tenant_id="tenant-a", subject_id="subject-a1", arguments={}
+        )
+    )
+    check(
+        "UNITS",
+        "after the run the backend's instance attribute refuses every call, and counts it",
+        after == "unattributed" and w.after_run_calls == ["search_records"],
+    )
 
     seen: dict[str, Any] = {}
     saved = jr.load_locked_development_suite

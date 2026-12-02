@@ -47,8 +47,12 @@ code=...)`, never a run and never a partial record:
      without an observable backend has `observed_tool_calls: null` in its trace (disclosed);
      its limits are judged on what it REPORTS: more than `max_steps` tool calls ->
      `max_steps_exceeded`, a tool outside the policy -> `tool_policy_violation` and no later
-     case runs. Disclosed in-process containment limit: a dispatch that bypasses the instance
-     attribute (`type(env).dispatch(env, ...)`) is not seen; the runner contains an adapter
+     case runs. After the run the instance attribute stays closed: every later call through it
+     is refused (a thread that existed before the run, a pool worker, a raw `_thread` thread).
+     A call that raised still uses one of the case's `max_steps` (the backend ran). Disclosed
+     in-process containment limit: a dispatch that bypasses the instance attribute
+     (`type(env).dispatch(env, ...)`, a bound method captured before the observation, the
+     original pulled out of the wrapper's closure) is not seen; the runner contains an adapter
      in its own process only, and real isolation of a target runtime (Section 7A.8: disposable
      test services/sandboxes) belongs to the adapter that runs it, not to this runner;
    * a hung case: after any missed deadline no further case runs (`halted_after_hung_case`,
@@ -363,6 +367,8 @@ class LimitedRuntimeAdapter:
         self._observer: _Observer | None = None
         self._hung: list[threading.Thread] = []
         self._unobserved_violation = False
+        # tools called through the backend's instance attribute after the run ended (all refused)
+        self.after_run_calls: list[str] = []
         self._policy_attempts_after = 0
         self.unattributed_calls = (
             0  # real dispatches no case's worker made (see run_development_suite)
@@ -444,10 +450,19 @@ class LimitedRuntimeAdapter:
 
         backend.dispatch = observed
         self._observer = observer
+        after_run = self.after_run_calls
+
+        def closed(tool_name: str, **_kwargs: Any) -> Any:
+            # the run is over: no thread -- one started before the run, a pool worker, a raw
+            # `_thread` thread -- reaches the backend through the instance attribute any more.
+            # The adapter is built fresh for each job, so this only closes a discarded instance.
+            after_run.append(tool_name)
+            raise ToolCallRefused("unattributed")
+
         try:
             yield True
         finally:
-            del backend.dispatch  # the instance attribute; the class method shows through again
+            backend.dispatch = closed
             self._observer = None
             self._policy_attempts_after = observer.policy_attempts
             with observer.lock:
