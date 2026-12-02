@@ -107,7 +107,7 @@ _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{0,63}")
 _HEADER = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,63}")
 # Control-plane TLS ruling (2026-12-02): https with the server verified (the system trust store,
 # FTF-H006's default context); plain http never.
-_PORTS = {"https": 443}
+HTTPS_PORT = 443
 # Hop-by-hop, transport or request headers a grant may not set or read as its version (`accept`
 # is the connector's own; a `proxy-*` header would address an intermediary, not the source).
 _RESERVED_HEADERS = frozenset(
@@ -210,15 +210,16 @@ def parse_rest_source_grant(
     if not value:
         raise SourceIngestionError("source_config_invalid")
     endpoint = _text(config["endpoint"], 2048)
+    if not endpoint.startswith("https://"):
+        # https only, spelled exactly (Control-plane TLS ruling): never plain http.
+        raise SourceIngestionError("source_config_invalid")
     try:
         parts = urlsplit(endpoint)
-        port = parts.port or _PORTS.get(parts.scheme)
+        port = parts.port or HTTPS_PORT
     except ValueError:
         raise SourceIngestionError("source_config_invalid") from None
     if (
-        parts.scheme not in _PORTS
-        or not parts.hostname
-        or port is None
+        not parts.hostname
         or parts.username is not None
         or parts.password is not None
         or parts.query

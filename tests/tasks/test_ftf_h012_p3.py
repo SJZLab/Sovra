@@ -198,6 +198,31 @@ def part_g() -> None:
             f"a plain http endpoint ({endpoint}) is never accepted (control-plane TLS ruling)",
             code_of(lambda endpoint=endpoint: grant(endpoint=endpoint)) == "source_config_invalid",
         )
+    check(
+        "G-TLS",
+        "the scheme is spelled exactly: HTTPS:// is refused",
+        code_of(lambda: grant(endpoint="HTTPS://api.example/v1")) == "source_config_invalid",
+    )
+    # Query parameter names are case-sensitive: names differing only in case are distinct.
+    for label, changes in (
+        (
+            "a cursor param differing from a fixed param by case",
+            {"cursor_param": "After", "params": {"after": "x"}},
+        ),
+        (
+            "a page size param differing from a fixed param by case",
+            {"page_size_param": "Limit", "params": {"limit": "x"}},
+        ),
+        (
+            "page size and cursor params differing by case",
+            {"cursor_param": "After", "page_size_param": "after"},
+        ),
+    ):
+        check(
+            "G-CASE",
+            f"{label} is accepted",
+            code_of(lambda changes=changes: grant(**changes)) is None,
+        )
     bad: dict[str, Any] = {
         "not a mapping": ["x"],
         "a missing key": {k: v for k, v in CONFIG.items() if k != "fields"},
