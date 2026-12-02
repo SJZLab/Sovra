@@ -337,8 +337,7 @@ def secret_backend_policy() -> ConnectionPolicy:
         allowed_schemes=frozenset({"http", "https"}),
         allowed_ports=frozenset(range(1, 65536)),
         explicit_private_allowlist=_SECRET_BACKEND_PRIVATE_NETWORKS,
-        allow_redirects=False,
-    )
+    )  # ConnectionPolicy's defaults: no redirects, max_redirects 0
 
 
 def _open(request: urllib.request.Request, timeout: float) -> tuple[int, Mapping[str, str], bytes]:
