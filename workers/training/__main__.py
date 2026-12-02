@@ -32,6 +32,19 @@ optional JSON file with the facts no store records yet: `model` (FTF-0702 `Model
 `train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
 estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
 
+FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
+database path as the device lease; `apps/api` is put on the path for these commands only):
+
+- `validate-environment ... --record-organization-id <org>` also stores the result (SUPPORTED, or
+  BLOCKED with the failed probe) for that organization with this worker's identity
+  (`SOVRA_TRAINING_WORKER_ID`, required with the flag). The exit code is unchanged (0 / 3).
+- `record-auto-inputs` verifies the approved base artifact (FTF-0706), derives and stores its model
+  facts, and stores the FTF-0510 token statistics of the locked split manifest's train records
+  (`--train-records`: JSON lines `{"record_id", "messages", "metadata"}`, each checked against the
+  frozen manifest). Object store: the `SOVRA_STORAGE_S3_*` variables plus `--artifact-bucket` and
+  `--tenant-key-prefix`. Exit 0 when recorded, 3 when refused (`{"status": "REFUSED", "code"}`),
+  2 for a usage error.
+
 `provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
 Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
 security controls and launches the denial probes (`provisioning_security_policies`). It prints the
@@ -39,6 +52,14 @@ typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only g
 `ProvisioningBlocked` (every missing, weak or unproven control, and no manifest) as one JSON object,
 optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
 usage error.
+
+`byoc-kubernetes submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider (FTF-0804,
+Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and `--project-id` to
+one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission first (the same
+flags as `provisioning-security admit`) and creates the Kubernetes Job only when the namespace is
+ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that tenant only. Each
+prints the typed result as one JSON object and exits 0 when the operation succeeded, 3 when it was
+blocked or refused and 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -55,6 +76,13 @@ from pathlib import Path
 from typing import Any
 
 from workers.training.auto_config_rule_engine import ModelFacts
+from workers.training.byoc_kubernetes_provider import (
+    AdmissionPolicy,
+    BYOCKubernetesProvider,
+    KubernetesJobBlocked,
+    KubernetesJobRefused,
+    KubernetesJobRequest,
+)
 from workers.training.compute_estimation import (
     ComputeEstimate,
     EstimateRequest,
@@ -106,6 +134,22 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument("--min-free-storage-gb", type=int, required=True)
     validate.add_argument("--work-dir", default=None)
     validate.add_argument("--allow-development-host", action="store_true")
+    validate.add_argument("--record-organization-id", default=None)
+    record = commands.add_parser(
+        "record-auto-inputs", help="record the AUTO model facts and token statistics"
+    )
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--artifact-id",
+        "--split-manifest-id",
+        "--train-records",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        record.add_argument(flag, required=True)
+    record.add_argument("--work-dir", default=None)
+    record.set_defaults(handler=_record_auto_inputs)
     inventory = commands.add_parser(
         "compute-inventory", help="the local_nvidia provider's real GPU inventory"
     )
@@ -164,7 +208,46 @@ def _parser() -> argparse.ArgumentParser:
     admit.add_argument("--writable-root-filesystem", action="store_true")
     admit.add_argument("--evidence-out", default=None)
     security.set_defaults(handler=_provisioning_security)
+
+    byoc = commands.add_parser(
+        "byoc-kubernetes", help="the byoc_kubernetes provider: one tenant's Kubernetes jobs"
+    )
+    byoc_ops = byoc.add_subparsers(dest="byoc_command", required=True)
+    submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
+    _byoc_scope(submit)
+    submit.add_argument("--service-account", required=True)
+    submit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    submit.add_argument("--probe-image", required=True)
+    submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--holder-ref", required=True)
+    submit.add_argument("--image", required=True)
+    submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
+    submit.add_argument("--cpu-millicores", type=int, required=True)
+    submit.add_argument("--memory-mib", type=int, required=True)
+    submit.add_argument("--ephemeral-storage-mib", type=int, required=True)
+    submit.add_argument("--gpu-count", type=int, required=True)
+    submit.add_argument("--active-deadline-seconds", type=int, required=True)
+    submit.add_argument("--evidence-out", default=None)
+    submit.set_defaults(byoc_run=_byoc_submit)
+    for byoc_name, byoc_text, byoc_run in (
+        ("status", "read a job's real state", _byoc_status),
+        ("logs", "read a job's bounded log", _byoc_logs),
+        ("cancel", "delete a job and verify nothing of it remains", _byoc_cancel),
+    ):
+        byoc_op = byoc_ops.add_parser(byoc_name, help=byoc_text)
+        _byoc_scope(byoc_op)
+        byoc_op.add_argument("--lease-id", required=True)
+        if byoc_run is _byoc_logs:
+            byoc_op.add_argument("--limit-bytes", type=int, default=65536)
+        byoc_op.set_defaults(byoc_run=byoc_run)
+    byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _byoc_scope(op: argparse.ArgumentParser) -> None:
+    for flag in ("--context", "--namespace", "--organization-id", "--project-id"):
+        op.add_argument(flag, required=True)
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -207,6 +290,74 @@ def _provisioning_security(
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
 
 
+def _job_labels(items: Sequence[str]) -> dict[str, str]:
+    labels = dict(item.split("=", 1) for item in items if "=" in item)
+    if len(labels) != len(items):
+        raise ValueError("every --job-label must be KEY=VALUE, each key once")
+    return labels
+
+
+def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    command = json.loads(args.command_json)
+    if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
+        raise ValueError("--command-json must be a JSON array of strings")
+    request = KubernetesJobRequest(
+        holder_ref=args.holder_ref,
+        image=args.image,
+        command=tuple(command),
+        cpu_millicores=args.cpu_millicores,
+        memory_mib=args.memory_mib,
+        ephemeral_storage_mib=args.ephemeral_storage_mib,
+        gpu_count=args.gpu_count,
+        active_deadline_seconds=args.active_deadline_seconds,
+    )
+    return asyncio.run(provider.provision(request))
+
+
+def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_status(args.lease_id))
+
+
+def _byoc_logs(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_logs(args.lease_id, args.limit_bytes))
+
+
+def _byoc_cancel(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.terminate(args.lease_id))
+
+
+def _byoc_kubernetes(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        admission = None
+        if args.byoc_run is _byoc_submit:
+            admission = AdmissionPolicy(
+                service_account=args.service_account,
+                job_labels=_job_labels(args.job_label),
+                probe_image=args.probe_image,
+                allowed_egress=_endpoint(args.allowed_egress),
+                denied_egress=_endpoint(args.denied_egress),
+            )
+        provider = BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(args.context),
+            organization_id=args.organization_id,
+            project_id=args.project_id,
+            namespace=args.namespace,
+            admission=admission,
+        )
+        result = args.byoc_run(provider, args)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    text = json.dumps(result.to_dict(), sort_keys=True)
+    print(text)
+    if getattr(args, "evidence_out", None):
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused)
+    return EXIT_BLOCKED if failed else EXIT_SUPPORTED
+
+
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
     """The durable store, built only for the lease commands: it needs `apps/api` importable."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
@@ -215,6 +366,110 @@ def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> 
     return SqlLeaseStore.from_environment(
         environ, organization_id, request_id=f"device-lease-{uuid.uuid4()}"
     )
+
+
+def _api_on_path() -> None:
+    api = str(Path(__file__).resolve().parents[2] / "apps" / "api")
+    if sys.path.count(api) == 0:
+        sys.path.insert(0, api)
+
+
+def _canonical_id(value: str, name: str) -> uuid.UUID:
+    parsed = uuid.UUID(value)
+    if str(parsed) != value:
+        raise ValueError(f"{name} must be a canonical lowercase UUID")
+    return parsed
+
+
+def _train_records(path: str) -> dict[str, dict[str, object]]:
+    records: dict[str, dict[str, object]] = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle.read().splitlines():
+            if not line or line.isspace():
+                continue
+            item = json.loads(line)
+            if type(item) is not dict or set(item) != {"record_id", "messages", "metadata"}:
+                raise ValueError("each train record is {record_id, messages, metadata}")
+            record_id = item["record_id"]
+            if type(record_id) is not str or record_id in records:
+                raise ValueError("train record ids are unique strings")
+            records[record_id] = {"messages": item["messages"], "metadata": item["metadata"]}
+    return records
+
+
+def _artifact_connection(environ: Mapping[str, str], bucket: str, prefix: str) -> Any:
+    from app.artifacts.private_s3_artifact_resolver import PrivateS3ConnectionConfig
+    from app.services.storage_semantics_client import S3Credentials, S3Endpoint
+    from workers.training.object_store_probe import ENV_VARS
+
+    values = {k: environ.get(v, "").strip() for k, v in ENV_VARS.items()}
+    del values["bucket"]  # the artifact bucket is a command argument, not the probe's bucket
+    if any(not v for v in values.values()) or not values["port"].isdigit():
+        raise ValueError("the SOVRA_STORAGE_S3_* variables are not all set")
+    return PrivateS3ConnectionConfig(
+        endpoint=S3Endpoint(
+            scheme=values["scheme"],
+            host=values["host"],
+            port=int(values["port"]),
+            region=values["region"],
+        ),
+        credentials=S3Credentials(access_key=values["access_key"], secret_key=values["secret_key"]),
+        expected_bucket=bucket,
+        tenant_key_prefix=prefix,
+    )
+
+
+def _record_auto_inputs(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    del host
+    _api_on_path()
+    from app.training.auto_inputs_store import AutoInputsRecordError
+    from workers.training import auto_input_recording as recording
+    from workers.training.auto_input_derivation import AutoInputDerivationError
+    from workers.training.base_artifact_loading import BaseArtifactLoadError
+
+    try:
+        organization_id = _canonical_id(args.organization_id, "organization id")
+        ids = {
+            name: _canonical_id(getattr(args, name), name)
+            for name in ("project_id", "artifact_id", "split_manifest_id")
+        }
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must exist")
+        records = _train_records(args.train_records)
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        factory = recording.session_factory_from_environment(environ)
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        recorded = recording.record_artifact_inputs(
+            factory,
+            organization_id,
+            project_id=ids["project_id"],
+            artifact_id=ids["artifact_id"],
+            split_manifest_id=ids["split_manifest_id"],
+            train_records=records,
+            connection=connection,
+            work_dir=Path(work_dir),
+            request_id=f"record-auto-inputs-{uuid.uuid4()}",
+        )
+    except (BaseArtifactLoadError, AutoInputDerivationError, AutoInputsRecordError) as exc:
+        print(json.dumps({"status": "REFUSED", "code": exc.code}, sort_keys=True))
+        return EXIT_BLOCKED
+    print(
+        json.dumps(
+            {
+                "status": "RECORDED",
+                "model_facts_id": str(recorded.model_facts_id),
+                "token_statistics_id": str(recorded.token_statistics_id),
+            },
+            sort_keys=True,
+        )
+    )
+    return EXIT_SUPPORTED
 
 
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
@@ -402,6 +657,14 @@ def main(
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
     try:
+        record_org = (
+            None
+            if args.record_organization_id is None
+            else _canonical_id(args.record_organization_id, "organization id")
+        )
+        worker_id = environ.get("SOVRA_TRAINING_WORKER_ID", "")
+        if record_org is not None and not worker_id:
+            raise ValueError("SOVRA_TRAINING_WORKER_ID is required to record the profile")
         requirements = EnvironmentRequirements(
             min_gpu_vram_gb=args.min_gpu_vram_gb,
             require_bf16=_REQUIRES_BF16[args.precision],
@@ -414,7 +677,25 @@ def main(
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
     result = validate_nvidia_environment(requirements, host)
-    print(json.dumps(result.to_dict(), sort_keys=True))
+    output = result.to_dict()
+    if record_org is not None:
+        _api_on_path()
+        from workers.training import auto_input_recording as recording
+
+        try:
+            factory = recording.session_factory_from_environment(environ)
+        except ValueError as exc:
+            print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+            return EXIT_USAGE
+        profile_id = recording.record_hardware_profile_result(
+            factory,
+            record_org,
+            result,
+            worker_id=worker_id,
+            request_id=f"validate-environment-{uuid.uuid4()}",
+        )
+        output = {**output, "recorded_profile_id": str(profile_id)}
+    print(json.dumps(output, sort_keys=True))
     return EXIT_SUPPORTED if isinstance(result, SupportedNvidiaProfile) else EXIT_BLOCKED
 
 

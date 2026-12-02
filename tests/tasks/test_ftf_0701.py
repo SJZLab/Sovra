@@ -512,13 +512,29 @@ def contract_findings(openapi_text: str, schema_text: str, mod: ModuleType) -> l
     }:
         out.append("no other component schema")
     refused = ((root.get("components") or {}).get("responses") or {}).get("Refused") or {}
+    # FTF-0702-P2 (additive): the optional Section 15.2 `impact` of the AUTO truncation refusal.
+    impact_keys = [
+        "selected_max_seq_length",
+        "records_over",
+        "max_tokens",
+        "model_max_context_tokens",
+        "fit_longest_max_seq_length",
+    ]
     if (refused.get("content") or {}).get("application/json", {}).get("schema") != {
         "type": "object",
         "required": ["detail"],
         "additionalProperties": False,
-        "properties": {"detail": {"type": "string"}},
+        "properties": {
+            "detail": {"type": "string"},
+            "impact": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": impact_keys,
+                "properties": {k: {"type": "integer", "minimum": 0} for k in impact_keys},
+            },
+        },
     }:
-        out.append("the Refused response is a closed {detail}")
+        out.append("the Refused response is a closed {detail} plus the optional AUTO impact")
     # domain shapes
     codes = defs.get("TrainingExperimentErrorCode") or {}
     if (
@@ -845,10 +861,11 @@ def route_suite(mod: ModuleType) -> None:
             "POST",
             "name, config and key reach the store exactly as sent",
             (
-                # FTF-0702: the router also hands the store its AUTO inputs provider (the
-                # production default here: nothing recorded, so AUTO refuses typed).
+                # FTF-0702: the router also hands the store its AUTO inputs provider. The
+                # production default is None: the store then reads the recorded inputs in the
+                # request's own tenant session (FTF-0702-P2 `RecordedAutoInputs`).
                 set(kwargs) == {"name", "config_body", "idempotency_key", "actor", "auto_inputs"}
-                and kwargs["auto_inputs"] is mod.NO_RECORDED_AUTO_INPUTS
+                and kwargs["auto_inputs"] is None
                 and kwargs["name"] == "exp é"
                 and kwargs["idempotency_key"] == " key ~"
                 and kwargs["config_body"] == body["config"]

@@ -33,7 +33,7 @@ from typing import Any, Final
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from workers.training.auto_config_rule_engine import NO_RECORDED_AUTO_INPUTS, AutoInputsProvider
+from workers.training.auto_config_rule_engine import AutoInputsProvider
 
 from app.auth.rbac_middleware import (
     ALL_ROLES,
@@ -195,11 +195,13 @@ def build_training_experiment_router(
     *,
     principal_resolver: PrincipalResolver = default_principal_resolver,
     role_lookup: RoleLookup = default_role_lookup,
-    auto_inputs: AutoInputsProvider = NO_RECORDED_AUTO_INPUTS,
+    auto_inputs: AutoInputsProvider | None = None,
 ) -> APIRouter:
     """`auto_inputs` supplies the FTF-0702 AUTO inputs the API cannot read itself (the worker's
-    hardware profile, model architecture facts, token statistics). Today nothing records them where
-    the API can read them, so the default refuses AUTO with a typed `auto_*` code (Law 17)."""
+    hardware profile, model architecture facts, token statistics). The default (None) is the
+    production provider, `RecordedAutoInputs` over the request's tenant-scoped session
+    (FTF-0702-P2): it reads what the training worker recorded; a missing, expired or blocked input
+    stays a typed `auto_*` 409 (Law 17)."""
     router = APIRouter()
     read_dependency = Depends(
         require_role(READ_ROLES, principal_resolver=principal_resolver, role_lookup=role_lookup)
@@ -240,6 +242,11 @@ def build_training_experiment_router(
         except TenantContextError:
             raise _not_found() from None
         except TrainingExperimentError as exc:
+            if exc.impact is not None:
+                # Section 15.2: the truncation impact the user decides on (counts only).
+                return JSONResponse(
+                    {"detail": exc.code, "impact": exc.impact}, status_code=exc.status
+                )
             raise HTTPException(status_code=exc.status, detail=exc.code) from None
         return JSONResponse(body, status_code=200 if replayed else 201)
 

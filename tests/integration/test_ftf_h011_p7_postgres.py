@@ -530,13 +530,20 @@ def section_raw(env: p2.Env, xlsx: dict[str, Any]) -> None:
 
 
 def downgrade_fails_closed(url: str) -> None:
+    # The refused downgrade rolls back as a whole, so the database must stay exactly where it was.
+    # That is the head of main, which is 0045 only until a later migration lands (0046 did on
+    # 2026-12-01), so compare with the revision read before the attempt, never with a literal.
+    before = p2._alembic(["current"], url).stdout.strip()
     done = p2._alembic(["downgrade", "0044_compute_device_leases"], url)
     check(
         f"downgrade fails closed while an XLSX row exists (exit {done.returncode})",
         done.returncode != 0 and "ck_dataset_mappings_importer" in (done.stderr + done.stdout),
     )
-    heads = p2._alembic(["current"], url).stdout
-    check(f"the database stays at 0045 ({heads.strip()!r})", "0045_dataset_mappings_p7" in heads)
+    after = p2._alembic(["current"], url).stdout.strip()
+    check(
+        f"the database does not move: {before!r} before, {after!r} after",
+        bool(before) and after == before,
+    )
 
 
 def main() -> None:
