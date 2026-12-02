@@ -1,0 +1,843 @@
+"""vLLM serving controller on the local NVIDIA provider (FTF-1003-P2; FINE_TUNING_FACTORY_RELEASE_1
+.md Sections 6.22, 34-36, 65.1, 77.3-77.6).
+
+Refined from the packet path `services/serving-controller/vllm/vllm_serving_controller.py` (see the
+P1 compiler). The Factory owns this controller around the pinned vLLM engine; the engine runs as a
+separate process from its own environment (workers/deploy/vllm_engine) and this module never
+imports it.
+
+`ServingController.start` runs ONE deployment in the foreground (the operator runs
+`python -m workers.deploy serving start` under their process manager), in this order, and every
+step before the launch refuses with a typed result and starts no process:
+
+  1. approval: the record store's gate (an approved, content-verified, weight-backed version of
+     this organization and project; `app.serving.serving_deployment_store.approve_for_serving`);
+  2. compile: the P1 compiler re-resolves the artifact under a declared approved root and
+     re-computes its digest against the version's registry digest (`artifact_digest_mismatch`);
+  3. the pinned release's own parser on the compiled inputs and the installed engine's identity
+     (`validate_with_pinned_vllm`; no engine environment is `blocked`);
+  4. the endpoint key from its secret reference (`secret_unavailable`, blocked);
+  5. a GPU lease from the local provider (`LocalNvidiaProvider.provision`): no GPU, no qualified
+     device or a busy device is the provider's typed BLOCKED / REFUSED answer;
+  6. the record in state `starting` (`provider_ref` = the lease);
+  7. the engine process: `<engine python> -I -m vllm.entrypoints.cli.main serve <compiled argv>`,
+     from an EMPTY environment plus the compiled allow-list and the launch variables only
+     (`LAUNCH_VARIABLES`: the key, the leased device, private HOME/TMP/cache directories, a fixed
+     PATH). Nothing is inherited from the controller's environment.
+
+Then it supervises. State comes from the real process and a real probe, never a timer:
+`starting` -> `ready` only when the engine's own `/health` answers 200, an unauthenticated
+`/v1/models` is refused 401, the authenticated `/v1/models` lists exactly the served name and a
+bounded, uncached chat completion (unique nonce, prefix caching disabled, one token) answers 200
+with a choice. A running engine that stops answering is `unknown`, never `failed` or `ready`; an
+exited engine is `failed` (`engine_exited`); an engine that serves WITHOUT authentication is
+stopped and `failed` (`authentication_not_enforced`); no readiness within the startup bound is
+`failed` (`startup_timeout`). Every failure terminates the engine, verifies its exit and releases
+the lease before the record goes `terminated`. SIGTERM/SIGINT is a stop: terminate the process
+group (TERM, bounded grace, KILL), verify the exit, release the lease, `terminated`. An exit that
+cannot be verified is `failed` (`termination_unverified`) and the lease is KEPT: the device may
+still be in use.
+
+The controller's own `/health/live` and `/health/ready` (Section 36) are served on the declared
+bind address and health port while it supervises: live = the engine process is running, ready = the
+latest full probe succeeded within two probe intervals. Content-free JSON bodies.
+
+`status` is read-only: the record plus what the controller's health endpoint answers now; a live
+record whose controller does not answer is reported `unknown` (`controller_unreachable`), never
+its last recorded state. `stop` signals the controller recorded in the run file (pid and process
+start time must match, so a reused pid is never signalled); if the controller is gone it stops the
+recorded engine group itself, verifies, releases the lease and closes the record; with no run file
+the engine's state cannot be known and the answer is `engine_state_unknown` (blocked), lease kept.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
+    ENGINE_PYTHON,
+    VLLM_PINNED_VERSION,
+    CompiledServingInputs,
+    ServingDeclaration,
+    VerifiedArtifactRef,
+    VllmServingConfigError,
+    check_vllm_arguments,
+    compile_serving_inputs,
+    validate_with_pinned_vllm,
+)
+from workers.training.local_nvidia_provider import (
+    ComputeLease,
+    ComputeRequest,
+    LeaseRefused,
+    ProviderBlocked,
+    TerminationResult,
+)
+
+__all__ = [
+    "ENGINE_MODULE",
+    "LAUNCH_VARIABLES",
+    "ApprovedVersion",
+    "DeploymentRow",
+    "EngineProbe",
+    "HttpEngineProbe",
+    "ProbeResult",
+    "ServingController",
+    "ServingHealth",
+    "ServingOutcome",
+    "ServingSettings",
+    "ServingStatus",
+    "engine_environment",
+]
+
+PROVIDER: Final = "local_nvidia"
+ENGINE_MODULE: Final = ("-I", "-m", "vllm.entrypoints.cli.main", "serve")
+# The only variables the launcher adds to the compiled allow-list (P1 `ENGINE_ENVIRONMENT`).
+LAUNCH_VARIABLES: Final = frozenset(
+    {"VLLM_API_KEY", "CUDA_VISIBLE_DEVICES", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PATH"}
+)
+FIXED_PATH: Final = "/usr/bin:/bin"
+_KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_PROBE_TIMEOUT_S: Final = 10.0
+_MAX_PROBE_BODY: Final = 1 << 20
+_RUN_FILE_MODE: Final = 0o600
+
+
+# -- ports ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ApprovedVersion:
+    organization_id: str
+    project_id: str
+    model_version_id: str
+    weights_digest: str
+    source_uri: str
+
+
+@dataclass(frozen=True)
+class DeploymentRow:
+    id: str
+    project_id: str
+    model_version_id: str
+    deployment_key: str
+    serving_provider: str
+    serving_config_sha256: str
+    weights_digest: str
+    vllm_version: str
+    endpoint: str
+    health_endpoint: str
+    provider_ref: str
+    state: str
+    failure_code: str | None
+
+
+class ServingStore(Protocol):
+    def approve(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> ApprovedVersion: ...
+
+    def create(self, **fields: object) -> DeploymentRow: ...
+
+    def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> DeploymentRow: ...
+
+    def transition(
+        self,
+        project_id: uuid.UUID,
+        deployment_id: uuid.UUID,
+        *,
+        observed: str,
+        state: str,
+        failure_code: str | None = None,
+    ) -> DeploymentRow: ...
+
+
+class SecretSource(Protocol):
+    def resolve(self, reference: str) -> str: ...
+
+
+class LeaseProvider(Protocol):
+    def provision_now(
+        self, request: ComputeRequest
+    ) -> ComputeLease | ProviderBlocked | LeaseRefused: ...
+
+    def terminate_now(self, lease_id: str) -> TerminationResult | LeaseRefused: ...
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    ready: bool
+    code: str
+
+
+class EngineProbe(Protocol):
+    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult: ...
+
+
+# -- settings ------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ServingSettings:
+    """What the operator declares for this host (environment `SOVRA_SERVING_*`)."""
+
+    bind_host: str
+    port: int
+    health_port: int
+    api_key_secret_ref: str
+    approved_roots: tuple[Path, ...]
+    run_dir: Path
+    min_vram_bytes: int
+    startup_timeout_s: float = 900.0
+    probe_interval_s: float = 5.0
+    stop_grace_s: float = 30.0
+
+    @classmethod
+    def from_environment(cls, env: Mapping[str, str]) -> ServingSettings:
+        def required(name: str) -> str:
+            value = env.get(name, "")
+            if not value:
+                raise ValueError(f"{name} is not set")
+            return value
+
+        roots = tuple(Path(p) for p in required("SOVRA_SERVING_APPROVED_ROOTS").split(os.pathsep))
+        if not all(root.is_absolute() for root in roots):
+            raise ValueError("SOVRA_SERVING_APPROVED_ROOTS must hold absolute paths")
+        run_dir = Path(required("SOVRA_SERVING_RUN_DIR"))
+        if not run_dir.is_absolute():
+            raise ValueError("SOVRA_SERVING_RUN_DIR must be an absolute path")
+        return cls(
+            bind_host=required("SOVRA_SERVING_BIND_HOST"),
+            port=int(required("SOVRA_SERVING_PORT")),
+            health_port=int(required("SOVRA_SERVING_HEALTH_PORT")),
+            api_key_secret_ref=required("SOVRA_SERVING_API_KEY_REF"),
+            approved_roots=roots,
+            run_dir=run_dir,
+            min_vram_bytes=int(float(required("SOVRA_SERVING_MIN_VRAM_GB")) * (1 << 30)),
+            startup_timeout_s=_bounded(env, "SOVRA_SERVING_STARTUP_TIMEOUT_S", 900.0, 1.0, 7200.0),
+            probe_interval_s=_bounded(env, "SOVRA_SERVING_PROBE_INTERVAL_S", 5.0, 0.1, 60.0),
+            stop_grace_s=_bounded(env, "SOVRA_SERVING_STOP_GRACE_S", 30.0, 0.1, 600.0),
+        )
+
+    def declaration(self) -> ServingDeclaration:
+        return ServingDeclaration(
+            bind_host=self.bind_host,
+            ports=(self.port,),
+            api_key_secret_ref=self.api_key_secret_ref,
+            approved_roots=self.approved_roots,
+        )
+
+
+def _bounded(env: Mapping[str, str], name: str, default: float, low: float, high: float) -> float:
+    raw = env.get(name)
+    value = default if raw is None else float(raw)
+    if not low <= value <= high:
+        raise ValueError(f"{name} must lie in [{low}, {high}]")
+    return value
+
+
+def _address(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+# -- results -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ServingOutcome:
+    """A start/stop answer. `status` is STARTED | TERMINATED | FAILED | BLOCKED | REFUSED."""
+
+    status: str
+    code: str | None = None
+    deployment: DeploymentRow | None = None
+    blocked_external: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        body: dict[str, object] = {"provider": PROVIDER, "status": self.status}
+        if self.code is not None:
+            body["code"] = self.code
+        if self.blocked_external:
+            body["blocked_external"] = True
+        if self.deployment is not None:
+            body["deployment"] = _row_dict(self.deployment)
+        return body
+
+    @property
+    def ok(self) -> bool:
+        return self.status in {"STARTED", "TERMINATED"}
+
+
+@dataclass(frozen=True)
+class ServingStatus:
+    deployment: DeploymentRow
+    observed_state: str
+    observation: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": PROVIDER,
+            "status": "STATUS",
+            "deployment": _row_dict(self.deployment),
+            "observed_state": self.observed_state,
+            "observation": self.observation,
+        }
+
+
+@dataclass(frozen=True)
+class ServingHealth:
+    """HTTP status codes the controller's health endpoint answered (0 = no answer)."""
+
+    deployment_id: str
+    live_status: int
+    ready_status: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "provider": PROVIDER,
+            "status": "HEALTH",
+            "deployment_id": self.deployment_id,
+            "live": self.live_status == 200,
+            "ready": self.ready_status == 200,
+            "live_status": self.live_status,
+            "ready_status": self.ready_status,
+        }
+
+
+def _row_dict(row: DeploymentRow) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "model_version_id": row.model_version_id,
+        "deployment_key": row.deployment_key,
+        "serving_provider": row.serving_provider,
+        "serving_config_sha256": row.serving_config_sha256,
+        "weights_digest": row.weights_digest,
+        "vllm_version": row.vllm_version,
+        "endpoint": row.endpoint,
+        "health_endpoint": row.health_endpoint,
+        "provider_ref": row.provider_ref,
+        "state": row.state,
+        "failure_code": row.failure_code,
+    }
+
+
+# -- the engine probe ----------------------------------------------------------------------------
+
+
+def _no_proxy_opener() -> urllib.request.OpenerDirector:
+    # The engine and the controller are on the declared private address; no proxy is ever used.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http(
+    method: str, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None
+) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+    try:
+        with _no_proxy_opener().open(request, timeout=_PROBE_TIMEOUT_S) as response:
+            return response.status, response.read(_MAX_PROBE_BODY)
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, b""
+
+
+def _json(body: bytes) -> Any:
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+class HttpEngineProbe:
+    """The readiness probe against the engine's own OpenAI-compatible API (Section 36)."""
+
+    def __init__(self, http: Callable[..., tuple[int, bytes]] = _http) -> None:
+        self._http = http
+
+    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult:
+        base = f"http://{endpoint}"
+        status, _ = self._http("GET", f"{base}/health")
+        if status != 200:
+            return ProbeResult(False, "engine_health_unavailable")
+        status, _ = self._http("GET", f"{base}/v1/models")
+        if status != 401:
+            return ProbeResult(False, "authentication_not_enforced" if status == 200 else
+                               "engine_api_unavailable")  # fmt: skip
+        auth = {"Authorization": f"Bearer {api_key}"}
+        status, body = self._http("GET", f"{base}/v1/models", headers=auth)
+        models = _json(body) if status == 200 else None
+        ids = [m.get("id") for m in models.get("data", [])] if isinstance(models, dict) else None
+        if ids != [served_model_name]:
+            return ProbeResult(False, "served_model_missing")
+        nonce = secrets.token_hex(16)
+        request = {
+            "model": served_model_name,
+            "messages": [{"role": "user", "content": f"readiness probe {nonce}"}],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        status, body = self._http(
+            "POST",
+            f"{base}/v1/chat/completions",
+            headers={**auth, "Content-Type": "application/json"},
+            body=json.dumps(request).encode(),
+        )
+        answer = _json(body) if status == 200 else None
+        choices = answer.get("choices") if isinstance(answer, dict) else None
+        if not isinstance(choices, list) or not choices:
+            return ProbeResult(False, "inference_probe_failed")
+        return ProbeResult(True, "ready")
+
+
+# -- process identity ----------------------------------------------------------------------------
+
+
+def process_start_time(pid: int) -> int | None:
+    """The kernel's start time of `pid` (clock ticks since boot), or None when it is not running.
+    A pid is only ever signalled when its start time matches the recorded one."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return None
+    fields = stat.rsplit(")", 1)[-1].split()
+    return int(fields[19]) if len(fields) > 19 else None
+
+
+def _alive(pid: int, start_time: int) -> bool:
+    return process_start_time(pid) == start_time
+
+
+def engine_environment(
+    compiled: CompiledServingInputs, *, api_key: str, device_uuid: str, run_dir: Path
+) -> dict[str, str]:
+    """The engine's complete environment: the compiled allow-list plus `LAUNCH_VARIABLES`."""
+    launch = {
+        "VLLM_API_KEY": api_key,
+        "CUDA_VISIBLE_DEVICES": device_uuid,
+        "HOME": str(run_dir / "home"),
+        "TMPDIR": str(run_dir / "tmp"),
+        "XDG_CACHE_HOME": str(run_dir / "cache"),
+        "PATH": FIXED_PATH,
+    }
+    return {**compiled.environment, **launch}
+
+
+class _V6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+# -- the controller ------------------------------------------------------------------------------
+
+
+@dataclass
+class _Supervision:
+    row: DeploymentRow
+    process: subprocess.Popen[bytes]
+    start_time: int
+    lease_id: str
+    last_ready_at: float | None = None
+    stop: threading.Event = field(default_factory=threading.Event)
+
+
+class ServingController:
+    def __init__(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        settings: ServingSettings,
+        store: ServingStore,
+        secrets_source: SecretSource,
+        provider: LeaseProvider,
+        probe: EngineProbe | None = None,
+        engine_command: Sequence[str] | None = None,
+        validate: Callable[[CompiledServingInputs], object] = validate_with_pinned_vllm,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        emit: Callable[[dict[str, object]], None] = lambda _event: None,
+    ) -> None:
+        self._organization_id = organization_id
+        self._settings = settings
+        self._store = store
+        self._secrets = secrets_source
+        self._provider = provider
+        self._probe = probe or HttpEngineProbe()
+        self._engine_command = tuple(engine_command or (str(ENGINE_PYTHON), *ENGINE_MODULE))
+        self._validate = validate
+        self._clock = clock
+        self._sleep = sleep
+        self._emit = emit
+        self._supervision: _Supervision | None = None
+
+    # -- start -----------------------------------------------------------------------------------
+
+    def start(
+        self,
+        *,
+        project_id: uuid.UUID,
+        model_version_id: uuid.UUID,
+        deployment_key: str,
+        serving: Mapping[str, object],
+    ) -> ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        if not isinstance(deployment_key, str) or _KEY.fullmatch(deployment_key) is None:
+            return ServingOutcome("REFUSED", "invalid_request")
+        try:
+            approved = self._store.approve(project_id, model_version_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        compiled = self._compile(approved, deployment_key, serving)
+        if isinstance(compiled, ServingOutcome):
+            return compiled
+        try:
+            self._validate(compiled)
+        except VllmServingConfigError as exc:
+            return ServingOutcome(
+                "BLOCKED" if exc.state == "blocked" else "REFUSED",
+                exc.code,
+                blocked_external=exc.state == "blocked",
+            )
+        try:
+            api_key = self._secrets.resolve(self._settings.api_key_secret_ref)
+        except Exception:  # noqa: BLE001 -- every secret failure is the same typed block
+            return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
+        if not api_key:
+            return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
+        holder = f"serving:{project_id}:{deployment_key}"
+        lease = self._provider.provision_now(ComputeRequest(holder, self._settings.min_vram_bytes))
+        if isinstance(lease, ProviderBlocked):
+            return ServingOutcome("BLOCKED", lease.code, blocked_external=lease.blocked_external)
+        if isinstance(lease, LeaseRefused):
+            return ServingOutcome("REFUSED", lease.code)
+        try:
+            row = self._store.create(
+                project_id=project_id,
+                model_version_id=model_version_id,
+                deployment_key=deployment_key,
+                serving_provider=PROVIDER,
+                serving_config_sha256=compiled.serving_config_sha256,
+                weights_digest=compiled.weights_digest,
+                vllm_version=VLLM_PINNED_VERSION,
+                endpoint=_address(self._settings.bind_host, self._settings.port),
+                health_endpoint=_address(self._settings.bind_host, self._settings.health_port),
+                provider_ref=lease.lease_id,
+            )
+        except ServingDeploymentError as exc:
+            self._provider.terminate_now(lease.lease_id)
+            return ServingOutcome("REFUSED", exc.code)
+        return self._launch_and_supervise(row, compiled, api_key, lease)
+
+    def _compile(
+        self, approved: ApprovedVersion, deployment_key: str, serving: Mapping[str, object]
+    ) -> CompiledServingInputs | ServingOutcome:
+        roots = [r for r in self._settings.approved_roots if (r / approved.source_uri).exists()]
+        if len(roots) != 1:
+            return ServingOutcome("REFUSED", "path_not_approved")
+        request = {
+            **dict(serving),
+            "organization_id": approved.organization_id,
+            "project_id": approved.project_id,
+            "model_version_id": approved.model_version_id,
+            "deployment_id": deployment_key,
+            "host": self._settings.bind_host,
+            "port": self._settings.port,
+        }
+        artifact = VerifiedArtifactRef(
+            organization_id=approved.organization_id,
+            project_id=approved.project_id,
+            model_version_id=approved.model_version_id,
+            approved_root=roots[0],
+            source_uri=approved.source_uri,
+            registry_weights_digest=approved.weights_digest,
+        )
+        try:
+            return compile_serving_inputs(
+                request, declaration=self._settings.declaration(), artifact=artifact
+            )
+        except VllmServingConfigError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+
+    def _run_paths(self, deployment_id: str) -> tuple[Path, Path]:
+        base = self._settings.run_dir / deployment_id
+        return base, self._settings.run_dir / f"{deployment_id}.json"
+
+    def _launch_and_supervise(
+        self,
+        row: DeploymentRow,
+        compiled: CompiledServingInputs,
+        api_key: str,
+        lease: ComputeLease,
+    ) -> ServingOutcome:
+        check_vllm_arguments(compiled.argv, self._settings.declaration())
+        base, run_file = self._run_paths(row.id)
+        for sub in ("home", "tmp", "cache"):
+            (base / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+        environment = engine_environment(
+            compiled, api_key=api_key, device_uuid=lease.device_uuid, run_dir=base
+        )
+        try:
+            with open(base / "engine.log", "ab") as log:
+                process = subprocess.Popen(  # noqa: S603 -- fixed engine command, compiled argv
+                    [*self._engine_command, *compiled.argv],
+                    env=environment,
+                    cwd=str(base),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError:
+            return self._close(row, lease.lease_id, "engine_launch_failed")
+        start_time = process_start_time(process.pid)
+        if start_time is None:
+            process.wait()
+            return self._close(row, lease.lease_id, "engine_exited")
+        self._write_run_file(run_file, row, process.pid, start_time)
+        self._supervision = _Supervision(row, process, start_time, lease.lease_id)
+        self._emit({"event": "starting", "deployment": _row_dict(row)})
+        server = self._serve_health()
+        try:
+            return self._supervise(compiled, api_key)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def _write_run_file(self, path: Path, row: DeploymentRow, pid: int, start_time: int) -> None:
+        own = process_start_time(os.getpid())
+        document = {
+            "deployment_id": row.id,
+            "project_id": row.project_id,
+            "lease_id": row.provider_ref,
+            "controller_pid": os.getpid(),
+            "controller_start_time": own,
+            "engine_pid": pid,
+            "engine_start_time": start_time,
+        }
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
+        temporary.chmod(_RUN_FILE_MODE)
+        temporary.replace(path)
+
+    def request_stop(self) -> None:
+        if self._supervision is not None:
+            self._supervision.stop.set()
+
+    def _move(
+        self, row: DeploymentRow, state: str, failure_code: str | None = None
+    ) -> DeploymentRow:
+        moved = self._store.transition(
+            uuid.UUID(row.project_id),
+            uuid.UUID(row.id),
+            observed=row.state,
+            state=state,
+            failure_code=failure_code,
+        )
+        self._emit({"event": state, "deployment": _row_dict(moved)})
+        return moved
+
+    def _transition(self, state: str, failure_code: str | None = None) -> None:
+        supervision = self._supervision
+        assert supervision is not None
+        supervision.row = self._move(supervision.row, state, failure_code)
+
+    def _supervise(self, compiled: CompiledServingInputs, api_key: str) -> ServingOutcome:
+        supervision = self._supervision
+        assert supervision is not None
+        started = self._clock()
+        served = str(compiled.expected_namespace["served_model_name"][0])
+        while not supervision.stop.is_set():
+            if supervision.process.poll() is not None:
+                return self._terminate_and_close("engine_exited")
+            result = self._probe.probe(supervision.row.endpoint, served, api_key)
+            state = supervision.row.state
+            if result.code == "authentication_not_enforced":
+                return self._terminate_and_close("authentication_not_enforced")
+            if result.ready:
+                supervision.last_ready_at = self._clock()
+                if state != "ready":
+                    self._transition("ready")
+            elif state == "ready":
+                self._transition("unknown")
+            elif state == "starting" and self._clock() - started > self._settings.startup_timeout_s:
+                return self._terminate_and_close("startup_timeout")
+            supervision.stop.wait(self._settings.probe_interval_s)
+        return self._terminate_and_close(None)
+
+    def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
+        supervision = self._supervision
+        assert supervision is not None
+        if not self._stop_engine(supervision.process.pid, supervision.start_time):
+            self._transition("failed", "termination_unverified")
+            return ServingOutcome("FAILED", "termination_unverified", supervision.row)
+        supervision.process.wait()
+        return self._close(supervision.row, supervision.lease_id, failure_code)
+
+    def _stop_engine(self, pid: int, start_time: int) -> bool:
+        """TERM the engine's process group, then KILL after the grace; True only once the recorded
+        process is verifiably gone."""
+        for sig, wait in ((signal.SIGTERM, self._settings.stop_grace_s), (signal.SIGKILL, 10.0)):
+            if not _alive(pid, start_time):
+                return True
+            try:
+                os.killpg(pid, sig)
+            except ProcessLookupError:
+                return True
+            deadline = self._clock() + wait
+            while self._clock() < deadline:
+                if self._reaped(pid) or not _alive(pid, start_time):
+                    return True
+                self._sleep(0.2)
+        return not _alive(pid, start_time)
+
+    def _reaped(self, pid: int) -> bool:
+        supervision = self._supervision
+        if supervision is not None and supervision.process.pid == pid:
+            return supervision.process.poll() is not None
+        return False
+
+    def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
+        """The engine is verifiably gone (or never started): release the lease, close the record.
+        A failure is recorded first, so the record keeps why it ended."""
+        if failure_code is not None and row.state != "failed":
+            row = self._move(row, "failed", failure_code)
+        released = self._provider.terminate_now(lease_id)
+        if not isinstance(released, TerminationResult):
+            return ServingOutcome("FAILED", "lease_release_failed", row)
+        row = self._move(row, "terminated")
+        _, run_file = self._run_paths(row.id)
+        run_file.unlink(missing_ok=True)
+        return ServingOutcome("FAILED" if row.failure_code else "TERMINATED", row.failure_code, row)
+
+    # -- the controller's own health endpoint ----------------------------------------------------
+
+    def health(self) -> tuple[bool, bool]:
+        """(live, ready) as the controller knows them right now."""
+        supervision = self._supervision
+        if supervision is None:
+            return False, False
+        live = supervision.process.poll() is None
+        fresh = supervision.last_ready_at is not None and (
+            self._clock() - supervision.last_ready_at <= 2 * self._settings.probe_interval_s
+        )
+        return live, live and fresh and supervision.row.state == "ready"
+
+    def _serve_health(self) -> ThreadingHTTPServer:
+        controller = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 -- http.server's hook name
+                live, ready = controller.health()
+                if self.path == "/health/live":
+                    ok = live
+                elif self.path == "/health/ready":
+                    ok = ready
+                else:
+                    self.send_error(404)
+                    return
+                body = json.dumps({"status": "ok" if ok else "unavailable"}).encode()
+                self.send_response(200 if ok else 503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        host = self._settings.bind_host
+        server_class = _V6Server if ":" in host else ThreadingHTTPServer
+        server = server_class((host, self._settings.health_port), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server
+
+    # -- status / stop ---------------------------------------------------------------------------
+
+    def status(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingStatus | ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        try:
+            row = self._store.get(project_id, deployment_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        if row.state in {"terminated", "failed"}:
+            return ServingStatus(row, row.state, "recorded")
+        ready, _ = _http("GET", f"http://{row.health_endpoint}/health/ready")
+        live, _ = _http("GET", f"http://{row.health_endpoint}/health/live")
+        if live == 0:
+            return ServingStatus(row, "unknown", "controller_unreachable")
+        if ready == 200:
+            return ServingStatus(row, "ready", "controller_ready")
+        return ServingStatus(
+            row, row.state if live == 200 else "unknown", f"controller_live_{live}"
+        )
+
+    def observe_health(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingHealth | ServingOutcome:
+        """The controller's own `/health/live` and `/health/ready` answers, as observed now."""
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        try:
+            row = self._store.get(project_id, deployment_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        live, _ = _http("GET", f"http://{row.health_endpoint}/health/live")
+        ready, _ = _http("GET", f"http://{row.health_endpoint}/health/ready")
+        return ServingHealth(row.id, live, ready)
+
+    def stop(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID, *, wait_s: float = 60.0
+    ) -> ServingOutcome:
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        try:
+            row = self._store.get(project_id, deployment_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        if row.state == "terminated":
+            return ServingOutcome("TERMINATED", row.failure_code, row)
+        _, run_file = self._run_paths(row.id)
+        try:
+            record = json.loads(run_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ServingOutcome("BLOCKED", "engine_state_unknown", row)
+        if record.get("deployment_id") != row.id or record.get("lease_id") != row.provider_ref:
+            return ServingOutcome("BLOCKED", "engine_state_unknown", row)
+        controller_pid = record.get("controller_pid")
+        controller_start = record.get("controller_start_time")
+        if isinstance(controller_pid, int) and _alive(controller_pid, controller_start):
+            os.kill(controller_pid, signal.SIGTERM)
+            deadline = self._clock() + wait_s
+            while self._clock() < deadline:
+                current = self._store.get(project_id, deployment_id)
+                if current.state == "terminated":
+                    return ServingOutcome("TERMINATED", current.failure_code, current)
+                self._sleep(0.5)
+            return ServingOutcome(
+                "BLOCKED", "stop_unconfirmed", self._store.get(project_id, deployment_id)
+            )
+        engine_pid, engine_start = record.get("engine_pid"), record.get("engine_start_time")
+        if not isinstance(engine_pid, int) or not isinstance(engine_start, int):
+            return ServingOutcome("BLOCKED", "engine_state_unknown", row)
+        if not self._stop_engine(engine_pid, engine_start):
+            return ServingOutcome("BLOCKED", "termination_unverified", row)
+        return self._close(
+            row, row.provider_ref, None if row.state == "failed" else "controller_lost"
+        )

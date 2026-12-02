@@ -1,0 +1,101 @@
+"""A stand-in for `vllm serve`, for the FTF-1003-P2 controller's isolated lifecycle and fault tests
+only (CLAUDE.md: test doubles for isolated unit/fault tests; the real pinned engine is launched by
+tests/integration/test_ftf_1003_p2_serving.py and serving on a GPU is owed on real hardware).
+
+Invoked exactly like the engine: `python ftf_1003_stand_in_engine.py <mode> <compiled argv...>`.
+It records its argv, environment and working directory to `stand-in-record.json` in its working
+directory, then behaves per <mode>:
+
+  serve        /health 200; /v1/models 401 without the key, the served name with it;
+               /v1/chat/completions with the key -> one choice (each request is recorded)
+  no_auth      as serve, but /v1/models answers 200 without a key
+  wrong_model  as serve, but /v1/models lists another name
+  never_ready  /health 503 forever
+  flap         ready for the first 3 health probes, then /health 503
+  exit         exits with status 7 after 0.3 s
+  ignore_term  as serve, but ignores SIGTERM (needs SIGKILL)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+
+def option(argv: list[str], name: str) -> str:
+    return argv[argv.index(name) + 1]
+
+
+def main() -> None:
+    mode, argv = sys.argv[1], sys.argv[2:]
+    record = {"argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "requests": []}
+    path = Path("stand-in-record.json")
+
+    def save() -> None:
+        path.write_text(json.dumps(record))
+
+    save()
+    if mode == "exit":
+        time.sleep(0.3)
+        sys.exit(7)
+    if mode == "ignore_term":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    key = os.environ.get("VLLM_API_KEY", "")
+    served = option(argv, "--served-model-name")
+    health_calls = [0]
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, status: int, body: object) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self) -> bool:
+            return self.headers.get("Authorization") == f"Bearer {key}"
+
+        def do_GET(self) -> None:  # noqa: N802
+            record["requests"].append({"method": "GET", "path": self.path,
+                                       "auth": self._authorized()})  # fmt: skip
+            save()
+            if self.path == "/health":
+                health_calls[0] += 1
+                down = mode == "never_ready" or (mode == "flap" and health_calls[0] > 3)
+                self._send(503 if down else 200, {})
+            elif self.path == "/v1/models":
+                if not self._authorized() and mode != "no_auth":
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                name = "other-model" if mode == "wrong_model" else served
+                self._send(200, {"object": "list", "data": [{"id": name}]})
+            else:
+                self._send(404, {})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            record["requests"].append({"method": "POST", "path": self.path,
+                                       "auth": self._authorized(), "body": body})  # fmt: skip
+            save()
+            if self.path != "/v1/chat/completions" or not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
+            self._send(200, {"choices": [{"index": 0, "message": {"role": "assistant",
+                                                                  "content": "ok"}}]})  # fmt: skip
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer((option(argv, "--host"), int(option(argv, "--port"))), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,122 @@
+"""The serving controller's durable record, bound to the real database (FTF-1003-P2).
+
+`SqlServingStore` adapts `app.serving.serving_deployment_store` (migration 0053) to the
+controller's `ServingStore` port. Every call runs in its own `tenant_scoped_session_for`
+transaction as `sovra_app` under the organization's tenant context, so row-level security hides
+every other organization's rows and the store's refusals arrive as `ServingDeploymentError` with
+their stable codes. Rows leave the session as plain `DeploymentRow` values.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from typing import Final
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
+from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from app.serving.serving_deployment_store import (
+    ServingDeployment,
+    ServingDeploymentActor,
+    approve_for_serving,
+    create_deployment,
+    get_deployment,
+    transition_deployment,
+)
+from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+    ApprovedVersion,
+    DeploymentRow,
+)
+
+__all__ = ["DATABASE_URL_ENV", "SqlServingStore"]
+
+DATABASE_URL_ENV: Final = "SOVRA_DATABASE_URL"
+
+
+def _row(deployment: ServingDeployment) -> DeploymentRow:
+    return DeploymentRow(
+        id=str(deployment.id),
+        project_id=str(deployment.project_id),
+        model_version_id=str(deployment.model_version_id),
+        deployment_key=deployment.deployment_key,
+        serving_provider=deployment.serving_provider,
+        serving_config_sha256=deployment.serving_config_sha256,
+        weights_digest=deployment.weights_digest,
+        vllm_version=deployment.vllm_version,
+        endpoint=deployment.endpoint,
+        health_endpoint=deployment.health_endpoint,
+        provider_ref=deployment.provider_ref,
+        state=deployment.state,
+        failure_code=deployment.failure_code,
+    )
+
+
+class SqlServingStore:
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        organization_id: uuid.UUID,
+        *,
+        request_id: str,
+    ) -> None:
+        self._session_factory = session_factory
+        self._context = TenantContext(organization_id=organization_id)
+        self._actor = ServingDeploymentActor(
+            actor_type="worker", actor_id="vllm-serving-controller", request_id=request_id
+        )
+
+    @classmethod
+    def from_environment(
+        cls, env: Mapping[str, str], organization_id: uuid.UUID, *, request_id: str
+    ) -> SqlServingStore:
+        url = env.get(DATABASE_URL_ENV, "")
+        if not url:
+            raise ValueError(f"{DATABASE_URL_ENV} is not set")
+        engine = create_engine(url)
+        install_tenant_pool_reset_guard(engine)
+        return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
+
+    def approve(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> ApprovedVersion:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            approved = approve_for_serving(session, self._context, project_id, model_version_id)
+            return ApprovedVersion(
+                organization_id=str(self._context.organization_id),
+                project_id=str(approved.version.project_id),
+                model_version_id=str(approved.version.id),
+                weights_digest=str(approved.version.weights_digest),
+                source_uri=approved.artifact.source_uri,
+            )
+
+    def create(self, **fields: object) -> DeploymentRow:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return _row(create_deployment(session, self._context, self._actor, **fields))
+
+    def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> DeploymentRow:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return _row(get_deployment(session, self._context, project_id, deployment_id))
+
+    def transition(
+        self,
+        project_id: uuid.UUID,
+        deployment_id: uuid.UUID,
+        *,
+        observed: str,
+        state: str,
+        failure_code: str | None = None,
+    ) -> DeploymentRow:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return _row(
+                transition_deployment(
+                    session,
+                    self._context,
+                    self._actor,
+                    project_id=project_id,
+                    deployment_id=deployment_id,
+                    observed=observed,
+                    state=state,
+                    failure_code=failure_code,
+                )
+            )
