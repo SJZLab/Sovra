@@ -1722,6 +1722,10 @@ def main() -> int:
         run(owner)
         run_0808(owner)
         run_p4(ALLOWED_IP[0])
+        # FTF-0802 on the same cluster (heartbeat after a verified read-back; reap-expired).
+        _load("ftf0802_byoc", "tests/integration/test_ftf_0802_byoc_heartbeat.py").run_0802(
+            sys.modules[__name__], owner
+        )
         run_f1()
         run_0808_f1(owner)
     finally:
