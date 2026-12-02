@@ -821,7 +821,9 @@ class Env:
                 raise AssertionError("a statement was scoped to the wrong organization")
             sql = statement.text if hasattr(statement, "text") else str(statement)
             env.statements.append(sql)
-            return session.execute(text(sql.replace(" FOR UPDATE", "")), params or {})
+            # SQLite has no row locks; the PostgreSQL suites prove them.
+            bare = sql.replace(" FOR UPDATE", "").replace(" FOR SHARE OF m, i", "")
+            return session.execute(text(bare), params or {})
 
         @contextlib.contextmanager
         def scoped(
@@ -1851,30 +1853,33 @@ def test_q_groups() -> None:
 
 def test_q_project_scope_is_the_projects_own() -> None:
     """r2 L2 pre-review (1) PROJECT-SCOPE-UNPINNED: another project's scope in the SAME
-    organization, stored first, must never be used: the queue goes to this project's workspace."""
+    organization must never be used: the queue goes to this project's workspace.
+
+    FTF-R006-P3 (P2 certifier advisory): independent of row order. Two other-project scopes
+    bracket this project's own one by scope id AND project id (the lowest and the highest uuid)
+    AND by insertion order (one before, one after), so whichever order the store reads rows in --
+    insertion, or ascending / descending by either id (an index scan) -- a dropped project filter
+    picks an OTHER project's scope first. (It caught the fault about 9 runs in 10 before.)"""
     with env_of() as env:
         own = env.sql(
             "SELECT id, organization_id, project_id, argilla_workspace_id FROM argilla_review_scopes"
         )[0]
         other_ws = env.owner_client.ensure_workspace("sovra-otherproject0003")
         env.sql("DELETE FROM argilla_review_scopes")
-        other_scope = uuid.uuid4()
-        env.sql(
-            "INSERT INTO argilla_review_scopes (id, organization_id, project_id, argilla_workspace_id) "
-            "VALUES (:i, :o, :p, :w)",
-            i=other_scope,
-            o=env.org,
-            p=uuid.uuid4(),
-            w=other_ws.id,
-        )
-        env.sql(
-            "INSERT INTO argilla_review_scopes (id, organization_id, project_id, argilla_workspace_id) "
-            "VALUES (:i, :o, :p, :w)",
-            i=own[0],
-            o=own[1],
-            p=own[2],
-            w=own[3],
-        )
+        low, high = uuid.UUID(int=0), uuid.UUID(int=2**128 - 1)
+        for scope_id, project_id, workspace_id in (
+            (low, low, other_ws.id),
+            (own[0], own[2], own[3]),
+            (high, high, other_ws.id),
+        ):
+            env.sql(
+                "INSERT INTO argilla_review_scopes (id, organization_id, project_id, "
+                "argilla_workspace_id) VALUES (:i, :o, :p, :w)",
+                i=scope_id,
+                o=env.org,
+                p=project_id,
+                w=workspace_id,
+            )
         queue = env.create()
         check(
             "Q20", "the queue is bound to its own project's scope", queue.scope_id == env.scope_id
