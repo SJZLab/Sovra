@@ -832,7 +832,10 @@ class BYOCKubernetesProvider:
         live_labels = _dict(live_meta.get("labels"))
         # The API server adds exactly its own selector labels (the Job's name and uid) to the
         # template; anything else that differs from what was sent is drift.
-        expected = {**sent_labels, **{k: v for k, v in controller.items() if k in live_labels}}
+        expected = {
+            **sent_labels,
+            **{key: controller[key] for key in controller.keys() & live_labels.keys()},
+        }
         if live_labels != expected:
             drift.append("labels")
         return drift
