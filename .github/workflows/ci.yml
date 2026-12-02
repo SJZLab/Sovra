@@ -337,6 +337,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0202.py
       - name: FTF-1501 negative-test proof (Tenant isolation suite's own evidence/guard logic catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1501.py
+      - name: FTF-1504 negative-test proof (IDOR suite route registry covers the live API; comparators catch real defects, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1504.py
       - name: FTF-1504-F1 negative-test proof (7 target-connection child handlers 404 a foreign or random project id before any store call, existing error mappings unchanged; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1504_f1.py
       - name: FTF-1504-F2 project-name conflict mapping (no DB)
@@ -421,6 +423,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h011.py
       - name: FTF-H012-P1 negative-test proof (shared source-ingestion contract + S3 connector -- resumable watermark rebuilds the exact bytes, pinned versions and exact ranges checked on the response (no If-Match, which the pinned SeaweedFS refuses on versioned buckets), drift / truncation / outage / boundary verdicts, store lease and fencing on SQLite, runner and routes with doubles, migration 0050 shape faults, 05 contract and app wiring; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p1.py
+      - name: FTF-H012-P2 negative-test proof (PostgreSQL source connector -- exact grant, FTF-H006 / private-boundary tcp address, generated parameterized read-only statements, SQLSTATE verdicts, the pin and its fingerprint, keyset pages and resume, drift verifier, the runner end to end on the P1 harness; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p2.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -711,6 +715,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0702_p2.py
       - name: FTF-0703 negative-test proof (training estimate API -- per recorded device FTF-0806's estimate_compute priced by the dated FTF-1301 rate with its id, effective date and verified flag, uncertainty named part by part, the Section 70.3 worst-case reservation; no hardware profile / BLOCKED profile (BLOCKED_EXTERNAL without an NVIDIA GPU) / missing, expired or zero rate / unknown VRAM / negative or short budget / unverified rate / unknown stop-lag headroom each block the paid start; inputs digest without time, changed inputs and changed AUTO inputs visible; the store reader, the route (roles, strict body, identical 404s), the 07 contract, main.py wiring, fault-injected module copies RED; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0703.py
+      - name: FTF-0703-P2 negative-test proof (measured preflight calibration -- the strict preflight report parser and every typed refusal, the probe request from the resolved config, BLOCKED_EXTERNAL from a recorded BLOCKED machine, the REAL probe script refusing on this GPU-less runner, the calibration store's refusals and content-free audit, the estimate using only the very device's measurement (stale on a driver or model change), the worker flow recording nothing on any refusal and removing the verified files, the preflight-calibration entry, migration 0053 text, fault-injected copies RED; simulated GPU per CLAUDE.md "GPU evidence until release"; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0703_p2.py
       - name: FTF-0705 negative-test proof (NVIDIA environment validation -- every probe fault BLOCKED with its exact probe and code, driver/CUDA/bf16/memory/storage boundaries, S3 probe code mapping, the PyTorch probe script, and the validator, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, BLOCKED_EXTERNAL exit 2, never SUPPORTED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0705.py
       - name: FTF-0706 negative-test proof (base artifact loading -- exact approved revision and digests, manifest/file/listing consistency, remote code and pickle refusals, tokenizer/model consistency, fail-closed blocked state, datasets mounted only after the verified base; no network required)
@@ -2317,6 +2323,58 @@ jobs:
           bao version
       - name: Prove S3 source ingestion against PostgreSQL 16, SeaweedFS and OpenBao
         run: uv run python3 tests/integration/test_ftf_h012_p1_s3_ingestion.py
+
+  dataset-postgres-ingestion-integration:
+    # FTF-H012-P2: PostgreSQL source ingestion on real services -- the suite seeds its own source
+    # database and a column-restricted login role on the same PostgreSQL 16 server (so the
+    # migration owner must be able to CREATE DATABASE / ROLE: the service's POSTGRES_USER is),
+    # the Factory's own tables as the restricted sovra_app role, the live SeaweedFS S3 API as the
+    # Factory's dataset storage, a real OpenBao dev server holding each grant and password, behind
+    # a real uvicorn server running the FTF-0500 connection routes and the ingestion routes:
+    # exact bytes over 1-part steps, drift (update / insert / delete) refused, a real TCP proxy
+    # cutting the database connection (blocked, then resumed exactly), refusals that store nothing
+    # (ungranted column, wrong password, duplicate / null / numeric key, empty filter, wrong-type
+    # filter, raw SQL in the grant, missing table, closed port, a read that would write, non-UTF-8),
+    # text keys in byte order, uuid keys, a declared private-boundary tcp endpoint, isolation and no
+    # leak -- tests/integration/test_ftf_h012_p2_postgres_ingestion.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-postgres-ingestion-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfh012p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfh012p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfh012p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove PostgreSQL source ingestion against PostgreSQL 16, SeaweedFS and OpenBao
+        run: uv run python3 tests/integration/test_ftf_h012_p2_postgres_ingestion.py
 
   target-application-connection-integration:
     # FTF-04A01: real Postgres + real OpenBao TargetApplicationConnection
@@ -4995,6 +5053,42 @@ jobs:
       - name: Prove the training experiment routes on the real app against the live database
         run: uv run python3 tests/integration/test_ftf_0701_routes.py
 
+  training-preflight-calibration-integration:
+    # FTF-0703-P2: migration 0053 (training_preflight_calibrations) on real Postgres -- upgrade,
+    # downgrade to 0052 by name, upgrade, one head; RLS forced, SELECT + INSERT only, the guard and
+    # immutability; the REAL preflight-calibration entry BLOCKED_EXTERNAL on this GPU-less runner;
+    # the worker flow on a SIMULATED GPU (scripted FTF-0705 profile and preflight report, real
+    # artifact verification and recording); the live estimate route measured / stale; isolation --
+    # tests/integration/test_ftf_0703_p2_calibrations.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' training-preflight-calibration-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0703p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0703p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0703p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the recorded preflight calibrations against the live database and route
+        run: uv run python3 tests/integration/test_ftf_0703_p2_calibrations.py
+
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
     # (migration 0031): upgrade/downgrade/upgrade over a legacy P1 row, the 5x5 transition matrix,
@@ -5554,6 +5648,48 @@ jobs:
           SOVRA_ZERO_EGRESS_EVIDENCE_DIR: ${{ runner.temp }}/zero-egress-evidence
         run: uv run python3 tests/integration/test_ftf_0909_zero_egress_report.py
 
+  idor-suite-integration:
+    # FTF-1504: the live IDOR matrix -- two real organizations with two projects each and one
+    # organization-level member per role, the real create_app() on uvicorn through the
+    # restricted sovra_app role, every registered route-verb driven with own / foreign-org /
+    # foreign-project / never-issued ids for every role its guard admits plus one it refuses,
+    # each cell compared against the missing response AND a before/after digest of every
+    # table and of the object store; the S3 layer against the live SeaweedFS fixture (the
+    # script boots the compose `s3` service itself, as the FTF-0501 jobs do); then five real
+    # protections broken in-process, each required RED -- tests/security/idor_live.py. Same
+    # real `services: postgres` pattern as rbac-idor-security-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' idor-suite-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest FTF-0106 already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf1504
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1504"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1504
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Prove no route or object key lets one tenant or project read or change another's (live matrix, S3 layer, fault -> RED)
+        env:
+          SOVRA_IDOR_EVIDENCE_DIR: ${{ runner.temp }}/idor-evidence
+        run: uv run python3 tests/security/idor_live.py
+
   inspect-target-bridge-integration:
     # FTF-R004-P3: the pinned inspect_ai (model-less) runs a locked development suite read
     # through the tenant-scoped case store as sovra_app on real Postgres, through the native
@@ -5644,6 +5780,7 @@ jobs:
       - api-load-test-integration
       - dataset-source-connection-integration
       - dataset-source-ingestion-integration
+      - dataset-postgres-ingestion-integration
       - argilla-identity-scope-integration
       - argilla-real-server-integration
       - argilla-review-export-integration
@@ -5715,10 +5852,12 @@ jobs:
       - development-suite-import-integration
       - device-lease-integration
       - evaluation-suite-lock-gate-integration
+      - idor-suite-integration
       - inspect-target-bridge-integration
       - training-estimate-integration
       - training-experiment-store-integration
       - training-experiment-routes-integration
+      - training-preflight-calibration-integration
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

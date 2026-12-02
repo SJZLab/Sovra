@@ -9684,8 +9684,11 @@ FTF-0703:
     FTF-0806. Slice FTF-0703-P1 (PR #1173): estimate_training, called by the POST
     /training/estimate route mounted in apps/api/app/main.py; FTF-0806 estimate_compute per
     recorded device, dated FTF-1301 rate, uncertainty and the Section 70.3 paid-start verdict.
-    NOT COUNTED: the measured preflight calibration (FTF-0703-P2) and the estimate on a real GPU
-    (BLOCKED_EXTERNAL on a host without an NVIDIA GPU, as FTF-0806).
+    Slice FTF-0703-P2 (PR #1188): the measured preflight calibration (migration 0053,
+    workers/training/preflight_calibration.py, the preflight-calibration worker entry) is the
+    estimate's throughput for the very device it was measured on. Real-GPU clauses proven on a
+    simulated GPU and owed on real hardware (CLAUDE.md "GPU evidence until release"); the live
+    path is BLOCKED_EXTERNAL on a host without an NVIDIA GPU.
   proof_state: L1-PROVEN
   proving_symbol: estimate_training
   proving_test: tests/tasks/test_ftf_0703.py
@@ -12351,16 +12354,26 @@ FTF-1503:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1503.py
 FTF-1504:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: IDOR suite
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
-    FTF-1501
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
+    FTF-1501. Test-only (PR #1158); the production defects the suite found are fixed in child
+    slice FTF-1504-F2 (PR #1184). Registry generated from the real create_app() (gate:
+    tests/tasks/test_ftf_1504.py; the live run also refuses on drift). Live matrix
+    tests/security/idor_live.py on PostgreSQL 16 + SeaweedFS (job idor-suite-integration): every
+    route-verb x row slot (path, project_id query, request body) x foreign_org / foreign_project /
+    never-issued, for every role its guard admits plus one refused role; response AND DB /
+    object-store / outbound digests compared; zero outbound calls before a refusal (model names:
+    the acting tenant's own gateway only, ruled 2026-12-02); S3 grant/key/identity layer; five
+    real protections broken in-process, each RED. BLOCKED_EXTERNAL: probe model_id only.
+    PROVISIONAL / L1-PROVEN, awaiting Control-plane L2.
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1504.py
 FTF-1505:
   certification_state: CERTIFIED
   criticality: MUST

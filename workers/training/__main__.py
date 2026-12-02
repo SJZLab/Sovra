@@ -44,6 +44,10 @@ database path as the device lease; `apps/api` is put on the path for these comma
   frozen manifest). Object store: the `SOVRA_STORAGE_S3_*` variables plus `--artifact-bucket` and
   `--tenant-key-prefix`. Exit 0 when recorded, 3 when refused (`{"status": "REFUSED", "code"}`),
   2 for a usage error.
+- `preflight-calibration` (FTF-0703-P2) validates this machine, verifies the experiment's base
+  artifact, runs one real timed preflight of the stored config on `--device-index` and records the
+  measured tokens per second (`preflight_calibration_recording`). Exit 0 when recorded, 3 for a
+  typed refusal (BLOCKED_EXTERNAL when there is no NVIDIA GPU), 2 for a usage error.
 
 `provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
 Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
@@ -172,6 +176,24 @@ def _parser() -> argparse.ArgumentParser:
         record.add_argument(flag, required=True)
     record.add_argument("--work-dir", default=None)
     record.set_defaults(handler=_record_auto_inputs)
+    calibrate = commands.add_parser(
+        "preflight-calibration",
+        help="measure and record a real preflight of one stored experiment on one GPU",
+    )
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--experiment-id",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        calibrate.add_argument(flag, required=True)
+    calibrate.add_argument("--device-index", type=int, required=True)
+    calibrate.add_argument("--min-gpu-vram-gb", type=int, required=True)
+    calibrate.add_argument("--min-free-storage-gb", type=int, required=True)
+    calibrate.add_argument("--work-dir", default=None)
+    calibrate.add_argument("--allow-development-host", action="store_true")
+    calibrate.set_defaults(handler=_preflight_calibration)
     inventory = commands.add_parser(
         "compute-inventory", help="the local_nvidia provider's real GPU inventory"
     )
@@ -694,6 +716,63 @@ def _record_auto_inputs(
         )
     )
     return EXIT_SUPPORTED
+
+
+def _preflight_calibration(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """FTF-0703-P2: exit 0 when a measurement was recorded, 3 for a typed refusal (BLOCKED, with
+    BLOCKED_EXTERNAL when this machine has no NVIDIA GPU), 2 for a usage error."""
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.preflight_calibration import MeasuredCalibration
+    from workers.training.preflight_calibration_recording import run_preflight_calibration
+
+    try:
+        organization_id = _canonical_id(args.organization_id, "organization id")
+        ids = {
+            name: _canonical_id(getattr(args, name), name)
+            for name in ("project_id", "experiment_id")
+        }
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must exist")
+        worker_id = environ.get(recording.WORKER_ID_ENV, "")
+        if not worker_id:
+            raise ValueError(f"{recording.WORKER_ID_ENV} is required to record a calibration")
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        factory = recording.session_factory_from_environment(environ)
+        store = probe_from_environment(environ)
+
+        def requirements_for(compute_dtype: str) -> EnvironmentRequirements:
+            return EnvironmentRequirements(
+                min_gpu_vram_gb=args.min_gpu_vram_gb,
+                require_bf16=_REQUIRES_BF16[compute_dtype],
+                storage_path=work_dir,
+                min_free_storage_bytes=args.min_free_storage_gb * GIB,
+                object_store=store,
+                allow_development_host=args.allow_development_host,
+            )
+
+        requirements_for(next(iter(_REQUIRES_BF16)))  # every argument checked before any work
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    run = run_preflight_calibration(
+        factory,
+        organization_id,
+        project_id=ids["project_id"],
+        experiment_id=ids["experiment_id"],
+        device_index=args.device_index,
+        requirements_for=requirements_for,
+        connection=connection,
+        work_dir=Path(work_dir),
+        worker_id=worker_id,
+        request_id=f"preflight-calibration-{uuid.uuid4()}",
+        host=host,
+    )
+    print(json.dumps(run.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(run.result, MeasuredCalibration) else EXIT_BLOCKED
 
 
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
