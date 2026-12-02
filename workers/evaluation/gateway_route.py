@@ -27,10 +27,6 @@ from dataclasses import dataclass, field
 from typing import Final
 from urllib.parse import urlsplit
 
-from sqlalchemy.orm import Session
-
-from app.db.tenant_context import TenantContext
-from app.litellm.connection_crud import ConnectionNotFoundError, get_connection
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretManagerError,
@@ -38,6 +34,10 @@ from packages.litellm_client.secret_manager_integration import (
 )
 from packages.security.outbound_guard import OutboundGuardError, resolve_and_validate
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+from sqlalchemy.orm import Session
+
+from app.db.tenant_context import TenantContext
+from app.litellm.connection_crud import ConnectionNotFoundError, get_connection
 
 __all__ = [
     "CODE_GATEWAY_KEY_NOT_CONFIGURED",
