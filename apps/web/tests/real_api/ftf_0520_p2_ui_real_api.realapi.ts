@@ -163,6 +163,29 @@ test("PA UA4 real: ml_engineer sees no admin controls; a workspace_admin reconci
   );
 });
 
+test("PE UE1 real: a workspace_admin exports the approved record; the screen shows the completed export", async () => {
+  who = "admin";
+  mount();
+  await settled();
+  await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy(), { timeout: 60_000 });
+  await waitFor(() => expect(screen.getByTestId("exports-none")).toBeTruthy(), { timeout: 60_000 });
+  fireEvent.change(screen.getByTestId("export-purpose"), { target: { value: "training" } });
+  fireEvent.change(screen.getByTestId("export-name"), { target: { value: "ui0520p2-reviewed" } });
+  fireEvent.click(screen.getByTestId("export-open"));
+  await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
+  fireEvent.click(screen.getByTestId("export-confirm"));
+  await waitFor(() => expect(screen.getByTestId("export-done")).toBeTruthy(), { timeout: 180_000 });
+  expect(screen.getByTestId("export-done").textContent).toContain(
+    "Export completed: 1 records in ui0520p2-reviewed",
+  );
+  expect(screen.getByTestId("export-done-link").getAttribute("href")).toContain("/dataset-report?");
+  await waitFor(() =>
+    expect(document.querySelector('[data-testid^="export-status-"]')?.textContent).toContain(
+      "Completed",
+    ),
+  );
+});
+
 async function queueId(): Promise<string> {
   const listed = (await (await fetch(`${reviews}?limit=200`)).json()) as {
     items: Array<{ id: string; dataset_id: string }>;
@@ -179,7 +202,9 @@ test("PB UB1 real: confidential values are masked for ml_engineer, in the DOM to
     );
     expect(r.el.querySelector("textarea, input, form")).toBeNull();
   }
-  expect(document.body.textContent).not.toContain("ui0520p2");
+  // the record text (rows_n: "ui0520p2 question i" / "ui0520p2 answer i") is nowhere on the page;
+  // the export's dataset NAME (ui0520p2-reviewed) is not record content
+  expect(document.body.textContent).not.toMatch(/ui0520p2 (question|answer)/);
   cleanup();
   who = "admin";
   mount();
