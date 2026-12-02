@@ -375,6 +375,26 @@ def main() -> None:
         )
         check(f"own snapshot -> 201 manifest (got {status} {body[:120]!r})", status == 201)
 
+        # The routes' existing 400 mappings are unchanged by the new exception handling.
+        status, body = _request(
+            url,
+            "POST",
+            f"{root}/{pa}/manifests",
+            principal="org1",
+            payload={"target_source_snapshot_id": str(snap_a), "agent_name": "x" * 201},
+        )
+        check(f"an over-long agent_name is still a 400 (got {status} {body[:80]!r})", status == 400)
+        status, body = _request(url, "GET", f"{root}/{pa}", principal="org1")
+        version_a = json.loads(body)["row_version"] if status == 200 else 0
+        status, body = _request(
+            url,
+            "PATCH",
+            f"{root}/{pa}",
+            principal="org1",
+            payload={"security_profile": "not-a-profile", "expected_row_version": version_a},
+        )
+        check(f"an invalid PATCH value is still a 400 (got {status} {body[:80]!r})", status == 400)
+
         # Duplicate project names: a typed 409, nothing written, no constraint name leaked.
         before = counts()
         status, body = _request(
