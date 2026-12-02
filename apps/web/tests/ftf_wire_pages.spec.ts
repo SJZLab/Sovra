@@ -254,7 +254,7 @@ function submitFrontDoor(c: Case, values: Record<string, string>, lang?: "en" | 
     expect(within(f).queryByLabelText(/Language/), `/${c.slug}: no language choice`).toBeNull();
     const notice = within(f).getByTestId(`english-only-${c.slug}`);
     expect(notice.textContent).toContain("This page is available in English only.");
-    expect(notice.querySelector('span[lang="ar"]')?.textContent).toBe(
+    expect(notice.querySelector('span[lang="ar"][dir="rtl"]')?.textContent).toBe(
       "هذه الصفحة متاحة باللغة الإنجليزية فقط.",
     );
   } else {
@@ -265,7 +265,9 @@ function submitFrontDoor(c: Case, values: Record<string, string>, lang?: "en" | 
       ["en", "en"],
       ["ar", "ar"],
     ]);
-    expect(select.labels?.[0]?.querySelector('span[lang="ar"]')?.textContent).toBe("اللغة");
+    expect(select.labels?.[0]?.querySelector('span[lang="ar"][dir="rtl"]')?.textContent).toBe(
+      "اللغة",
+    );
     if (lang) fireEvent.change(select, { target: { value: lang } });
   }
   const query: Query = {};
@@ -554,4 +556,19 @@ test("[WIRE-LANG] the front door's own <main> says English", () => {
   const { container } = render(createElement(Home));
   expect(container.querySelector("main")!.getAttribute("lang")).toBe("en");
   expect(container.querySelector("main")!.getAttribute("dir")).toBe("ltr");
+});
+
+test("[WIRE-LANG] an English-only journey asked for ar has nothing right-to-left anywhere in its page", async () => {
+  vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
+  for (const slug of ENGLISH_ONLY) {
+    const j = JOURNEYS.find((x) => x.slug === slug)!;
+    router.query = Object.fromEntries([
+      ...j.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
+      [LANG_PARAM, "ar"],
+    ]);
+    const { container } = await openPage(slug);
+    expect(container.querySelectorAll('[dir="rtl"]').length, slug).toBe(0);
+    expect(container.querySelectorAll('[lang="ar"]').length, slug).toBe(0);
+    cleanup();
+  }
 });

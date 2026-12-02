@@ -44,7 +44,9 @@ export default function Home(): ReactElement {
             {journeyLocales(j).includes("ar") ? (
               <label>
                 {phrase("shellLanguage", "en")} ·{" "}
-                <span lang="ar">{phrase("shellLanguage", "ar")}</span>
+                <span lang="ar" dir="rtl">
+                  {phrase("shellLanguage", "ar")}
+                </span>
                 <select name={LANG_PARAM} defaultValue="en">
                   <option value="en" lang="en">
                     English
@@ -57,7 +59,9 @@ export default function Home(): ReactElement {
             ) : (
               <p data-testid={`english-only-${j.slug}`}>
                 {phrase("shellEnglishOnly", "en")} ·{" "}
-                <span lang="ar">{phrase("shellEnglishOnly", "ar")}</span>
+                <span lang="ar" dir="rtl">
+                  {phrase("shellEnglishOnly", "ar")}
+                </span>
               </p>
             )}
             <button type="submit">Open</button>
