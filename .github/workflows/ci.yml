@@ -651,6 +651,8 @@ jobs:
           python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027.py
       - name: FTF-H027-P2 negative-test proof (metadata-only Temporal histories -- declared workflow contracts, HTTP API request builders through the payload codec, sanitized terminate reasons, history audit over both payload JSON forms, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p2.py
+      - name: FTF-H027-P3a negative-test proof (private boundary rendered into cluster enforcement -- one deny-by-default NetworkPolicy per surface workload through the FTF-0902 renderer, declared endpoint and port only, kube-dns only, IPv6 and loopback endpoints refused, no service-account token, fault-injected module copies, no cluster required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3a.py
       - name: FTF-H027-P4a negative-test proof (streamed private data path through the declared boundary -- open_boundary_stream admission, no redirect followed, truncation is a coded failure, S3Client routed with urllib-equivalent errors, SOVRA_PRIVATE_BOUNDARY loaded once and fail closed, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4a.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
@@ -5023,6 +5025,37 @@ jobs:
       - name: Prove metadata-only workflow histories against a real Temporal server
         run: uv run python3 tests/integration/test_ftf_h027_p2_temporal_history.py
 
+
+  private-boundary-cluster-integration:
+    # FTF-H027-P3a: the private boundary enforced by a real CNI (Section 12). One disposable
+    # dual-stack kind cluster with Calico (same pins as network-policy-enforcement-integration,
+    # Calico patched for IPv6). A boundary declaring one in-cluster store is loaded through
+    # load_private_boundary, rendered by render_boundary_policies and applied; every probe runs
+    # before (must be reachable) and after (declared store only; undeclared port, IPv6, other
+    # pods, a non-kube-dns resolver, the API server and metadata denied; no token). A cluster
+    # that never becomes ready FAILS the job, never skips it.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-boundary-cluster-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove the rendered private boundary is enforced by Calico on a dual-stack cluster
+        run: uv run python3 tests/integration/test_ftf_h027_p3a_cluster.py
   development-suite-import-integration:
     # FTF-1704: real Postgres evidence that the 300 generated development
     # cases import through the real evaluation-case routes under the restricted
@@ -5338,6 +5371,7 @@ jobs:
       - egress-verification-integration
       - private-data-path-integration
       - temporal-history-integration
+      - private-boundary-cluster-integration
       - development-suite-import-integration
       - device-lease-integration
       - evaluation-suite-lock-gate-integration
