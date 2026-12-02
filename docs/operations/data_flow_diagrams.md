@@ -220,8 +220,11 @@ These are the limits of this map. They are not claims about the product.
   `add_route` and websocket routes are not walked; none exist today.
 
   The inventory also does not cover these:
-  - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The `kubectl`
-    binary is covered separately, as a cluster client.
+  - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The Axolotl
+    supervisor's children (device probe, in-trainer preflight, checkpoint content check, trainer,
+    load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
+    whole run inside a network namespace with only loopback. The `kubectl` binary is covered
+    separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
   - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
@@ -366,8 +369,10 @@ entry_points:
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
 call_sites:
   - {module: app.artifacts.base_model_revision_digest_resolver, symbol: HuggingFaceResolutionInputs, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [guarded_fetch], route: guard, surface: null, flow: F11, wiring: live, follow_up: FTF-H027-P4c-1 ruling (c) open (acquisition-stage read)}
