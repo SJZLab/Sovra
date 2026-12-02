@@ -521,3 +521,15 @@ test("R5 after Show more exports or a list Reload, focus is on the export headin
   const h2 = within(screen.getByTestId("section-export")).getAllByRole("heading", { level: 2 })[0]!;
   expect(document.activeElement).toBe(h2);
 });
+
+test("P4-F4 an unknown refusal code on export is a localized unexpected answer with a next step", async () => {
+  install(base(), [[422, { detail: "brand_new_export_refusal" }]]);
+  mount("ar");
+  await settled();
+  await startExport();
+  await waitFor(() => expect(screen.getByTestId("export-refused")).toBeTruthy());
+  const all = text("export-refused") ?? "";
+  expect(all).toContain("أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.");
+  expect(all).toContain("brand_new_export_refusal");
+  expect(text("export-refused-next")).toContain("أعد التحميل للتحقق من الحالة الحالية");
+});

@@ -112,6 +112,10 @@ export const MR = {
   recordDecision: { en: "Record decision", ar: "تسجيل القرار" },
   changeDecision: { en: "Change decision", ar: "تغيير القرار" },
   recording: { en: "Recording…", ar: "جارٍ التسجيل…" },
+  recordingStatus: {
+    en: "Recording your decision in Argilla…",
+    ar: "جارٍ تسجيل قرارك في Argilla…",
+  },
   recorded: { en: "Decision recorded:", ar: "تم تسجيل القرار:" },
   failedRespond: { en: "The decision was not recorded.", ar: "لم يُسجَّل القرار." },
   conflict: {
@@ -139,6 +143,26 @@ export const MR = {
   },
   reconcile: { en: "Reconcile with Argilla", ar: "المطابقة مع Argilla" },
   syncReviewers: { en: "Sync reviewers", ar: "مزامنة المراجعين" },
+  syncConfirmTitle: {
+    en: "Sync the reviewers with the project's members?",
+    ar: "هل تريد مزامنة المراجعين مع أعضاء المشروع؟",
+  },
+  syncConfirmBody: {
+    en: "Reviewers who are no longer project members are removed from the Argilla workspace and their access is revoked. Their recorded decisions stay.",
+    ar: "يُزال المراجعون الذين لم يعودوا أعضاء في المشروع من مساحة Argilla ويُلغى وصولهم. تبقى قراراتهم المسجلة.",
+  },
+  syncConfirm: { en: "Sync and revoke access", ar: "مزامنة وإلغاء الوصول" },
+  retryCreate: { en: "Try queueing again", ar: "أعد محاولة الإضافة إلى المراجعة" },
+  dismiss: { en: "Dismiss", ar: "إغلاق" },
+  unexpectedAnswer: {
+    en: "The server gave an answer this screen does not recognise.",
+    ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",
+  },
+  reference: { en: "reference", ar: "المرجع" },
+  unexpectedNext: {
+    en: "Reload to check the current state. If it happens again, give the reference to an administrator.",
+    ar: "أعد التحميل للتحقق من الحالة الحالية. إذا تكرر ذلك، أعطِ المرجع للمسؤول.",
+  },
   reconciling: { en: "Reconciling with Argilla…", ar: "جارٍ المطابقة مع Argilla…" },
   syncing: { en: "Syncing reviewers…", ar: "جارٍ مزامنة المراجعين…" },
   reconciledBefore: { en: "Reconciled:", ar: "تمت المطابقة:" },

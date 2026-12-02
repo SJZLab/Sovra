@@ -29,6 +29,7 @@ import {
   SPLIT_SCAN_PAGES,
 } from "../components/dataset-factory/dataset_report_ui";
 import { M0520, REPORT_ERRORS } from "../components/dataset-factory/strings_0520";
+import { PHRASES } from "../components/ui/phrases";
 import {
   API,
   DATASET,
@@ -346,7 +347,7 @@ test("AC3 review + export: this dataset's queue, its exports and their provenanc
   expect(result.getAttribute("href")).toBe(
     `/dataset-report?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${RESULT_DATASET}`,
   );
-  expect(result.textContent).toBe("Open its report (v1)");
+  expect(result.textContent).toBe("Open its report (version 1)");
 });
 
 test("NEG2 the report never links to, frames or embeds the Argilla UI", async () => {
@@ -446,7 +447,7 @@ test("STATES error: a network failure and an unknown code are shown, never an em
   expect(screen.getByTestId("splits-error").textContent).toMatch(/network/i);
   expect(screen.queryByTestId("splits-none")).toBeNull();
   expect(screen.getByTestId("review-error").textContent).toBe(
-    "Could not load the review queue. (brand_new_code)",
+    "Could not load the review queue. The server gave an answer this screen does not recognise. (reference: brand_new_code)",
   );
   expect(screen.queryByTestId("review-none")).toBeNull();
 });
@@ -1033,6 +1034,40 @@ test("H7 the review section links to the review screen for this dataset (queued 
     expect(screen.getByTestId("link-review").getAttribute("href")).toBe(
       `/dataset-review?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${DATASET}`,
     );
+    cleanup();
+  }
+});
+
+// ---- FTF-0520-P4 (certifier severity-2 findings and pins) --------------------------------------
+test("P4-R10 the mapping scan that reaches its page cap is an error, never the newest-so-far", async () => {
+  const cap = 50;
+  const t = fullRoutes();
+  t[URLS.mappings] = [200, { items: [mapping({ mapping_version: 1 })], next_after: 1 }];
+  for (let n = 1; n <= cap; n++)
+    t[`${URLS.mappings}&after=${n}`] = [
+      200,
+      { items: [mapping({ mapping_version: n + 1 })], next_after: n + 1 },
+    ];
+  install(t);
+  mount();
+  await settled();
+  expect(screen.getByTestId("mapping-error")).toBeTruthy();
+  expect(screen.queryByTestId("mapping-version")).toBeNull();
+  expect(text("mapping-error")).toContain("more mapping versions than this report reads");
+});
+
+test("P4-F4 an unknown error code reads as a localized unexpected answer with the code as a reference and a fitting recovery", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "brand_new_failure" }] });
+    mount(locale);
+    await settled();
+    const box = screen.getByTestId("quality-error");
+    const all = box.parentElement?.textContent ?? "";
+    expect(all, locale).toContain(M0520.unexpectedAnswer[locale]);
+    expect(all, locale).toContain("brand_new_failure");
+    // the server did answer: never the "check your connection" recovery
+    expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
+    expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);
     cleanup();
   }
 });

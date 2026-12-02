@@ -520,7 +520,16 @@ const detailOf = (body: unknown): string | null =>
 function replyError(lead: string, reply: Reply, locale: Locale): UiError {
   const code = detailOf(reply.body);
   const reason = code ? errorText(code, locale) : null;
-  const tail = code ? (reason ? ` ${reason} (${code})` : ` (${code})`) : ` (HTTP ${reply.status})`;
+  if (code && !reason) {
+    // A code this screen does not know: say so in the user's language, keep the code as a
+    // reference, and never advise "check your connection" -- the server did answer.
+    const kind = kindForStatus(reply.status);
+    return uiError(
+      `${lead} ${t0520("unexpectedAnswer", locale)} (${t0520("reference", locale)}: ${code})`,
+      kind === "retry" ? "verify-state" : kind,
+    );
+  }
+  const tail = code ? ` ${reason} (${code})` : ` (HTTP ${reply.status})`;
   return uiError(`${lead}${tail}`, kindForStatus(reply.status));
 }
 
@@ -737,7 +746,9 @@ function ReportInner({
         }
         after = parsed.next;
       }
-      throw new Malformed(t0520("malformed", locale));
+      // The cap was reached without the end of the list: the newest version is unknown, so the
+      // section fails closed (never the newest-so-far).
+      throw new Malformed(t0520("mappingCapped", locale));
     } catch (caught) {
       if (latest()) setMapping(failure(caught, "failedMapping", locale));
     }
@@ -919,6 +930,7 @@ function ReportInner({
     if (lineage.state === "loading") return loading("loadingLineage", "lineage-loading");
     if (lineage.state === "error")
       return errorBlock(lineage.error, "lineage-error", () => {
+        focusSection("lineage");
         if (dataset.state === "ok") void loadLineage(dataset.value);
       });
     const { upload, source } = lineage.value;
@@ -1396,7 +1408,9 @@ function ReportInner({
                     })}
                   >
                     {tr("openReport")}
-                    {e.dataset_version !== null ? ` (v${num(e.dataset_version)})` : ""}
+                    {e.dataset_version !== null
+                      ? ` (${tr("version").toLowerCase()} ${num(e.dataset_version)})`
+                      : ""}
                   </a>
                 ) : (
                   tr("notRecorded")

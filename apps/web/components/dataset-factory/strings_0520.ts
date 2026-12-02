@@ -19,6 +19,15 @@ export const M0520 = {
     en: "The server's reply could not be read. Nothing was changed.",
     ar: "تعذرت قراءة رد الخادم. لم يتغير شيء.",
   },
+  unexpectedAnswer: {
+    en: "The server gave an answer this screen does not recognise.",
+    ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",
+  },
+  reference: { en: "reference", ar: "المرجع" },
+  mappingCapped: {
+    en: "This dataset has more mapping versions than this report reads (10,000), so the newest one could not be determined. Nothing is shown as approved.",
+    ar: "لهذه البيانات إصدارات ربط أكثر مما يقرؤه هذا التقرير (10,000)، لذا تعذّر تحديد أحدثها. لا يُعرض أي ربط على أنه معتمد.",
+  },
   mismatch: {
     en: "The server answered for a different dataset than the one requested. Nothing is shown.",
     ar: "أجاب الخادم عن مجموعة بيانات غير المطلوبة. لا يُعرض شيء.",

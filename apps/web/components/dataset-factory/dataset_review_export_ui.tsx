@@ -356,7 +356,14 @@ export function ExportSection({
     status: number,
   ): { reason: string; next: string | null } => {
     const text = code ? reviewError(code, locale) : null;
-    return { reason: text?.reason ?? code ?? `HTTP ${status}`, next: text?.next ?? null };
+    if (text) return { reason: text.reason, next: text.next };
+    // A code this screen does not know: localized, with the code as a reference (P4-F4/F5).
+    if (code)
+      return {
+        reason: `${tr("unexpectedAnswer")} (${tr("reference")}: ${code})`,
+        next: tr("unexpectedNext"),
+      };
+    return { reason: `HTTP ${status}`, next: null };
   };
 
   const outcomeView = () => {
@@ -549,7 +556,9 @@ export function ExportSection({
                 e.dataset_id ? (
                   <a href={reportHref(e.dataset_id)} data-testid={`export-result-${e.id}`}>
                     {tr("openReport")}
-                    {e.dataset_version !== null ? ` (v${num(e.dataset_version)})` : ""}
+                    {e.dataset_version !== null
+                      ? ` (${tr("version")} ${num(e.dataset_version)})`
+                      : ""}
                   </a>
                 ) : (
                   tr("notRecorded")
