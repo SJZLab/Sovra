@@ -381,6 +381,12 @@ function ReviewInner({
 
   const [scan, setScan] = useState<Loaded<QueueScan>>({ state: "loading" });
   const [items, setItems] = useState<Loaded<Items> | null>(null);
+  // A refresh keeps the shown list mounted (aria-busy) so keyboard focus is never dropped.
+  const [itemsBusy, setItemsBusy] = useState(false);
+  const itemsRef = useRef<Loaded<Items> | null>(null);
+  itemsRef.current = items;
+  // Where focus goes once the target exists (an outcome, a new record, a section heading).
+  const [focusTo, setFocusTo] = useState<string | null>(null);
   const [createState, setCreateState] = useState<
     | { kind: "idle" }
     | { kind: "pending" }
@@ -412,31 +418,63 @@ function ReviewInner({
     return { state: "error", error: networkError(caught, locale) };
   };
 
-  const loadItems = useCallback(async (queue: Queue, from: Items | null) => {
-    const latest = guard("items");
-    setItems({ state: "loading" });
-    try {
-      let list = [...(from?.items ?? [])];
-      let next = from?.next ?? null;
-      for (let page = 0; page < ITEM_SCAN_PAGES; page++) {
-        const parsed = parseItemPage(await must(itemsUrl(reviews, queue.id, next)));
-        if (parsed === null) throw new Malformed();
-        list = [...list, ...parsed.items];
-        next = parsed.next;
-        if (next === null) break;
+  const loadItems = useCallback(
+    async (
+      queue: Queue,
+      from: Items | null,
+      mode: "replace" | "retry" | "refresh" | "more" = "replace",
+    ) => {
+      const latest = guard("items");
+      const shown = itemsRef.current?.state === "ok" ? itemsRef.current.value : null;
+      if (shown && mode !== "replace") setItemsBusy(true);
+      else setItems({ state: "loading" });
+      // A refresh re-reads at least as many records as are shown, so "Show more" pages stay.
+      // Every page but the last holds at least one record, so `target` more pages always suffice.
+      const target = mode === "refresh" && shown ? shown.items.length : 0;
+      try {
+        let list = [...(from?.items ?? [])];
+        let next = from?.next ?? null;
+        for (let page = 0; page < ITEM_SCAN_PAGES + target; page++) {
+          const parsed = parseItemPage(await must(itemsUrl(reviews, queue.id, next)));
+          if (parsed === null) throw new Malformed();
+          list = [...list, ...parsed.items];
+          next = parsed.next;
+          if (next === null) break;
+          if (page + 1 >= ITEM_SCAN_PAGES && list.length >= target) break;
+        }
+        if (!latest()) return;
+        setItemsBusy(false);
+        setItems({ state: "ok", value: { items: list, next } });
+        if (mode === "retry") setFocusTo(`${uid}-items`);
+        if (mode === "more") {
+          const first = list[from?.items.length ?? 0];
+          setFocusTo(first ? `${uid}-${first.id}-h` : `${uid}-items`);
+        }
+      } catch (caught) {
+        if (!latest()) return;
+        setItemsBusy(false);
+        setItems(failure(caught));
+        if (mode !== "replace") setFocusTo(`${uid}-items`);
       }
-      if (latest()) setItems({ state: "ok", value: { items: list, next } });
-    } catch (caught) {
-      if (latest()) setItems(failure(caught));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (focusTo === null) return;
+    const target = document.getElementById(focusTo);
+    if (target) {
+      target.focus();
+      setFocusTo(null);
     }
-  }, []);
+  }, [focusTo, scan, items, outcomes, adminOutcome, createState]);
 
   const afterQueue = (queue: Queue | null) => {
     if (queue && queue.status === "ready") void loadItems(queue, null);
     else setItems(null);
   };
 
-  const loadQueue = useCallback(async (from: QueueScan | null) => {
+  const loadQueue = useCallback(async (from: QueueScan | null, focus = false) => {
     const latest = guard("queue");
     setScan({ state: "loading" });
     setItems(null);
@@ -455,8 +493,11 @@ function ReviewInner({
       if (!latest()) return;
       setScan({ state: "ok", value: { queue, checked, next: queue ? null : next } });
       afterQueue(queue);
+      if (focus) setFocusTo(`${uid}-queue`);
     } catch (caught) {
-      if (latest()) setScan(failure(caught));
+      if (!latest()) return;
+      setScan(failure(caught));
+      if (focus) setFocusTo(`${uid}-queue`);
     }
   }, []);
 
@@ -509,6 +550,7 @@ function ReviewInner({
       }
     } finally {
       createFlight.end();
+      if (alive.current) setFocusTo(`${uid}-create-outcome`);
     }
   };
 
@@ -533,7 +575,7 @@ function ReviewInner({
             ? { kind: "reconciled", drift: parsed.drift }
             : { kind: "error", error: uiError(tr("malformed"), "verify-state") },
         );
-        void loadItems(queue, null);
+        void loadItems(queue, null, "refresh");
       } else {
         const parsed = parseSync(reply.body);
         setAdminOutcome(
@@ -547,6 +589,7 @@ function ReviewInner({
         setAdminOutcome({ kind: "error", error: networkError(caught, locale, { write: true }) });
     } finally {
       adminFlight.end();
+      if (alive.current) setFocusTo(`${uid}-admin-outcome`);
     }
   };
 
@@ -567,8 +610,11 @@ function ReviewInner({
       void _drop;
       return rest;
     });
-    const alert = (message: string, next: string, testKind: "conflict" | "refused" | "unknown") =>
+    const outcomeId = `${uid}-${item.id}-outcome`;
+    const alert = (message: string, next: string, testKind: "conflict" | "refused" | "unknown") => {
       setOutcomes((o) => ({ ...o, [item.id]: { kind: "alert", message, next, testKind } }));
+      setFocusTo(outcomeId);
+    };
     try {
       const body: Record<string, unknown> = {
         record_id: sent.recordId,
@@ -584,6 +630,7 @@ function ReviewInner({
       if (!alive.current) return;
       if (reply.ok && responseMatches(reply.body, sent, queue.id)) {
         setOutcomes((o) => ({ ...o, [item.id]: { kind: "recorded", decision: sent.decision } }));
+        setFocusTo(outcomeId);
         setDrafts((d) => ({ ...d, [item.id]: { decision: null, rationale: "" } }));
       } else if (reply.ok) {
         alert(tr("unbound"), "", "unknown");
@@ -609,7 +656,7 @@ function ReviewInner({
       if (alive.current) setSubmitting(null);
     }
     // The stored state is the truth after any attempt: re-read the records (never overwrite).
-    if (alive.current) void loadItems(queue, null);
+    if (alive.current) void loadItems(queue, null, "refresh");
   };
 
   // ---- render --------------------------------------------------------------------------------
@@ -659,7 +706,12 @@ function ReviewInner({
     </div>
   );
 
-  const createFeedback = () => {
+  const createFeedback = () => (
+    <div id={`${uid}-create-outcome`} tabIndex={-1}>
+      {createFeedbackBody()}
+    </div>
+  );
+  const createFeedbackBody = () => {
     if (createState.kind === "pending") return busy("queueing", "create-pending");
     if (createState.kind === "refused")
       return blockedOrError(
@@ -669,7 +721,7 @@ function ReviewInner({
         () => void createQueue(),
       );
     if (createState.kind === "error")
-      return errorBlock(createState.error, "create-error", () => void loadQueue(null));
+      return errorBlock(createState.error, "create-error", () => void loadQueue(null, true));
     return null;
   };
 
@@ -680,10 +732,10 @@ function ReviewInner({
         scan.refusal,
         "failedQueue",
         "queue-refused",
-        () => void loadQueue(null),
+        () => void loadQueue(null, true),
       );
     if (scan.state === "error")
-      return errorBlock(scan.error, "queue-error", () => void loadQueue(null));
+      return errorBlock(scan.error, "queue-error", () => void loadQueue(null, true));
     const s = scan.value;
     if (s.queue === null) {
       if (s.next !== null)
@@ -693,7 +745,7 @@ function ReviewInner({
               <StatusBadge state="validation_required" locale={locale} /> — {tr("partialBefore")}{" "}
               {num(s.checked)} {tr("queuesPartialAfter")}
             </p>
-            <Button data-testid="queues-more" onClick={() => void loadQueue(s)}>
+            <Button data-testid="queues-more" onClick={() => void loadQueue(s, true)}>
               {tr("checkMoreQueues")}
             </Button>
           </div>
@@ -789,7 +841,7 @@ function ReviewInner({
           paddingBlock: "var(--space-3)",
         }}
       >
-        <h3 id={`${fid}-h`}>
+        <h3 id={`${fid}-h`} tabIndex={-1}>
           {tr("position")} {num(item.batch_position + 1)} (<bdi>{item.record_id}</bdi>)
         </h3>
         {itemText(item)}
@@ -799,18 +851,20 @@ function ReviewInner({
             ? `${decisionWord(item.my_response.decision)} (${tr("version")} ${num(item.my_response.row_version)})`
             : tr("noDecisionYet")}
         </p>
-        {outcome?.kind === "recorded" ? (
-          <p role="status" data-testid={`item-recorded-${item.id}`}>
-            {tr("recorded")} {decisionWord(outcome.decision)}
-          </p>
-        ) : outcome?.kind === "alert" ? (
-          <div data-testid={`item-alert-${item.id}`} data-alert={outcome.testKind}>
-            <p role="alert">
-              <bdi>{outcome.message}</bdi>
+        <div id={`${fid}-outcome`} tabIndex={-1}>
+          {outcome?.kind === "recorded" ? (
+            <p role="status" data-testid={`item-recorded-${item.id}`}>
+              {tr("recorded")} {decisionWord(outcome.decision)}
             </p>
-            {outcome.next ? <p>{outcome.next}</p> : null}
-          </div>
-        ) : null}
+          ) : outcome?.kind === "alert" ? (
+            <div data-testid={`item-alert-${item.id}`} data-alert={outcome.testKind}>
+              <p role="alert">
+                <bdi>{outcome.message}</bdi>
+              </p>
+              {outcome.next ? <p>{outcome.next}</p> : null}
+            </div>
+          ) : null}
+        </div>
         {drift ? (
           <div data-testid={`item-drift-${item.id}`}>
             <p>
@@ -903,7 +957,7 @@ function ReviewInner({
     )
       return null;
     const queue = scan.value.queue;
-    const reload = () => void loadItems(queue, null);
+    const reload = () => void loadItems(queue, null, "retry");
     let body: ReactElement;
     if (items.state === "loading") body = busy("loadingItems", "items-loading");
     else if (items.state === "refused")
@@ -930,7 +984,7 @@ function ReviewInner({
                 <StatusBadge state="validation_required" locale={locale} /> — {tr("partialBefore")}{" "}
                 {num(v.items.length)} {tr("itemsPartialAfter")}
               </p>
-              <Button data-testid="items-more" onClick={() => void loadItems(queue, v)}>
+              <Button data-testid="items-more" onClick={() => void loadItems(queue, v, "more")}>
                 {tr("moreItems")}
               </Button>
             </div>
@@ -939,8 +993,11 @@ function ReviewInner({
       );
     }
     return (
-      <section aria-labelledby={`${uid}-items`} data-testid="section-items">
-        <h2 id={`${uid}-items`}>{tr("itemsHeading")}</h2>
+      <section aria-labelledby={`${uid}-items`} aria-busy={itemsBusy} data-testid="section-items">
+        <h2 id={`${uid}-items`} tabIndex={-1}>
+          {tr("itemsHeading")}
+        </h2>
+        {itemsBusy ? busy("refreshingItems", "items-refreshing") : null}
         {body}
       </section>
     );
@@ -959,9 +1016,15 @@ function ReviewInner({
       );
     if (!(ADMIN_ROLES as readonly string[]).includes(myRole.role)) return null;
     const pending = adminOutcome.kind === "pending";
+    const dismissAdmin = () => {
+      setAdminOutcome({ kind: "idle" });
+      setFocusTo(`${uid}-admin`);
+    };
     return (
       <section aria-labelledby={`${uid}-admin`} data-testid="section-admin">
-        <h2 id={`${uid}-admin`}>{tr("adminHeading")}</h2>
+        <h2 id={`${uid}-admin`} tabIndex={-1}>
+          {tr("adminHeading")}
+        </h2>
         <p>{tr("adminWhy")}</p>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
           <Button
@@ -979,25 +1042,25 @@ function ReviewInner({
             {tr("syncReviewers")}
           </Button>
         </div>
-        {adminOutcome.kind === "pending" ? (
-          busy(adminOutcome.action === "reconcile" ? "reconciling" : "syncing", "admin-pending")
-        ) : adminOutcome.kind === "reconciled" ? (
-          <p role="status" data-testid="admin-reconciled">
-            {tr("reconciledBefore")} {num(adminOutcome.drift)} {tr("reconciledAfter")}
-          </p>
-        ) : adminOutcome.kind === "synced" ? (
-          <p role="status" data-testid="admin-synced">
-            {tr("syncedMembers")} {num(adminOutcome.result.members)}; {tr("syncedRemoved")}{" "}
-            {num(adminOutcome.result.removed)}; {tr("syncedRevoked")}{" "}
-            {num(adminOutcome.result.revoked)}
-          </p>
-        ) : adminOutcome.kind === "refused" ? (
-          blockedOrError(adminOutcome.refusal, "failedAdmin", "admin-refused", () =>
-            setAdminOutcome({ kind: "idle" }),
-          )
-        ) : adminOutcome.kind === "error" ? (
-          errorBlock(adminOutcome.error, "admin-error", () => setAdminOutcome({ kind: "idle" }))
-        ) : null}
+        <div id={`${uid}-admin-outcome`} tabIndex={-1}>
+          {adminOutcome.kind === "pending" ? (
+            busy(adminOutcome.action === "reconcile" ? "reconciling" : "syncing", "admin-pending")
+          ) : adminOutcome.kind === "reconciled" ? (
+            <p role="status" data-testid="admin-reconciled">
+              {tr("reconciledBefore")} {num(adminOutcome.drift)} {tr("reconciledAfter")}
+            </p>
+          ) : adminOutcome.kind === "synced" ? (
+            <p role="status" data-testid="admin-synced">
+              {tr("syncedMembers")} {num(adminOutcome.result.members)}; {tr("syncedRemoved")}{" "}
+              {num(adminOutcome.result.removed)}; {tr("syncedRevoked")}{" "}
+              {num(adminOutcome.result.revoked)}
+            </p>
+          ) : adminOutcome.kind === "refused" ? (
+            blockedOrError(adminOutcome.refusal, "failedAdmin", "admin-refused", dismissAdmin)
+          ) : adminOutcome.kind === "error" ? (
+            errorBlock(adminOutcome.error, "admin-error", dismissAdmin)
+          ) : null}
+        </div>
       </section>
     );
   })();
@@ -1016,7 +1079,9 @@ function ReviewInner({
       <h1>{tr("title")}</h1>
       <p>{tr("intro")}</p>
       <section aria-labelledby={`${uid}-queue`} data-testid="section-queue">
-        <h2 id={`${uid}-queue`}>{tr("queueHeading")}</h2>
+        <h2 id={`${uid}-queue`} tabIndex={-1}>
+          {tr("queueHeading")}
+        </h2>
         {queueBody}
       </section>
       {itemsBody}
