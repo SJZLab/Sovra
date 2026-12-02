@@ -27,6 +27,9 @@ and `sovra.io/project-id` labels.
   gpu               a GPU request on a GPU-less cluster is BLOCKED_EXTERNAL, no Job
   psa-privileged    the namespace relabelled privileged -> admission_blocked, no Job
   no-cluster        an unknown kube context -> cluster_unreachable
+  tenant-open       (round 2, B1) a NetworkPolicy selecting only the tenant label with open egress
+                    -> admission_blocked naming it, no Job
+  logs (round 2)    a secret the job prints is redacted in the provider's result
 
 Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
 same pinned versions as `provisioning-security-integration`).
@@ -179,6 +182,7 @@ def run() -> None:
     # The job's own command proves its own egress: the allowed sink connects, the denied one not.
     probe = (
         "echo sovra-byoc-ok; "
+        "echo password=hunter2-sovra-secret; "
         f"nc -z -w 3 {allowed_ip} 8080 </dev/null >/dev/null 2>&1; echo allowed-exit=$?; "
         f"nc -z -w 3 {denied_ip} 8080 </dev/null >/dev/null 2>&1; echo denied-exit=$?; "
         "touch /tmp/scratch-ok && echo scratch-writable; "
@@ -200,7 +204,8 @@ def run() -> None:
     check(
         "submit-cpu",
         "the lease names the real Job (uid) and the admitted pod digest",
-        bool(lease.get("job_uid")) and len(str(lease.get("admitted_pod_digest"))) == 64,
+        bool(lease.get("job_uid"))
+        and len(str(lease.get("server_defaulted_pod_spec_digest"))) == 64,
     )
     job = json.loads(k("-n", NS, "get", "job", str(lease.get("job_name")), "-o", "json").stdout)
     labels = job["metadata"]["labels"]
@@ -244,6 +249,14 @@ def run() -> None:
     rc, logs = worker("submit-cpu", "logs", "--lease-id", lease_id)
     text = str(logs.get("text", ""))
     check("logs", "exit 0, the job's real output", rc == 0 and "sovra-byoc-ok" in text, logs)
+    check(
+        "logs",
+        "a secret the job printed is redacted before it leaves the provider",
+        "hunter2-sovra-secret" not in text
+        and "[REDACTED]" in text
+        and logs.get("redacted") is True,
+        text,
+    )
     check("logs", "from inside the job: the allowed sink connects", "allowed-exit=0" in text, text)
     check(
         "logs",
@@ -376,6 +389,29 @@ def run() -> None:
     )
     check("cancel", "the other job was not touched", jobs_named(str(lease.get("job_name"))))
 
+    # Round 2 (B1): a NetworkPolicy selecting only a tenant label (never a job label FTF-0805 used
+    # to look at) with open egress. Admission must refuse it and no Job may be created.
+    npt.apply_manifest(
+        CLUSTER,
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"
+        f"metadata: {{name: tenant-open, namespace: {NS}}}\n"
+        f"spec:\n  podSelector: {{matchLabels: {{{ORG_LABEL}: {ORG}}}}}\n"
+        "  policyTypes: [Egress]\n  egress:\n    - {}\n",
+    )
+    rc, opened = submit("tenant-open", allowed, denied, "tenant-open-job", ["sh", "-c", "echo x"])
+    check(
+        "tenant-open",
+        "an open-egress policy selecting only the tenant label -> admission_blocked, no Job",
+        rc == 3
+        and opened.get("code") == "admission_blocked"
+        and any(
+            f.get("code") == "network_policy_egress_open" and f.get("detail") == "tenant-open"
+            for f in opened.get("findings", [])
+        ),
+        opened,
+    )
+    k("-n", NS, "delete", "networkpolicy", "tenant-open")
+
     rc, gpu = submit(
         "gpu", allowed, denied, "gpu-job", ["sh", "-c", "echo x"], **{"--gpu-count": "1"}
     )
@@ -410,7 +446,7 @@ def run() -> None:
     names = k("-n", NS, "get", "jobs", "-o", "name").stdout.split()
     check(
         "no-job",
-        "no refused submission (gpu, psa, conflict, foreign, cross-project, unbound) made a Job",
+        "no refused submission (gpu, psa, open policy, conflict, foreign, project) made a Job",
         names == [f"job.batch/{lease.get('job_name')}"],
         names,
     )

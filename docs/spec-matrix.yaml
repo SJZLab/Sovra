@@ -13391,21 +13391,23 @@ FTF-1802:
   proving_symbol: ''
   proving_test: ''
 FTF-1803:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Security architecture
-  evidence_hash: ''
+  evidence_hash: 4e9c13c8c72c7371ea1042ad7fb8a48dea873e78
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0909, FTF-1501, FTF-H001.
-    PR #1155. docs/operations/security_architecture.md (trust boundaries, threat model, 33-control map,
-    residual risk register) plus its machine-checked `security-controls` block; documentation only,
-    no production code (packet `files` and `database_changes`). Proof tests/documentation/test_ftf_1803.py
-    (packet path): every cited path::symbol and test exists, status never above the tracker, live /
-    operator-cli / library-only wiring checked on a reverse call graph, required areas covered, no
-    absolute no-leak claim; 16 faults RED. proving_symbol blank (a document has no live caller; FTF-1807
-    precedent), so the product-true count is unchanged.
-  proof_state: L1-PROVEN
+    PR #1155 and round 2 PR #1162. docs/operations/security_architecture.md (trust boundaries, threat
+    model, control map, residual risk register) plus its machine-checked `security-controls` block;
+    documentation only, no production code. Proof tests/documentation/test_ftf_1803.py (packet path):
+    every cited path::symbol and test exists, a status above the tracker fails (a page behind the
+    tracker warns), live / operator-cli / library-only wiring checked on a reverse call graph,
+    required areas covered, no absolute no-leak claim, risks R01..Rn each with a row; the built-in
+    faults run against a tracker built inside the test. CERTIFIED 2026-12-01 by an independent L2
+    reviewer on round 2. proving_symbol blank (a document has no live caller; FTF-1807 precedent), so
+    the product-true count is unchanged. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1803.py
 FTF-1804:
@@ -14667,16 +14669,22 @@ FTF-R005:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_r005.py
 FTF-R006:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Integrate internal Argilla review, reviewer identity and immutable export
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
-    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: 'kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
+    Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a/P1b/P2/P3 certified (client, identity scope,
+    review queues, approved immutable export). P4: the Section 77.6 /reviews/{id}/exports routes on
+    create_app() (session identity only, cross-tenant/project 404, typed errors in 05-interface.yaml),
+    migration 0047 binding each export approval to its response''s item and reviewer, read-time
+    source_changed_since_export; real-stack proof tests/integration/test_argilla_review_export_routes.py
+    in argilla-review-export-integration. Parent still open: the queue/response routes and the
+    reviewer UI (see the P4 PR closure table). PROVISIONAL; independent L2 pending.'
+  proof_state: L1-PROVEN
+  proving_symbol: build_review_export_router
+  proving_test: tests/tasks/test_ftf_r006_p4.py
 FTF-R007:
   certification_state: NONE
   criticality: MUST

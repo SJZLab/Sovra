@@ -47,6 +47,16 @@ info:
     rationale are then withheld. Responses never carry an object key, a bucket or a credential.
     Integer-valued fields must be JSON integer literals (`1`, not `1.0`), as the parser requires; a
     rationale must hold a non-whitespace character (Python `str.isspace`) and no NUL.
+
+    FTF-R006-P4 adds the approved immutable review export under
+    `.../projects/{project_id}/reviews/{queue_id}/exports` (Section 77.6 `/reviews/{id}/exports`):
+    create (Idempotency-Key), list and get. The acting identity and organisation come only from the
+    authenticated session; the body is exactly `target_purpose` and `dataset_name`. A queue or
+    export of another organisation, project or queue is the same 404 as a missing one. Every error
+    code and its status is `x-review-export-error-status`. Revocation ruling: an accept by a
+    reviewer who is later revoked (or leaves the queue's scope) stays in every export completed
+    before that and is not counted by any later export. A completed export is immutable; a read
+    reports, computed then and never stored, `source_changed_since_export`.
 paths:
   /api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources:
     parameters:
@@ -1383,6 +1393,166 @@ paths:
           description: '`mapping_not_proposed` or `idempotency_key_reused`.'
         '413':
           description: '`request_too_large`.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/exports:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: queue_id
+        in: path
+        required: true
+        description: A review queue (FTF-R006-P2), the review resource of Section 77.6.
+        schema:
+          type: string
+          format: uuid
+    post:
+      summary: >-
+        Export the approved records of a ready review queue into a new immutable dataset version
+        (FTF-R006-P4 over the FTF-R006-P3 store). Needs workspace_admin or organization_admin. The
+        exporter is the authenticated principal (`created_by`, audit actor); the body names only
+        the target purpose and dataset name, and any other field is 400 `invalid_body`. The field
+        mapping is the source dataset's approved mapping, the Argilla client comes from the queue
+        scope's component binding and OpenBao, storage from the deployment: none is taken from the
+        request. The same Idempotency-Key and body replays the stored outcome and calls nothing;
+        the same key with another body is 409 `idempotency_key_reused`. An outage leaves the
+        export `pending` (503, resumable with the same key); a verdict ends it `failed` (409);
+        neither is ever reported as success (Law 17).
+      operationId: createReviewExport
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewExportCreateRequest'
+      responses:
+        '201':
+          description: A new completed export (`replayed` false).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExport'
+        '200':
+          description: The same request replayed; the stored completed export (`replayed` true).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExport'
+        '400':
+          description: '`invalid_body`, `invalid_idempotency_key`, `invalid_request` or `target_purpose_refused`.'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          description: '`role_not_authorized` (including ml_engineer) or `tenant_mismatch`.'
+        '404':
+          description: '`not_found`, identical for a missing, foreign-organisation or other-project queue.'
+        '409':
+          description: >-
+            A refusal or verdict (see `x-review-export-error-status`). When the export row was
+            claimed, the body also carries it as `export` (status `failed`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExportError'
+        '413':
+          description: '`request_too_large`.'
+        '503':
+          description: >-
+            A missing live dependency (`argilla_not_configured`, `argilla_credential_unavailable`,
+            `storage_not_configured`: nothing written) or an outage after the claim
+            (`argilla_unavailable`, `storage_unavailable`, `source_unreadable`,
+            `dataset_version_conflict`: `export` is the `pending` row; retry with the same key).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExportError'
+    get:
+      summary: >-
+        The queue's exports, ordered by id (FTF-R006-P4). Open to ml_engineer, workspace_admin
+        and organization_admin.
+      operationId: listReviewExports
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+        - name: after
+          in: query
+          required: false
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: A page of exports.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExportPage'
+        '400':
+          description: '`invalid_limit` or `invalid_after`.'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          $ref: '#/components/responses/RoleNotAuthorized'
+        '404':
+          description: '`not_found`, identical for a missing, foreign-organisation or other-project queue.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/exports/{export_id}:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: queue_id
+        in: path
+        required: true
+        description: A review queue (FTF-R006-P2), the review resource of Section 77.6.
+        schema:
+          type: string
+          format: uuid
+      - name: export_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: >-
+        One export of the queue, with `source_changed_since_export` computed at read time
+        (FTF-R006-P4).
+      operationId: getReviewExport
+      responses:
+        '200':
+          description: The export.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewExport'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          $ref: '#/components/responses/RoleNotAuthorized'
+        '404':
+          description: '`not_found`, identical for a missing export, an export of another queue and a foreign queue.'
 components:
   responses:
     NotAuthenticated:
@@ -1398,6 +1568,76 @@ components:
     ValidationFailed:
       description: The request body failed schema/policy validation.
   schemas:
+    ReviewExportCreateRequest:
+      type: object
+      description: >-
+        Exactly these two fields. Identity, organisation and project are never read from the body.
+      properties:
+        target_purpose:
+          type: string
+          enum: [training, validation, candidate_development]
+        dataset_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+      required: [target_purpose, dataset_name]
+      additionalProperties: false
+    ReviewExport:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        queue_id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        idempotency_key: {type: string}
+        target_purpose: {type: string, enum: [training, validation, candidate_development]}
+        target_dataset_name: {type: string}
+        status: {type: string, enum: [pending, completed, failed]}
+        failure_code: {type: ['string', 'null']}
+        last_error: {type: ['string', 'null']}
+        read_sha256: {type: ['string', 'null'], pattern: '^[0-9a-f]{64}$'}
+        content_sha256: {type: ['string', 'null'], pattern: '^[0-9a-f]{64}$'}
+        record_count: {type: ['integer', 'null']}
+        dataset_id: {type: ['string', 'null'], format: uuid}
+        dataset_version: {type: ['integer', 'null']}
+        export_mapping_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        created_by: {type: string, description: The authenticated principal's subject.}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        completed_at: {type: ['string', 'null'], format: date-time}
+        source_changed_since_export:
+          type: ['boolean', 'null']
+          description: >-
+            Completed exports only (null otherwise), computed at read time and never stored: true
+            when an item of the queue is no longer pending, or when the approving responses a new
+            export would use differ from this export's recorded provenance.
+        source_change_reasons:
+          oneOf:
+            - type: array
+              items: {type: string, enum: [review_item_drift, approvals_changed]}
+            - {type: 'null'}
+        replayed: {type: boolean, description: Create responses only.}
+      required: [id, queue_id, project_id, target_purpose, target_dataset_name, status, source_changed_since_export]
+    ReviewExportPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewExport'
+        next_after:
+          oneOf:
+            - {type: string, format: uuid}
+            - {type: 'null'}
+      required: [items, next_after]
+      additionalProperties: false
+    ReviewExportError:
+      type: object
+      properties:
+        detail: {type: string}
+        export:
+          $ref: '#/components/schemas/ReviewExport'
+        replayed: {type: boolean}
+      required: [detail]
     DatasetSourceType:
       type: string
       enum:
@@ -2536,3 +2776,43 @@ components:
             - {type: 'null'}
       required: [items, next_after]
       additionalProperties: false
+x-review-export-error-status:
+  # FTF-R006-P4: every code the review export routes answer with, and its HTTP status
+  # (app.reviews.review_export_routes.ERROR_STATUS; tests/tasks/test_ftf_r006_p4.py keeps both equal).
+  argilla_credential_unavailable: 503
+  argilla_not_configured: 503
+  argilla_rejected: 409
+  argilla_unavailable: 503
+  dataset_not_found: 404
+  dataset_version_conflict: 503
+  duplicate_export: 409
+  export_in_progress: 409
+  export_not_found: 404
+  export_source_changed: 409
+  export_source_drift: 409
+  export_too_large: 409
+  grant_changed: 409
+  idempotency_key_reused: 409
+  invalid_after: 400
+  invalid_body: 400
+  invalid_idempotency_key: 400
+  invalid_limit: 400
+  invalid_request: 400
+  mapping_not_found: 409
+  mapping_reapproval_required: 409
+  mapping_tampered: 409
+  no_approved_records: 409
+  not_found: 404
+  purpose_not_granted: 409
+  queue_not_found: 404
+  queue_not_ready: 409
+  request_too_large: 413
+  review_item_drift: 409
+  sealed_content_refused: 409
+  sealed_purpose_refused: 409
+  source_unreadable: 503
+  split_role_conflict: 409
+  storage_not_configured: 503
+  storage_rejected: 409
+  storage_unavailable: 503
+  target_purpose_refused: 400
