@@ -622,7 +622,9 @@ def test_huggingface_dispatch_and_load_resume_compare() -> None:
         source_uri="acme/tiny-model",
         base_model_revision=_HF_PINNED_REVISION,
     )
-    inputs = digest_resolver.HuggingFaceResolutionInputs(base_url=_HF_BASE_URL, policy=_hf_policy())
+    inputs = digest_resolver.HuggingFaceResolutionInputs(
+        base_url=_HF_BASE_URL, policy=_hf_policy(), security_profile="standard"
+    )
 
     first = digest_resolver.verify_or_compute_weights_digest(artifact, inputs)
     check(

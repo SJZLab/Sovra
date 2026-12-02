@@ -294,7 +294,12 @@ def test_first_page_reports_a_real_next_page() -> None:
     if _BASE_URL is None:
         return
     page = listing.list_accessible_repositories(
-        token="valid-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+        token="valid-token",
+        page=1,
+        per_page=2,
+        base_url=_BASE_URL,
+        policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A03",
@@ -320,7 +325,12 @@ def test_last_page_reports_no_further_page() -> None:
     if _BASE_URL is None:
         return
     page = listing.list_accessible_repositories(
-        token="valid-token", page=2, per_page=2, base_url=_BASE_URL, policy=_policy()
+        token="valid-token",
+        page=2,
+        per_page=2,
+        base_url=_BASE_URL,
+        policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A03",
@@ -339,7 +349,12 @@ def test_get_only_no_request_body() -> None:
         return
     REQUEST_LOG.clear()
     listing.list_accessible_repositories(
-        token="valid-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+        token="valid-token",
+        page=1,
+        per_page=2,
+        base_url=_BASE_URL,
+        policy=_policy(),
+        security_profile="standard",
     )
     last = REQUEST_LOG[-1]
     check(
@@ -355,7 +370,12 @@ def test_revoked_token_is_denied() -> None:
         return
     try:
         listing.list_accessible_repositories(
-            token="revoked-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+            token="revoked-token",
+            page=1,
+            per_page=2,
+            base_url=_BASE_URL,
+            policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except listing.GitHubCredentialRevokedError:
@@ -372,7 +392,12 @@ def test_rate_limit_is_distinguished_from_forbidden() -> None:
         return
     try:
         listing.list_accessible_repositories(
-            token="ratelimited-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+            token="ratelimited-token",
+            page=1,
+            per_page=2,
+            base_url=_BASE_URL,
+            policy=_policy(),
+            security_profile="standard",
         )
         rate_limited_raised = False
     except listing.GitHubRateLimitExceededError:
@@ -385,7 +410,12 @@ def test_rate_limit_is_distinguished_from_forbidden() -> None:
     )
     try:
         listing.list_accessible_repositories(
-            token="forbidden-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+            token="forbidden-token",
+            page=1,
+            per_page=2,
+            base_url=_BASE_URL,
+            policy=_policy(),
+            security_profile="standard",
         )
         forbidden_raised = False
     except listing.GitHubConnectionError as exc:
@@ -403,7 +433,12 @@ def test_malformed_and_incomplete_responses_are_rejected() -> None:
         return
     try:
         listing.list_accessible_repositories(
-            token="malformed-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+            token="malformed-token",
+            page=1,
+            per_page=2,
+            base_url=_BASE_URL,
+            policy=_policy(),
+            security_profile="standard",
         )
         malformed_rejected = False
     except listing.GitHubConnectionError:
@@ -416,7 +451,12 @@ def test_malformed_and_incomplete_responses_are_rejected() -> None:
     )
     try:
         listing.list_accessible_repositories(
-            token="bad-entry-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+            token="bad-entry-token",
+            page=1,
+            per_page=2,
+            base_url=_BASE_URL,
+            policy=_policy(),
+            security_profile="standard",
         )
         incomplete_rejected = False
     except listing.GitHubConnectionError:
@@ -438,6 +478,7 @@ def test_pagination_parameters_validated_before_any_request() -> None:
                 token="valid-token",
                 page=bad_page,  # type: ignore[arg-type]
                 per_page=2,
+                security_profile="standard",
             )
             rejected = False
         except listing.InvalidPaginationError:
@@ -453,6 +494,7 @@ def test_pagination_parameters_validated_before_any_request() -> None:
                 token="valid-token",
                 page=1,
                 per_page=bad_per_page,  # type: ignore[arg-type]
+                security_profile="standard",
             )
             rejected = False
         except listing.InvalidPaginationError:
@@ -472,6 +514,7 @@ def test_missing_token_is_refused_before_any_request() -> None:
                 token=bad_token,  # type: ignore[arg-type]
                 page=1,
                 per_page=2,
+                security_profile="standard",
             )
             rejected = False
         except listing.GitHubCredentialRevokedError:
@@ -507,7 +550,12 @@ def test_fault_injection_terminal_status_guard_is_load_bearing() -> None:
         fabricated_success = False
         try:
             listing.list_accessible_repositories(
-                token="revoked-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+                token="revoked-token",
+                page=1,
+                per_page=2,
+                base_url=_BASE_URL,
+                policy=_policy(),
+                security_profile="standard",
             )
             fabricated_success = True
         except listing.GitHubConnectionError:
@@ -529,7 +577,12 @@ def test_fault_injection_terminal_status_guard_is_load_bearing() -> None:
         restored_raises = False
         try:
             listing.list_accessible_repositories(
-                token="revoked-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+                token="revoked-token",
+                page=1,
+                per_page=2,
+                base_url=_BASE_URL,
+                policy=_policy(),
+                security_profile="standard",
             )
         except listing.GitHubCredentialRevokedError:
             restored_raises = True
@@ -558,7 +611,12 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
         still_succeeds = False
         try:
             listing.list_accessible_repositories(
-                token="valid-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+                token="valid-token",
+                page=1,
+                per_page=2,
+                base_url=_BASE_URL,
+                policy=_policy(),
+                security_profile="standard",
             )
             still_succeeds = True
         except listing.GitHubConnectionError:
@@ -581,7 +639,12 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
         restored_succeeds = False
         try:
             listing.list_accessible_repositories(
-                token="valid-token", page=1, per_page=2, base_url=_BASE_URL, policy=_policy()
+                token="valid-token",
+                page=1,
+                per_page=2,
+                base_url=_BASE_URL,
+                policy=_policy(),
+                security_profile="standard",
             )
             restored_succeeds = True
         except listing.GitHubConnectionError:

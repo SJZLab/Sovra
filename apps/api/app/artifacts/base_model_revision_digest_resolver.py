@@ -95,7 +95,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from packages.security.outbound_guard import GuardedResponse, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse
 from packages.security.url_policy import ConnectionPolicy
 from sqlalchemy.orm import Session
 
@@ -164,8 +164,12 @@ class HuggingFaceResolutionInputs:
 
     base_url: str = _DEFAULT_HUGGINGFACE_BASE_URL
     policy: ConnectionPolicy | None = None
-    fetch: FetchFn = guarded_fetch
+    # None: the Hugging Face resolver's own default transport (FTF-H027-P4c-C: profile-checked
+    # there, so this record names no transport of its own).
+    fetch: FetchFn | None = None
     timeout: float = _DEFAULT_TIMEOUT_SECONDS
+    # FTF-H027-P4c-C: the project's security profile; None (not known) is refused.
+    security_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,12 +230,14 @@ def compute_candidate_weights_digest(artifact: TrainableArtifact, inputs: Resolu
                 f"artifact {artifact.id} has source_type 'huggingface' but resolution inputs "
                 f"were {type(inputs).__name__}, not HuggingFaceResolutionInputs"
             )
+        hf_fetch: dict[str, FetchFn] = {} if inputs.fetch is None else {"fetch": inputs.fetch}
         hf_result = resolve_and_verify_huggingface_artifact(
             artifact,
             base_url=inputs.base_url,
             policy=inputs.policy,
-            fetch=inputs.fetch,
+            security_profile=inputs.security_profile,
             timeout=inputs.timeout,
+            **hf_fetch,
         )
         return canonical_weights_digest(hf_result.combined_sha256_hex)
 
