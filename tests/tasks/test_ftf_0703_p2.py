@@ -40,6 +40,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -233,6 +234,11 @@ def part_r(m: Any = pc) -> None:
         },
     )
     script = pc.CALIBRATION_PROBE_SCRIPT
+    check(
+        "R1",
+        "FTF-0705-F1: CUDA enumerates in PCI bus order (FTF-0705's numbering) before it initializes",
+        calibration_device_order() == ["PCI_BUS_ID"],
+    )
     check(
         "R1",
         "the timer stops only after the device is synchronized, and starts after warm-up and a sync",
@@ -1534,6 +1540,40 @@ def part_c() -> None:
 # ---------------------------------------------------------------------------------------------
 # F: faults
 # ---------------------------------------------------------------------------------------------
+
+
+def calibration_device_order() -> list[str | None]:
+    """Runs the calibration script against stand-in torch/transformers/peft modules and returns
+    the CUDA_DEVICE_ORDER that `torch.cuda.is_available()` (CUDA's initialization) saw."""
+    seen: list[str | None] = []
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: seen.append(os.environ.get("CUDA_DEVICE_ORDER")) or False
+    )
+    saved = {name: sys.modules.get(name) for name in ("torch", "transformers", "peft")}
+    saved_order = os.environ.pop("CUDA_DEVICE_ORDER", None)
+    saved_argv = sys.argv
+    sys.modules.update(
+        {"torch": torch, "transformers": ModuleType("transformers"), "peft": ModuleType("peft")}
+    )
+    sys.argv = ["-c", json.dumps({"device_index": 0})]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                exec(compile(pc.CALIBRATION_PROBE_SCRIPT, "<calibration>", "exec"), {})  # noqa: S102
+            except SystemExit:
+                pass
+    finally:
+        sys.argv = saved_argv
+        os.environ.pop("CUDA_DEVICE_ORDER", None)
+        if saved_order is not None:
+            os.environ["CUDA_DEVICE_ORDER"] = saved_order
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+    return seen
 
 
 def load_copy(
