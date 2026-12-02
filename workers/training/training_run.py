@@ -40,7 +40,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-from packages.security.outbound_guard import GuardedResponse, guarded_fetch
+from packages.security.outbound_guard import GuardedResponse
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import TrainableArtifact
@@ -52,8 +52,10 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
 )
 from workers.training.adapters.axolotl_adapter.supervisor import (
     EngineRunReceipt,
+    QualifiedGpu,
     supervise_axolotl_run,
 )
+from workers.training.base_artifact_loading import _fetch_in_boundary
 from workers.training.chat_template_validation import TrainingConversation
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -103,6 +105,17 @@ def _train_conversations(splits: Sequence[DatasetSplit]) -> Iterable[TrainingCon
     return by_role.get("train", ())
 
 
+def _qualified_gpus(profile: SupportedNvidiaProfile) -> tuple[QualifiedGpu, ...]:
+    """The GPUs FTF-0705 qualified, in its order, by host index (never "GPU 0" by default)."""
+    by_index = {gpu.index: gpu for gpu in profile.gpus}
+    return tuple(
+        QualifiedGpu(
+            index=i, name=by_index[i].name, memory_total_bytes=by_index[i].memory_total_bytes
+        )
+        for i in profile.qualified_device_indices
+    )
+
+
 def run_training_job(
     config: ResolvedTrainingConfig,
     artifact: TrainableArtifact,
@@ -115,7 +128,9 @@ def run_training_job(
     splits_of: Callable[[MountT], Sequence[DatasetSplit]],
     host: HostAccess | None = None,
     policy: ConnectionPolicy | None = None,
-    fetch: Callable[..., GuardedResponse] = guarded_fetch,
+    # The base-artifact fetch goes through the private boundary on `training` when one is
+    # configured (plain FTF-H006 `guarded_fetch` when not) -- prepare_training_job's own default.
+    fetch: Callable[..., GuardedResponse] = _fetch_in_boundary,
     interpreter: str = sys.executable,
 ) -> TrainingRun:
     """Preflights, prepares, compiles and runs one job; see the module docstring."""
@@ -125,8 +140,13 @@ def run_training_job(
     probed = validate_nvidia_environment(environment, host)
     supported = isinstance(probed, SupportedNvidiaProfile)
     environment_code = "supported" if supported else str(getattr(probed, "code", "blocked"))
-    if on_gpu and not supported:
-        raise TrainingRunError("gpu_unavailable", "no_supported_nvidia_profile", state="blocked")
+    gpus: tuple[QualifiedGpu, ...] = ()
+    if on_gpu:
+        if not isinstance(probed, SupportedNvidiaProfile):
+            raise TrainingRunError(
+                "gpu_unavailable", "no_supported_nvidia_profile", state="blocked"
+            )
+        gpus = _qualified_gpus(probed)
     if not on_gpu and (config.method, config.doc["precision"]["compute_dtype"]) != ("lora", "fp32"):
         raise TrainingRunError("cpu_proof_not_eligible", "cpu_proof_runs_fp32_lora_only")
 
@@ -162,6 +182,7 @@ def run_training_job(
             compiled,
             job_directory=prepared.job_directory,
             device="cuda" if on_gpu else "cpu",
+            gpus=gpus,
             wall_clock_seconds=float(config.doc["budget"]["max_wall_clock_seconds"]),
             interpreter=interpreter,
         )
