@@ -96,6 +96,359 @@ def raised(fn: Any) -> str | None:
     return None
 
 
+LEDGER_TABLES = ("compute_cost_bindings", "compute_cost_ledger")
+LEDGER_INSERT = (
+    "INSERT INTO compute_cost_ledger (organization_id, lease_id, project_id, job_id, provider, "
+    "gpu_count, record_key, status, currency, accrued_cost, settled_cost, outstanding, "
+    "pending_reasons, basis, instance_seconds, cancelled, rate_profile_id, components) VALUES "
+    "(:oid, :lease, :project, :job, :provider, 1, :key, :status, 'USD', :accrued, :settled, "
+    ":outstanding, :reasons, 'lifetime_and_meter', 1, false, NULL, '{}'::jsonb)"
+)
+
+
+def _profile(factory: Any, ctx: TenantContext, label: str) -> uuid.UUID:
+    with tenant_scoped_session_for(factory, ctx) as session:
+        return create_cost_profile(
+            session,
+            ctx,
+            profile_type="local_hardware",
+            label=label,
+            rate_unit="per_gpu_hour",
+            rate_amount=Decimal("1.10"),
+            currency="USD",
+            source="proof worksheet",
+            rate_recorded_at=datetime.now(UTC) - timedelta(days=1),
+            expires_at=None,
+            actor=ActorInfo("worker", "cost-proof", "req-cost"),
+        ).id
+
+
+def check_ledger(
+    env: Any,
+    entry: Any,
+    *,
+    owner_counts: Any,
+    orgs: tuple[uuid.UUID, uuid.UUID],
+    leases_: tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID],
+    profile_id: uuid.UUID,
+    suffix: str,
+    factory: Any,
+) -> None:
+    """The durable half (migration 0059): the ledger and the lease's cost binding."""
+    org_a, org_b = orgs
+    local_id, byoc_id, open_id, b_lease_id = leases_
+    ctx_a, ctx_b = TenantContext(org_a), TenantContext(org_b)
+    other_a = _profile(factory, ctx_a, "second rate")
+    profile_b = _profile(factory, ctx_b, "B rate")
+    tmp = Path(os.environ.get("RUNNER_TEMP") or "/tmp")
+
+    def facts(name: str, document: dict[str, Any]) -> str:
+        path = tmp / f"facts-{name}-{suffix}.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return str(path)
+
+    def rows(table: str, lease: uuid.UUID) -> list[dict[str, Any]]:
+        order = "seq" if table == "compute_cost_ledger" else "lease_id"
+        return env.rows(f"SELECT * FROM {table} WHERE lease_id = :l ORDER BY {order}", l=lease)
+
+    def total() -> dict[str, int]:
+        return {t: env.rows(f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in LEDGER_TABLES}
+
+    for table in LEDGER_TABLES:
+        flags = env.rows(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = :t", t=table
+        )[0]
+        check(
+            f"{table}: row-level security ENABLED and FORCED",
+            flags["relrowsecurity"] is True and flags["relforcerowsecurity"] is True,
+        )
+        policies = env.rows(
+            "SELECT qual, with_check FROM pg_policies WHERE tablename = :t", t=table
+        )
+        check(
+            f"{table}: every policy is tenant-scoped, none allows all ({len(policies)})",
+            len(policies) >= 1
+            and all(
+                "app.current_organization_id" in (p["qual"] or "")
+                and "app.current_organization_id" in (p["with_check"] or "")
+                for p in policies
+            ),
+        )
+        for privilege, expected in (
+            ("SELECT", True),
+            ("INSERT", True),
+            ("UPDATE", False),
+            ("DELETE", False),
+            ("TRUNCATE", False),
+        ):
+            got = env.rows(
+                "SELECT has_table_privilege('sovra_app', :t, :p) AS ok", t=table, p=privilege
+            )[0]["ok"]
+            check(f"{table}: sovra_app {privilege} is {expected}", got is expected)
+
+    # --- a settled local lease: appended, replayed, never counted twice -------------------------
+    before = total()
+    code, body, err = entry("local_nvidia", org_a, "job-local", local_id, profile_id, "--record")
+    check(
+        f"record: A's CLEARED local lease is SETTLED and appended ({body} {err})",
+        code == 0
+        and body["status"] == "SETTLED"
+        and body["recorded"]["appended"] is True
+        and total()
+        == {
+            "compute_cost_bindings": before["compute_cost_bindings"] + 1,
+            "compute_cost_ledger": before["compute_cost_ledger"] + 1,
+        },
+    )
+    ledger = rows("compute_cost_ledger", local_id)
+    bound = rows("compute_cost_bindings", local_id)
+    check(
+        "the ledger row is the reconciled amount (settled = accrued, nothing outstanding) and the "
+        "binding names the profile and one GPU",
+        len(ledger) == 1
+        and ledger[0]["status"] == "SETTLED"
+        and ledger[0]["settled_cost"] == ledger[0]["accrued_cost"] == Decimal(body["settled_cost"])
+        and ledger[0]["outstanding"] == 0
+        and len(bound) == 1
+        and bound[0]["cost_profile_id"] == profile_id
+        and bound[0]["gpu_count"] == 1,
+    )
+    code, body2, _ = entry("local_nvidia", org_a, "job-local", local_id, profile_id, "--record")
+    check(
+        "replay: recording the same reconciliation again appends nothing (idempotent)",
+        code == 0
+        and body2["recorded"]["appended"] is False
+        and body2["recorded"]["seq"] == ledger[0]["seq"]
+        and len(rows("compute_cost_ledger", local_id)) == 1,
+    )
+    code, body3, _ = entry("local_nvidia", org_a, "job-local", local_id, None, "--record")
+    check(
+        "the bound profile and GPU count are used when the caller names none",
+        code == 0 and body3["recorded"]["appended"] is False,
+    )
+
+    # --- the profile and GPU count are the lease's, not the caller's ----------------------------
+    for label, extra, profile in (
+        ("another profile", (), other_a),
+        ("another GPU count", ("--gpu-count", "2"), profile_id),
+    ):
+        before = total()
+        code, body_x, err_x = entry(
+            "local_nvidia", org_a, "job-local", local_id, profile, "--record", *extra
+        )
+        check(
+            f"binding: {label} is refused cost_binding_mismatch and writes nothing ({err_x!r})",
+            code == 2 and body_x is None and "cost_binding_mismatch" in err_x and total() == before,
+        )
+    code, body_r, err_r = entry("local_nvidia", org_a, "job-local", local_id, other_a)
+    check(
+        f"binding: even the read-only entry refuses another profile ({err_r!r})",
+        code == 2 and "cost_binding_mismatch" in err_r,
+    )
+
+    # --- a SETTLED entry is final ---------------------------------------------------------------
+    higher = facts(
+        "higher",
+        {"meter": {"amount": "5.0", "currency": "USD", "as_of": datetime.now(UTC).isoformat()}},
+    )
+    before = total()
+    code, body_s, err_s = entry(
+        "local_nvidia", org_a, "job-local", local_id, profile_id, "--record", "--facts", higher
+    )
+    check(
+        f"final: a later, different reconciliation of a SETTLED lease is refused ({err_s!r})",
+        code == 2 and "cost_ledger_lease_settled" in err_s and total() == before,
+    )
+    check(
+        "final: as the owner, UPDATE and DELETE of the SETTLED row are refused by the trigger",
+        "cost_ledger_immutable"
+        in (
+            env.owner_fails(
+                "UPDATE compute_cost_ledger SET basis = 'x' WHERE lease_id = :l", l=local_id
+            )
+            or ""
+        )
+        and "cost_ledger_immutable"
+        in (
+            env.owner_fails("DELETE FROM compute_cost_ledger WHERE lease_id = :l", l=local_id) or ""
+        ),
+    )
+    for sql in (
+        "UPDATE compute_cost_ledger SET basis = 'x' WHERE lease_id = :l",
+        "DELETE FROM compute_cost_ledger WHERE lease_id = :l",
+    ):
+        err_u = env.app_fails(org_a, sql, l=local_id)
+        check(
+            f"final: as sovra_app, {sql.split()[0]} of the ledger is refused ({(err_u or '')[:50]})",
+            err_u is not None and "permission denied" in err_u,
+        )
+    check(
+        "final: the binding is final too (owner UPDATE refused)",
+        "cost_binding_immutable"
+        in (
+            env.owner_fails(
+                "UPDATE compute_cost_bindings SET gpu_count = 2 WHERE lease_id = :l", l=local_id
+            )
+            or ""
+        ),
+    )
+
+    # --- a late or partial bill stays PENDING with the outstanding charge -----------------------
+    code, bp, err_p = entry("byoc_kubernetes", org_a, "job-byoc", byoc_id, profile_id, "--record")
+    check(
+        f"pending: the BYOC lease (no invoice, unverified termination) is appended PENDING ({bp} {err_p})",
+        code == 0 and bp["status"] == "PENDING" and bp["recorded"]["appended"] is True,
+    )
+    partial = facts(
+        "partial",
+        {"invoice": {"invoice_id": "inv-1", "amount": "0.0001", "currency": "USD", "final": False}},
+    )
+    below = facts(
+        "below",
+        {"invoice": {"invoice_id": "inv-2", "amount": "0.0001", "currency": "USD", "final": True}},
+    )
+    code, bq, _ = entry(
+        "byoc_kubernetes", org_a, "job-byoc", byoc_id, profile_id, "--record", "--facts", partial
+    )
+    code2, br, _ = entry(
+        "byoc_kubernetes", org_a, "job-byoc", byoc_id, profile_id, "--record", "--facts", below
+    )
+    byoc_rows = rows("compute_cost_ledger", byoc_id)
+    check(
+        f"pending: a partial bill and a final bill below the accrual each add a PENDING row; none "
+        f"reads as settled and the outstanding charge is kept ({code} {code2} {bq} {br} {byoc_rows})",
+        code == 0
+        and code2 == 0
+        and len(byoc_rows) == 3
+        and all(r["status"] == "PENDING" and r["settled_cost"] is None for r in byoc_rows)
+        and all(r["outstanding"] > 0 for r in byoc_rows)
+        and "termination_unverified" in byoc_rows[-1]["pending_reasons"]
+        and byoc_rows[0]["outstanding"] == Decimal(bp["accrued_cost"]),
+    )
+    bind_byoc = rows("compute_cost_bindings", byoc_id)
+    check("pending: the BYOC lease has one binding", len(bind_byoc) == 1)
+
+    # --- cancellation after start still records the started cost --------------------------------
+    code, bc, err_c = entry(
+        "local_nvidia", org_a, "job-open", open_id, profile_id, "--record", "--cancelled"
+    )
+    cancelled = rows("compute_cost_ledger", open_id)
+    check(
+        f"cancel: a cancelled, still-running lease records its started cost ({bc} {err_c})",
+        code == 0
+        and len(cancelled) == 1
+        and cancelled[0]["cancelled"] is True
+        and cancelled[0]["accrued_cost"] > 0
+        and cancelled[0]["status"] == "PENDING"
+        and "lifetime_open" in cancelled[0]["pending_reasons"],
+    )
+
+    # --- BLOCKED writes nothing, stays visible with its code ------------------------------------
+    eur = facts(
+        "eur",
+        {"meter": {"amount": "1.0", "currency": "EUR", "as_of": datetime.now(UTC).isoformat()}},
+    )
+    before = total()
+    code, bb, _ = entry(
+        "local_nvidia", org_b, "job-b", b_lease_id, profile_b, "--record", "--facts", eur
+    )
+    check(
+        f"blocked: a currency mismatch is BLOCKED with its code and writes nothing ({bb})",
+        code == 3
+        and bb["status"] == "BLOCKED"
+        and bb["code"] == "currency_mismatch"
+        and total() == before
+        and rows("compute_cost_bindings", b_lease_id) == [],
+    )
+    code, bn, err_n = entry("local_nvidia", org_b, "job-b", b_lease_id, profile_id, "--record")
+    check(
+        f"blocked: another organization's profile reads as missing: BLOCKED, nothing bound ({bn})",
+        code == 3
+        and bn["code"] == "rate_profile_unavailable"
+        and total() == before
+        and rows("compute_cost_bindings", b_lease_id) == [],
+    )
+    code, bo, _ = entry("local_nvidia", org_b, "job-b", b_lease_id, profile_b, "--record")
+    check(
+        "B records its own lease under its own profile",
+        code == 0 and bo["recorded"]["appended"] is True,
+    )
+
+    # --- another organization sees and writes nothing of A's ------------------------------------
+    for table in LEDGER_TABLES:
+        sql = f"SELECT count(*) AS n FROM {table} WHERE lease_id = :l"
+        check(
+            f"{table}: as sovra_app, A sees its rows, B and no context see none (RLS)",
+            env.app_rows(org_a, sql, l=local_id)[0]["n"] >= 1
+            and env.app_rows(org_b, sql, l=local_id)[0]["n"] == 0
+            and env.app_rows(None, sql, l=local_id)[0]["n"] == 0,
+        )
+    code_f, _, err_f = entry("local_nvidia", org_b, "job-local", local_id, profile_b, "--record")
+    code_m, _, err_m = entry(
+        "local_nvidia", org_b, "job-local", uuid.uuid4(), profile_b, "--record"
+    )
+    check(
+        f"B recording A's lease answers exactly like a missing lease ({err_f!r})",
+        code_f == 2 and code_m == 2 and err_f == err_m and "lease_not_found" in err_f,
+    )
+    params = {
+        "lease": local_id,
+        "project": uuid.UUID(int=9),
+        "job": "job-local",
+        "provider": "local_nvidia",
+        "key": "ab" * 32,
+        "status": "SETTLED",
+        "accrued": Decimal("1"),
+        "settled": Decimal("1"),
+        "outstanding": Decimal("0"),
+        "reasons": [],
+    }
+    err_1 = env.app_fails(org_b, LEDGER_INSERT, oid=org_a, **{k: v for k, v in params.items()})
+    err_2 = env.app_fails(org_b, LEDGER_INSERT, oid=org_b, **params)
+    err_3 = env.app_fails(org_a, LEDGER_INSERT, oid=org_a, **params)
+    check(
+        f"direct SQL: B writing a row for A's organization or A's lease is refused ({(err_1 or '')[:40]} / {(err_2 or '')[:40]})",
+        err_1 is not None
+        and ("row-level security" in err_1 or "cost_ledger_lease_not_found" in err_1)
+        and err_2 is not None
+        and "cost_ledger_lease_not_found" in err_2,
+    )
+    check(
+        f"direct SQL: even A cannot add a different row to a SETTLED lease ({(err_3 or '')[:50]})",
+        err_3 is not None and "cost_ledger_lease_settled" in err_3,
+    )
+    pend = {**params, "lease": byoc_id, "job": "job-byoc", "provider": "byoc_kubernetes"}
+    shape_a = env.app_fails(
+        org_a,
+        LEDGER_INSERT,
+        oid=org_a,
+        **{**pend, "key": "cd" * 32, "status": "SETTLED", "outstanding": Decimal("1")},
+    )
+    shape_b = env.app_fails(
+        org_a,
+        LEDGER_INSERT,
+        oid=org_a,
+        **{
+            **pend,
+            "key": "ef" * 32,
+            "status": "PENDING",
+            "settled": Decimal("1"),
+            "reasons": ["invoice_missing"],
+        },
+    )
+    shape_c = env.app_fails(
+        org_a, LEDGER_INSERT, oid=org_a, **{**pend, "key": "01" * 32, "provider": "local_nvidia"}
+    )
+    check(
+        "direct SQL: a SETTLED row with an outstanding amount, a PENDING row with a settled cost "
+        "and a row whose provider differs from the binding are all refused",
+        all(e is not None for e in (shape_a, shape_b, shape_c))
+        and "ck_compute_cost_ledger_shape" in (shape_a or "")
+        and "ck_compute_cost_ledger_shape" in (shape_b or "")
+        and "cost_ledger_binding_mismatch" in (shape_c or ""),
+    )
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
@@ -241,7 +594,14 @@ def main() -> None:
 
     def load(org: uuid.UUID, provider: str, job_id: str, lease: uuid.UUID, profile: uuid.UUID):
         return binding.load_cost_inputs(
-            factory, org, provider=provider, job_id=job_id, lease_id=lease, cost_profile_id=profile
+            factory,
+            org,
+            provider=provider,
+            job_id=job_id,
+            lease_id=lease,
+            project_id=uuid.UUID(int=9),
+            cost_profile_id=profile,
+            gpu_count=None,
         )
 
     # --- own tenant resolves -------------------------------------------------------------------
@@ -323,8 +683,14 @@ def main() -> None:
         return {t: env.rows(f"SELECT count(*) AS n FROM {t}")[0]["n"] for t in TABLES}
 
     def entry(
-        provider: str, org: uuid.UUID, job_id: str, lease: Any, profile: uuid.UUID, *extra: str
+        provider: str,
+        org: uuid.UUID,
+        job_id: str,
+        lease: Any,
+        profile: uuid.UUID | None,
+        *extra: str,
     ):
+        profile_args = [] if profile is None else ["--cost-profile-id", str(profile)]
         argv = [
             sys.executable,
             "-m",
@@ -340,8 +706,7 @@ def main() -> None:
             job_id,
             "--lease-id",
             str(lease),
-            "--cost-profile-id",
-            str(profile),
+            *profile_args,
             *extra,
         ]
         done = subprocess.run(
@@ -405,6 +770,16 @@ def main() -> None:
         code == 3 and body["status"] == "BLOCKED" and body["code"] == "rate_profile_unavailable",
     )
     check("CLI: nothing was written (row counts unchanged)", counts() == before)
+    check_ledger(
+        env,
+        entry,
+        owner_counts=counts,
+        orgs=(org_a, org_b),
+        leases_=(local_id, byoc_id, open_id, b_lease_id),
+        profile_id=profile_id,
+        suffix=suffix,
+        factory=factory,
+    )
     _finish()
 
 

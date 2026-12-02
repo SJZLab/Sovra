@@ -27,28 +27,50 @@ from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
 
+from app.compute.cost_ledger_store import (
+    CostLedgerError,
+    append_cost_entry,
+    bind_cost_profile,
+    get_cost_binding,
+    record_key_for,
+)
 from app.compute.device_lease_store import DeviceLeaseError, get_device_lease, get_job_lease
 from app.compute.reconciliation_store import read_record
 from app.costs.cost_profile_crud import CostProfileNotFoundError, get_cost_profile
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from workers.training.actual_compute_cost import (
+    ActualCost,
     CommittedMinimum,
+    CostRequest,
     InstanceLifetime,
     ProviderInvoice,
     ProviderMeter,
 )
 from workers.training.compute_estimation import EstimatedMoney, RateProfile
 
-__all__ = ["DeclaredFacts", "StoredCostInputs", "load_cost_inputs", "parse_declared_facts"]
+__all__ = [
+    "DeclaredFacts",
+    "RecordedCost",
+    "StoredCostInputs",
+    "load_cost_inputs",
+    "parse_declared_facts",
+    "record_actual_cost",
+]
 
 _FACT_KEYS = frozenset({"meter", "invoice", "committed_minimum", "estimate"})
 
 
 @dataclass(frozen=True)
 class StoredCostInputs:
+    """`cost_profile_id` and `gpu_count` are the lease's own binding when it has one (then the
+    caller's values must equal them), else the caller's, to be bound by the first record."""
+
     lifetime: InstanceLifetime
     rate_profile: RateProfile | None
     pending_charges_open: bool
+    cost_profile_id: uuid.UUID
+    gpu_count: int
+    bound: bool
 
 
 @dataclass(frozen=True)
@@ -126,7 +148,9 @@ def load_cost_inputs(
     provider: str,
     job_id: str,
     lease_id: uuid.UUID,
-    cost_profile_id: uuid.UUID,
+    project_id: uuid.UUID,
+    cost_profile_id: uuid.UUID | None,
+    gpu_count: int | None,
 ) -> StoredCostInputs:
     context = TenantContext(organization_id=organization_id)
     getter = {"local_nvidia": get_device_lease, "byoc_kubernetes": get_job_lease}.get(provider)
@@ -137,6 +161,23 @@ def load_cost_inputs(
             lease = getter(session, context, lease_id)
         except DeviceLeaseError as refused:
             raise ValueError(f"lease refused: {refused}") from None
+        try:
+            binding = get_cost_binding(session, context, lease_id)
+        except CostLedgerError as refused:
+            raise ValueError(f"cost ledger refused: {refused}") from None
+        if binding is not None:
+            # The lease's cost profile and GPU count are its own, never the caller's per call.
+            if (
+                (cost_profile_id is not None and cost_profile_id != binding.cost_profile_id)
+                or (gpu_count is not None and gpu_count != binding.gpu_count)
+                or binding.project_id != project_id
+                or binding.job_id != job_id
+                or binding.provider != provider
+            ):
+                raise ValueError("cost ledger refused: cost_binding_mismatch")
+            cost_profile_id, gpu_count = binding.cost_profile_id, binding.gpu_count
+        elif cost_profile_id is None:
+            raise ValueError("a cost profile id is required until the lease has a cost binding")
         record = read_record(session, context, f"{organization_id}/{job_id}/{lease_id}")
         verified = record is not None and record.state == "CLEARED"
         pending = record.pending_charges_open if record is not None else False
@@ -145,4 +186,83 @@ def load_cost_inputs(
         except CostProfileNotFoundError:
             rate = None
         lifetime = InstanceLifetime(lease.acquired_at, lease.released_at, verified)
-    return StoredCostInputs(lifetime=lifetime, rate_profile=rate, pending_charges_open=pending)
+    return StoredCostInputs(
+        lifetime=lifetime,
+        rate_profile=rate,
+        pending_charges_open=pending,
+        cost_profile_id=cost_profile_id,
+        gpu_count=1 if gpu_count is None else gpu_count,
+        bound=binding is not None,
+    )
+
+
+@dataclass(frozen=True)
+class RecordedCost:
+    """What `record_actual_cost` wrote: the ledger row's `seq` and whether this call appended it
+    (False: the same reconciliation was already recorded, so nothing was added)."""
+
+    seq: int
+    appended: bool
+    record_key: str
+
+
+def _identity(request: CostRequest, result: ActualCost) -> dict[str, object]:
+    life = request.lifetime
+    return {
+        "lifetime": [life.started_at, life.ended_at, life.termination_verified],
+        "meter": request.meter,
+        "invoice": request.invoice,
+        "committed_minimum": request.committed_minimum,
+        "pending_charges_open": request.pending_charges_open,
+        "result": result.to_dict(),
+    }
+
+
+def record_actual_cost(
+    session_factory: Callable[[], Session],
+    organization_id: uuid.UUID,
+    *,
+    lease_id: uuid.UUID,
+    project_id: uuid.UUID,
+    stored: StoredCostInputs,
+    request: CostRequest,
+    result: ActualCost,
+) -> RecordedCost:
+    """Bind the lease's cost profile (first record only) and append the reconciliation, in one
+    unit of work. A BLOCKED cost is never passed here: it writes nothing."""
+    context = TenantContext(organization_id=organization_id)
+    key = record_key_for(lease_id, _identity(request, result))
+    with tenant_scoped_session_for(session_factory, context) as session:
+        try:
+            binding = bind_cost_profile(
+                session,
+                context,
+                lease_id=lease_id,
+                provider=request.provider,
+                project_id=project_id,
+                job_id=request.job_id,
+                cost_profile_id=stored.cost_profile_id,
+                gpu_count=stored.gpu_count,
+            )
+            row, appended = append_cost_entry(
+                session,
+                context,
+                binding,
+                record_key=key,
+                status=result.status,
+                currency=result.currency,
+                accrued_cost=result.accrued_cost,
+                settled_cost=result.settled_cost,
+                outstanding=result.outstanding,
+                pending_reasons=result.pending_reasons,
+                basis=result.basis,
+                instance_seconds=result.instance_seconds,
+                cancelled=result.cancelled,
+                rate_profile_id=(
+                    None if result.rate_profile_id is None else uuid.UUID(result.rate_profile_id)
+                ),
+                components=result.components,
+            )
+        except CostLedgerError as refused:
+            raise ValueError(f"cost ledger refused: {refused}") from None
+        return RecordedCost(seq=row.seq, appended=appended, record_key=key)

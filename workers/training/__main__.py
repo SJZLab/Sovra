@@ -311,17 +311,19 @@ def _parser() -> argparse.ArgumentParser:
         "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
     )
     cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
-    for flag in (
-        "--organization-id",
-        "--project-id",
-        "--job-id",
-        "--lease-id",
-        "--cost-profile-id",
-    ):
+    for flag in ("--organization-id", "--project-id", "--job-id", "--lease-id"):
         cost.add_argument(flag, required=True)
-    cost.add_argument("--gpu-count", type=int, default=1)
+    # The lease's own cost binding (FTF-0807-P2) supplies both once it exists; the first record
+    # of a lease must name them, and a later call that names different ones is refused.
+    cost.add_argument("--cost-profile-id", default=None)
+    cost.add_argument("--gpu-count", type=int, default=None)
     cost.add_argument("--cancelled", action="store_true")
     cost.add_argument("--facts", default=None)
+    cost.add_argument(
+        "--record",
+        action="store_true",
+        help="append the reconciled cost to the ledger (a BLOCKED cost writes nothing)",
+    )
     cost.set_defaults(handler=_compute_cost)
 
     security = commands.add_parser(
@@ -1860,6 +1862,16 @@ def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
     return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
 
 
+def _cost_recorder(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The ledger writer, built only for `compute-cost --record` (same database, same role)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import record_actual_cost
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **kwargs: record_actual_cost(factory, organization_id, **kwargs)
+
+
 def _compute_cost(
     args: argparse.Namespace,
     environ: Mapping[str, str],
@@ -1872,13 +1884,17 @@ def _compute_cost(
         if invoice_required is None:
             raise ValueError("provider is not a shipped compute provider")
         organization_id = _canonical_uuid(args.organization_id)
+        project_id = _canonical_uuid(args.project_id)
         ids = {
             "provider": args.provider,
             "job_id": args.job_id,
             "lease_id": _canonical_uuid(args.lease_id),
-            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+            "project_id": project_id,
+            "cost_profile_id": (
+                None if args.cost_profile_id is None else _canonical_uuid(args.cost_profile_id)
+            ),
+            "gpu_count": args.gpu_count,
         }
-        _canonical_uuid(args.project_id)
         facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
         from workers.training.actual_cost_binding import parse_declared_facts
@@ -1888,28 +1904,46 @@ def _compute_cost(
     except (ValueError, TypeError, OSError, ArithmeticError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    result = reconcile_actual_cost(
-        CostRequest(
-            organization_id=str(organization_id),
-            project_id=args.project_id,
-            job_id=args.job_id,
-            lease_id=str(ids["lease_id"]),
-            provider=args.provider,
-            invoice_required=invoice_required,
-            lifetime=stored.lifetime,
-            as_of=datetime.now(UTC),
-            gpu_count=args.gpu_count,
-            rate_profile=stored.rate_profile,
-            meter=facts.meter,
-            invoice=facts.invoice,
-            committed_minimum=facts.committed_minimum,
-            pending_charges_open=stored.pending_charges_open,
-            cancelled=args.cancelled,
-            estimate=facts.estimate,
-        )
+    request = CostRequest(
+        organization_id=str(organization_id),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=str(ids["lease_id"]),
+        provider=args.provider,
+        invoice_required=invoice_required,
+        lifetime=stored.lifetime,
+        as_of=datetime.now(UTC),
+        gpu_count=stored.gpu_count,
+        rate_profile=stored.rate_profile,
+        meter=facts.meter,
+        invoice=facts.invoice,
+        committed_minimum=facts.committed_minimum,
+        pending_charges_open=stored.pending_charges_open,
+        cancelled=args.cancelled,
+        estimate=facts.estimate,
     )
-    print(json.dumps(result.to_dict(), sort_keys=True))
-    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
+    result = reconcile_actual_cost(request)
+    document = result.to_dict()
+    if isinstance(result, BlockedCost):
+        # Visible with its code, written nowhere (Law 17).
+        print(json.dumps(document, sort_keys=True))
+        return EXIT_BLOCKED
+    if args.record:
+        try:
+            recorded = _cost_recorder(environ)(
+                organization_id,
+                lease_id=ids["lease_id"],
+                project_id=project_id,
+                stored=stored,
+                request=request,
+                result=result,
+            )
+        except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+            print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+            return EXIT_USAGE
+        document["recorded"] = {"seq": recorded.seq, "appended": recorded.appended}
+    print(json.dumps(document, sort_keys=True))
+    return EXIT_SUPPORTED
 
 
 def _compute_estimate(
