@@ -2460,7 +2460,8 @@ def boundary_fetch_suite() -> None:
             "boundary: an object store that is not a declared training endpoint is refused "
             "by the boundary, before any socket",
             type(refused).__name__ == "BaseArtifactLoadError"
-            and getattr(refused, "code", None) == "artifact_location_denied",
+            and getattr(refused, "code", None) == "artifact_location_denied"
+            and getattr(refused, "reason", None) == "outside_the_connection_policy",
         )
         inside = fix.build()
 
