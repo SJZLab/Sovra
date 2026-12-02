@@ -10042,6 +10042,10 @@ FTF-0808:
     the live scope and refuses another scope before any record write or delete; "job not found" is
     believed only when the shared lease is released (the provider releases it itself only in the
     matching scope with nothing of the Job left); no database is the typed refusal on both paths.
+    FTF-0808-F1 (certifier advisory): provision's Job create is fenced on the lease still being the held one
+    (record, Job, scope, fencing epoch) and active -- a verified termination in the acquire-to-create
+    window makes provision refuse lease_not_active with nothing created; a lease released during the
+    create is caught at the read-back and its Job deleted (or termination_unverified).
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
