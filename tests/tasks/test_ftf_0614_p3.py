@@ -30,6 +30,7 @@ import importlib.util
 import io
 import ipaddress
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -310,6 +311,141 @@ def part_g() -> None:
             except rb.BridgeError:
                 ok_bad = True
             check("GUARD", f"AdmittedRoute refuses {bad}", ok_bad)
+
+        part_g_direct(route, port, log)
+
+
+def _listener(host: str, port: int) -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, port))
+    listener.listen(4)
+    listener.settimeout(0.3)
+    return listener
+
+
+def _reached(listener: socket.socket) -> bool:
+    try:
+        conn, _ = listener.accept()
+    except (TimeoutError, OSError):
+        return False
+    conn.close()
+    return True
+
+
+def part_g_direct(route: rb.AdmittedRoute, port: int, log: Path) -> None:
+    """Connects that make NO lookup first (review r1 F05/F06): only the connect check can stop
+    them. Each target has a real listener, so a connect the guard let through is seen."""
+    other_port = free_port()
+    wrong_port = _listener("127.0.0.1", other_port)
+    wrong_ip = _listener("127.0.0.2", port)  # the admitted port on another loopback address
+    try:
+        for label, target, listener in (
+            (
+                "a direct connect to the admitted address on another port",
+                ("127.0.0.1", other_port),
+                wrong_port,
+            ),
+            (
+                "a direct connect to another address on the admitted port",
+                ("127.0.0.2", port),
+                wrong_ip,
+            ),
+            (
+                "a resolver stub that answers another address, then a connect with no lookup",
+                ("127.0.0.2", port),
+                wrong_ip,
+            ),
+        ):
+
+            def send(r: Any, b: Any, target: tuple[str, int] = target) -> Any:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(2)
+                    sock.connect(target)
+                return {}
+
+            _, code, attempts = run_in_guard(
+                route, route, lambda send=send: hook(route, send).model_request(BODY)
+            )
+            check(
+                "GUARD",
+                f"{label}: refused by the guard ({code}, attempts {attempts}), nothing reached",
+                attempts > 0 and not _reached(listener),
+            )
+
+        def raw_right(r: Any, b: Any) -> Any:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(2)
+                sock.connect((r.address, r.port))
+            return {}
+
+        _, code, attempts = run_in_guard(
+            route, route, lambda: hook(route, raw_right).model_request(BODY)
+        )
+        check(
+            "GUARD",
+            f"a direct connect to exactly the admitted address and port is admitted ({code}, {attempts})",
+            attempts == 0,
+        )
+
+        for label, kind in (
+            ("a UDP socket", socket.SOCK_DGRAM),
+            ("a raw-type socket request", socket.SOCK_RAW),
+        ):
+
+            def make(r: Any, b: Any, kind: int = kind) -> Any:
+                socket.socket(socket.AF_INET, kind).close()
+                return {}
+
+            _, code, attempts = run_in_guard(
+                route, route, lambda make=make: hook(route, make).model_request(BODY)
+            )
+            check(
+                "GUARD",
+                f"{label} cannot even be created inside the window ({code}, {attempts})",
+                attempts > 0,
+            )
+
+        import threading
+
+        side: dict[str, Any] = {}
+
+        def concurrent(r: Any, b: Any) -> Any:
+            def other() -> None:
+                side["lookup"] = _try(lambda: socket.getaddrinfo(r.host, r.port))
+                side["connect"] = _try(
+                    lambda: socket.create_connection((r.address, r.port), timeout=2).close()
+                )
+
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(5)
+            return transport()(r, b)
+
+        _, code, attempts = run_in_guard(
+            route, route, lambda: hook(route, concurrent).model_request(BODY)
+        )
+        check(
+            "GUARD",
+            f"another thread's lookup and connect during a request are refused; the request itself goes through ({side}, {code}, {attempts})",
+            side.get("lookup") == "refused"
+            and side.get("connect") == "refused"
+            and attempts == 2
+            and code is None,
+        )
+    finally:
+        wrong_port.close()
+        wrong_ip.close()
+
+
+def _try(fn: Any) -> str:
+    try:
+        fn()
+    except rb.BridgeError:
+        return "refused"
+    except OSError:
+        return "os-error"
+    return "ran"
 
 
 # ------------------------------------------------------------------ R: route resolution (ruling a)
@@ -649,6 +785,112 @@ def part_t() -> None:
             )
 
 
+def part_b() -> None:
+    """Ruling (b): with a private boundary configured the transport goes through its `gateway`
+    surface (#1182) -- a gateway the surface names is reached inside the run's guard with no
+    refused attempt; one it does not name is refused with nothing sent (review r1 F40)."""
+    from packages.security import privacy_boundary as pb
+
+    def boundary(endpoints: list[dict[str, Any]]) -> Any:
+        surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
+        surfaces["gateway"] = endpoints
+        return pb.parse_private_boundary(
+            {
+                "schema_version": 1,
+                "boundary_id": "p3-gateway",
+                "profile": "zero_egress",
+                "deployment": {
+                    "account": "a",
+                    "cluster": "none",
+                    "network": "lo",
+                    "storage": "s",
+                    "region": "r",
+                    "operator_identities": ["op"],
+                },
+                "threat_model_exclusions": [
+                    "authorized_operator_access",
+                    "model_memorization",
+                    "privileged_host_compromise",
+                    "ciphertext_only_capture",
+                ],
+                "surfaces": surfaces,
+            }
+        )
+
+    @contextlib.contextmanager
+    def installed(b: Any) -> Any:
+        saved = os.environ.get("SOVRA_PRIVATE_BOUNDARY")
+        os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed-by-test"
+        pb._RUNTIME["boundary"] = b
+        try:
+            yield
+        finally:
+            pb._RUNTIME.clear()
+            if saved is None:
+                os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+            else:
+                os.environ["SOVRA_PRIVATE_BOUNDARY"] = saved
+
+    credential = f"cred-{uuid.uuid4().hex}"
+    with stand_in() as (port, log):
+        route = gr.GatewayRoute(
+            "eval-route",
+            "http",
+            "127.0.0.1",
+            port,
+            "127.0.0.1",
+            "",
+            CONN,
+            credential,
+            loopback_policy(port),
+        )
+        admitted = route.admitted()
+        named = boundary(
+            [
+                {
+                    "name": "gw",
+                    "scheme": "http",
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "network": "127.0.0.1/32",
+                }
+            ]
+        )
+        with installed(named):
+            result, code, attempts = run_in_guard(
+                admitted,
+                admitted,
+                lambda: hook(admitted, gr.chat_transport(route, timeout=5)).model_request(BODY),
+            )
+        check(
+            "BOUNDARY",
+            f"a gateway the boundary's `gateway` surface names is reached inside the guard ({code}, {attempts})",
+            code is None
+            and attempts == 0
+            and requests_seen(log) == 1
+            and hasattr(result, "evidence"),
+        )
+        unnamed = boundary([])
+        with installed(unnamed):
+            _, code, attempts = run_in_guard(
+                admitted,
+                admitted,
+                lambda: hook(admitted, gr.chat_transport(route, timeout=5)).model_request(BODY),
+            )
+        check(
+            "BOUNDARY",
+            f"a gateway the surface does not name is refused, nothing sent ({code})",
+            code == "GatewayCallError" and requests_seen(log) == 1,
+        )
+        with installed(unnamed):
+            denied = call_code(lambda: gr.chat_transport(route, timeout=5)(admitted, {}))
+        check(
+            "BOUNDARY",
+            f"the refusal is the destination denial, never an outage ({denied})",
+            denied == "gateway_destination_denied" and requests_seen(log) == 1,
+        )
+
+
 def call_code(fn: Any) -> str | None:
     try:
         fn()
@@ -937,6 +1179,7 @@ def main() -> None:
     part_g()
     part_r()
     part_t()
+    part_b()
     part_e()
     part_c()
     if FAILURES:

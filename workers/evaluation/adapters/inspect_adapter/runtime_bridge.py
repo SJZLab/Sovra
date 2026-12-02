@@ -361,6 +361,8 @@ class BridgeHook:
 # `os`, `ctypes`), so a call that bypasses the `socket` module's Python methods -- the raw
 # `_socket` type, a socket's `sendto`/`sendmsg` on a datagram path, `os.system`, `ctypes` -- is
 # still seen.
+# the socket type without the SOCK_NONBLOCK / SOCK_CLOEXEC flags Linux folds into it
+_SOCK_TYPE_MASK = 0xF
 _AUDIT_SOCKET_ADDRESS_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
 # `socket.__new__` is handled on its own (by the family it is created with).
 _AUDIT_NAME_LOOKUP_EVENTS = frozenset(
@@ -623,8 +625,15 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         # socket wrapping an existing descriptor (`fileno=`, family -1) is refused too
         if args[1] == getattr(socket, "AF_UNIX", None):
             return
-        if request is not None and args[1] in (socket.AF_INET, socket.AF_INET6):
-            return  # a socket object for the screened request (connecting is checked below)
+        if (
+            request is not None
+            and args[1] in (socket.AF_INET, socket.AF_INET6)
+            and args[2] & _SOCK_TYPE_MASK == socket.SOCK_STREAM
+            and args[3] in (0, socket.IPPROTO_TCP)
+        ):
+            # a TCP socket object for the screened request (connecting is checked below); a
+            # datagram or raw socket is refused even in the window
+            return
     elif event in _AUDIT_SOCKET_ADDRESS_EVENTS:
         if _is_unix_socket(args[0]):
             return
