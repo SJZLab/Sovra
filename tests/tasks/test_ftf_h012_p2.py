@@ -302,12 +302,12 @@ def part_g() -> None:
         "table injected": {**CONFIG, "table": "t; DELETE FROM t"},
         "table quoted": {**CONFIG, "table": '"t"'},
         "table 64 chars": {**CONFIG, "table": "t" * 64},
-        "a column injected": {**CONFIG, "columns": ["id", "subject); DROP"]},
-        "a column a number": {**CONFIG, "columns": ["id", 5]},
-        "no columns": {**CONFIG, "columns": []},
-        "columns a string": {**CONFIG, "columns": "id"},
-        "257 columns": {**CONFIG, "columns": [f"c{i}" for i in range(257)]},
-        "a duplicate column": {**CONFIG, "columns": ["id", "id"]},
+        "a column injected": {**CONFIG, "filters": [], "columns": ["id", "subject); DROP"]},
+        "a column a number": {**CONFIG, "filters": [], "columns": ["id", 5]},
+        "no columns": {**CONFIG, "filters": [], "columns": []},
+        "columns a string": {**CONFIG, "filters": [], "columns": "id"},
+        "257 columns": {**CONFIG, "filters": [], "columns": [f"c{i}" for i in range(257)]},
+        "a duplicate column": {**CONFIG, "filters": [], "columns": ["id", "id"]},
         "key injected": {**CONFIG, "key_column": "id DESC"},
         "filters a dict": {**CONFIG, "filters": {"column": "team"}},
         "17 filters": {**CONFIG, "filters": [CONFIG["filters"][0]] * 17},
@@ -348,6 +348,14 @@ def part_g() -> None:
             "filters": [{"column": "team", "op": "eq", "value": "a", "raw": "1=1"}],
         },
         "a filter not a mapping": {**CONFIG, "filters": ["team = 'a'"]},
+        "an upper-case op": {
+            **CONFIG,
+            "filters": [{"column": "team", "op": "EQ", "value": "a"}],
+        },
+        "an op with a space": {
+            **CONFIG,
+            "filters": [{"column": "team", "op": " eq", "value": "a"}],
+        },
         "sslmode prefer": {**CONFIG, "sslmode": "prefer"},
         "sslmode upper": {**CONFIG, "sslmode": "REQUIRE"},
     }
@@ -539,6 +547,38 @@ def part_a() -> None:
         code_of(lambda: pg.resolve_source_address(grant(host="localhost"), NETS, named))
         in ("source_outside_boundary", "source_refused_by_policy"),
     )
+    # A declared name whose DNS answer is a public address outside the declared network: H006
+    # alone would allow a public address, the boundary's own network check must refuse it.
+    crm = boundary_with(
+        [
+            {
+                "name": "crm",
+                "scheme": "tcp",
+                "host": "crm.internal",
+                "port": 5432,
+                "network": "10.20.0.0/24",
+            }
+        ]
+    )
+    saved = pg.resolve_and_validate
+    try:
+        for answer, want in (
+            ([(2, "93.184.216.34")], "source_outside_boundary"),
+            ([(2, "10.20.0.7"), (2, "93.184.216.34")], "source_outside_boundary"),
+            ([(2, "10.20.0.7")], None),
+        ):
+            pg.resolve_and_validate = lambda host, port, policy, answer=answer: answer
+            got = code_of(lambda: pg.resolve_source_address(grant(host="crm.internal"), (), crm))
+            check(
+                "A-BOUNDARY", f"a declared name answering {answer}: {want} (got {got})", got == want
+            )
+        check(
+            "A-BOUNDARY",
+            "inside the network, the first answer is the address",
+            pg.resolve_source_address(grant(host="crm.internal"), (), crm) == "10.20.0.7",
+        )
+    finally:
+        pg.resolve_and_validate = saved
 
 
 # ------------------------------------------------------------------------------------------------
@@ -603,6 +643,13 @@ def part_q() -> None:
         't."id" COLLATE "C" > %s' in page and 'ORDER BY t."id" COLLATE "C" LIMIT %s' in page,
     )
     check("Q-PAGE", "the page bound is a parameter", page_params[-1] == 10)
+    plain = FakePG()
+    pg.snapshot_postgres_source(grant(filters=[]), "10.20.0.5", connect=plain.connect)
+    check(
+        "Q-WHERE",
+        "no filter and no lower bound: no WHERE clause at all",
+        " WHERE " not in plain.statements[-1][0] and plain.statements[-1][1] == [],
+    )
     check(
         "Q-COUNT",
         "the pin's key is collated like the pages",
@@ -818,6 +865,11 @@ def part_p() -> None:
         "another table is source_contract_unknown",
         pinned(lambda db: None, table="other") == "source_contract_unknown",
     )
+    check(
+        "P-COLUMNS",
+        "column names are matched exactly ('Subject' is not 'subject')",
+        pinned(lambda db: None, columns=["id", "Subject", "team"]) == "source_contract_unknown",
+    )
     for kind, want in {
         "smallint": "int",
         "integer": "int",
@@ -873,6 +925,12 @@ def part_p() -> None:
     one = FakePG(rows=1)
     single = pg.snapshot_postgres_source(grant(filters=[]), "10.20.0.5", connect=one.connect)
     check("P-ONE", "a single row is a valid pin", single.row_count == 1)
+    tiny = {**single.to_json(), "row_count": 1, "extract_bytes": 1}
+    check(
+        "P-ONE",
+        "a stored pin of one row and one byte reloads",
+        code_of(lambda: pg.postgres_snapshot_from_json(tiny, pg._digest(tiny), "t")) is None,
+    )
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1201,6 +1259,12 @@ def part_v() -> None:
             "V-ENC",
             "a database extract is UTF-8 only (encoding_not_allowed)",
             code_of(lambda: w.start(cid, "k-enc", encoding="utf-16-le", runtime=runtime))
+            == "encoding_not_allowed",
+        )
+        check(
+            "V-ENC",
+            "the encoding is matched exactly ('UTF-8' is not 'utf-8')",
+            code_of(lambda: w.start(cid, "k-enc2", encoding="UTF-8", runtime=runtime))
             == "encoding_not_allowed",
         )
         db.connect_error = psycopg.OperationalError(

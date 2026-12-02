@@ -47,7 +47,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import psycopg
 from packages.security.outbound_guard import OutboundGuardError, resolve_and_validate
@@ -113,12 +113,15 @@ _ACCESS_DENIED = frozenset({"28000", "28P01", "42501"})
 _CONTRACT_UNKNOWN = frozenset({"42P01", "42703", "3F000", "3D000"})
 # A refused login has no SQLSTATE in libpq: the server's own FATAL text is all there is. Only these
 # (English, the server default) are terminal; any other connect failure stays transient.
-_LOGIN_REFUSED = (
-    "password authentication failed",
-    "no pg_hba.conf entry",
-    "does not exist",
-    "permission denied",
+_LOGIN_REFUSED = re.compile(
+    "password authentication failed|no pg_hba.conf entry|does not exist|permission denied"
 )
+# libpq's root store for `verify-full` (the operating system's); the other modes take none.
+_TLS = {"verify-full": {"sslrootcert": "system"}}
+# How a key value is kept in the watermark, and how it is ordered (text: byte order, the same on
+# every server whatever its default collation).
+_WATERMARK_TYPES: dict[str, type] = {"int": int, "text": str, "uuid": str}
+_ORDER_SUFFIX = {"int": "", "text": ' COLLATE "C"', "uuid": ""}
 _BAD_FILTER = frozenset({"22P02", "42883", "42804", "22003", "22007", "22008"})
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -286,7 +289,7 @@ def connect_source(
 ) -> Any:
     """A read-only connection to exactly `address`, with every libpq parameter given explicitly
     (the password is never looked up in a password file)."""
-    tls = {"sslrootcert": "system"} if grant.sslmode == "verify-full" else {}
+    tls = _TLS.get(grant.sslmode, {})
     try:
         conn = connect(
             host=grant.host,
@@ -308,7 +311,7 @@ def connect_source(
         )
     except psycopg.Error as exc:
         message = str(exc)
-        if exc.sqlstate is None and any(text in message for text in _LOGIN_REFUSED):
+        if exc.sqlstate is None and _LOGIN_REFUSED.search(message) is not None:
             raise SourceIngestionError("source_access_denied") from None
         raise _verdict(exc) from None
     conn.read_only = True
@@ -321,11 +324,7 @@ def _relation(grant: PostgresSourceGrant) -> sql.Composed:
 
 
 def _ordered_key(grant: PostgresSourceGrant, key_type: str) -> sql.Composable:
-    key = sql.SQL("t.{}").format(sql.Identifier(grant.key_column))
-    if key_type == "text":
-        # Byte order: the same on every server, whatever its default collation.
-        return sql.SQL('{} COLLATE "C"').format(key)
-    return key
+    return sql.SQL("t.{}" + _ORDER_SUFFIX[key_type]).format(sql.Identifier(grant.key_column))
 
 
 def _where(grant: PostgresSourceGrant, extra: sql.Composable | None) -> sql.Composable:
@@ -389,7 +388,6 @@ def postgres_snapshot_from_json(
         not isinstance(document, dict)
         or set(document)
         != {"key_type", "row_count", "extract_bytes", "fingerprint", "content_type"}
-        or document["content_type"] != CONTENT_TYPE
         or document["key_type"] not in ("int", "text", "uuid")
         or type(document["row_count"]) is not int
         or document["row_count"] < 1
@@ -402,13 +400,16 @@ def postgres_snapshot_from_json(
         or not hmac.compare_digest(_digest(document), sha256)
     ):
         raise SourceIngestionError("snapshot_invalid")
-    return PostgresSnapshot(
+    snapshot = PostgresSnapshot(
         key_type=document["key_type"],
         row_count=document["row_count"],
         extract_bytes=document["extract_bytes"],
         fingerprint=document["fingerprint"],
         captured_at=captured_at,
     )
+    if snapshot.to_json() != document:  # e.g. another content type
+        raise SourceIngestionError("snapshot_invalid")
+    return snapshot
 
 
 def snapshot_postgres_source(
@@ -431,8 +432,6 @@ def snapshot_postgres_source(
                 (grant.schema, grant.table),
             )
             visible = {name: kind for name, kind in cur.fetchall()}
-            if not visible:
-                raise SourceIngestionError("source_contract_unknown")
             if any(column not in visible for column in (*grant.columns, grant.key_column)):
                 raise SourceIngestionError("source_contract_unknown")
             key_type = _KEY_TYPES.get(visible[grant.key_column])
@@ -472,9 +471,7 @@ def snapshot_postgres_source(
 
 def _key_value(value: object, key_type: str) -> object:
     """A key as the watermark keeps it (JSON-safe)."""
-    if key_type == "int":
-        return int(cast(int, value))
-    return str(value)
+    return _WATERMARK_TYPES[key_type](value)
 
 
 def postgres_extract_chunks(
@@ -489,10 +486,7 @@ def postgres_extract_chunks(
     """The extract from the row after key `position` (None: from the first row), one keyset page
     per chunk. Each chunk's position is the key it starts after, so a chunk can be re-read
     exactly."""
-    if position is not None and not (
-        (snapshot.key_type == "int" and type(position) is int)
-        or (snapshot.key_type != "int" and isinstance(position, str))
-    ):
+    if position is not None and type(position) is not _WATERMARK_TYPES[snapshot.key_type]:
         raise SourceIngestionError("watermark_invalid")
     key = _ordered_key(grant, snapshot.key_type)
     after = sql.SQL("{} > %s").format(key)
@@ -551,6 +545,6 @@ class ExtractVerifier:
             self._tail
             or self._lines != self._snapshot.row_count
             or self._size != self._snapshot.extract_bytes
-            or str(self._sum) != self._snapshot.fingerprint
+            or self._sum != int(self._snapshot.fingerprint)
         ):
             raise SourceIngestionError("source_changed")

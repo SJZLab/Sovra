@@ -238,27 +238,27 @@ def _database(
     return grant, resolve_source_address(grant, runtime.private_networks, runtime.boundary)
 
 
-def _pin(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
-    """Pins what the grant names now; nothing is stored yet."""
-    kind = _kind(grant.source_type)
-    if kind == "database":
-        database, address = _database(grant.config_ref, grant.credential_ref, runtime)
-        pinned = snapshot_postgres_source(
-            database, address, connect=runtime.connect, clock=runtime.clock
-        )
-        # The extract is the source's own UTF-8 JSON text.
-        if encoding != "utf-8":
-            raise SourceIngestionError("encoding_not_allowed")
-        return store.SnapshotRecord(
-            document=pinned.to_json(),
-            sha256=pinned.manifest_sha256,
-            object_count=pinned.row_count,
-            source_bytes=pinned.extract_bytes,
-            captured_at=datetime.fromisoformat(pinned.captured_at),
-            content_type="application/jsonl",
-            encoding=encoding,
-            initial_position=_INITIAL_POSITION[kind],
-        )
+def _pin_database(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
+    database, address = _database(grant.config_ref, grant.credential_ref, runtime)
+    pinned = snapshot_postgres_source(
+        database, address, connect=runtime.connect, clock=runtime.clock
+    )
+    # The extract is the source's own UTF-8 JSON text.
+    if encoding != "utf-8":
+        raise SourceIngestionError("encoding_not_allowed")
+    return store.SnapshotRecord(
+        document=pinned.to_json(),
+        sha256=pinned.manifest_sha256,
+        object_count=pinned.row_count,
+        source_bytes=pinned.extract_bytes,
+        captured_at=datetime.fromisoformat(pinned.captured_at),
+        content_type="application/jsonl",
+        encoding=encoding,
+        initial_position=_INITIAL_POSITION["database"],
+    )
+
+
+def _pin_s3(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
     s3_grant = _grant(grant.config_ref, grant.credential_ref, runtime)
     snapshot = snapshot_s3_source(s3_grant, runtime.transport(s3_grant))
     if encoding not in encodings_for(snapshot.content_type):
@@ -271,8 +271,16 @@ def _pin(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.Snaps
         captured_at=datetime.fromisoformat(snapshot.captured_at),
         content_type=snapshot.content_type,
         encoding=encoding,
-        initial_position=_INITIAL_POSITION[kind],
+        initial_position=_INITIAL_POSITION["s3"],
     )
+
+
+_PINS = {"s3": _pin_s3, "database": _pin_database}
+
+
+def _pin(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
+    """Pins what the grant names now; nothing is stored yet."""
+    return _PINS[_kind(grant.source_type)](grant, encoding, runtime)
 
 
 def _fingerprint(purpose: str, dataset_name: str, encoding: str) -> str:
