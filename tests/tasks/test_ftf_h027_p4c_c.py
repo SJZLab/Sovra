@@ -977,6 +977,16 @@ def test_github_contracts() -> None:
         ("not JSON", b"{not json", "not valid JSON"),
         ("not an object", [], "not a JSON object"),
         ("missing its tree array", {"tree": {}}, "missing a real tree array"),
+        (
+            "an entry of type 'Commit'",
+            {"tree": [{"path": "lib", "type": "Commit", "mode": "160000", "sha": SHA}]},
+            "unexpected type",
+        ),
+        (
+            "an entry of type ' blob'",
+            {"tree": [{"path": "a", "type": " blob", "mode": "100644", "sha": SHA}]},
+            "unexpected type",
+        ),
     ]
     for label, tree_body, message in tree_cases:
         fetch, _sent = _scripted({"/git/trees/": _reply(tree_body)})
