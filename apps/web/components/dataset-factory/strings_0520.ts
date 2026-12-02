@@ -189,6 +189,7 @@ export const M0520 = {
   exportFailed: { en: "Failed", ar: "فشل" },
   openReport: { en: "Open its report", ar: "فتح تقريرها" },
   notApplicable: { en: "Not applicable", ar: "لا ينطبق" },
+  openReview: { en: "Open the review queue", ar: "فتح قائمة المراجعة" },
 
   // capped scans (Control-plane ruling 2026-12-02: complete or honest, never silently partial)
   partialBefore: { en: "Partial: the first", ar: "جزئي: تم فحص أول" },
