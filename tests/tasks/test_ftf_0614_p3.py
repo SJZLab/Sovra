@@ -427,6 +427,43 @@ def _reached(listener: socket.socket) -> bool:
     return True
 
 
+def part_g_names() -> None:
+    """Event names are matched exactly (Control-plane ruling on the P3 survivors): a case- or
+    whitespace-variant of an audited name is not that event, so it is neither admitted nor
+    refused as one -- it falls through to the audit hook's final `return`."""
+    inet = SimpleNamespace(family=socket.AF_INET)
+    calls: dict[str, tuple[object, ...]] = {
+        "socket.__new__": (None, socket.AF_INET, socket.SOCK_DGRAM, 0),
+        "socket.connect": (inet, ("203.0.113.9", 443)),
+        "socket.sendto": (inet, b"x", ("203.0.113.9", 443)),
+        "socket.sendmsg": (inet, ("203.0.113.9", 443)),
+        "socket.getaddrinfo": ("gateway.example", 443, 0, 0, 0, 0),
+        "socket.gethostbyname": ("gateway.example",),
+        "socket.gethostbyaddr": ("203.0.113.9",),
+        "socket.getnameinfo": (("203.0.113.9", 443), 0),
+    }
+    for name, args in calls.items():
+        with rb._NetworkGuard(None) as guard:
+            try:
+                rb._audit(name, args)
+                exact = "admitted"
+            except rb.BridgeError:
+                exact = "refused"
+            outcomes = []
+            for variant in (name.upper(), f" {name} ", name.title()):
+                try:
+                    rb._audit(variant, args)
+                    outcomes.append("ignored")
+                except rb.BridgeError:
+                    outcomes.append("refused")
+            attempts = guard.attempts
+        check(
+            "GUARD",
+            f"{name}: refused outside a request, its case/whitespace variants are not it ({exact}, {outcomes})",
+            exact == "refused" and outcomes == ["ignored"] * 3 and attempts == 1,
+        )
+
+
 def part_g_direct(route: rb.AdmittedRoute, port: int, log: Path) -> None:
     """Connects that make NO lookup first (review r1 F05/F06): only the connect check can stop
     them. Each target has a real listener, so a connect the guard let through is seen."""
@@ -1422,6 +1459,7 @@ def part_v() -> None:
 
 def main() -> None:
     part_g()
+    part_g_names()
     part_r()
     part_t()
     part_b()

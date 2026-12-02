@@ -377,10 +377,11 @@ class BridgeHook:
 # still seen.
 # the socket type without the SOCK_NONBLOCK / SOCK_CLOEXEC flags Linux folds into it
 _SOCK_TYPE_MASK = 0xF
-_AUDIT_SOCKET_ADDRESS_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
-# `socket.__new__` is handled on its own (by the family it is created with).
-_AUDIT_NAME_LOOKUP_EVENTS = frozenset(
-    {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
+# `socket.connect` and `socket.getaddrinfo` are matched on their own (the only events a screened
+# request can be admitted for); `socket.__new__` too (by the family it is created with).
+_AUDIT_SOCKET_SEND_EVENTS = frozenset({"socket.sendto", "socket.sendmsg"})
+_AUDIT_OTHER_NAME_LOOKUP_EVENTS = frozenset(
+    {"socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
 )
 _AUDIT_PROCESS_EVENTS = frozenset(
     {
@@ -649,14 +650,19 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
             # a TCP socket object for the screened request (connecting is checked below); a
             # datagram or raw socket is refused even in the window
             return
-    elif event in _AUDIT_SOCKET_ADDRESS_EVENTS:
+    elif event == "socket.connect":
         if _is_unix_socket(args[0]):
             return
-        if event == "socket.connect" and request is not None and _admit_connect(request, args[1]):
+        if request is not None and _admit_connect(request, args[1]):
             return
-    elif event in _AUDIT_NAME_LOOKUP_EVENTS:
-        if event == "socket.getaddrinfo" and request is not None and _admit_lookup(request, args):
+    elif event in _AUDIT_SOCKET_SEND_EVENTS:
+        if _is_unix_socket(args[0]):
             return
+    elif event == "socket.getaddrinfo":
+        if request is not None and _admit_lookup(request, args):
+            return
+    elif event in _AUDIT_OTHER_NAME_LOOKUP_EVENTS:
+        pass  # never admitted: a screened request resolves its host through getaddrinfo only
     elif event in _AUDIT_PROCESS_EVENTS:
         if _allowed_process(event, args):
             return
