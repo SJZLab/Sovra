@@ -1385,7 +1385,8 @@ def part_c() -> None:
 # guard's audit hook. Law 15: the bridge's existing refusal proofs (FTF-R004-P3) are re-run here
 # against the changed code -- input validation, entry kind, provenance, deadline, component lock,
 # network denial, exact audit events, local sockets, run-time sockets and lookups, the scan
-# exemption -- each one a P3 check that is RED when any of its own checks fails.
+# exemption, the run id carried into the result, a local AF_UNIX connect -- each one a P3
+# check that is RED when any of its own checks fails.
 _R004_PROOFS = (
     "test_bridge_input_validation_and_log_checks",
     "test_unsupported_binding_key_entry_kind_and_purpose_are_refused",
@@ -1398,6 +1399,8 @@ _R004_PROOFS = (
     "test_f1_local_sockets_still_allowed_and_descriptors_left_intact",
     "test_review2_sockets_made_during_the_run_and_lookups",
     "test_f1_r2_run_code_cannot_claim_the_scan_exemption",
+    "test_case_rows_hold_the_adapters_exact_values",
+    "test_drift_in_the_last_case_and_other_gaps_are_caught",
 )
 
 
