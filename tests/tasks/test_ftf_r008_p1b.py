@@ -281,6 +281,11 @@ def test_binding(stub: Stub) -> None:
         + ', "password": '
         + json.dumps(PASSWORD)
         + "}",
+        # P1-F1 (A5): any JSON-shaped value is a structured credential, never a Bearer token
+        "a JSON array": json.dumps([USER, PASSWORD]),
+        "a JSON array after whitespace": "  " + json.dumps([USER, PASSWORD]),
+        "a JSON string": json.dumps(PASSWORD),
+        "a JSON array after a byte-order mark": "\ufeff" + json.dumps([USER, PASSWORD]),
     }
     for label, raw in raw_cases.items():
         stub.seen.clear()

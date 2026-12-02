@@ -1701,8 +1701,9 @@ jobs:
     # forged-tag/alias refusal and tenant isolation against a live
     # `mlflow server` (SQLite backend, loopback only). MLflow is installed
     # only inside this job (the reused component itself, never a runtime
-    # dependency of the Factory); SQLAlchemy is held below 2.1 because
-    # mlflow 3.1.1 imports a symbol 2.1 removed.
+    # dependency of the Factory); SQLAlchemy is held below 2.1 to match the
+    # placement image's hash-locked set (infra/internal/mlflow). mlflow 3.18.0
+    # is the pin since FTF-R008-P1-F1 (3.1.1 served foreign artifacts).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' mlflow-projection-integration ')
     runs-on: ubuntu-24.04
@@ -1712,7 +1713,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install the pinned MLflow server
-        run: pip install --quiet 'mlflow==3.1.1' 'sqlalchemy>=2.0,<2.1'
+        run: pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
       - name: Prove the real MLflow projection against a live server
         run: python3 tests/integration/test_mlflow_projection.py
 
@@ -1724,7 +1725,9 @@ jobs:
     # `mlflow server`, and 205 model versions page correctly. MLflow is
     # installed only inside this job into the uv environment (the reused
     # component, never a runtime dependency of the Factory); SQLAlchemy is
-    # held below 2.1 because mlflow 3.1.1 imports a symbol 2.1 removed.
+    # held below 2.1 to match the placement image's hash-locked set
+    # (infra/internal/mlflow). mlflow 3.18.0 is the pin since FTF-R008-P1-F1
+    # (3.1.1 served foreign artifacts).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' mlflow-durable-outbox-integration ')
     runs-on: ubuntu-24.04
@@ -1752,7 +1755,7 @@ jobs:
       - name: Install Python dependencies (apps/api workspace member)
         run: uv sync --all-packages
       - name: Install the pinned MLflow server into the uv environment
-        run: uv pip install --quiet 'mlflow==3.1.1' 'sqlalchemy>=2.0,<2.1'
+        run: uv pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
       - name: Prove the durable outbox, drift and registry status against a live server and database
         run: MLFLOW_BIN="$PWD/.venv/bin/mlflow" .venv/bin/python tests/integration/test_mlflow_durable_outbox.py
 
