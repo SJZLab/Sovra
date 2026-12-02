@@ -18,8 +18,7 @@ unapproved, unverified or foreign version never starts a process).
 Run: uv run python3 tests/tasks/test_ftf_1003_p2.py
 """
 
-# mypy: disable-error-code="misc,arg-type,assignment,return-value,method-assign"
-# mypy: disable-error-code="union-attr,index,attr-defined,operator"
+# mypy: disable-error-code="misc,arg-type,assignment,return-value,method-assign,union-attr,index"
 from __future__ import annotations
 
 import contextlib
