@@ -9,8 +9,9 @@
 # unauthenticated reads and writes of raw objects -- bind to the container's loopback and are
 # reachable from no other container. There is no anonymous identity: an unsigned request is refused.
 # The S3 gRPC service shares the gateway's bind address, so every gRPC endpoint here requires a
-# client certificate from the deployment's SeaweedFS CA (security.toml below): a client without it
-# cannot reach Configure, which would otherwise replace the identities.
+# client certificate from the deployment's SeaweedFS CA with this instance's own common name
+# (security.toml below): a client without it -- the other owner's instance included -- cannot
+# reach Configure, which would otherwise replace the identities.
 set -eu
 owner=${1:-}
 case "$owner" in
@@ -47,7 +48,7 @@ pkey=/etc/sovra/seaweedfs-tls/node.key
 {
 	printf '[grpc]\nca = "/etc/sovra/seaweedfs-tls/ca.pem"\n\n'
 	for part in master volume filer s3 client; do
-		printf '[grpc.%s]\ncert = "%s"\nkey = "%s"\nallowed_commonNames = "sovra-seaweedfs"\n\n' "$part" "$cert" "$pkey"
+		printf '[grpc.%s]\ncert = "%s"\nkey = "%s"\nallowed_commonNames = "sovra-seaweedfs-%s"\n\n' "$part" "$cert" "$pkey" "$owner"
 	done
 } > /tmp/security.toml
 # SeaweedFS reads security.toml from its working directory first.
