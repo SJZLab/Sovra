@@ -315,6 +315,7 @@ def part_g() -> None:
             ("localhost ", port, "127.0.0.1"),
             ("localhost", 65536, "127.0.0.1"),
             ("localhost", port, b"127.0.0.1"),
+            ("localhost", port, 2130706433),
         ):
             try:
                 rb.AdmittedRoute(*bad)
