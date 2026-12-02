@@ -6,17 +6,26 @@
       -> FTF-R004-P4 `normalize_bridge_run` (log hash, complete accounting, business-state
          re-check, sealed-data guard)
       -> `EvaluationRunInput` (plain values: the API process never loads `inspect_ai`)
-      -> `app.evaluation.evaluation_run_store.record_evaluation_run` in the caller's tenant-scoped
-         session (the store re-validates everything and derives the counts itself).
+      -> `app.evaluation.evaluation_run_store.record_evaluation_run` in a tenant-scoped session
+         opened only AFTER normalization, through the caller's session factory (the store
+         re-validates everything and derives the counts itself).
+
+Ordering is the FTF-R004-P3 network guard's caller contract: normalization re-checks business
+state under `_NetworkGuard`, which refuses to start while the process holds any connected
+non-local socket -- a database connection included. So the composer never receives an open
+`Session`: it normalizes first, with no connection open, and only then calls `open_session()`.
+A live caller runs the bridge and this composer on an engine with no open connections
+(`NullPool`, or `engine.dispose()` first); called with a pooled or open connection, it is refused
+with `BridgeError` `outbound_call_blocked` and nothing is written.
 
 The compatibility tuple is the run's pinned `RuntimeAttestation` fingerprints (Section 66.5; the
 observation time is not a fingerprint and is left out) plus the pinned Inspect version and, since
 FTF-R004-P6, `inspect_ai_lock_sha256`: the sha256 of the inspect_ai ComponentVersionLock entry the
 bridge verified at run start (`component_lock.lock_entry_sha256`).
 
-The pattern -- a worker module calling a tenant-scoped `apps/api` store with the caller's
-`Session` and `TenantContext` -- is the one `case_adapter.load_locked_development_suite` already
-uses to read the suite and its cases.
+The pattern -- a worker module calling a tenant-scoped `apps/api` store with a `Session` and the
+caller's `TenantContext` -- is the one `case_adapter.load_locked_development_suite` already uses to
+read the suite and its cases.
 
 UNWIRED: no evaluation job runner exists yet; FTF-0614 owns calling this from the evaluation job.
 """
@@ -25,6 +34,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import fields
 
 from sqlalchemy.orm import Session
@@ -60,6 +70,9 @@ INSPECT_LOCK_KEY = "inspect_ai_lock_sha256"
 _NOT_A_FINGERPRINT = "observed_at_epoch_seconds"
 
 Recorder = Callable[..., RecordedRun]
+# Opens the tenant-scoped session the store writes in, e.g.
+# `lambda: tenant_scoped_session_for(factory, context)`; called only after normalization.
+SessionOpener = Callable[[], AbstractContextManager[Session]]
 
 
 def compatibility_tuple(result: BridgeRunResult) -> tuple[tuple[str, str | None], ...]:
@@ -100,7 +113,7 @@ def run_input(
 
 
 def record_bridge_run(
-    session: Session,
+    open_session: SessionOpener,
     context: TenantContext,
     result: BridgeRunResult,
     case_set: SuiteCaseSet,
@@ -113,8 +126,10 @@ def record_bridge_run(
     approved_judge_routes: Iterable[str] = (),
     recorder: Recorder = record_evaluation_run,
 ) -> RecordedRun:
-    """Normalizes one P3 run (P4 refusals propagate as `ResultReaderError`) and records it
-    (store refusals propagate as `EvaluationRunError`). The project is the suite's own."""
+    """Normalizes one P3 run (P4 refusals propagate as `ResultReaderError`; a connection open
+    while it runs, as `BridgeError` `outbound_call_blocked`), then opens the session through
+    `open_session` and records it (store refusals propagate as `EvaluationRunError`). The
+    session is never opened when normalization fails. The project is the suite's own."""
     normalized = normalize_bridge_run(
         result, case_set, adapter, approved_judge_routes=approved_judge_routes
     )
@@ -126,4 +141,5 @@ def record_bridge_run(
         model_version_id=model_version_id,
         baseline_catalog_entry_id=baseline_catalog_entry_id,
     )
-    return recorder(session, context, record, actor=actor)
+    with open_session() as session:
+        return recorder(session, context, record, actor=actor)

@@ -627,6 +627,10 @@ def main() -> None:
         ),
         approved_settings={},
     )
+    # The bridge refuses to start while any connected non-local socket is open (its
+    # OS descriptor scan sees the pool's idle libpq connections): close them first.
+    for engine in (owner, app_engine):
+        engine.dispose()
     bridge = run_suite_through_runtime(
         adapter,
         case_set,
@@ -639,18 +643,69 @@ def main() -> None:
         run_id=f"p5-run-{suffix}",
     )
     before = env.counts()
-    recorded, error = env.run(
-        ctx1,
-        lambda s: record_bridge_run(
-            s,
-            ctx1,
-            bridge,
-            case_set,
-            adapter,
-            purpose="development",
-            actor=WORKER,
-            model_version_id=versions[p_main],
-        ),
+
+    def compose(opener: Any) -> tuple[Any, BaseException | None]:
+        # The composer normalizes under the network guard BEFORE it opens its tenant session,
+        # so the caller holds no database connection when it calls it (the bridge's caller
+        # contract): close the pools' idle connections first.
+        for engine in (owner, app_engine):
+            engine.dispose()
+        try:
+            return (
+                record_bridge_run(
+                    opener,
+                    ctx1,
+                    bridge,
+                    case_set,
+                    adapter,
+                    purpose="development",
+                    actor=WORKER,
+                    model_version_id=versions[p_main],
+                ),
+                None,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            return None, exc
+
+    # fail closed: a tenant session already open (a live database connection) when the composer
+    # is called is refused by the guard; the composer's own session is never opened, nothing
+    # is written
+    opened: list[int] = []
+
+    def counting_opener() -> Any:
+        opened.append(1)
+        return tenant_scoped_session_for(env.factory, ctx1)
+
+    for engine in (owner, app_engine):
+        engine.dispose()
+    with tenant_scoped_session_for(env.factory, ctx1) as held:
+        held.execute(text("SELECT 1"))
+        try:
+            record_bridge_run(
+                counting_opener,
+                ctx1,
+                bridge,
+                case_set,
+                adapter,
+                purpose="development",
+                actor=WORKER,
+                model_version_id=versions[p_main],
+            )
+            held_error: BaseException | None = None
+        except BaseException as exc:  # noqa: BLE001
+            held_error = exc
+    check(
+        f"called while a tenant session holds a database connection -> outbound_call_blocked, "
+        f"its session never opened, nothing written ({code_of(held_error)})",
+        getattr(held_error, "code", None) == "outbound_call_blocked"
+        and opened == []
+        and env.counts() == before,
+    )
+
+    recorded, error = compose(counting_opener)
+    check(
+        "the composer opened its own tenant session exactly once, after normalization",
+        opened == [1],
     )
     check(
         f"the composer records the real P3 run through the real store: {code_of(error)}",
@@ -723,19 +778,7 @@ def main() -> None:
     )
 
     # ---- direct store calls: replay, conflict, a complete run, refusals -----------------------
-    replay, error = env.run(
-        ctx1,
-        lambda s: record_bridge_run(
-            s,
-            ctx1,
-            bridge,
-            case_set,
-            adapter,
-            purpose="development",
-            actor=WORKER,
-            model_version_id=versions[p_main],
-        ),
-    )
+    replay, error = compose(lambda: tenant_scoped_session_for(env.factory, ctx1))
     check(
         f"the same run again replays ({code_of(error)})",
         error is None
