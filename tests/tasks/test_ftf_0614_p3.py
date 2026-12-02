@@ -725,6 +725,10 @@ def part_r() -> None:
         ("https://gateway.example/?x=1", "a query"),
         ("https://gateway.example/#f", "a fragment"),
         ("https://gateway.example:99999", "an invalid port"),
+        ("HTTPS://gateway.example:443", "an upper-case scheme"),
+        ("Https://gateway.example:443", "a mixed-case scheme"),
+        (" https://gateway.example:443", "a scheme with leading whitespace"),
+        ("https ://gateway.example:443", "a scheme with trailing whitespace"),
     ):
         check(
             "ROUTE",

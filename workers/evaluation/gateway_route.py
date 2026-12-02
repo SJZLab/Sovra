@@ -162,8 +162,10 @@ def resolve_gateway_route(
     if connection.status != "active":
         raise GatewayRouteBlocked(CODE_GATEWAY_NOT_FOUND)
     parts = urlsplit(connection.base_url)
+    # the scheme exactly as stored: a case or whitespace variant is refused, never normalized
+    scheme = connection.base_url.partition("://")[0]
     if (
-        parts.scheme not in policy.allowed_schemes
+        scheme not in policy.allowed_schemes
         or not parts.hostname
         or parts.query
         or parts.fragment
@@ -172,7 +174,7 @@ def resolve_gateway_route(
     ):
         raise GatewayRouteBlocked(CODE_GATEWAY_ROUTE_INVALID)
     try:
-        port = parts.port or _DEFAULT_PORTS.get(parts.scheme)
+        port = parts.port or _DEFAULT_PORTS.get(scheme)
     except ValueError:
         raise GatewayRouteBlocked(CODE_GATEWAY_ROUTE_INVALID) from None
     if port is None:
@@ -188,7 +190,7 @@ def resolve_gateway_route(
         raise GatewayRouteBlocked(CODE_GATEWAY_KEY_NOT_CONFIGURED)
     return GatewayRoute(
         alias=alias,
-        scheme=parts.scheme,
+        scheme=scheme,
         host=parts.hostname,
         port=port,
         address=addresses[0][1],
