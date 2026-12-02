@@ -77,6 +77,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from packages.security.content_free_telemetry import TelemetryEvent
+
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -115,6 +117,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningTarget,
     SubprocessKubectl,
     admit_provisioning,
+    validate_cluster_controls,
 )
 
 __all__ = ["EXIT_BLOCKED", "EXIT_SUPPORTED", "EXIT_USAGE", "main"]
@@ -220,6 +223,7 @@ def _parser() -> argparse.ArgumentParser:
         "validate", help="the cluster, the tenant's namespace and the GPU node pool, live"
     )
     _byoc_scope(byoc_validate)
+    _byoc_policy(byoc_validate)
     byoc_validate.set_defaults(byoc_run=_byoc_validate)
     byoc_estimate = byoc_ops.add_parser(
         "estimate", help="FTF-0806's estimate for one experiment on the live GPU node pool"
@@ -232,11 +236,7 @@ def _parser() -> argparse.ArgumentParser:
     byoc_estimate.set_defaults(byoc_run=_byoc_estimate)
     submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
     _byoc_scope(submit)
-    submit.add_argument("--service-account", required=True)
-    submit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
-    submit.add_argument("--probe-image", required=True)
-    submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
-    submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    _byoc_policy(submit)
     submit.add_argument("--holder-ref", required=True)
     submit.add_argument("--image", required=True)
     submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
@@ -268,6 +268,15 @@ def _byoc_scope(op: argparse.ArgumentParser) -> None:
     op.add_argument("--gpu-toleration-key", action="append", default=None, metavar="TAINT_KEY")
 
 
+def _byoc_policy(op: argparse.ArgumentParser) -> None:
+    """The admission policy: `submit` admits with it, `validate` checks its controls read-only."""
+    op.add_argument("--service-account", required=True)
+    op.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    op.add_argument("--probe-image", required=True)
+    op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+
+
 def _endpoint(text: str) -> Endpoint:
     host, sep, port = text.rpartition(":")
     if not sep or not port.isdigit():
@@ -277,6 +286,8 @@ def _endpoint(text: str) -> Endpoint:
 
 # The Kubernetes access the admission stage uses; the task test swaps it for a scripted double.
 KUBECTL_FACTORY: Callable[[str], Kubectl] = SubprocessKubectl
+# FTF-0805's read-only control check `byoc-kubernetes validate` runs; the task test swaps it too.
+BYOC_CONTROLS: Callable[..., object] = validate_cluster_controls
 
 
 def _provisioning_security(
@@ -383,12 +394,17 @@ def _byoc_cancel(
     return asyncio.run(provider.terminate(args.lease_id))
 
 
+def _event_to_stderr(event: TelemetryEvent) -> None:
+    """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
+    print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
+
+
 def _byoc_kubernetes(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
     try:
         admission = None
-        if args.byoc_run is _byoc_submit:
+        if args.byoc_run in (_byoc_submit, _byoc_validate):
             admission = AdmissionPolicy(
                 service_account=args.service_account,
                 job_labels=_job_labels(args.job_label),
@@ -403,6 +419,8 @@ def _byoc_kubernetes(
             namespace=args.namespace,
             admission=admission,
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
+            controls=BYOC_CONTROLS,
+            events=_event_to_stderr,
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:

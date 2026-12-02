@@ -998,6 +998,8 @@
             "nodes",
             "product",
             "memory_per_device_bytes",
+            "memory_provenance",
+            "product_provenance",
             "count",
             "source"
           ],
@@ -1030,6 +1032,22 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "memory_provenance": {
+              "type": "string",
+              "enum": [
+                "node_label",
+                "absent",
+                "unreadable",
+                "implausible"
+              ]
+            },
+            "product_provenance": {
+              "type": "string",
+              "enum": [
+                "node_label",
+                "absent"
               ]
             },
             "count": {

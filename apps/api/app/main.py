@@ -189,6 +189,7 @@ from app.tools.critical_behavior_requirement_routes import (
     build_critical_behavior_requirement_router,
 )
 from app.tools.tool_definition_routes import build_tool_definition_router
+from app.training.training_estimate_routes import build_training_estimate_router
 from app.training.training_experiment_routes import build_training_experiment_router
 
 _log = logging.getLogger("sovra.api")
@@ -405,6 +406,12 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         build_training_experiment_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
+        )
+    )
+    # FTF-0703-P1: the training estimate (Section 70.3 paid-start verdict; writes nothing).
+    app.include_router(
+        build_training_estimate_router(
             session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )

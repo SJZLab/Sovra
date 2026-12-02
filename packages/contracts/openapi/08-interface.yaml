@@ -122,7 +122,7 @@ x-provisioning-security:
     - egress_probe_escaped
     - probe_cleanup_failed
 x-byoc-kubernetes:
-  # FTF-0804-P1/P2/P3a (Sections 18 and 20): the byoc_kubernetes ComputeProvider (P2: validate
+  # FTF-0804-P1/P2/P3a/P3b (Sections 18 and 20): the byoc_kubernetes ComputeProvider (P2: validate
   # and the GPU qualification path; P3a: estimate, FTF-0806's estimator on the live GPU node pool,
   # whose result is 08-domain EstimateResult with provider byoc_kubernetes). Every submission is
   # admitted by FTF-0805's admit_provisioning first; only an ADMITTED namespace gets a Job, and the
@@ -139,6 +139,15 @@ x-byoc-kubernetes:
   estimate_result: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'
   estimate_module: workers/training/compute_estimation.py#estimate_on_device
   gpu_device_labels: [nvidia.com/gpu.product, nvidia.com/gpu.memory]
+  # P3b: validate runs FTF-0805's read-only validate_cluster_controls with the same admission
+  # policy submit uses, so it is never AVAILABLE for a namespace admission would block.
+  validate_controls: workers/training/provisioning_security_policies.py#validate_cluster_controls
+  # P3b: one FTF-0903 span and one log event per operation (content-free; the CLI writes them as
+  # JSON lines on stderr, the result stays on stdout).
+  events:
+    module: packages/security/content_free_telemetry.py#emit_event
+    kinds: [span, log]
+    span_name_prefix: byoc_kubernetes_
   statuses:
     AVAILABLE: 0
     ESTIMATED: 0
@@ -172,6 +181,7 @@ x-byoc-kubernetes:
     - job_template_mutated
     - log_redaction_failed
     - gpu_isolation_violated
+    - cluster_permission_denied
 components:
   schemas:
     ProviderValidation:
