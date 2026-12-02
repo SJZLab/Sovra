@@ -2916,6 +2916,57 @@ def section_m() -> None:
                 and lines[2]["status"] == "SWEEP_RUN"
                 and lines[2]["passes"] == 2,
             )
+            # Two organizations (pre-review round 1): every per-organization factory of the live
+            # caller is built for THAT organization, and each sweeps only its own leases.
+            other_org = t4.OTHER_ORG
+            b = str(uuid.uuid4())
+            both = {a: ["holder-a", "active"], b: ["holder-b", "active"]}
+            per_org = {
+                org: Claims(unbeaten=[a], holders=both),
+                other_org: Claims(unbeaten=[b], holders=both),
+            }
+            built: dict[str, list[str]] = {"claims": [], "leases": [], "records": []}
+
+            def claims_of(environ, o):
+                built["claims"].append(str(o))
+                return per_org[str(o)]
+
+            def leases_of(environ, o):
+                built["leases"].append(str(o))
+                return LeaseStoreDouble(o)
+
+            records_by_org = {org: MemStore(), other_org: MemStore()}
+
+            def records_of(environ, o, scope):
+                built["records"].append(str(o))
+                return records_by_org[str(o)]
+
+            worker.UNBEATEN_CLAIMS = claims_of
+            worker.LEASE_STORE = leases_of
+            worker.RECONCILIATION_STORE = records_of
+            vt.adapt_local_nvidia_provider = lambda provider: LocalPort(both)
+            rc, lines, events = run("--organization-id", other_org, "--organization-id", org)
+            found = {
+                o["organization_id"]: [(f["lease_id"], f["classification"]) for f in o["findings"]]
+                for o in lines[0]["organizations"]
+            }
+            check(
+                "M18b",
+                "two organizations: the claim, lease and record stores are each built for their "
+                "own organization, and each organization clears only its own never-beaten lease",
+                rc == 0
+                and sorted(built["claims"]) == sorted([org, other_org])
+                and sorted(built["leases"]) == sorted([org, other_org])
+                and sorted(built["records"]) == sorted([org, other_org])
+                and found == {org: [(a, "unbeaten_cleared")], other_org: [(b, "unbeaten_cleared")]}
+                and [r.lease_id for r in records_by_org[org].rows.values()] == [a]
+                and [r.lease_id for r in records_by_org[other_org].rows.values()] == [b],
+            )
+            both[a][1] = "active"
+            worker.UNBEATEN_CLAIMS = lambda environ, o: claims
+            worker.LEASE_STORE = lambda environ, o: LeaseStoreDouble(o)
+            worker.RECONCILIATION_STORE = lambda environ, o, scope: stores.append(scope) or record
+            vt.adapt_local_nvidia_provider = lambda provider: LocalPort(holders)
             rc, lines, events = run(env={worker.SWEEP_ORGANIZATIONS_ENV: f" {org} , "})
             check(
                 "M19",
@@ -3381,6 +3432,26 @@ def section_n() -> None:
         "N20",
         "a pass that swept an organization reads SWEPT",
         local([t4.ORG])[0].to_dict()["status"] == "SWEPT",
+    )
+    failing = Claims()
+    failing.fail = "unbeaten"
+    one_blocked = asyncio.run(
+        sw.sweep_local(
+            (t4.ORG, t4.OTHER_ORG),
+            request_id="sweep-local-n20b",
+            claims_for=lambda o: failing if o == t4.OTHER_ORG else Claims(),
+            port_for=lambda o: LocalPort({}),
+            store_for=lambda o: MemStore(),
+            alerts=Alerts(),
+            termination_alerts=Alerts(),
+            sleep=_no_sleep,
+        )
+    )
+    check(
+        "N20b",
+        "one configured organization BLOCKED makes the pass read BLOCKED (the other SWEPT)",
+        one_blocked.to_dict()["status"] == "BLOCKED"
+        and [r.status for _o, r in one_blocked.organizations] == ["SWEPT", "BLOCKED"],
     )
 
     # The CLI bounds, exactly.
