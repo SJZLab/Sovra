@@ -71,16 +71,10 @@ def _invalid_body() -> HTTPException:
 
 
 def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate key")
-        out[key] = value
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
     return out
-
-
-def _reject_constant(_name: str) -> Any:
-    raise ValueError("non-finite number")
 
 
 def _canonical_uuid(value: object) -> uuid.UUID:
@@ -101,9 +95,9 @@ async def _read_body(request: Request) -> tuple[uuid.UUID, uuid.UUID, str | None
     if len(raw) > MAX_BODY_BYTES:
         raise _invalid_body()
     try:
-        payload = json.loads(
-            raw, object_pairs_hook=_reject_duplicates, parse_constant=_reject_constant
-        )
+        # NaN / Infinity can only reach a value, and no value here is a number: the id and
+        # digest checks below refuse them.
+        payload = json.loads(raw, object_pairs_hook=_reject_duplicates)
     except (ValueError, RecursionError):
         raise _invalid_body() from None
     if type(payload) is not dict:

@@ -35,11 +35,13 @@ digest it saw (`expected_inputs_sha256`) gets `matches_expected: false` and a bl
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Final, cast
 
 from sqlalchemy.orm import Session
@@ -102,6 +104,10 @@ PAID_START_REASONS: Final = (
     "job_max_cost_unknown",
     "job_max_cost_exceeded",
     "stop_lag_headroom_unknown",
+)
+# A memory fit that blocks a paid start, and its reason ("fits" is the only admitting status).
+_FIT_REASONS: Final = MappingProxyType(
+    {"unknown": "memory_fit_unknown", "does_not_fit": "memory_does_not_fit"}
 )
 # The device-level BLOCKED code when no worker recorded a hardware profile, or it expired.
 HARDWARE_PROFILE_UNAVAILABLE: Final = "hardware_profile_unavailable"
@@ -342,11 +348,9 @@ def _device_paid_start(estimate: ComputeEstimate | BlockedEstimate) -> dict[str,
     reasons: list[str] = []
     if estimate.rate_profile.verified_at is None:
         reasons.append("rate_profile_unverified")
-    fit = estimate.memory_fit["status"]
-    if fit == "unknown":
-        reasons.append("memory_fit_unknown")
-    elif fit == "does_not_fit":
-        reasons.append("memory_does_not_fit")
+    fit_reason = _FIT_REASONS.get(str(estimate.memory_fit["status"]))
+    if fit_reason is not None:
+        reasons.append(fit_reason)
     budget = estimate.budget
     reasons += _limit_reason(
         budget["policy_headroom"], "budget_headroom_unknown", "budget_headroom_exceeded"
@@ -425,7 +429,11 @@ def build_training_estimate(
         "throughput": None,
     }
     inputs_sha256 = _digest({"estimator_version": ESTIMATOR_VERSION, **inputs})
-    matches = None if expected_inputs_sha256 is None else expected_inputs_sha256 == inputs_sha256
+    matches = (
+        None
+        if expected_inputs_sha256 is None
+        else hmac.compare_digest(expected_inputs_sha256.encode(), inputs_sha256.encode())
+    )
     auto_state = _auto_inputs_state(doc, current)
     global_reasons: list[str] = []
     if matches is False:
@@ -457,6 +465,7 @@ def build_training_estimate(
     ]
     if blocked is not None:
         global_reasons.insert(0, blocked["code"])
+    admitted = [] if global_reasons else allowed
     return {
         "kind": "estimate",
         "estimator_version": ESTIMATOR_VERSION,
@@ -474,8 +483,8 @@ def build_training_estimate(
         },
         "devices": devices,
         "paid_start": {
-            "allowed": bool(allowed) and not global_reasons,
-            "allowed_device_uuids": [] if global_reasons else allowed,
+            "allowed": bool(admitted),
+            "allowed_device_uuids": admitted,
             "reasons": global_reasons,
         },
     }

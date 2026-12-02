@@ -49,7 +49,7 @@ import sys
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -620,6 +620,17 @@ def part_i(m: Any = est) -> None:
         same["matches_expected"] is True and same["paid_start"]["reasons"] == [],
     )
     check("I4", "no expected digest: matches_expected null", body["matches_expected"] is None)
+    for label, variant in (
+        ("upper-case", body["inputs_sha256"].upper()),
+        ("space-padded", " " + body["inputs_sha256"]),
+    ):
+        got = build(m, s, expected=variant)
+        check(
+            "I4",
+            f"a {label} copy of the digest is not the digest (byte-exact)",
+            got["matches_expected"] is False
+            and got["paid_start"]["reasons"] == ["estimate_inputs_changed"],
+        )
     stale = build(m, variants["budget reserved"], expected=body["inputs_sha256"])
     check(
         "I5",
@@ -901,7 +912,7 @@ def part_l(m: Any = est) -> None:
             PROJECT,
             experiment_id=uuid.UUID(EXP_ID),
             cost_profile_id=COST_ID,
-            expected_inputs_sha256="1" * 64,
+            expected_inputs_sha256=build()["inputs_sha256"],
             now=lambda: times.pop(0),
         )
     check(
@@ -914,7 +925,7 @@ def part_l(m: Any = est) -> None:
     check(
         "L6",
         "...and the caller's expected digest to the estimate",
-        body["matches_expected"] is False,
+        body["matches_expected"] is True,
     )
 
 
@@ -977,6 +988,26 @@ def good() -> dict[str, Any]:
 def route_suite(mod: ModuleType) -> None:
     r = Route(mod)
     with patched(mod, r.install()):
+        plain = FastAPI()
+        plain.include_router(
+            mod.build_training_estimate_router(
+                lambda: None,
+                principal_resolver=lambda request: AuthenticatedPrincipal(
+                    issuer="https://idp.example", subject="user-0703"
+                ),
+                role_lookup=lambda issuer, subject, org: Role.ML_ENGINEER,
+            )
+        )
+        TestClient(plain).post(path(), json=good())
+        clock = r.calls[-1]["now"]() if r.calls else None
+        check(
+            "R1",
+            f"the production clock is the real time, time-zone aware ({clock})",
+            isinstance(clock, datetime)
+            and clock.tzinfo is not None
+            and abs((clock - datetime.now(UTC)).total_seconds()) < 60,
+        )
+        r.calls.clear()
         client = r.client()
         res = client.post(path(), json=good())
         check(
@@ -1073,12 +1104,29 @@ def route_suite(mod: ModuleType) -> None:
             )
         check("R4", "no refused body reached the store", len(r.calls) == before)
         exactly = json.dumps({**good(), "expected_inputs_sha256": "a" * 64})
-        padded = exactly[:-1] + "," + '"p":"' + "x" * (4096 - len(exactly) - 7) + '"}'
-        res = client.post(path(), content=padded, headers={"content-type": "application/json"})
+        for size, want in ((4096, 200), (4097, 400)):
+            padded = exactly[:-1] + " " * (size - len(exactly)) + "}"
+            res = client.post(path(), content=padded, headers={"content-type": "application/json"})
+            check(
+                "R4",
+                f"a valid body of {size} bytes (white space padded): {want} ({res.status_code})",
+                len(padded) == size and res.status_code == want,
+            )
+        res = client.post(path(), json=["experiment_id", "cost_profile_id"])
         check(
             "R4",
-            f"exactly 4 KiB is read (then the extra key is refused) ({len(padded)} {res.json()})",
-            len(padded) == 4096 and res.json() == {"detail": "invalid_body"},
+            f"a list naming the keys is not an object: 400 ({res.status_code})",
+            (res.status_code, res.json()) == (400, {"detail": "invalid_body"}),
+        )
+        res = client.post(
+            path(),
+            content=f'{{"experiment_id": NaN, "cost_profile_id": "{COST_ID}"}}',
+            headers={"content-type": "application/json"},
+        )
+        check(
+            "R4",
+            f"NaN as an id value: 400 ({res.status_code})",
+            (res.status_code, res.json()) == (400, {"detail": "invalid_body"}),
         )
         for code, status in (
             ("not_found", 404),
@@ -1407,7 +1455,7 @@ FAULTS: list[tuple[str, list[tuple[str, str]]]] = [
     ),
     (
         "unknown_vram_admitted",
-        [('        reasons.append("memory_fit_unknown")\n', "        pass\n")],
+        [('{"unknown": "memory_fit_unknown", ', "{")],
     ),
     (
         "negative_budget_admitted",
