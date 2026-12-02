@@ -214,6 +214,8 @@ interface UiState {
   ready: string;
   /** Loading states have only the (disabled) trigger -- no focusable control is not a failure there. */
   noControlsExpected?: boolean;
+  /** FTF-0308-F1 / FTF-0214-F1: a modal dialog is open; the keyboard walk stays inside it. */
+  modal?: boolean;
 }
 
 const CATALOG_BASE_STEPS: Step[] = [
@@ -325,6 +327,7 @@ const STATES: UiState[] = [
     ],
     steps: [...CATALOG_BASE_STEPS, { click: `probe-button-${MODEL_A}` }],
     ready: `[data-testid="confirm-probe-${MODEL_A}"]`,
+    modal: true,
   },
   {
     id: "0214 probe error 500",
@@ -421,6 +424,7 @@ const STATES: UiState[] = [
     ],
     steps: MAPPED_FLOW,
     ready: '[data-testid="confirm-change"]',
+    modal: true,
   },
   {
     id: "0308 write error 503",
@@ -901,16 +905,18 @@ interface Stop {
 async function keyboardProblems(
   page: Page,
   noControlsExpected: boolean,
+  modal = false,
 ): Promise<{ problems: string[]; stops: number }> {
-  const count = await page.evaluate(() => {
+  const count = await page.evaluate((inDialog) => {
+    const scope: ParentNode = inDialog
+      ? (document.querySelector('[role="alertdialog"], [role="dialog"]') ?? document)
+      : document;
     const visible = (el: Element) => {
       const cs = getComputedStyle(el);
       return el.getClientRects().length > 0 && cs.visibility !== "hidden" && cs.display !== "none";
     };
     const list = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        "button, a[href], input, textarea, select, [tabindex]",
-      ),
+      scope.querySelectorAll<HTMLElement>("button, a[href], input, textarea, select, [tabindex]"),
     ).filter((el) => {
       if ((el as HTMLButtonElement).disabled || !visible(el)) return false;
       const native = el.matches("button, a[href], input, textarea, select");
@@ -918,7 +924,7 @@ async function keyboardProblems(
     });
     (window as unknown as { __tabList: HTMLElement[] }).__tabList = list;
     return list.length;
-  });
+  }, modal);
   const problems: string[] = [];
   if (count === 0) {
     return {
@@ -926,12 +932,16 @@ async function keyboardProblems(
       stops: 0,
     };
   }
-  await page.evaluate(() => {
-    (document.activeElement as HTMLElement | null)?.blur();
-    document.body.setAttribute("tabindex", "-1");
-    document.body.focus();
-    document.body.removeAttribute("tabindex");
-  });
+  // A modal dialog traps focus: starting from its initial focus (control 0, set by script, so not
+  // :focus-visible), each Tab moves to the next control and the last wraps back to control 0.
+  if (!modal) {
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      document.body.setAttribute("tabindex", "-1");
+      document.body.focus();
+      document.body.removeAttribute("tabindex");
+    });
+  }
   const stops: (Stop | null)[] = [];
   for (let i = 0; i < count; i++) {
     await page.keyboard.press("Tab");
@@ -952,9 +962,10 @@ async function keyboardProblems(
     );
   }
   stops.forEach((stop, i) => {
-    if (!stop || stop.index !== i) {
+    const want = modal ? (i + 1) % count : i;
+    if (!stop || stop.index !== want) {
       problems.push(
-        `keyboard: Tab stop ${i} landed on ${stop ? `${stop.label} (list index ${stop.index})` : "nothing"}, want control ${i} in DOM order`,
+        `keyboard: Tab stop ${i} landed on ${stop ? `${stop.label} (list index ${stop.index})` : "nothing"}, want control ${want} in DOM order${modal ? " (inside the dialog)" : ""}`,
       );
       return;
     }
@@ -978,7 +989,11 @@ describe.concurrent("[UX05-BROWSER] real-Chromium §72.5 evidence", () => {
             const problems: string[] = [];
             problems.push(...(await axeProblems(page)));
             problems.push(...(await rtlProblems(page, state.kind, locale)));
-            const keyboard = await keyboardProblems(page, state.noControlsExpected ?? false);
+            const keyboard = await keyboardProblems(
+              page,
+              state.noControlsExpected ?? false,
+              state.modal ?? false,
+            );
             problems.push(...keyboard.problems);
             problems.push(...(await overflowProblems(page)));
             problems.push(...uncaught.map((u) => `uncaught: ${u}`));
@@ -1231,6 +1246,40 @@ describe("[UX05-BROWSER] round 3, point 3: MISSING-STATES", () => {
 });
 
 describe("[UX05-BROWSER] round 3: focus after the confirm dialogs (keyboard-only)", () => {
+  for (const [stateId, cancel, dialogId] of [
+    ["0308 confirm change open", "cancel-change-button", "confirm-change"],
+    ["0214 probe confirm open", `cancel-probe-button-${MODEL_A}`, `confirm-probe-${MODEL_A}`],
+  ] as const) {
+    test(`FTF-0308-F1/FTF-0214-F1 ${stateId}: the confirm is modal -- Tab never leaves it and the page behind is hidden`, async () => {
+      const { page } = await openState(byId(stateId), "en", "light");
+      try {
+        const where = () =>
+          page.evaluate(
+            (id) =>
+              document.activeElement?.closest(`[data-testid="${id}"]`) !== null &&
+              document.activeElement?.closest(`[data-testid="${id}"]`) !== undefined,
+            dialogId,
+          );
+        await expect
+          .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid")))
+          .toBe(cancel);
+        for (let i = 0; i < 8; i++) {
+          await page.keyboard.press(i % 2 ? "Shift+Tab" : "Tab");
+          await page.keyboard.press("Tab");
+          expect(await where(), `Tab ${i}`).toBe(true);
+        }
+        // Radix hides everything outside the dialog from assistive technology while it is open.
+        expect(
+          await page.evaluate(
+            () => document.getElementById("root")?.closest('[aria-hidden="true"]') !== null,
+          ),
+        ).toBe(true);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
   test("0308: Cancel takes focus on open, Escape returns it to the trigger, Confirm lands on the changed state", async () => {
     const { page } = await openState(byId("0308 confirm change open"), "en", "light");
     try {
@@ -1240,8 +1289,8 @@ describe("[UX05-BROWSER] round 3: focus after the confirm dialogs (keyboard-only
       await expect.poll(active).toBe("map-button");
       await page.keyboard.press("Enter");
       await expect.poll(active).toBe("cancel-change-button");
-      // DOM order inside the dialog is Confirm, then Cancel: Shift+Tab reaches Confirm.
-      await page.keyboard.press("Shift+Tab");
+      // FTF-0308-F1: Cancel comes first in the (modal) dialog, so Tab reaches Confirm.
+      await page.keyboard.press("Tab");
       expect(await active()).toBe("confirm-change-button");
       // The POST is not stubbed in this state (404): a failed write puts focus on the announced
       // error, never on <body> (the disabled-while-writing Confirm button drops its focus).
@@ -1257,7 +1306,10 @@ describe("[UX05-BROWSER] round 3: focus after the confirm dialogs (keyboard-only
     try {
       const active = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
       expect(active).toBe("write-error");
-      expect(await page.getByTestId("confirm-change-button").isEnabled()).toBe(true);
+      // FTF-0308-F1: the refused write closed the modal confirm so the error behind it can take
+      // focus; the trigger is there to try again.
+      expect(await page.getByTestId("confirm-change").count()).toBe(0);
+      expect(await page.getByTestId("map-button").count()).toBe(1);
     } finally {
       await page.close();
     }
