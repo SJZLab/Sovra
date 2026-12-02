@@ -27,6 +27,10 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
   S10 No development or insecure mode: no auto-setup image, no OpenBao dev mode, OpenSearch keeps
       its security plugin without demo configuration, Redis switches its default user off, MLflow
       runs its authentication app with no default permission, and no LiteLLM service is deployed.
+  S12 Every network service states whether its link is TLS; a plaintext link is accepted only in
+      INTERNAL_COMPACT, on internal networks with no published port (Control-plane ruling).
+  S13 The inventory states whether the Factory can reach MLflow, and that equals what the Factory's
+      MLflow client supports: today Bearer only, which this MLflow refuses (FTF-R008-P1b adds Basic).
   S11 No hidden external control plane: each provided dependency names the settings that declare
       it, and the gateway and identity provider settings are ones the Factory code reads.
 
@@ -82,6 +86,7 @@ SOURCES = {
     "mlflow": INTERNAL / "mlflow/entrypoint.sh",
     "openbao": INTERNAL / "openbao/config.hcl",
     "temporal": INTERNAL / "temporal/start.sh",
+    "mlflow_client": ROOT / "packages/integrations/mlflow/client.py",
 }
 DOCKERFILES = sorted(INTERNAL.glob("*/Dockerfile"))
 CODE_DIRS = ("apps/api/app", "packages", "workers")
@@ -420,6 +425,41 @@ def check_static(t: Texts) -> list[str]:
         "a LiteLLM service is deployed",
     )
 
+    # S12 (Control-plane ruling d): every network service states whether its link is TLS; a
+    # plaintext link is accepted in INTERNAL_COMPACT only on internal networks with no published port.
+    for e in deployed:
+        if e["auth"]["method"] == "not_a_network_service":
+            continue
+        check("S12", "tls" in e["auth"], f"{e['id']}: auth.tls is not stated")
+        if e["auth"].get("tls") is False:
+            check(
+                "S12",
+                inv["placement_profile"] == "INTERNAL_COMPACT",
+                f"{e['id']}: a plaintext link outside INTERNAL_COMPACT",
+            )
+            nets = compose.get("networks") or {}
+            for svc_name in e["compose_services"]:
+                svc = services.get(svc_name) or {}
+                svc_nets = svc.get("networks") or []
+                check(
+                    "S12",
+                    bool(svc_nets)
+                    and all((nets.get(n) or {}).get("internal") is True for n in svc_nets)
+                    and not svc.get("ports"),
+                    f"{e['id']}: plaintext service {svc_name} on a non-internal network or published",
+                )
+
+    # S13 (Control-plane ruling a): the inventory says whether the Factory can reach MLflow, and
+    # that equals what the Factory's MLflow client supports (the server takes HTTP Basic only).
+    client_basic = bool(re.search(r"[\"']Basic ", t["mlflow_client"]))
+    for e in entries:
+        if e["id"] == "mlflow" and e["provision"] == "deployed":
+            check(
+                "S13",
+                e.get("factory_reachable") is client_basic,
+                f"mlflow: factory_reachable must be {client_basic} (the client {'sends' if client_basic else 'does not send'} HTTP Basic)",
+            )
+
     # S11
     for e in entries:
         if e["provision"] == "provided":
@@ -681,6 +721,34 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "\n  litellm:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [control]\n\nnetworks:",
         ),
         "S10",
+    ),
+    (
+        "a network service that does not state TLS",
+        _sub(
+            "inventory",
+            "auth: {method: acl_password, principals: [argilla], tls: false}",
+            "auth: {method: acl_password, principals: [argilla]}",
+        ),
+        "S12",
+    ),
+    (
+        "a plaintext service on a network with a route out",
+        _sub("compose", "  review: {internal: true}", "  review: {}"),
+        "S12",
+    ),
+    (
+        "MLflow claimed reachable by the Factory",
+        _sub("inventory", "    factory_reachable: false\n", "    factory_reachable: true\n"),
+        "S13",
+    ),
+    (
+        "the Factory client gains HTTP Basic but the inventory still says unreachable",
+        _sub(
+            "mlflow_client",
+            'headers["Authorization"] = f"Bearer {self._token}"',
+            'headers["Authorization"] = f"Basic {self._token}"',
+        ),
+        "S13",
     ),
     (
         "a provided dependency nobody declares",

@@ -98,6 +98,10 @@
             }
           }
         },
+        "factory_reachable": {
+          "type": "boolean",
+          "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
+        },
         "backup": {"type": "string", "minLength": 3},
         "license": {"type": "string", "minLength": 2},
         "notes": {"type": "string"}
