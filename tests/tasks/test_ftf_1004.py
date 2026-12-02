@@ -483,6 +483,50 @@ def main() -> int:
         ):
             refused(label, lambda request=request: fx.verify(request), "adapter_config_invalid")
 
+        # weights header shapes
+        def weights_case(label: str, blob: bytes, code: str, reason: str | None = None) -> None:
+            shutil.rmtree(fx.root / "adapters/tone")
+            fx.write("adapters/tone", {**fx.adapter_files(8), "adapter_model.safetensors": blob})
+            fx.refresh()
+            if code == "ok":
+                fx.verify()
+            else:
+                refused(label, fx.verify, code, reason)
+
+        def framed(header: bytes, pad_to: int | None = None) -> bytes:
+            if pad_to is not None:
+                header += b" " * (pad_to - len(header))
+            return struct.pack("<Q", len(header)) + header + bytes(2 * 4 * 8 * 4)
+
+        lora = json.dumps(
+            {
+                "a.lora_A.weight": {"dtype": "F32", "shape": [8, 4], "data_offsets": [0, 128]},
+                "a.lora_B.weight": {"dtype": "F32", "shape": [4, 8], "data_offsets": [128, 256]},
+            }
+        ).encode()
+        cap = ll._HEADER_MAX_BYTES
+        weights_case("header exactly at the bound", framed(lora, cap), "ok")
+        weights_case("header one past the bound", framed(lora, cap + 1), "adapter_config_invalid",
+                     "adapter_weights_unreadable")  # fmt: skip
+        weights_case("fewer than eight bytes", b"abc", "adapter_config_invalid",
+                     "adapter_weights_unreadable")  # fmt: skip
+        weights_case("header is not an object", framed(b"[1]"), "adapter_config_invalid",
+                     "adapter_weights_unreadable")  # fmt: skip
+        weights_case("metadata-looking key that is not metadata", framed(json.dumps(
+            {"__METADATA__": {"x": "y"}}).encode()), "adapter_config_invalid",
+            "adapter_weights_unreadable")  # fmt: skip
+        weights_case("real metadata is skipped", framed(json.dumps(
+            {"__metadata__": {"format": "pt"}, **json.loads(lora)}).encode()), "ok")  # fmt: skip
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", {**fx.adapter_files(8)})
+        (fx.root / "adapters/tone/chat_template.jinja").write_bytes(b"\xff\xfe\x00bad")
+        fx.refresh()
+        refused("template file is not UTF-8", fx.verify, "adapter_config_invalid",
+                "chat_template_unreadable")  # fmt: skip
+        shutil.rmtree(fx.root / "adapters/tone")
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+
         # readiness: every refusal leaves the endpoint NOT ready
         plan = fx.plan()
         cases: list[tuple[str, dict[str, Any], str]] = [

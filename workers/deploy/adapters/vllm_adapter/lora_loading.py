@@ -87,10 +87,8 @@ _ADAPTER_FILES: Final = frozenset(
         "chat_template.json",
     }
 )
-_TOKENIZER_CONFIG_ADDITIONS: Final = (
-    "added_tokens_decoder",
-    "additional_special_tokens",
-    "extra_special_tokens",
+_TOKENIZER_CONFIG_ADDITIONS: Final = frozenset(
+    {"added_tokens_decoder", "additional_special_tokens", "extra_special_tokens"}
 )
 # LoRA settings that change the effective rank or touch more than the declared low-rank update.
 _REFUSED_CONFIG_FLAGS: Final = ("rank_pattern", "alpha_pattern", "trainable_token_indices")
@@ -252,8 +250,8 @@ def verify_lora_loading(
         if {entry.name for entry in directory.iterdir()} - _ADAPTER_FILES:
             raise _fail("adapter_tokenizer_additions_refused", "adapter_carries_unlisted_files")
         tokenizer_config = directory / "tokenizer_config.json"
-        if tokenizer_config.is_file() and any(
-            key in _read_json(tokenizer_config) for key in _TOKENIZER_CONFIG_ADDITIONS
+        if tokenizer_config.is_file() and not _TOKENIZER_CONFIG_ADDITIONS.isdisjoint(
+            _read_json(tokenizer_config)
         ):
             raise _fail("adapter_tokenizer_additions_refused", "adapter_adds_tokens")
         if _lora_tensor_ranks(directory / "adapter_model.safetensors") != {rank}:
