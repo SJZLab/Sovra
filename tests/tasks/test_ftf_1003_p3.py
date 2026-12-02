@@ -923,13 +923,25 @@ def front_review_findings() -> None:
         listener.close()
         answered.set()
 
+    engine_connects: list[int] = []
+    real_connect = socket.create_connection
+
+    def counted(address: Any, *args: Any, **kwargs: Any) -> Any:
+        if address[1] == late_port:
+            engine_connects.append(1)  # every attempt at the engine, immediate retries included
+        return real_connect(address, *args, **kwargs)
+
     try:
         threading.Thread(target=appear_late, daemon=True).start()
-        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        with mock.patch.object(serving_front.socket, "create_connection", counted):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
         answered.wait(5)
         check(
-            f"zero retries: a refused engine connect -> 502 engine_unreachable, a late listener never tried ({status} {payload!r} {late_accepts})",
-            status == 502 and code(payload) == "engine_unreachable" and late_accepts == [],
+            f"zero retries: a refused engine connect -> 502 engine_unreachable after exactly one attempt, a late listener never tried ({status} {payload!r} {engine_connects} {late_accepts})",
+            status == 502
+            and code(payload) == "engine_unreachable"
+            and engine_connects == [1]
+            and late_accepts == [],
         )
     finally:
         front.close()
