@@ -1,0 +1,1837 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501 -- the fault table keeps one fault per line
+"""
+FTF-1804 -- Data-flow diagrams.
+
+`docs/operations/data_flow_diagrams.md` is the versioned source / browser / control / data /
+history / model / telemetry data-flow map of the Factory. This test is its Definition of Done:
+the map is DERIVED from the code and CHECKED against it, never typed in and trusted.
+
+What is derived from the repository (never from the page):
+  * the boundary surfaces (`packages.security.privacy_boundary.BOUNDARY_SURFACES`, their FTF-0901
+    effect surface and whether the boundary refuses a raw body on them) and the endpoints the
+    committed manifest `infra/policies/private_data_plane.yaml` declares on each, with its
+    profile and digest -- the deployed profile the map is written for;
+  * the route groups: every `include_router(build_*_router(...))` in `apps/api/app/main.py`
+    and the module each builder comes from; on the clean run also the real app is built and
+    every mounted route's endpoint module must belong to a mapped group;
+  * the process entry points: every `__main__.py` and every module with a `__main__` guard under
+    `apps/api/app` and `workers`, with the sub-commands its argparse parser declares;
+  * the outbound call sites: every top-level definition in `apps/api/app`, `workers` and
+    `packages` that references an outbound transport (the FTF-H006 guard, the private-boundary
+    entry points, the LiteLLM gateway transport, `urllib.request.urlopen`,
+    `socket.create_connection`, `sqlalchemy.create_engine`), resolved through its imports so a
+    same-named local function is never counted; for each, the route it takes (computed from the
+    transports it uses), the boundary surface it names where the code spells one, and whether
+    any entry point reaches it through imports (`live`) or none does (`library-only`);
+  * the cluster clients (modules that name the `kubectl` binary) and the Temporal clients
+    (modules that import `temporalio`);
+  * the trust boundaries (the TB table of `docs/operations/security_architecture.md`).
+
+What the page must then say, exactly: the same surfaces, endpoints, groups, entry points,
+call sites, routes, surfaces and wiring; every flow named by a group, entry point or call site
+exists and is drawn exactly once as a labelled edge in a Mermaid diagram (and no diagram edge is
+undocumented); every flow names its trust boundary and what crosses it (content, a reference only,
+identity only, a secret only, a health check only, or content-free telemetry only); all seven
+categories have a flow.
+
+The strict-privacy statement is COMPUTED (`strict_privacy_blockers`), never asserted: the page's
+verdict and blocker list must equal the computed ones. A blocker is: a profile that is not
+`zero_egress` / `air_gapped`; a map written for another manifest; a declared endpoint the map does
+not document (or the reverse); an outbound call site the map does not document; a call site whose
+route does not go through the boundary (FTF-H006 guard only, or a raw socket); a configured route
+setting (gateway, identity provider, object store, database) whose URL is not a declared endpoint
+of its surface; a documented flow that carries content out of the deployment (TB5); or a manifest
+that does not load. So an undocumented content path, or an external judge / provider route in
+the configuration, turns the statement RED (negative acceptance), and on a configuration where
+every call site is bounded the same function returns no blocker (shown both ways below).
+
+Run directly: python3 tests/documentation/test_ftf_1804.py
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import sys
+import tempfile
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+for _p in (ROOT, ROOT / "apps/api"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from packages.security import privacy_boundary as pb  # noqa: E402
+from packages.security.zero_egress_qualification_report import _ABSOLUTE  # noqa: E402
+
+DOC = ROOT / "docs/operations/data_flow_diagrams.md"
+MANIFEST = ROOT / "infra/policies/private_data_plane.yaml"
+SECURITY_DOC = ROOT / "docs/operations/security_architecture.md"
+MAIN = "apps/api/app/main.py"
+# Every source directory the derivation reads. The CI gate step for this file is chosen from the
+# repository paths it names (scripts/ci_gate_step.py), so each one is named here and
+# check_inputs_named() fails when a production directory is missing from the list.
+SOURCE_DIRS = (
+    "apps/api/app",
+    "packages/component_contracts",
+    "packages/contracts",
+    "packages/integrations",
+    "packages/litellm_client",
+    "packages/model_catalog",
+    "packages/security",
+    "packages/shared",
+    "packages/storage",
+    "workers/data",
+    "workers/deploy",
+    "workers/evaluation",
+    "workers/training",
+)
+SOURCE_FILES = ("packages/__init__.py", "workers/__init__.py")
+SCAN_ROOTS = ("apps/api/app", "packages", "workers")
+
+# Each outbound transport and the module it must be imported from to count.
+TRANSPORT_SOURCES: Mapping[str, str] = {
+    "guarded_fetch": "packages.security.outbound_guard",
+    "guarded_stream_fetch": "packages.security.outbound_guard",
+    "boundary_fetch": "packages.security.privacy_boundary",
+    "open_boundary_stream": "packages.security.privacy_boundary",
+    "urlopen_in_boundary": "packages.security.privacy_boundary",
+    "guarded_fetch_in_boundary": "packages.security.privacy_boundary",
+    "guarded_stream_fetch_in_boundary": "packages.security.privacy_boundary",
+    "send_boundary_telemetry": "packages.security.privacy_boundary",
+    "gateway_fetch": "packages.litellm_client.gateway_transport",
+    "gateway_stream_fetch": "packages.litellm_client.gateway_transport",
+    "urlopen": "urllib.request",
+    "build_opener": "urllib.request",
+    "HTTPConnection": "http.client",
+    "HTTPSConnection": "http.client",
+    "create_connection": "socket",
+    "create_engine": "sqlalchemy",
+}
+BOUNDARY_TRANSPORTS = frozenset(
+    {
+        "boundary_fetch",
+        "open_boundary_stream",
+        "urlopen_in_boundary",
+        "guarded_fetch_in_boundary",
+        "guarded_stream_fetch_in_boundary",
+        "send_boundary_telemetry",
+    }
+)
+GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
+GUARD_TRANSPORTS = frozenset({"guarded_fetch", "guarded_stream_fetch"})
+RAW_TRANSPORTS = frozenset(
+    {"urlopen", "build_opener", "HTTPConnection", "HTTPSConnection", "create_connection"}
+)
+TRANSPORT_MODULES = frozenset(
+    {"packages.security.outbound_guard", "packages.security.privacy_boundary"}
+)
+UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
+ROUTES = frozenset({"boundary", "boundary_or_guard", "guard", "raw", "database", "transport"})
+CATEGORIES = ("source", "browser", "control", "data", "history", "model", "telemetry")
+CROSSES = frozenset(
+    {
+        "content",
+        "reference_only",
+        "identity_only",
+        "secret_only",
+        "health_only",
+        "telemetry_only",
+    }
+)
+WIRINGS = frozenset({"live", "library-only"})
+STRICT_PROFILES = frozenset({"zero_egress", "air_gapped"})
+OUTSIDE_DEPLOYMENT = "TB5"
+# Deployment settings that name where a surface's traffic goes. Each name must be read by the
+# code (check_route_settings), so the list cannot name a setting that does not exist.
+ROUTE_SETTINGS: Mapping[str, str] = {
+    "SOVRA_LITELLM_GATEWAY_URL": "gateway",
+    "SOVRA_OIDC_TOKEN_ENDPOINT": "identity",
+    "SOVRA_OIDC_JWKS_URI": "identity",
+    "SOVRA_UPLOAD_S3_ENDPOINT": "data",
+    "SOVRA_EVALUATION_S3_ENDPOINT": "data",
+    "SOVRA_DATABASE_URL": "data",
+}
+# The deployed profile's settings: the private boundary names the committed manifest, as the
+# CI jobs set it (FTF-H027-P4 ruling 4). The repository commits no other setting for the API.
+DEPLOYED_ENV: Mapping[str, str] = {pb.BOUNDARY_ENV_VAR: "infra/policies/private_data_plane.yaml"}
+TOP_KEYS = {
+    "version",
+    "written_against",
+    "profile",
+    "surfaces",
+    "flows",
+    "route_groups",
+    "entry_points",
+    "call_sites",
+    "cluster_clients",
+    "temporal_clients",
+    "strict_privacy",
+}
+
+Files = dict[str, str]
+
+
+# -- the repository, as data ---------------------------------------------------------------------
+
+
+def repository_files() -> Files:
+    files: Files = {}
+    for root in SCAN_ROOTS:
+        for p in sorted((ROOT / root).rglob("*.py")):
+            rel = p.relative_to(ROOT).as_posix()
+            if "/tests/" in f"/{rel}" or "/alembic/" in rel or "__pycache__" in rel:
+                continue
+            files[rel] = p.read_text(encoding="utf-8", errors="replace")
+    return files
+
+
+def module_name(rel: str) -> str:
+    dotted = rel[: -len(".py")].replace("/", ".")
+    if dotted.startswith("apps.api."):
+        dotted = dotted[len("apps.api.") :]
+    return dotted[: -len(".__init__")] if dotted.endswith(".__init__") else dotted
+
+
+def _module_index(files: Files) -> dict[str, str]:
+    return {module_name(rel): rel for rel in files}
+
+
+def _trees(files: Files) -> dict[str, ast.Module]:
+    out: dict[str, ast.Module] = {}
+    for rel, text in files.items():
+        try:
+            out[rel] = ast.parse(text)
+        except SyntaxError:
+            continue
+    return out
+
+
+def _qualified(node: ast.AST, names: Mapping[str, str], modules: Mapping[str, str]) -> str | None:
+    """The fully qualified dotted name an expression refers to, through this file's imports."""
+    attrs: list[str] = []
+    while isinstance(node, ast.Attribute):
+        attrs.insert(0, node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    if node.id in names:
+        base = names[node.id]
+    elif node.id in modules:
+        base = modules[node.id]
+    else:
+        return None
+    return ".".join([base, *attrs])
+
+
+def _import_maps(tree: ast.Module) -> tuple[dict[str, str], dict[str, str]]:
+    names: dict[str, str] = {}
+    modules: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for a in node.names:
+                names[a.asname or a.name] = f"{node.module}.{a.name}"
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    modules[a.asname] = a.name
+                else:
+                    root = a.name.split(".")[0]
+                    modules[root] = root
+    return names, modules
+
+
+@dataclass
+class CallSite:
+    transports: set[str] = field(default_factory=set)
+    surfaces: set[str] = field(default_factory=set)
+    # Raw sites only: why the site is NOT provably loopback to a process this caller started
+    # (Control-plane ruling, 2026-12-02); an empty list means it is proven, and then it does not
+    # block the strict claim.
+    loopback_gaps: list[str] = field(default_factory=list)
+
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_URL = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)")
+GAP_HOST = "the destination is not a loopback literal in this definition (it can be configured)"
+GAP_PROXY = "a proxy from the environment may be used"
+GAP_REDIRECT = "redirects are followed"
+
+
+def _is_loopback_literal(node: ast.AST | None, constants: Mapping[str, object]) -> bool:
+    value: object = None
+    if isinstance(node, ast.Constant):
+        value = node.value
+    elif isinstance(node, ast.Name):
+        value = constants.get(node.id)
+    return isinstance(value, str) and (value in LOOPBACK_HOSTS or bool(LOOPBACK_URL.match(value)))
+
+
+def _no_redirect_handlers(tree: ast.Module) -> set[str]:
+    """Module classes that subclass HTTPRedirectHandler and whose redirect_request only
+    returns None (so no redirect is followed)."""
+    out: set[str] = set()
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        if not any(
+            (isinstance(b, ast.Attribute) and b.attr == "HTTPRedirectHandler")
+            or (isinstance(b, ast.Name) and b.id == "HTTPRedirectHandler")
+            for b in cls.bases
+        ):
+            continue
+        for fn in cls.body:
+            if (
+                isinstance(fn, ast.FunctionDef)
+                and fn.name == "redirect_request"
+                and all(
+                    isinstance(st, ast.Return)
+                    and (
+                        st.value is None
+                        or (isinstance(st.value, ast.Constant) and st.value.value is None)
+                    )
+                    for st in fn.body
+                    if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))
+                )
+            ):
+                out.add(cls.name)
+    return out
+
+
+def loopback_gaps(
+    tree: ast.Module,
+    top: ast.AST,
+    transport_of: Callable[[ast.AST], str | None],
+    constants: Mapping[str, object],
+) -> list[str]:
+    """Shown statically, or not: every raw call in this definition reaches a loopback literal
+    host, uses no proxy and follows no redirect."""
+    gaps: set[str] = set()
+    no_redirect = _no_redirect_handlers(tree)
+    for call in (n for n in ast.walk(top) if isinstance(n, ast.Call)):
+        kind = transport_of(call.func)
+        if kind == "create_connection":
+            first = call.args[0] if call.args else None
+            host = first.elts[0] if isinstance(first, ast.Tuple) and first.elts else None
+            if not _is_loopback_literal(host, constants):
+                gaps.add(GAP_HOST)
+        elif kind in ("HTTPConnection", "HTTPSConnection"):
+            if not _is_loopback_literal(call.args[0] if call.args else None, constants):
+                gaps.add(GAP_HOST)
+        elif kind == "urlopen":
+            gaps |= {GAP_PROXY, GAP_REDIRECT}
+            if not _is_loopback_literal(call.args[0] if call.args else None, constants):
+                gaps.add(GAP_HOST)
+        elif kind == "build_opener":
+            handlers = list(call.args)
+            if not any(
+                isinstance(h, ast.Call)
+                and getattr(h.func, "attr", getattr(h.func, "id", "")) == "ProxyHandler"
+                and len(h.args) == 1
+                and isinstance(h.args[0], ast.Dict)
+                and not h.args[0].keys
+                for h in handlers
+            ):
+                gaps.add(GAP_PROXY)
+            if not any(
+                (isinstance(h, ast.Name) and h.id in no_redirect)
+                or (
+                    isinstance(h, ast.Call)
+                    and isinstance(h.func, ast.Name)
+                    and h.func.id in no_redirect
+                )
+                for h in handlers
+            ):
+                gaps.add(GAP_REDIRECT)
+            # An opener carries no destination: the URL comes from its callers.
+            gaps.add(GAP_HOST)
+    return sorted(gaps)
+
+
+def _surface_literal(call: ast.Call, constants: Mapping[str, object]) -> str | None:
+    value: ast.AST | None = None
+    for kw in call.keywords:
+        if kw.arg == "surface":
+            value = kw.value
+    if value is None and len(call.args) >= 2:
+        value = call.args[1]
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    if isinstance(value, ast.Name) and isinstance(constants.get(value.id), str):
+        return str(constants[value.id])
+    return None
+
+
+TRANSPORT_FULL: Mapping[str, str] = {
+    f"{src}.{name}": name for name, src in TRANSPORT_SOURCES.items()
+}
+
+
+def _resolver(files: Files) -> Callable[[str | None], str | None]:
+    """Maps a fully qualified name to the transport it is, following re-exports (a name another
+    repository module imported and so offers under its own path), or None."""
+    index = _module_index(files)
+    trees = _trees(files)
+    maps = {module_name(rel): _import_maps(tree)[0] for rel, tree in trees.items()}
+
+    def resolve(qualified: str | None, depth: int = 0) -> str | None:
+        while qualified is not None and depth < 8:
+            if qualified in TRANSPORT_FULL:
+                return TRANSPORT_FULL[qualified]
+            module, _, attr = qualified.rpartition(".")
+            if module not in index or attr not in maps.get(module, {}):
+                return None
+            qualified, depth = maps[module][attr], depth + 1
+        return None
+
+    return resolve
+
+
+def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
+    """Every top-level definition that references a transport, by any spelling the imports
+    allow: a plain, aliased, lazy or dotted import, or a name another module re-exports."""
+    resolve = _resolver(files)
+    sites: dict[tuple[str, str], CallSite] = {}
+    for rel, tree in _trees(files).items():
+        me = module_name(rel)
+        names, modules = _import_maps(tree)
+        own = {n.name for n in tree.body if isinstance(n, ast.FunctionDef | ast.ClassDef)}
+        constants: dict[str, object] = {}
+        for n in tree.body:
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and isinstance(n.value, ast.Constant)
+            ):
+                constants[n.targets[0].id] = n.value.value
+
+        def transport_of(
+            node: ast.AST,
+            names: Mapping[str, str] = names,
+            modules: Mapping[str, str] = modules,
+            own: set[str] = own,
+            me: str = me,
+        ) -> str | None:
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                return None
+            if not isinstance(node, ast.Name | ast.Attribute):
+                return None
+            qualified = _qualified(node, names, modules)
+            if qualified is None and isinstance(node, ast.Name) and node.id in own:
+                qualified = f"{me}.{node.id}"
+            return resolve(qualified)
+
+        for top in tree.body:
+            symbol = getattr(top, "name", None) or "<module>"
+            for node in ast.walk(top):
+                name = transport_of(node)
+                if name is None or (name == symbol and me == TRANSPORT_SOURCES[name]):
+                    continue
+                sites.setdefault((me, symbol), CallSite()).transports.add(name)
+            if (me, symbol) not in sites:
+                continue
+            for node in ast.walk(top):
+                if isinstance(node, ast.Call):
+                    callee = transport_of(node.func)
+                    if callee in BOUNDARY_TRANSPORTS:
+                        literal = _surface_literal(node, constants)
+                        if literal is not None:
+                            sites[(me, symbol)].surfaces.add(literal)
+                    if callee in GATEWAY_TRANSPORTS:
+                        sites[(me, symbol)].surfaces.add("gateway")
+            site = sites[(me, symbol)]
+            if derive_route(me, site.transports) == "raw":
+                site.loopback_gaps = loopback_gaps(tree, top, transport_of, constants)
+    return sites
+
+
+def loopback_statement(gaps: list[str]) -> str:
+    return "proven" if not gaps else "not proven: " + "; ".join(gaps)
+
+
+def derive_route(module: str, transports: set[str]) -> str:
+    if module in TRANSPORT_MODULES:
+        return "transport"
+    if transports <= {"create_engine"}:
+        return "database"
+    bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
+    if bounded:
+        unbounded = transports & (GUARD_TRANSPORTS | RAW_TRANSPORTS)
+        if unbounded or transports & GATEWAY_TRANSPORTS:
+            return "boundary_or_guard"
+        return "boundary"
+    if transports & GUARD_TRANSPORTS:
+        return "guard"
+    return "raw"
+
+
+def derive_route_groups(files: Files) -> dict[str, str]:
+    tree = ast.parse(files[MAIN])
+    names, _ = _import_maps(tree)
+    groups: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "include_router"
+            and node.args
+            and isinstance(node.args[0], ast.Call)
+            and isinstance(node.args[0].func, ast.Name)
+        ):
+            builder = node.args[0].func.id
+            groups[builder] = names.get(builder, "?").rsplit(".", 1)[0]
+    return groups
+
+
+def _is_entry(rel: str, text: str) -> bool:
+    if not (rel.startswith("apps/api/app/") or rel.startswith("workers/")):
+        return False
+    return rel.endswith("/__main__.py") or '__name__ == "__main__"' in text
+
+
+def derive_entry_points(files: Files) -> dict[str, list[str]]:
+    trees = _trees(files)
+    out: dict[str, list[str]] = {}
+    for rel, text in files.items():
+        if not _is_entry(rel, text) or rel not in trees:
+            continue
+        commands = {
+            str(n.args[0].value)
+            for n in ast.walk(trees[rel])
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "add_parser"
+            and n.args
+            and isinstance(n.args[0], ast.Constant)
+        }
+        out[module_name(rel)] = sorted(commands)
+    return out
+
+
+def derive_cluster_clients(files: Files) -> set[str]:
+    return {
+        module_name(rel)
+        for rel, tree in _trees(files).items()
+        if any(isinstance(n, ast.Constant) and n.value == "kubectl" for n in ast.walk(tree))
+    }
+
+
+def derive_temporal_clients(files: Files) -> set[str]:
+    found: set[str] = set()
+    for rel, tree in _trees(files).items():
+        for n in ast.walk(tree):
+            mods = (
+                [a.name for a in n.names]
+                if isinstance(n, ast.Import)
+                else [n.module or ""]
+                if isinstance(n, ast.ImportFrom)
+                else []
+            )
+            if any(m == "temporalio" or m.startswith("temporalio.") for m in mods):
+                found.add(module_name(rel))
+    return found
+
+
+def _imports(rel: str, tree: ast.Module, index: Mapping[str, str]) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        candidates: list[str] = []
+        if isinstance(node, ast.Import):
+            candidates = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            candidates = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+        elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "import_module":
+            if node.args and isinstance(node.args[0], ast.Constant):
+                candidates = [str(node.args[0].value)]
+        for dotted in candidates:
+            if dotted in index:
+                found.add(dotted)
+    return found
+
+
+def derive_reached(files: Files) -> set[str]:
+    """Every module an entry point (the API app factory or a `__main__` module) imports,
+    directly or through other modules."""
+    index = _module_index(files)
+    trees = _trees(files)
+    graph = {module_name(rel): _imports(rel, tree, index) for rel, tree in trees.items()}
+    starts = {"app.main"} | set(derive_entry_points(files))
+    seen: set[str] = set()
+    stack = list(starts)
+    while stack:
+        m = stack.pop()
+        if m in seen:
+            continue
+        seen.add(m)
+        stack.extend(graph.get(m, ()))
+    return seen
+
+
+def security_boundaries() -> set[str]:
+    text = SECURITY_DOC.read_text(encoding="utf-8")
+    return set(re.findall(r"^\| (TB\d+) \|", text, re.M))
+
+
+def mounted_endpoint_modules() -> set[str]:
+    """Build the real API app (no database is opened) and return the module of every mounted
+    route's endpoint."""
+    from fastapi.routing import APIRoute
+
+    env = {
+        "SOVRA_ENVIRONMENT": "staging",
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app@db.internal:5432/sovra",
+        "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example",
+        "SOVRA_PRIVACY_POLICY": "standard",
+        "SOVRA_TLS_VERIFY": "true",
+        "SOVRA_MAX_TRAINING_BUDGET_USD": "500.00",
+        "SOVRA_LITELLM_API_KEY_SECRET_REF": "vault://sovra/litellm-api-key",
+        "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/db-password",
+        "SOVRA_OIDC_ISSUER": "http://idp.internal.example",
+        "SOVRA_OIDC_CLIENT_ID": "sovra-factory",
+        "SOVRA_OIDC_CLIENT_SECRET_REF": "vault://sovra/oidc-client-secret",
+        "SOVRA_OIDC_REDIRECT_URI": "http://factory.internal.example/auth/callback",
+        "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.internal.example/authorize",
+        "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.internal.example/token",
+        "SOVRA_OIDC_JWKS_URI": "http://idp.internal.example/jwks",
+        "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "vault://sovra/session-signing-key",
+        "SOVRA_OIDC_ALLOWED_ORIGIN": "http://factory.internal.example",
+        # Generated per run: the app reads these two at start; nothing here is a credential.
+        "SOVRA_OIDC_CLIENT_SECRET_VALUE": uuid.uuid4().hex,
+        "SOVRA_SESSION_SIGNING_KEY_VALUE": uuid.uuid4().hex,
+    }
+    saved = {k: os.environ.get(k) for k in [*env, pb.BOUNDARY_ENV_VAR]}
+    os.environ.update(env)
+    os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+    try:
+        import app.main as main_module
+
+        app = main_module.create_app()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    found: set[str] = set()
+
+    def walk(routes: list[Any]) -> None:
+        for route in routes:
+            if isinstance(route, APIRoute):
+                found.add(route.endpoint.__module__)
+            elif getattr(route, "original_router", None) is not None:
+                # FastAPI 0.141 keeps an included router as a wrapper around the original.
+                walk(list(route.original_router.routes))
+            elif isinstance(getattr(route, "routes", None), list):
+                walk(route.routes)
+
+    walk(list(app.routes))
+    return found
+
+
+def mounted_mismatch(group_modules: set[str], mounted: set[str]) -> tuple[list[str], list[str]]:
+    """(modules with a mounted route but no mapped group, mapped groups with no mounted route)."""
+    return sorted(mounted - group_modules), sorted(group_modules - mounted)
+
+
+# -- the page ------------------------------------------------------------------------------------
+
+
+def map_block(text: str) -> dict[str, Any]:
+    match = re.search(r"```yaml data-flow-map\n(.*?)\n```", text, re.S)
+    if match is None:
+        raise ValueError("data-flow-map block missing")
+    data = yaml.safe_load(match.group(1))
+    if not isinstance(data, dict):
+        raise ValueError("data-flow-map block malformed")
+    return data
+
+
+EDGE = re.compile(r"^\s*([A-Za-z][\w]*)(?:\[[^\]]*\])?\s*-->\|\s*(F\d+)\s*\|\s*([A-Za-z][\w]*)")
+
+
+def mermaid_edges(text: str) -> list[tuple[str, str, str]]:
+    edges: list[tuple[str, str, str]] = []
+    for block in re.findall(r"```mermaid\n(.*?)\n```", text, re.S):
+        for line in block.splitlines():
+            m = EDGE.match(line)
+            if m:
+                edges.append((m.group(1), m.group(2), m.group(3)))
+            elif "-->" in line or "---" in line or "-.->" in line:
+                edges.append(("?", line.strip(), "?"))
+    return edges
+
+
+# -- the strict-privacy statement ----------------------------------------------------------------
+
+
+def load_manifest(manifest_text: str) -> pb.PrivateBoundary:
+    """The manifest through the product's own loader (repeated keys refused)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "boundary.yaml"
+        path.write_text(manifest_text, encoding="utf-8")
+        return pb.load_private_boundary(path)
+
+
+@dataclass(frozen=True)
+class Inventory:
+    call_sites: dict[tuple[str, str], CallSite]
+
+
+def strict_privacy_blockers(
+    doc: Mapping[str, Any],
+    manifest_text: str,
+    inventory: Inventory,
+    env: Mapping[str, str],
+) -> list[str]:
+    """Why the strict privacy claim cannot be made for this configuration, sorted; empty when
+    it can. Computed from the manifest, the code inventory and the deployment settings; the
+    page only supplies what it documents."""
+    blockers: set[str] = set()
+    try:
+        boundary = load_manifest(manifest_text)
+    except pb.PrivacyBoundaryError:
+        return ["manifest_invalid"]
+    if boundary.profile not in STRICT_PROFILES:
+        blockers.add(f"profile_not_strict:{boundary.profile}")
+    profile = doc.get("profile") or {}
+    if profile.get("digest") != pb.boundary_digest(boundary):
+        blockers.add("map_not_for_this_manifest")
+    surfaces = doc.get("surfaces") or {}
+    for surface in pb.BOUNDARY_SURFACES:
+        declared = {e.name for e in boundary.surfaces[surface]}
+        documented = set((surfaces.get(surface) or {}).get("endpoints") or [])
+        for name in sorted(declared - documented):
+            blockers.add(f"undocumented_route:{surface}/{name}")
+        for name in sorted(documented - declared):
+            blockers.add(f"stale_route:{surface}/{name}")
+    documented_sites = {
+        (str(c.get("module")), str(c.get("symbol"))) for c in doc.get("call_sites") or []
+    }
+    for key, site in inventory.call_sites.items():
+        if key not in documented_sites:
+            blockers.add(f"undocumented_call_site:{key[0]}::{key[1]}")
+        route = derive_route(key[0], site.transports)
+        if route in UNBOUNDED_ROUTES and not (route == "raw" and not site.loopback_gaps):
+            blockers.add(f"outside_boundary:{key[0]}::{key[1]}")
+    if not env.get(pb.BOUNDARY_ENV_VAR):
+        # Without it every boundary_or_guard site runs on the guard alone (risk R15).
+        blockers.add("boundary_not_enforced")
+    for setting, surface in ROUTE_SETTINGS.items():
+        url = env.get(setting)
+        if not url:
+            continue
+        if surface == "data" and url.split(":", 1)[0].startswith("postgresql"):
+            parts = re.match(r"[^:]+://(?:[^@/]*@)?([^:/]+)(?::(\d+))?", url)
+            host, port = (parts.group(1), int(parts.group(2) or 5432)) if parts else ("", 0)
+            inside = any(
+                e.scheme == "tcp" and (e.host, e.port) == (host, port)
+                for e in boundary.surfaces["data"]
+            )
+        else:
+            kind = pb.classify_destination(boundary, surface, url).destination.kind
+            inside = kind == "internal"
+        if not inside:
+            blockers.add(f"external_route:{setting}")
+    for flow_id, flow in (doc.get("flows") or {}).items():
+        if (
+            isinstance(flow, Mapping)
+            and flow.get("crosses") == "content"
+            and flow.get("trust_boundary") == OUTSIDE_DEPLOYMENT
+        ):
+            blockers.add(f"content_leaves_deployment:{flow_id}")
+    return sorted(blockers)
+
+
+# -- checks --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Derived:
+    files: Files
+    call_sites: dict[tuple[str, str], CallSite]
+    route_groups: dict[str, str]
+    entry_points: dict[str, list[str]]
+    reached: set[str]
+    cluster_clients: set[str]
+    temporal_clients: set[str]
+    public_sites: set[tuple[str, str]]
+
+
+PUBLIC_DEFAULT = re.compile(r"^(?:https://)?(?:[a-z0-9-]+\.)+(?:com|co|io|org|ai|net)/?$")
+PRIVATE_NAME = re.compile(r"\.(?:internal|local)(?:/|:|$)|example\.(?:com|org|net)")
+
+
+def derive_public_sites(
+    files: Files, sites: Mapping[tuple[str, str], CallSite]
+) -> set[tuple[str, str]]:
+    """The unbounded call sites whose module, or a module it imports, sets a module-level
+    `*DEFAULT*` destination to a public host: their traffic leaves the deployment (TB5)."""
+    index = _module_index(files)
+    trees = _trees(files)
+    graph = {module_name(rel): _imports(rel, tree, index) for rel, tree in trees.items()}
+    public: set[str] = set()
+    for rel, tree in trees.items():
+        for n in tree.body:
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and "DEFAULT" in n.targets[0].id
+                and isinstance(n.value, ast.Constant)
+                and isinstance(n.value.value, str)
+                and PUBLIC_DEFAULT.match(n.value.value)
+                and not PRIVATE_NAME.search(n.value.value)
+            ):
+                public.add(module_name(rel))
+    out: set[tuple[str, str]] = set()
+    for key, site in sites.items():
+        if derive_route(key[0], site.transports) not in UNBOUNDED_ROUTES:
+            continue
+        seen: set[str] = set()
+        stack = [key[0]]
+        while stack:
+            m = stack.pop()
+            if m in seen:
+                continue
+            seen.add(m)
+            stack.extend(graph.get(m, ()))
+        if seen & public:
+            out.add(key)
+    return out
+
+
+def derive(files: Files) -> Derived:
+    sites = derive_call_sites(files)
+    return Derived(
+        files=files,
+        call_sites=sites,
+        route_groups=derive_route_groups(files),
+        entry_points=derive_entry_points(files),
+        reached=derive_reached(files),
+        cluster_clients=derive_cluster_clients(files),
+        temporal_clients=derive_temporal_clients(files),
+        public_sites=derive_public_sites(files, sites),
+    )
+
+
+def check_document(
+    text: str, d: Derived, manifest_text: str, env: Mapping[str, str] | None = None
+) -> list[str]:
+    errors: list[str] = []
+
+    def check(tag: str, condition: object, detail: str = "") -> None:
+        if not condition:
+            errors.append(f"{tag}: {detail}")
+
+    try:
+        doc = map_block(text)
+    except (ValueError, yaml.YAMLError) as exc:
+        return [f"M01: {exc}"]
+    check("M01", set(doc) == TOP_KEYS, f"top-level keys {sorted(set(doc) ^ TOP_KEYS)}")
+    check("M01", doc.get("version") == 1, "version must be 1")
+    flows: dict[str, Any] = doc.get("flows") or {}
+    boundaries = security_boundaries()
+
+    # M02 -- the deployed profile.
+    boundary: pb.PrivateBoundary | None
+    try:
+        boundary = load_manifest(manifest_text)
+    except pb.PrivacyBoundaryError:
+        boundary = None
+    profile = doc.get("profile") or {}
+    check("M02", boundary is not None, "the committed manifest does not load")
+    if boundary is not None:
+        check(
+            "M02",
+            profile.get("manifest") == MANIFEST.relative_to(ROOT).as_posix()
+            and profile.get("boundary_id") == boundary.boundary_id
+            and profile.get("profile") == boundary.profile
+            and profile.get("digest") == pb.boundary_digest(boundary),
+            "profile block does not match the committed manifest",
+        )
+
+    # M03 -- surfaces.
+    surfaces: dict[str, Any] = doc.get("surfaces") or {}
+    check(
+        "M03",
+        list(surfaces) == list(pb.BOUNDARY_SURFACES),
+        f"surfaces must be exactly {pb.BOUNDARY_SURFACES} in order",
+    )
+    for name in pb.BOUNDARY_SURFACES:
+        s = surfaces.get(name) or {}
+        check("M03", s.get("category") in CATEGORIES, f"{name}: category")
+        check(
+            "M03",
+            s.get("effect_surface") == pb.SURFACE_TO_EFFECT_SURFACE[name],
+            f"{name}: effect_surface is {pb.SURFACE_TO_EFFECT_SURFACE[name]}",
+        )
+        raw_refused = not pb._ACCEPTS_RAW_BODY[name]
+        check(
+            "M03",
+            (s.get("crosses") == "telemetry_only") == raw_refused and s.get("crosses") in CROSSES,
+            f"{name}: crosses must be telemetry_only exactly where the boundary refuses a raw body",
+        )
+        check("M03", s.get("trust_boundary") in boundaries, f"{name}: trust_boundary")
+        if boundary is not None:
+            check(
+                "M03",
+                sorted(s.get("endpoints") or []) == sorted(e.name for e in boundary.surfaces[name]),
+                f"{name}: endpoints differ from the manifest",
+            )
+
+    # M04 -- flows.
+    for fid, f in flows.items():
+        ok = isinstance(f, Mapping)
+        check("M04", ok and re.fullmatch(r"F\d\d", str(fid)), f"{fid}: id")
+        if not ok:
+            continue
+        check(
+            "M04",
+            set(f) == {"category", "from", "to", "surface", "trust_boundary", "crosses", "summary"},
+            f"{fid}: keys",
+        )
+        check("M04", f.get("category") in CATEGORIES, f"{fid}: category")
+        check("M04", f.get("trust_boundary") in boundaries, f"{fid}: trust_boundary")
+        check("M04", f.get("crosses") in CROSSES, f"{fid}: crosses")
+        check(
+            "M04",
+            f.get("surface") is None or f.get("surface") in pb.BOUNDARY_SURFACES,
+            f"{fid}: surface",
+        )
+        surface = f.get("surface")
+        if surface in pb.BOUNDARY_SURFACES and isinstance(surfaces.get(surface), Mapping):
+            own = surfaces[surface]
+            check(
+                "M04",
+                (f.get("crosses"), f.get("trust_boundary"))
+                == (own.get("crosses"), own.get("trust_boundary")),
+                f"{fid}: crosses and trust_boundary must be its surface's",
+            )
+        else:
+            check(
+                "M04",
+                f.get("crosses") != "telemetry_only",
+                f"{fid}: only the telemetry surface carries telemetry_only",
+            )
+    for cat in CATEGORIES:
+        check(
+            "M04",
+            any(isinstance(f, Mapping) and f.get("category") == cat for f in flows.values()),
+            f"no flow in category {cat}",
+        )
+
+    # M05 -- every flow drawn exactly once; no undocumented edge.
+    edges = mermaid_edges(text)
+    expected = sorted(
+        (str(f.get("from")), str(fid), str(f.get("to")))
+        for fid, f in flows.items()
+        if isinstance(f, Mapping)
+    )
+    check(
+        "M05",
+        sorted(edges) == expected,
+        f"diagram edges differ: {sorted(set(edges) ^ set(expected))[:4]}",
+    )
+
+    def flow_ref(tag: str, owner: str, refs: object) -> None:
+        refs_list = refs if isinstance(refs, list) else [refs]
+        for r in refs_list:
+            check(tag, r in flows, f"{owner}: unknown flow {r}")
+
+    # M06 -- route groups.
+    groups = doc.get("route_groups") or []
+    documented_groups = {str(g.get("builder")): str(g.get("module")) for g in groups}
+    check(
+        "M06",
+        documented_groups == d.route_groups and len(groups) == len(d.route_groups),
+        f"route groups differ: {sorted(set(documented_groups.items()) ^ set(d.route_groups.items()))[:4]}",
+    )
+    for g in groups:
+        check("M06", g.get("category") in CATEGORIES, f"{g.get('builder')}: category")
+        check("M06", bool(g.get("flows")), f"{g.get('builder')}: no flow")
+        flow_ref("M06", str(g.get("builder")), g.get("flows") or [])
+
+    # M07 -- entry points.
+    entries = doc.get("entry_points") or []
+    documented_entries = {str(e.get("module")): list(e.get("commands") or []) for e in entries}
+    check(
+        "M07",
+        documented_entries == d.entry_points and len(entries) == len(d.entry_points),
+        f"entry points differ: {sorted(set(documented_entries) ^ set(d.entry_points))[:4]}"
+        + ("" if documented_entries == d.entry_points else " (or their commands)"),
+    )
+    for e in entries:
+        check(
+            "M07",
+            bool(e.get("flows")) != bool(e.get("local")),
+            f"{e.get('module')}: needs flows, or `local` saying why it has none (not both)",
+        )
+        flow_ref("M07", str(e.get("module")), e.get("flows") or [])
+
+    # M08 -- outbound call sites.
+    sites = doc.get("call_sites") or []
+    documented_sites = {(str(c.get("module")), str(c.get("symbol"))): c for c in sites}
+    missing = sorted(set(d.call_sites) - set(documented_sites))
+    extra = sorted(set(documented_sites) - set(d.call_sites))
+    check("M08", not missing, f"call sites in code missing from the map: {missing[:4]}")
+    check("M08", not extra, f"call sites in the map that do not exist: {extra[:4]}")
+    check("M08", len(sites) == len(documented_sites), "a call site is listed twice")
+    for key, c in documented_sites.items():
+        real = d.call_sites.get(key)
+        if real is None:
+            continue
+        label = f"{key[0]}::{key[1]}"
+        check(
+            "M08",
+            sorted(c.get("transports") or []) == sorted(real.transports),
+            f"{label}: transports",
+        )
+        route = derive_route(key[0], real.transports)
+        check("M08", c.get("route") == route, f"{label}: route is {route}")
+        wiring = "live" if key[0] in d.reached else "library-only"
+        check("M08", c.get("wiring") == wiring, f"{label}: wiring is {wiring}")
+        flow = c.get("flow")
+        if route == "transport":
+            check("M08", flow is None, f"{label}: a transport implementation has no flow")
+            continue
+        check("M08", bool(flow), f"{label}: no flow")
+        flow_ref("M08", label, flow)
+        own = [flows.get(str(x)) for x in (flow if isinstance(flow, list) else [flow])]
+        on = {str(x.get("surface")) for x in own if isinstance(x, Mapping)}
+        if real.surfaces:
+            check(
+                "M08",
+                c.get("surface") in real.surfaces and len(real.surfaces) == 1,
+                f"{label}: the code names surface {sorted(real.surfaces)}",
+            )
+        if route in ("boundary", "boundary_or_guard"):
+            check("M08", c.get("surface") in pb.BOUNDARY_SURFACES, f"{label}: surface")
+            check(
+                "M08",
+                on == {str(c.get("surface"))},
+                f"{label}: its flows are on surfaces {sorted(on)}",
+            )
+        else:
+            check("M08", c.get("surface") is None, f"{label}: an unbounded site names no surface")
+        if route == "raw":
+            want = loopback_statement(real.loopback_gaps)
+            check(
+                "M08",
+                c.get("loopback_proof") == want,
+                f"{label}: loopback_proof must be {want!r}",
+            )
+        else:
+            check(
+                "M08", "loopback_proof" not in c, f"{label}: only a raw site has a loopback proof"
+            )
+        if route in UNBOUNDED_ROUTES and (route != "raw" or real.loopback_gaps):
+            check(
+                "M08",
+                isinstance(c.get("follow_up"), str) and bool(c.get("follow_up")),
+                f"{label}: an unbounded site names its follow-up",
+            )
+
+    # M13 -- a site whose code defaults to a public host leaves the deployment (TB5), and a
+    # surface-less flow says TB5 only when such a site feeds it.
+    tb5_fed: set[str] = set()
+    for key in d.public_sites:
+        c = documented_sites.get(key)
+        if c is None:
+            continue
+        for fid in c.get("flow") if isinstance(c.get("flow"), list) else [c.get("flow")]:
+            f = flows.get(str(fid))
+            tb5_fed.add(str(fid))
+            check(
+                "M13",
+                isinstance(f, Mapping) and f.get("trust_boundary") == OUTSIDE_DEPLOYMENT,
+                f"{key[0]}::{key[1]} defaults to a public host; flow {fid} must be {OUTSIDE_DEPLOYMENT}",
+            )
+    for fid, f in flows.items():
+        if (
+            isinstance(f, Mapping)
+            and f.get("surface") is None
+            and f.get("trust_boundary") == OUTSIDE_DEPLOYMENT
+        ):
+            check(
+                "M13",
+                str(fid) in tb5_fed,
+                f"{fid}: {OUTSIDE_DEPLOYMENT} with no site that defaults to a public host",
+            )
+
+    # M09 -- cluster and Temporal clients.
+    clusters = {str(c.get("module")): c for c in doc.get("cluster_clients") or []}
+    check(
+        "M09",
+        set(clusters) == d.cluster_clients,
+        f"cluster clients differ: {sorted(set(clusters) ^ d.cluster_clients)}",
+    )
+    for mod, c in clusters.items():
+        if c.get("flow") is not None:
+            flow_ref("M09", mod, c.get("flow"))
+    temporal = set(doc.get("temporal_clients") or [])
+    check(
+        "M09",
+        temporal == d.temporal_clients,
+        f"temporal clients differ: {sorted(temporal ^ d.temporal_clients)}",
+    )
+
+    # M10 -- the route settings exist in the code.
+    joined = "\n".join(d.files.values())
+    for setting in ROUTE_SETTINGS:
+        check("M10", f'"{setting}"' in joined, f"{setting} is not read by the code")
+
+    # M11 -- the strict-privacy statement equals the computed one.
+    sp = doc.get("strict_privacy") or {}
+    computed = strict_privacy_blockers(
+        doc, manifest_text, Inventory(d.call_sites), env if env is not None else DEPLOYED_ENV
+    )
+    check(
+        "M11",
+        list(sp.get("blockers") or []) == computed,
+        f"blockers differ: {sorted(set(sp.get('blockers') or []) ^ set(computed))[:4]}",
+    )
+    verdict = "holds" if not computed else "blocked"
+    check("M11", sp.get("verdict") == verdict, f"verdict is {verdict}")
+    stated = re.findall(r"^Strict privacy claim: \*\*(HOLDS|BLOCKED)\*\*", text, re.M)
+    check(
+        "M11",
+        stated == [verdict.upper()],
+        f"the page must state 'Strict privacy claim: **{verdict.upper()}**' once",
+    )
+
+    # M12 -- no absolute claim.
+    check("M12", not _ABSOLUTE.search(text), "an absolute no-leak claim")
+    return errors
+
+
+def unnamed_inputs(named: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for root in SCAN_ROOTS:
+        for p in sorted((ROOT / root).rglob("*.py")):
+            rel = p.relative_to(ROOT).as_posix()
+            if "/tests/" in f"/{rel}" or "__pycache__" in rel or rel in SOURCE_FILES:
+                continue
+            if not any(rel.startswith(n + "/") for n in named):
+                out.append(rel)
+    return out
+
+
+# -- faults --------------------------------------------------------------------------------------
+
+
+def _mutate(text: str, old: str, new: str, count: int = 1) -> str:
+    if text.count(old) < 1:
+        raise AssertionError(f"fault anchor not found: {old!r}")
+    return text.replace(old, new, count)
+
+
+def _code(rel: str, edit: Callable[[str], str]) -> Callable[[Files], Files]:
+    def apply(files: Files) -> Files:
+        out = dict(files)
+        out[rel] = edit(out[rel])
+        return out
+
+    return apply
+
+
+def _add_file(rel: str, text: str) -> Callable[[Files], Files]:
+    def apply(files: Files) -> Files:
+        return {**files, rel: text}
+
+    return apply
+
+
+# (name, page mutation, code mutation, manifest mutation, env, expected tag)
+Fault = tuple[
+    str,
+    Callable[[str], str] | None,
+    Callable[[Files], Files] | None,
+    Callable[[str], str] | None,
+    Mapping[str, str] | None,
+    str,
+]
+
+NEW_SITE = (
+    "from packages.security.outbound_guard import guarded_fetch\n\n\n"
+    "def push(url, policy):\n    return guarded_fetch(url, policy, method='POST')\n"
+)
+
+FAULTS: list[Fault] = [
+    (
+        "a flow edge missing from the diagrams",
+        lambda t: _mutate(t, "-->|F08| gateway", "--> gateway"),
+        None,
+        None,
+        None,
+        "M05",
+    ),
+    (
+        "an undocumented diagram edge",
+        lambda t: _mutate(
+            t,
+            "  api -->|F11| hf[Hugging Face]",
+            "  api -->|F11| hf[Hugging Face]\n  api -->|F99| hf",
+        ),
+        None,
+        None,
+        None,
+        "M05",
+    ),
+    (
+        "a flow drawn between the wrong nodes",
+        lambda t: _mutate(t, "-->|F08| gateway", "-->|F08| judge"),
+        None,
+        None,
+        None,
+        "M05",
+    ),
+    (
+        "a flow with no trust boundary",
+        lambda t: _mutate(
+            t,
+            'trust_boundary: TB4, crosses: content, summary: "Model calls',
+            'trust_boundary: TB99, crosses: content, summary: "Model calls',
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a category with no flow",
+        lambda t: t.replace("category: history", "category: control"),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "an unknown crossing",
+        lambda t: _mutate(t, "crosses: telemetry_only, summary", "crosses: nothing, summary"),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "telemetry said to carry content",
+        lambda t: _mutate(
+            t,
+            "  telemetry: {category: telemetry, effect_surface: history, crosses: telemetry_only",
+            "  telemetry: {category: telemetry, effect_surface: history, crosses: content",
+        ),
+        None,
+        None,
+        None,
+        "M03",
+    ),
+    (
+        "a surface endpoint the manifest does not declare",
+        lambda t: _mutate(
+            t,
+            "  judge: {category: model, effect_surface: judge, crosses: content, trust_boundary: TB4, endpoints: []}",
+            "  judge: {category: model, effect_surface: judge, crosses: content, trust_boundary: TB4, endpoints: [judge-a]}",
+        ),
+        None,
+        None,
+        None,
+        "M03",
+    ),
+    (
+        "a wrong effect surface",
+        lambda t: _mutate(
+            t,
+            "  gateway: {category: model, effect_surface: model",
+            "  gateway: {category: model, effect_surface: judge",
+        ),
+        None,
+        None,
+        None,
+        "M03",
+    ),
+    (
+        "a stale manifest digest",
+        lambda t: re.sub(r"digest: [0-9a-f]{64}", "digest: " + "0" * 64, t),
+        None,
+        None,
+        None,
+        "M02",
+    ),
+    (
+        "a route group missing",
+        lambda t: re.sub(r"  - \{builder: build_review_export_router[^\n]*\n", "", t),
+        None,
+        None,
+        None,
+        "M06",
+    ),
+    (
+        "a router mounted in code and missing from the map",
+        None,
+        _code(
+            MAIN,
+            lambda s: _mutate(
+                s,
+                "    return app\n\n",
+                "    app.include_router(build_extra_router())\n    return app\n\n",
+            ),
+        ),
+        None,
+        None,
+        "M06",
+    ),
+    (
+        "an entry-point command missing",
+        lambda t: _mutate(t, "run-development-suite", "run-suite"),
+        None,
+        None,
+        None,
+        "M07",
+    ),
+    (
+        "an entry point with neither flows nor a reason",
+        lambda t: re.sub(
+            r"(module: app\.services\.zero_egress_qualification, commands: \[\]), local: \"[^\"]*\"",
+            r"\1",
+            t,
+        ),
+        None,
+        None,
+        None,
+        "M07",
+    ),
+    (
+        "a new worker entry point",
+        None,
+        _add_file("workers/data/__main__.py", "import argparse\n"),
+        None,
+        None,
+        "M07",
+    ),
+    (
+        "a call site missing from the map",
+        lambda t: re.sub(r"  - \{module: packages\.integrations\.mlflow\.client[^\n]*\n", "", t),
+        None,
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a new outbound call site in code",
+        None,
+        _add_file("workers/data/exporter.py", NEW_SITE),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "an aliased transport import",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            NEW_SITE.replace("import guarded_fetch", "import guarded_fetch as gf").replace(
+                "return guarded_fetch(", "return gf("
+            ),
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a lazy aliased gateway import",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            "def push(url, policy):\n    from packages.litellm_client.gateway_transport import gateway_fetch as gw\n\n    return gw(url, policy)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a transport re-exported by another module",
+        None,
+        _add_file(
+            "workers/data/exporter.py",
+            "from app.datasets.source_s3 import guarded_fetch\n\n\ndef push(url, policy):\n    return guarded_fetch(url, policy)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a content flow relabelled telemetry",
+        lambda t: _mutate(
+            t,
+            "to: argilla, surface: null, trust_boundary: TB8, crosses: content",
+            "to: argilla, surface: null, trust_boundary: TB8, crosses: telemetry_only",
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a surface flow with another crossing",
+        lambda t: _mutate(
+            t,
+            'surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads',
+            'surface: data, trust_boundary: TB3, crosses: reference_only, summary: "Dataset uploads',
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a surface flow on another trust boundary",
+        lambda t: _mutate(
+            t, "surface: gateway, trust_boundary: TB4", "surface: gateway, trust_boundary: TB2"
+        ),
+        None,
+        None,
+        None,
+        "M04",
+    ),
+    (
+        "a public-host flow kept inside the deployment",
+        lambda t: _mutate(
+            t,
+            "to: hf, surface: null, trust_boundary: TB5",
+            "to: hf, surface: null, trust_boundary: TB4",
+        ),
+        None,
+        None,
+        None,
+        "M13",
+    ),
+    (
+        "an internal flow claimed to leave the deployment",
+        lambda t: _mutate(
+            t,
+            "to: argilla, surface: null, trust_boundary: TB8",
+            "to: argilla, surface: null, trust_boundary: TB5",
+        ),
+        None,
+        None,
+        None,
+        "M13",
+    ),
+    ("the boundary not enforced in the deployment settings", None, None, None, {}, "M11"),
+    (
+        "a call site whose route is overstated",
+        lambda t: _mutate(
+            t,
+            "symbol: MlflowClient, transports: [guarded_fetch], route: guard",
+            "symbol: MlflowClient, transports: [guarded_fetch], route: boundary",
+        ),
+        None,
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a library-only site called live",
+        lambda t: _mutate(
+            t,
+            "symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only",
+            "symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: live",
+        ),
+        None,
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "the judge routed off the boundary in code",
+        None,
+        _code(
+            "workers/evaluation/llm_judge_grader.py",
+            lambda s: _mutate(
+                s,
+                'guarded_fetch_in_boundary(url, policy, surface="judge", **kwargs)',
+                "guarded_fetch(url, policy, **kwargs)",
+            ),
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a boundary site on the wrong surface",
+        lambda t: _mutate(
+            t, "route: boundary, surface: registry", "route: boundary, surface: data"
+        ),
+        None,
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "an unbounded site with no follow-up",
+        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B (MLflow)", "follow_up: ''"),
+        None,
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a Temporal client added in code",
+        None,
+        _add_file("workers/data/history.py", "import temporalio.client\n"),
+        None,
+        None,
+        "M09",
+    ),
+    (
+        "a cluster client added in code",
+        None,
+        _add_file("workers/data/cluster.py", "BIN = 'kubectl'\n"),
+        None,
+        None,
+        "M09",
+    ),
+    (
+        "the verdict asserted instead of computed",
+        lambda t: _mutate(t, "verdict: blocked", "verdict: holds"),
+        None,
+        None,
+        None,
+        "M11",
+    ),
+    (
+        "a blocker dropped from the statement",
+        lambda t: re.sub(
+            r"    - outside_boundary:packages\.integrations\.mlflow\.client::MlflowClient\n", "", t
+        ),
+        None,
+        None,
+        None,
+        "M11",
+    ),
+    (
+        "the prose verdict differs",
+        lambda t: _mutate(
+            t, "Strict privacy claim: **BLOCKED**", "Strict privacy claim: **HOLDS**"
+        ),
+        None,
+        None,
+        None,
+        "M11",
+    ),
+    (
+        "an external gateway in the deployment settings",
+        None,
+        None,
+        None,
+        {"SOVRA_LITELLM_GATEWAY_URL": "https://api.openai.com:443/v1"},
+        "M11",
+    ),
+    (
+        "an undeclared judge endpoint in the manifest",
+        None,
+        None,
+        lambda m: _mutate(
+            m,
+            "  judge: []",
+            "  judge:\n    - {name: judge-a, scheme: https, host: 10.0.0.9, port: 443, network: 10.0.0.9/32}",
+        ),
+        None,
+        "M03",
+    ),
+    (
+        "a public judge endpoint in the manifest",
+        None,
+        None,
+        lambda m: _mutate(
+            m,
+            "  judge: []",
+            "  judge:\n    - {name: judge-a, scheme: https, host: 8.8.8.8, port: 443, network: 8.8.8.8/32}",
+        ),
+        None,
+        "M02",
+    ),
+    (
+        "an absolute no-leak claim",
+        lambda t: _mutate(t, "## 1.", "Nothing can leak. Guaranteed.\n\n## 1."),
+        None,
+        None,
+        None,
+        "M12",
+    ),
+]
+
+
+def bounded_only(sites: dict[tuple[str, str], CallSite]) -> Inventory:
+    return Inventory(
+        {k: v for k, v in sites.items() if derive_route(k[0], v.transports) not in UNBOUNDED_ROUTES}
+    )
+
+
+def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derived) -> list[str]:
+    """On a configuration where every call site goes through the boundary the rule finds no
+    blocker; an external judge or provider route, an undocumented route or content path, or a
+    relaxed profile each makes it RED."""
+    out: list[str] = []
+    clean_doc = dict(doc)
+    clean_doc["call_sites"] = [
+        c for c in doc["call_sites"] if c.get("route") not in UNBOUNDED_ROUTES
+    ]
+    clean_doc["flows"] = {
+        k: v for k, v in doc["flows"].items() if v.get("trust_boundary") != OUTSIDE_DEPLOYMENT
+    }
+    inv = bounded_only(d.call_sites)
+    base = strict_privacy_blockers(clean_doc, manifest, inv, DEPLOYED_ENV)
+    print(f"{'ok  ' if not base else 'FAIL'} all-bounded configuration: claim holds ({base[:2]})")
+    if base:
+        out.append("all-bounded configuration still blocked")
+    judge_flow = dict(clean_doc["flows"])
+    judge_flow["F09"] = {**judge_flow["F09"], "trust_boundary": OUTSIDE_DEPLOYMENT}
+    cases: list[tuple[str, Mapping[str, Any], str, Inventory, Mapping[str, str], str]] = [
+        (
+            "external judge route documented as leaving the deployment",
+            {**clean_doc, "flows": judge_flow},
+            manifest,
+            inv,
+            {},
+            "content_leaves_deployment:F09",
+        ),
+        (
+            "external provider gateway in the settings",
+            clean_doc,
+            manifest,
+            inv,
+            {"SOVRA_LITELLM_GATEWAY_URL": "https://api.anthropic.com:443"},
+            "external_route:SOVRA_LITELLM_GATEWAY_URL",
+        ),
+        (
+            "external identity provider in the settings",
+            clean_doc,
+            manifest,
+            inv,
+            {"SOVRA_OIDC_TOKEN_ENDPOINT": "https://login.example.com:443/token"},
+            "external_route:SOVRA_OIDC_TOKEN_ENDPOINT",
+        ),
+        (
+            "database outside the boundary",
+            clean_doc,
+            manifest,
+            inv,
+            {"SOVRA_DATABASE_URL": "postgresql+psycopg://u@db.example.com:5432/x"},
+            "external_route:SOVRA_DATABASE_URL",
+        ),
+        (
+            "undeclared judge endpoint",
+            clean_doc,
+            manifest.replace(
+                "  judge: []",
+                "  judge:\n    - {name: judge-a, scheme: https, host: 10.0.0.9, port: 443, network: 10.0.0.9/32}",
+            ),
+            inv,
+            {},
+            "undocumented_route:judge/judge-a",
+        ),
+        (
+            "public judge endpoint",
+            clean_doc,
+            manifest.replace(
+                "  judge: []",
+                "  judge:\n    - {name: judge-a, scheme: https, host: 8.8.8.8, port: 443, network: 8.8.8.8/32}",
+            ),
+            inv,
+            {},
+            "manifest_invalid",
+        ),
+        (
+            "relaxed profile",
+            clean_doc,
+            manifest.replace("profile: zero_egress", "profile: standard"),
+            inv,
+            {},
+            "profile_not_strict:standard",
+        ),
+        (
+            "undocumented content path",
+            clean_doc,
+            manifest,
+            Inventory(
+                {**inv.call_sites, ("workers.data.exporter", "push"): CallSite({"guarded_fetch"})}
+            ),
+            {},
+            "undocumented_call_site:workers.data.exporter::push",
+        ),
+        (
+            "judge call site off the boundary",
+            clean_doc,
+            manifest,
+            Inventory(
+                {
+                    **inv.call_sites,
+                    ("workers.evaluation.llm_judge_grader", "_judge_fetch"): CallSite(
+                        {"guarded_fetch"}
+                    ),
+                }
+            ),
+            {},
+            "outside_boundary:workers.evaluation.llm_judge_grader::_judge_fetch",
+        ),
+    ]
+    for name, doc_i, man_i, inv_i, env_i, expected in cases:
+        got = strict_privacy_blockers(doc_i, man_i, inv_i, {**DEPLOYED_ENV, **env_i})
+        hit = expected in got
+        print(f"{'ok  ' if hit else 'FAIL'} strict claim RED on {name} ({expected})")
+        if not hit:
+            out.append(f"{name}: got {got[:3]}")
+    inside = {
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://u@127.0.0.1:5432/x",
+        "SOVRA_UPLOAD_S3_ENDPOINT": "http://127.0.0.1:8333",
+    }
+    for name, source, holds in (
+        (
+            "a socket to a loopback literal",
+            "import socket\nLOOP = '127.0.0.1'\n\n\ndef probe(port):\n    with socket.create_connection((LOOP, port), timeout=1):\n        return True\n",
+            True,
+        ),
+        (
+            "an opener with no proxy and no redirect, but a configured destination",
+            "import urllib.request\n\n\nclass _NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *args):\n        return None\n\n\ndef opener():\n    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)\n",
+            False,
+        ),
+        (
+            "a socket to a configured host",
+            "import socket\n\n\ndef probe(host, port):\n    with socket.create_connection((host, port), timeout=1):\n        return True\n",
+            False,
+        ),
+        (
+            "urlopen of a loopback literal (environment proxy, redirects)",
+            "import urllib.request\n\n\ndef probe():\n    return urllib.request.urlopen('http://127.0.0.1:8080/health')\n",
+            False,
+        ),
+    ):
+        probe_sites = derive_call_sites({"workers/data/probe_local.py": source})
+        merged = Inventory({**inv.call_sites, **probe_sites})
+        documented = dict(clean_doc)
+        documented["call_sites"] = [
+            *clean_doc["call_sites"],
+            *({"module": k[0], "symbol": k[1]} for k in probe_sites),
+        ]
+        got = strict_privacy_blockers(documented, manifest, merged, DEPLOYED_ENV)
+        ok = (
+            (not got)
+            if holds
+            else any(g.startswith("outside_boundary:workers.data.probe_local::") for g in got)
+        )
+        print(
+            f"{'ok  ' if ok else 'FAIL'} loopback class: {name} -> {'holds' if holds else 'blocked'} ({got[:1]})"
+        )
+        if not ok:
+            out.append(f"loopback class: {name}: got {got[:2]}")
+    unenforced = strict_privacy_blockers(clean_doc, manifest, inv, {})
+    hit = unenforced == ["boundary_not_enforced"]
+    print(
+        f"{'ok  ' if hit else 'FAIL'} strict claim RED when the boundary is not enforced ({unenforced[:2]})"
+    )
+    if not hit:
+        out.append(f"boundary not enforced: got {unenforced[:3]}")
+    got = strict_privacy_blockers(clean_doc, manifest, inv, {**DEPLOYED_ENV, **inside})
+    print(
+        f"{'ok  ' if not got else 'FAIL'} declared database and object store keep the claim ({got[:2]})"
+    )
+    if got:
+        out.append("declared endpoints blocked the claim")
+    return out
+
+
+def main() -> int:
+    text = DOC.read_text(encoding="utf-8")
+    manifest = MANIFEST.read_text(encoding="utf-8")
+    files = repository_files()
+    d = derive(files)
+
+    unnamed = unnamed_inputs(SOURCE_DIRS)
+    print(f"{'ok  ' if not unnamed else 'FAIL'} every source directory is named ({unnamed[:3]})")
+    if unnamed:
+        return 1
+    dropped = unnamed_inputs(tuple(x for x in SOURCE_DIRS if x != "workers/evaluation"))
+    hit = any(r.startswith("workers/evaluation/") for r in dropped)
+    print(
+        f"{'ok  ' if hit else 'FAIL'} fault 'source directory not named' -> {'RED' if hit else 'not detected'}"
+    )
+    if not hit:
+        return 1
+
+    errors = check_document(text, d, manifest)
+    if errors:
+        print("FAIL the page does not match the code:")
+        for e in errors:
+            print(f"  {e}")
+        return 1
+    doc = map_block(text)
+    print(
+        f"ok   map true to code: {len(doc['surfaces'])} surfaces, {len(doc['flows'])} flows, "
+        f"{len(doc['route_groups'])} route groups, {len(doc['entry_points'])} entry points, "
+        f"{len(doc['call_sites'])} call sites; strict privacy {doc['strict_privacy']['verdict']} "
+        f"({len(doc['strict_privacy']['blockers'])} blockers)"
+    )
+
+    mounted = mounted_endpoint_modules()
+    group_modules = {str(g["module"]) for g in doc["route_groups"]}
+    stray, empty = mounted_mismatch(group_modules, mounted)
+    # Shown able to fail: a route mounted from a module no group maps (app.add_api_route,
+    # app.mount or a router included through a variable all land here), and a mapped group
+    # with no mounted route.
+    caught = mounted_mismatch(group_modules, mounted | {"app.extra.unmapped_routes"})[0] == [
+        "app.extra.unmapped_routes"
+    ] and mounted_mismatch(group_modules | {"app.extra.unmounted_routes"}, mounted)[1] == [
+        "app.extra.unmounted_routes"
+    ]
+    print(
+        f"{'ok  ' if caught else 'FAIL'} fault 'a route mounted outside a mapped group' -> {'RED' if caught else 'not detected'}"
+    )
+    if not caught:
+        return 1
+    print(
+        f"{'ok  ' if not stray and not empty else 'FAIL'} real app: {len(mounted)} endpoint modules, each in a mapped group (stray {stray[:2]}, empty {empty[:2]})"
+    )
+    if stray or empty:
+        return 1
+
+    missed = len(strict_rule_shown_both_ways(doc, manifest, d))
+    for name, page, code, man, env, expected in FAULTS:
+        try:
+            t = page(text) if page else text
+            dd = derive(code(files)) if code else d
+            m = man(manifest) if man else manifest
+        except AssertionError as exc:
+            print(f"FAIL fault '{name}': {exc}")
+            missed += 1
+            continue
+        got = check_document(t, dd, m, env)
+        hit = any(g.startswith(f"{expected}:") for g in got)
+        print(
+            f"ok   fault '{name}' -> RED ({expected})"
+            if hit
+            else f"FAIL fault '{name}' not detected; got {got[:3]}"
+        )
+        missed += 0 if hit else 1
+    if check_document(text, d, manifest):
+        print("FAIL the clean page no longer passes after the fault runs")
+        return 1
+    if missed:
+        print(f"FTF-1804 data-flow diagrams: {missed} fault(s) not detected")
+        return 1
+    print(f"FTF-1804 data-flow diagrams tests: all checks passed ({len(FAULTS)} faults RED)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
