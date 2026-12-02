@@ -112,8 +112,11 @@ def main() -> None:
             if self.path != "/v1/chat/completions" or not self._authorized():
                 self._send(401, {"error": "unauthorized"})
                 return
-            self._send(200, {"choices": [{"index": 0, "message": {"role": "assistant",
-                                                                  "content": "ok"}}]})  # fmt: skip
+            self._send(200, {"id": "chatcmpl-stand-in", "model": body.get("model"),
+                             "choices": [{"index": 0, "finish_reason": "length",
+                                          "message": {"role": "assistant", "content": "ok"}}],
+                             "usage": {"prompt_tokens": 9, "completion_tokens": 1,
+                                       "total_tokens": 10}})  # fmt: skip
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
