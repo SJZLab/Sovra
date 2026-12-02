@@ -58,6 +58,7 @@ from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.projects.project_crud import (
     ActorInfo,
     ProjectConcurrencyError,
+    ProjectNameConflictError,
     ProjectNotFoundError,
     ProjectStateError,
     WorkspaceNotFoundError,
@@ -227,6 +228,8 @@ def build_project_router(
                 body = _serialize(project)
         except (WorkspaceNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="workspace_not_found") from exc
+        except ProjectNameConflictError as exc:
+            raise HTTPException(status_code=409, detail="project_name_conflict") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)
@@ -287,6 +290,8 @@ def build_project_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
         except ProjectConcurrencyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProjectNameConflictError as exc:
+            raise HTTPException(status_code=409, detail="project_name_conflict") from exc
         except ProjectStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:

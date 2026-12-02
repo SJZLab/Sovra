@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.audit_event_writer import write_audit_event
@@ -57,6 +58,7 @@ from app.services.project_security_profile import enforce_security_profile_selec
 __all__ = [
     "ActorInfo",
     "ProjectConcurrencyError",
+    "ProjectNameConflictError",
     "ProjectNotFoundError",
     "ProjectStateError",
     "WorkspaceNotFoundError",
@@ -91,6 +93,34 @@ class WorkspaceNotFoundError(LookupError):
     """No workspace with this ID exists in the caller's own organization --
     the same identical-to-missing discipline, applied to the parent
     reference a new project names at creation time."""
+
+
+class ProjectNameConflictError(Exception):
+    """The workspace already has a project with this name (`uq_projects_workspace_id_name`).
+    Deliberately not a `ValueError`: the route answers it as a typed 409, never a 400 or 500."""
+
+
+_UNIQUE_NAME_CONSTRAINT = "uq_projects_workspace_id_name"
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+def _flush_or_name_conflict(session: Session) -> None:
+    """Flush pending project writes in a savepoint; the workspace-unique name constraint becomes
+    `ProjectNameConflictError` (a typed 409), any other integrity error propagates unchanged."""
+    try:
+        with session.begin_nested():
+            session.flush()
+    except IntegrityError as exc:
+        if _constraint_name(exc) == _UNIQUE_NAME_CONSTRAINT:
+            raise ProjectNameConflictError(
+                "a project with this name already exists in this workspace"
+            ) from None
+        raise
 
 
 class ProjectStateError(ValueError):
@@ -215,7 +245,7 @@ def create_project(
         created_by=actor.actor_id,
     )
     session.add(project)
-    session.flush()
+    _flush_or_name_conflict(session)
     write_audit_event(
         session,
         organization_id=context.organization_id,
@@ -345,6 +375,7 @@ def update_project(
         security_profile=security_profile,
         expected_row_version=expected_row_version,
     )
+    _flush_or_name_conflict(session)
     write_audit_event(
         session,
         organization_id=context.organization_id,
