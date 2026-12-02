@@ -62,7 +62,8 @@ def main() -> int:
         addresses = resolve_and_validate(parts.hostname, port, gr.DEFAULT_ROUTE_POLICY)
     except Exception as exc:  # noqa: BLE001 -- a real failure, reported, never a pass
         print(
-            f"FAIL [FTF-0614-P3 REAL-GATEWAY] the gateway did not resolve under H006: {type(exc).__name__}",
+            "FAIL [FTF-0614-P3 REAL-GATEWAY] the gateway did not resolve under H006: "
+            + type(exc).__name__,
             file=sys.stderr,
         )
         return 1

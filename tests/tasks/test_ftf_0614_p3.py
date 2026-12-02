@@ -47,7 +47,6 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
-from tests.support.model_route_adapter import build_model_turn_adapter  # noqa: E402
 from workers.evaluation import gateway_route as gr  # noqa: E402
 from workers.evaluation import job_runner as jr  # noqa: E402
 from workers.evaluation.adapters.inspect_adapter import runtime_bridge as rb  # noqa: E402
@@ -739,7 +738,7 @@ def part_r() -> None:
                 context,
                 connection_id=CONN,
                 alias="eval-route",
-                credential_resolver=lambda ref: order.append("key") or None,
+                credential_resolver=lambda ref: (order.append("key"), None)[1],
                 resolver=tracking,
             )
         except gr.GatewayRouteBlocked:
@@ -1174,6 +1173,17 @@ def part_e() -> None:
             and [t for _, t in turns] == ["model_route_not_admitted"] * 3
             and len(log.read_text().splitlines()) == 3,
         )
+
+
+def build_model_turn_adapter() -> Any:
+    """The test-only model-calling adapter (tests/support), loaded by path: never importable
+    as a package from production code (ruling c)."""
+    spec = importlib.util.spec_from_file_location(
+        "p3_model_route_adapter", ROOT / "tests" / "support" / "model_route_adapter.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_model_turn_adapter()
 
 
 def _p2() -> Any:
