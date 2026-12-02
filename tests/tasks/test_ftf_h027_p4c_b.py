@@ -1379,7 +1379,9 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ),
     # FTF-1003-P3: the serving controller's bounded front relays a client's request to the
     # engine it supervises on loopback (ENGINE_HOST = "127.0.0.1", a literal; FTF-1804 map:
-    # flow F29, loopback proven) -- not an egress, no boundary surface applies.
+    # flow F29, loopback proven) -- not an egress, no boundary surface applies. Keyed by function
+    # name: a non-loopback connection later added inside `_relay` is caught by FTF-1804's
+    # loopback-proof checks (M08/M11), not by this sweep.
     ("workers/deploy/adapters/vllm_adapter/serving_front.py", "_relay"): (
         "excluded: loopback relay to the controller's own engine (FTF-1003-P3)"
     ),

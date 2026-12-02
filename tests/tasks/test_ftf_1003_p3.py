@@ -765,6 +765,51 @@ class ScriptedUpstream:
         self.listener.close()
 
 
+def answer_tracking() -> None:
+    """P3 review round 5: `_Answer` knows a Content-Length answer complete exactly at its last
+    byte -- not one byte early (a last byte arriving alone), never from body bytes that look like a
+    head, and never for a head longer than the bound it looks in (relayed to the close instead)."""
+    body = b'{"ok": true}'
+    head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    answer = serving_front._Answer()
+    early = answer.complete_after(head + body[:-1])
+    check(
+        f"one byte short of the declared length: not complete ({early})",
+        early is False and answer.complete_after(body[-1:]) is True,
+    )
+    # a body that contains a blank line (and a header-like line) does not reset the length
+    body2 = b"ab\r\n\r\nContent-Length: 0\r\n\r\nxyz-tail"
+    head2 = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body2)}\r\n\r\n".encode()
+    answer = serving_front._Answer()
+    parts = [head2, body2[:8], body2[8:-1], body2[-1:]]
+    seen = [answer.complete_after(part) for part in parts]
+    check(
+        f"body bytes that look like a head never re-read as one ({seen})",
+        seen == [False, False, False, True],
+    )
+    # a head longer than the bound is never parsed: relayed to the engine's close
+    answer = serving_front._Answer()
+    padding = b"X-Pad: " + b"p" * serving_front._CHUNK + b"\r\n"
+    seen = [
+        answer.complete_after(b"HTTP/1.1 200 OK\r\n" + padding),
+        answer.complete_after(b"Content-Length: 1\r\n\r\nz"),
+    ]
+    check(f"a head beyond the bound is never taken as complete ({seen})", seen == [False, False])
+
+    # end to end: the last body byte arrives alone 0.2 s later; the client gets every byte
+    held = ScriptedUpstream([(0.0, head + body[:-1]), (0.2, body[-1:])], hold_s=4.0)
+    front, events, port = standalone(held.port, max_response_s=6.0)
+    try:
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"a last byte arriving alone is relayed: the exact answer ({status} {len(payload)} bytes)",
+            status == 200 and payload == body,
+        )
+    finally:
+        front.close()
+        held.close()
+
+
 def answer_completion() -> None:
     """A Content-Length answer ends the relay at its last byte, even while the engine keeps the
     connection open; a chunked answer is relayed to its end even when it also (wrongly) declares a
@@ -1282,6 +1327,7 @@ def main() -> None:
     front_fails_closed()
     front_review_findings()
     answer_completion()
+    answer_tracking()
     escaped_fault()
     watchdogs_released()
     request_line_bound()

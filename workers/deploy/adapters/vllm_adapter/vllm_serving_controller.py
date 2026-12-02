@@ -89,7 +89,13 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     compile_serving_inputs,
     validate_with_pinned_vllm,
 )
-from workers.deploy.adapters.vllm_adapter.serving_front import FrontLimits, ServingFront
+
+# ENGINE_HOST: the one loopback literal the engine is launched on and the front connects to
+from workers.deploy.adapters.vllm_adapter.serving_front import (
+    ENGINE_HOST,
+    FrontLimits,
+    ServingFront,
+)
 from workers.training.local_nvidia_provider import (
     ComputeLease,
     ComputeRequest,
@@ -122,7 +128,6 @@ LAUNCH_VARIABLES: Final = frozenset(
 )
 FIXED_PATH: Final = "/usr/bin:/bin"
 _KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-ENGINE_HOST: Final = "127.0.0.1"
 _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
