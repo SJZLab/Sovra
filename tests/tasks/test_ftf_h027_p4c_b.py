@@ -692,6 +692,7 @@ def test_platform_database() -> None:
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
         "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
+        "workers/training/heartbeat_binding.py": "create_platform_engine(url)",
         "workers/deploy/serving_store_binding.py": "create_platform_engine(url)",
         "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
@@ -1773,7 +1774,7 @@ def test_rest_and_preview_contracts() -> None:
             "the REST/trace source's records array contained a non-object entry",
         ),
     ):
-        out, _sent = rest(lambda _n, b=body: _reply(b))
+        out, _sent = rest(partial(lambda b, _n: _reply(b), body))
         check(
             cid,
             f"REST source: {label} is an unknown contract ({out!r})",
@@ -1904,7 +1905,7 @@ def test_postgres_preview_logic() -> None:
     def preview_rows(pg: _ScriptedPostgres, resume: object = None) -> Any:
         return _outcome(
             lambda: trace.validate_and_preview_postgres_source(
-                config, resume_after_key=resume, connect=pg.connect
+                config, resume_after_key=resume, connect=cast(Any, pg.connect)
             )
         )
 
