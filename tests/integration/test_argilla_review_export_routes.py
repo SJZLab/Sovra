@@ -37,6 +37,12 @@ loopback Argilla container (production default: https-only).
       newer REAL quality report with an unresolved blocking issue makes the export 409
       quality_not_clear with nothing written and Argilla never listed; a newer clear report
       lets the same key export 201
+  Y11 FTF-R006-P5b (Section 78.4 lifecycle): the three blocks of docs/operations/argilla-lifecycle.md
+      executed literally against the compose stack: the canonical export re-imports to the queued
+      hashes; argilla-backup, then a real response written behind the Factory's back, then
+      argilla-restore gives back exactly the backed-up records and responses, the reconcile finds
+      no drift, the export reads as unchanged and the same read is still duplicate_export; a
+      deleted OpenSearch index stops search and argilla-reindex restores it
   Y8  Law 17: Argilla really stopped -> 503 argilla_unavailable with the pending row; resumed with
       the same key after restart -> 201; a missing binding / storage / mapping is 503 / 409 with
       nothing written
@@ -54,9 +60,11 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1106,6 +1114,154 @@ def section_quality(live: Live) -> None:
         )
 
 
+RUNBOOK = ROOT / "docs" / "operations" / "argilla-lifecycle.md"
+COMPOSE = ROOT / "infra" / "docker" / "argilla" / "docker-compose.yml"
+
+
+def runbook(label: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    """Runs one labelled block of the runbook exactly as written (bash, repository root)."""
+    blocks = dict(
+        re.findall(
+            r"<!-- runbook:([a-z-]+) -->\n```sh\n(.*?)```",
+            RUNBOOK.read_text(encoding="utf-8"),
+            re.S,
+        )
+    )
+    return subprocess.run(
+        ["bash", "-c", blocks[label]],
+        cwd=ROOT,
+        env={**os.environ, "ARGILLA_COMPOSE": str(COMPOSE), **extra},
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+
+
+def _argilla_view(world: Any, queue: Any) -> dict[str, Any]:
+    """The queue's real Argilla records with their responses, as the server returns them."""
+    return {
+        ext: {
+            **{k: v for k, v in record.items() if k != "responses"},
+            "responses": sorted(record.get("responses") or [], key=lambda r: str(r["id"])),
+        }
+        for ext, record in world.queue_records(queue).items()
+    }
+
+
+def _search_hits(world: Any, queue: Any, q: str) -> int | str:
+    try:
+        found = world.server.raw(
+            world.server.owner_key,
+            "POST",
+            f"/me/datasets/{queue.argilla_dataset_id}/records/search",
+            body={"query": {"text": {"q": q}}},
+        )
+    except Exception as exc:  # noqa: BLE001 - the failure itself is the observation
+        return f"error:{type(exc).__name__}"
+    return len(found.get("items") or [])
+
+
+def section_lifecycle(live: Live) -> None:
+    world, env = live.world, live.env
+    org, project = world.org, world.project
+    data = world.dataset("p5b-life", "training", P2.rows_n(4, "p5blife"))
+    live.approve_mapping(data)
+    queue = world.create(data)
+    frank, gina = world.reviewer("p5b-frank"), world.reviewer("p5b-gina")
+    world.respond(queue, 0, data, frank, "accept")
+    world.respond(queue, 1, data, gina, "accept")
+    world.respond(queue, 2, data, frank, "reject")
+    with running_app(live.app()) as address:
+        c = Client(address)
+        c.login("admin", live.subjects["admin"])
+        coll = path(org, project, queue.id)
+        r = c.call("POST", coll, "admin", body(name="p5b-life"), key="p5b-k-life")
+        done = r.json or {}
+        check(
+            f"Y11: the export completes ({r.status} {r.detail})",
+            r.status == 201 and done.get("record_count") == 2,
+        )
+        hashes = P3.item_hashes(env, queue)
+        candidates = P3.reimport(world.object_bytes(done.get("dataset_id")))
+        check(
+            "Y11: the canonical export re-imports through the real importer to the queued hashes",
+            [c_.get("normalized_sha256") for c_ in candidates]
+            == [hashes[f"{data.id}:{p}"] for p in (0, 1)],
+        )
+        before = _argilla_view(world, queue)
+        check("Y11: the queue's four records are in Argilla", len(before) == 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = str(Path(tmp) / "argilla.dump")
+            out = runbook("argilla-backup", ARGILLA_BACKUP_FILE=dump)
+            check(
+                f"Y11: argilla-backup ran ({out.returncode} {out.stderr[-300:]!r})",
+                out.returncode == 0 and Path(dump).stat().st_size > 0,
+            )
+            third = world.queue_records(queue)[f"{data.id}:3"]
+            world.server.inject_response(third["id"], world.server.OWNER_USER_ID, "accept")
+            check(
+                "Y11: a response written behind the Factory's back is really in Argilla",
+                _argilla_view(world, queue) != before,
+            )
+            out = runbook("argilla-restore", ARGILLA_BACKUP_FILE=dump)
+            check(
+                f"Y11: argilla-restore ran ({out.returncode} {out.stderr[-300:]!r})",
+                out.returncode == 0,
+            )
+        world.server.start()  # waits until the restored server answers with the owner key
+        after = _argilla_view(world, queue)
+        check(
+            "Y11: the restore gives back exactly the backed-up records and responses",
+            after == before,
+        )
+        check(
+            f"Y11: the reconcile finds no drift after the restore ({world.reconcile(queue)})",
+            world.reconcile(queue) == (),
+        )
+        got = c.call("GET", f"{coll}/{done.get('id')}", "admin")
+        check(
+            f"Y11: the completed export reads as unchanged ({(got.json or {}).get('source_change_reasons')})",
+            got.status == 200 and (got.json or {}).get("source_changed_since_export") is False,
+        )
+        again = c.call("POST", coll, "admin", body(name="p5b-life-2"), key="p5b-k-life-2")
+        check(
+            f"Y11: the restored read is the same read: duplicate_export ({again.status} {again.detail})",
+            (again.status, again.detail) == (409, "duplicate_export"),
+        )
+    check("Y11: search finds the queue's records", _search_hits(world, queue, "p5blife") == 4)
+    deleted = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(COMPOSE),
+            "exec",
+            "-T",
+            "opensearch",
+            "curl",
+            "-sf",
+            "-X",
+            "DELETE",
+            f"http://localhost:9200/rg.{queue.argilla_dataset_id}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    check(
+        f"Y11: the dataset's OpenSearch index is deleted ({deleted.returncode})",
+        deleted.returncode == 0,
+    )
+    lost = _search_hits(world, queue, "p5blife")
+    check(f"Y11: without its index search finds nothing ({lost})", lost != 4)
+    out = runbook("argilla-reindex")
+    check(f"Y11: argilla-reindex ran ({out.returncode} {out.stderr[-300:]!r})", out.returncode == 0)
+    check(
+        "Y11: the rebuilt index finds the records again",
+        _search_hits(world, queue, "p5blife") == 4,
+    )
+
+
 def section_create_app(live: Live, migration_url: str, app_password: str) -> None:
     """A6: the REAL `create_app()` (its own engine on the app role, its own session resolver
     keyed by SOVRA_SESSION_SIGNING_KEY_VALUE, its own DB membership lookup, OpenBao and storage
@@ -1249,6 +1405,7 @@ def main() -> None:
         section_law17(live)
         section_quality(live)
         section_create_app(live, migration_url, app_password)
+        section_lifecycle(live)
     finally:
         identity_store.store_secret_ref, store.resolve_secret_ref, routes.resolve_secret_ref = saved
         if bao_process is not None:
