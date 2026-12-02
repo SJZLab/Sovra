@@ -225,6 +225,16 @@ def test_binding(stub: Stub) -> None:
     check("B4", "a basic secret selects HTTP Basic", stub.seen == [f"Basic {ENCODED}"], stub.seen)
     stub.seen.clear()
     client_from_binding(
+        _binding(stub), policy=stub.policy(), resolve_secret=lambda ref: " \n" + basic_secret
+    ).get_or_create_experiment("e")
+    check(
+        "B4",
+        "a basic secret after leading whitespace is still HTTP Basic, never a Bearer token",
+        stub.seen == [f"Basic {ENCODED}"],
+        stub.seen,
+    )
+    stub.seen.clear()
+    client_from_binding(
         _binding(stub), policy=stub.policy(), resolve_secret=lambda ref: "plain-token-1"
     ).get_or_create_experiment("e")
     check(

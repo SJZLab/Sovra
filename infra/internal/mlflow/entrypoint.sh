@@ -41,8 +41,21 @@ unset admin_password
 
 # Create or upgrade the auth store once, before the web workers start: several workers migrating
 # a fresh auth database at the same time race, and a worker that loses fails the server's boot.
-MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth" python3 -c \
-	'import os; from mlflow.server.auth.sqlalchemy_store import SqlAlchemyStore; SqlAlchemyStore().init_db(os.environ["MLFLOW_AUTH_DB_URI"])'
+# The same step keeps the Factory's own MLflow user (FTF-R008-P1b): `sovra-factory`, not an admin,
+# with the password from its secret (re-applied on every start, so a rotated secret takes effect).
+# Under default_permission NO_PERMISSIONS it reaches only the experiments and models it creates.
+MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth" \
+	SOVRA_FACTORY_PW="$(secret sovra_mlflow_factory_password)" python3 -c '
+import os
+from mlflow.server.auth.sqlalchemy_store import SqlAlchemyStore
+store = SqlAlchemyStore()
+store.init_db(os.environ["MLFLOW_AUTH_DB_URI"])
+pw = os.environ["SOVRA_FACTORY_PW"]
+if store.has_user("sovra-factory"):
+    store.update_user("sovra-factory", password=pw, is_admin=False)
+else:
+    store.create_user("sovra-factory", pw, is_admin=False)
+'
 unset db_password
 exec mlflow server \
 	--app-name basic-auth \

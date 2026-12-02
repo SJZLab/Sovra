@@ -42,7 +42,7 @@ entries:
     placement: isolated
     compose_services: [mlflow]
     image: build:infra/internal/mlflow
-    auth: {method: http_basic, principals: [sovra-admin], tls: false}
+    auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
     factory_reachable: true
     database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 30}}
     backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
@@ -55,13 +55,17 @@ entries:
   - id: vllm
     kind: component_service
     owner: vllm
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: api_key}
-    backup: none (serves verified artifacts from private storage)
+    compose_services: [vllm]
+    image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
+    auth: {method: api_key, principals: [sovra-vllm], tls: false}
+    backup: none (serves verified artifacts from the read-only model volume)
     license: Apache-2.0
-    notes: Private serving behind the organization's LiteLLM routes; compose profile `gpu` (P1b).
+    notes: >-
+      v0.34.0 (the version workers/deploy/vllm_engine locks), compose profile `gpu`: started only on
+      an NVIDIA host, so its live probe is owed on real hardware (docs/certifications/gpu-owed.md).
+      No published port; the organization's LiteLLM route to it is P2 (FTF-0902 network policy).
   - id: temporal
     kind: component_service
     owner: temporal
@@ -100,38 +104,51 @@ entries:
   - id: factory-api
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: organization_managed}
-    database: {databases: [factory], roles: {factory_migrate: 5, factory_app: 40}}
+    compose_services: [factory-api]
+    image: build:infra/internal/factory
+    front_door: {port: 8080}
+    auth: {method: organization_managed, tls: false}
+    database:
+      databases: [factory]
+      roles: {factory_migrate: 5}
+      role_creator: factory_migrate
+      migration_roles: {sovra_app: 40}
     backup: Postgres database factory
     license: proprietary
-    notes: The only published front door; its database roles already exist in the shared cluster.
+    notes: >-
+      Front door (with factory-web). Runs as `sovra_app`, the non-owner role migration 0001 creates,
+      so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
+      termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
   - id: factory-web
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
-    auth: {method: organization_managed}
+    compose_services: [factory-web]
+    image: build:infra/internal/web
+    front_door: {port: 3000}
+    auth: {method: organization_managed, tls: false}
     backup: none (static build; state is in the API)
     license: proprietary
   - id: training-worker
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
+    compose_services: [training-worker]
+    image: build:infra/internal/factory
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
   - id: evaluation-worker
     kind: factory_process
     owner: factory
-    provision: deferred
-    deferred_to: FTF-R008-P1b
+    provision: deployed
     placement: isolated
+    compose_services: [evaluation-worker]
+    image: build:infra/internal/factory
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
@@ -197,6 +214,26 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (creates the mlflow-artifacts bucket and exits)
     license: Apache-2.0
+  - id: factory-migrate
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    compose_services: [factory-migrate]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (migrates the factory database and grants sovra_app CONNECT, then exits)
+    license: proprietary
+  - id: factory-buckets
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    compose_services: [factory-buckets]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (creates the sovra-training and sovra-evaluation buckets and exits)
+    license: proprietary
   - id: opensearch
     kind: search_engine
     owner: argilla

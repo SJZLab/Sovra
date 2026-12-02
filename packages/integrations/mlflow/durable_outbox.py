@@ -35,6 +35,7 @@ Law 17: a row whose result cannot be loaded is resolved `failed`
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -309,7 +310,7 @@ def client_from_binding(
         if resolve_secret is None:
             raise TrackingRejectedError("binding has a secret reference but no resolver was given")
         value = resolve_secret(binding.secret_reference)
-        if isinstance(value, str) and value.lstrip().startswith("{"):
+        if isinstance(value, str) and _JSON_OBJECT_START.match(value):
             basic = _basic_credentials(value)
         else:
             token = value
@@ -319,6 +320,11 @@ def client_from_binding(
         )
     except ValueError as exc:
         raise TrackingRejectedError(f"binding endpoint is not usable: {exc}") from None
+
+
+# A secret that starts as a JSON object (after any leading whitespace) is a structured credential,
+# never a Bearer token: a stray space must not send the password inside a Bearer header.
+_JSON_OBJECT_START = re.compile(r"\s*\{")
 
 
 def _basic_credentials(value: str) -> tuple[str, str]:

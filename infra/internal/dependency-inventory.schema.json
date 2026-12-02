@@ -95,8 +95,26 @@
               "minProperties": 1,
               "description": "Each login role this dependency uses, with its connection limit.",
               "additionalProperties": {"type": "integer", "minimum": 1}
+            },
+            "migration_roles": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Login roles the component's own schema migration creates (not the init script), with the connection limit its migration job sets. Created by `role_creator`.",
+              "additionalProperties": {"type": "integer", "minimum": 1}
+            },
+            "role_creator": {
+              "type": "string",
+              "description": "The only role given CREATEROLE: the migration owner that creates `migration_roles`. PostgreSQL 16 limits it to the roles it created, and it cannot create a superuser or a BYPASSRLS role."
             }
-          }
+          },
+          "dependentRequired": {"migration_roles": ["role_creator"], "role_creator": ["migration_roles"]}
+        },
+        "front_door": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port"],
+          "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "description": "A Factory process the browser reaches: the only services that may publish a port, and only this container port."
         },
         "factory_reachable": {
           "type": "boolean",
