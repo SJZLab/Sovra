@@ -412,9 +412,10 @@ def _allowed_process(event: str, args: tuple[object, ...]) -> bool:
 # `_open_descriptors`; a test points it at missing directories to prove the scan fails closed.
 _DESCRIPTOR_DIRS: tuple[str, ...] = ("/proc/self/fd", "/dev/fd")
 # Set on the thread running the pre-run descriptor scan, while it scans (cleared however the scan
-# ends): the scan's own `socket(fileno=dup)` wrappers (family -1) are not an attempt by a
-# concurrent run that is already guarded. Per thread, so another thread's guarded run is never
-# exempted; only a `fileno=` wrap, so no new socket and no `accept()` is ever exempted.
+# ends): the scan's own `socket(fileno=dup)` wrappers (family -1) are not an attempt by its own
+# run (armed before it scans) or by a concurrent guarded run. Per thread, so another thread's
+# guarded run is never exempted; only a `fileno=` wrap made directly by the scan's frame (see
+# `_is_scan_wrap`), so no new socket, no `accept()` and no wrap by any other code is exempted.
 _SCAN_STATE = threading.local()
 
 
@@ -468,6 +469,22 @@ def _is_reachable_listener(sock: socket.socket) -> bool:
         return True
 
 
+# The code object of the scan's own wrapping frame, captured once at import: the exemption is
+# honoured only for a wrap made directly by that frame, so a caller in the run that sets
+# `_SCAN_STATE.active` itself still has its `fileno=` wraps refused.
+_SCAN_WRAP_CODE = _is_connected_non_local.__code__
+
+
+def _is_scan_wrap() -> bool:
+    """Whether the `socket.__new__` event being audited comes from `socket.socket(fileno=...)`
+    called directly by the scan's own frame (frames: this, `_audit`, `socket.socket.__init__`,
+    then its caller)."""
+    try:
+        return sys._getframe(3).f_code is _SCAN_WRAP_CODE
+    except ValueError:
+        return False
+
+
 def _connected_non_local_sockets() -> int:
     """Open, connected, non-AF_UNIX sockets in this process, found from the OS descriptor table
     -- so a socket no Python object holds (a detached descriptor, one a C extension opened, or
@@ -494,7 +511,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     if not _ACTIVE_GUARDS:
         return
     if event == "socket.__new__":
-        if args[1] == -1 and getattr(_SCAN_STATE, "active", False):
+        if args[1] == -1 and getattr(_SCAN_STATE, "active", False) and _is_scan_wrap():
             return  # the pre-run scan's own `fileno=` wrap of a duplicate it made (see above)
         # (sock, family, type, proto): a socket made during the run is local or refused; a
         # socket wrapping an existing descriptor (`fileno=`, family -1) is refused too
@@ -542,7 +559,8 @@ class _NetworkGuard:
       TLS, detached, or opened by a C extension -- found from the OS descriptor table, never
       from Python objects, and refused if that table cannot be read): a socket opened before
       the run, such as a keep-alive HTTPS pool, could otherwise carry data out through sends
-      on an already-connected socket, which raise no audit event.
+      on an already-connected socket, which raise no audit event. The scan runs after the hook
+      is armed, so a socket another thread connects after the scan is an audited attempt.
       Creating a non-AF_UNIX socket during the run (including wrapping an existing descriptor
       with `fileno=`, or `accept()` on a pre-opened listener) is refused by the audit hook. A
       pre-opened listener's private `_accept()` returns a raw connected descriptor without that
@@ -567,8 +585,10 @@ class _NetworkGuard:
             self.events.append(event)
 
     def __enter__(self) -> _NetworkGuard:
-        if _connected_non_local_sockets():
-            raise BridgeError(CODE_OUTBOUND, "socket open before the run")
+        # Arm first, then scan: a socket connected by another thread after the scan but before
+        # arming would be neither scanned nor audited (sends on a connected socket raise no
+        # audit event). Armed, any later connect is an audited attempt that refuses the run; the
+        # scan's own `fileno=` wraps are exempt (see `_audit`).
         _install_audit_hook()
         # GIT_* variables (GIT_DIR, GIT_CONFIG_*) can redirect Inspect's own read-only git
         # lookups to a repository or configuration that runs a command: the first guard in saves
@@ -584,6 +604,12 @@ class _NetworkGuard:
                     del os.environ[name]
                 os.environ.update(_GIT_RUN_ENVIRONMENT)
             _ACTIVE_GUARDS.append(self)
+        try:
+            if _connected_non_local_sockets():
+                raise BridgeError(CODE_OUTBOUND, "socket open before the run")
+        except BaseException:
+            self.__exit__(None, None, None)  # exactly the normal teardown: no guard is left armed
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> None:

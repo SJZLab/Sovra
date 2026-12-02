@@ -1,0 +1,19 @@
+# Real-GPU evidence owed before release
+
+Owner instruction, 2026-12-02 (live): mock the GPU until the end, and count the affected tasks now.
+The clauses below were certified against a simulated GPU (scripted probe results in the task proofs).
+Each one must pass on a real NVIDIA GPU before the L4 ship gate; the gate cannot pass while a row here
+is open. Production code is not affected: without a real GPU the live path returns the typed blocked
+result named in each row.
+
+| Task | Clause owed on real hardware | Live answer today (no GPU) | Command that proves it on a GPU host | Status | Evidence (output, commit, date) |
+|---|---|---|---|---|---|
+| FTF-0705 | Real NVIDIA driver, CUDA, container, bf16, memory and storage checks return a supported profile | BLOCKED, `blocked_external` | `uv run python3 tests/integration/test_ftf_0705_real_gpu.py` | open | |
+| FTF-0803 | The local provider returns a real inventory and an exclusive lease on an approved host GPU | BLOCKED, `blocked_external` | `uv run python3 tests/integration/test_ftf_0803_real_gpu.py` | open | |
+| FTF-0806 | An estimate on the selected real GPU, with memory fit | BLOCKED `nvidia_smi_not_found` | `python -m workers.training compute-estimate` on the GPU host, against the real rate profile | open | |
+| FTF-0702 | AUTO resolves from a real SUPPORTED hardware profile recorded by the worker | typed refusal: no hardware profile | `python -m workers.training validate-environment` then the record command on the GPU host, then create an AUTO experiment through the API | open | |
+
+Add a row whenever a task is certified with a real-GPU clause proven on a simulated GPU. Close a row
+(Status `closed`) only with the output of its command on real hardware, the commit it ran on and the
+date in the Evidence column. `scripts/release_evidence_gate.py` reads this table: an open row blocks the
+release gate, and a missing table, an unknown status or a closed row without evidence fails it.
