@@ -1258,6 +1258,72 @@ def gpu_suite() -> None:
     )
 
 
+# -- CI: the network-denied run cannot be skipped silently ---------------------------------------
+
+NETWORK_JOB = "axolotl-network-denied-training-integration"
+REAL_RUN = "tests/integration/test_ftf_r003_p3_real_run.py"
+
+
+def ci_suite() -> None:
+    import contextlib
+    import io
+    import subprocess
+    import types
+
+    import yaml
+
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())["jobs"]
+    runs = {
+        name: [step.get("run", "") for step in job.get("steps", [])] for name, job in jobs.items()
+    }
+    check("the network-denied run has its own job", NETWORK_JOB in jobs)
+    check("ci-verdict needs the network-denied job", NETWORK_JOB in jobs["ci-verdict"]["needs"])
+    check(
+        "CI runs the network-denied proof with --require-network-denied (a block fails the job)",
+        f"uv run --no-sync python3 {REAL_RUN} --network-denied --require-network-denied"
+        in runs.get(NETWORK_JOB, []),
+    )
+    sysctl = [name for name, steps in runs.items() if any("apparmor_restrict" in r for r in steps)]
+    check("the AppArmor sysctl is set in the network-denied job only", sysctl == [NETWORK_JOB])
+    axolotl = runs["axolotl-training-adapter-integration"]
+    check(
+        "the Axolotl job runs the P3 task test and the P3 real run",
+        "uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py" in axolotl
+        and f"uv run --no-sync python3 {REAL_RUN}" in axolotl,
+    )
+
+    spec = importlib.util.spec_from_file_location("ftf_r003_p3_real", ROOT / REAL_RUN)
+    assert spec is not None and spec.loader is not None
+    real: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)  # its suites do not run
+    refused = types.SimpleNamespace(returncode=1)
+    for required, expected in ((True, 1), (False, 2)):
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.object(subprocess, "run", return_value=refused),
+            contextlib.redirect_stdout(out),
+        ):
+            code = real.network_denied_run(required=required)
+        check(
+            f"a host refusing the namespace: exit {expected} with required={required}",
+            code == expected and "BLOCKED_EXTERNAL: network-denied run" in out.getvalue(),
+        )
+    for argv, expected in (
+        (["--network-denied", "--bogus"], 64),
+        (["--require-network-denied"], 64),
+    ):
+        with (
+            unittest.mock.patch.object(sys, "argv", ["x", *argv]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                real.main()
+                got = None
+            except SystemExit as exc:
+                got = exc.code
+        check(f"real-run argv {argv}: exit {expected} (got {got})", got == expected)
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     judge_suite()
@@ -1267,6 +1333,7 @@ def main() -> None:
     checkpoint_child_suite()
     preflight_child_suite()
     gpu_suite()
+    ci_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:

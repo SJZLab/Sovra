@@ -69,9 +69,27 @@ from workers.training.training_job_preparation import prepare_training_job  # no
 FAILURES: list[str] = []
 BLOCKED: list[str] = []
 CID = "FTF-R003-P3"
-# Declared before running (Section 17 / 68.4): same host, same locked config, same seed.
+# Declared before running (Section 17 / 68.4). The 1e-6 comparison of an uninterrupted and a
+# resumed run is valid on CPU because everything that could differ between them is fixed:
+#   - seed: the compiled config's `seed` (FTF-0701 hyperparameters) -- the trainer seeds python,
+#     numpy and torch from it at start, and on resume restores the RNG state saved at the
+#     checkpoint (`rng_state.pth`, content-checked before the resume);
+#   - data order: `sample_packing: false`, `dataloader_num_workers: 0` and the trainer's seeded
+#     sampler; on resume the trainer skips exactly the batches already consumed (`global_step`
+#     from `trainer_state.json`);
+#   - dropout: `lora_dropout: 0` (the fixture), and the tiny Llama has no other dropout;
+#   - optimizer and schedule: Adam moments and step, and the scheduler's `last_epoch`, restored
+#     from `optimizer.pt` / `scheduler.pt` (content-checked);
+#   - arithmetic: CPU float32 (`cpu_proof` is fp32-only) with the thread count pinned to
+#     CPU_THREADS for every child (`pinned_interpreter`), so every reduction runs in the same
+#     order. `torch.use_deterministic_algorithms` is not enabled (the trainer's
+#     `full_determinism` is off); on CPU the kernels this model uses are deterministic for a fixed
+#     thread count, which the zero observed difference confirms.
+# `determinism_suite` asserts the config half of this before any run.
 RESUME_LOSS_TOLERANCE = 1e-6
 RESUME_WEIGHT_TOLERANCE = 1e-6
+CPU_THREADS = 1
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 STATE: dict[str, Any] = {}
 
 
@@ -134,8 +152,24 @@ def losses(checkpoint: Path) -> dict[int, float]:
     return {h["step"]: h["loss"] for h in history if "loss" in h}
 
 
+def pinned_interpreter(prefix: str = "") -> Path:
+    """The worker's interpreter behind a wrapper that pins the CPU thread count for every child
+    (the supervisor builds the child environment from nothing; this sets the threads before the
+    interpreter starts). With `prefix`, the child runs under that command (e.g. `unshare -rn`)."""
+    wrapper = Path(tempfile.mkdtemp(prefix="ftfr003p3-py-")) / "python"
+    threads = " ".join(f"{name}={CPU_THREADS}" for name in THREAD_VARIABLES)
+    wrapper.write_text(f'#!/bin/bash\nexport {threads}\nexec {prefix} {sys.executable} "$@"\n')
+    wrapper.chmod(0o700)
+    return wrapper
+
+
 def supervise(compiled: cc.CompiledAxolotlInputs, job: Path, **over: Any) -> Any:
-    kwargs: dict[str, Any] = {"job_directory": job, "device": "cpu", "wall_clock_seconds": 900}
+    kwargs: dict[str, Any] = {
+        "job_directory": job,
+        "device": "cpu",
+        "wall_clock_seconds": 900,
+        "interpreter": str(pinned_interpreter()),
+    }
     kwargs.update(over)
     return sv.supervise_axolotl_run(compiled, **kwargs)
 
@@ -257,6 +291,30 @@ def training_suite() -> None:
 # -- full-state resume ---------------------------------------------------------------------------
 
 
+def reproduces(resumed: dict[int, float], uninterrupted: dict[int, float]) -> bool:
+    """Steps 5-8 of a resumed run match the uninterrupted run within the declared tolerance."""
+    return all(
+        step in resumed and abs(resumed[step] - uninterrupted[step]) <= RESUME_LOSS_TOLERANCE
+        for step in (5, 6, 7, 8)
+    )
+
+
+def determinism_suite(compiled: cc.CompiledAxolotlInputs) -> None:
+    """The config half of the determinism the resume comparison relies on (see the constants)."""
+    config = compiled.config
+    check(
+        "determinism: a fixed integer seed, no packing, no dataloader workers, no LoRA dropout",
+        type(config["seed"]) is int
+        and config["sample_packing"] is False
+        and config["dataloader_num_workers"] == 0
+        and config["lora_dropout"] == 0.0,
+    )
+    check(
+        "determinism: CPU float32 (no bf16 / fp16 / 4-bit)",
+        config["bf16"] is False and config["fp16"] is False and config["load_in_4bit"] is False,
+    )
+
+
 def _kill_after_checkpoint_4(out: Path) -> None:
     """What a kill right after the complete checkpoint 4 leaves: everything written later goes."""
     shutil.rmtree(out / "checkpoint-8")
@@ -269,6 +327,7 @@ def resume_suite() -> None:
     from safetensors.torch import load_file
 
     prepared, compiled = STATE["prepared"], STATE["compiled"]
+    determinism_suite(compiled)
     job = prepared.job_directory
     out = job / "output"
     uninterrupted = losses(out / "checkpoint-8")
@@ -276,7 +335,12 @@ def resume_suite() -> None:
 
     _kill_after_checkpoint_4(out)
     receipt = sv.resume_axolotl_run(
-        compiled, job_directory=job, step=4, device="cpu", wall_clock_seconds=900
+        compiled,
+        job_directory=job,
+        step=4,
+        device="cpu",
+        wall_clock_seconds=900,
+        interpreter=str(pinned_interpreter()),
     )
     resume = json.loads((job / "axolotl" / "resume-4.yml").read_text())
     check(
@@ -299,6 +363,10 @@ def resume_suite() -> None:
     )
     resumed = losses(out / "checkpoint-8")
     check("resumed history holds steps 1-8 once each", sorted(resumed) == list(range(1, 9)))
+    check(
+        "the resumed run reproduces the uninterrupted steps 5-8",
+        reproduces(resumed, uninterrupted),
+    )
     for step in (5, 6, 7, 8):
         check(
             f"step {step} loss reproduced within {RESUME_LOSS_TOLERANCE} "
@@ -334,7 +402,12 @@ def resume_suite() -> None:
     expect_reason(
         "resume from a re-published checkpoint whose optimizer state is NaN",
         lambda: sv.resume_axolotl_run(
-            compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+            compiled2,
+            job_directory=job2,
+            step=4,
+            device="cpu",
+            wall_clock_seconds=900,
+            interpreter=str(pinned_interpreter()),
         ),
         "resume_incompatible",
         "checkpoint_content_invalid_optimizer",
@@ -346,7 +419,12 @@ def resume_suite() -> None:
     expect_reason(
         "resume from a re-published checkpoint whose scheduler file is truncated",
         lambda: sv.resume_axolotl_run(
-            compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+            compiled2,
+            job_directory=job2,
+            step=4,
+            device="cpu",
+            wall_clock_seconds=900,
+            interpreter=str(pinned_interpreter()),
         ),
         "resume_incompatible",
         "checkpoint_content_invalid_file_unreadable",
@@ -362,12 +440,19 @@ def resume_suite() -> None:
     torch.save(state, optimizer)
     _republish(job2, 4)
     sv.resume_axolotl_run(
-        compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+        compiled2,
+        job_directory=job2,
+        step=4,
+        device="cpu",
+        wall_clock_seconds=900,
+        interpreter=str(pinned_interpreter()),
     )
     reset = losses(out2 / "checkpoint-8")
+    # Fault -> RED: the same reproduction check the proof passes is FALSE here, so a resume that
+    # dropped the optimizer state would turn the proof RED.
     check(
-        "a resume without the optimizer moments diverges (the restored state is what reproduces)",
-        any(abs(reset[s] - uninterrupted[s]) > RESUME_LOSS_TOLERANCE for s in (5, 6, 7, 8)),
+        "fault (optimizer moments not restored) turns the reproduction check RED",
+        not reproduces(reset, uninterrupted),
     )
 
 
@@ -385,27 +470,41 @@ def _republish(job: Path, step: int) -> None:
 # -- the whole run with no network ---------------------------------------------------------------
 
 
-def network_suite() -> None:
+def network_denied_run(*, required: bool) -> int:
+    """`--network-denied`: the same supervised run (preflight, training, content check, load-back)
+    with the trainer's children inside a network namespace that has only loopback
+    (`unshare -rn`), compared with the same job run with the network present. A host that refuses
+    the namespace is BLOCKED_EXTERNAL: exit 2 on a developer machine, but with
+    `--require-network-denied` (CI, its own job) a loud failure, exit 1 -- never a silent skip."""
     probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)  # noqa: S607
     if probe.returncode != 0:
-        BLOCKED.append(
+        print(
             "BLOCKED_EXTERNAL: network-denied run -- this host refuses an unprivileged network "
             "namespace (`unshare -rn`)"
         )
-        return
+        if required:
+            print(f"FAIL [{CID}] --require-network-denied: the network-denied run did not run")
+            return 1
+        return 2
     _case, prepared, compiled = compiled_job()
-    wrapper = Path(tempfile.mkdtemp(prefix="ftfr003p3-net-")) / "python"
-    wrapper.write_text(f'#!/bin/bash\nexec unshare -rn {sys.executable} "$@"\n')
-    wrapper.chmod(0o700)
-    receipt = supervise(compiled, prepared.job_directory, interpreter=str(wrapper))
+    networked = supervise(compiled, prepared.job_directory, interpreter=str(pinned_interpreter()))
+    _case, prepared, compiled = compiled_job()
+    denied = supervise(
+        compiled, prepared.job_directory, interpreter=str(pinned_interpreter("unshare -rn"))
+    )
     check(
-        "preflight, training and load-back complete with no network at all",
-        receipt.status == "completed" and receipt.global_step == 8 and receipt.max_logit_delta > 0,
+        "preflight, training, content check and load-back complete with no network at all",
+        denied.status == "completed" and denied.global_step == 8 and denied.max_logit_delta > 0,
     )
     check(
         "the network-denied run reproduces the networked run's final loss",
-        abs(receipt.final_loss - STATE["receipt"].final_loss) <= RESUME_LOSS_TOLERANCE,
+        abs(denied.final_loss - networked.final_loss) <= RESUME_LOSS_TOLERANCE,
     )
+    if FAILURES:
+        print("\n".join(FAILURES))
+        return 1
+    print(f"{CID} network-denied real training run: all checks passed")
+    return 0
 
 
 # -- owed on real hardware -----------------------------------------------------------------------
@@ -486,20 +585,28 @@ def _gpu_arguments(argv: list[str]) -> tuple[str, str, Path | None] | None:
     return method, precision, None if base is None else Path(base)
 
 
+USAGE = (
+    "usage: test_ftf_r003_p3_real_run.py [--network-denied [--require-network-denied]] | "
+    "[--profile gpu [--method lora|qlora] [--precision bf16|fp16|fp32] [--base-model DIR]]"
+)
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
-    if sys.argv[1:]:
-        parsed = _gpu_arguments(sys.argv[1:])
+    argv = sys.argv[1:]
+    if argv[:1] == ["--network-denied"]:
+        if argv[1:] not in ([], ["--require-network-denied"]):
+            print(USAGE)
+            sys.exit(64)
+        sys.exit(network_denied_run(required=argv[1:] == ["--require-network-denied"]))
+    if argv:
+        parsed = _gpu_arguments(argv)
         if parsed is None:
-            print(
-                "usage: test_ftf_r003_p3_real_run.py [--profile gpu [--method lora|qlora] "
-                "[--precision bf16|fp16|fp32] [--base-model DIR]]"
-            )
+            print(USAGE)
             sys.exit(64)
         sys.exit(gpu_run(*parsed))
     training_suite()
     resume_suite()
-    network_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:
