@@ -887,12 +887,189 @@ def psi_probes() -> tuple[str, ...]:
     return ADMISSION_PROBES
 
 
+def reconciliation_record(owner: Any, job_id: str) -> dict[str, Any] | None:
+    """FTF-0808-P2: the stored reconciliation record of one job (owner view, read-only)."""
+    from sqlalchemy import text
+
+    with owner.connect() as conn:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT record_key, state, pending_charges_open, attempts, last_code, "
+                    "provider, generation FROM compute_reconciliation_records WHERE job_id = :j"
+                ),
+                {"j": job_id},
+            )
+            .mappings()
+            .first()
+        )
+    return None if row is None else dict(row)
+
+
+def run_0808(owner: Any) -> None:
+    """FTF-0808-P2 on the same real cluster: `byoc-kubernetes terminate-verified|reconcile` over the
+    real provider and the durable reconciliation record. A running Job is deleted and verified
+    gone (CLEARED); a Job held by a finalizer cannot be shown gone (RECONCILIATION_REQUIRED, the
+    charge open, ONE content-free alert) and clears on `reconcile` once the finalizer is lifted."""
+    import uuid as uuidlib
+
+    allowed = POLICY[POLICY.index("--allowed-egress") + 1]
+    denied = POLICY[POLICY.index("--denied-egress") + 1]
+    sleeper = ["sh", "-c", "sleep 600"]
+
+    rc, sub = submit("0808-clear", allowed, denied, "holder-0808-clear", sleeper)
+    lease, record = str(sub.get("lease_id")), str(sub.get("lease_record_id"))
+    check("0808-clear", "a long-running Job is submitted", rc == 0 and bool(jobs_for(lease)), sub)
+    job_id = str(uuidlib.uuid4())
+    rc, done = worker("0808-clear", "terminate-verified", "--job-id", job_id, "--lease-id", lease)
+    stored = reconciliation_record(owner, job_id)
+    check(
+        "0808-clear",
+        "terminate-verified: CLEARED, exit 0, nothing of the Job remains, its lease released",
+        rc == 0
+        and done.get("status") == "CLEARED"
+        and not jobs_for(lease)
+        and lease_state(owner, record) == "released",
+        done,
+    )
+    check(
+        "0808-clear",
+        "the durable record went TERMINATING -> CLEARED with the charge closed",
+        stored is not None
+        and (
+            stored["state"],
+            stored["pending_charges_open"],
+            stored["generation"],
+            stored["provider"],
+        )
+        == ("CLEARED", False, 2, "byoc_kubernetes"),
+        stored,
+    )
+    alerts = [
+        e
+        for e in EVENTS.get("0808-clear-terminate-verified", [])
+        if e.get("event") == "reconciliation_alert"
+    ]
+    check("0808-clear", "a verified clearance raises no alert", alerts == [], alerts)
+    key = str(stored["record_key"]) if stored else ""
+    rc, again = worker("0808-clear", "reconcile", "--key", key)
+    check(
+        "0808-clear",
+        "reconcile of the CLEARED key replays with exit 0 and leaves the record as it was",
+        rc == 0
+        and again.get("replayed") is True
+        and reconciliation_record(owner, job_id) == stored,
+        again,
+    )
+    rc, other = worker("0808-clear", "reconcile", "--key", key, context="kind-does-not-exist")
+    check(
+        "0808-clear",
+        "the same key from another cluster context is reconciliation_scope_mismatch",
+        rc == 3 and other.get("code") == "reconciliation_scope_mismatch",
+        other,
+    )
+
+    rc, sub = submit("0808-stuck", allowed, denied, "holder-0808-stuck", sleeper)
+    lease, name = str(sub.get("lease_id")), str(sub.get("job_name"))
+    check("0808-stuck", "a second long-running Job is submitted", rc == 0 and jobs_named(name), sub)
+    k(
+        "-n",
+        NS,
+        "patch",
+        "job",
+        name,
+        "--type",
+        "merge",
+        "-p",
+        '{"metadata":{"finalizers":["sovra.io/ftf-0808-hold"]}}',
+    )
+    job_id = str(uuidlib.uuid4())
+    rc, stuck = worker(
+        "0808-stuck",
+        "terminate-verified",
+        "--job-id",
+        job_id,
+        "--lease-id",
+        lease,
+        "--max-attempts",
+        "1",
+    )
+    stored = reconciliation_record(owner, job_id)
+    alerts = [
+        e
+        for e in EVENTS.get("0808-stuck-terminate-verified", [])
+        if e.get("event") == "reconciliation_alert"
+    ]
+    check(
+        "0808-stuck",
+        "a Job a finalizer keeps alive: RECONCILIATION_REQUIRED, exit 3, the charge open",
+        rc == 3
+        and stuck.get("status") == "RECONCILIATION_REQUIRED"
+        and stuck.get("pending_charges_open") is True
+        and jobs_named(name),
+        stuck,
+    )
+    check(
+        "0808-stuck",
+        "the durable record keeps the pending charge open",
+        stored is not None
+        and (stored["state"], stored["pending_charges_open"]) == ("RECONCILIATION_REQUIRED", True),
+        stored,
+    )
+    check(
+        "0808-stuck",
+        "exactly one content-free reconciliation_alert, without the namespace or the Job name",
+        len(alerts) == 1
+        and alerts[0].get("provider") == "byoc_kubernetes"
+        and alerts[0].get("lease_id") == lease
+        and alerts[0].get("code") == "attempts_exhausted"
+        and NS not in json.dumps(alerts)
+        and name not in json.dumps(alerts),
+        alerts,
+    )
+    k(
+        "-n",
+        NS,
+        "patch",
+        "job",
+        name,
+        "--type",
+        "json",
+        "-p",
+        '[{"op":"remove","path":"/metadata/finalizers"}]',
+        check_rc=False,
+    )
+    deadline = time.monotonic() + 180
+    while jobs_named(name) and time.monotonic() < deadline:
+        time.sleep(3)
+    key = str(stored["record_key"]) if stored else ""
+    rc, cleared = worker("0808-stuck", "reconcile", "--key", key)
+    after = reconciliation_record(owner, job_id)
+    alerts = [
+        e
+        for e in EVENTS.get("0808-stuck-reconcile", [])
+        if e.get("event") == "reconciliation_alert"
+    ]
+    check(
+        "0808-stuck",
+        "reconcile once the Job is gone: CLEARED, exit 0, the record closed, no alert",
+        rc == 0
+        and cleared.get("status") == "CLEARED"
+        and after is not None
+        and (after["state"], after["pending_charges_open"]) == ("CLEARED", False)
+        and alerts == []
+        and not jobs_named(name),
+        cleared,
+    )
+
+
 def main() -> int:
     import tempfile
 
     owner, bao = start_backends(Path(tempfile.mkdtemp(prefix="ftf0804-")))
     try:
         run(owner)
+        run_0808(owner)
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()

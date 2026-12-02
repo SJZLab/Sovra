@@ -28,8 +28,10 @@ connection -- see `agent_manifest_crud.py`'s own docstring for that
 different case). So `create_evaluation_suite` only needs a single real
 fetch of the referenced manifest, then a direct `manifest.project_id ==
 project_id` comparison -- no cross-table join is required here. Refused
-(`EvaluationSuiteManifestMismatchError`) on mismatch, and
-(`EvaluationSuiteManifestNotLockedError`) unless the manifest's own
+(`EvaluationSuiteManifestMismatchError`) on mismatch -- answered by the
+route as the same 404 `not_found` as a never-issued id, decided before the
+lock check (FTF-1504-F2: no cross-project existence oracle) -- and
+(`EvaluationSuiteManifestNotLockedError`, 409) unless the manifest's own
 current `status == 'locked'` -- both this task's own negative_acceptance,
 "Wrong project/manifest ... rejected" (see the schema module's own
 docstring for the full disclosed reading).

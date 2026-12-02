@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy | C-GPU-01, C-PROV-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records | C-GPU-01, C-GPU-02, C-PROV-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -102,6 +102,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-MOD-01 Authorized catalog and revocation | certified | live | `packages/litellm_client/access_guard.py` :: `require_model_access` |
 | C-MOD-02 Route identity, fallback and cache provenance | certified | library-only | `packages/litellm_client/route_attestation.py` :: `attest_route` |
 | C-GPU-01 Durable exclusive device lease | provisional | operator-cli | `apps/api/app/compute/device_lease_store.py` :: `acquire_device_lease` |
+| C-GPU-02 Verified termination with a durable reconciliation record | provisional | operator-cli | `apps/api/app/compute/reconciliation_store.py` :: `update_record` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-REV-01 Reviewer identity and revocation | certified | library-only | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
 | C-REV-02 Review queue and response integrity | certified | library-only | `apps/api/app/reviews/review_queue_store.py` :: `submit_review_response` |
@@ -392,7 +393,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: Bounded schemas refuse snippets, tracebacks and prompt text.
-    limits: Emitted by the private boundary module and by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b); no HTTP route emits through it; see R02.
+    limits: Emitted by the private boundary module, by the BYOC Kubernetes provider commands (`python -m workers.training byoc-kubernetes ...`, FTF-0804-P3b) and by the verified-termination commands (the closed `reconciliation_alert` kind, FTF-0808-P2); no HTTP route emits through it; see R02.
   - id: C-EGR-01
     title: Canary secrets and egress capture verification
     areas: [zero_egress_qualification, zero_egress_canary, secret_leakage]
@@ -502,6 +503,25 @@ controls:
     entry: [workers/training/__main__.py]
     proof: Partial unique indexes make one active lease per device and per holder; fencing epoch from one sequence; real Postgres in CI with row-level security.
     limits: No real NVIDIA GPU (BLOCKED_EXTERNAL); no expiry or reaping (FTF-0802); see R05.
+  - id: C-GPU-02
+    title: Verified termination with a durable reconciliation record
+    areas: [tenant_isolation_rls]
+    status: provisional
+    tasks: [FTF-0808]
+    implementation:
+      - apps/api/app/compute/reconciliation_store.py::insert_record
+      - apps/api/app/compute/reconciliation_store.py::update_record
+      - apps/api/alembic/versions/0052_compute_reconciliations.py::upgrade
+      - workers/training/reconciliation_binding.py::SqlReconciliationStore
+      - workers/training/verified_termination.py::terminate_and_verify
+    tests:
+      - tests/tasks/test_ftf_0808.py
+      - tests/tasks/test_ftf_0808_p2.py
+      - tests/integration/test_ftf_0808_p2_reconciliation.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: A TERMINATING record is written before any provider call; CLEARED needs a verified terminate and an absent read-back; writes are fenced by generation; row-level security, column grants without DELETE and a trigger that keeps CLEARED final run on real Postgres in CI; a Job a finalizer keeps alive ends RECONCILIATION_REQUIRED with one content-free alert on a real kind cluster.
+    limits: The local path ran on a simulated GPU inventory only (owner rule 2026-12-02; real-GPU command in docs/certifications/gpu-owed.md); the Temporal activity registration is FTF-0801; a cleared BYOC record whose Job was removed outside the provider leaves its job lease to FTF-0802 expiry; see R05.
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
