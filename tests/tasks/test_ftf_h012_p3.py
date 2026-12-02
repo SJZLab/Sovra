@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-# mypy: disable-error-code="union-attr,arg-type,return-value,func-returns-value,misc,attr-defined"
+# mypy: disable-error-code="union-attr,arg-type,return-value,func-returns-value,misc,attr-defined,assignment,name-defined,method-assign,valid-type"
 """FTF-H012-P3 negative-test proof -- the REST JSON / agent-trace source connector on the shared
 ingestion contract (FINE_TUNING_FACTORY_RELEASE_1.md Section 67.1 "REST JSON/JSONL" and "Agent
 traces / production conversations" rows), without services.
