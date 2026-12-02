@@ -2701,6 +2701,78 @@ def section_m() -> None:
     result, *_ = local([], alerts=Alerts(fail=True))
     check("M17", "an undeliverable alert is counted", result.alerts_undelivered == 1)
 
+    # The "unbound" marker (Control-plane conditions): one constant, never a real project.
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    from sqlalchemy.dialects.postgresql import UUID as PgUUID
+
+    from app.projects.project_schema import Project
+
+    try:
+        uuid.UUID(sw.UNBOUND_PROJECT)
+        parses = True
+    except ValueError:
+        parses = False
+    try:
+        bk.BYOCKubernetesProvider(
+            kubectl=t4.FakeK8s(),
+            organization_id=t4.ORG,
+            project_id=sw.UNBOUND_PROJECT,
+            namespace=t4.NS,
+        )
+        provider_accepts = True
+    except ValueError:
+        provider_accepts = False
+    try:
+        worker._canonical_uuid(sw.UNBOUND_PROJECT)
+        cli_accepts = True
+    except ValueError:
+        cli_accepts = False
+    check(
+        "M23",
+        "the 'unbound' marker can never be a project: project ids are UUIDs (projects.id is a "
+        "UUID column) and the marker is refused where a project is bound (the BYOC provider, the "
+        "worker CLI's canonical-UUID check)",
+        not parses
+        and isinstance(Project.__table__.c.id.type, PgUUID)
+        and not provider_accepts
+        and not cli_accepts
+        and sw.UNBOUND_PROJECT == "unbound",
+    )
+    # FTF-0808's local reconcile reads a record's project as given ("no project" is carried, not
+    # matched against a project): a stored "unbound" record re-drives to CLEARED.
+    key = f"{org}/{a}/{a}"
+    store = MemStore()
+    store.rows[key] = vt.ReconciliationRecord(
+        key,
+        org,
+        sw.UNBOUND_PROJECT,
+        a,
+        a,
+        "local_nvidia",
+        "RECONCILIATION_REQUIRED",
+        1,
+        "attempts_exhausted",
+        True,
+        "r",
+    )
+    saved_sleep = worker.VERIFIED_SLEEP
+    worker.VERIFIED_SLEEP = _no_sleep
+    try:
+        result = worker._verified_run(
+            LocalPort({a: ["holder-a", "active"]}),
+            store,
+            None,
+            reconcile_key=key,
+            reconcile_as=("local_nvidia", None, "holder-a"),
+        )
+    finally:
+        worker.VERIFIED_SLEEP = saved_sleep
+    check(
+        "M24",
+        "`device-lease reconcile` of an 'unbound' record: CLEARED, the marker carried unchanged",
+        result.status == "CLEARED" and store.rows[key].project_id == sw.UNBOUND_PROJECT,
+    )
+
     # The live caller.
     saved = {n: getattr(worker, n) for n in (*CLI_SAVED, "UNBEATEN_CLAIMS", "LEASE_STORE")}
     try:
