@@ -37,7 +37,7 @@ import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -553,10 +553,12 @@ def main() -> None:
     ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
         out, err = io.StringIO(), io.StringIO()
         saved_facts = cli_module.TRAINER_FACTS
-        cli_module.TRAINER_FACTS = lambda environ, org: facts
+        cli_module.TRAINER_FACTS = cast(Any, lambda environ, org: facts)
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli_module.main(["device-lease", "sweep", *argv], environ, host=host)
+                rc = cli_module.main(
+                    ["device-lease", "sweep", *argv], environ, host=cast(Any, host)
+                )
         finally:
             cli_module.TRAINER_FACTS = saved_facts
         lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]

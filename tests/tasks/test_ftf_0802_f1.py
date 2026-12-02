@@ -33,7 +33,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -198,7 +198,7 @@ def part_p() -> None:
 
     stranger_ticks = real.leader_start_ticks + 1 if real else 0
     verdict = pi.kill_group_and_verify(
-        pi.TrainerIdentity(real.host_id, real.boot_id, real.pgid, real.leader_pid, stranger_ticks)  # type: ignore[union-attr]
+        pi.TrainerIdentity(real.host_id, real.boot_id, real.pgid, real.leader_pid, stranger_ticks)
         if real
         else ident(),
         grace_seconds=0.3,
@@ -211,7 +211,7 @@ def part_p() -> None:
     other_host = pi.kill_group_and_verify(
         pi.TrainerIdentity(
             "b" * 64, real.boot_id, real.pgid, real.leader_pid, real.leader_start_ticks
-        )  # type: ignore[union-attr]
+        )
         if real
         else ident(),
         grace_seconds=0.3,
@@ -224,7 +224,7 @@ def part_p() -> None:
     old_boot = pi.kill_group_and_verify(
         pi.TrainerIdentity(
             real.host_id, "f" * 8 + BOOT[8:], real.pgid, real.leader_pid, real.leader_start_ticks
-        )  # type: ignore[union-attr]
+        )
         if real
         else ident(),
         grace_seconds=0.3,
@@ -316,6 +316,10 @@ def code(result: Any) -> str | None:
     return result.code if isinstance(result, sup.AxolotlRunError) else None
 
 
+def no_identity(pid: int) -> pi.TrainerIdentity | None:
+    return None
+
+
 def part_g() -> None:
     marker = Path(tempfile.mkdtemp(prefix="ftf0802f1-m-")) / "ran"
     seen: list[Any] = []
@@ -357,11 +361,11 @@ def part_g() -> None:
         code(result) == "trainer_identity_unrecorded" and not marker.exists() and took < 10,
     )
     real_identity_of = sup.identity_of
-    sup.identity_of = lambda pid: None  # type: ignore[assignment]
+    sup.identity_of = no_identity  # type: ignore[assignment]
     try:
         result, _, _ = run_child(["sh", "-c", f"touch {marker}"], 30.0, record=record)
     finally:
-        sup.identity_of = real_identity_of  # type: ignore[assignment]
+        sup.identity_of = real_identity_of
     check(
         "G2",
         "an unreadable identity is trainer_identity_unrecorded and the trainer never runs",
@@ -548,7 +552,8 @@ def part_g() -> None:
 
 class Host:
     def __init__(self, gpus: Any = (DEVICE,), apps: Any = ()) -> None:
-        self.gpus, self.apps, self.calls = gpus, apps, []
+        self.gpus, self.apps = gpus, apps
+        self.calls: list[tuple[str, ...]] = []
 
     def _answer(self, value: Any) -> CommandResult:
         if value is None:
@@ -604,7 +609,8 @@ class Store:
 
 class Facts:
     def __init__(self, trainers: Any = (), due: Any = True) -> None:
-        self._trainers, self._due, self.calls = trainers, due, []
+        self._trainers, self._due = trainers, due
+        self.calls: list[tuple[str, uuid.UUID]] = []
 
     def trainers(self, lease_id: uuid.UUID) -> list[Any]:
         self.calls.append(("trainers", lease_id))
@@ -775,7 +781,7 @@ def part_l() -> None:
     store = Store()
     host = Host(apps=lambda: "".join(f"{DEVICE}, 99\n" for _ in order if not order))
 
-    def kill(identity: Any) -> str:
+    def kill_in_order(identity: Any) -> str:
         order.append("kill")
         return pi.GONE
 
@@ -785,7 +791,7 @@ def part_l() -> None:
 
     store.release = release  # type: ignore[method-assign]
     facts = Facts([trainer, ident(leader_pid=FAKE_PID + 1, pgid=FAKE_PID + 1)])
-    result = term(provider(store, host, facts, kill))
+    result = term(provider(store, host, facts, kill_in_order))
     check(
         "L2",
         "every recorded trainer is killed and verified, the device probed empty, THEN released (in that order)",
@@ -806,13 +812,14 @@ def part_l() -> None:
         "no trainer recorded, past expiry + grace, and only another device busy: released",
         outcome(result) == ("TERMINATED", None) and len(store.released) == 1,
     )
-    for label, kwargs, expected in (
+    bad_args: list[tuple[str, dict[str, Any], str]] = [
         ("another holder", {"holder": "holder-2"}, "lease_holder_mismatch"),
         ("a stale epoch", {"epoch": 6}, "stale_epoch"),
         ("an epoch of 0", {"epoch": 0}, "invalid_request"),
         ("a bool epoch", {"epoch": True}, "invalid_request"),
         ("an empty holder", {"holder": ""}, "invalid_request"),
-    ):
+    ]
+    for label, kwargs, want_code in bad_args:
         store = Store()
         facts = Facts([trainer])
         killed: list[Any] = []
@@ -821,8 +828,8 @@ def part_l() -> None:
         )
         check(
             "L3",
-            f"{label}: REFUSED {expected}, nothing killed, probed or released (B3)",
-            outcome(result) == ("REFUSED", expected)
+            f"{label}: REFUSED {want_code}, nothing killed, probed or released (B3)",
+            outcome(result) == ("REFUSED", want_code)
             and killed == []
             and facts.calls == []
             and store.released == [],
@@ -850,7 +857,11 @@ def part_l() -> None:
     trainer_proc = group("sleep 600 & wait")
     time.sleep(0.3)
     real = pi.identity_of(trainer_proc.pid)
-    kids = [m.pid for m in (pi.members(real) or []) if real and m.pid != real.leader_pid]
+    kids = [
+        m.pid
+        for m in (pi.members(real) if real else None) or []
+        if real and m.pid != real.leader_pid
+    ]
     store = Store()
 
     def apps() -> str:
@@ -984,7 +995,7 @@ def part_v() -> None:
         and not valid(request(provider="byoc_kubernetes", holder_ref=None, fencing_epoch=0)),
     )
     seen = LocalSeen()
-    port = vt.adapt_local_nvidia_provider(seen)  # type: ignore[arg-type]
+    port = vt.adapt_local_nvidia_provider(seen)
     unbound = asyncio.run(port.terminate(LEASE))
     check(
         "V2",
@@ -1001,14 +1012,14 @@ def part_v() -> None:
         bound is not port and seen.calls == [(LEASE, "holder-9", 42)],
     )
     plain = SimpleNamespace(terminate=None)
-    check("V2", "a port without `bound` is returned as is", vt.bind_port(plain, request()) is plain)  # type: ignore[arg-type]
+    check("V2", "a port without `bound` is returned as is", vt.bind_port(plain, request()) is plain)
     seen = LocalSeen()
     result = asyncio.run(
         vt.terminate_and_verify(
             request(holder_ref="holder-1", fencing_epoch=13),
-            provider=vt.adapt_local_nvidia_provider(seen),  # type: ignore[arg-type]
+            provider=vt.adapt_local_nvidia_provider(seen),
             store=Records(),
-            alerts=Alerts(),
+            alerts=cast(Any, Alerts()),
             sleep=no_sleep,
         )
     )
@@ -1021,9 +1032,9 @@ def part_v() -> None:
     result = asyncio.run(
         vt.terminate_and_verify(
             request(provider="byoc_kubernetes", holder_ref=None, fencing_epoch=5),
-            provider=vt.adapt_byoc_provider(byoc),  # type: ignore[arg-type]
+            provider=vt.adapt_byoc_provider(byoc),
             store=Records(),
-            alerts=Alerts(),
+            alerts=cast(Any, Alerts()),
             sleep=no_sleep,
         )
     )
@@ -1044,9 +1055,9 @@ def part_v() -> None:
     result = asyncio.run(
         vt.terminate_and_verify(
             request(),
-            provider=vt.adapt_local_nvidia_provider(blocked_provider),  # type: ignore[arg-type]
+            provider=vt.adapt_local_nvidia_provider(blocked_provider),
             store=records,
-            alerts=Alerts(),
+            alerts=cast(Any, Alerts()),
             sleep=no_sleep,
         )
     )
@@ -1121,7 +1132,7 @@ def part_c() -> None:
             lease_store=Store(),  # type: ignore[arg-type]
         )
     finally:
-        cli.TRAINER_FACTS = real_facts  # type: ignore[assignment]
+        cli.TRAINER_FACTS = real_facts
     check(
         "C2",
         "`device-lease terminate` builds the trainer facts for the organization and releases only after verifying",

@@ -40,7 +40,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -616,7 +616,9 @@ def main() -> None:
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli_module.main(["device-lease", *argv], cli_env, host=SimulatedGpuHost())
+                rc = cli_module.main(
+                    ["device-lease", *argv], cli_env, host=cast(Any, SimulatedGpuHost())
+                )
         finally:
             cli_module.BYOC_IDENTITY_KEY = saved
         try:
