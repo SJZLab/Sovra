@@ -4537,7 +4537,22 @@ def part_x() -> None:
             )
 
 
+def _bound_runaways() -> None:
+    """A mutant that turns a read/part loop into an endless one must die fast, not starve the
+    machine: the proof runs in ~5 s, so 120 s of wall clock and 4 GiB of address space are far
+    above its real needs and far below a CI runner's limits."""
+    import resource
+    import signal
+
+    signal.alarm(120)
+    _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = 4 * 1024**3
+    if hard == resource.RLIM_INFINITY or hard > limit:
+        resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+
 def main() -> None:
+    _bound_runaways()
     part_x()
     part_k()
     part_g()
