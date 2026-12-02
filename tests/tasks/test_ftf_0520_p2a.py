@@ -70,6 +70,9 @@ class World:
         for role in Role:
             self.memberships[(ISSUER, f"u-{role.value}", ORG1)] = role
         self.memberships[(ISSUER, "u-org2-admin", ORG2)] = Role.ORGANIZATION_ADMIN
+        # A lookup that ever returned a value outside the six roles must still be refused.
+        self.memberships[(ISSUER, "u-stray", ORG1)] = "superuser"
+        self.memberships[(ISSUER, "u-stray-case", ORG1)] = " VIEWER "
 
     def resolve(self, request: Any) -> AuthenticatedPrincipal | None:
         subject = request.headers.get("x-test-subject")
@@ -134,6 +137,8 @@ def behaviour_problems(module: types.ModuleType) -> list[str]:
         ("a missing organization", get("u-viewer", uuid.uuid4(), PROJECT1)),
         ("another organization's project", get("u-viewer", ORG1, PROJECT2)),
         ("a member of org2 on org1's project", get("u-org2-admin", ORG1, PROJECT1)),
+        ("a role value outside the six roles", get("u-stray", ORG1, PROJECT1)),
+        ("a role value that is a role only after trimming", get("u-stray-case", ORG1, PROJECT1)),
     ):
         if (response.status_code, response.content) != (baseline.status_code, baseline.content):
             problems.append(
