@@ -163,19 +163,22 @@ class LeaseHeartbeatRow(Base):
 
     lease_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    # FTF-0809-P2 (0057): the eight beat columns are NULL only on a claim row of a lease that never
+    # beat. This module never builds one, and every path that reads a row here refuses a reaped
+    # row before reading them, so their Python types stay those of a beat row.
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=True)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     holder_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     fencing_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    worker_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    last_state: Mapped[str] = mapped_column(String(16), nullable=False)
-    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(128), nullable=True)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    last_state: Mapped[str] = mapped_column(String(16), nullable=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     expiry_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    beat_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    beat_sha256: Mapped[str] = mapped_column(String(64), nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -466,6 +469,8 @@ def expired_leases(
             ComputeDeviceLease.organization_id == context.organization_id,
             ComputeDeviceLease.state.in_(_LIVE),
             LeaseHeartbeatRow.provider == provider,
+            # FTF-0809-P2: a claim row of a lease that never beat is the orphan sweep's to drive.
+            LeaseHeartbeatRow.job_id.is_not(None),
             or_(
                 LeaseHeartbeatRow.reaped_at.is_not(None),
                 LeaseHeartbeatRow.expires_at <= func.now(),

@@ -704,6 +704,8 @@ EXPIRED_TAIL = (
     "\nFROM compute_lease_heartbeats JOIN compute_device_leases ON compute_device_leases.id = compute_lease_heartbeats.lease_id "
     "\nWHERE compute_lease_heartbeats.organization_id = %(organization_id_1)s::UUID AND compute_device_leases.organization_id = %(organization_id_2)s::UUID "
     "AND compute_device_leases.state IN (__[POSTCOMPILE_state_1]) AND compute_lease_heartbeats.provider = %(provider_1)s "
+    # FTF-0809-P2: a claim row of a lease that never beat (no job) is the orphan sweep's, never the reaper's.
+    "AND compute_lease_heartbeats.job_id IS NOT NULL "
     "AND (compute_lease_heartbeats.reaped_at IS NOT NULL OR compute_lease_heartbeats.expires_at <= now()) "
     "ORDER BY compute_lease_heartbeats.expires_at, compute_lease_heartbeats.lease_id"
 )
