@@ -1359,6 +1359,30 @@ def test_mutation_closers_3() -> None:
     )
 
 
+_RAW_TRANSPORTS = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
+
+
+def test_mlflow_routes_through_the_private_boundary() -> None:
+    """FTF-H027-P4c-B requalification (the check names the routed transport)."""
+    import ast
+
+    tree = ast.parse((ROOT / "packages/integrations/mlflow/client.py").read_text(encoding="utf-8"))
+    calls: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls[node.name] = {
+                sub.func.id if isinstance(sub.func, ast.Name) else getattr(sub.func, "attr", "")
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            }
+    check(
+        "FTF-H027-P4c-B",
+        "the MLflow client's one transport is _registry_fetch (the boundary's registry surface)",
+        "_registry_fetch" in calls.get("_call", set())
+        and not calls.get("_call", set()) & _RAW_TRANSPORTS,
+    )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
