@@ -1319,12 +1319,14 @@ def _sweep_bindings(
     args: argparse.Namespace, environ: Mapping[str, str], contexts: tuple[str, ...]
 ) -> dict[str, frozenset[str]]:
     """Which organizations each kube context may serve: `--bind CONTEXT=ORG[,ORG...]`
-    (repeatable) or SOVRA_SWEEP_BINDINGS (the same entries, `;`-separated), in the deployment
+    (repeatable) or SOVRA_SWEEP_BINDINGS (the same entries, `;`-separated, each entry trimmed),
+    in the deployment
     configuration that lists the contexts. A cluster's own labels never bind an organization to
     it. A context left unbound is not an error here: its pass is BLOCKED with an alert."""
     given = list(args.bind or [])
     if not given:
-        given = [p.strip() for p in environ.get(SWEEP_BINDINGS_ENV, "").split(";") if p.strip()]
+        parts = [part.strip() for part in environ.get(SWEEP_BINDINGS_ENV, "").split(";")]
+        given = [part for part in parts if part]
     out: dict[str, frozenset[str]] = {}
     for entry in given:
         context, sep, orgs = entry.partition("=")
@@ -1332,7 +1334,8 @@ def _sweep_bindings(
             raise ValueError("a binding names no configured kube context")
         if context in out:
             raise ValueError("a kube context is bound twice")
-        ids = [part.strip() for part in orgs.split(",")]
+        # Exact ids only: no padding, no case folding (a canonical UUID is lowercase).
+        ids = orgs.split(",")
         for org in ids:
             _canonical_uuid(org)
         if len(set(ids)) != len(ids):
