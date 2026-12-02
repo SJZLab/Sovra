@@ -446,3 +446,22 @@ test("EN-r1 English network errors are unchanged: the raw message as data", asyn
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(want));
   }
 });
+
+test("AR-9 (r2) an unreadable reply to the decision never says nothing was changed", async () => {
+  await loaded();
+  review(ISSUE_OPEN);
+  type(reasonBox(), "because");
+  fireEvent.click(screen.getByLabelText(`الموضع ${ar(0)}`));
+  replies["POST resolve-issue"] = "html";
+  await submit();
+  const alert = screen.getByRole("alert").textContent!;
+  expect(alert).toBe(M0516.unreadableWriteReply.ar);
+  expect(alert).not.toContain("لم يتم تغيير");
+  expect(calls.filter((c) => c.init.method === "POST")).toHaveLength(1);
+});
+
+test("AR-10 the Arabic severity words are the report screen's (strings_0520)", async () => {
+  const { M0520 } = await import("../components/dataset-factory/strings_0520");
+  expect(VOCAB_0516.blocking!.ar).toBe(M0520.blocking.ar);
+  expect(M0516.issueCounts.ar).toContain(`{warning} ${M0520.warning.ar}`);
+});

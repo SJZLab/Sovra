@@ -101,6 +101,10 @@ export const M0516 = {
   networkError: { en: "network error: {reason}", ar: "خطأ في الشبكة: {reason}" },
   unknownError: { en: "unknown error", ar: "خطأ غير معروف" },
   unreachable: { en: "could not reach the server", ar: "تعذّر الوصول إلى الخادم" },
+  unreadableWriteReply: {
+    en: "The server answered, but this page could not read the result.",
+    ar: "ردّ الخادم، لكن تعذّر على هذه الصفحة قراءة النتيجة.",
+  },
   unreadableReply: {
     en: "The server sent a response this page cannot read. Nothing was changed.",
     ar: "أرسل الخادم استجابة لا تستطيع هذه الصفحة قراءتها. لم يتم تغيير أي شيء.",

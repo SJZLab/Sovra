@@ -160,7 +160,7 @@ type ErrorView =
   | {
       key: M0516Key;
       vars?: Record<string, string>;
-      cause?: "unreachable" | "unreadable" | "other";
+      cause?: "unreachable" | "unreadable" | "unreadable-write" | "other";
     };
 
 async function readErrorDetail(response: Response): Promise<ErrorView> {
@@ -173,10 +173,12 @@ async function readErrorDetail(response: Response): Promise<ErrorView> {
   return { key: "requestFailed", vars: { status: String(response.status) } };
 }
 
-function networkError(caught: unknown): ErrorView {
+function networkError(caught: unknown, write = false): ErrorView {
   const cause =
     caught instanceof SyntaxError
-      ? "unreadable"
+      ? write
+        ? "unreadable-write"
+        : "unreadable"
       : caught instanceof TypeError
         ? "unreachable"
         : "other";
@@ -557,6 +559,8 @@ export function DatasetIssueResolutionUI({
     // unreadable reply, or unknown), the way ui/errors.ts networkError does; English is unchanged.
     if (lang !== "en" && e.key === "networkError") {
       if (e.cause === "unreadable") return tr("unreadableReply");
+      // A write whose reply could not be read may have been recorded: never "nothing was changed".
+      if (e.cause === "unreadable-write") return tr("unreadableWriteReply");
       return fill(tr("networkError"), {
         reason: tr(e.cause === "unreachable" ? "unreachable" : "unknownError"),
       });
@@ -796,7 +800,7 @@ export function DatasetIssueResolutionUI({
       await load();
       return;
     } catch (caught) {
-      if (!stale()) setError(networkError(caught));
+      if (!stale()) setError(networkError(caught, true));
     } finally {
       if (!stale()) setSubmitting(false);
     }
