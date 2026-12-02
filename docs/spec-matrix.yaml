@@ -10006,11 +10006,17 @@ FTF-0808:
   notes: >-
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     PROVISIONAL: workers/training/verified_termination.py (the activity, over injected provider,
-    reconciliation-store and alert ports). The durable record store adapter and the Temporal
-    activity registration are not built here (no schema change; no worker host yet).
+    reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
+    ENABLE + FORCE, column grants without DELETE, a fenced trigger keeping CLEARED final),
+    app/compute/reconciliation_store.py and workers/training/reconciliation_binding.py (generation-
+    fenced writes, scope digest), the live callers `device-lease terminate-verified|reconcile` and
+    `byoc-kubernetes terminate-verified|reconcile` over the real providers, and the closed
+    reconciliation_alert event; proven on live Postgres (test_ftf_0808_p2_reconciliation.py) and on
+    kind (byoc-kubernetes-integration). The local path ran on a simulated GPU inventory (owner rule
+    2026-12-02, docs/certifications/gpu-owed.md). The Temporal activity registration is FTF-0801.
   proof_state: L1-PROVEN
-  proving_symbol: ''
-  proving_test: tests/tasks/test_ftf_0808.py
+  proving_symbol: terminate_and_verify
+  proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
   certification_state: NONE
   criticality: MUST
@@ -12340,16 +12346,26 @@ FTF-1503:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1503.py
 FTF-1504:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: IDOR suite
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
-    FTF-1501
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-14; scenarios=Q24, Q25, Q26; deps=FTF-0106, FTF-0501,
+    FTF-1501. Test-only (PR #1158); the production defects the suite found are fixed in child
+    slice FTF-1504-F2 (PR #1184). Registry generated from the real create_app() (gate:
+    tests/tasks/test_ftf_1504.py; the live run also refuses on drift). Live matrix
+    tests/security/idor_live.py on PostgreSQL 16 + SeaweedFS (job idor-suite-integration): every
+    route-verb x row slot (path, project_id query, request body) x foreign_org / foreign_project /
+    never-issued, for every role its guard admits plus one refused role; response AND DB /
+    object-store / outbound digests compared; zero outbound calls before a refusal (model names:
+    the acting tenant's own gateway only, ruled 2026-12-02); S3 grant/key/identity layer; five
+    real protections broken in-process, each RED. BLOCKED_EXTERNAL: probe model_id only.
+    PROVISIONAL / L1-PROVEN, awaiting Control-plane L2.
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1504.py
 FTF-1505:
   certification_state: CERTIFIED
   criticality: MUST
