@@ -336,6 +336,39 @@ def main() -> int:
         ),
     )
 
+    # --- boundary and report-shape faults found by the mutation gate ----------------------------
+    one = {"prompt_tokens": 1, "completion_tokens": 1}
+    check(
+        "one prompt and one completion token is ready",
+        run(chat=lambda b: (200, good_answer(b, usage=one)))[0].ready,
+    )
+    smoke(
+        "served name compared exactly (case)",
+        "inference_probe_failed",
+        lambda b: good_answer(b, model=SERVED.upper()),
+    )
+    smoke(
+        "served name compared exactly (padding)",
+        "inference_probe_failed",
+        lambda b: good_answer(b, model=f" {SERVED} "),
+    )
+    expected = shc.HealthReport(True, False, "served_model_missing", False, (("models", 3),))
+    check(
+        "report to_dict is exactly the content-free shape",
+        expected.to_dict()
+        == {
+            "live": True,
+            "ready": False,
+            "code": "served_model_missing",
+            "unsafe": False,
+            "steps": [{"step": "models", "elapsed_ms": 3}],
+        },
+    )
+    check(
+        "an unsafe report says so",
+        shc.HealthReport(True, False, "x", True).to_dict()["unsafe"] is True,
+    )
+
     # --- the controller's own probe is this adapter (live caller) -------------------------------
     nothing: Any = None  # the probe choice happens at construction; nothing else is touched
     org = uuid.uuid4()
