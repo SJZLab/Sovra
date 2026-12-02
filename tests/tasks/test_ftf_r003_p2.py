@@ -58,6 +58,7 @@ from scripts.architecture_lock import (  # noqa: E402
     load_json,
     validate_instance,
 )
+from workers.data.immutable_split_manifest import role_sha256  # noqa: E402
 from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_run as tr  # noqa: E402
 from workers.training.adapters.axolotl_adapter import component_lock as lock  # noqa: E402
@@ -215,8 +216,10 @@ def preflight_suite() -> None:
 
     final = fix.build()
     final_splits = [
-        cc.DatasetSplit("train", fix.TRAIN_SHA, final.train),
-        cc.DatasetSplit("final_qualification", fix.VALIDATION_SHA, final.validation),
+        fix.split("train", final.train, final.train_rows),
+        fix.split(
+            "final_qualification", final.validation, fix.assignment_rows("final_qualification", 2)
+        ),
     ]
     expect(
         "final qualification split",
@@ -231,7 +234,9 @@ def preflight_suite() -> None:
 # -- the supervisor against misbehaving children -------------------------------------------------
 
 
-def compiled_job() -> tuple[fix.Case, cc.CompiledAxolotlInputs, Path]:
+def compiled_job(
+    splits: Callable[[fix.Case], list[cc.DatasetSplit]] | None = None,
+) -> tuple[fix.Case, cc.CompiledAxolotlInputs, Path]:
     from workers.training.training_job_preparation import prepare_training_job
 
     case = fix.build()
@@ -249,7 +254,7 @@ def compiled_job() -> tuple[fix.Case, cc.CompiledAxolotlInputs, Path]:
         job_directory=prepared.job_directory,
         base_directory=prepared.base.directory,
         renderer=prepared.chat_renderer,
-        splits=case.splits(),
+        splits=case.splits() if splits is None else splits(case),
     )
     return case, compiled, prepared.job_directory
 
@@ -1265,6 +1270,447 @@ def stage_suite() -> None:
     )
 
 
+# -- the P1 certification advisories (now P2's DoD) ----------------------------------------------
+
+
+def _published_job() -> tuple[fix.Case, cc.CompiledAxolotlInputs, Path, str]:
+    """A compiled job that ran to completion under a stand-in trainer (synthetic output, passing
+    load-back verdict), so `<job>/publication.json` lists checkpoints 4 and 8."""
+    case, compiled, job = compiled_job()
+    out = job / "output"
+    source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+    report = Path(tempfile.mkdtemp(prefix="ftfr003-rep-")) / "report.json"
+    report.write_text(
+        json.dumps({"loaded": True, "adapter_tensors": 4, "finite": True, "max_logit_delta": 0.5})
+        + "\n"
+    )
+    stand_in = interpreter(
+        f'if [ "$2" = "-m" ]; then cp -r {source} {out}; exit 0; fi\ncat {report}\nexit 0\n'
+    )
+    supervise(compiled, job, stand_in)
+    return case, compiled, job, stand_in
+
+
+def _rewritten(compiled: cc.CompiledAxolotlInputs, document: dict[str, Any], name: str) -> Any:
+    """`compiled` pointing at a config written after compile, with its hash recorded (the case
+    where the config hash check alone cannot catch the swap)."""
+    raw = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    path = compiled.config_path.with_name(name)
+    path.write_bytes(raw)
+    return dataclasses.replace(
+        compiled,
+        config_path=path,
+        config=types.MappingProxyType(document),
+        config_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def advisory_suite() -> None:
+    record = Path(tempfile.mkdtemp(prefix="ftfr003-adv-"))
+    launched = interpreter(f"touch {record}/launched\nexit 1\n")
+
+    # 1. inputs bound: config names exactly the compiled files, which still hash as compiled.
+    case, compiled, job = compiled_job()
+    axl = job / cc.COMPILE_DIRECTORY
+    train_file, validation_file = axl / "train.jsonl", axl / "validation.jsonl"
+    base = json.loads(compiled.config_path.read_bytes())
+
+    def guarded(edit: Callable[[dict[str, Any]], object]) -> Callable[[], None]:
+        cfg = json.loads(json.dumps(base))
+        edit(cfg)
+        return lambda: cc.check_axolotl_config(cfg, job)
+
+    (axl / "other.jsonl").write_bytes(train_file.read_bytes())
+    for label, edit, code in (
+        (
+            "datasets names validation.jsonl",
+            lambda c: c["datasets"][0].update(path=str(validation_file)),
+            "dataset_path_not_bound",
+        ),
+        (
+            "test_datasets names train.jsonl",
+            lambda c: c["test_datasets"][0].update(path=str(train_file)),
+            "dataset_path_not_bound",
+        ),
+        (
+            "datasets names another file in <job>/axolotl",
+            lambda c: c["datasets"][0].update(path=str(axl / "other.jsonl")),
+            "dataset_path_not_bound",
+        ),
+        (
+            "test_datasets dropped",
+            lambda c: c.pop("test_datasets"),
+            "config_value_invalid",
+        ),
+    ):
+        expect(f"guard: {label}", guarded(edit), code)
+    swapped = json.loads(json.dumps(base))
+    swapped["datasets"][0]["path"], swapped["test_datasets"][0]["path"] = (
+        str(validation_file),
+        str(train_file),
+    )
+    expect(
+        "config with swapped dataset paths, rewritten after compile with a matching hash",
+        lambda: supervise(_rewritten(compiled, swapped, "swapped.yml"), job, launched),
+        "dataset_path_not_bound",
+    )
+    expect(
+        "compiled record names the files in the other order",
+        lambda: supervise(
+            dataclasses.replace(compiled, datasets=compiled.datasets[::-1]), job, launched
+        ),
+        "dataset_file_tampered",
+        "config_names_other_dataset_files",
+    )
+    kept_train, kept_validation = train_file.read_bytes(), validation_file.read_bytes()
+    try:
+        train_file.write_bytes(kept_validation)
+        validation_file.write_bytes(kept_train)
+        expect(
+            "train and validation files swapped after compile",
+            lambda: supervise(compiled, job, launched),
+            "dataset_file_tampered",
+            "dataset_file_differs_from_compiled_hash",
+        )
+        train_file.write_bytes(kept_train)
+        validation_file.write_bytes(kept_validation[:-2] + b"]\n")
+        expect(
+            "validation file edited after compile",
+            lambda: supervise(compiled, job, launched),
+            "dataset_file_tampered",
+            "dataset_file_differs_from_compiled_hash",
+        )
+        validation_file.write_bytes(kept_validation)
+        validation_file.unlink()
+        expect(
+            "validation file removed after compile (the guard's local-path check)",
+            lambda: supervise(compiled, job, launched),
+            "path_not_local",
+        )
+        validation_file.write_bytes(kept_validation)
+
+        def unreadable(path: Path) -> str:
+            raise PermissionError(path)
+
+        with unittest.mock.patch.object(sv, "_sha256_file", unreadable):
+            expect(
+                "dataset file unreadable at the pre-launch hash",
+                lambda: supervise(compiled, job, launched),
+                "dataset_file_tampered",
+                "dataset_file_unreadable",
+            )
+    finally:
+        train_file.write_bytes(kept_train)
+        validation_file.write_bytes(kept_validation)
+    check("a tampered input never launched the trainer", not (record / "launched").exists())
+
+    # 2. resume only from a checkpoint this job published, unchanged since.
+    case, compiled, job, stand_in = _published_job()
+    out = job / "output"
+    resume_base = dict(compiled.config)
+    for label, target in (
+        ("<job>/axolotl", job / cc.COMPILE_DIRECTORY),
+        ("<job>/run", job / "run"),
+        ("<job>/output itself", out),
+        ("a non-checkpoint output sub-directory", out / "checkpoint-x"),
+        ("a zero-padded checkpoint name", out / "checkpoint-04"),
+        ("a checkpoint of another job", case.root / "output" / "checkpoint-4"),
+    ):
+        target.mkdir(parents=True, exist_ok=True)
+        refusal = "resume_incompatible" if target.is_relative_to(job) else "path_not_local"
+        expect(
+            f"guard: resume from {label}",
+            functools.partial(
+                cc.check_axolotl_config,
+                {**resume_base, "resume_from_checkpoint": str(target)},
+                job,
+            ),
+            refusal,
+        )
+    for name in ("checkpoint-x", "checkpoint-04"):
+        (out / name).rmdir()
+
+    def resume(step: int, name: str) -> Any:
+        target = out / f"checkpoint-{step}"
+        return _rewritten(compiled, {**resume_base, "resume_from_checkpoint": str(target)}, name)
+
+    publication = job / "publication.json"
+    published = publication.read_bytes()
+    pristine = Path(tempfile.mkdtemp(prefix="ftfr003-pristine-")) / "output"
+    shutil.copytree(out, pristine)
+
+    def reset() -> None:
+        """Each case starts from the published state (a launched case quarantines the output)."""
+        shutil.rmtree(out, ignore_errors=True)
+        shutil.copytree(pristine, out)
+        publication.write_bytes(published)
+
+    def changed_weights() -> None:
+        weights = out / "checkpoint-4" / "adapter_model.safetensors"
+        weights.write_bytes(weights.read_bytes() + b"x")
+
+    def other_config() -> None:
+        other = json.loads(published)
+        other["training_config_sha256"] = "0" * 64
+        publication.write_text(json.dumps(other))
+
+    cases: tuple[tuple[str, Callable[[], object], int, str], ...] = (
+        (
+            "changed since publication",
+            changed_weights,
+            4,
+            "checkpoint_changed_since_publication",
+        ),
+        (
+            "with a planted file",
+            lambda: (out / "checkpoint-4" / "extra.bin").write_bytes(b"planted"),
+            4,
+            "checkpoint_changed_since_publication",
+        ),
+        (
+            "that was never published",
+            lambda: (out / "checkpoint-6").mkdir(),
+            6,
+            "checkpoint_not_published",
+        ),
+        (
+            "published under another training config",
+            other_config,
+            4,
+            "checkpoint_from_another_training_config",
+        ),
+        ("with nothing published", publication.unlink, 4, "no_published_checkpoint"),
+    )
+    for n, (label, tamper, step, reason) in enumerate(cases):
+        reset()
+        tamper()
+        expect(
+            f"resume from a checkpoint {label}",
+            functools.partial(supervise, resume(step, f"r{n}.yml"), job, launched),
+            "resume_incompatible",
+            reason,
+        )
+    reset()
+    check("an untrusted resume never launched the trainer", not (record / "launched").exists())
+    expect(
+        "resume from this job's own unchanged published checkpoint reaches the launch",
+        lambda: supervise(resume(4, "r-ok.yml"), job, launched),
+        "child_failed",
+    )
+    check("the trusted resume launched", (record / "launched").exists())
+    (record / "launched").unlink()
+
+    # 3. the split identity is computed from the served rows, never taken from the caller.
+    rows = fix.assignment_rows("train", len(fix.build().train))
+    server_train = role_sha256(rows)
+    other_rows = [dataclasses.replace(r, record_sha256="e" * 64) for r in rows]
+    for label, make, reason in (
+        (
+            "declared = the frozen hash, but other rows served",
+            lambda t: cc.DatasetSplit("train", server_train, t, other_rows),
+            "split_differs_from_frozen_manifest",
+        ),
+        (
+            "declared identity differs from the served rows",
+            lambda t: cc.DatasetSplit("train", "d" * 64, t, rows),
+            "declared_identity_differs_from_rows",
+        ),
+        (
+            "served rows carry another role",
+            lambda t: cc.DatasetSplit(
+                "train",
+                server_train,
+                t,
+                [dataclasses.replace(r, role="validation") for r in rows],
+            ),
+            "split_row_has_another_role",
+        ),
+        (
+            "served rows are plain mappings",
+            lambda t: cc.DatasetSplit(
+                "train",
+                server_train,
+                t,
+                [dataclasses.asdict(r) for r in rows],  # type: ignore[misc]
+            ),
+            "split_rows_are_not_assignment_rows",
+        ),
+        (
+            "served rows are a generator",
+            lambda t: cc.DatasetSplit("train", server_train, t, iter(rows)),  # type: ignore[arg-type]
+            "split_rows_are_not_assignment_rows",
+        ),
+        (
+            "no rows served",
+            lambda t: cc.DatasetSplit("train", server_train, t),
+            "rows_differ_from_frozen_manifest_count",
+        ),
+        (
+            "one row fewer served",
+            lambda t: cc.DatasetSplit("train", server_train, t, rows[:-1]),
+            "rows_differ_from_frozen_manifest_count",
+        ),
+    ):
+        case = fix.build()
+        check(
+            f"{label}: fixture frozen hash",
+            case.config.doc["server"]["train_role_sha256"] == server_train,
+        )
+        served = [make(case.train), fix.split("validation", case.validation, case.validation_rows)]
+        exc = expect(
+            f"stage: {label}",
+            functools.partial(run, case, splits_of=lambda _m, served=served: served),
+            "dataset_count_mismatch"
+            if reason == "rows_differ_from_frozen_manifest_count"
+            else "dataset_identity_mismatch",
+            reason,
+        )
+        check(
+            f"{label}: no trainer launched",
+            exc is not None and not (case.root / case.config.config_sha256 / "run").exists(),
+        )
+    _case, as_tuple, _job = compiled_job(
+        lambda c: [
+            cc.DatasetSplit(
+                "train", c.config.doc["server"]["train_role_sha256"], c.train, tuple(c.train_rows)
+            ),
+            fix.split("validation", c.validation, c.validation_rows),
+        ]
+    )
+    check(
+        "rows served as a tuple are accepted; the recorded identity is the computed one",
+        [f.role_sha256 for f in as_tuple.datasets]
+        == [
+            _case.config.doc["server"]["train_role_sha256"],
+            _case.config.doc["server"]["validation_role_sha256"],
+        ],
+    )
+
+    # 4. plugins: only the pinned release's own built-ins, from the axolotl distribution.
+    import axolotl.integrations.base as axl_base
+
+    real_points = metadata.entry_points(group=cc.PLUGIN_ENTRY_POINT_GROUP)
+    check(
+        "installed plugin entry points are exactly the pinned built-ins",
+        {(p.dist.name if p.dist else None, p.value.replace(":", ".")) for p in real_points}
+        == {("axolotl", name) for name in cc.PINNED_BUILTIN_PLUGINS},
+    )
+    check(
+        "the release's get_builtin_plugins() is exactly the pinned built-ins",
+        set(axl_base.get_builtin_plugins()) == set(cc.PINNED_BUILTIN_PLUGINS),
+    )
+    cc.check_installed_plugins(axl_base.get_builtin_plugins())  # the real install passes
+    third_party = metadata.EntryPoint(
+        "evil", "evil_pkg.plugin:EvilPlugin", cc.PLUGIN_ENTRY_POINT_GROUP
+    )
+    imposter = metadata.EntryPoint(
+        "expert-parallel",
+        "axolotl.integrations.expert_parallel:ExpertParallelPlugin",
+        cc.PLUGIN_ENTRY_POINT_GROUP,
+    )._for(types.SimpleNamespace(name="not-axolotl"))  # type: ignore[attr-defined]
+    real_entry_points = metadata.entry_points
+
+    def with_points(extra: Any) -> Callable[..., Any]:
+        def points(**kwargs: Any) -> Any:
+            found = list(real_entry_points(**kwargs))
+            if kwargs.get("group") == cc.PLUGIN_ENTRY_POINT_GROUP:
+                found.append(extra)
+            return found
+
+        return points
+
+    case, compiled, job = compiled_job()
+    for label, extra in (
+        ("a third-party plugin", third_party),
+        ("a built-in name from another distribution", imposter),
+    ):
+        with unittest.mock.patch.object(cc.metadata, "entry_points", with_points(extra)):
+            expect(
+                f"compile with {label} installed",
+                lambda: cc.validate_with_installed_axolotl(
+                    compiled.config_path, compiled.config_sha256
+                ),
+                "plugin_refused",
+            )
+            expect(
+                f"launch with {label} installed",
+                lambda: supervise(compiled, job, launched),
+                "plugin_refused",
+            )
+    with unittest.mock.patch.object(
+        axl_base,
+        "get_builtin_plugins",
+        lambda: (*cc.PINNED_BUILTIN_PLUGINS, "axolotl.integrations.liger.LigerPlugin"),
+    ):
+        expect(
+            "the release reports a built-in outside the pinned set",
+            lambda: cc.validate_with_installed_axolotl(
+                compiled.config_path, compiled.config_sha256
+            ),
+            "plugin_refused",
+        )
+    expect(
+        "check_installed_plugins with an extra built-in",
+        lambda: cc.check_installed_plugins(["axolotl.integrations.liger.LigerPlugin"]),
+        "plugin_refused",
+    )
+    check("a foreign plugin never launched the trainer", not (record / "launched").exists())
+
+    # 5. the offline environment is set for the validation only, then restored.
+    import axolotl.utils.config as axl_config
+
+    seen: dict[str, str | None] = {}
+    real_validate = axl_config.validate_config
+
+    def recording(cfg: Any, *a: Any, **k: Any) -> Any:
+        seen.update({name: os.environ.get(name) for name in cc.OFFLINE_ENVIRONMENT})
+        return real_validate(cfg, *a, **k)
+
+    names = sorted(cc.OFFLINE_ENVIRONMENT)
+    os.environ[names[0]] = "worker-value"
+    for name in names[1:]:
+        os.environ.pop(name, None)
+    before = dict(os.environ)
+    with unittest.mock.patch.object(axl_config, "validate_config", recording):
+        cc.validate_with_installed_axolotl(compiled.config_path, compiled.config_sha256)
+    check("validation ran with the offline flags", seen == dict(cc.OFFLINE_ENVIRONMENT))
+    check("validation leaves the worker environment unchanged", dict(os.environ) == before)
+
+    def failing(cfg: Any, *a: Any, **k: Any) -> Any:
+        raise ValueError("schema")
+
+    with unittest.mock.patch.object(axl_config, "validate_config", failing):
+        expect(
+            "validation refused by the schema",
+            lambda: cc.validate_with_installed_axolotl(
+                compiled.config_path, compiled.config_sha256
+            ),
+            "axolotl_config_rejected",
+        )
+    check("a refused validation also restores the environment", dict(os.environ) == before)
+    os.environ.pop(names[0], None)
+
+    # 6. tracker keys in their underscore forms.
+    for key, value in (
+        ("swanlab_project", "p"),
+        ("swanlab_mode", "cloud"),
+        ("swanlab_api_key", "k"),
+        ("use_swanlab", True),
+        ("swanlab", True),
+        ("trackio_project_name", "p"),
+        ("comet_project_name", "p"),
+        ("wandb_entity", "e"),
+        ("mlflow_experiment_name", "e"),
+        ("hf_mlflow_log_artifacts", True),
+        ("otel_metrics_host", "h"),
+    ):
+        expect(
+            f"guard: {key}",
+            functools.partial(cc.check_axolotl_config, {**base, key: value}, job),
+            "external_callback_refused",
+        )
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     preflight_suite()
@@ -1274,6 +1720,7 @@ def main() -> None:
     synthetic_lock_suite()
     load_check_suite()
     stage_suite()
+    advisory_suite()
     for line in BLOCKED:
         print(line)
     if FAILURES:

@@ -15,9 +15,14 @@ job with a typed reason (Control-plane ruling 5):
      refused there before any of its conversations is read (Law 12);
   4. `supervise_axolotl_run` (FTF-R003-P2): the pinned release, launched and supervised.
 
-`splits_of(mounted)` names the job's mounted splits (role, frozen-manifest identity,
-conversations); it is called twice (training conversations for the FTF-0707 check, then the
-compile), so its conversations must be re-readable.
+`splits_of(mounted)` names the job's mounted splits (role, declared identity, conversations, and
+the split's served FTF-0519 assignment rows); it is called twice (training conversations for the
+FTF-0707 check, then the compile), so its conversations must be re-readable. The identity bound to
+the frozen manifest is the one the compiler computes from the served rows, never the declared one.
+Disclosed remainder: the rows bind the split's membership (record ids, record / normalized hashes,
+groups) and count; re-hashing each conversation to its row's `normalized_sha256` needs the
+record's FTF-0506 metadata, which `TrainingConversation` does not carry -- that per-record content
+binding belongs to the mount (FTF-0801 receive), which serves conversations from those rows.
 
 Disclosed: the signed job-spec receive and the dispatcher that calls this stage on a claimed job
 are FTF-0801 (with the FTF-0803-P2 lease and FTF-0802 heartbeat); this stage is their entry into

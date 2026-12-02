@@ -10,7 +10,13 @@ complete, loadable artifact. In order:
 
   1. config: the config path is a local absolute file inside `<job>/axolotl/` (a URL or any other
      path is `config_url_refused`); its bytes still hash to the compiled `config_sha256`
-     (`config_file_tampered`); the P1 default-deny guard runs again on what is on disk;
+     (`config_file_tampered`); the P1 default-deny guard runs again on what is on disk (which also
+     pins `datasets` / `test_datasets` to the compiled `train.jsonl` / `validation.jsonl`);
+  1a. inputs, immediately before launch: each compiled dataset file still hashes to the sha256
+     the compiler recorded (`dataset_file_tampered`); the plugins the release would load are still
+     only its pinned built-ins (`plugin_refused`, P1 `check_installed_plugins`); a resume names a
+     checkpoint this job published, unchanged since (`resume_incompatible`,
+     `trusted_resume_checkpoint`);
   2. component lock: the installed axolotl matches its `uv.lock` entry (`component_lock_mismatch`,
      FTF-R003-P2 `component_lock.py`), and the receipt carries the lock entry's sha256;
   3. launch: an argument array, never a shell -- `<interpreter> -I -m axolotl.cli.train <config>`
@@ -84,6 +90,7 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     AxolotlConfigError,
     CompiledAxolotlInputs,
     check_axolotl_config,
+    check_installed_plugins,
 )
 
 __all__ = [
@@ -94,6 +101,7 @@ __all__ = [
     "PublishedFiles",
     "child_environment",
     "supervise_axolotl_run",
+    "trusted_resume_checkpoint",
     "verify_run_outputs",
 ]
 
@@ -114,10 +122,12 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "component_lock_mismatch",
     "config_file_tampered",
     "config_url_refused",
+    "dataset_file_tampered",
     "device_invalid",
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
+    "resume_incompatible",
     "time_limit_exceeded",
 )
 
@@ -375,6 +385,55 @@ def _load_back(
     return delta
 
 
+def trusted_resume_checkpoint(job_directory: Path, step: int, training_config_sha256: str) -> Path:
+    """A checkpoint of this job that this supervisor published, unchanged since: its files re-hash
+    to the published manifest, and it was trained under the same resolved config. Anything else
+    is `resume_incompatible` (Section 17: never a silent restart)."""
+    try:
+        document = json.loads((job_directory / "publication.json").read_text("ascii"))
+    except (OSError, ValueError):
+        raise _fail("resume_incompatible", "no_published_checkpoint") from None
+    if type(document) is not dict or document.get("training_config_sha256") != (
+        training_config_sha256
+    ):
+        raise _fail("resume_incompatible", "checkpoint_from_another_training_config")
+    entries = [
+        c for c in document.get("checkpoints", []) if type(c) is dict and c.get("step") == step
+    ]
+    if len(entries) != 1:
+        raise _fail("resume_incompatible", "checkpoint_not_published")
+    directory = job_directory / "output" / f"checkpoint-{step}"
+    if not directory.is_dir():
+        raise _fail("resume_incompatible", "published_checkpoint_missing")
+    current = _publish(directory, step)
+    if [list(f) for f in current.files] != entries[0].get("files"):
+        raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    if current.manifest_sha256 != entries[0].get("manifest_sha256"):
+        raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    return directory
+
+
+def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], job: Path) -> None:
+    """Immediately before launch: the compiled dataset files are the ones the config names and
+    still hash to what the compiler recorded; no plugin outside the pinned built-ins is
+    installed; a resume names a trusted checkpoint of this job."""
+    named = [entry["path"] for key in ("datasets", "test_datasets") for entry in config[key]]
+    if named != [str(file.path) for file in compiled.datasets]:
+        raise _fail("dataset_file_tampered", "config_names_other_dataset_files")
+    for file in compiled.datasets:
+        try:
+            digest = _sha256_file(file.path)
+        except OSError:
+            raise _fail("dataset_file_tampered", "dataset_file_unreadable") from None
+        if digest != file.sha256:
+            raise _fail("dataset_file_tampered", "dataset_file_differs_from_compiled_hash")
+    check_installed_plugins()
+    if "resume_from_checkpoint" in config:
+        checkpoint = Path(config["resume_from_checkpoint"])
+        step = int(checkpoint.name.removeprefix("checkpoint-"))
+        trusted_resume_checkpoint(job, step, compiled.training_config_sha256)
+
+
 def _quarantine(job_directory: Path, output_directory: Path) -> None:
     if output_directory.exists():
         target = job_directory / "quarantine"
@@ -422,6 +481,7 @@ def supervise_axolotl_run(
         raise AxolotlRunError(
             "component_lock_mismatch", "installed_axolotl_differs_from_lock", state=STATE_BLOCKED
         ) from None
+    _check_inputs(compiled, config, job_directory)
 
     output_directory = Path(config["output_dir"])
     if "resume_from_checkpoint" not in config and output_directory.exists():

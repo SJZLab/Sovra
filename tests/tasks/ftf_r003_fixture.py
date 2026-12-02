@@ -9,6 +9,7 @@ conversations. Nothing here is a stand-in for Axolotl: tests run the pinned rele
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+from workers.data.immutable_split_manifest import AssignmentRow, role_sha256  # noqa: E402
 from workers.training import chat_template_validation as ctv  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 
@@ -33,8 +35,34 @@ sys.modules["ftf0707_task"] = t7
 _spec.loader.exec_module(t7)
 fx = t7.fx
 
-TRAIN_SHA = "b" * 64
-VALIDATION_SHA = "c" * 64
+SOURCE_DATASET = "6f1c2a4e-0b7d-4c1e-9a55-3d2f8e7b1c90"
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def assignment_rows(role: str, n: int) -> list[AssignmentRow]:
+    """A split's served FTF-0519 assignment rows (what `load_training_split` returns): the
+    frozen manifest's `*_role_sha256` is `role_sha256` of exactly these."""
+    offset = 0 if role == "train" else 1000
+    return [
+        AssignmentRow(
+            record_id=f"{SOURCE_DATASET}:{offset + i}",
+            source_dataset_id=SOURCE_DATASET,
+            batch_position=offset + i,
+            role=role,
+            group_id=_digest(f"group:{role}:{i}"),
+            record_sha256=_digest(f"record:{role}:{i}"),
+            normalized_sha256=_digest(f"normalized:{role}:{i}"),
+        )
+        for i in range(n)
+    ]
+
+
+def split(role: str, conversations: list[Any], rows: list[AssignmentRow]) -> cc.DatasetSplit:
+    """A split declared with the identity of its own rows (the honest caller)."""
+    return cc.DatasetSplit(role, role_sha256(rows), conversations, rows)
 
 
 def model_files(seed: int = 0) -> dict[str, bytes]:
@@ -84,11 +112,13 @@ class Case:
     train: list[Any]
     validation: list[Any]
     root: Path
+    train_rows: list[AssignmentRow]
+    validation_rows: list[AssignmentRow]
 
     def splits(self) -> list[cc.DatasetSplit]:
         return [
-            cc.DatasetSplit("train", TRAIN_SHA, self.train),
-            cc.DatasetSplit("validation", VALIDATION_SHA, self.validation),
+            split("train", self.train, self.train_rows),
+            split("validation", self.validation, self.validation_rows),
         ]
 
 
@@ -104,6 +134,8 @@ def build(
     files: dict[str, bytes] | None = None,
 ) -> Case:
     train, validation = conversations(n_train)
+    train_rows = assignment_rows("train", len(train))
+    validation_rows = assignment_rows("validation", len(validation))
     case = fx.build_case(model_files() if files is None else files)
 
     def adjust(doc: dict[str, Any]) -> None:
@@ -130,12 +162,16 @@ def build(
         doc["budget"]["max_wall_clock_seconds"] = wall_clock
         doc["server"]["train_count"] = len(train)
         doc["server"]["validation_count"] = len(validation)
+        doc["server"]["train_role_sha256"] = role_sha256(train_rows)
+        doc["server"]["validation_role_sha256"] = role_sha256(validation_rows)
         if edit is not None:
             edit(doc)
 
     config = fx.rehash(case.config, adjust)
     root = Path(tempfile.mkdtemp(prefix="ftfr003-"))
-    return Case(config, case.artifact, case.store, train, validation, root)
+    return Case(
+        config, case.artifact, case.store, train, validation, root, train_rows, validation_rows
+    )
 
 
 def mount(data_dir: Path) -> str:
@@ -143,4 +179,14 @@ def mount(data_dir: Path) -> str:
     return "mounted"
 
 
-__all__ = ["Case", "build", "ctv", "fx", "model_files", "mount", "t7"]
+__all__ = [
+    "Case",
+    "assignment_rows",
+    "build",
+    "ctv",
+    "fx",
+    "model_files",
+    "mount",
+    "split",
+    "t7",
+]
