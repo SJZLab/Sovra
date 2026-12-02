@@ -140,6 +140,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "dataset_file_tampered",
     "device_invalid",
     "gpu_unavailable",
+    "lease_lost",
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",

@@ -18,7 +18,9 @@ sequence number that only grows and a `valid_until` of the server's expiry. The 
 - anything else (the store unreachable, a stale sequence, a message that arrived too late) is a
   missed beat. Misses are tolerated only until the last confirmed beat is one expiry old; then the
   worker can no longer know it still holds the lease and `LeaseLost("heartbeat_unconfirmed")` is
-  raised. A worker therefore never runs past the point at which the server may reap it.
+  raised. A worker therefore stops by the point at which the server may reap it, as long as each
+  store call returns; a call that hangs (no database timeout) delays that check, and then the reap's
+  verified termination (FTF-0808) is what stops the job.
 
 Reaping. `reap_expired` takes the leases the store reports as stopped (expired and unclaimed, or
 claimed earlier and still active), claims each unclaimed one (a lease that beats in the meantime

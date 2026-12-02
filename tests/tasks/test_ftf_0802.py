@@ -2769,6 +2769,11 @@ def part_h(m: Any = wh) -> None:
         and len(calls) == 2
         and took < 5,
     )
+    check(
+        "H3",
+        "lease_lost is one of the supervisor's declared run error codes",
+        "lease_lost" in sup.AXOLOTL_RUN_ERROR_CODES,
+    )
     time.sleep(0.2)
     check(
         "H3",
