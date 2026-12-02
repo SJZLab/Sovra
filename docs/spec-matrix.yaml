@@ -9709,10 +9709,10 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: ''
+  evidence_hash: 5e8e57a476d624e92495b217d23a649f14b77933
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
@@ -9728,9 +9728,16 @@ FTF-0705:
     torch's own device order while the device facts come from nvidia-smi in PCI order, and nothing
     cross-checks them, so on a host with different GPU models qualified_device_indices can name a
     card that was never qualified (found by the FTF-R003-P2 review: a 24 GiB job ran on a 16 GiB
-    card and was reported completed). Fix slice FTF-0705-F1; requalification by an independent
-    review after it merges.
-  proof_state: L1-PROVEN
+    card and was reported completed). Fix slice FTF-0705-F1 (PR #1212, merge 5e8e57a4): the torch
+    probe runs in PCI bus order and reports the order it used; every torch device is cross-checked
+    against the nvidia-smi row at the same index (count; UUID, else name and total memory within
+    10%); a mismatch is the typed gpu_identity_mismatch. RECERTIFIED 2026-12-02 as a whole task by
+    the independent L2 reviewer who found the defect: twelve identity probes end in the right card
+    or a typed block, ten mutations RED; FTF-0702, FTF-0703, FTF-0803 and FTF-0806 HOLD. Owed on
+    real hardware: the existing run plus a run on a host with two different GPU models
+    (docs/certifications/gpu-owed.md). Backlog FTF-0705-F2: a stored hardware profile carries the
+    probe version and one without it is refused. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
