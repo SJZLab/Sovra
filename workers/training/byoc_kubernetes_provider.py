@@ -202,6 +202,11 @@ GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
 # NVIDIA GPU Feature Discovery's per-device memory label, in MiB (total memory; no free memory).
 GPU_MEMORY_LABEL = "nvidia.com/gpu.memory"
 MIB = 1024 * 1024
+# Plausibility ceiling for one device's memory label: no GPU ships with more than 1 TiB of device
+# memory, so a larger value (a forged or corrupt label) is reported as implausible, never used.
+MAX_GPU_MEMORY_MIB = 1024 * 1024
+# Where a device fact came from: GPU Feature Discovery's node label, or why it is unknown.
+FACT_PROVENANCE: tuple[str, ...] = ("node_label", "absent", "unreadable", "implausible")
 MAX_GPUS_PER_JOB = 16
 # Job conditions whose `status: Unknown` (or, for Suspended, `True`) leaves the state unknown.
 _DECISIVE_CONDITIONS = (
@@ -652,6 +657,7 @@ class GpuNode:
     untolerated_taints: tuple[str, ...]
     # A Ready pod of an NVIDIA device-plugin DaemonSet runs on this node (P2 L2 advisory 3).
     device_plugin_ready: bool = False
+    memory_provenance: str = "absent"
 
     @property
     def eligible(self) -> bool:
@@ -663,6 +669,7 @@ class GpuNode:
             "allocatable_gpus": self.allocatable_gpus,
             "product": self.product,
             "memory_mib": self.memory_mib,
+            "memory_provenance": self.memory_provenance,
             "ready": self.ready,
             "schedulable": self.schedulable,
             "blocking_taints": [list(t) for t in self.blocking_taints],
@@ -809,11 +816,13 @@ def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
         return None
     labels = _object(metadata, "labels")
     product = labels.get(GPU_PRODUCT_LABEL)
+    memory_mib, memory_provenance = _memory_mib(labels.get(GPU_MEMORY_LABEL))
     return GpuNode(
         name=name,
         allocatable_gpus=gpus,
         product=product if isinstance(product, str) and product else None,
-        memory_mib=_memory_mib(labels.get(GPU_MEMORY_LABEL)),
+        memory_mib=memory_mib,
+        memory_provenance=memory_provenance,
         ready=ready,
         schedulable=spec.get("unschedulable") is not True,
         blocking_taints=tuple(sorted(taints)),
@@ -821,12 +830,18 @@ def _gpu_node(node: object, tolerated: tuple[str, ...]) -> GpuNode | None:
     )
 
 
-def _memory_mib(label: object) -> int | None:
-    """GPU Feature Discovery's memory label as a positive number of MiB; anything else (absent,
-    empty, signed, non-ASCII digits) is not a readable fact and stays unknown."""
+def _memory_mib(label: object) -> tuple[int | None, str]:
+    """GPU Feature Discovery's memory label as MiB, with its provenance. Absent, unreadable (empty,
+    signed, non-ASCII digits) and implausible (zero, or above MAX_GPU_MEMORY_MIB) values stay
+    unknown: they are reported, never used."""
+    if label is None:
+        return None, "absent"
     if not isinstance(label, str) or re.fullmatch(r"[0-9]+", label) is None:
-        return None
-    return int(label) or None
+        return None, "unreadable"
+    mib = int(label)
+    if not 0 < mib <= MAX_GPU_MEMORY_MIB:
+        return None, "implausible"
+    return mib, "node_label"
 
 
 def _device_plugin(daemonset: object) -> DevicePlugin | None:
@@ -1484,6 +1499,8 @@ class BYOCKubernetesProvider:
                 "nodes": [n.name for n in nodes],
                 "product": node.product,
                 "memory_per_device_bytes": memory,
+                "memory_provenance": node.memory_provenance,
+                "product_provenance": "absent" if node.product is None else "node_label",
                 "count": gpu_count,
                 "source": source,
             },

@@ -3161,6 +3161,7 @@ def section_p() -> None:
                 "allocatable_gpus": 4,
                 "product": "NVIDIA-A100-SXM4-80GB",
                 "memory_mib": None,
+                "memory_provenance": "absent",
                 "ready": True,
                 "schedulable": True,
                 "blocking_taints": [["nvidia.com/gpu", "present", "NoSchedule"]],
@@ -3919,6 +3920,8 @@ def section_r() -> None:
             "nodes": ["gpu-1"],
             "product": A100,
             "memory_per_device_bytes": 81920 * MIB,
+            "memory_provenance": "node_label",
+            "product_provenance": "node_label",
             "count": 1,
             "source": GFD_SOURCE,
         },
@@ -4912,6 +4915,119 @@ def section_s() -> None:
         "S41",
         "a log with replacement characters is still redacted and returned",
         isinstance(r, bk.KubernetesJobLogs) and "�" in r.text and "hunter2secret" not in r.text,
+    )
+    # Mutation-gate pins (P3b).
+    kk = FakeK8s()
+    kk.nodes = [node("2", name="gpu-1")]
+    kk.daemonsets = [plugin(), plugin(image="example.com/evil/k8s-device-plugin:1", name="evil")]
+    names = [d["name"] for d in provider(kk).validate_now().to_dict()["gpu_pool"]["device_plugins"]]
+    check(
+        "S42",
+        "a look-alike DaemonSet is not reported as a device plugin",
+        names == ["nvidia-device-plugin"],
+    )
+    upper = plugin()
+    upper["metadata"]["uid"] = "DS-UID-Upper"
+    kk, aa, r = pool_case(
+        [node("2", name="gpu-1")], [upper], [plugin_pod("gpu-1", upper, owner_uid="ds-uid-upper")]
+    )
+    check(
+        "S43",
+        "ownership compares the DaemonSet uid exactly (case matters)",
+        r.code == "gpu_capacity_unavailable",
+    )
+    kk, aa, r = pool_case([node("2", name="GPU-1")], [ds], [plugin_pod("gpu-1", ds)])
+    check(
+        "S44",
+        "a plugin pod counts only on the node of exactly that name",
+        r.code == "gpu_capacity_unavailable",
+    )
+    for i, body in enumerate(("[]", '"x"', "5", "null")):
+        kk = FakeK8s()
+        kk.fail["namespace"] = R(0, body, "")
+        check(
+            "S45",
+            f"a JSON answer that is not an object -> cluster_unreachable ({i})",
+            is_blocked(provider(kk).validate_now(), "cluster_unreachable", "validate"),
+        )
+    # P3a L2 advisory: the memory label has a plausibility ceiling and every device fact its provenance.
+    t6 = _load_0806()
+    import workers.training.compute_estimation as ce
+
+    defs = json.loads(
+        (ROOT / "packages" / "contracts" / "jsonschema" / "08-domain.schema.json").read_text()
+    )["$defs"]
+    forged = str(95 * 10**15 // MIB)
+    r = provider(gfd_cluster(memory=forged)).estimate_now(1, t6.request(device_uuid="")).to_dict()
+    check(
+        "S46",
+        "a forged ~95 PB memory label is implausible: memory unknown, never 'fits'",
+        r["memory_fit"]["status"] == "unknown"
+        and r["memory_fit"]["unknown_reason"] == "device_memory_unavailable"
+        and r["device"]["memory_per_device_bytes"] is None
+        and r["device"]["memory_provenance"] == "implausible",
+    )
+    for tag, label, mib, prov in (
+        ("S47", str(bk.MAX_GPU_MEMORY_MIB), bk.MAX_GPU_MEMORY_MIB, "node_label"),
+        ("S48", str(bk.MAX_GPU_MEMORY_MIB + 1), None, "implausible"),
+        ("S49", "0", None, "implausible"),
+        ("S50", "81920", 81920, "node_label"),
+        ("S51", "80GB", None, "unreadable"),
+        ("S52", "", None, "unreadable"),
+        ("S53", None, None, "absent"),
+    ):
+        n = provider(gfd_cluster(memory=label)).validate_now().to_dict()["gpu_pool"]["nodes"][0]
+        check(
+            tag,
+            f"memory label {label!r} -> {mib} MiB, provenance {prov}",
+            n["memory_mib"] == mib and n["memory_provenance"] == prov,
+        )
+    check(
+        "S54",
+        "the ceiling is 1 TiB per device",
+        bk.MAX_GPU_MEMORY_MIB == 1024 * 1024 and bk.MAX_GPU_MEMORY_MIB * MIB == 2**40,
+    )
+    e = provider(gfd_cluster(product=None)).estimate_now(1, t6.request(device_uuid="")).to_dict()
+    check(
+        "S55",
+        "a product without a label is provenance 'absent'; a labelled one 'node_label'",
+        e["device"]["product_provenance"] == "absent"
+        and provider(gfd_cluster())
+        .estimate_now(1, t6.request(device_uuid=""))
+        .to_dict()["device"]["product_provenance"]
+        == "node_label",
+    )
+    check(
+        "S56",
+        "08-domain declares the provenance values the module uses",
+        defs["ByocComputeEstimate"]["properties"]["device"]["properties"]["memory_provenance"][
+            "enum"
+        ]
+        == list(bk.FACT_PROVENANCE)
+        and "memory_provenance" in defs["ByocComputeEstimate"]["properties"]["device"]["required"],
+    )
+    for i, prov in enumerate(("guessed", "", None)):
+        bad = copy.deepcopy(e)
+        bad["device"]["memory_provenance"] = prov
+        check(
+            "S57",
+            f"a tampered provenance is refused by 08-domain ({i})",
+            not t6.t3.validate(defs["EstimateResult"], defs, bad),
+        )
+    check(
+        "S58",
+        "real BYOC estimates with each provenance validate",
+        all(
+            t6.t3.validate(
+                defs["EstimateResult"],
+                defs,
+                provider(gfd_cluster(memory=m))
+                .estimate_now(1, t6.request(device_uuid=""))
+                .to_dict(),
+            )
+            for m in ("81920", forged, "x", None)
+        )
+        and ce.ESTIMATE_PROVIDERS,
     )
     rc, out, err = run_cli(["byoc-kubernetes", "validate", *scope()], FakeK8s())
     check("S13", "CLI validate without the admission policy is a usage error (exit 2)", rc == 2)
