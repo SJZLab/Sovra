@@ -1916,6 +1916,26 @@ def edge_suite() -> None:
         provider=None,  # type: ignore[arg-type]
     )
     check("health before any launch: neither live nor ready", idle.health() == (False, False))
+    # readiness is fresh for exactly two probe intervals after the last ready probe
+    now = [0.0]
+    timed = vc.ServingController(
+        organization_id=ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, probe_interval_s=0.5
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: now[0],
+    )
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
+    for at, expected in ((10.0, (True, True)), (11.0, (True, True)), (11.0001, (True, False))):
+        now[0] = at
+        check(f"health freshness at {at}: {expected}", timed.health() == expected)
+    timed._supervision.ready = False
+    now[0] = 10.0
+    check("health: a not-ready supervision is never ready", timed.health() == (True, False))
     check("serving id before any launch: none", idle.serving_id() is None)
     zombie = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
     started = vc.process_start_time(zombie.pid)

@@ -488,6 +488,9 @@ def _own_health(row: DeploymentRow, which: str) -> int:
     return status if named == row.id else _FOREIGN
 
 
+_silent: Final = lambda *_args: None  # noqa: E731 -- http.server's log hook, silenced
+
+
 class _V6Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
@@ -853,8 +856,8 @@ class ServingController:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
+            # no access log: request lines never reach stderr (the CLI's event stream)
+            log_message = _silent
 
         host = self._settings.bind_host
         server_class = _V6Server if _is_v6(host) else ThreadingHTTPServer
