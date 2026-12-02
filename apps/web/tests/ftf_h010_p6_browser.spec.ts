@@ -541,15 +541,29 @@ describe("[H010P6-BROWSER] focus, dialogs, wrap and bilingual behaviour in a rea
             () => document.querySelector('[data-testid="role-outcome"]')?.textContent ?? "",
           );
         const before = await outcome();
+        const onKeep = () =>
+          page.waitForFunction(
+            () => document.activeElement?.getAttribute("data-testid") === "dialog-cancel",
+            undefined,
+            { timeout: 5000 },
+          );
+        const closedOnOpener = async () => {
+          await page.waitForSelector('[data-testid="role-dialog"]', { state: "detached" });
+          await page.waitForFunction(
+            (id) => document.activeElement?.getAttribute("data-testid") === id,
+            opener,
+            { timeout: 5000 },
+          );
+        };
+        // Enter on the initial focus keeps the role; a second Enter only reopens the dialog,
+        // again on Keep, and a third Enter keeps it again. Nothing is ever sent.
         await page.keyboard.press("Enter");
+        await closedOnOpener();
         await page.keyboard.press("Enter");
-        await page.waitForSelector('[data-testid="role-dialog"]', { state: "detached" });
+        await onKeep();
+        await page.keyboard.press("Enter");
+        await closedOnOpener();
         expect(await outcome()).toBe(before);
-        await page.waitForFunction(
-          (id) => document.activeElement?.getAttribute("data-testid") === id,
-          opener,
-          { timeout: 5000 },
-        );
       } finally {
         await page.close();
       }
