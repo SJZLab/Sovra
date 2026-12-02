@@ -1,6 +1,6 @@
 """The serving controller's durable record, bound to the real database (FTF-1003-P2).
 
-`SqlServingStore` adapts `app.serving.serving_deployment_store` (migration 0053) to the
+`SqlServingStore` adapts `app.serving.serving_deployment_store` (migration 0054) to the
 controller's `ServingStore` port. Every call runs in its own `tenant_scoped_session_for`
 transaction as `sovra_app` under the organization's tenant context, so row-level security hides
 every other organization's rows and the store's refusals arrive as `ServingDeploymentError` with
