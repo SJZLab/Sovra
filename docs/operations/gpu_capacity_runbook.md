@@ -100,7 +100,16 @@ FTF-H018 lands.
   and the invoice is final wherever one is required and not below the accrual. Otherwise it is
   PENDING, listing every
   `pending_reasons` entry. Read `variance_to_estimate` against the estimate above. It is never a
-  promise.
+  promise. `unbounded_pending` is true while the amount itself can still grow (lifetime open,
+  termination unverified, open pending charge); `outstanding` is then a floor, not what is left to
+  pay.
+  Add `--record` to append the reconciled cost to the actual-cost ledger (FTF-0807-P2). The first
+  record binds the lease to the `--cost-profile-id` and `--gpu-count` you name; afterwards both come
+  from that binding and naming a different one is refused (`cost_binding_mismatch`). A BLOCKED cost
+  (its `code` is printed, exit 3) writes nothing. Recording the same reconciliation again adds
+  nothing, a SETTLED entry is final, and a late or partial bill stays PENDING with its outstanding
+  charge. Real provider invoices are BLOCKED_EXTERNAL: pass the meter and invoice you hold in
+  `--facts`; none is invented.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
   verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
