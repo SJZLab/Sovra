@@ -2440,14 +2440,14 @@ def section_q() -> None:
 
     def ignores_limit(args, *, stdin=None, timeout=60.0):
         if "logs" in args:
-            return R(0, "y" * state_logs["size"], "")
+            return R(0, ("y" * 49 + "\n") * (state_logs["size"] // 50), "")
         return orig(args, stdin=stdin, timeout=timeout)
 
     r = provider(ignores_limit).get_logs_now(lease.lease_id, 100)
     check(
         "Q6",
         "a kubectl that returns more than the limit is cut by the provider",
-        r.text == "y" * 100 and r.byte_count == 100 and r.truncated is True,
+        r.text == ("y" * 49 + "\n") * 2 and r.byte_count == 100 and r.truncated is True,
     )
     k.logs["p"] = "x" * 9 + " AKIAIOSFODNN7EXAMPLE tail"
     r = provider(k).get_logs_now(lease.lease_id, 20)
@@ -2506,8 +2506,8 @@ def section_q() -> None:
     r = provider(many_keys).get_logs_now(lease.lease_id, 6000)
     check(
         "Q9c",
-        "kubectl's answer cut at the fetch bound is truncated even when the redacted text fits",
-        r.truncated is True and r.byte_count <= 6000 and "AKIA" not in r.text,
+        "an answer cut at the fetch bound inside a secret: the incomplete line is dropped, no partial key",
+        r.truncated is True and r.text == "" and "AKIA" not in r.text,
     )
     from packages.security.log_redaction import MAX_TEXT_LENGTH
 
@@ -2523,6 +2523,7 @@ def section_q() -> None:
         "the maximum limit with an oversized kubectl answer still redacts and bounds",
         isinstance(r, bk.KubernetesJobLogs) and r.byte_count == bk.MAX_LOG_BYTES,
     )
+    provider(k).get_logs_now(lease.lease_id)
     log_call = [c for c in k.calls if "logs" in c[0]][-1][0]
     check(
         "Q13",

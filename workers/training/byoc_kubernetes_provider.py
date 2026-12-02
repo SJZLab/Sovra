@@ -134,7 +134,8 @@ MAX_ARG_CHARS = 1024
 # input bound (packages/security/log_redaction.MAX_TEXT_LENGTH, 262144 characters).
 MAX_LOG_BYTES = 248 * 1024
 # Read past the limit, redact the whole text, then cut: a secret that straddles the limit is
-# redacted before the cut, never returned half.
+# redacted before the cut, never returned half. An answer that reaches the fetch bound loses its
+# last, incomplete line before redaction (a secret cut there could no longer be recognised).
 LOG_FETCH_MARGIN_BYTES = 4096
 DEFAULT_LOG_BYTES = 64 * 1024
 MAX_DETAIL_CHARS = 240
@@ -1068,7 +1069,13 @@ class BYOCKubernetesProvider:
         # B2: bounded here (kubectl's own bound is not trusted) and redacted (FTF-0904) before it
         # leaves the provider: cut at the fetch bound, redact the whole text, then cut to the limit.
         raw = result.stdout.encode("utf-8")
-        fetched = raw[:fetch].decode("utf-8", errors="ignore")
+        cut_at_fetch = len(raw) >= fetch
+        fetched_bytes = raw[:fetch]
+        if cut_at_fetch:
+            # The answer was cut at the fetch bound: its last line may end inside a secret that
+            # the redactor can no longer recognise, so that incomplete line is dropped.
+            fetched_bytes = fetched_bytes[: fetched_bytes.rfind(b"\n") + 1]
+        fetched = fetched_bytes.decode("utf-8", errors="ignore")
         try:
             redacted = redact_text(fetched).encode("utf-8")
         except LogRedactionError:
@@ -1082,7 +1089,7 @@ class BYOCKubernetesProvider:
             text=text,
             byte_count=len(text.encode("utf-8")),
             limit_bytes=limit_bytes,
-            truncated=len(raw) > fetch or len(redacted) > limit_bytes,
+            truncated=cut_at_fetch or len(redacted) > limit_bytes,
             redacted=True,
         )
 
