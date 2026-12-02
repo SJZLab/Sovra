@@ -1941,9 +1941,6 @@ jobs:
   byoc-kubernetes-integration:
     # FTF-0804-P1: the BYOC Kubernetes provider proven on a real kind cluster: submit behind
     # FTF-0805 admission, status, logs and verified cancel for a CPU Job, with tenant scoping.
-    # FTF-0802 (run_0802, tests/integration/test_ftf_0802_byoc_heartbeat.py) on the same cluster:
-    # heartbeat only after a verified read-back of the tenant's own Job, reap-expired through
-    # FTF-0808 for a Job deleted out of band and for a healthy Job whose worker stopped beating.
     # Same pinned kind/kubectl as provisioning-security-integration.
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' byoc-kubernetes-integration ')
