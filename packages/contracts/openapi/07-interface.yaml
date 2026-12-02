@@ -190,7 +190,10 @@ components:
         A refusal with a stable code and nothing else. From the role gate the
         detail is `role_not_authorized` or `tenant_mismatch` (403); from the
         route and the store it is a `TrainingExperimentErrorCode` with that
-        code's own status.
+        code's own status. Only the AUTO 409
+        `auto_sequence_length_decision_required` also carries `impact`
+        (Section 15.2 "show truncation impact", FTF-0702-P2): counts the user
+        decides on, never record content.
       content:
         application/json:
           schema:
@@ -200,3 +203,28 @@ components:
             properties:
               detail:
                 type: string
+              impact:
+                type: object
+                additionalProperties: false
+                required:
+                  - selected_max_seq_length
+                  - records_over
+                  - max_tokens
+                  - model_max_context_tokens
+                  - fit_longest_max_seq_length
+                properties:
+                  selected_max_seq_length:
+                    type: integer
+                    minimum: 0
+                  records_over:
+                    type: integer
+                    minimum: 0
+                  max_tokens:
+                    type: integer
+                    minimum: 0
+                  model_max_context_tokens:
+                    type: integer
+                    minimum: 0
+                  fit_longest_max_seq_length:
+                    type: integer
+                    minimum: 0
