@@ -220,7 +220,6 @@ def _parser() -> argparse.ArgumentParser:
     submit.add_argument("--probe-image", required=True)
     submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
     submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
-    submit.add_argument("--writable-root-filesystem", action="store_true")
     submit.add_argument("--holder-ref", required=True)
     submit.add_argument("--image", required=True)
     submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
@@ -339,7 +338,6 @@ def _byoc_kubernetes(
                 probe_image=args.probe_image,
                 allowed_egress=_endpoint(args.allowed_egress),
                 denied_egress=_endpoint(args.denied_egress),
-                read_only_root_filesystem=not args.writable_root_filesystem,
             )
         provider = BYOCKubernetesProvider(
             kubectl=KUBECTL_FACTORY(args.context),

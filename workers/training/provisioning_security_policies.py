@@ -8,7 +8,9 @@ array, never a shell; no Kubernetes client package is added):
 
 1. `validate_cluster_controls` reads the ACTUAL cluster objects: the namespace and its Pod Security
    Admission `enforce` level (must be `restricted`), a ResourceQuota, the NetworkPolicy objects that
-   select the job's pods (ingress and egress restricted, no open egress rule), the job's
+   select the job's pods (ingress and egress restricted) and EVERY NetworkPolicy in the namespace,
+   whatever it selects (no open egress or ingress rule: controller-added pod labels cannot be
+   enumerated, FTF-0804-P1 round 2), the job's
    ServiceAccount (exists, token automount off) and every RoleBinding / ClusterRoleBinding (none may
    grant that account, its namespace's service-account group, or a non-default authenticated
    group anything). The job pod itself is sent to the API server as a server-side dry run, and the
@@ -655,7 +657,10 @@ def _check_network_policies(run: _Run) -> None:
         run.find("network_policy", "network_policy_egress_missing", "violated", ns)
     if "Ingress" not in types:
         run.find("network_policy", "network_policy_ingress_missing", "violated", ns)
-    for policy in selecting:
+    # Every policy in the namespace, not only those selecting `job_labels`: controllers add
+    # labels to the job's pods (job-name, controller-uid, batch.kubernetes.io/*) that cannot be
+    # enumerated in advance, so a policy that selects only them would never be seen otherwise.
+    for policy in listing.get("items") or []:
         spec = policy.get("spec") or {}
         for key, is_open, code in (
             ("egress", _egress_rule_open, "network_policy_egress_open"),
