@@ -510,7 +510,7 @@ controls:
     title: Durable exclusive device lease with fencing epoch
     areas: [device_leases]
     status: provisional
-    tasks: [FTF-0803, FTF-0803-P2, FTF-0802-F1]
+    tasks: [FTF-0803, FTF-0803-P2, FTF-0802]
     implementation:
       - apps/api/app/compute/device_lease_store.py::acquire_device_lease
       - apps/api/app/compute/device_lease_store.py::release_device_lease
@@ -547,7 +547,7 @@ controls:
     title: Signed worker heartbeat and reaping of stopped leases
     areas: [tenant_isolation_rls]
     status: provisional
-    tasks: [FTF-0802, FTF-0802-F1]
+    tasks: [FTF-0802]
     implementation:
       - apps/api/app/compute/lease_heartbeat_store.py::record_heartbeat
       - apps/api/app/compute/lease_heartbeat_store.py::claim_reap
