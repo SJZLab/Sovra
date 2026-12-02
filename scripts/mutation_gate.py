@@ -56,6 +56,15 @@ Verdicts: KILLED (some --test exited non-zero), TIMEOUT (a --test exceeded
 exited 0). A SURVIVED mutant matching a reviewed allowlist entry
 (file, function, operator[, line]) is reported but does not fail the gate.
 
+Test selection per mutant: a mutant is run against the --test commands whose test file
+references the mutated module (its dotted path, its repository path, or `from <package> import
+<module>`), fastest baseline first; a command naming no test file always runs. When no command
+references the module, every command runs. A test that never references a module is not
+evidence for it, so narrowing can only turn a KILLED into a SURVIVED, never the reverse: the
+gate gets stricter, and a pull request that touches many modules no longer runs every suite
+against every mutant (2026-12-02: 758 mutants x 16 suites could not finish in the job's 90
+minutes). `--all-tests-per-mutant` restores the old behaviour.
+
 Exit: 0 = no unallowlisted survivor; 1 = survivor(s), or the tests are
 already red on the unmutated tree; 2 = usage/configuration error (including
 a dirty target file); 3 = the tree could not be restored byte-identical
@@ -835,6 +844,52 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+_TEST_FILE = re.compile(r"(?<![\w./-])((?:tests|apps|workers|packages|evals)/[\w./-]+\.py)\b")
+
+
+def test_file_of(cmd: str) -> str | None:
+    """The repository-relative test file a --test command runs, or None."""
+    m = _TEST_FILE.search(cmd)
+    return m.group(1) if m else None
+
+
+def references_module(test_text: str, rel: str) -> bool:
+    """True when a test file's text references the module at repository path `rel`."""
+    if rel in test_text:
+        return True
+    dotted = rel[: -len(".py")].replace("/", ".")
+    if dotted.endswith(".__init__"):
+        dotted = dotted[: -len(".__init__")]
+    names = [dotted]
+    if dotted.startswith("apps.api."):  # API tests import `app.x`, with apps/api on sys.path
+        names.append(dotted[len("apps.api.") :])
+    for name in names:
+        if re.search(rf"(?<![\w.]){re.escape(name)}(?![\w])", test_text):
+            return True
+        package, _, stem = name.rpartition(".")
+        if package and re.search(
+            rf"from\s+{re.escape(package)}\s+import\s*\(?[^)]*?\b{re.escape(stem)}\b",
+            test_text,
+            re.S,
+        ):
+            return True
+    return False
+
+
+def tests_for(
+    rel: str, commands: list[str], texts: dict[str, str | None], seconds: dict[str, float]
+) -> list[str]:
+    """The commands to run against a mutant of `rel`, fastest baseline first."""
+    chosen = [
+        cmd
+        for cmd in commands
+        if texts.get(cmd) is None or references_module(texts[cmd] or "", rel)
+    ]
+    if not any(texts.get(cmd) is not None for cmd in chosen):
+        chosen = list(commands)  # no test file references the module: every command runs
+    return sorted(chosen, key=lambda cmd: seconds.get(cmd, 0.0))
+
+
 def _sample(mutants: list[Mutant], cap: int) -> list[Mutant]:
     if cap <= 0 or len(mutants) <= cap:
         return mutants
@@ -882,6 +937,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--json", dest="json_out", default=None, help="write full results here")
     ap.add_argument("--dry-run", action="store_true", help="list mutants, run nothing")
+    ap.add_argument(
+        "--all-tests-per-mutant",
+        action="store_true",
+        help="run every --test against every mutant instead of the tests referencing its module",
+    )
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
@@ -964,7 +1024,19 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 )
                 _write_json(args, root, targets, baseline, mutants, generated, t_start)
                 return 1
-        order = list(args.test)
+        texts: dict[str, str | None] = {}
+        for cmd in args.test:
+            test_file = None if args.all_tests_per_mutant else test_file_of(cmd)
+            test_path = root / test_file if test_file else None
+            texts[cmd] = (
+                test_path.read_text(encoding="utf-8", errors="replace")
+                if test_path is not None and test_path.is_file()
+                else None
+            )
+        seconds = {str(b["test"]): float(b["duration_s"]) for b in baseline}
+        per_file = {rel: tests_for(rel, list(args.test), texts, seconds) for rel in targets}
+        for rel, chosen in per_file.items():
+            print(f"tests      {len(chosen)}/{len(args.test)} for {rel}")
         for i, m in enumerate(mutants, 1):
             path = root / m.file
             original = originals[m.file]
@@ -972,14 +1044,12 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
             try:
                 _write_masked(path, m.apply(original))
                 m.status = "SURVIVED"
-                for cmd in list(order):
+                for cmd in per_file[m.file]:
                     _clear_pyc(Path(pyc_dir), stems)
                     verdict, _, tail = run_command(cmd, root, env, args.timeout)
                     if verdict != "PASS":
                         m.status = "KILLED" if verdict == "FAIL" else "TIMEOUT"
                         m.killed_by, m.output_tail = cmd, tail
-                        order.remove(cmd)
-                        order.insert(0, cmd)  # the killer runs first next time
                         break
             finally:
                 restore(path, original)

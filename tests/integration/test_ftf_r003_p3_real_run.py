@@ -42,6 +42,7 @@ tests/integration/test_ftf_r003_p3_real_run.py
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -89,8 +90,21 @@ def expect(label: str, action: Any, code: str) -> None:
     check(f"{label}: {code} (got no refusal)", False)
 
 
+def expect_reason(label: str, action: Any, code: str, reason: str) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        got = (getattr(exc, "code", type(exc).__name__), getattr(exc, "reason", None))
+        check(f"{label}: {code}/{reason} (got {got})", got == (code, reason))
+        return
+    check(f"{label}: {code} (got no refusal)", False)
+
+
 def compiled_job(**build: Any) -> tuple[fix.Case, Any, cc.CompiledAxolotlInputs]:
     case = fix.build(**build)
+    # `fetch=case.store.fetch` is the fixture's in-memory S3 bucket: a STORAGE stand-in serving
+    # the base artifact, not the network boundary. The boundary-routed default fetch is proven by
+    # FTF-R003-P2-F1's boundary_fetch_suite; these runs prove training, not object storage.
     prepared = prepare_training_job(
         case.config,
         case.artifact,
@@ -299,8 +313,8 @@ def resume_suite() -> None:
     )
     STATE["uninterrupted"] = uninterrupted
 
-    # The state that resume restores matters: the same resume with the checkpoint's optimizer
-    # state replaced by a fresh one (re-published so it is trusted) does not reproduce steps 5-8.
+    # The checkpoint's CONTENTS are verified before a resume, not only its hashes: a real
+    # checkpoint corrupted and then re-published (so its hashes match) is still refused.
     case, prepared2, compiled2 = compiled_job()
     job2 = prepared2.job_directory
     supervise(compiled2, job2)
@@ -308,25 +322,64 @@ def resume_suite() -> None:
     _kill_after_checkpoint_4(out2)
     import torch
 
-    optimizer = out2 / "checkpoint-4" / "optimizer.pt"
-    state = torch.load(optimizer, weights_only=False)
-    state["state"] = {}
+    checkpoint = out2 / "checkpoint-4"
+    optimizer = checkpoint / "optimizer.pt"
+    scheduler = checkpoint / "scheduler.pt"
+    original_optimizer, original_scheduler = optimizer.read_bytes(), scheduler.read_bytes()
+    state = torch.load(optimizer, weights_only=True)
+    poisoned = copy.deepcopy(state)
+    next(iter(poisoned["state"].values()))["exp_avg"].fill_(float("nan"))
+    torch.save(poisoned, optimizer)
+    _republish(job2, 4)
+    expect_reason(
+        "resume from a re-published checkpoint whose optimizer state is NaN",
+        lambda: sv.resume_axolotl_run(
+            compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+        ),
+        "resume_incompatible",
+        "checkpoint_content_invalid_optimizer",
+    )
+    (job2 / "axolotl" / "resume-4.yml").unlink()
+    optimizer.write_bytes(original_optimizer)
+    scheduler.write_bytes(original_scheduler[: len(original_scheduler) // 2])
+    _republish(job2, 4)
+    expect_reason(
+        "resume from a re-published checkpoint whose scheduler file is truncated",
+        lambda: sv.resume_axolotl_run(
+            compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
+        ),
+        "resume_incompatible",
+        "checkpoint_content_invalid_file_unreadable",
+    )
+    (job2 / "axolotl" / "resume-4.yml").unlink()
+    scheduler.write_bytes(original_scheduler)
+
+    # The state that resume restores matters: the same resume with the checkpoint's Adam moments
+    # zeroed (content-valid, re-published so it is trusted) does not reproduce steps 5-8.
+    for entry in state["state"].values():
+        entry["exp_avg"].zero_()
+        entry["exp_avg_sq"].zero_()
     torch.save(state, optimizer)
-    document = json.loads((job2 / "publication.json").read_text())
-    for entry in document["checkpoints"]:
-        if entry["step"] == 4:
-            again = sv._publish(out2 / "checkpoint-4", 4)
-            entry["files"] = [list(f) for f in again.files]
-            entry["manifest_sha256"] = again.manifest_sha256
-    (job2 / "publication.json").write_text(json.dumps(document))
+    _republish(job2, 4)
     sv.resume_axolotl_run(
         compiled2, job_directory=job2, step=4, device="cpu", wall_clock_seconds=900
     )
     reset = losses(out2 / "checkpoint-8")
     check(
-        "a resume without the optimizer state diverges (the restored state is what reproduces)",
+        "a resume without the optimizer moments diverges (the restored state is what reproduces)",
         any(abs(reset[s] - uninterrupted[s]) > RESUME_LOSS_TOLERANCE for s in (5, 6, 7, 8)),
     )
+
+
+def _republish(job: Path, step: int) -> None:
+    """Re-records one checkpoint's hashes in the publication, as if it had been published so."""
+    document = json.loads((job / "publication.json").read_text())
+    for entry in document["checkpoints"]:
+        if entry["step"] == step:
+            again = sv._publish(job / "output" / f"checkpoint-{step}", step)
+            entry["files"] = [list(f) for f in again.files]
+            entry["manifest_sha256"] = again.manifest_sha256
+    (job / "publication.json").write_text(json.dumps(document))
 
 
 # -- the whole run with no network ---------------------------------------------------------------
@@ -389,6 +442,7 @@ def gpu_run(method: str, precision: str, base_model: Path | None) -> int:
         return 2
     files = None if base_model is None else _model_files(base_model)
     case = fix.build(method=method, dtype=precision, files=files)
+    # The fixture's storage stand-in again (see `compiled_job`); the GPU is what this run proves.
     result = tr.run_training_job(
         case.config,
         case.artifact,

@@ -52,7 +52,8 @@ t2: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf_r003_p2_task"] = t2
 _spec.loader.exec_module(t2)  # helpers only; its suites do not run
 
-import ftf_r003_preflight_stub as stub  # noqa: E402  # t2 put tests/tasks on sys.path
+import ftf_r003_checkpoint_stub as cstub  # noqa: E402  # t2 put tests/tasks on sys.path
+import ftf_r003_preflight_stub as stub  # noqa: E402
 
 fix, cc, sv, tr = t2.fix, t2.cc, t2.sv, t2.tr
 from workers.training.nvidia_environment_validation import (  # noqa: E402
@@ -109,20 +110,28 @@ def script(body: str) -> str:
     return str(path)
 
 
-def trainer(source: Path, out: Path, record: Path, *, preflight: str | None = None) -> str:
-    """Stand-in interpreter: the preflight child is the stub (or `preflight`); the trainer
-    (`-m axolotl.cli.train`) records its argv and copies `source` into `out`; the load-check child
-    prints a passing verdict."""
+def trainer(
+    source: Path,
+    out: Path,
+    record: Path,
+    *,
+    preflight: str | None = None,
+    checkpoints: str | None = None,
+) -> str:
+    """Stand-in interpreter: the preflight and checkpoint-content children are the stubs (or
+    `preflight` / `checkpoints`); the trainer (`-m axolotl.cli.train`) records its argv and copies
+    `source` into `out`; the load-check child records its launch and prints a passing verdict."""
+    stub_preflight = f'exec {sys.executable} {t2.PREFLIGHT_STUB} "$3"'
+    stub_checkpoints = f'shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} "$@"'
     head = (
-        t2.PREFLIGHT_STANDIN
-        if preflight is None
-        else f'case "$2" in *preflight_step.py) {preflight};; esac\n'
+        f'case "$2" in *preflight_step.py) {preflight or stub_preflight};;\n'
+        f"  *checkpoint_check.py) {checkpoints or stub_checkpoints};; esac\n"
     )
     body = (
         head
         + f'if [ "$2" = "-m" ]; then echo "$@" >> {record}/launches; mkdir -p {out}; '
         + f"cp -r {source}/. {out}/; exit 0; fi\n"
-        + f"cat {load_report()}\nexit 0\n"
+        + f"touch {record}/load-check\ncat {load_report()}\nexit 0\n"
     )
     return script(body)
 
@@ -592,6 +601,242 @@ def dataclass_replace(compiled: Any, document: dict[str, Any], path: Path) -> An
     return dataclasses.replace(compiled, config=MappingProxyType(document), config_path=path)
 
 
+# -- checkpoint contents -------------------------------------------------------------------------
+
+
+def content_suite() -> None:
+    """The files a resume restores are content-verified (certifier DoD): judged from the content
+    child's facts at publication (`partial_checkpoint`) and before a resume
+    (`resume_incompatible`)."""
+    good = cstub.facts(4)
+    sv.check_checkpoint_facts(copy.deepcopy(good), 4, code="partial_checkpoint")
+    adapter_names = sorted(good["adapter"])
+    a_name = next(n for n in adapter_names if ".lora_A." in n)
+    b_name = next(n for n in adapter_names if ".lora_B." in n)
+
+    def edited(edit: Callable[[dict[str, Any]], object], step: int = 4) -> Callable[[], object]:
+        facts = copy.deepcopy(good)
+        edit(facts)
+        return functools.partial(sv.check_checkpoint_facts, facts, step, code="partial_checkpoint")
+
+    def opt(**change: Any) -> Callable[[dict[str, Any]], None]:
+        return lambda f: f["optimizer"].update(change)
+
+    def tensor(name: str, **change: Any) -> Callable[[dict[str, Any]], None]:
+        return lambda f: f["adapter"][name].update(change)
+
+    prefix = "checkpoint_content_invalid_"
+    cases: list[tuple[str, Callable[[dict[str, Any]], object], str]] = [
+        (
+            "a file failed to load",
+            lambda f: f.__setitem__("error", "optimizer_unreadable"),
+            "file_unreadable",
+        ),
+        (
+            "trainer state at another step",
+            lambda f: f.__setitem__("trainer_step", 8),
+            "trainer_state_step",
+        ),
+        (
+            "trainer state step a float",
+            lambda f: f.__setitem__("trainer_step", 4.0),
+            "trainer_state_step",
+        ),
+        ("trainer state step missing", lambda f: f.pop("trainer_step"), "trainer_state_step"),
+        ("not a LoRA adapter", lambda f: f.__setitem__("peft_type", "IA3"), "adapter"),
+        ("rank missing", lambda f: f.__setitem__("rank", None), "adapter"),
+        ("adapter missing", lambda f: f.__setitem__("adapter", None), "adapter"),
+        ("adapter empty", lambda f: f.__setitem__("adapter", {}), "adapter"),
+        ("adapter tensor not finite", tensor(b_name, finite=False), "adapter"),
+        ("adapter finite flag truthy, not True", tensor(a_name, finite=1), "adapter"),
+        ("lora_A of another rank", tensor(a_name, shape=[8, 16]), "adapter"),
+        ("lora_B of another rank", tensor(b_name, shape=[16, 8]), "adapter"),
+        ("adapter tensor not 2-D", tensor(a_name, shape=[4]), "adapter"),
+        ("adapter tensor shape missing", tensor(a_name, shape=None), "adapter"),
+        (
+            "adapter tensor facts not an object",
+            lambda f: f["adapter"].__setitem__(a_name, None),
+            "adapter",
+        ),
+        (
+            "a non-LoRA tensor in the adapter",
+            lambda f: f["adapter"].__setitem__("x.weight", {"shape": [4, 4], "finite": True}),
+            "adapter",
+        ),
+        ("a lora_A without its lora_B", lambda f: f["adapter"].pop(b_name), "adapter"),
+        (
+            "only lora_B tensors",
+            lambda f: [f["adapter"].pop(n) for n in adapter_names if ".lora_A." in n],
+            "adapter",
+        ),
+        ("optimizer missing", lambda f: f.__setitem__("optimizer", None), "optimizer"),
+        ("optimizer state for other parameters", opt(state_ids=[0, 1, 2]), "optimizer"),
+        ("optimizer groups name other parameters", opt(param_ids=[0, 1, 2]), "optimizer"),
+        ("optimizer state ids not a list", opt(param_ids=None, state_ids=None), "optimizer"),
+        (
+            "optimizer for more parameters than the adapter",
+            opt(param_ids=[0, 1, 2, 3, 4], state_ids=[0, 1, 2, 3, 4]),
+            "optimizer",
+        ),
+        ("optimizer at another step", opt(steps=[3.0]), "optimizer"),
+        ("optimizer states at mixed steps", opt(steps=[3.0, 4.0]), "optimizer"),
+        ("optimizer state not finite", opt(finite=False), "optimizer"),
+        ("optimizer finite flag truthy, not True", opt(finite=1), "optimizer"),
+        (
+            "scheduler at another step",
+            lambda f: f.__setitem__("scheduler_last_epoch", 3),
+            "scheduler",
+        ),
+        ("scheduler step missing", lambda f: f.pop("scheduler_last_epoch"), "scheduler"),
+        (
+            "rng state without numpy",
+            lambda f: f.__setitem__("rng_keys", ["cpu", "python"]),
+            "rng_state",
+        ),
+        (
+            "rng state without the CPU generator",
+            lambda f: f.__setitem__("rng_keys", ["numpy", "python"]),
+            "rng_state",
+        ),
+        ("rng keys not a list", lambda f: f.__setitem__("rng_keys", None), "rng_state"),
+    ]
+    for label, edit, reason in cases:
+        expect(label, edited(edit), "partial_checkpoint", prefix + reason)
+    for label, facts in (("no facts", None), ("facts not an object", [good])):
+        expect(
+            label,
+            functools.partial(sv.check_checkpoint_facts, facts, 4, code="resume_incompatible"),
+            "resume_incompatible",
+            prefix + "file_unreadable",
+        )
+    extra = copy.deepcopy(good)
+    extra["rng_keys"].append("cuda")
+    sv.check_checkpoint_facts(extra, 4, code="partial_checkpoint")
+    check("a CUDA run's extra RNG generator is accepted", True)
+
+    # At publication: a checkpoint whose contents are wrong is never published.
+    case, compiled, job = t2.compiled_job()
+    record = scratch("rec")
+    source = t2.synthetic_output(scratch("syn") / "output")
+    edit_file = scratch("edit") / "edit.json"
+    edit_file.write_text(json.dumps({"optimizer": {"finite": False}}))
+    bad = f'shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} --edit {edit_file} "$@"'
+    expect(
+        "publication: a checkpoint with non-finite optimizer state",
+        lambda: t2.supervise(
+            compiled, job, trainer(source, job / "output", record, checkpoints=bad)
+        ),
+        "partial_checkpoint",
+        prefix + "optimizer",
+    )
+    check("publication: nothing published", not (job / "publication.json").exists())
+    check(
+        "publication: output quarantined",
+        not (job / "output").exists() and (job / "quarantine").is_dir(),
+    )
+    check("publication: load-back never ran", not (record / "load-check").exists())
+
+    args = scratch("args")
+    children: tuple[tuple[str, str, str | None], ...] = (
+        ("the content child exits non-zero", "exit 2", "no_verdict"),
+        ("the content child prints no verdict", "echo loading; exit 0", "no_verdict"),
+        ("the content verdict has no checkpoints", "echo '{\"x\": 1}'; exit 0", "no_verdict"),
+        (
+            "the content verdict omits a checkpoint",
+            "echo '{\"checkpoints\": {}}'; exit 0",
+            "file_unreadable",
+        ),
+        (
+            "content child argv",
+            f'echo "$@" > {args}/argv; shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} "$@"',
+            None,
+        ),
+    )
+    for child_label, child, child_reason in children:
+        _c, comp, j = t2.compiled_job()
+        interp = trainer(source, j / "output", scratch("rec"), checkpoints=child)
+        if child_reason is None:
+            t2.supervise(comp, j, interp)
+            check(
+                "the content child runs as `-I checkpoint_check.py <every checkpoint>`",
+                (args / "argv").read_text().split()
+                == ["-I", str(sv.CHECKPOINT_CHECK)]
+                + [str(j / "output" / f"checkpoint-{n}") for n in (4, 8)],
+            )
+            continue
+        expect(
+            child_label,
+            functools.partial(t2.supervise, comp, j, interp),
+            "partial_checkpoint",
+            prefix + child_reason,
+        )
+
+    # A stale passing verdict is never read as this check's.
+    _c, comp, j = t2.compiled_job()
+    (j / "run").mkdir(mode=0o700)
+    stale = {"checkpoints": {str(j / "output" / f"checkpoint-{n}"): cstub.facts(n) for n in (4, 8)}}
+    (j / "run" / "checkpoint_check.log").write_text(json.dumps(stale) + "\n")
+    expect(
+        "a silent content child after an earlier passing verdict",
+        lambda: t2.supervise(
+            comp, j, trainer(source, j / "output", scratch("rec"), checkpoints="exit 0")
+        ),
+        "partial_checkpoint",
+        prefix + "no_verdict",
+    )
+    _c, comp, j = t2.compiled_job()
+    saved = sv.CHECKPOINT_CHECK_SECONDS
+    sv.CHECKPOINT_CHECK_SECONDS = 1
+    try:
+        expect(
+            "a hanging content child",
+            lambda: t2.supervise(
+                comp, j, trainer(source, j / "output", scratch("rec"), checkpoints="sleep 30")
+            ),
+            "partial_checkpoint",
+            prefix + "check_timed_out",
+        )
+    finally:
+        sv.CHECKPOINT_CHECK_SECONDS = saved
+
+    # Before a resume: the published checkpoint's contents are checked again, before anything runs.
+    _c, comp, j = t2.compiled_job()
+    first = t2.synthetic_output(scratch("syn") / "output", steps=(4,))
+    rec = scratch("rec")
+    t2.supervise(comp, j, trainer(first, j / "output", rec))
+    edit_file.write_text(json.dumps({"scheduler_last_epoch": 0}))
+    preflights = scratch("pf")
+    expect(
+        "resume from a checkpoint whose scheduler state is wrong",
+        lambda: sv.resume_axolotl_run(
+            comp,
+            job_directory=j,
+            step=4,
+            device="cpu",
+            wall_clock_seconds=120,
+            interpreter=trainer(
+                first,
+                j / "output",
+                rec,
+                checkpoints=bad,
+                preflight=f'touch {preflights}/ran; exec {sys.executable} {t2.PREFLIGHT_STUB} "$3"',
+            ),
+        ),
+        "resume_incompatible",
+        prefix + "scheduler",
+    )
+    check(
+        "content-refused resume: one launch only (the first run)",
+        len((rec / "launches").read_text().splitlines()) == 1,
+    )
+    check("content-refused resume: no preflight ran", not (preflights / "ran").exists())
+    check(
+        "content-refused resume: the published checkpoint is kept",
+        (j / "output" / "checkpoint-4").is_dir()
+        and json.loads((j / "publication.json").read_text())["generation"] == 1,
+    )
+
+
 # -- GPU clauses on a simulated GPU --------------------------------------------------------------
 
 
@@ -605,24 +850,48 @@ def gpu_requirements(root: Path, *, bf16: bool) -> EnvironmentRequirements:
     )
 
 
+def without_bf16(host: Any) -> Any:
+    """The same scripted host, but its GPUs are compute capability 7.0 (no bf16)."""
+    smi = host.commands["nvidia-smi"]
+    host.commands["nvidia-smi"] = t2.t5.nv.CommandResult(
+        0, smi.stdout.replace(", 8.0\n", ", 7.0\n"), ""
+    )
+    torch_probe = host.commands[sys.executable]
+    host.commands[sys.executable] = t2.t5.nv.CommandResult(
+        0, torch_probe.stdout.replace("[8, 0]", "[7, 0]"), ""
+    )
+    return host
+
+
 def gpu_suite() -> None:
+    """QLoRA (4-bit), bf16 and the GPU dispatch on a SIMULATED GPU: FTF-0705's scripted host facts
+    qualify the devices, FTF-R003-P2-F1's device probe (a stand-in verdict in the trainer's own
+    environment) observes them, and the compiled config is validated by the pinned release."""
     source = t2.synthetic_output(scratch("syn") / "output")
+    a10g = ("NVIDIA A10G", 16)
     for method, dtype in (("qlora", "bf16"), ("lora", "bf16"), ("qlora", "fp16")):
         label = f"{method}/{dtype}"
         case = fix.build(method=method, dtype=dtype)
         job = case.root / case.config.config_sha256
         record = scratch("rec")
-        env_file = record / "env"
-        interp = t2.interpreter(
-            f'if [ "$2" = "-m" ]; then env > {env_file}; cp -r {source} {job}/output; exit 0; fi\n'
-            f"cat {load_report()}\nexit 0\n"
+        # GPU 0 is 16 GiB, GPU 1 an 80 GiB A100; the job needs 24 GiB: FTF-0705 qualifies (1,).
+        host = t2.scripted_gpu_host(case.root, gpus=(a10g, t2.A100))
+        probed = validate_nvidia_environment(
+            gpu_requirements(case.root, bf16=dtype == "bf16"), host
         )
+        qualified = getattr(probed, "qualified_device_indices", None)
+        check(f"{label}: the simulated host qualifies only GPU 1", qualified == (1,))
         done = t2.run(
             case,
             "gpu",
             environment=gpu_requirements(case.root, bf16=dtype == "bf16"),
-            host=t2.scripted_gpu_host(case.root),
-            interpreter=interp,
+            host=t2.scripted_gpu_host(case.root, gpus=(a10g, t2.A100)),
+            interpreter=t2.gpu_host_interpreter(
+                record,
+                job / "output",
+                {"0": t2.probe_verdict(a10g), "1": t2.probe_verdict(t2.A100)},
+                source,
+            ),
         )
         config_path = job / "axolotl" / cc.CONFIG_NAME
         config = json.loads(config_path.read_text())
@@ -641,24 +910,48 @@ def gpu_suite() -> None:
             and validated["load_in_4bit"] is quantized
             and validated["bf16"] is (dtype == "bf16"),
         )
-        env = dict(line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line)
+        trainer_env = t2.env_of(record / "trainer-env")
         check(
-            f"{label}: on a simulated SUPPORTED GPU it runs on cuda with GPU 0 after a preflight",
+            f"{label}: on the simulated GPU it runs on cuda, on the qualified GPU only",
             done.profile == "gpu"
             and done.environment_status == "SUPPORTED"
+            and done.receipt.status == "completed"
             and done.receipt.device == "cuda"
-            and done.receipt.preflight_loss == 4.25
-            and env.get("CUDA_VISIBLE_DEVICES") == "0",
+            and done.receipt.gpu_indices == qualified
+            and trainer_env.get("CUDA_VISIBLE_DEVICES") == "1",
         )
+        check(
+            f"{label}: after a passing preflight",
+            done.receipt.preflight_loss == 4.25 and bool(done.receipt.adapter_gradient_norms),
+        )
+        # The probe sees a CPU fallback: blocked before any preflight or launch.
+        fallback = fix.build(method=method, dtype=dtype)
+        fb_record = scratch("rec")
+        exc = expect(
+            f"{label}: the trainer environment has no CUDA device",
+            functools.partial(
+                t2.run,
+                fallback,
+                "gpu",
+                environment=gpu_requirements(fallback.root, bf16=dtype == "bf16"),
+                host=t2.scripted_gpu_host(fallback.root),
+                interpreter=t2.gpu_host_interpreter(fb_record, scratch("o") / "out", {}, source),
+            ),
+            "gpu_unavailable",
+            "trainer_environment_has_no_cuda_device",
+        )
+        check(f"{label}: CPU fallback is blocked", getattr(exc, "state", None) == "blocked")
+        check(f"{label}: CPU fallback never launched", not (fb_record / "launched").exists())
         # Without a qualified GPU: blocked, never a run.
-        for host_label, host, bf16 in (
+        hosts: tuple[tuple[str, Any, bool], ...] = (
             ("this host", None, dtype == "bf16"),
             (
                 "a GPU below the memory requirement",
                 t2.scripted_gpu_host(case.root, total_gib=16),
                 False,
             ),
-        ):
+        )
+        for host_label, other, bf16 in hosts:
             again = fix.build(method=method, dtype=dtype)
             launched = scratch("l")
             exc = expect(
@@ -668,7 +961,7 @@ def gpu_suite() -> None:
                     again,
                     "gpu",
                     environment=gpu_requirements(again.root, bf16=bf16),
-                    host=host,
+                    host=other,
                     interpreter=t2.interpreter(f"touch {launched}/x\nexit 0\n"),
                 ),
                 "gpu_unavailable",
@@ -681,33 +974,23 @@ def gpu_suite() -> None:
             functools.partial(t2.run, cpu, "cpu_proof", interpreter=t2.interpreter("exit 1\n")),
             "cpu_proof_not_eligible",
         )
-    # bf16 required but the simulated GPU lacks it (capability 7.0): blocked.
+    # bf16 required but the simulated GPU lacks it (capability 7.0): not qualified, blocked.
     case = fix.build(method="qlora", dtype="bf16")
-    host = t2.scripted_gpu_host(case.root)
-    report = t2.t5.torch_report(
-        devices=[
-            {
-                "index": 0,
-                "name": "Tesla V100-SXM2-32GB",
-                "capability": [7, 0],
-                "total_bytes": 32 * t2.t5.GIB,
-                "free_bytes": 32 * t2.t5.GIB,
-            }
-        ]
+    probed = validate_nvidia_environment(
+        gpu_requirements(case.root, bf16=True), without_bf16(t2.scripted_gpu_host(case.root))
     )
-    host.commands[sys.executable] = t2.t5.nv.CommandResult(0, report, "")
-    probed = validate_nvidia_environment(gpu_requirements(case.root, bf16=True), host)
     check(
         "a GPU without bf16 is not SUPPORTED for a bf16 job",
         not isinstance(probed, SupportedNvidiaProfile),
     )
     expect(
         "qlora/bf16 on a GPU without bf16",
-        lambda: t2.run(
+        functools.partial(
+            t2.run,
             case,
             "gpu",
             environment=gpu_requirements(case.root, bf16=True),
-            host=host,
+            host=without_bf16(t2.scripted_gpu_host(case.root)),
             interpreter=t2.interpreter("exit 1\n"),
         ),
         "gpu_unavailable",
@@ -732,6 +1015,7 @@ def main() -> None:
     judge_suite()
     preflight_path_suite()
     resume_suite()
+    content_suite()
     gpu_suite()
     for line in BLOCKED:
         print(line)

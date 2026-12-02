@@ -29,7 +29,7 @@ I3   interrupt / resume: a real TCP proxy cuts the source answers mid-body -- th
 I4   refusals that store nothing: versioning disabled, an empty prefix, a CSV in a multi-object
      prefix, an unknown suffix, a bad config, an unreachable endpoint (503), a private endpoint the
      deployment did not allowlist, a declared private boundary without the source endpoint;
-     `database` / `api` connections are `connector_not_available`, `upload` is
+     an `api` connection is `connector_not_available` (`database` is FTF-H012-P2), `upload` is
      `not_an_ingestion_source`; an ungranted purpose is 403; ml_engineer and held-out
 I5   isolation: another organization, another project and another connection see 404
 I6   a revoked grant fails the next step with `source_revoked`; a content sniff refusal fails
@@ -278,7 +278,9 @@ def _run(migration_url: str, app_password: str) -> None:
     client.put_bucket_versioning(source_bucket, enabled=True)
     storage = dos.UploadStorageSettings(endpoint, credentials, factory_bucket)
     secret_config = OpenBaoConfig(address=BAO_ADDRESS, token=BAO_TOKEN)
-    loopback = (ipaddress.ip_network("127.0.0.0/8"),)
+    # Both loopbacks: on a CI runner `localhost` resolves to ::1 as well as 127.0.0.1, and FTF-H006
+    # requires every resolved address to be allowed.
+    loopback = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
     runtime_state: dict[str, IngestionRuntime] = {
         "runtime": IngestionRuntime(
             storage=storage,
@@ -526,6 +528,8 @@ def _run(migration_url: str, app_password: str) -> None:
             f"I1 create answers 201 capturing (got {status} {created})",
             status == 201 and created["status"] == "capturing",
         )
+        if status != 201:
+            return  # reported above; nothing later can run without the ingestion
         check(
             "I1 the snapshot pins exactly the three shards under the prefix",
             created["snapshot_object_count"] == 3
@@ -727,12 +731,6 @@ def _run(migration_url: str, app_password: str) -> None:
                 ),
                 422,
                 "source_config_invalid",
-            ),
-            (
-                "database connection",
-                connect("org1", p1_id, "database"),
-                409,
-                "connector_not_available",
             ),
             ("api connection", connect("org1", p1_id, "api"), 409, "connector_not_available"),
             ("upload connection", connect("org1", p1_id, "upload"), 409, "not_an_ingestion_source"),
