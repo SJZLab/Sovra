@@ -71,6 +71,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
+
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
     VLLM_PINNED_VERSION,
@@ -339,6 +341,31 @@ class ServingHealth:
         }
 
 
+_OUTCOME_LEVEL: Final[Mapping[str, str]] = {"refused": "warning", "blocked": "error"}
+_TRANSITION_LEVEL: Final[Mapping[str, str]] = {"failed": "error"}
+
+
+def _answered(status: int) -> str:
+    # an HTTP status, or why there is none: -1 another controller answered, 0 nothing answered
+    return {_FOREIGN: "foreign", 0: "none"}.get(status, str(status))
+
+
+def _answer(
+    result: ServingOutcome | ServingStatus | ServingHealth,
+) -> tuple[str | None, str, str | None]:
+    """(typed code or None, the answer's own code, deployment id) for the evidence events."""
+    if isinstance(result, ServingStatus):
+        return None, result.observation, result.deployment.id
+    if isinstance(result, ServingHealth):
+        return (
+            None,
+            f"health_live_{_answered(result.live_status)}_ready_{_answered(result.ready_status)}",
+            result.deployment_id,
+        )
+    deployment = result.deployment.id if result.deployment is not None else None
+    return result.code, result.status.lower(), deployment
+
+
 def _row_dict(row: DeploymentRow) -> dict[str, object]:
     return {
         "id": row.id,
@@ -515,6 +542,8 @@ class ServingController:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         emit: Callable[[dict[str, object]], None] = lambda _event: None,
+        events: Callable[[TelemetryEvent], None] = lambda _event: None,
+        timer: Callable[[], float] = time.perf_counter,
     ) -> None:
         self._organization_id = organization_id
         self._settings = settings
@@ -527,14 +556,60 @@ class ServingController:
         self._clock = clock
         self._sleep = sleep
         self._emit = emit
+        self._events = events
+        self._timer = timer
         self._supervision: _Supervision | None = None
         self._stop = threading.Event()
+
+    # -- evidence --------------------------------------------------------------------------------
+
+    def _record(
+        self, operation: str, result: ServingOutcome | ServingStatus | ServingHealth, began: float
+    ) -> None:
+        """One FTF-0903 `span` (timing, ok/error, the typed code) and one `log` (request and
+        deployment identity, the typed answer) per operation: content-free by construction --
+        never a value, a path, a key, a prompt or a count that was not measured."""
+        request_id = str(uuid.uuid4())
+        code, answer, deployment = _answer(result)
+        span: dict[str, object] = {
+            "span_id": request_id,
+            "name": f"vllm_serving_{operation}",
+            "duration_ms": round(max(self._timer() - began, 0.0) * 1000, 3),
+            "status": "ok" if code is None else "error",
+        }
+        if code is not None:
+            span["error_code"] = code
+        self._events(emit_event("span", span))
+        level = _OUTCOME_LEVEL.get(answer, "info") if code is not None else "info"
+        self._log(level, code or answer, deployment, request_id)
+
+    def _log(
+        self, level: str, message_code: str, deployment: str | None, request_id: str | None = None
+    ) -> None:
+        log: dict[str, object] = {"level": level, "message_code": message_code}
+        if request_id is not None:
+            log["request_id"] = request_id
+        if deployment is not None:
+            log["job_id"] = deployment
+        self._events(emit_event("log", log))
 
     # -- start -----------------------------------------------------------------------------------
 
     def start(
         self,
         *,
+        project_id: uuid.UUID,
+        model_version_id: uuid.UUID,
+        deployment_key: str,
+        serving: Mapping[str, object],
+    ) -> ServingOutcome:
+        began = self._timer()
+        result = self._start(project_id, model_version_id, deployment_key, serving)
+        self._record("start", result, began)
+        return result
+
+    def _start(
+        self,
         project_id: uuid.UUID,
         model_version_id: uuid.UUID,
         deployment_key: str,
@@ -688,6 +763,7 @@ class ServingController:
         self._write_run_file(run_file, row, process.pid, start_time)
         self._supervision = _Supervision(row, process, start_time, lease.lease_id)
         self._emit({"event": "starting", "deployment": _row_dict(row)})
+        self._log("info", "deployment_starting", row.id)
         return self._supervise(compiled, api_key)
 
     def _write_run_file(self, path: Path, row: DeploymentRow, pid: int, start_time: int) -> None:
@@ -722,6 +798,7 @@ class ServingController:
             failure_code=failure_code,
         )
         self._emit({"event": state, "deployment": _row_dict(moved)})
+        self._log(_TRANSITION_LEVEL.get(state, "info"), f"deployment_{state}", moved.id)
         return moved
 
     def _transition(self, state: str, failure_code: str | None = None) -> None:
@@ -860,6 +937,14 @@ class ServingController:
     def status(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID
     ) -> ServingStatus | ServingOutcome:
+        began = self._timer()
+        result = self._status(project_id, deployment_id)
+        self._record("status", result, began)
+        return result
+
+    def _status(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingStatus | ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
 
         try:
@@ -882,6 +967,14 @@ class ServingController:
     def observe_health(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID
     ) -> ServingHealth | ServingOutcome:
+        began = self._timer()
+        result = self._observe_health(project_id, deployment_id)
+        self._record("observe_health", result, began)
+        return result
+
+    def _observe_health(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingHealth | ServingOutcome:
         """The controller's own `/health/live` and `/health/ready` answers, as observed now."""
         from app.serving.serving_deployment_store import ServingDeploymentError
 
@@ -893,6 +986,14 @@ class ServingController:
 
     def stop(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID, *, wait_s: float = 60.0
+    ) -> ServingOutcome:
+        began = self._timer()
+        result = self._stop_deployment(project_id, deployment_id, wait_s)
+        self._record("stop", result, began)
+        return result
+
+    def _stop_deployment(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID, wait_s: float
     ) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
 

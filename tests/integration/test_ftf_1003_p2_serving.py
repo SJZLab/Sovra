@@ -700,8 +700,15 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
             proc.returncode == 0,
         )
         docs = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-        events = [d["event"] for d in docs if "event" in d]
+        # the merged stream also carries the FTF-0903 span/log evidence lines (FTF-1003-P3)
+        telemetry = {"span", "log", "workflow"}
+        events = [d["event"] for d in docs if "event" in d and d["event"] not in telemetry]
         check(f"lifecycle: events {events}", events == ["starting", "ready", "terminated"])
+        evidence = [d["message_code"] for d in docs if d.get("event") == "log"]
+        check(
+            f"lifecycle: transition evidence logged ({evidence})",
+            evidence[:3] == ["deployment_starting", "deployment_ready", "deployment_terminated"],
+        )
         with owner.connect() as conn:
             lease = conn.execute(
                 text("SELECT state FROM compute_device_leases WHERE id = :i"), {"i": row[3]}

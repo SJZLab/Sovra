@@ -36,6 +36,8 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT / "apps" / "api") not in sys.path:
     sys.path.insert(0, str(_ROOT / "apps" / "api"))
 
+from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E402
+
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # noqa: E402
     ServingController,
     ServingHealth,
@@ -99,6 +101,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def _print(document: Mapping[str, object]) -> None:
     print(json.dumps(document, sort_keys=True), flush=True)
+
+
+def _event_to_stderr(event: TelemetryEvent) -> None:
+    """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
+    print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
 
 
 def main(
@@ -167,6 +174,7 @@ def main(
         secrets_source=secrets_source or OpenBaoSecretSource(environ),
         provider=provider,
         emit=_print,
+        events=_event_to_stderr,
         **dict(controller_options or {}),
     )
     result: ServingOutcome | ServingStatus | ServingHealth
