@@ -228,9 +228,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 // FTF-H029-P0 declared gaps (journeys.ts `locales: ["en"]`), pinned here so they cannot be
 // forgotten: the shell keeps them English and left-to-right whatever `lang` asks for.
 // - dataset-issues: DatasetIssueResolutionUI (FTF-0516) has no `locale` prop at all;
-// - dataset-upload: ResumableDatasetUploadUI (FTF-0501) takes `locale` but its form (purpose,
-//   content type, Start upload) is English-only; only its draft/resume messages are bilingual.
-const ENGLISH_ONLY = new Set(["dataset-issues", "dataset-upload"]);
+// (dataset-upload became bilingual in FTF-0501-F1.)
+const ENGLISH_ONLY = new Set(["dataset-issues"]);
 
 // Render "/" and submit one journey's form the way a browser does: fill each input by its visible
 // label, then read the query string from what the form would actually send.
@@ -518,7 +517,7 @@ test("[WIRE-LANG] the front door is English on <html>, also after an Arabic jour
   expect(document.documentElement.dir).toBe("ltr");
 });
 
-test("[WIRE-LANG] the declared English-only journeys are exactly dataset-issues and dataset-upload", () => {
+test("[WIRE-LANG] the declared English-only journeys are exactly dataset-issues", () => {
   expect(
     JOURNEYS.filter((j) => !journeyLocales(j).includes("ar"))
       .map((j) => j.slug)
