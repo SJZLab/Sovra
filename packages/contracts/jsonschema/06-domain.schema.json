@@ -130,7 +130,7 @@
     },
     "EvaluationCaseResult": {
       "type": "object",
-      "description": "Section 6.19, content-free. score: 1 pass, 0 scored failure, null cancelled/not_run. failure_reason: the category for a non-pass case, null for pass. No raw output or tool trace URI (FTF-0614).",
+      "description": "Section 6.19, content-free. score: 1 pass, 0 scored failure, null cancelled/not_run. failure_reason: the category for a non-pass case, null for pass. raw_output_* / tool_trace_* (FTF-0614-P1): the s3 reference of the encrypted object under the organization's evaluation-case-artifacts prefix and the sha256 of its plaintext, never content; absent for a reader role not allowed to see them.",
       "properties": {
         "case_id": {
           "type": "string",
@@ -182,6 +182,36 @@
             "string",
             "null"
           ]
+        },
+        "raw_output_uri": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512,
+          "pattern": "^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/organizations/[0-9a-f-]{36}/evaluation-case-artifacts/[0-9a-f-]{36}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "raw_output_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tool_trace_uri": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512,
+          "pattern": "^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/organizations/[0-9a-f-]{36}/evaluation-case-artifacts/[0-9a-f-]{36}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "tool_trace_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
         }
       },
       "required": [

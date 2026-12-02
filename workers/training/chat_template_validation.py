@@ -392,7 +392,8 @@ class ChatRenderer:
             if added.special:
                 special_ids.add(token_id)
                 texts.add(added.content)
-        special_ids |= {base.tokenizer.token_to_id(text) for text in texts} - {None}
+        found = (base.tokenizer.token_to_id(text) for text in texts)
+        special_ids |= {token_id for token_id in found if token_id is not None}
         # End-of-turn tokens: every special id, even when the pad token is the EOS token.
         end_ids = frozenset(special_ids)
         # Unknown and padding tokens legitimately repeat; they are not control tokens a template or

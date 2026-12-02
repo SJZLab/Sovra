@@ -10,8 +10,8 @@ routes, the FTF-H012-P1 ingestion routes and the FTF-H011 mapping routes.
 `tests/tasks/test_ftf_h012_p1.py` proves the contract, the connector and the store without
 services. This suite proves what only the real services can:
 
-I0   migration 0047: upgrade / downgrade to 0046_review_exports by name / upgrade, exactly one head
-     with 0047 on its chain; ENABLE + FORCE RLS, a non-allow-all `tenant_isolation` policy, no
+I0   migration 0050: upgrade / downgrade to 0049_evaluation_case_artifacts by name / upgrade,
+     exactly one head with 0050 on its chain; ENABLE + FORCE RLS, a non-allow-all `tenant_isolation` policy, no
      DELETE grant; as `sovra_app`: another tenant's row is invisible and cannot be inserted, a
      frozen column cannot be rewritten, a completed row cannot change
 I1   three JSONL shards (two of them over 8 MiB, one without a final newline) under the grant's
@@ -214,19 +214,29 @@ def main() -> None:
     # ---- I0: the migration chain -----------------------------------------------------------
     for args, label in (
         (["upgrade", "head"], "alembic upgrade head"),
-        (["downgrade", "0046_review_exports"], "alembic downgrade to 0046_review_exports"),
+        (
+            ["downgrade", "0049_evaluation_case_artifacts"],
+            "alembic downgrade to the previous revision",
+        ),
+        (["current"], "alembic current after the downgrade"),
         (["upgrade", "head"], "alembic upgrade head after the downgrade"),
     ):
         result = p1._alembic(args, migration_url)
         check(f"I0 {label} ({result.stdout[-200:]}{result.stderr[-300:]})", result.returncode == 0)
         if result.returncode != 0:
             return _finish()
+        if args == ["current"]:
+            check(
+                f"I0 the downgrade by name left the database at 0049, without 0050 ({result.stdout.strip()!r})",
+                "0049_evaluation_case_artifacts" in result.stdout
+                and "0050_dataset_source_ingestions" not in result.stdout,
+            )
     heads = p1._alembic(["heads"], migration_url)
     history = p1._alembic(["history"], migration_url)
     check(
-        f"I0 exactly one alembic head with 0047 on its chain ({heads.stdout!r})",
+        f"I0 exactly one alembic head with 0050 on its chain ({heads.stdout!r})",
         heads.stdout.count("(head)") == 1
-        and "0046_review_exports -> 0047_dataset_source_ingestions" in history.stdout,
+        and "0049_evaluation_case_artifacts -> 0050_dataset_source_ingestions" in history.stdout,
     )
 
     process = subprocess.Popen(

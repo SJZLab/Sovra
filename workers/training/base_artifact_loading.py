@@ -137,6 +137,7 @@ __all__ = [
     "BaseArtifactLoadError",
     "LoadedBaseArtifact",
     "load_base_artifact",
+    "verify_base_artifact",
 ]
 
 MANIFEST_NAME: Final = "sovra-artifact-manifest.json"
@@ -242,21 +243,28 @@ class LoadedBaseArtifact:
 # -- step 1: job <-> approved record ---------------------------------------------------------
 
 
-def _check_job_against_record(config: ResolvedTrainingConfig, artifact: TrainableArtifact) -> str:
-    """Returns the bare sha256 hex the job and the record agree on."""
-    try:
-        intact = verify_config_sha256(config)
-        doc = config.doc
-        job_artifact_id = doc["base"]["trainable_artifact_id"]
-        job_digest = doc["server"]["weights_digest"]
-        job_revision = doc["server"]["base_revision"]
-        tokenizer_revision = doc["tokenizer"]["revision"]
-    except Exception:  # noqa: BLE001  # any malformed config is one coded refusal
-        raise _fail("config_integrity_failed", "config_unreadable") from None
-    if intact is not True:
-        raise _fail("config_integrity_failed", "config_sha256_mismatch")
-    if type(job_artifact_id) is not str or job_artifact_id != str(artifact.id):
-        raise _fail("artifact_mismatch", "job_names_another_artifact")
+def _check_job_against_record(
+    config: ResolvedTrainingConfig | None, artifact: TrainableArtifact
+) -> str:
+    """Returns the bare sha256 hex the job and the record agree on. With no job
+    (`verify_base_artifact`, FTF-0702-P2) only the record's own checks run, in the same order."""
+    job_digest: object = None
+    job_revision: object = None
+    tokenizer_revision: object = None
+    if config is not None:
+        try:
+            intact = verify_config_sha256(config)
+            doc = config.doc
+            job_artifact_id = doc["base"]["trainable_artifact_id"]
+            job_digest = doc["server"]["weights_digest"]
+            job_revision = doc["server"]["base_revision"]
+            tokenizer_revision = doc["tokenizer"]["revision"]
+        except Exception:  # noqa: BLE001  # any malformed config is one coded refusal
+            raise _fail("config_integrity_failed", "config_unreadable") from None
+        if intact is not True:
+            raise _fail("config_integrity_failed", "config_sha256_mismatch")
+        if type(job_artifact_id) is not str or job_artifact_id != str(artifact.id):
+            raise _fail("artifact_mismatch", "job_names_another_artifact")
     if artifact.status != "ready":
         raise _fail("artifact_not_approved", "artifact_not_ready")
     try:
@@ -269,15 +277,19 @@ def _check_job_against_record(config: ResolvedTrainingConfig, artifact: Trainabl
     stored_hex = stored[len("sha256:") :]
     if _SHA256_HEX.fullmatch(stored_hex) is None:
         raise _fail("digest_unknown", "record_digest_malformed")
-    if type(job_digest) is not str or not hmac.compare_digest(job_digest, stored_hex):
+    if config is not None and (
+        type(job_digest) is not str or not hmac.compare_digest(job_digest, stored_hex)
+    ):
         raise _fail("digest_mismatch", "job_digest_differs_from_record")
     revision = artifact.base_model_revision
-    if (
-        type(revision) is not str
-        or type(job_revision) is not str
-        or type(tokenizer_revision) is not str
-        or job_revision != revision
-        or tokenizer_revision != revision
+    if type(revision) is not str or (
+        config is not None
+        and (
+            type(job_revision) is not str
+            or type(tokenizer_revision) is not str
+            or job_revision != revision
+            or tokenizer_revision != revision
+        )
     ):
         raise _fail("revision_not_approved", "revision_differs_from_record")
     if artifact.source_type != "private_s3":
@@ -617,6 +629,44 @@ def load_base_artifact(
     return loaded
 
 
+def verify_base_artifact(
+    artifact: TrainableArtifact,
+    *,
+    connection: PrivateS3ConnectionConfig,
+    directory: Path,
+    policy: ConnectionPolicy | None = None,
+    fetch: FetchFn = guarded_fetch,
+) -> LoadedBaseArtifact:
+    """The same verification and load as `load_base_artifact`, for an approved artifact that no
+    job names yet (FTF-0702-P2: the AUTO model facts are derived before any config exists). Every
+    record check, digest, listing, file and header check runs unchanged; only the job <-> record
+    agreement is absent, because there is no job."""
+    started = time.monotonic()
+    active_policy = policy or default_private_s3_resolver_policy()
+    try:
+        loaded = _load(None, artifact, connection, directory, active_policy, fetch)
+    except BaseArtifactLoadError as exc:
+        _log.warning(
+            "base_artifact_verify_refused",
+            extra={
+                "artifact_id": str(artifact.id),
+                "code": exc.code,
+                "state": exc.state,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            },
+        )
+        raise
+    _log.info(
+        "base_artifact_verified",
+        extra={
+            "artifact_id": loaded.artifact_id,
+            "file_count": len(loaded.files),
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        },
+    )
+    return loaded
+
+
 def _check_listing(current_keys: set[str], expected_keys: set[str], *, stage: str) -> None:
     """The prefix holds exactly the approved set: nothing more (an unlisted object) and nothing less
     (a manifest-listed file, or the manifest itself, whose latest version is a delete marker)."""
@@ -627,7 +677,7 @@ def _check_listing(current_keys: set[str], expected_keys: set[str], *, stage: st
 
 
 def _load(
-    config: ResolvedTrainingConfig,
+    config: ResolvedTrainingConfig | None,
     artifact: TrainableArtifact,
     connection: PrivateS3ConnectionConfig,
     directory: Path,

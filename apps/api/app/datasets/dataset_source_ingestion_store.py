@@ -1,4 +1,4 @@
-"""Dataset source ingestion store (FTF-H012-P1; table `dataset_source_ingestions`, migration 0047).
+"""Dataset source ingestion store (FTF-H012-P1; table `dataset_source_ingestions`, migration 0050).
 
 The persistence half of ingesting an approved, non-upload dataset source. Rules:
 

@@ -26,7 +26,7 @@ V  the runner end to end with doubles: completion with the exact bytes and SHA-2
    crash between a part and its commit, a lost multipart upload, an already-completed upload, a
    content refusal, outages stay `blocked`, verdicts are `failed`
 R  the routes: every status code and stable code, held-out rules, no locating value in a response
-M  migration 0047's shape (each rule shown able to fail by editing the file text)
+M  migration 0050's shape (each rule shown able to fail by editing the file text)
 C  the 05 contract declares every route, method and status code; `create_app` mounts the routes;
    the upload sweeper dates a planned extract by its ingestion
 Run: python3 tests/tasks/test_ftf_h012_p1.py
@@ -4071,17 +4071,17 @@ def part_r() -> None:
 
 
 # ------------------------------------------------------------------------------------------------
-# M: migration 0047
+# M: migration 0050
 # ------------------------------------------------------------------------------------------------
 
-MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0047_dataset_source_ingestions.py"
+MIGRATION = ROOT / "apps" / "api" / "alembic" / "versions" / "0050_dataset_source_ingestions.py"
 
 
 def migration_findings(src: str) -> list[str]:
     findings = []
     if (
-        'revision = "0047_dataset_source_ingestions"' not in src
-        or 'down_revision = "0046_review_exports"' not in src
+        'revision = "0050_dataset_source_ingestions"' not in src
+        or 'down_revision = "0049_evaluation_case_artifacts"' not in src
     ):
         findings.append("chain")
     for statement in (
@@ -4152,12 +4152,13 @@ def part_m() -> None:
     src = MIGRATION.read_text()
     check(
         "M-SHAPE",
-        f"migration 0047 has its full shape ({migration_findings(src)})",
+        f"migration 0050 has its full shape ({migration_findings(src)})",
         migration_findings(src) == [],
     )
     faults = {
         "another parent": src.replace(
-            'down_revision = "0046_review_exports"', 'down_revision = "0045_dataset_mappings_p7"'
+            'down_revision = "0049_evaluation_case_artifacts"',
+            'down_revision = "0048_review_export_binding"',
         ),
         "no FORCE": src.replace(
             "ALTER TABLE dataset_source_ingestions FORCE ROW LEVEL SECURITY", "SELECT 1"

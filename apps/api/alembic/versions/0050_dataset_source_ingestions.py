@@ -17,8 +17,8 @@ resumable outage, visible with its stable `last_error` (Law 17).
 - ENABLE + FORCE row-level security with the same `tenant_isolation` policy as every tenant table;
   `sovra_app` gets SELECT / INSERT / UPDATE (the trigger guards UPDATE), never DELETE.
 
-Revision ID: 0047_dataset_source_ingestions
-Revises: 0046_review_exports
+Revision ID: 0050_dataset_source_ingestions
+Revises: 0049_evaluation_case_artifacts
 Create Date: 2026-12-02
 """
 
@@ -29,8 +29,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0047_dataset_source_ingestions"
-down_revision = "0046_review_exports"
+revision = "0050_dataset_source_ingestions"
+down_revision = "0049_evaluation_case_artifacts"
 branch_labels = None
 depends_on = None
 
