@@ -19,7 +19,7 @@ a missing one.
   (`local_filesystem`; the tenant object store through the private boundary is P3).
 - `create_deployment`: re-runs the gate in the same transaction, then inserts the record in state
   `starting`. One live deployment per (project, key) and per endpoint (database partial unique
-  indexes, migration 0053): a collision is `deployment_key_in_use` / `endpoint_in_use`.
+  indexes, migration 0054): a collision is `deployment_key_in_use` / `endpoint_in_use`.
 - `get_deployment`: the record, or `deployment_not_found`.
 - `transition_deployment`: one conditional UPDATE from the state the caller observed to the state
   it observed next. The database trigger refuses every transition the lifecycle does not allow
@@ -137,7 +137,7 @@ class ServingDeploymentActor:
 
 
 class ServingDeployment(Base):
-    """One serving deployment (`0053_serving_deployments.py`)."""
+    """One serving deployment (`0054_serving_deployments.py`)."""
 
     __tablename__ = "serving_deployments"
     __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012

@@ -1921,6 +1921,26 @@ def edge_suite() -> None:
         provider=None,  # type: ignore[arg-type]
     )
     check("health before any launch: neither live nor ready", idle.health() == (False, False))
+    # readiness is fresh for exactly two probe intervals after the last ready probe
+    now = [0.0]
+    timed = vc.ServingController(
+        organization_id=ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, probe_interval_s=0.5
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: now[0],
+    )
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
+    for at, expected in ((10.0, (True, True)), (11.0, (True, True)), (11.0001, (True, False))):
+        now[0] = at
+        check(f"health freshness at {at}: {expected}", timed.health() == expected)
+    timed._supervision.ready = False
+    now[0] = 10.0
+    check("health: a not-ready supervision is never ready", timed.health() == (True, False))
     check("serving id before any launch: none", idle.serving_id() is None)
     zombie = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
     started = vc.process_start_time(zombie.pid)
@@ -2474,9 +2494,9 @@ class io_capture:  # noqa: N801
         return self._buffer.getvalue()
 
 
-# -- migration 0053, as the SQL it renders (alembic --sql, offline: no server needed) ------------
+# -- migration 0054, as the SQL it renders (alembic --sql, offline: no server needed) ------------
 
-MIGRATION = ROOT / "apps/api/alembic/versions/0053_serving_deployments.py"
+MIGRATION = ROOT / "apps/api/alembic/versions/0054_serving_deployments.py"
 PARENT = next(
     line.split('"')[1]
     for line in MIGRATION.read_text().splitlines()
@@ -2496,7 +2516,7 @@ EXPECTED_UP: tuple[str, ...] = (
     "ALTER TABLE serving_deployments ENABLE ROW LEVEL SECURITY;",
     "ALTER TABLE serving_deployments FORCE ROW LEVEL SECURITY;",
     "CREATE POLICY tenant_isolation ON serving_deployments FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
-    f"UPDATE alembic_version SET version_num='0053_serving_deployments' WHERE alembic_version.version_num = '{PARENT}';",
+    f"UPDATE alembic_version SET version_num='0054_serving_deployments' WHERE alembic_version.version_num = '{PARENT}';",
 )
 
 EXPECTED_DOWN: tuple[str, ...] = (
@@ -2509,7 +2529,7 @@ EXPECTED_DOWN: tuple[str, ...] = (
     "DROP INDEX uq_serving_deployments_live_key;",
     "DROP INDEX ix_serving_deployments_organization_id;",
     "DROP TABLE serving_deployments;",
-    f"UPDATE alembic_version SET version_num='{PARENT}' WHERE alembic_version.version_num = '0053_serving_deployments';",
+    f"UPDATE alembic_version SET version_num='{PARENT}' WHERE alembic_version.version_num = '0054_serving_deployments';",
 )
 
 
@@ -2529,7 +2549,7 @@ def rendered(action: str, revisions: str) -> list[str]:
 
 def migration_suite() -> None:
     parent = PARENT
-    up = rendered("upgrade", f"{parent}:0053_serving_deployments")
+    up = rendered("upgrade", f"{parent}:0054_serving_deployments")
     check(
         f"upgrade renders exactly the reviewed statements (got {len(up)})", tuple(up) == EXPECTED_UP
     )
@@ -2537,7 +2557,7 @@ def migration_suite() -> None:
         if want != got:
             check(f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False)
             break
-    down = rendered("downgrade", f"0053_serving_deployments:{parent}")
+    down = rendered("downgrade", f"0054_serving_deployments:{parent}")
     check(
         f"downgrade renders exactly the reviewed statements (got {len(down)})",
         tuple(down) == EXPECTED_DOWN,
@@ -2565,7 +2585,7 @@ def migration_suite() -> None:
     check(
         "no DATA-EXPOSURE-REVIEWED escape marker",
         "DATA-EXPOSURE-REVIEWED"
-        not in (ROOT / "apps/api/alembic/versions/0053_serving_deployments.py").read_text(),
+        not in (ROOT / "apps/api/alembic/versions/0054_serving_deployments.py").read_text(),
     )
 
 

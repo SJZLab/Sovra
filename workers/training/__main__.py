@@ -44,6 +44,10 @@ database path as the device lease; `apps/api` is put on the path for these comma
   frozen manifest). Object store: the `SOVRA_STORAGE_S3_*` variables plus `--artifact-bucket` and
   `--tenant-key-prefix`. Exit 0 when recorded, 3 when refused (`{"status": "REFUSED", "code"}`),
   2 for a usage error.
+- `preflight-calibration` (FTF-0703-P2) validates this machine, verifies the experiment's base
+  artifact, runs one real timed preflight of the stored config on `--device-index` and records the
+  measured tokens per second (`preflight_calibration_recording`). Exit 0 when recorded, 3 for a
+  typed refusal (BLOCKED_EXTERNAL when there is no NVIDIA GPU), 2 for a usage error.
 
 `provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
 Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
@@ -62,6 +66,19 @@ tenant only. `validate` reports the cluster, the namespace and the GPU node pool
 `--gpu-toleration-key` (repeatable, default `nvidia.com/gpu`) names the taint keys a GPU job may
 tolerate. Each prints the typed result as one JSON object and exits 0 when the operation succeeded,
 3 when it was blocked or refused and 2 for a usage error.
+
+`device-lease terminate-verified|reconcile` and `byoc-kubernetes terminate-verified|reconcile` are
+FTF-0808's verified termination (FTF-0808-P2, Section 70.2), driving the real provider through
+`verified_termination.terminate_and_verify` with the durable reconciliation record
+(`reconciliation_binding`, app-role `SOVRA_DATABASE_URL`). A `TERMINATING` record is stored before
+any provider call; `CLEARED` needs the provider's verified termination AND an absent read-back.
+`reconcile --key` re-drives a stored `TERMINATING` / `RECONCILIATION_REQUIRED` record; a `CLEARED`
+key replays with no provider call; an unknown key and another organization's key answer the same
+`reconciliation_record_not_found`. A record written from another scope (provider, cluster context,
+namespace) is `reconciliation_scope_mismatch`. A `RECONCILIATION_REQUIRED` result raises one
+content-free `reconciliation_alert` event on stderr. `--deadline-seconds` may only lower the
+900 s cap (0 or less, or above 900, is a usage error) and `--max-attempts` is 1-5. Exit 0 for
+CLEARED, 3 for RECONCILIATION_REQUIRED or REFUSED, 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -77,12 +94,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from packages.security.content_free_telemetry import TelemetryEvent
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
+from workers.training import verified_termination as vt
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
     BYOCKubernetesProvider,
+    JobLeaseStore,
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
@@ -156,6 +175,24 @@ def _parser() -> argparse.ArgumentParser:
         record.add_argument(flag, required=True)
     record.add_argument("--work-dir", default=None)
     record.set_defaults(handler=_record_auto_inputs)
+    calibrate = commands.add_parser(
+        "preflight-calibration",
+        help="measure and record a real preflight of one stored experiment on one GPU",
+    )
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--experiment-id",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        calibrate.add_argument(flag, required=True)
+    calibrate.add_argument("--device-index", type=int, required=True)
+    calibrate.add_argument("--min-gpu-vram-gb", type=int, required=True)
+    calibrate.add_argument("--min-free-storage-gb", type=int, required=True)
+    calibrate.add_argument("--work-dir", default=None)
+    calibrate.add_argument("--allow-development-host", action="store_true")
+    calibrate.set_defaults(handler=_preflight_calibration)
     inventory = commands.add_parser(
         "compute-inventory", help="the local_nvidia provider's real GPU inventory"
     )
@@ -183,6 +220,24 @@ def _parser() -> argparse.ArgumentParser:
         op.add_argument("--organization-id", required=True)
         op.add_argument("--lease-id", required=True)
         op.set_defaults(lease_run=run)
+    verified = lease_ops.add_parser(
+        "terminate-verified", help="release a lease, verify it gone, keep a durable record"
+    )
+    verified.add_argument("--organization-id", required=True)
+    verified.add_argument("--project-id", required=True)
+    verified.add_argument("--job-id", required=True)
+    verified.add_argument("--lease-id", required=True)
+    verified.add_argument("--holder-ref", required=True)
+    _verified_limits(verified)
+    verified.set_defaults(lease_run=_lease_terminate_verified)
+    lease_reconcile = lease_ops.add_parser(
+        "reconcile", help="re-drive a stored termination record until it is verified"
+    )
+    lease_reconcile.add_argument("--organization-id", required=True)
+    lease_reconcile.add_argument("--key", required=True)
+    lease_reconcile.add_argument("--holder-ref", required=True)
+    _verified_limits(lease_reconcile)
+    lease_reconcile.set_defaults(lease_run=_lease_reconcile)
     lease.set_defaults(handler=_device_lease)
 
     estimate = commands.add_parser(
@@ -258,8 +313,28 @@ def _parser() -> argparse.ArgumentParser:
         if byoc_run is _byoc_logs:
             byoc_op.add_argument("--limit-bytes", type=int, default=65536)
         byoc_op.set_defaults(byoc_run=byoc_run)
+    byoc_verified = byoc_ops.add_parser(
+        "terminate-verified", help="delete a job, verify it gone, keep a durable record"
+    )
+    _byoc_scope(byoc_verified)
+    byoc_verified.add_argument("--job-id", required=True)
+    byoc_verified.add_argument("--lease-id", required=True)
+    _verified_limits(byoc_verified)
+    byoc_verified.set_defaults(byoc_run=_byoc_terminate_verified)
+    byoc_reconcile = byoc_ops.add_parser(
+        "reconcile", help="re-drive a stored termination record until it is verified"
+    )
+    _byoc_scope(byoc_reconcile)
+    byoc_reconcile.add_argument("--key", required=True)
+    _verified_limits(byoc_reconcile)
+    byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
     byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _verified_limits(op: argparse.ArgumentParser) -> None:
+    op.add_argument("--max-attempts", type=int, default=vt.DEFAULT_MAX_ATTEMPTS)
+    op.add_argument("--deadline-seconds", type=float, default=vt.DEFAULT_DEADLINE_SECONDS)
 
 
 def _byoc_scope(op: argparse.ArgumentParser) -> None:
@@ -394,6 +469,57 @@ def _byoc_cancel(
     return asyncio.run(provider.terminate(args.lease_id))
 
 
+def _sql_job_lease_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID
+) -> JobLeaseStore | None:
+    """The durable job lease store when the worker has a database; without one, submit is BLOCKED
+    `lease_store_not_configured` (never a Job without a lease record)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.device_lease_binding import SqlJobLeaseStore
+
+    return SqlJobLeaseStore.from_environment(
+        environ, organization_id, request_id=f"byoc-job-lease-{uuid.uuid4()}"
+    )
+
+
+IDENTITY_KEY_REF_ENV = "SOVRA_JOB_IDENTITY_KEY_REF"
+
+
+def _resolve_identity_key(environ: Mapping[str, str]) -> bytes | None:
+    """The job identity signing key, read through the secret manager (FTF-0202 OpenBao) from the
+    REFERENCE in SOVRA_JOB_IDENTITY_KEY_REF; never a plain value from the environment. Absent or
+    unresolvable -> None (the provider is then BLOCKED `identity_key_not_configured`). The key is
+    never printed; a failure names only its class."""
+    ref = environ.get(IDENTITY_KEY_REF_ENV, "")
+    if not ref:
+        return None
+    from packages.litellm_client.secret_manager_integration import (
+        OpenBaoConfig,
+        resolve_secret_ref,
+    )
+
+    try:
+        value = resolve_secret_ref(ref, config=OpenBaoConfig.from_env(environ))
+    except Exception as exc:  # noqa: BLE001 -- any resolution failure fails closed
+        print(
+            json.dumps({"identity_key": "unresolved", "reason": type(exc).__name__}),
+            file=sys.stderr,
+        )
+        return None
+    key = value.encode("utf-8")
+    return key if len(key) >= 32 else None
+
+
+# The identity key resolver and the job lease store; the task test swaps both for doubles.
+BYOC_IDENTITY_KEY: Callable[[Mapping[str, str]], bytes | None] = _resolve_identity_key
+
+BYOC_JOB_LEASES: Callable[[Mapping[str, str], uuid.UUID], JobLeaseStore | None] = (
+    _sql_job_lease_store
+)
+
+
 def _event_to_stderr(event: TelemetryEvent) -> None:
     """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
     print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
@@ -421,6 +547,17 @@ def _byoc_kubernetes(
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
             controls=BYOC_CONTROLS,
             events=_event_to_stderr,
+            job_leases=(
+                BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
+                if args.byoc_run
+                in (_byoc_submit, _byoc_cancel, _byoc_terminate_verified, _byoc_reconcile)
+                else None
+            ),
+            identity_key=(
+                None
+                if args.byoc_run in (_byoc_validate, _byoc_estimate)
+                else BYOC_IDENTITY_KEY(environ)
+            ),
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:
@@ -431,7 +568,7 @@ def _byoc_kubernetes(
     if getattr(args, "evidence_out", None):
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused | BlockedEstimate)
-    return EXIT_BLOCKED if failed else EXIT_SUPPORTED
+    return EXIT_BLOCKED if failed or _unverified(result) else EXIT_SUPPORTED
 
 
 def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
@@ -548,6 +685,63 @@ def _record_auto_inputs(
     return EXIT_SUPPORTED
 
 
+def _preflight_calibration(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """FTF-0703-P2: exit 0 when a measurement was recorded, 3 for a typed refusal (BLOCKED, with
+    BLOCKED_EXTERNAL when this machine has no NVIDIA GPU), 2 for a usage error."""
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.preflight_calibration import MeasuredCalibration
+    from workers.training.preflight_calibration_recording import run_preflight_calibration
+
+    try:
+        organization_id = _canonical_id(args.organization_id, "organization id")
+        ids = {
+            name: _canonical_id(getattr(args, name), name)
+            for name in ("project_id", "experiment_id")
+        }
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must exist")
+        worker_id = environ.get(recording.WORKER_ID_ENV, "")
+        if not worker_id:
+            raise ValueError(f"{recording.WORKER_ID_ENV} is required to record a calibration")
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        factory = recording.session_factory_from_environment(environ)
+        store = probe_from_environment(environ)
+
+        def requirements_for(compute_dtype: str) -> EnvironmentRequirements:
+            return EnvironmentRequirements(
+                min_gpu_vram_gb=args.min_gpu_vram_gb,
+                require_bf16=_REQUIRES_BF16[compute_dtype],
+                storage_path=work_dir,
+                min_free_storage_bytes=args.min_free_storage_gb * GIB,
+                object_store=store,
+                allow_development_host=args.allow_development_host,
+            )
+
+        requirements_for(next(iter(_REQUIRES_BF16)))  # every argument checked before any work
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    run = run_preflight_calibration(
+        factory,
+        organization_id,
+        project_id=ids["project_id"],
+        experiment_id=ids["experiment_id"],
+        device_index=args.device_index,
+        requirements_for=requirements_for,
+        connection=connection,
+        work_dir=Path(work_dir),
+        worker_id=worker_id,
+        request_id=f"preflight-calibration-{uuid.uuid4()}",
+        host=host,
+    )
+    print(json.dumps(run.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(run.result, MeasuredCalibration) else EXIT_BLOCKED
+
+
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
     request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
     return asyncio.run(provider.provision(request))
@@ -586,10 +780,262 @@ def _device_lease(
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
-    result = args.lease_run(provider, args)
+    if args.lease_run in (_lease_terminate_verified, _lease_reconcile):
+        try:
+            result = args.lease_run(provider, args, environ)
+        except ValueError as exc:
+            print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+            return EXIT_USAGE
+    else:
+        result = args.lease_run(provider, args)
     print(json.dumps(result.to_dict(), sort_keys=True))
-    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
-    return EXIT_SUPPORTED if ok else EXIT_BLOCKED
+    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult | vt.TerminationResult)
+    return EXIT_SUPPORTED if ok and not _unverified(result) else EXIT_BLOCKED
+
+
+# --- FTF-0808-P2: verified termination through the durable reconciliation record ------------
+
+SCOPE_MISMATCH = "reconciliation_scope_mismatch"
+RECORD_NOT_FOUND = "reconciliation_record_not_found"
+STORE_UNAVAILABLE = "reconciliation_store_unavailable"
+STORE_NOT_CONFIGURED = "reconciliation_store_not_configured"
+
+
+def _sql_reconciliation_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID, scope: str
+) -> vt.ReconciliationStore | None:
+    """The durable record when the worker has a database; without one the command is REFUSED
+    `reconciliation_store_not_configured` and nothing is terminated (never an unrecorded
+    cleanup)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.reconciliation_binding import SqlReconciliationStore
+
+    return SqlReconciliationStore.from_environment(
+        environ, organization_id, scope=scope, request_id=f"reconcile-{uuid.uuid4()}"
+    )
+
+
+# The record store, the back-off sleep and the event sink; the task test swaps them for doubles.
+RECONCILIATION_STORE: Callable[
+    [Mapping[str, str], uuid.UUID, str], vt.ReconciliationStore | None
+] = _sql_reconciliation_store
+VERIFIED_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+class _AlertEvents:
+    """FTF-0808's `AlertSink` on the FTF-0903 content-free sink: one `reconciliation_alert` event.
+    An alert the closed schema refuses, or a sink that fails, is undelivered (reported by the
+    activity as `alert_delivered: false`); it never changes the stored state."""
+
+    def __init__(self, sink: Callable[[TelemetryEvent], None]) -> None:
+        self._sink = sink
+
+    async def raise_alert(self, alert: vt.ReconciliationAlert) -> None:
+        self._sink(
+            emit_event(
+                "reconciliation_alert",
+                {
+                    "organization_id": alert.organization_id,
+                    "project_id": alert.project_id,
+                    "job_id": alert.job_id,
+                    "lease_id": alert.lease_id,
+                    "request_id": alert.request_id,
+                    "provider": alert.provider,
+                    "code": alert.code,
+                    "attempts": alert.attempts,
+                },
+            )
+        )
+
+
+def _activity_events(
+    sink: Callable[[TelemetryEvent], None],
+) -> Callable[[Mapping[str, object]], None]:
+    """The activity's progress events as content-free `log` events (name, job and request)."""
+
+    def emit(event: Mapping[str, object]) -> None:
+        sink(
+            emit_event(
+                "log",
+                {
+                    "level": "info",
+                    "message_code": f"reconciliation_{event['event']}",
+                    "job_id": event["job_id"],
+                    "request_id": event["request_id"],
+                },
+            )
+        )
+
+    return emit
+
+
+def _limits(args: argparse.Namespace) -> tuple[int, float]:
+    attempts, deadline = args.max_attempts, args.deadline_seconds
+    if not 1 <= attempts <= vt.MAX_ATTEMPTS_CAP:
+        raise ValueError(f"--max-attempts must be 1-{vt.MAX_ATTEMPTS_CAP}")
+    # The deadline may only be lowered: zero, negative or above the cap is refused.
+    if not 0 < deadline <= vt.DEADLINE_CAP_SECONDS:
+        raise ValueError(
+            f"--deadline-seconds must be above 0 and at most {vt.DEADLINE_CAP_SECONDS}"
+        )
+    return attempts, deadline
+
+
+def _refused_result(code: str) -> vt.TerminationResult:
+    return vt.TerminationResult(status="REFUSED", code=code, attempts=0)
+
+
+def _unverified(result: object) -> bool:
+    return isinstance(result, vt.TerminationResult) and result.status != vt.CLEARED
+
+
+def _verified_run(
+    port: vt.ProviderPort,
+    store: vt.ReconciliationStore | None,
+    request: vt.TerminationRequest | None,
+    *,
+    reconcile_key: str | None = None,
+    reconcile_as: tuple[str, str | None, str | None] = ("", None, None),
+    limits: tuple[int, float] = (vt.DEFAULT_MAX_ATTEMPTS, vt.DEFAULT_DEADLINE_SECONDS),
+) -> vt.TerminationResult:
+    """One verified termination. For `reconcile`, the stored record names the resource: `request`
+    is None and `reconcile_as` is (provider, project the command is bound to, holder)."""
+
+    async def run() -> vt.TerminationResult:
+        from workers.training.reconciliation_binding import ScopeMismatchError
+
+        if store is None:
+            return _refused_result(STORE_NOT_CONFIGURED)
+        key = reconcile_key if request is None else request.key()
+        try:
+            prior = await store.read(str(key))
+        except ScopeMismatchError:
+            return _refused_result(SCOPE_MISMATCH)
+        except Exception:  # noqa: BLE001 -- an unreadable record terminates nothing
+            return _refused_result(STORE_UNAVAILABLE)
+        todo = request
+        if todo is None:
+            provider, project, holder = reconcile_as
+            # An unknown key, another tenant's key (row-level security) and a record of another
+            # provider or project read the same: nothing to reconcile here.
+            if prior is None or (prior.provider, project or prior.project_id) != (
+                provider,
+                prior.project_id,
+            ):
+                return _refused_result(RECORD_NOT_FOUND)
+            # A CLEARED record is replayed by the activity itself, before any provider call.
+            attempts, deadline = limits
+            todo = vt.TerminationRequest(
+                organization_id=prior.organization_id,
+                project_id=prior.project_id,
+                job_id=prior.job_id,
+                lease_id=prior.lease_id,
+                provider=provider,
+                request_id=f"reconcile-{uuid.uuid4()}",
+                holder_ref=holder,
+                max_attempts=attempts,
+                deadline_seconds=deadline,
+            )
+        return await vt.terminate_and_verify(
+            todo,
+            provider=port,
+            store=store,
+            alerts=_AlertEvents(_event_to_stderr),
+            sleep=VERIFIED_SLEEP,
+            on_event=_activity_events(_event_to_stderr),
+        )
+
+    return asyncio.run(run())
+
+
+def _local_scope() -> str:
+    from workers.training.reconciliation_binding import scope_digest
+
+    return scope_digest("local_nvidia")
+
+
+def _byoc_scope_digest(args: argparse.Namespace) -> str:
+    from workers.training.reconciliation_binding import scope_digest
+
+    return scope_digest("byoc_kubernetes", args.context, args.namespace)
+
+
+def _lease_terminate_verified(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    request = vt.TerminationRequest(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=args.lease_id,
+        provider="local_nvidia",
+        request_id=f"terminate-{uuid.uuid4()}",
+        holder_ref=args.holder_ref,
+        max_attempts=attempts,
+        deadline_seconds=deadline,
+    )
+    store = RECONCILIATION_STORE(environ, org, _local_scope())
+    return _verified_run(vt.adapt_local_nvidia_provider(provider), store, request)
+
+
+def _lease_reconcile(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    limits = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    store = RECONCILIATION_STORE(environ, org, _local_scope())
+    return _verified_run(
+        vt.adapt_local_nvidia_provider(provider),
+        store,
+        None,
+        reconcile_key=args.key,
+        reconcile_as=("local_nvidia", None, args.holder_ref),
+        limits=limits,
+    )
+
+
+def _byoc_terminate_verified(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    request = vt.TerminationRequest(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=args.lease_id,
+        provider="byoc_kubernetes",
+        request_id=f"terminate-{uuid.uuid4()}",
+        max_attempts=attempts,
+        deadline_seconds=deadline,
+    )
+    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    return _verified_run(vt.adapt_byoc_provider(provider), store, request)
+
+
+def _byoc_reconcile(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> vt.TerminationResult:
+    limits = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    _canonical_uuid(args.project_id)
+    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    return _verified_run(
+        vt.adapt_byoc_provider(provider),
+        store,
+        None,
+        reconcile_key=args.key,
+        reconcile_as=("byoc_kubernetes", args.project_id, None),
+        limits=limits,
+    )
 
 
 def _canonical_uuid(value: str) -> uuid.UUID:

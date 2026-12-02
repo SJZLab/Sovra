@@ -8,8 +8,8 @@ Needs SOVRA_DATABASE_URL (the migration role), SOVRA_APP_DB_PASSWORD, and the pi
 environment (`uv sync --project workers/deploy/vllm_engine --frozen`). Run as CI does:
   uv run --no-sync python3 tests/integration/test_ftf_1003_p2_serving.py
 
-- migration 0053: upgrade head, downgrade by revision name to its parent, upgrade head; exactly one
-  head with 0053 on its chain;
+- migration 0054: upgrade head, downgrade by revision name to its parent, upgrade head; exactly one
+  head with 0054 on its chain;
 - catalog: `serving_deployments` row-level security ENABLED and FORCED, one `tenant_isolation`
   policy; `sovra_app` has SELECT, INSERT and a column-level UPDATE on state / failure_code /
   updated_at / terminated_at only (no DELETE, no TRUNCATE, no identity UPDATE);
@@ -74,7 +74,7 @@ CID = "FTF-1003-P2-INTEGRATION"
 FAILURES: list[str] = []
 CHECKS = [0]
 TABLE = "serving_deployments"
-MIGRATION = ROOT / "apps/api/alembic/versions/0053_serving_deployments.py"
+MIGRATION = ROOT / "apps/api/alembic/versions/0054_serving_deployments.py"
 ACTOR = store.ServingDeploymentActor("worker", "vllm-serving-controller", "req-p2i")
 HARNESS = ROOT / "tests" / "tasks" / "ftf_1003_serving_harness.py"
 STAND_IN = ROOT / "tests" / "tasks" / "ftf_1003_stand_in_engine.py"
@@ -161,7 +161,7 @@ def migration_and_catalog(migration_url: str, owner: Any) -> None:
     heads = _alembic(["heads"], migration_url).stdout
     check(f"exactly one head ({heads!r})", heads.count("(head)") == 1)
     history = _alembic(["history"], migration_url).stdout
-    check("0053_serving_deployments is on the chain", "0053_serving_deployments" in history)
+    check("0054_serving_deployments is on the chain", "0054_serving_deployments" in history)
     if FAILURES:
         return
     with owner.connect() as conn:

@@ -21,8 +21,8 @@ and its lifecycle state as observed from the real engine process and its real he
 - ENABLE + FORCE row-level security with the `tenant_isolation` policy every prior migration uses
   (Section 65.1).
 
-Revision ID: 0053_serving_deployments
-Revises: 0049_evaluation_case_artifacts (temporary; the Control plane sets the real parent)
+Revision ID: 0054_serving_deployments
+Revises: 0053_preflight_calibrations (Control-plane assignment, 2026-12-02)
 Create Date: 2026-12-02
 """
 
@@ -33,8 +33,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0053_serving_deployments"
-down_revision = "0049_evaluation_case_artifacts"
+revision = "0054_serving_deployments"
+down_revision = "0053_preflight_calibrations"
 branch_labels = None
 depends_on = None
 

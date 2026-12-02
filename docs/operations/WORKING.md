@@ -24,6 +24,31 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    run.
    A draft PR runs the `gate` job only and its `ci-verdict` is red by design: judge a draft by
    `gate`. Mark the PR ready to start the full run; only that run gives a merge verdict.
+   **One push per round.** The account runs 20 CI jobs at a time and every push to a PR branch,
+   draft or not, starts a run of about 90 job-minutes and cancels the one before it (2026-12-02:
+   eleven PRs started about forty runs in four hours and a run waited up to an hour to start).
+   Commit locally as often as needed; push when the round is finished: local checks green, the
+   independent review done and its fixes applied. No work-in-progress pushes to a draft, no push
+   while a run is queued or running unless it is known red for a reason already fixed locally, and
+   no push, main merge or reopen to restart a queued run. A red run is reproduced locally first.
+   A credential-shaped literal in a test (token, key, password) is generated at run time, never
+   quoted: the secret scan reads the branch history too, and the baseline is not for new code.
+   A PR that adds a migration is merged by the Control plane only, which assigns its number.
+   **Work in progress goes to `wip/<item-id>`.** Worker environments push unpushed commits when a
+   turn ends. A branch with no pull request starts no CI run, so commit and push work in progress
+   to `wip/<item-id>` and move the PR branch once per finished round
+   (`git push origin wip/<item-id>:relay/<item-id>`). Delete the wip branch after the merge.
+   **Proofs are wired in the same PR.** A slice that adds a file under tests/tasks,
+   tests/integration or tests/security also adds its ci.yml gate step or job (rule 2); a session
+   that cannot edit ci.yml sends the lines to the Control plane before the PR opens. A slice whose
+   proofs never ran in CI is not merged (2026-12-02: one was, and its integration proof was red
+   on the pinned stand-in).
+   **A new route is registered in the same PR.** The FTF-1504 suite fails when the app has a
+   route-verb its registry does not drive; add the row and its cells with the route.
+   **A wiring change updates the page.** When an entry point starts to reach a control, update
+   docs/operations/security_architecture.md in the same PR; its test runs on every source change.
+   **The mutation gate judges a mutant by the tests that reference its module**
+   (scripts/mutation_gate.py): import the module you prove by name in its task test.
 4. **Review, then merge, then certify.** The worker runs ONE bounded review by a fresh subagent
    that wrote none of the code (docs/operations/l2-review-brief.md), fixes only its numbered
    blocking items, and merges on a green `ci-verdict` as PROVISIONAL. The Control plane then
@@ -38,8 +63,9 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    default-resolution rule. Only a CLAUDE.md hard stop goes to the owner, as one dated line in
    QUEUE.md "Owner actions — current".
 7. **Fresh base, only when it matters.** A green `ci-verdict` on the PR's head is enough to merge
-   unless main has gained, since that head: (a) a change to a file the PR also changes (ci.yml
-   excepted: PRs add separate job blocks, and a textual conflict refuses the merge anyway); (b) an
+   unless main has gained, since that head: (a) a change to a file the PR also changes (excepted:
+   ci.yml, apps/api/app/main.py and packages/contracts/openapi/*.yaml, where PRs add separate
+   blocks and a textual conflict refuses the merge anyway); (b) an
    Alembic migration while the PR adds one too (two heads); or (c) a suite-wide input
    (pyproject.toml, uv.lock, package.json, pnpm-lock.yaml, pnpm-workspace.yaml,
    scripts/ci_policy.py). Only then merge main, push once and wait for the new run. Tracker files
