@@ -137,4 +137,22 @@ test("F-A under en every label is still the raw API code", async () => {
   expect(screen.getByTestId(`dataset-source-option-${existing.id}`).textContent).toContain(
     "(database, confidential, ",
   );
+  // The preview, exactly as before: raw codes, purposes joined with ", ".
+  fireEvent.change(screen.getByTestId("dataset-source-display-name-input"), {
+    target: { value: "x" },
+  });
+  fireEvent.click(screen.getByTestId("dataset-source-purpose-training"));
+  fireEvent.click(screen.getByTestId("dataset-source-purpose-validation"));
+  fireEvent.change(screen.getByTestId("dataset-source-security-classification-select"), {
+    target: { value: "restricted" },
+  });
+  fireEvent.click(screen.getByTestId("dataset-source-review-button"));
+  await waitFor(() => expect(screen.getByTestId("dataset-source-preview")).toBeTruthy());
+  expect(screen.getByTestId("dataset-source-preview-source-type").textContent).toBe("upload");
+  expect(screen.getByTestId("dataset-source-preview-purposes").textContent).toBe(
+    "training, validation",
+  );
+  expect(screen.getByTestId("dataset-source-preview-security-classification").textContent).toBe(
+    "restricted",
+  );
 });

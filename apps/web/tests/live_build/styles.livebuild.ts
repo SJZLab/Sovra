@@ -130,6 +130,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await browser?.close();
   web?.kill("SIGTERM");
+  api?.closeAllConnections();
   await new Promise((ok) => (api ? api.close(ok) : ok(undefined)));
 });
 
