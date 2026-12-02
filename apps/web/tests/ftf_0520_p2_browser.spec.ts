@@ -37,6 +37,9 @@ import {
   REVIEWS,
   SYNC,
   URLS,
+  EXPORT_DONE,
+  EXPORT_FAILED,
+  exportRow,
   item,
   queue,
   responseRow,
@@ -49,6 +52,8 @@ const PROPS = { apiBaseUrl: API, organizationId: ORG, projectId: PROJECT, datase
 const ROOT = "dataset-review";
 const SECRET = "CARD 4111 1111 1111 1111";
 const ITEM_D_Q = "f7f7f7f7-0000-4000-8000-00000000000f";
+const EXPORT_PENDING = "e8e8e8e8-0000-4000-8000-00000000e008";
+const exportPage = (n: number) => `0000e00${n}-0000-4000-8000-000000000000`;
 
 const LONG_TEXT = `user: ${"x".repeat(600)}\nassistant: ${"y".repeat(300)}`;
 const LONG_RECORD = `record_${"r".repeat(150)}`;
@@ -78,7 +83,10 @@ interface UiState {
   id: string;
   routes: Route[];
   ready: string;
+  /** "testid" clicks it; "testid:value" fills it. */
   steps?: string[];
+  /** A modal dialog is open: the page behind it is inert, so the keyboard walk is skipped. */
+  modal?: boolean;
 }
 const STATES: UiState[] = [
   {
@@ -146,6 +154,65 @@ const STATES: UiState[] = [
     ready: '[data-testid="admin-hidden"]',
   },
   {
+    id: "export: form and a listed export with a long name",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), {
+        items: [
+          exportRow(EXPORT_DONE, "completed", {
+            target_dataset_name: `reviewed_${"n".repeat(180)}`,
+          }),
+          exportRow(EXPORT_FAILED, "failed", { target_purpose: "candidate_development" }),
+          exportRow(EXPORT_PENDING, "pending", { target_purpose: "validation" }),
+        ],
+        next_after: null,
+      }),
+    ],
+    ready: `[data-testid="export-status-${EXPORT_DONE}"]`,
+  },
+  {
+    id: "export: confirm dialog",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+    ],
+    steps: ["export-name:support-reviewed", "export-open"],
+    ready: '[data-testid="export-confirm"]',
+    modal: true,
+  },
+  {
+    id: "export: pending, resumable",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        { detail: "argilla_unavailable", export: exportRow(EXPORT_DONE, "pending") },
+        503,
+      ),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-resume"]',
+  },
+  {
+    id: "export: failed",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        { detail: "no_approved_records", export: exportRow(EXPORT_FAILED, "failed") },
+        409,
+      ),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-failed-next"]',
+  },
+  {
     id: "no records",
     routes: ready([]),
     ready: '[data-testid="items-none"]',
@@ -198,6 +265,66 @@ const STATES: UiState[] = [
     ],
     steps: ["admin-sync"],
     ready: '[data-testid="admin-synced"]',
+  },
+  {
+    id: "export: done",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(
+        URLS.exports(QUEUE).split("?")[0]!,
+        {
+          ...exportRow(EXPORT_DONE, "completed", {
+            target_dataset_name: `reviewed_${"d".repeat(180)}`,
+          }),
+          replayed: false,
+        },
+        201,
+      ),
+    ],
+    steps: [`export-name:reviewed_${"d".repeat(180)}`, "export-open", "export-confirm"],
+    ready: '[data-testid="export-done"]',
+  },
+  {
+    id: "export: refused",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, { detail: "idempotency_key_reused" }, 409),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-refused"]',
+  },
+  {
+    id: "export: unbound reply",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "organization_admin" }),
+      get(URLS.exports(QUEUE), { items: [], next_after: null }),
+      post(URLS.exports(QUEUE).split("?")[0]!, {}, 201),
+    ],
+    steps: ["export-name:support-reviewed", "export-open", "export-confirm"],
+    ready: '[data-testid="export-unbound"]',
+  },
+  {
+    id: "export: list partial",
+    routes: [
+      ...ready(),
+      get(MY_ROLE, { role: "ml_engineer" }),
+      get(URLS.exports(QUEUE), {
+        items: [exportRow(exportPage(0), "pending")],
+        next_after: exportPage(0),
+      }),
+      ...[0, 1, 2, 3].map((n) =>
+        get(`${URLS.exports(QUEUE)}&after=${exportPage(n)}`, {
+          items: [exportRow(exportPage(n + 1), "pending")],
+          next_after: exportPage(n + 1),
+        }),
+      ),
+    ],
+    ready: '[data-testid="exports-partial"]',
   },
   {
     id: "records error",
@@ -265,9 +392,11 @@ async function openState(state: UiState, locale: Locale, scheme: Scheme): Promis
     },
     { routes: state.routes, props: { ...PROPS, locale } },
   );
-  for (const tid of state.steps ?? []) {
+  for (const step of state.steps ?? []) {
+    const [tid, value] = step.split(/:(.*)/s) as [string, string | undefined];
     await page.getByTestId(tid).waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId(tid).click();
+    if (value !== undefined) await page.getByTestId(tid).fill(value);
+    else await page.getByTestId(tid).click();
   }
   try {
     await page.waitForSelector(state.ready, { state: "visible", timeout: 10_000 });
@@ -289,7 +418,7 @@ describe.concurrent("[F0520P2-BROWSER] real-Chromium §72.5 evidence", () => {
             const problems: string[] = [];
             problems.push(...(await axeProblems(page)));
             problems.push(...(await rtlProblems(page, ROOT, locale)));
-            problems.push(...(await keyboardProblems(page, false)).problems);
+            if (!state.modal) problems.push(...(await keyboardProblems(page, false)).problems);
             problems.push(...(await overflowProblems(page)));
             expect(problems, problems.join("\n")).toEqual([]);
           } finally {
@@ -555,11 +684,68 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
     }
   }, 90_000);
 
+  test("FX4 after Queue for review, focus is on the queue heading (ready) or the create outcome (refused)", async () => {
+    for (const [label, reply, status, tag] of [
+      ["ready", queue(QUEUE, DATASET), 201, "H2"],
+      ["refused", { detail: "argilla_not_configured" }, 503, "DIV"],
+    ] as const) {
+      const page = await openState(
+        custom(
+          `create ${label}`,
+          [
+            get(URLS.queues, { items: [], next_after: null }),
+            post(REVIEWS, reply, status),
+            get(ITEMS(QUEUE), { items: PLAIN, next_after_position: null }),
+          ],
+          '[data-testid="queue-create"]',
+        ),
+        "en",
+        "light",
+      );
+      try {
+        await page.getByTestId("queue-create").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.activeElement !== document.body, null, {
+          timeout: 10_000,
+        });
+        const at = await focusInfo(page);
+        expect(at.tag, label).toBe(tag);
+        expect(at.id.endsWith(label === "ready" ? "-queue" : "-create-outcome"), label).toBe(true);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("R2 a pending export in the list reads Queued, never Completed (real browser)", async () => {
+    const page = await openState(
+      find("export: form and a listed export with a long name"),
+      "en",
+      "light",
+    );
+    try {
+      const cell = page.getByTestId(`export-status-${EXPORT_PENDING}`);
+      expect(await cell.locator('[data-status="queued"]').count()).toBe(1);
+      expect(await cell.locator('[data-status="completed"]').count()).toBe(0);
+      expect(await cell.innerText()).not.toContain("Completed");
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
   test("under ar no English word outside user data (product name Argilla aside)", async () => {
     for (const id of [
       "records with long text, masked and drift",
       "blocked: argilla not configured",
       "decision conflict",
+      "export: form and a listed export with a long name",
+      "export: confirm dialog",
+      "export: pending, resumable",
+      "export: failed",
+      "export: done",
+      "export: refused",
+      "export: unbound reply",
+      "export: list partial",
     ]) {
       const page = await openState(find(id), "ar", "light");
       try {
@@ -572,6 +758,41 @@ describe("[F0520P2-BROWSER] behaviour in a real browser", () => {
         }, ROOT);
         const words = (text.match(/[A-Za-z]{3,}/g) ?? []).filter((w) => w !== "Argilla");
         expect(words, id).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 60_000);
+
+  test("the export confirm dialog is named, takes focus, Escape cancels and focus returns to the opener", async () => {
+    const page = await openState(find("export: confirm dialog"), "en", "light");
+    try {
+      const dialog = page.getByRole("alertdialog", { name: "Export the approved records?" });
+      expect(await dialog.count()).toBe(1);
+      expect(await dialog.innerText()).toContain("support-reviewed");
+      expect(
+        await page.evaluate(() => !!document.activeElement?.closest('[role="alertdialog"]')),
+      ).toBe(true);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "export-open",
+        undefined,
+        { timeout: 5000 },
+      );
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  test("after a confirmed export the outcome region takes focus, never <body>", async () => {
+    for (const id of ["export: pending, resumable", "export: failed"]) {
+      const page = await openState(find(id), "en", "light");
+      try {
+        await page.waitForFunction(
+          () => document.activeElement?.getAttribute("data-testid") === "export-outcome",
+          undefined,
+          { timeout: 5000 },
+        );
       } finally {
         await page.close();
       }

@@ -2559,6 +2559,7 @@ def boundary_fetch_suite() -> None:
             body: Any,
             timeout: float,
             caller_policy: Any = None,
+            deadline: Any = None,  # FTF-H027-P4c-B: the boundary keeps a caller's total deadline
         ) -> Any:
             routed.append((endpoint.name, url))
             answer = inside.store.fetch(url, None, method=method, headers=headers, body=body)
