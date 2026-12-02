@@ -1024,3 +1024,15 @@ test("H3 focus: Check more moves focus to the section heading, not <body>", asyn
   expect(document.activeElement?.tagName).toBe("H2");
   expect(document.activeElement?.textContent).toBe("Split statistics");
 });
+
+test("H7 the review section links to the review screen for this dataset (queued or not)", async () => {
+  for (const table of [fullRoutes(), pendingRoutes()]) {
+    install(table);
+    mount();
+    await settled();
+    expect(screen.getByTestId("link-review").getAttribute("href")).toBe(
+      `/dataset-review?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${DATASET}`,
+    );
+    cleanup();
+  }
+});

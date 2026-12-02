@@ -75,7 +75,7 @@ CID = "FTF-0520-UI-F"
 FAILURES: list[str] = []
 OWNED_TABLES = (
     "datasets",
-    "upload_sessions",
+    "dataset_upload_sessions",
     "dataset_source_connections",
     "dataset_quality_reports",
     "dataset_quality_issues",
@@ -98,6 +98,7 @@ def table_fingerprint(env: Env) -> dict[str, str]:
     out: dict[str, str] = {}
     for table in OWNED_TABLES:
         exists = env.scalar("SELECT to_regclass(:t) IS NOT NULL", t=f"public.{table}")
+        check(f"the fingerprinted table {table} exists", bool(exists))
         if not exists:
             continue
         out[table] = str(
