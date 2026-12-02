@@ -70,6 +70,10 @@ from app.services.storage_semantics_client import (  # noqa: E402
 )
 
 FAILURES: list[str] = []
+# `scripts/mutation_gate.py` edits the real modules in place and re-runs this file once per
+# mutant; the self-injected faults below would race that and only repeat its work, so they
+# step aside there (the FTF-0616-F1 / FTF-0617 precedent).
+UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 BODY = bytes(range(64))
 
 
@@ -1185,7 +1189,7 @@ def main() -> int:
     test_registry_digest_routing()
     test_loader_refusals()
     test_content_length()
-    if os.environ.get("FTFH027P4C1_SUITE_FAULT") != "1" and not FAILURES:
+    if os.environ.get("FTFH027P4C1_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:
         print("\n".join(FAILURES))
