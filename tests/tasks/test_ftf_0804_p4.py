@@ -566,6 +566,10 @@ def section_c() -> None:
         ("0:0:0:0:0:0:0:1", False),
         ("fe80::1", False),
         ("100.64.0.1", False),
+        ("0xa000009", False),
+        ("167772169", False),
+        ("012.0.0.11", False),
+        ("10.0.0.011", False),
     ):
         ep = psp.Endpoint(addr, 8080)
         got = controls(StorageCluster(), target(storage(endpoint=ep), allowed_egress=ep))
@@ -971,6 +975,35 @@ def section_e() -> None:
         "every answer private (v4 and unique-local v6): ADMITTED",
         admitted(c, t_ext).status == "ADMITTED",
     )
+    # Older busybox: "Address N: <ip> <ptr name>" -- every answer is still classified (review R1).
+    for name, lines, ok in (
+        ("private answers with PTR names", ["Address 1: 10.0.0.9 store.tenant.internal"], True),
+        (
+            "a public answer behind a PTR name",
+            ["Address 1: 10.0.0.9", "Address 2: 52.216.0.1 s3-website.amazonaws.com"],
+            False,
+        ),
+        (
+            "the metadata address behind a PTR name",
+            ["Address 1: 10.0.0.9", "Address 2: 169.254.169.254 metadata.google.internal"],
+            False,
+        ),
+        ("an Address line with no address", ["Address 1: 10.0.0.9", "Address 2:"], False),
+    ):
+        c = with_connect(StorageCluster(), ext)
+        out = (
+            "Server:    10.96.0.10\nAddress 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local\n\nName:      store.tenant.example\n"
+            + "\n".join(lines)
+            + "\n"
+        )
+        c.nslookup[ext.host] = (0, out)
+        result = admitted(c, t_ext)
+        check(
+            "E4b",
+            f"{name}: {'ADMITTED' if ok else 'BLOCKED'}",
+            (result.status == "ADMITTED") is ok
+            and (ok or bool(storage_codes(result) & {"storage_endpoint_not_private"})),
+        )
     meta = psp.Endpoint("metadata.google.internal", 80)
     c = with_connect(StorageCluster(), meta)
     c.nslookup[meta.host] = answer(meta.host, "10.0.0.9")

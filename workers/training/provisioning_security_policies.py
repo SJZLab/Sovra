@@ -1029,15 +1029,20 @@ def _check_pod_spec(run: _Run, pod: dict, service_account: dict) -> None:
 
 _STORAGE_POLICY = ConnectionPolicy(name="ftf-0804-object-storage")
 _SERVICE_HOST = re.compile(r"([a-z0-9-]{1,63})\.([a-z0-9-]{1,63})\.svc(\.cluster\.local)?\.?")
-_NSLOOKUP_ADDRESS = re.compile(r"^Address(?:\s+\d+)?:\s*(\S+)\s*$")
+# busybox prints "Address: <ip>" or, in older builds, "Address N: <ip> [<ptr name>]": the answer
+# is the first token after the colon; an Address line of any other shape is kept as garbled.
+_NSLOOKUP_ADDRESS = re.compile(r"^Address(?:\s+\d+)?:\s*(\S+)")
 
 
 def _private_storage_address(host: str, text: str) -> bool:
     """True only for a private (RFC 1918 / unique-local) address that is not loopback,
     link-local or a cloud metadata address (the URL policy's unconditional deny list), for a
     host that is not a metadata hostname."""
-    ip = normalize_host_literal(text)
-    if ip is None:
+    # Canonical spelling only: a hex, decimal or octal literal (which inet_aton-style parsers
+    # and some clients read differently) is refused, never reinterpreted.
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
         return False
     policy = ConnectionPolicy(
         name=_STORAGE_POLICY.name, explicit_private_allowlist=_PRIVATE_NETWORKS
@@ -1254,9 +1259,11 @@ def _storage_resolution(run: _Run, pod_name: str) -> None:
         if line.startswith("Name:"):
             named = True
             continue
-        found = _NSLOOKUP_ADDRESS.match(line) if named else None
-        if found:
-            addresses.append(found.group(1))
+        if not named or not line.startswith("Address"):
+            continue
+        found = _NSLOOKUP_ADDRESS.match(line)
+        # Never skip an answer line: one that does not parse is classified (and refused) as is.
+        addresses.append(found.group(1) if found else line)
     _classify_addresses(run, addresses if result.returncode == 0 else [])
 
 
