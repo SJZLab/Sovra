@@ -613,6 +613,67 @@ def test_a_mutant_runs_against_the_tests_that_reference_its_module(repo: Path) -
     )
 
 
+RED_REFERENCING = f"{PY} tests/test_red_referencing.py"
+
+
+def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) -> None:
+    # CI passes the task tests a pull request did not change as --also-test. One that names the
+    # mutated module is evidence; one that does not, or is red before any mutation, is not.
+    code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", STRONG)
+    statuses = {m["status"] for m in data.get("mutants", [])}
+    check(
+        CID,
+        f"also-test: an unchanged proof naming the module kills the weak test's survivors "
+        f"(got {code}, {statuses})",
+        code == 0 and statuses == {"KILLED"} and "tests      2/2 for apps/api/guard.py" in out,
+    )
+    indirect = _write_indirect_strong(repo)
+    red = repo / "tests" / "test_red_referencing.py"
+    red.write_text("from guard import normalize\nraise SystemExit(1)\n", encoding="utf-8")
+    try:
+        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", INDIRECT_STRONG)
+        check(
+            CID,
+            f"also-test: a proof that never names the module is dropped, survivors stay (got "
+            f"{code})",
+            weak_scenario_ok(repo, code, out, data)
+            and "DROPPED (references no mutated module)" in out
+            and all(m.get("killed_by") != INDIRECT_STRONG for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING)
+        check(
+            CID,
+            f"also-test: a proof red on the unmutated tree is dropped and kills nothing (got "
+            f"{code})",
+            weak_scenario_ok(repo, code, out, data)
+            and "DROPPED (baseline FAIL)" in out
+            and "BASELINE RED" not in out
+            and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", RED_REFERENCING, "--also-test", STRONG)
+        check(
+            CID,
+            f"also-test: a red --test is still BASELINE RED whatever the also-tests (got {code})",
+            code == 1
+            and "BASELINE RED" in out
+            and all(m["status"] != "KILLED" for m in data.get("mutants", [])),
+        )
+    finally:
+        indirect.unlink()
+        red.unlink()
+    texts: dict[str, str | None] = {"a": "import pkg.mod", "b": "import pkg.x", "raw": None}
+    check(
+        CID,
+        "also-test: only the commands whose file names the module are chosen",
+        mg.also_tests_for("pkg/mod.py", list(texts), texts) == ["a"],
+    )
+    check(
+        CID,
+        "also-test: no fallback when nothing names the module",
+        mg.also_tests_for("pkg/none.py", list(texts), texts) == [],
+    )
+
+
 def _broken_gate(base: Path, old: str, new: str) -> Path:
     """A copy of the real gate with one fault injected (Law 1 on the gate)."""
     scripts = base / "scripts"
@@ -662,6 +723,25 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
         )
     finally:
         indirect.unlink()
+    # A gate that lets an also-test red on the unmutated tree judge mutants: it "kills" them all.
+    red = repo / "tests" / "test_red_referencing.py"
+    red.write_text("from guard import normalize\nraise SystemExit(1)\n", encoding="utf-8")
+    try:
+        keeps_red = _broken_gate(
+            base / "fi4",
+            'if verdict != "PASS":\n                # Not this change',
+            "if False:\n                # Not this change",
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, gate=keeps_red
+        )
+        check(
+            CID,
+            "fault injection: a gate that keeps a red also-test is rejected by the predicate",
+            not weak_scenario_ok(repo, code, out, data),
+        )
+    finally:
+        red.unlink()
 
 
 def test_mutation_roots_cover_every_production_python_tree() -> None:
@@ -698,6 +778,7 @@ def main() -> None:
         test_timeout_counts_as_killed_and_restores(repo)
         test_interrupt_restores_tree(repo)
         test_a_mutant_runs_against_the_tests_that_reference_its_module(repo)
+        test_an_unchanged_proof_judges_only_the_modules_it_references(repo)
         test_fault_injection_this_test_rejects_a_broken_gate(repo, base)
 
     if FAILURES:

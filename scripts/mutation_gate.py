@@ -65,6 +65,15 @@ gate gets stricter, and a pull request that touches many modules no longer runs 
 against every mutant (2026-12-02: 758 mutants x 16 suites could not finish in the job's 90
 minutes). `--all-tests-per-mutant` restores the old behaviour.
 
+`--also-test` names an unchanged proof (CI passes every tests/tasks and tests/reference file the
+pull request did not change but which references a changed module). It judges only the mutants
+of the modules its file references, with no fallback and only after the --test commands left
+the mutant green, and it is dropped with a notice when it is
+not green on the unmutated tree: it is not this change's proof, and a red test would "kill"
+every mutant. Before this, only the tests a pull request changed counted, so a line already
+proven by a merged task test had to be proven a second time (2026-12-02: four pull requests each
+lost a CI round to that).
+
 Exit: 0 = no unallowlisted survivor; 1 = survivor(s), or the tests are
 already red on the unmutated tree; 2 = usage/configuration error (including
 a dirty target file); 3 = the tree could not be restored byte-identical
@@ -890,6 +899,15 @@ def tests_for(
     return sorted(chosen, key=lambda cmd: seconds.get(cmd, 0.0))
 
 
+def also_tests_for(rel: str, also: list[str], texts: dict[str, str | None]) -> list[str]:
+    """The --also-test commands that judge a mutant of `rel`: only those whose file names it.
+
+    Unlike --test there is no fallback: an unchanged proof that never references the module is
+    not evidence for it, so it never runs against that module's mutants.
+    """
+    return [cmd for cmd in also if references_module(texts.get(cmd) or "", rel)]
+
+
 def _sample(mutants: list[Mutant], cap: int) -> list[Mutant]:
     if cap <= 0 or len(mutants) <= cap:
         return mutants
@@ -917,6 +935,15 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         metavar="CMD",
         help="test command (shell); repeatable; non-zero exit = mutant killed",
+    )
+    ap.add_argument(
+        "--also-test",
+        action="append",
+        default=[],
+        metavar="CMD",
+        help="an unchanged proof (shell command naming its test file); repeatable. It judges "
+        "only the mutants of modules its file references, and is dropped with a notice when it "
+        "references no mutated module or is not green on the unmutated tree",
     )
     ap.add_argument(
         "--files",
@@ -1024,6 +1051,30 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 )
                 _write_json(args, root, targets, baseline, mutants, generated, t_start)
                 return 1
+        also_texts: dict[str, str | None] = {}
+        seconds_also: dict[str, float] = {}
+        for cmd in dict.fromkeys(c for c in args.also_test if c not in args.test):
+            test_file = test_file_of(cmd)
+            test_path = root / test_file if test_file else None
+            text = (
+                test_path.read_text(encoding="utf-8", errors="replace")
+                if test_path is not None and test_path.is_file()
+                else None
+            )
+            if text is None or not any(references_module(text, rel) for rel in targets):
+                print(f"also-test  DROPPED (references no mutated module)  {cmd}")
+                continue
+            verdict, secs, _ = run_command(cmd, root, env, args.timeout)
+            baseline.append(
+                {"test": cmd, "verdict": verdict, "duration_s": round(secs, 2), "also": True}
+            )
+            seconds_also[cmd] = secs
+            if verdict != "PASS":
+                # Not this change's proof: its own CI step judges it. It cannot judge mutants.
+                print(f"also-test  DROPPED (baseline {verdict}) {secs:6.1f}s  {cmd}")
+                continue
+            print(f"also-test  {verdict:<7} {secs:6.1f}s  {cmd}")
+            also_texts[cmd] = text
         texts: dict[str, str | None] = {}
         for cmd in args.test:
             test_file = None if args.all_tests_per_mutant else test_file_of(cmd)
@@ -1033,10 +1084,20 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 if test_path is not None and test_path.is_file()
                 else None
             )
-        seconds = {str(b["test"]): float(b["duration_s"]) for b in baseline}
-        per_file = {rel: tests_for(rel, list(args.test), texts, seconds) for rel in targets}
+        seconds = {str(b["test"]): float(str(b["duration_s"])) for b in baseline}
+        seconds.update(seconds_also)
+        per_file = {
+            # The change's own tests first: an also-test only runs for a mutant they leave green,
+            # so a module many old proofs reference costs no more than before when it is killed.
+            rel: tests_for(rel, list(args.test), texts, seconds)
+            + sorted(
+                also_tests_for(rel, list(also_texts), also_texts),
+                key=lambda cmd: seconds.get(cmd, 0.0),
+            )
+            for rel in targets
+        }
         for rel, chosen in per_file.items():
-            print(f"tests      {len(chosen)}/{len(args.test)} for {rel}")
+            print(f"tests      {len(chosen)}/{len(args.test) + len(also_texts)} for {rel}")
         for i, m in enumerate(mutants, 1):
             path = root / m.file
             original = originals[m.file]

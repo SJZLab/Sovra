@@ -68,6 +68,9 @@ def test_main_runs_when_it_cannot_decide(monkeypatch):
 
 def test_main_skips_with_exit_zero_and_passes_through_a_failure(monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    # The gate job exports the real PR body; a `ci-full` line there must not reach this test
+    # (2026-12-02: the first PR to use `ci-full` turned this test red in its own gate).
+    monkeypatch.setenv("PR_BODY", "")
     # A path this very file does not name (it names several others as fixtures above).
     monkeypatch.setattr(gs, "changed_files", lambda base: ["unrelated-area/notes.txt"])
     real = "tests/unit/test_ci_gate_step.py"
