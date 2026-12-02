@@ -9919,13 +9919,14 @@ FTF-0804:
   evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805. P1 (PR #1161): BYOCKubernetesProvider submit/status/logs/cancel for a CPU job,
-    every submission behind FTF-0805 admit_provisioning, tenant/project scoped by labels; worker entry
-    byoc-kubernetes; namespace must carry both organization and project labels (Control-plane ruling
-    2026-12-01); real kind+Calico proof is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL:
-    the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path).
-    P2 GPU qualification and P3 estimate/cost/reconciliation hooks remain. PROVISIONAL; independent
-    L2 pending.'
+    FTF-0803, FTF-0805. P1 (PR #1161, merge f25e2fe5): BYOCKubernetesProvider submit/status/logs/cancel for
+    a CPU job, every submission behind FTF-0805 admit_provisioning, namespace bound to organization and
+    project (Control-plane ruling 2026-12-01). P2 (PR #1164): validate() and the GPU qualification path
+    (GPU node pool and NVIDIA device-plugin discovery from live objects, taint eligibility and exact
+    tolerations, GPU isolation on the admitted pod). Worker entry byoc-kubernetes; real kind+Calico proof
+    is the byoc-kubernetes-integration job. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool
+    (typed gpu_capacity_unavailable on the live path). P3 estimate/cost/lease hooks remain. PROVISIONAL;
+    independent L2 pending.'
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
