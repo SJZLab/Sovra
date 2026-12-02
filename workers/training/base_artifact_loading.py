@@ -41,8 +41,10 @@ Order (each step refuses with a typed `BaseArtifactLoadError` before the next on
      pickle-capable files are `unsafe_weight_format`, anything else off the list is
      `artifact_file_unexpected`, a required file absent is `artifact_file_missing`. `tokenizer.json`
      is required (the worker loads a fast tokenizer only).
-  4. the artifact prefix is listed (ListObjectVersions); a current object the manifest does not
-     name is
+  4. the artifact prefix is listed (ListObjectVersions, strict `true`/`false` booleans); the
+     current keys must equal the manifest's files plus the manifest (`artifact_file_missing` for a
+     key that is not current, e.g. behind a delete marker), and the prefix is listed again after the
+     fetches so nothing added meanwhile goes unseen. A current object the manifest does not name is
      `artifact_file_unexpected`, so the prefix holds exactly the approved set.
   5. every file is fetched at its pinned version through FTF-0303 (bucket and tenant prefix
      checks, exact size) and its sha256 compared (`artifact_file_missing`,
@@ -337,6 +339,15 @@ def _fetch_object(
     return captured[0].body
 
 
+def _strict_bool(text: str | None) -> bool:
+    """An S3 boolean element is exactly `true` or `false`; anything else is unreadable."""
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise ValueError
+
+
 def _list_current_keys(
     bucket: str,
     prefix: str,
@@ -382,9 +393,13 @@ def _list_current_keys(
                 key = version.findtext(f"{_S3_NS}Key")
                 if key is None:
                     raise ValueError
-                if version.findtext(f"{_S3_NS}IsLatest") == "true":
+                if _strict_bool(version.findtext(f"{_S3_NS}IsLatest")):
                     keys.add(key)
-            truncated = root.findtext(f"{_S3_NS}IsTruncated") == "true"
+            for marker in root.findall(f"{_S3_NS}DeleteMarker"):
+                if marker.findtext(f"{_S3_NS}Key") is None:
+                    raise ValueError
+                _strict_bool(marker.findtext(f"{_S3_NS}IsLatest"))
+            truncated = _strict_bool(root.findtext(f"{_S3_NS}IsTruncated"))
             key_marker = root.findtext(f"{_S3_NS}NextKeyMarker")
             version_marker = root.findtext(f"{_S3_NS}NextVersionIdMarker")
         except (ET.ParseError, ValueError):
@@ -470,9 +485,24 @@ def _json_object(body: bytes) -> dict[str, object] | None:
     return value if type(value) is dict else None
 
 
+def _declares_remote_code(value: object) -> bool:
+    """True when any object key at any depth case-folds to a remote-code key. Refused, never
+    normalised: `text_config.auto_map`, `Auto_Map` and `TRUST_REMOTE_CODE` all count."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is dict:
+            if any(key.casefold() in _REMOTE_CODE_KEYS for key in node):
+                return True
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return False
+
+
 def _refuse_remote_code(name: str, body: bytes) -> None:
     obj = _json_object(body)
-    if obj is not None and any(key in _REMOTE_CODE_KEYS for key in obj):
+    if obj is not None and _declares_remote_code(obj):
         raise _fail("remote_code_not_allowed", f"{name.split('.')[0]}_declares_custom_code")
 
 
@@ -587,6 +617,15 @@ def load_base_artifact(
     return loaded
 
 
+def _check_listing(current_keys: set[str], expected_keys: set[str], *, stage: str) -> None:
+    """The prefix holds exactly the approved set: nothing more (an unlisted object) and nothing less
+    (a manifest-listed file, or the manifest itself, whose latest version is a delete marker)."""
+    if current_keys - expected_keys:
+        raise _fail("artifact_file_unexpected", f"store_holds_unlisted_object_{stage}")
+    if expected_keys - current_keys:
+        raise _fail("artifact_file_missing", f"approved_object_not_current_{stage}")
+
+
 def _load(
     config: ResolvedTrainingConfig,
     artifact: TrainableArtifact,
@@ -630,11 +669,11 @@ def _load(
     # Step 3-4: the manifest, then the store holds exactly the approved set.
     files = _parse_manifest(manifest_body)
     expected_keys = {prefix + f.path for f in files} | {prefix + MANIFEST_NAME}
-    current_keys = _list_current_keys(
-        bucket, prefix, connection=connection, policy=policy, fetch=fetch
+    _check_listing(
+        _list_current_keys(bucket, prefix, connection=connection, policy=policy, fetch=fetch),
+        expected_keys,
+        stage="before_fetch",
     )
-    if current_keys - expected_keys:
-        raise _fail("artifact_file_unexpected", "store_holds_unlisted_object")
 
     # Step 5: every file at its pinned version, size and digest verified before any use.
     contents: dict[str, bytes] = {}
@@ -651,6 +690,13 @@ def _load(
         if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), entry.sha256):
             raise _fail("artifact_file_digest_mismatch", "file_differs_from_manifest")
         contents[entry.path] = body
+
+    # The prefix is listed again: an object added or removed during the fetches is refused.
+    _check_listing(
+        _list_current_keys(bucket, prefix, connection=connection, policy=policy, fetch=fetch),
+        expected_keys,
+        stage="after_fetch",
+    )
 
     # Step 6: content checks on verified bytes only.
     model_config, tokenizer_config, weights = _validated_contents(contents)

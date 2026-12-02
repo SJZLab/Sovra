@@ -39,6 +39,8 @@ a hub id), `path_not_local` (a path outside the job directory, missing, or with 
 `[A-Za-z0-9._/-]`), `remote_code_refused` (`trust_remote_code` not false), `hub_push_refused`,
 `external_callback_refused` (wandb, mlflow, comet, trackio, tensorboard, OpenTelemetry,
 `report_to`), `plugin_refused`, `cloud_launch_refused` (ray, cloud, deepspeed, fsdp launchers),
+`lm_eval_integration_refused` (Axolotl's lm_eval plugin, `lm_eval_*` settings or
+`do_causal_lm_eval`: evaluation is Inspect AI's, and lm-eval is excluded from the lock),
 `config_key_not_allowed` (anything else not on the allow-list) and `config_value_invalid`.
 
 The config file is the only thing handed to the Axolotl process (FTF-R003-P2); the supervisor
@@ -146,6 +148,7 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "final_data_refused",
     "hub_push_refused",
     "job_config_mismatch",
+    "lm_eval_integration_refused",
     "method_not_supported",
     "path_not_local",
     "plugin_refused",
@@ -198,6 +201,17 @@ _CALLBACK_KEYS: Final = (
     "swanlab",
 )
 _PLUGIN_KEYS: Final = ("plugins", "plugin_")
+# Axolotl's optional lm_eval integration (the `axolotl.integrations.lm_eval` plugin, its
+# `lm_eval_*` settings, and the `do_causal_lm_eval` callback). Evaluation is Inspect AI's
+# (docs/architecture/REFERENCE_REPOSITORIES.md), and lm-eval is excluded from the lock.
+_LM_EVAL_KEYS: Final = ("lm_eval_", "do_causal_lm_eval")
+
+
+def _names_lm_eval(value: object) -> bool:
+    entries = value if isinstance(value, list | tuple) else [value]
+    return any(type(entry) is str and "lm_eval" in entry for entry in entries)
+
+
 _LAUNCH_KEYS: Final = ("use_ray", "ray_", "cloud", "deepspeed", "fsdp", "launcher")
 
 
@@ -305,7 +319,9 @@ def _matches(key: str, names: tuple[str, ...]) -> bool:
     return key in names or key.startswith(tuple(n for n in names if n.endswith("_")))
 
 
-def _refuse_unlisted(key: str) -> AxolotlConfigError:
+def _refuse_unlisted(key: str, value: object) -> AxolotlConfigError:
+    if _matches(key, _LM_EVAL_KEYS) or (key == "plugins" and _names_lm_eval(value)):
+        return _fail("lm_eval_integration_refused", "lm_eval_integration_requested")
     if _matches(key, _HUB_KEYS):
         return _fail("hub_push_refused", "hub_push_key_present")
     if _matches(key, _CALLBACK_KEYS):
@@ -343,7 +359,7 @@ def check_axolotl_config(config: object, job_directory: Path) -> None:
         raise _fail("config_value_invalid", "config_is_not_a_string_keyed_mapping")
     for key in sorted(config):
         if key not in ALLOWED_KEYS:
-            raise _refuse_unlisted(key)
+            raise _refuse_unlisted(key, config[key])
     if config.get("trust_remote_code", False) is not False:
         raise _fail("remote_code_refused", "trust_remote_code_enabled")
     if _REQUIRED_KEYS - config.keys():
@@ -707,6 +723,10 @@ def validate_with_installed_axolotl(config_path: Path, expected_sha256: str) -> 
     except Exception:  # noqa: BLE001  # pydantic or validator error; never echo the value
         raise _fail("axolotl_config_rejected", "installed_axolotl_schema_refused_config") from None
     result = validated.to_dict() if hasattr(validated, "to_dict") else dict(validated)
+    if _names_lm_eval(result.get("plugins")) or any(
+        result[key] for key in sorted(result) if type(key) is str and _matches(key, _LM_EVAL_KEYS)
+    ):
+        raise _fail("lm_eval_integration_refused", "validated_config_enables_lm_eval")
     for key, code in _MUST_STAY_OFF:
         if result.get(key):
             raise _fail(code, "validated_config_enables_a_refused_feature")

@@ -68,6 +68,9 @@ VOCAB = {"[UNK]": 0, "<s>": 1, "</s>": 2, "hello": 3, "world": 4}
 def tokenizer_json(vocab: dict[str, int] | None = None) -> bytes:
     tok = Tokenizer(models.WordLevel(vocab=dict(vocab or VOCAB), unk_token="[UNK]"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    # BOS/EOS are control tokens (matched whole), as in a real tokenizer.json: the FTF-0707
+    # preflight requires each assistant turn to end with one.
+    tok.add_special_tokens([t for t in ("<s>", "</s>") if t in (vocab or VOCAB)])
     return tok.to_str().encode("utf-8")
 
 
@@ -85,7 +88,8 @@ def config_json(**over: Any) -> bytes:
 
 
 CHAT_TEMPLATE = (
-    "{% for m in messages %}{{ m['role'] }} : {{ m['content'] }}\n{% endfor %}"
+    "{% for m in messages %}{{ m['role'] }} : {{ m['content'] }}"
+    "{% if m['role'] == 'assistant' %}{{ eos_token }}{% endif %}\n{% endfor %}"
     "{% if add_generation_prompt %}assistant : {% endif %}"
 )
 
@@ -1069,6 +1073,158 @@ def hardening_suite() -> None:
         "blocked",
         "listing_unreadable",
     )
+    empty = (
+        f'<ListVersionsResult xmlns="{S3_NS}"><IsTruncated>false</IsTruncated></ListVersionsResult>'
+    )
+    evil_case = build_case(extra_objects={PREFIX + "evil.py": b"import os"})
+
+    def empty_listing(u: str) -> GuardedResponse | None:
+        return (
+            GuardedResponse(status=200, headers={}, body=empty.encode(), final_url=u)
+            if "versions=" in u
+            else None
+        )
+
+    evil_case.store.fail = empty_listing
+    expect_refused(
+        "a listing with no entries proves nothing",
+        run(evil_case),
+        "artifact_file_missing",
+        reason="approved_object_not_current_before_fetch",
+    )
+
+    def fixed_listing(xml: str) -> Callable[[str], GuardedResponse | None]:
+        def respond(u: str) -> GuardedResponse | None:
+            return GuardedResponse(status=200, headers={}, body=xml.encode(), final_url=u)
+
+        return respond
+
+    for label, version_xml, truncated in (
+        ("entry without IsLatest", "<Version><Key>{k}</Key></Version>", "false"),
+        ("IsLatest TRUE", "<Version><Key>{k}</Key><IsLatest>TRUE</IsLatest></Version>", "false"),
+        ("IsLatest empty", "<Version><Key>{k}</Key><IsLatest></IsLatest></Version>", "false"),
+        ("no IsTruncated", "<Version><Key>{k}</Key><IsLatest>true</IsLatest></Version>", None),
+        ("IsTruncated True", "<Version><Key>{k}</Key><IsLatest>true</IsLatest></Version>", "True"),
+        ("marker without IsLatest", "<DeleteMarker><Key>{k}</Key></DeleteMarker>", "false"),
+        ("marker without Key", "<DeleteMarker><IsLatest>true</IsLatest></DeleteMarker>", "false"),
+    ):
+        listing_xml = f'<ListVersionsResult xmlns="{S3_NS}">' + version_xml.format(k=PREFIX + "x")
+        if truncated is not None:
+            listing_xml += f"<IsTruncated>{truncated}</IsTruncated>"
+        listing_xml += "</ListVersionsResult>"
+        expect_refused(
+            f"listing {label}",
+            run(listing(fixed_listing(listing_xml))),
+            "object_store_unavailable",
+            "blocked",
+            "listing_unreadable",
+        )
+
+    def rewritten_listing(c: Case, edit: Callable[[str], str]) -> Case:
+        """The store's real listing for this case, edited (all other requests pass through)."""
+
+        def respond(u: str) -> GuardedResponse | None:
+            if "versions=" not in u:
+                return None
+            parts = urlsplit(u)
+            q = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
+            real = c.store._list(u, q).body.decode()
+            return GuardedResponse(status=200, headers={}, body=edit(real).encode(), final_url=u)
+
+        c.store.fail = respond
+        c.store.page_size = 1000
+        return c
+
+    expect_refused(
+        "a complete listing under the wrong root element",
+        run(
+            rewritten_listing(
+                build_case(), lambda x: x.replace("ListVersionsResult", "ListBucketResult")
+            )
+        ),
+        "object_store_unavailable",
+        "blocked",
+        "listing_unreadable",
+    )
+    expect_refused(
+        "a complete listing plus one keyless version",
+        run(
+            rewritten_listing(
+                build_case(),
+                lambda x: x.replace(
+                    "<IsTruncated>", "<Version><IsLatest>true</IsLatest></Version><IsTruncated>", 1
+                ),
+            )
+        ),
+        "object_store_unavailable",
+        "blocked",
+        "listing_unreadable",
+    )
+    check(
+        "an unedited real listing passed through the same hook loads",
+        run(rewritten_listing(build_case(), lambda x: x)).error is None,
+    )
+
+    for label, key in (
+        ("a delete marker on model.safetensors", "model.safetensors"),
+        ("a delete marker on the manifest", bal.MANIFEST_NAME),
+    ):
+        c = build_case()
+        c.store.delete_marker(PREFIX + key)
+        expect_refused(
+            label,
+            run(c),
+            "artifact_file_missing",
+            reason="approved_object_not_current_before_fetch",
+        )
+
+    # An object added while the files are being fetched is seen by the second listing.
+    racing = build_case()
+
+    def add_during_fetch(u: str) -> GuardedResponse | None:
+        if "model.safetensors" in u and PREFIX + "late.py" not in racing.store.objects:
+            racing.store.put(PREFIX + "late.py", b"import os")
+        return None
+
+    racing.store.fail = add_during_fetch
+    expect_refused(
+        "an object added between listing and fetch",
+        run(racing),
+        "artifact_file_unexpected",
+        reason="store_holds_unlisted_object_after_fetch",
+    )
+
+    # The private write never overwrites an existing file or follows a symlink.
+    target_dir = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    (target_dir / "config.json").write_bytes(b"original")
+    try:
+        bal._write_private(target_dir, {"config.json": b"replaced"})
+        overwrote = True
+    except OSError:
+        overwrote = False
+    check(
+        "write: an existing file is refused (O_EXCL), its bytes untouched",
+        not overwrote and (target_dir / "config.json").read_bytes() == b"original",
+    )
+    link_dir = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    outside = Path(tempfile.mkdtemp(prefix="ftf0706-")) / "outside.json"
+    (link_dir / "config.json").symlink_to(outside)
+    try:
+        bal._write_private(link_dir, {"config.json": b"through the link"})
+        followed = True
+    except OSError:
+        followed = False
+    check(
+        "write: a symlink at the target name is never followed (O_NOFOLLOW / O_EXCL)",
+        not followed and not outside.exists(),
+    )
+    with_flags = Path(tempfile.mkdtemp(prefix="ftf0706-"))
+    bal._write_private(with_flags, {"config.json": b"x"})
+    check(
+        "write: new files are created 0600",
+        ((with_flags / "config.json").stat().st_mode & 0o777) == 0o600,
+    )
+
     many = build_case(extra_objects={f"{PREFIX}x{i}": b"" for i in range(bal.LIST_MAX_PAGES)})
     many.store.page_size = 1
     expect_refused(
@@ -1084,7 +1240,7 @@ def hardening_suite() -> None:
         "exactly the key cap",
         run(at_cap),
         "artifact_file_unexpected",
-        reason="store_holds_unlisted_object",
+        reason="store_holds_unlisted_object_before_fetch",
     )
     over_cap = build_case(
         extra_objects={f"{PREFIX}x{i}": b"" for i in range(bal.LIST_MAX_KEYS - 4)}
@@ -1189,8 +1345,45 @@ def hardening_suite() -> None:
 
     # Remote-code keys are matched exactly as Hugging Face reads them.
     files = base_files()
-    files["config.json"] = config_json(AUTO_MAP={"x": "y"})
-    check("an unrelated AUTO_MAP key is not auto_map", run(build_case(files)).error is None)
+    for label, name, body in (
+        ("config AUTO_MAP", "config.json", config_json(AUTO_MAP={"x": "y"})),
+        ("config Auto_Map", "config.json", config_json(Auto_Map={"x": "y"})),
+        ("config TRUST_REMOTE_CODE", "config.json", config_json(TRUST_REMOTE_CODE=True)),
+        (
+            "config text_config.auto_map",
+            "config.json",
+            config_json(text_config={"auto_map": {"AutoModel": "m.M"}}),
+        ),
+        (
+            "config auto_map inside a list",
+            "config.json",
+            config_json(sub_configs=[{"x": 1}, {"auto_map": {}}]),
+        ),
+        (
+            "tokenizer_config nested auto_map",
+            "tokenizer_config.json",
+            tokenizer_config_json(processor={"auto_map": {"AutoTokenizer": "t.T"}}),
+        ),
+        (
+            "a key equal only under full case folding (long s)",
+            "config.json",
+            config_json(**{"tru\u017ft_remote_code": True}),
+        ),
+        (
+            "tokenizer_config Trust_Remote_Code",
+            "tokenizer_config.json",
+            tokenizer_config_json(Trust_Remote_Code=True),
+        ),
+    ):
+        files = base_files()
+        files[name] = body
+        expect_refused(label, run(build_case(files)), "remote_code_not_allowed")
+    files = base_files()
+    files["config.json"] = config_json(text_config={"auto_mapping": 1, "remote_code": False})
+    check(
+        "keys that merely contain the words are not remote code",
+        run(build_case(files)).error is None,
+    )
     files = base_files()
     files["model.safetensors.index.json"] = b'{"metadata": {}}'
     expect_refused(

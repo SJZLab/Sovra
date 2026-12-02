@@ -61,16 +61,16 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPResponse
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
-
-import yaml
 
 from app.services.project_security_profile import (
     SECURITY_PROFILE_LEVELS,
@@ -124,6 +124,11 @@ __all__ = [
     "endpoint_connection_policy",
     "boundary_fetch",
     "send_boundary_telemetry",
+    "BOUNDARY_ENV_VAR",
+    "BoundaryStream",
+    "open_boundary_stream",
+    "boundary_profiles",
+    "runtime_private_boundary",
 ]
 
 # The goal's surfaces (source, previews, data, embeddings, training, judge,
@@ -191,6 +196,13 @@ _MAX_BODY_BYTES = 1_048_576
 _MAX_RESPONSE_BYTES = 1_048_576
 _MAX_HEADERS = 32
 _MAX_TIMEOUT_SECONDS = 60.0
+_FETCH_METHODS = ("GET", "POST", "PUT")
+_STREAM_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
+BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
+# Only the telemetry surface refuses a raw body (FTF-0903 events only).
+_ACCEPTS_RAW_BODY: Mapping[str, bool] = MappingProxyType(
+    {surface: surface != "telemetry" for surface in BOUNDARY_SURFACES}
+)
 # Request target: printable ASCII only (no space, control or non-ASCII byte), so
 # http.client never raises an exception that echoes the path.
 _REQUEST_TARGET_RE = re.compile(r"/[\x21-\x7e]*")
@@ -509,32 +521,41 @@ def parse_private_boundary(document: object) -> PrivateBoundary:
     )
 
 
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """`yaml.SafeLoader` that refuses a repeated mapping key. Plain `safe_load`
-    silently keeps the last one, so a second `profile:` or `judge:` line could
-    lower the floor or add an endpoint that a reader of the file never sees."""
+def _unique_key_loader() -> type:
+    """A `yaml.SafeLoader` subclass that refuses a repeated mapping key. Plain
+    `safe_load` silently keeps the last one, so a second `profile:` or `judge:` line
+    could lower the floor or add an endpoint that a reader of the file never sees.
+    Built on first use: PyYAML is imported only when a manifest is actually loaded,
+    so callers that never load one (a process with SOVRA_PRIVATE_BOUNDARY unset)
+    do not need it."""
+    import yaml
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught too.
-        self.flatten_mapping(node)
-        keys = [self.construct_object(key_node) for key_node, _ in node.value]
-        try:
-            unique = set(keys)
-        except TypeError as exc:  # an unhashable key (a YAML list or mapping used as a key)
-            raise _manifest_error("boundary manifest has an unhashable key") from exc
-        if len(unique) != len(keys):
-            raise _manifest_error("boundary manifest repeats a key")
-        return super().construct_mapping(node, True)  # deep: nested values built now
+    class _UniqueKeySafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+            # Merge keys (`<<`) are expanded first, so a key a merge repeats is caught.
+            self.flatten_mapping(node)
+            keys = [self.construct_object(key_node) for key_node, _ in node.value]
+            try:
+                unique = set(keys)
+            except TypeError as exc:  # an unhashable key (a YAML list or mapping)
+                raise _manifest_error("boundary manifest has an unhashable key") from exc
+            if len(unique) != len(keys):
+                raise _manifest_error("boundary manifest repeats a key")
+            return super().construct_mapping(node, True)  # deep: nested values built now
+
+    return _UniqueKeySafeLoader
 
 
 def load_private_boundary(path: str | Path) -> PrivateBoundary:
     """Read and validate a boundary file with a SafeLoader that refuses repeated keys."""
+    import yaml
+
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise _manifest_error("boundary manifest cannot be read") from exc
     try:
-        document = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 -- SafeLoader subclass
+        document = yaml.load(text, Loader=_unique_key_loader())  # noqa: S506 -- SafeLoader subclass
     except (yaml.YAMLError, RecursionError) as exc:
         raise _manifest_error("boundary manifest is not valid YAML") from exc
     return parse_private_boundary(document)
@@ -656,14 +677,16 @@ def _headers(value: object) -> dict[str, str]:
     return dict(value)
 
 
-def _perform(
+def _open(
     url: str,
     endpoint: BoundaryEndpoint,
     method: str,
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
-) -> tuple[int, dict[str, str], bytes]:
+) -> tuple[HTTPConnection, HTTPResponse]:
+    """Validate the request target, pin the endpoint's validated address, send the
+    request and return the open connection and response (body not yet read)."""
     parsed = urlsplit(url)
     path = parsed.path or "/"
     if parsed.query:
@@ -679,16 +702,36 @@ def _perform(
     )
     try:
         conn.request(method, path, body=body, headers=request_headers)
-        response = conn.getresponse()
-        raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        status = response.status
-        response_headers = dict(response.getheaders())
+        return conn, conn.getresponse()
     except (OSError, HTTPException, UnicodeError, ValueError):
+        conn.close()
         # `from None`: the cause's message can carry the server's bytes or the
         # path, and a logged traceback would print it.
         raise BoundaryTransportError("in-boundary connection failed") from None
+
+
+def _perform(
+    url: str,
+    endpoint: BoundaryEndpoint,
+    method: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> tuple[int, dict[str, str], bytes]:
+    conn, response = _open(url, endpoint, method, headers, body, timeout)
+    try:
+        raw = response.read(_MAX_RESPONSE_BYTES + 1)
+        status = response.status
+        response_headers = dict(response.getheaders())
+        owed = response.length or 0
+    except (OSError, HTTPException, UnicodeError, ValueError):
+        raise BoundaryTransportError("in-boundary connection failed") from None
     finally:
         conn.close()
+    # read(amt) stops quietly when the peer closes early; bytes still owed under
+    # the declared Content-Length mean a truncated body, never a complete one.
+    if owed > 0 and len(raw) <= _MAX_RESPONSE_BYTES:
+        raise BoundaryTransportError("in-boundary response ended early")
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise BoundaryTransportError("in-boundary response exceeded the size bound")
     return status, response_headers, raw
@@ -741,18 +784,59 @@ def _fetch(
     timeout: object,
     allow_telemetry: bool,
 ) -> BoundaryFetchResult:
+    if type(method) is not str or method not in _FETCH_METHODS:
+        raise InvalidBoundaryRequestError("method is not permitted")
+    if body is not None and (type(body) is not bytes or len(body) > _MAX_BODY_BYTES):
+        raise InvalidBoundaryRequestError("body must be bounded bytes")
+    name, endpoint, decision, request_headers = _admit(
+        boundary,
+        surface,
+        url,
+        organization_profile=organization_profile,
+        project_profile=project_profile,
+        job_profile=job_profile,
+        authorization=authorization,
+        headers=headers,
+        timeout=timeout,
+        allow_telemetry=allow_telemetry,
+    )
+    status, response_headers, raw = _perform(
+        cast(str, url),
+        endpoint,
+        method,
+        request_headers,
+        body,
+        cast(float, timeout),
+    )
+    return BoundaryFetchResult(
+        name, endpoint.name, status, MappingProxyType(response_headers), raw, decision
+    )
+
+
+def _admit(
+    boundary: object,
+    surface: object,
+    url: object,
+    *,
+    organization_profile: object,
+    project_profile: object,
+    job_profile: object,
+    authorization: object,
+    headers: object,
+    timeout: object,
+    allow_telemetry: bool,
+) -> tuple[str, BoundaryEndpoint, EffectDecision, dict[str, str]]:
+    """Everything that decides whether an effect may happen, before any socket:
+    surface, telemetry rule, classification from the boundary, FTF-0901 with the
+    boundary floor. Shared by `boundary_fetch` and `open_boundary_stream`."""
     checked = _checked_boundary(boundary)
     name = _surface(surface)
-    if name == "telemetry" and not allow_telemetry:
+    if not allow_telemetry and not _ACCEPTS_RAW_BODY[name]:
         raise RawTelemetryRefusedError("the telemetry surface accepts only content-free events")
     if type(url) is not str:
         raise InvalidBoundaryRequestError("url must be a string")
     if authorization is not None and type(authorization) is not RouteAuthorization:
         raise InvalidBoundaryRequestError("authorization must be a RouteAuthorization")
-    if type(method) is not str or method not in ("GET", "POST", "PUT"):
-        raise InvalidBoundaryRequestError("method is not permitted")
-    if body is not None and (type(body) is not bytes or len(body) > _MAX_BODY_BYTES):
-        raise InvalidBoundaryRequestError("body must be bounded bytes")
     if type(timeout) not in (int, float) or not 0 < cast(float, timeout) <= _MAX_TIMEOUT_SECONDS:
         raise InvalidBoundaryRequestError("timeout is out of range")
     request_headers = _headers(headers)
@@ -761,13 +845,7 @@ def _fetch(
         checked, classification, organization_profile, project_profile, job_profile, authorization
     )
     # `_decide` refused every undeclared destination, so the endpoint is set.
-    endpoint = cast(BoundaryEndpoint, classification.endpoint)
-    status, response_headers, raw = _perform(
-        url, endpoint, method, request_headers, body, cast(float, timeout)
-    )
-    return BoundaryFetchResult(
-        name, endpoint.name, status, MappingProxyType(response_headers), raw, decision
-    )
+    return name, cast(BoundaryEndpoint, classification.endpoint), decision, request_headers
 
 
 def boundary_fetch(
@@ -843,3 +921,115 @@ def send_boundary_telemetry(
         timeout=timeout,
         allow_telemetry=True,
     )
+
+
+class BoundaryStream(AbstractContextManager["BoundaryStream"]):
+    """An open in-boundary response whose body the caller reads in pieces.
+
+    It went through exactly the same destination work as `boundary_fetch`:
+    classification from the boundary, FTF-0901 with the boundary floor, H006
+    validation, containment of every resolved address, a connection pinned to the
+    validated address, and no redirect followed. Only the 1 MiB response cap does
+    not apply: dataset bytes and model artifacts are this path. A read failure is
+    a coded `BoundaryTransportError` without a cause chain."""
+
+    def __init__(
+        self,
+        surface: str,
+        endpoint_name: str,
+        decision: EffectDecision,
+        conn: HTTPConnection,
+        response: HTTPResponse,
+    ) -> None:
+        self.surface = surface
+        self.endpoint_name = endpoint_name
+        self.decision = decision
+        self.status: int = response.status
+        self.reason: str = response.reason
+        self.headers: HTTPMessage = response.msg
+        self._conn = conn
+        self._response = response
+
+    def read(self, amt: int | None = None) -> bytes:
+        try:
+            data = self._response.read(amt)
+        except (OSError, HTTPException, ValueError):
+            raise BoundaryTransportError("in-boundary read failed") from None
+        # http.client's read(amt) returns b"" when the peer closes early, even with
+        # bytes of the declared Content-Length still owed: a truncated object would
+        # pass as a complete one. That is a transport failure, not an end of data.
+        if not data and amt != 0 and (self._response.length or 0) > 0:
+            raise BoundaryTransportError("in-boundary response ended early") from None
+        return data
+
+    def close(self) -> None:
+        # The response owns the socket file once the server answered
+        # `Connection: close`; closing only the connection would leak it.
+        self._response.close()
+        self._conn.close()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def open_boundary_stream(
+    boundary: PrivateBoundary,
+    surface: str,
+    url: str,
+    *,
+    organization_profile: str,
+    project_profile: str,
+    job_profile: str | None = None,
+    authorization: RouteAuthorization | None = None,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> BoundaryStream:
+    """Open one in-boundary HTTP(S) exchange and hand back the response stream,
+    or raise a coded refusal before any socket. The caller closes the stream."""
+    if type(method) is not str or method not in _STREAM_METHODS:
+        raise InvalidBoundaryRequestError("method is not permitted")
+    if body is not None and type(body) is not bytes:
+        raise InvalidBoundaryRequestError("body must be bytes")
+    name, endpoint, decision, request_headers = _admit(
+        boundary,
+        surface,
+        url,
+        organization_profile=organization_profile,
+        project_profile=project_profile,
+        job_profile=job_profile,
+        authorization=authorization,
+        headers=headers,
+        timeout=timeout,
+        allow_telemetry=False,
+    )
+    conn, response = _open(url, endpoint, method, request_headers, body, float(timeout))
+    return BoundaryStream(name, endpoint.name, decision, conn, response)
+
+
+def boundary_profiles(boundary: PrivateBoundary) -> dict[str, Any]:
+    """The boundary's own profile for organization, project and job: the floor a
+    call site without its own request context passes (a stricter request-time
+    profile can only tighten it)."""
+    checked = _checked_boundary(boundary)
+    return {
+        "organization_profile": checked.profile,
+        "project_profile": checked.profile,
+        "job_profile": checked.profile,
+    }
+
+
+_RUNTIME: dict[str, PrivateBoundary | None] = {}
+
+
+def runtime_private_boundary() -> PrivateBoundary | None:
+    """The process's boundary, loaded once from the file `SOVRA_PRIVATE_BOUNDARY`
+    names. Unset: None, and routed calls work as before -- a state that is never
+    reported as qualified. Set: a missing, unreadable or invalid manifest raises
+    `InvalidBoundaryManifestError` (fail closed at start), never None."""
+    if "boundary" not in _RUNTIME:
+        path = os.environ.get(BOUNDARY_ENV_VAR)
+        # Set but empty is a misconfiguration, not "unset": fail closed on it too.
+        _RUNTIME["boundary"] = None if path is None else load_private_boundary(path)
+    return _RUNTIME["boundary"]

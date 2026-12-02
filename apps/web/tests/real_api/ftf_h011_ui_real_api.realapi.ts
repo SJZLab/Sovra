@@ -141,7 +141,15 @@ test("R1 real windows-1256 ';' CSV with an Arabic header on row 3 is approved", 
   expect(screen.getByTestId("preview-row-0").getAttribute("data-outcome")).toBe("accepted");
   expect(screen.getByTestId("preview-row-0").textContent).toContain("مرحبا");
   await save();
+  // P4 follow-up (ledger 2026-12-01): the approve screen reached from an EMPTY version list shows
+  // the new version 1 with the dataset's purpose and the decision controls, nothing else.
+  const approveStep = screen.getByTestId("mapping-step-approve");
+  expect(screen.getByTestId("mapping-notice").textContent).toContain("version 1 saved");
   expect(screen.getByTestId("mapping-purpose").textContent).toContain("training");
+  expect(within(approveStep).getByTestId("approve-button")).toBeTruthy();
+  expect(within(approveStep).getByTestId("approve-confirm")).toBeTruthy();
+  expect(screen.queryByTestId("decision-needs-preview")).toBeNull();
+  expect(state()).not.toContain("Approved");
   await approve("Arabic header on row 3");
   await waitFor(() => expect(state()).toContain("Approved"), T);
   expect(screen.getByTestId("mapping-notice").textContent).toContain("approved for training");
@@ -283,6 +291,64 @@ test("R9 real JSON with a container pointer: records read from /rows, one accept
   await preview();
   expect(screen.getByTestId("preview-row-0").getAttribute("data-outcome")).toBe("accepted");
   expect(screen.getByTestId("preview-row-1").getAttribute("data-outcome")).toBe("rejected");
+});
+
+test("R10 real XLSX (Arabic worksheet): the worksheet is picked from the server's list and the mapping approved", async () => {
+  await start(SEEDS.datasets.r10!, /Excel workbook/);
+  const options = await screen.findByTestId("sheet-options", {}, T);
+  expect(options.textContent).toContain("البيانات");
+  fireEvent.click(screen.getByTestId("sheet-0"));
+  await probe();
+  fireEvent.click(screen.getByRole("radio", { name: /A prompt and a completion/ }));
+  choose(/^Prompt/, "0");
+  choose(/^Completion/, "1");
+  await preview();
+  expect(screen.getByTestId("preview-row-0").getAttribute("data-outcome")).toBe("accepted");
+  expect(screen.getByTestId("preview-row-0").textContent).toContain("سؤال");
+  await save();
+  await approve("workbook sheet checked");
+  await waitFor(() => expect(state()).toContain("Approved"), T);
+});
+
+test("R11 real grouped CSV with a label map: conversations shown with every source row, approved", async () => {
+  await start(SEEDS.datasets.r11!, /CSV/);
+  await probe();
+  fireEvent.click(screen.getByRole("radio", { name: /One message per row/ }));
+  choose(/^Conversation group ID/, "0");
+  choose(/^Turn order column/, "1");
+  choose(/^Speaker column/, "2");
+  choose(/^Message text column/, "3");
+  type(/Raw role value 1/, "عميل");
+  choose(/Maps to \(role 1\)/, "user");
+  fireEvent.click(screen.getByTestId("add-role"));
+  type(/Raw role value 2/, "وكيل");
+  choose(/Maps to \(role 2\)/, "assistant");
+  choose(/^Language/, "4");
+  fireEvent.click(screen.getByTestId("add-label-language"));
+  type(/^Value in the file 1/, "العربية");
+  type(/^Label 1/, "ar");
+  await preview();
+  const first = screen.getByTestId("preview-row-0");
+  expect(first.getAttribute("data-outcome")).toBe("accepted");
+  expect(within(screen.getByTestId("preview-row-0-group")).getAllByRole("listitem")).toHaveLength(
+    2,
+  );
+  expect(screen.getByTestId("preview-row-1").getAttribute("data-outcome")).toBe("rejected");
+  expect(screen.getByTestId("preview-row-1-code").textContent).toBe("incomplete_group");
+  await save();
+  await approve("grouped turns checked");
+  await waitFor(() => expect(state()).toContain("Approved"), T);
+});
+
+test("R12 real failed probe: a windows-1256 file read as UTF-8 is a visible failure, nothing mapped", async () => {
+  await start(SEEDS.datasets.r12!, /CSV/);
+  choose(/Delimiter/, ";");
+  fireEvent.click(screen.getByTestId("probe-button"));
+  const alert = await screen.findByTestId("probe-failed", {}, T);
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toMatch(/code: [a-z_]+/);
+  expect(state()).toContain("Validation required");
+  expect(screen.queryByTestId("mapping-step-map")).toBeNull();
 });
 
 test("canary scan: no response to anyone carried an object key, a bucket or a storage URL", () => {

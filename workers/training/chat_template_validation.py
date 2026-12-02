@@ -88,12 +88,15 @@ IGNORE_INDEX: Final = -100
 STATE_FAILED: Final = "failed"
 
 CHAT_TEMPLATE_ERROR_CODES: Final = (
+    "assistant_end_not_supervised",
     "assistant_mask_empty",
+    "assistant_turn_empty",
     "assistant_turn_truncated",
     "chat_template_digest_mismatch",
     "chat_template_invalid",
     "chat_template_missing",
     "conversation_invalid",
+    "generation_prompt_ignored",
     "mask_boundary_unaligned",
     "mask_covers_non_assistant",
     "no_training_conversations",
@@ -236,6 +239,13 @@ def _template_messages(
         if not set(message) <= _MESSAGE_KEYS[role] or "content" not in message:
             raise _fail("conversation_invalid", "message_fields_unexpected")
         item: dict[str, object] = {"role": role, "content": _text_of(message["content"])}
+        if (
+            item["role"] == "assistant"
+            and "tool_calls" not in message
+            and not str(item["content"]).split()
+        ):
+            # It would train only on the end-of-turn token.
+            raise _fail("assistant_turn_empty", "assistant_turn_has_no_content_or_tool_call")
         if "name" in message:
             if type(message["name"]) is not str:
                 raise _fail("conversation_invalid", "name_not_a_string")
@@ -341,13 +351,16 @@ class ChatRenderer:
         template: jinja2.Template,
         special_tokens: Mapping[str, str],
         special_ids: frozenset[int],
+        end_ids: frozenset[int],
+        injection_texts: frozenset[str],
         bos_id: int | None,
     ) -> None:
         self._tokenizer = tokenizer
         self._template = template
         self._special_tokens = dict(special_tokens)
-        self._special_texts = tuple(sorted({t for t in special_tokens.values() if t}))
+        self._special_texts = tuple(sorted({t for t in injection_texts if t}))
         self._special_ids = special_ids
+        self._end_ids = end_ids
         self._bos_id = bos_id
 
     @classmethod
@@ -371,12 +384,18 @@ class ChatRenderer:
         tokens = dict(base.tokenizer_config.special_tokens)
         texts = set(tokens.values()) | set(base.tokenizer_config.additional_special_tokens)
         special_ids: set[int] = set()
+        # Every added token is matched whole before pre-tokenization, so its text in a message
+        # would become that control id whatever its `special` flag: all are refused in content.
+        injection = set(texts)
         for token_id, added in base.tokenizer.get_added_tokens_decoder().items():
+            injection.add(added.content)
             if added.special:
                 special_ids.add(token_id)
                 texts.add(added.content)
         found = (base.tokenizer.token_to_id(text) for text in texts)
         special_ids |= {token_id for token_id in found if token_id is not None}
+        # End-of-turn tokens: every special id, even when the pad token is the EOS token.
+        end_ids = frozenset(special_ids)
         # Unknown and padding tokens legitimately repeat; they are not control tokens a template or
         # tokenizer could add twice.
         repeatable = (tokens.get("unk_token"), tokens.get("pad_token"))
@@ -389,6 +408,8 @@ class ChatRenderer:
             template=template,
             special_tokens=tokens,
             special_ids=frozenset(special_ids),
+            end_ids=end_ids,
+            injection_texts=frozenset(injection),
             bos_id=None if bos is None else base.tokenizer.token_to_id(bos),
         )
 
@@ -459,6 +480,13 @@ class ChatRenderer:
                 raise _fail("mask_covers_non_assistant", "assistant_span_starts_in_other_turn")
             if not upto.startswith(prompt):
                 raise _fail("train_inference_mismatch", "generation_prompt_differs_from_training")
+            words = str(messages[k]["content"]).split()
+            answer = upto[len(prompt) :]
+            header = answer.split(words[0], 1)[0] if words and words[0] in answer else ""
+            if prompt == before and header.split():
+                # The template ignores `add_generation_prompt`: the serving prompt lacks the
+                # assistant header the trainer sees (and supervises) before the answer.
+                raise _fail("generation_prompt_ignored", "inference_prompt_lacks_assistant_header")
             spans.append((k, len(prompt), len(upto)))
             prompts.append(prompt)
             previous_end = len(upto)
@@ -478,18 +506,27 @@ class ChatRenderer:
                 raise _fail("train_inference_mismatch", "prompt_token_ids_differ_from_training")
 
         mask = [0] * len(ids)
+        members: list[list[int]] = []
         for _k, start, end in spans:
-            supervised = 0
+            supervised: list[int] = []
             for j, (s, e) in enumerate(offsets):
                 if s < start < e or s < end < e:
                     raise _fail("mask_boundary_unaligned", "token_straddles_assistant_boundary")
                 if start <= s and e <= end:
                     mask[j] = 1
-                    supervised += 1
-            if supervised == 0:
+                    supervised.append(j)
+            if not supervised:
                 raise _fail("assistant_mask_empty", "assistant_turn_has_no_supervised_token")
+            members.append(supervised)
 
         self._check_rendered(full, messages, tools, spans)
+
+        for supervised in members:
+            # The turn must teach the model to stop: its last non-blank supervised token is an
+            # end-of-turn control token (EOS, `<|im_end|>`, ...), not plain text.
+            last = [ids[j] for j in supervised if full[offsets[j][0] : offsets[j][1]].split()]
+            if not last or last[-1] not in self._end_ids:
+                raise _fail("assistant_end_not_supervised", "assistant_turn_has_no_end_token")
 
         if any(mask[max_seq_length:]):
             raise _fail("assistant_turn_truncated", "cut_drops_a_supervised_token")

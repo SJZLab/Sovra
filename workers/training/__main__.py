@@ -16,6 +16,37 @@ the work directory must resolve inside a root approved by `SOVRA_LOCAL_COMPUTE_A
 (path-separator list), then the real machine is probed. It prints the typed `ComputeInventory` or
 `ProviderBlocked` as one JSON object and exits 0 for AVAILABLE, 3 for BLOCKED (an unapproved path
 included) and 2 for a usage error.
+
+`device-lease provision|status|terminate` is the same provider's durable, exclusive device lease
+(FTF-0803-P2, Section 18 `provision` / `get_status` / `terminate`): it needs `--organization-id`
+and the app-role `SOVRA_DATABASE_URL`, prints the typed `ComputeLease` / `ComputeStatus` /
+`TerminationResult` (or the `ProviderBlocked` / `LeaseRefused`) as one JSON object and exits 0 when
+the operation succeeded, 3 when it was blocked or refused, and 2 for a usage error. `status` and
+`terminate` never probe the GPU.
+
+`compute-estimate` is the same provider's Section 18 `estimate` (FTF-0806): it reads the training
+experiment, the project's budget policy and the dated cost profile from the database
+(`compute_estimate_binding`, app-role `SOVRA_DATABASE_URL`), probes the real machine, and prints the
+typed `ComputeEstimate` (always `kind: estimate`) or `BlockedEstimate`. `--declared-facts` is an
+optional JSON file with the facts no store records yet: `model` (FTF-0702 `ModelFacts`),
+`train_record_count` and a measured `throughput`; each one that is absent leaves its part of the
+estimate `unknown`. Exit 0 for an estimate, 3 for BLOCKED and 2 for a usage error.
+
+`provisioning-security admit` is the job-admission stage for a Kubernetes namespace (FTF-0805,
+Section 20): through the real `kubectl` bound to `--context`, it validates the namespace's live
+security controls and launches the denial probes (`provisioning_security_policies`). It prints the
+typed `ProvisioningAdmitted` (carrying the admitted job pod manifest, the only grant) or
+`ProvisioningBlocked` (every missing, weak or unproven control, and no manifest) as one JSON object,
+optionally also writes it to `--evidence-out`, and exits 0 when admitted, 3 when blocked and 2 for a
+usage error.
+
+`byoc-kubernetes submit|status|logs|cancel` is the byoc_kubernetes ComputeProvider (FTF-0804,
+Sections 18 and 20): bound by `--context`, `--namespace`, `--organization-id` and `--project-id` to
+one tenant's namespace of a customer cluster. `submit` runs FTF-0805's admission first (the same
+flags as `provisioning-security admit`) and creates the Kubernetes Job only when the namespace is
+ADMITTED; `status`, `logs` and `cancel` find the job by `--lease-id` within that tenant only. Each
+prints the typed result as one JSON object and exits 0 when the operation succeeded, 3 when it was
+blocked or refused and 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -25,12 +56,34 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
+from workers.training.auto_config_rule_engine import ModelFacts
+from workers.training.byoc_kubernetes_provider import (
+    AdmissionPolicy,
+    BYOCKubernetesProvider,
+    KubernetesJobBlocked,
+    KubernetesJobRefused,
+    KubernetesJobRequest,
+)
+from workers.training.compute_estimation import (
+    ComputeEstimate,
+    EstimateRequest,
+    ThroughputObservation,
+)
 from workers.training.local_nvidia_provider import (
     ApprovedLocalPaths,
     ComputeInventory,
+    ComputeLease,
+    ComputeRequest,
+    ComputeStatus,
+    LeaseStore,
     LocalNvidiaProvider,
+    TerminationResult,
 )
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -39,6 +92,14 @@ from workers.training.nvidia_environment_validation import (
     validate_nvidia_environment,
 )
 from workers.training.object_store_probe import probe_from_environment
+from workers.training.provisioning_security_policies import (
+    Endpoint,
+    Kubectl,
+    ProvisioningAdmitted,
+    ProvisioningTarget,
+    SubprocessKubectl,
+    admit_provisioning,
+)
 
 __all__ = ["EXIT_BLOCKED", "EXIT_SUPPORTED", "EXIT_USAGE", "main"]
 
@@ -67,7 +128,364 @@ def _parser() -> argparse.ArgumentParser:
     inventory.add_argument("--work-dir", default=None)
     inventory.add_argument("--allow-development-host", action="store_true")
     inventory.set_defaults(handler=_compute_inventory)
+    lease = commands.add_parser(
+        "device-lease", help="the local_nvidia provider's durable, exclusive device lease"
+    )
+    lease_ops = lease.add_subparsers(dest="lease_command", required=True)
+    provision = lease_ops.add_parser("provision", help="lease one qualified GPU for a holder")
+    provision.add_argument("--organization-id", required=True)
+    provision.add_argument("--holder-ref", required=True)
+    provision.add_argument("--min-vram-gb", type=int, required=True)
+    provision.add_argument("--min-free-storage-gb", type=int, required=True)
+    provision.add_argument("--work-dir", default=None)
+    provision.add_argument("--allow-development-host", action="store_true")
+    provision.set_defaults(lease_run=_lease_provision)
+    for name, text, run in (
+        ("status", "read a lease", _lease_status),
+        ("terminate", "release a lease", _lease_terminate),
+    ):
+        op = lease_ops.add_parser(name, help=text)
+        op.add_argument("--organization-id", required=True)
+        op.add_argument("--lease-id", required=True)
+        op.set_defaults(lease_run=run)
+    lease.set_defaults(handler=_device_lease)
+
+    estimate = commands.add_parser(
+        "compute-estimate", help="the local_nvidia provider's estimate for one training experiment"
+    )
+    for flag in ("--organization-id", "--project-id", "--experiment-id", "--cost-profile-id"):
+        estimate.add_argument(flag, required=True)
+    estimate.add_argument("--device-uuid", required=True)
+    estimate.add_argument("--min-free-storage-gb", type=int, required=True)
+    estimate.add_argument("--work-dir", default=None)
+    estimate.add_argument("--allow-development-host", action="store_true")
+    estimate.add_argument("--declared-facts", default=None)
+    estimate.set_defaults(handler=_compute_estimate)
+
+    security = commands.add_parser(
+        "provisioning-security", help="prove a Kubernetes namespace's live security controls"
+    )
+    security_ops = security.add_subparsers(dest="security_command", required=True)
+    admit = security_ops.add_parser("admit", help="validate, probe and admit (or block) a job")
+    admit.add_argument("--context", required=True)
+    admit.add_argument("--namespace", required=True)
+    admit.add_argument("--service-account", required=True)
+    admit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    admit.add_argument("--job-image", required=True)
+    admit.add_argument("--probe-image", required=True)
+    admit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    admit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    admit.add_argument("--gpu-count", type=int, default=1)
+    admit.add_argument("--writable-root-filesystem", action="store_true")
+    admit.add_argument("--evidence-out", default=None)
+    security.set_defaults(handler=_provisioning_security)
+
+    byoc = commands.add_parser(
+        "byoc-kubernetes", help="the byoc_kubernetes provider: one tenant's Kubernetes jobs"
+    )
+    byoc_ops = byoc.add_subparsers(dest="byoc_command", required=True)
+    submit = byoc_ops.add_parser("submit", help="admit the namespace, then submit one job")
+    _byoc_scope(submit)
+    submit.add_argument("--service-account", required=True)
+    submit.add_argument("--job-label", action="append", required=True, metavar="KEY=VALUE")
+    submit.add_argument("--probe-image", required=True)
+    submit.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    submit.add_argument("--writable-root-filesystem", action="store_true")
+    submit.add_argument("--holder-ref", required=True)
+    submit.add_argument("--image", required=True)
+    submit.add_argument("--command-json", required=True, metavar="JSON_ARRAY")
+    submit.add_argument("--cpu-millicores", type=int, required=True)
+    submit.add_argument("--memory-mib", type=int, required=True)
+    submit.add_argument("--ephemeral-storage-mib", type=int, required=True)
+    submit.add_argument("--gpu-count", type=int, required=True)
+    submit.add_argument("--active-deadline-seconds", type=int, required=True)
+    submit.add_argument("--evidence-out", default=None)
+    submit.set_defaults(byoc_run=_byoc_submit)
+    for byoc_name, byoc_text, byoc_run in (
+        ("status", "read a job's real state", _byoc_status),
+        ("logs", "read a job's bounded log", _byoc_logs),
+        ("cancel", "delete a job and verify nothing of it remains", _byoc_cancel),
+    ):
+        byoc_op = byoc_ops.add_parser(byoc_name, help=byoc_text)
+        _byoc_scope(byoc_op)
+        byoc_op.add_argument("--lease-id", required=True)
+        if byoc_run is _byoc_logs:
+            byoc_op.add_argument("--limit-bytes", type=int, default=65536)
+        byoc_op.set_defaults(byoc_run=byoc_run)
+    byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _byoc_scope(op: argparse.ArgumentParser) -> None:
+    for flag in ("--context", "--namespace", "--organization-id", "--project-id"):
+        op.add_argument(flag, required=True)
+
+
+def _endpoint(text: str) -> Endpoint:
+    host, sep, port = text.rpartition(":")
+    if not sep or not port.isdigit():
+        raise ValueError("an egress endpoint must be HOST:PORT")
+    return Endpoint(host, int(port))
+
+
+# The Kubernetes access the admission stage uses; the task test swaps it for a scripted double.
+KUBECTL_FACTORY: Callable[[str], Kubectl] = SubprocessKubectl
+
+
+def _provisioning_security(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        labels = dict(item.split("=", 1) for item in args.job_label if "=" in item)
+        if len(labels) != len(args.job_label):
+            raise ValueError("every --job-label must be KEY=VALUE, each key once")
+        target = ProvisioningTarget(
+            namespace=args.namespace,
+            service_account=args.service_account,
+            job_labels=labels,
+            job_image=args.job_image,
+            probe_image=args.probe_image,
+            allowed_egress=_endpoint(args.allowed_egress),
+            denied_egress=_endpoint(args.denied_egress),
+            gpu_count=args.gpu_count,
+            read_only_root_filesystem=not args.writable_root_filesystem,
+        )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = admit_provisioning(target, KUBECTL_FACTORY(args.context))
+    text = json.dumps(result.to_dict(), sort_keys=True)
+    print(text)
+    if args.evidence_out:
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _job_labels(items: Sequence[str]) -> dict[str, str]:
+    labels = dict(item.split("=", 1) for item in items if "=" in item)
+    if len(labels) != len(items):
+        raise ValueError("every --job-label must be KEY=VALUE, each key once")
+    return labels
+
+
+def _byoc_submit(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    command = json.loads(args.command_json)
+    if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
+        raise ValueError("--command-json must be a JSON array of strings")
+    request = KubernetesJobRequest(
+        holder_ref=args.holder_ref,
+        image=args.image,
+        command=tuple(command),
+        cpu_millicores=args.cpu_millicores,
+        memory_mib=args.memory_mib,
+        ephemeral_storage_mib=args.ephemeral_storage_mib,
+        gpu_count=args.gpu_count,
+        active_deadline_seconds=args.active_deadline_seconds,
+    )
+    return asyncio.run(provider.provision(request))
+
+
+def _byoc_status(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_status(args.lease_id))
+
+
+def _byoc_logs(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_logs(args.lease_id, args.limit_bytes))
+
+
+def _byoc_cancel(provider: BYOCKubernetesProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.terminate(args.lease_id))
+
+
+def _byoc_kubernetes(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    try:
+        admission = None
+        if args.byoc_run is _byoc_submit:
+            admission = AdmissionPolicy(
+                service_account=args.service_account,
+                job_labels=_job_labels(args.job_label),
+                probe_image=args.probe_image,
+                allowed_egress=_endpoint(args.allowed_egress),
+                denied_egress=_endpoint(args.denied_egress),
+                read_only_root_filesystem=not args.writable_root_filesystem,
+            )
+        provider = BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(args.context),
+            organization_id=args.organization_id,
+            project_id=args.project_id,
+            namespace=args.namespace,
+            admission=admission,
+        )
+        result = args.byoc_run(provider, args)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    text = json.dumps(result.to_dict(), sort_keys=True)
+    print(text)
+    if getattr(args, "evidence_out", None):
+        Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
+    failed = isinstance(result, KubernetesJobBlocked | KubernetesJobRefused)
+    return EXIT_BLOCKED if failed else EXIT_SUPPORTED
+
+
+def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> LeaseStore:
+    """The durable store, built only for the lease commands: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.device_lease_binding import SqlLeaseStore
+
+    return SqlLeaseStore.from_environment(
+        environ, organization_id, request_id=f"device-lease-{uuid.uuid4()}"
+    )
+
+
+def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
+    return asyncio.run(provider.provision(request))
+
+
+def _lease_status(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.get_status(args.lease_id))
+
+
+def _lease_terminate(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
+    return asyncio.run(provider.terminate(args.lease_id))
+
+
+def _device_lease(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+    lease_store: LeaseStore | None = None,
+) -> int:
+    probes_machine = args.lease_run is _lease_provision
+    try:
+        organization_id = uuid.UUID(args.organization_id)
+        if str(organization_id) != args.organization_id:
+            raise ValueError("organization id must be a canonical lowercase UUID")
+        store = lease_store or _sql_lease_store(environ, organization_id)
+        provider = LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=(args.work_dir if probes_machine else None)
+            or environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=(args.min_free_storage_gb * GIB) if probes_machine else 1,
+            object_store=probe_from_environment(environ) if probes_machine else None,
+            allow_development_host=probes_machine and args.allow_development_host,
+            host=host,
+            lease_store=store,
+        )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    result = args.lease_run(provider, args)
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    ok = isinstance(result, ComputeLease | ComputeStatus | TerminationResult)
+    return EXIT_SUPPORTED if ok else EXIT_BLOCKED
+
+
+def _canonical_uuid(value: str) -> uuid.UUID:
+    parsed = uuid.UUID(value)
+    if str(parsed) != value:
+        raise ValueError("ids must be canonical lowercase UUIDs")
+    return parsed
+
+
+def _exact(value: object, keys: tuple[str, ...], name: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != set(keys):
+        raise ValueError(f"declared {name} must have exactly the keys {sorted(keys)}")
+    return value
+
+
+_MODEL_KEYS = tuple(ModelFacts.__dataclass_fields__)
+_THROUGHPUT_KEYS = tuple(ThroughputObservation.__dataclass_fields__)
+
+
+def _declared_facts(
+    path: str | None,
+) -> tuple[ModelFacts | None, int | None, ThroughputObservation | None]:
+    """The optional facts file. Every part is checked exactly; a wrong file is a usage error."""
+    if path is None:
+        return None, None, None
+    facts = json.loads(Path(path).read_text(encoding="utf-8"))
+    if type(facts) is not dict or not set(facts) <= {"model", "train_record_count", "throughput"}:
+        raise ValueError("declared facts may hold only model, train_record_count and throughput")
+    model = None
+    if "model" in facts:
+        raw = _exact(facts["model"], _MODEL_KEYS, "model")
+        model = ModelFacts(
+            **{
+                **raw,
+                "method_support": tuple(raw["method_support"]),
+                "quantization_support": tuple(raw["quantization_support"]),
+            }
+        )
+        if type(model.parameter_count) is not int or model.parameter_count < 1:
+            raise ValueError("declared model parameter_count must be a positive integer")
+    throughput = None
+    if "throughput" in facts:
+        raw = _exact(facts["throughput"], _THROUGHPUT_KEYS, "throughput")
+        measured = datetime.fromisoformat(raw["measured_at"])
+        if measured.tzinfo is None:
+            raise ValueError("declared throughput measured_at needs a time zone")
+        throughput = ThroughputObservation(**{**raw, "measured_at": measured})
+    return model, facts.get("train_record_count"), throughput
+
+
+EstimateInputsLoader = Callable[..., Any]
+
+
+def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
+    """The database reader, built only for `compute-estimate`: it needs `apps/api` importable."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.compute_estimate_binding import (
+        load_estimate_inputs,
+        session_factory_from_environment,
+    )
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
+
+
+def _compute_estimate(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+) -> int:
+    try:
+        organization_id = _canonical_uuid(args.organization_id)
+        ids = {
+            "project_id": _canonical_uuid(args.project_id),
+            "experiment_id": _canonical_uuid(args.experiment_id),
+            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
+        }
+        model, count, throughput = _declared_facts(args.declared_facts)
+        provider = LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=args.min_free_storage_gb * GIB,
+            object_store=probe_from_environment(environ),
+            allow_development_host=args.allow_development_host,
+            host=host,
+        )
+        stored = _stored_inputs_loader(environ)(organization_id, **ids)
+    except (ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    request = EstimateRequest(
+        device_uuid=args.device_uuid,
+        config=stored.config,
+        rate_profile=stored.rate_profile,
+        budget=stored.budget,
+        as_of=datetime.now(UTC),
+        model=model,
+        train_record_count=count,
+        throughput=throughput,
+    )
+    result = asyncio.run(provider.estimate(request))
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if isinstance(result, ComputeEstimate) else EXIT_BLOCKED
 
 
 def _compute_inventory(
@@ -94,6 +512,7 @@ def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     host: HostAccess | None = None,
+    lease_store: LeaseStore | None = None,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -101,6 +520,8 @@ def main(
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_SUPPORTED
     handler = getattr(args, "handler", None)
+    if handler is _device_lease:
+        return _device_lease(args, environ, host, lease_store)
     if handler is not None:
         return int(handler(args, environ, host))
     work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
