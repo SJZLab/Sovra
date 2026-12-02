@@ -271,9 +271,12 @@ def resolve_private_s3_object(
     S3-compatible endpoint. Raises one of this module's own error classes
     for every negative_acceptance case; never returns a partial or
     fabricated result."""
-    bucket, key = _parse_bucket_and_key(source_uri)
+    parsed = _parse_bucket_and_key(source_uri)
+    bucket, key = parsed
 
-    if bucket != connection.expected_bucket:
+    # `parsed[0]` is the URI host, already lower-cased by `urlsplit`; the comparison is
+    # exact against the connection's own expected bucket.
+    if parsed[0] != connection.expected_bucket:
         raise BucketMismatchError(
             f"source_uri bucket {bucket!r} does not match this connection's own expected "
             f"bucket {connection.expected_bucket!r}"
@@ -283,7 +286,7 @@ def resolve_private_s3_object(
             f"source_uri key {key!r} does not start with this connection's own tenant key "
             f"prefix {connection.tenant_key_prefix!r} at a real path-segment boundary"
         )
-    if not version_id or not version_id.strip():
+    if not version_id or version_id.isspace():
         raise ObjectVersionUnavailableError(
             "base_model_revision must name a real, non-blank S3 object versionId"
         )
@@ -360,10 +363,13 @@ def resolve_and_verify_private_s3_artifact(
     the database -- that composition is `FTF-0306`'s own separately
     dependency-gated job, the same disclosed boundary FTF-0302 already
     established for the identical reason."""
-    if artifact.source_type != "private_s3":
-        raise PrivateS3ResolutionError(
-            f"artifact {artifact.id} has source_type {artifact.source_type!r}, not 'private_s3'"
-        )
+    match artifact.source_type:
+        case "private_s3":
+            pass
+        case other:
+            raise PrivateS3ResolutionError(
+                f"artifact {artifact.id} has source_type {other!r}, not 'private_s3'"
+            )
     return resolve_private_s3_object(
         artifact.source_uri,
         artifact.base_model_revision,

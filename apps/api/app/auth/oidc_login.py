@@ -224,18 +224,16 @@ def validate_id_token(
 
 _IDP_TIMEOUT_SECONDS = 10.0
 _OUTSIDE_BOUNDARY = "identity_provider_outside_boundary"
+_BOUNDARY_MODULE = "packages.security.privacy_boundary"
 
 
 def _is_boundary_refusal(exc: BaseException) -> bool:
     """A refusal by the declared private boundary (FTF-H027-P4b), never an outage.
-    The boundary modules are only consulted once something has imported them: a
-    process that never routed through the boundary cannot have been refused by it."""
-    if "packages.security.privacy_boundary" not in sys.modules:
-        return False
-    from packages.security.privacy_boundary import PrivacyBoundaryError
-    from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
-
-    return isinstance(exc, PrivacyBoundaryError | SecurityProfileEnforcementError)
+    The boundary module is only consulted once something has imported it: a process
+    that never routed through the boundary cannot have been refused by it, and its
+    refusal set is then empty."""
+    refusals = getattr(sys.modules.get(_BOUNDARY_MODULE), "BOUNDARY_REFUSALS", ())
+    return isinstance(exc, refusals)
 
 
 def identity_provider_opener(request: urllib.request.Request) -> Any:

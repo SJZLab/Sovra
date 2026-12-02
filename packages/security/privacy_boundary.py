@@ -132,6 +132,7 @@ __all__ = [
     "boundary_fetch",
     "send_boundary_telemetry",
     "BOUNDARY_ENV_VAR",
+    "BOUNDARY_REFUSALS",
     "BoundaryStream",
     "open_boundary_stream",
     "boundary_profiles",
@@ -277,6 +278,15 @@ class BoundaryTransportError(PrivacyBoundaryError):
     timeout, oversized response). Stays a failure (Law 17)."""
 
     code = "boundary_transport_failed"
+
+
+# Every exception by which the boundary refuses a call before it opens a connection:
+# its own errors and an FTF-0901 profile refusal. Callers outside this package look it
+# up instead of importing both classes (FTF-H027-P4b).
+BOUNDARY_REFUSALS: tuple[type[Exception], ...] = (
+    PrivacyBoundaryError,
+    SecurityProfileEnforcementError,
+)
 
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network

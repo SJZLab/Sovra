@@ -1259,6 +1259,18 @@ def round2_suite() -> None:
     )
 
 
+def routing_suite() -> None:
+    """FTF-H027-P4b requalification: preparing a job loads the base artifact through the
+    boundary-aware fetch by default."""
+    import inspect
+
+    default = inspect.signature(prepare_training_job).parameters["fetch"].default
+    check(
+        "routing: prepare_training_job defaults to the boundary-aware fetch",
+        default is bal._fetch_in_boundary,
+    )
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
     golden_suite()
@@ -1270,6 +1282,7 @@ def main() -> None:
     template_suite()
     shape_suite()
     round2_suite()
+    routing_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0707 check(s) failed")

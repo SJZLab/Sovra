@@ -358,6 +358,7 @@ def test_guarded() -> None:
             "FTF-H027-P4B-G",
             "a declared registry endpoint returns a GuardedResponse",
             r.status == 200
+            and r.final_url == url
             and r.body.startswith(b"{")
             and len(STATE_A.requests) == before + 1
             and r.headers.get("ETag") == '"e"',
