@@ -43,16 +43,15 @@ entries:
     compose_services: [mlflow]
     image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin], tls: false}
-    factory_reachable: false
+    factory_reachable: true
     database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 30}}
     backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
     license: Apache-2.0
     notes: >-
-      Built-in basic-auth app, default permission NO_PERMISSIONS. THE FACTORY CANNOT REACH THIS MLFLOW
-      YET: its client (packages/integrations/mlflow/client.py) sends only a Bearer token, which this
-      server refuses. HTTP Basic is added to that client as a deployment-selected mode in
-      FTF-R008-P1b (Control-plane ruling); no auth-translating proxy. The placement test keeps this
-      flag equal to what the client supports.
+      Built-in basic-auth app, default permission NO_PERMISSIONS. The Factory reaches it with its own
+      client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
+      {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
+      this flag equal to what the client supports.
   - id: vllm
     kind: component_service
     owner: vllm
