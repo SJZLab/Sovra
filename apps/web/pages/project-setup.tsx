@@ -10,8 +10,9 @@ export default function ProjectSetupPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <ProjectSetupForm
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           workspaceId={v("workspaceId")}

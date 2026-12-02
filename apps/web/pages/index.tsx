@@ -1,14 +1,20 @@
 import Head from "next/head";
-import type { ReactElement } from "react";
+import { useEffect, type ReactElement } from "react";
 
 import { OidcLoginButton } from "../components/identity-and-tenancy/oidc_login";
-import { JOURNEYS } from "../lib/journeys";
+import { LANG_PARAM, JOURNEYS } from "../lib/journeys";
 
 // Front door (CLAUDE.md Law 6): "/" is where a user starts. Each journey is a form here.
 export default function Home(): ReactElement {
   const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
+  // FTF-H029-P0: the front door is English; it says so on <html> (and undoes a previous journey's
+  // lang=ar / dir=rtl after client-side navigation back to "/").
+  useEffect(() => {
+    document.documentElement.lang = "en";
+    document.documentElement.dir = "ltr";
+  }, []);
   return (
-    <main>
+    <main lang="en" dir="ltr">
       <Head>
         <title>Sovra Factory</title>
       </Head>
@@ -31,6 +37,19 @@ export default function Home(): ReactElement {
                 <input name={p.name} required />
               </label>
             ))}
+            {/* FTF-H029-P0: the journey's language travels in its URL (lang=en|ar), so a deep
+                link, a refresh and Back keep it. Each option is written in its own language. */}
+            <label>
+              Language · <span lang="ar">اللغة</span>
+              <select name={LANG_PARAM} defaultValue="en">
+                <option value="en" lang="en">
+                  English
+                </option>
+                <option value="ar" lang="ar">
+                  العربية
+                </option>
+              </select>
+            </label>
             <button type="submit">Open</button>
           </form>
         </section>

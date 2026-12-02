@@ -190,3 +190,24 @@ export const JOURNEYS: Journey[] = [
     ],
   },
 ];
+
+/** FTF-H029-P0: the journey parameters' labels in Arabic, for the shell's "missing value" message.
+ * Every parameter name a journey uses has one (pinned by ftf_wire_pages.spec.ts). */
+export const PARAM_LABELS_AR: Record<string, string> = {
+  connectionId: "معرّف الاتصال",
+  datasetId: "معرّف مجموعة البيانات",
+  datasetSourceConnectionId: "معرّف اتصال مصدر البيانات",
+  manifestId: "معرّف البيان",
+  modelName: "اسم النموذج",
+  modelVersionId: "معرّف إصدار النموذج",
+  organizationId: "معرّف المؤسسة",
+  projectId: "معرّف المشروع",
+  securityProfile: "ملف الأمان",
+  snapshotId: "معرّف اللقطة",
+  suiteId: "معرّف المجموعة",
+  targetApplicationConnectionId: "معرّف اتصال التطبيق المستهدف",
+  workspaceId: "معرّف مساحة العمل",
+};
+
+/** The query parameter that carries the language of a journey (`lang=ar`); anything else is "en". */
+export const LANG_PARAM = "lang";
