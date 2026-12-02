@@ -104,6 +104,24 @@ EXPECTED_DOWN = [
 ]
 
 
+# FTF-0808-P2-F1: migration 0055, exactly as alembic renders it offline (reviewed SQL).
+EXPECTED_UP_0055 = [
+    "ALTER TABLE compute_device_leases ADD COLUMN scope_digest VARCHAR(64);",
+    "ALTER TABLE compute_device_leases ADD CONSTRAINT ck_compute_device_leases_scope_digest CHECK (scope_digest IS NULL OR (provider = 'byoc_kubernetes' AND scope_digest ~ '^[0-9a-f]{64}$'));",
+    "CREATE OR REPLACE FUNCTION compute_device_leases_one_way() RETURNS trigger AS $$ BEGIN IF OLD.state <> 'active' OR NEW.state <> 'released' OR NEW.id IS DISTINCT FROM OLD.id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.provider IS DISTINCT FROM OLD.provider OR NEW.device_uuid IS DISTINCT FROM OLD.device_uuid OR NEW.device_index IS DISTINCT FROM OLD.device_index OR NEW.device_name IS DISTINCT FROM OLD.device_name OR NEW.device_memory_total_bytes IS DISTINCT FROM OLD.device_memory_total_bytes OR NEW.holder_ref IS DISTINCT FROM OLD.holder_ref OR NEW.min_vram_bytes IS DISTINCT FROM OLD.min_vram_bytes OR NEW.resource_id IS DISTINCT FROM OLD.resource_id OR NEW.fencing_epoch IS DISTINCT FROM OLD.fencing_epoch OR NEW.acquired_at IS DISTINCT FROM OLD.acquired_at OR NEW.created_by IS DISTINCT FROM OLD.created_by OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest THEN RAISE EXCEPTION 'compute_device_lease_immutable' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "UPDATE alembic_version SET version_num='0055_byoc_lease_scope' WHERE alembic_version.version_num = '0052_compute_reconciliations';",
+]
+EXPECTED_DOWN_0055 = [
+    "ALTER TABLE compute_device_leases NO FORCE ROW LEVEL SECURITY;",
+    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM compute_device_leases WHERE scope_digest IS NOT NULL) THEN RAISE EXCEPTION 'compute_device_leases_scope_digest_present'; END IF; END $$;",
+    "ALTER TABLE compute_device_leases FORCE ROW LEVEL SECURITY;",
+    "CREATE OR REPLACE FUNCTION compute_device_leases_one_way() RETURNS trigger AS $$ BEGIN IF OLD.state <> 'active' OR NEW.state <> 'released' OR NEW.id IS DISTINCT FROM OLD.id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.provider IS DISTINCT FROM OLD.provider OR NEW.device_uuid IS DISTINCT FROM OLD.device_uuid OR NEW.device_index IS DISTINCT FROM OLD.device_index OR NEW.device_name IS DISTINCT FROM OLD.device_name OR NEW.device_memory_total_bytes IS DISTINCT FROM OLD.device_memory_total_bytes OR NEW.holder_ref IS DISTINCT FROM OLD.holder_ref OR NEW.min_vram_bytes IS DISTINCT FROM OLD.min_vram_bytes OR NEW.resource_id IS DISTINCT FROM OLD.resource_id OR NEW.fencing_epoch IS DISTINCT FROM OLD.fencing_epoch OR NEW.acquired_at IS DISTINCT FROM OLD.acquired_at OR NEW.created_by IS DISTINCT FROM OLD.created_by THEN RAISE EXCEPTION 'compute_device_lease_immutable' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "ALTER TABLE compute_device_leases DROP CONSTRAINT ck_compute_device_leases_scope_digest;",
+    "ALTER TABLE compute_device_leases DROP COLUMN scope_digest;",
+    "UPDATE alembic_version SET version_num='0052_compute_reconciliations' WHERE alembic_version.version_num = '0055_byoc_lease_scope';",
+]
+
+
 def check(tag: str, description: str, condition: object) -> None:
     CHECKS[0] += 1
     if not condition:
@@ -284,6 +302,35 @@ def rendered(action: str, revisions: str) -> list[str]:
     check("A0", f"alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
     blocks = [" ".join(b.split()) for b in result.stdout.split("\n\n")]
     return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def section_a55() -> None:
+    """0055: the lease scope column, its CHECK and the one-way trigger, as reviewed SQL."""
+    up = rendered("upgrade", "0052_compute_reconciliations:0055_byoc_lease_scope")
+    down = rendered("downgrade", "0055_byoc_lease_scope:0052_compute_reconciliations")
+    check("A55-1", "the 0055 upgrade is exactly the reviewed SQL", up == EXPECTED_UP_0055)
+    check("A55-2", "the 0055 downgrade is exactly the reviewed SQL", down == EXPECTED_DOWN_0055)
+    spec = importlib.util.spec_from_file_location(
+        "m0051", ROOT / "apps" / "api" / "alembic" / "versions" / "0051_byoc_job_leases.py"
+    )
+    m0051 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m0051)
+    restored = [s for s in down if s.startswith("CREATE OR REPLACE FUNCTION")]
+    check(
+        "A55-3",
+        "the downgrade restores exactly 0051's one-way trigger function",
+        restored == [" ".join(m0051._ONE_WAY.split()) + ";"],
+    )
+    check(
+        "A55-4",
+        "the upgraded trigger is 0051's plus exactly one clause: scope_digest never changes",
+        [s for s in up if s.startswith("CREATE OR REPLACE FUNCTION")]
+        == [
+            restored[0].replace(
+                " THEN RAISE", " OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest THEN RAISE"
+            )
+        ],
+    )
 
 
 def section_a() -> None:
@@ -2098,6 +2145,7 @@ def section_h() -> None:
 
 def main() -> None:
     section_a()
+    section_a55()
     section_b()
     section_c()
     section_d()
