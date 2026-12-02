@@ -184,6 +184,7 @@ class FakeCluster:
         self.get_pods_rc = 0
         self.created: list[str] = []
         self.calls: list[tuple] = []
+        self.secret_keys = ""  # FTF-0804-P4: the key names a declared Secret lists
 
     def _get(self, args: list[str]) -> R:
         resource = args[args.index("get") + 1]
@@ -214,6 +215,8 @@ class FakeCluster:
             obj = {"items": self.clusterrolebindings}
         elif resource == "pods":
             return R(self.get_pods_rc, self.left_after_delete, "")
+        elif resource == "secret":
+            return R(0, self.secret_keys, "")
         else:
             raise AssertionError(resource)
         if obj is None:
@@ -2210,6 +2213,137 @@ def section_s() -> None:
     )
 
 
+# --- FTF-0804-P4 (requalification): object storage beside the existing controls ---------------
+
+ROLE = "arn:aws:iam::123456789012:role/sovra-tenant-a"
+
+
+def _store(**over) -> psp.ObjectStorage:
+    kw = dict(
+        endpoint=psp.Endpoint("10.0.0.5", 8080),
+        bucket="sovra-0123456789abcdef01234567",
+        prefix="org-a/project-b/",
+        mode="workload_identity",
+        cloud="eks",
+        binding=ROLE,
+    )
+    kw.update(over)
+    return psp.ObjectStorage(**kw)
+
+
+def _token_volume(**token) -> dict:
+    return {"name": "aws-iam-token", "projected": {"sources": [{"serviceAccountToken": token}]}}
+
+
+def _storage_cluster(volumes=None, annotations=None) -> FakeCluster:
+    cluster = FakeCluster()
+    cluster.sa["metadata"]["annotations"] = (
+        {"eks.amazonaws.com/role-arn": ROLE} if annotations is None else annotations
+    )
+    if volumes is not None:
+
+        def mutate(pod: dict) -> None:
+            pod["spec"]["volumes"] = volumes
+
+        cluster.mutate = mutate
+    return cluster
+
+
+def section_p4() -> None:
+    eks = target(storage=_store())
+    findings, _ = psp.validate_cluster_controls(eks, _storage_cluster(), clock=Clock())
+    check(
+        "P4-1",
+        "a declared eks identity with its one audience-bound token: no finding",
+        findings == (),
+    )
+    good = {"audience": "sts.amazonaws.com", "expirationSeconds": 3600, "path": "token"}
+    for tag, name, volumes, code in (
+        (
+            "P4-2",
+            "a token without an audience",
+            [_token_volume(path="token")],
+            "storage_token_audience_invalid",
+        ),
+        (
+            "P4-3",
+            "the API-server audience",
+            [_token_volume(**{**good, "audience": "https://kubernetes.default.svc.cluster.local"})],
+            "storage_token_audience_invalid",
+        ),
+        (
+            "P4-4",
+            "another audience",
+            [_token_volume(**{**good, "audience": "vault"})],
+            "storage_token_audience_invalid",
+        ),
+        (
+            "P4-5",
+            "a second token",
+            [_token_volume(**good), {**_token_volume(**good), "name": "second"}],
+            "storage_token_duplicate",
+        ),
+        (
+            "P4-6",
+            "expirationSeconds above 3600",
+            [_token_volume(**{**good, "expirationSeconds": 3601})],
+            "storage_token_expiry_too_long",
+        ),
+    ):
+        findings, _ = psp.validate_cluster_controls(eks, _storage_cluster(volumes), clock=Clock())
+        check(tag, f"{name}: {code}", code in {f.code for f in findings})
+    for tag, declared in (
+        ("P4-7", None),
+        ("P4-8", _store(cloud="gke", binding="sovra-tenant@sovra-project.iam.gserviceaccount.com")),
+    ):
+        annotations = (
+            {} if declared is None else {"iam.gke.io/gcp-service-account": declared.binding}
+        )
+        cluster = _storage_cluster([_token_volume(**good)], annotations)
+        findings, _ = psp.validate_cluster_controls(
+            target(storage=declared), cluster, clock=Clock()
+        )
+        check(
+            tag,
+            f"a token volume while {'nothing' if declared is None else 'gke'} is declared: storage_token_undeclared",
+            "storage_token_undeclared" in {f.code for f in findings},
+        )
+    cluster = _storage_cluster([_token_volume(**good)], {})
+    cluster.secret_keys = "access_key_id\nsecret_access_key\n"
+    secret_store = _store(
+        mode="secret_reference", cloud=None, binding=None, secret_name="tenant-store"
+    )
+    findings, _ = psp.validate_cluster_controls(
+        target(storage=secret_store), cluster, clock=Clock()
+    )
+    check(
+        "P4-9",
+        "a token volume while secret_reference is declared: storage_token_undeclared",
+        "storage_token_undeclared" in {f.code for f in findings},
+    )
+    findings, _ = psp.validate_cluster_controls(target(), FakeCluster(), clock=Clock())
+    check(
+        "P4-10",
+        "nothing declared on the existing healthy cluster: still no finding",
+        findings == (),
+    )
+    check(
+        "P4-11",
+        "the object_storage control and its codes are declared",
+        "object_storage" in psp.CONTROLS
+        and all(
+            c in psp.FINDING_CODES
+            for c in (
+                "storage_token_audience_invalid",
+                "storage_token_duplicate",
+                "storage_token_expiry_too_long",
+                "storage_token_undeclared",
+                "storage_endpoint_not_private",
+            )
+        ),
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
@@ -2224,6 +2358,7 @@ def main() -> None:
         section_k,
         section_r,
         section_s,
+        section_p4,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
