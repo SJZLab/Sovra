@@ -11073,16 +11073,23 @@ FTF-1002:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1002.py
 FTF-1003:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: vLLM serving controller
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001,
-    FTF-1002
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001,
+    FTF-1002. Slice P1 (PR #1191): the serving configuration compiler, default-deny guard and the
+    vllm==0.34.0 engine pin in its own lock, validated by the pinned release's own parser. Slice P2:
+    the serving_deployments record (migration 0053) and ServingController on the local NVIDIA
+    provider, called by `python -m workers.deploy serving start|status|stop|health`.
+    NOT COUNTED: BYOC Kubernetes serving and adapter serving (FTF-1003-P3), and the engine start and
+    inference on a real GPU (proven on a simulated GPU; owed on real hardware,
+    docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
+  proving_symbol: ServingController
+  proving_test: tests/tasks/test_ftf_1003_p2.py
 FTF-1004:
   certification_state: NONE
   criticality: MUST

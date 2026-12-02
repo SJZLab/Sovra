@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 """FTF-1003-P2 -- serving deployment record, local-provider serving controller, CLI (no network,
 no database, no engine).
 
@@ -25,6 +26,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -291,6 +293,12 @@ def store_suite() -> None:
         check("unknown code refused", False)
     except ValueError:
         pass
+    for spelled in (" deployment_not_found", "Deployment_Not_Found", "deployment_not_found "):
+        try:
+            store.ServingDeploymentError(spelled)
+            check(f"code {spelled!r} is not folded", False)
+        except ValueError:
+            pass
     check("states", store.STATES == ("starting", "ready", "failed", "unknown", "terminated"))
     check("providers", store.PROVIDERS == ("local_nvidia", "byoc_kubernetes"))
     ctx = TenantContext(organization_id=ORG)
@@ -336,12 +344,22 @@ def store_suite() -> None:
             ("adapter_only", True, "adapter_serving_not_in_this_slice"),
             ("import_kind", "endpoint", "not_weight_backed"),
             ("trainable_artifact_id", None, "not_weight_backed"),
+            ("import_kind", "Adapter", "not_weight_backed"),
+            ("import_kind", " adapter", "not_weight_backed"),
+            ("import_kind", "Full_Weight", "not_weight_backed"),
+            ("import_kind", "full_weight ", "not_weight_backed"),
         ):
             saved = getattr(gate.version, attr)
             setattr(gate.version, attr, value)
             check(f"version {attr}={value!r} -> {code}", code_of(approve) == code)
             setattr(gate.version, attr, saved)
-        for source in ("private_s3", "huggingface", "private_registry"):
+        for source in (
+            "private_s3",
+            "huggingface",
+            "private_registry",
+            "Local_Filesystem",
+            " local_filesystem",
+        ):
             gate.artifact.source_type = source
             check(
                 f"source {source} not served here",
@@ -389,6 +407,19 @@ def store_suite() -> None:
             )
             == "artifact_not_usable",
         )
+        for recorded in (
+            DIGEST.upper(),
+            None,
+            "sha256:" + "\u00e9" * 64,
+            DIGEST.removeprefix("sha256:"),
+        ):
+            gate.version.weights_digest = recorded
+            check(
+                f"create refuses the recorded digest {str(recorded)[:12]!r}",
+                code_of(lambda: store.create_deployment(s, ctx, ACTOR, **fields()))
+                == "artifact_not_usable",
+            )
+        gate.version.weights_digest = DIGEST
         row = store.create_deployment(s, ctx, ACTOR, **fields())
         check("created starting", row.state == "starting" and row.failure_code is None)
         check(
@@ -524,6 +555,11 @@ def store_suite() -> None:
             ("starting", "failed", "Bad"),
             ("starting", "failed", "_x"),
             ("starting", "failed", "a" * 65),
+            (" starting", "ready", None),
+            ("Starting", "ready", None),
+            ("starting", "Ready", None),
+            ("starting", " ready", None),
+            ("starting", "Failed", "engine_exited"),
         ):
             check(
                 f"transition {observed}->{state} ({code}) invalid",
@@ -578,8 +614,10 @@ def store_suite() -> None:
         check("starting -> terminated may carry a code", closed.failure_code == "controller_lost")
         original_execute = PgLikeSession.execute
 
-        def other_error(self: Session, *a: Any, **k: Any) -> Any:
-            raise DBAPIError("x", {}, PgOrig(None, "deadlock detected"))
+        def other_error(self: Session, statement: Any, *a: Any, **k: Any) -> Any:
+            if getattr(statement, "is_dml", False) and statement.is_update:
+                raise DBAPIError("x", {}, PgOrig(None, "deadlock detected"))
+            return original_execute(self, statement, *a, **k)
 
         third = store.create_deployment(s, ctx, ACTOR, **fields())
         PgLikeSession.execute = other_error  # type: ignore[method-assign]
@@ -1035,7 +1073,7 @@ def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
         ("wrong_model", "startup_timeout", ["starting", "failed", "terminated"]),
         ("never_ready", "startup_timeout", ["starting", "failed", "terminated"]),
     ):
-        case, result = run_mode(fx, gate, factory, mode, startup=1.0)
+        case, result = run_mode(fx, gate, factory, mode, startup=0.5)
         check(
             f"{mode}: FAILED {code} (got {getattr(result, 'code', None)})",
             isinstance(result, vc.ServingOutcome)
@@ -1786,7 +1824,7 @@ def cli_suite() -> None:
                 cli.main([*start[:-1], str(fx.base / "nope")], env, **parts) == cli.EXIT_USAGE,
             )
             out = io_capture()
-            stopper = threading.Timer(3.0, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            stopper = threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGTERM))
             stopper.start()
             with out:
                 rc = cli.main(start, env, **parts)
@@ -1886,7 +1924,101 @@ class io_capture:  # noqa: N801
         return self._buffer.getvalue()
 
 
+# -- migration 0053, as the SQL it renders (alembic --sql, offline: no server needed) ------------
+
+MIGRATION = ROOT / "apps/api/alembic/versions/0053_serving_deployments.py"
+PARENT = next(
+    line.split('"')[1]
+    for line in MIGRATION.read_text().splitlines()
+    if line.startswith("down_revision = ")
+)
+
+EXPECTED_UP: tuple[str, ...] = (
+    "CREATE TABLE serving_deployments ( id UUID DEFAULT gen_random_uuid() NOT NULL, organization_id UUID NOT NULL, project_id UUID NOT NULL, model_version_id UUID NOT NULL, deployment_key VARCHAR(64) NOT NULL, serving_provider VARCHAR(32) NOT NULL, serving_config_sha256 VARCHAR(64) NOT NULL, weights_digest VARCHAR(71) NOT NULL, vllm_version VARCHAR(32) NOT NULL, endpoint VARCHAR(128) NOT NULL, health_endpoint VARCHAR(128) NOT NULL, provider_ref VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, failure_code VARCHAR(64), created_by VARCHAR(200) NOT NULL, created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, terminated_at TIMESTAMP WITH TIME ZONE, PRIMARY KEY (id), CONSTRAINT fk_serving_deployments_project FOREIGN KEY(organization_id, project_id) REFERENCES projects (organization_id, id) ON DELETE RESTRICT, CONSTRAINT fk_serving_deployments_model_version FOREIGN KEY(organization_id, model_version_id) REFERENCES model_versions (organization_id, id) ON DELETE RESTRICT, CONSTRAINT uq_serving_deployments_org_id UNIQUE (organization_id, id), CONSTRAINT ck_serving_deployments_provider CHECK (serving_provider IN ('local_nvidia', 'byoc_kubernetes')), CONSTRAINT ck_serving_deployments_state CHECK (state IN ('starting', 'ready', 'failed', 'unknown', 'terminated')), CONSTRAINT ck_serving_deployments_terminated CHECK ((state = 'terminated') = (terminated_at IS NOT NULL)), CONSTRAINT ck_serving_deployments_failure_code CHECK ((state = 'failed') <= (failure_code IS NOT NULL) AND (failure_code IS NULL OR state IN ('failed', 'terminated'))), CONSTRAINT ck_serving_deployments_digests CHECK (serving_config_sha256 ~ '^[0-9a-f]{64}$' AND weights_digest ~ '^sha256:[0-9a-f]{64}$'), CONSTRAINT ck_serving_deployments_identity CHECK (deployment_key ~ '^[a-z0-9][a-z0-9._-]{0,63}$' AND length(endpoint) > 0 AND length(health_endpoint) > 0 AND length(provider_ref) > 0 AND (failure_code IS NULL OR failure_code ~ '^[a-z][a-z0-9_]{0,63}$')), CONSTRAINT fk_serving_deployments_org FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT );",
+    "CREATE INDEX ix_serving_deployments_organization_id ON serving_deployments (organization_id);",
+    "CREATE UNIQUE INDEX uq_serving_deployments_live_key ON serving_deployments (organization_id, project_id, deployment_key) WHERE state <> 'terminated';",
+    "CREATE UNIQUE INDEX uq_serving_deployments_live_endpoint ON serving_deployments (endpoint) WHERE state <> 'terminated';",
+    "CREATE FUNCTION serving_deployments_lifecycle() RETURNS trigger AS $$ BEGIN IF NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id OR NEW.project_id <> OLD.project_id OR NEW.model_version_id <> OLD.model_version_id OR NEW.deployment_key <> OLD.deployment_key OR NEW.serving_provider <> OLD.serving_provider OR NEW.serving_config_sha256 <> OLD.serving_config_sha256 OR NEW.weights_digest <> OLD.weights_digest OR NEW.vllm_version <> OLD.vllm_version OR NEW.endpoint <> OLD.endpoint OR NEW.health_endpoint <> OLD.health_endpoint OR NEW.provider_ref <> OLD.provider_ref OR NEW.created_by <> OLD.created_by OR NEW.created_at <> OLD.created_at OR NOT ((OLD.state = NEW.state AND OLD.state IN ('ready', 'unknown', 'starting')) OR (OLD.state = 'starting' AND NEW.state IN ('ready', 'failed', 'unknown', 'terminated')) OR (OLD.state = 'ready' AND NEW.state IN ('failed', 'unknown', 'terminated')) OR (OLD.state = 'unknown' AND NEW.state IN ('ready', 'failed', 'terminated')) OR (OLD.state = 'failed' AND NEW.state = 'terminated')) OR (OLD.failure_code IS NOT NULL AND NEW.failure_code IS DISTINCT FROM OLD.failure_code) THEN RAISE EXCEPTION 'serving_deployment_transition_refused' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+    "CREATE TRIGGER serving_deployments_lifecycle BEFORE UPDATE ON serving_deployments FOR EACH ROW EXECUTE FUNCTION serving_deployments_lifecycle();",
+    'GRANT SELECT, INSERT ON serving_deployments TO "sovra_app";',
+    'GRANT UPDATE (state, failure_code, updated_at, terminated_at) ON serving_deployments TO "sovra_app";',
+    "ALTER TABLE serving_deployments ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE serving_deployments FORCE ROW LEVEL SECURITY;",
+    "CREATE POLICY tenant_isolation ON serving_deployments FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);",
+    f"UPDATE alembic_version SET version_num='0053_serving_deployments' WHERE alembic_version.version_num = '{PARENT}';",
+)
+
+EXPECTED_DOWN: tuple[str, ...] = (
+    "DROP POLICY IF EXISTS tenant_isolation ON serving_deployments;",
+    'REVOKE ALL ON serving_deployments FROM "sovra_app";',
+    "DROP TRIGGER IF EXISTS serving_deployments_lifecycle ON serving_deployments;",
+    "DROP FUNCTION IF EXISTS serving_deployments_lifecycle();",
+    "DROP INDEX uq_serving_deployments_live_endpoint;",
+    "DROP INDEX uq_serving_deployments_live_key;",
+    "DROP INDEX ix_serving_deployments_organization_id;",
+    "DROP TABLE serving_deployments;",
+    f"UPDATE alembic_version SET version_num='{PARENT}' WHERE alembic_version.version_num = '0053_serving_deployments';",
+)
+
+
+def rendered(action: str, revisions: str) -> list[str]:
+    env = {**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost:5432/z"}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    check(f"alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
+    blocks = [" ".join(b.split()) for b in result.stdout.split("\n\n")]
+    return [b for b in blocks if b and not b.startswith("--") and b not in ("BEGIN;", "COMMIT;")]
+
+
+def migration_suite() -> None:
+    parent = PARENT
+    up = rendered("upgrade", f"{parent}:0053_serving_deployments")
+    check(
+        f"upgrade renders exactly the reviewed statements (got {len(up)})", tuple(up) == EXPECTED_UP
+    )
+    for want, got in zip(EXPECTED_UP, up, strict=False):
+        if want != got:
+            check(f"first differing statement: wanted {want[:160]!r} got {got[:160]!r}", False)
+            break
+    down = rendered("downgrade", f"0053_serving_deployments:{parent}")
+    check(
+        f"downgrade renders exactly the reviewed statements (got {len(down)})",
+        tuple(down) == EXPECTED_DOWN,
+    )
+    flat = " ".join(up)
+    check(
+        "RLS is enabled and forced",
+        "ENABLE ROW LEVEL SECURITY" in flat and "FORCE ROW LEVEL SECURITY" in flat,
+    )
+    check(
+        "the policy is tenant-scoped, not allow-all",
+        "USING (organization_id = NULLIF(current_setting("
+        "'app.current_organization_id', true), '')::uuid)"
+        in flat
+        and "USING (true)" not in flat
+        and "WITH CHECK (true)" not in flat,
+    )
+    check(
+        "no DELETE / TRUNCATE / table-wide UPDATE grant",
+        not re.search(r"GRANT [^;]*(DELETE|TRUNCATE|ALL)", flat)
+        and "GRANT SELECT, INSERT ON serving_deployments" in flat
+        and 'GRANT UPDATE (state, failure_code, updated_at, terminated_at) ON serving_deployments TO "sovra_app"'
+        in flat,
+    )
+    check(
+        "no DATA-EXPOSURE-REVIEWED escape marker",
+        "DATA-EXPOSURE-REVIEWED"
+        not in (ROOT / "apps/api/alembic/versions/0053_serving_deployments.py").read_text(),
+    )
+
+
 def main() -> None:
+    migration_suite()
     store_suite()
     binding_suite()
     probe_suite()

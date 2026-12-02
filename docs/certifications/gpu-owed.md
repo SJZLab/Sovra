@@ -12,6 +12,7 @@ result named in each row.
 | FTF-0803 | The local provider returns a real inventory and an exclusive lease on an approved host GPU | BLOCKED, `blocked_external` | `uv run python3 tests/integration/test_ftf_0803_real_gpu.py` | open | |
 | FTF-0806 | An estimate on the selected real GPU, with memory fit | BLOCKED `nvidia_smi_not_found` | `python -m workers.training compute-estimate` on the GPU host, against the real rate profile | open | |
 | FTF-0702 | AUTO resolves from a real SUPPORTED hardware profile recorded by the worker | typed refusal: no hardware profile | `python -m workers.training validate-environment` then the record command on the GPU host, then create an AUTO experiment through the API | open | |
+| FTF-1003 | The pinned vLLM 0.34.0 engine, started by `python -m workers.deploy serving start` on a leased real GPU, serves the approved digest-verified model behind authentication (controller `/health/ready` from the engine's own `/health` plus a bounded uncached completion), and `serving stop` terminates it and releases the lease | BLOCKED (local provider: no NVIDIA device), no process started; on a host that reports a GPU but cannot run CUDA the engine's real exit is recorded `failed` (`engine_exited`) | `uv run --no-sync python3 tests/integration/test_ftf_1003_real_gpu.py` on the GPU host (inputs in its docstring) | open | |
 
 Add a row whenever a task is certified with a real-GPU clause proven on a simulated GPU. Close a row
 (Status `closed`) only with the output of its command on real hardware, the commit it ran on and the

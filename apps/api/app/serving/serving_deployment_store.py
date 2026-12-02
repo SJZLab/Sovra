@@ -32,6 +32,7 @@ that is not one of these races propagates as itself (Law 17). Audit rows are con
 
 from __future__ import annotations
 
+import hmac
 import re
 import uuid
 from collections.abc import Mapping
@@ -86,9 +87,18 @@ _CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
 _PRINTABLE: Final = re.compile(r"[\x21-\x7e]{1,128}")
-_KEY_INDEX: Final = "uq_serving_deployments_live_key"
-_ENDPOINT_INDEX: Final = "uq_serving_deployments_live_endpoint"
-
+_INDEX_CODES: Final[Mapping[str, str]] = {
+    "uq_serving_deployments_live_key": "deployment_key_in_use",
+    "uq_serving_deployments_live_endpoint": "endpoint_in_use",
+}
+# per target state: (a failure code is required, a failure code is allowed, it closes the record)
+_TARGETS: Final[Mapping[str, tuple[bool, bool, bool]]] = {
+    STARTING: (False, False, False),
+    READY: (False, False, False),
+    UNKNOWN: (False, False, False),
+    FAILED: (True, True, False),
+    TERMINATED: (False, True, True),
+}
 ERROR_CODES: Final[Mapping[str, str]] = {
     "invalid_request": "a field of the request is malformed",
     "model_version_not_found": "no such model version in this organization and project",
@@ -239,7 +249,10 @@ def create_deployment(
         provider_ref=provider_ref,
     )
     approved = approve_for_serving(session, context, project_id, model_version_id)
-    if approved.version.weights_digest != weights_digest:
+    recorded = approved.version.weights_digest
+    if not isinstance(recorded, str) or _DIGEST.fullmatch(recorded) is None:
+        raise ServingDeploymentError("artifact_not_usable")
+    if not hmac.compare_digest(recorded, weights_digest):
         raise ServingDeploymentError("artifact_not_usable")
     deployment = ServingDeployment(
         id=uuid.uuid4(),
@@ -262,12 +275,10 @@ def create_deployment(
             session.add(deployment)
             session.flush()
     except IntegrityError as exc:
-        name = _constraint(exc)
-        if name == _KEY_INDEX:
-            raise ServingDeploymentError("deployment_key_in_use") from None
-        if name == _ENDPOINT_INDEX:
-            raise ServingDeploymentError("endpoint_in_use") from None
-        raise
+        code = _INDEX_CODES.get(_constraint(exc) or "")
+        if code is None:
+            raise
+        raise ServingDeploymentError(code) from None
     write_audit_event(
         session,
         organization_id=context.organization_id,
@@ -315,17 +326,19 @@ def transition_deployment(
     state: str,
     failure_code: str | None = None,
 ) -> ServingDeployment:
-    if observed not in STATES or state not in STATES:
+    target = _TARGETS.get(state) if observed in _TARGETS else None
+    if target is None:
         raise ServingDeploymentError("invalid_request")
-    if failure_code is not None and _CODE.fullmatch(failure_code) is None:
+    code_required, code_allowed, closes = target
+    if failure_code is None and code_required:
         raise ServingDeploymentError("invalid_request")
-    if (state == FAILED) != (failure_code is not None) and state != TERMINATED:
+    if failure_code is not None and (not code_allowed or _CODE.fullmatch(failure_code) is None):
         raise ServingDeploymentError("invalid_request")
     current = get_deployment(session, context, project_id, deployment_id)
     values: dict[str, object] = {"state": state, "updated_at": func.now()}
     if failure_code is not None:
         values["failure_code"] = failure_code
-    if state == TERMINATED:
+    if closes:
         values["terminated_at"] = func.now()
     statement = (
         update(ServingDeployment)
