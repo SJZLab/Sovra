@@ -413,7 +413,7 @@ class JobLeases:
         return row
 
     def find(self, resource_id):
-        # FTF-0808-P2-F1: the newest lease of one Job (the store orders by acquired_at).
+        # FTF-0808-P2-F1: the newest lease of one Job (the store orders by fencing epoch).
         self.calls.append(("find", resource_id))
         found = [row for row in self.rows.values() if row.resource_id == resource_id]
         return found[-1] if found else None

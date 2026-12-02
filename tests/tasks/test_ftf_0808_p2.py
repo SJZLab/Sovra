@@ -1804,6 +1804,36 @@ def section_g() -> None:
                 and w.rows()[0]["state"] == "CLEARED",
             )
 
+        # G6b/G6c (review round 1): in the RIGHT scope, a "not found" whose shared lease does not
+        # come back released is never CLEARED -- a pod of the lease still running, or no lease.
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
+            labels = dict(k.jobs[lease.job_name]["metadata"]["labels"])
+            k.jobs.clear()
+            k.pods.append({"metadata": {"name": "left-pod", "labels": labels}})
+            rc, out, _ = terminate(k, lease)
+            check(
+                "G6b",
+                f"Job gone but a pod of the lease still runs: RECONCILIATION_REQUIRED, exit 3, the "
+                f"lease active, the pod kept ({rc} {out.get('status')})",
+                (rc, out.get("status")) == (3, "RECONCILIATION_REQUIRED")
+                and out.get("pending_charges_open") is True
+                and row(k, lease).state == "active"
+                and len(k.pods) == 1,
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            ghost = types.SimpleNamespace(lease_id=str(uuid.uuid4()))
+            rc, out, _ = terminate(k, ghost)
+            check(
+                "G6c",
+                f"a lease id with no lease row: never CLEARED ({rc} {out.get('status')})",
+                (rc, out.get("status")) == (3, "RECONCILIATION_REQUIRED"),
+            )
+
         # G7: the same out-of-band removal, but a wrong-cluster reconcile cannot clear it.
         with world() as w:
             CLI(w)
@@ -2146,6 +2176,19 @@ def section_g() -> None:
                 == (str(got.lease.id), res, right)
                 and missing is None
                 and refused == "invalid_request",
+            )
+
+            # G24b: after a release and a new lease of the same Job, find answers the newest.
+            store.release_job_lease(jw.session, jw.ctx1, actor, got.lease.id)
+            newer = store.acquire_job_lease(
+                jw.session, jw.ctx1, actor, holder_ref="h-g2", resource_id=res, scope_digest=right
+            )
+            newest = dls.find_job_lease(jw.session, jw.ctx1, res)
+            check(
+                "G24b",
+                "find_job_lease answers the newest lease of the Job (the active one, not the "
+                "released one)",
+                newest is not None and (newest.id, newest.state) == (newer.lease.id, "active"),
             )
     finally:
         for n, v in saved.items():

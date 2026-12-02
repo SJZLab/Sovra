@@ -499,7 +499,8 @@ def find_job_lease(
             provider=BYOC_PROVIDER,
             resource_id=resource_id,
         )
-        .order_by(ComputeDeviceLease.acquired_at.desc())
+        # The epoch sequence is strictly increasing; acquired_at ties inside one transaction.
+        .order_by(ComputeDeviceLease.fencing_epoch.desc())
     )
     found: ComputeDeviceLease | None = (
         execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
