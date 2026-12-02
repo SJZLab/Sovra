@@ -484,6 +484,22 @@ def test_secret_backend_guard() -> None:
             and str(out) == "secret backend is not permitted by the connection policy"
             and "169.254" not in str(out),
         )
+    before = SERVER.requests
+    with _ProcessBoundary("broken"):
+        broken = _outcome(
+            partial(
+                smi.resolve_secret_ref,
+                ref,
+                config=smi.OpenBaoConfig(address=f"http://127.0.0.1:{PORT}", token="t"),
+            )
+        )
+    check(
+        cid,
+        f"a configured boundary that does not load: the coded refusal, no request ({broken!r})",
+        type(broken) is smi.SecretBackendRefusedError
+        and str(broken) == "secret backend is not permitted by the private boundary"
+        and SERVER.requests == before,
+    )
     policy = smi.secret_backend_policy()
     check(
         cid,
@@ -618,6 +634,13 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "            answer = _types.SimpleNamespace(\n"
         "                status=_raw.status, headers=dict(_raw.headers), body=_raw.read()\n"
         "            )\n",
+    ),
+    (
+        SECRETS,
+        "a manifest that does not load escapes the secret read uncoded",
+        r"        try:\n(            #[^\n]*\n)*"
+        r"            boundary = runtime_private_boundary\(\)\n",
+        "        boundary = runtime_private_boundary()\n        try:\n",
     ),
     (
         SECRETS,

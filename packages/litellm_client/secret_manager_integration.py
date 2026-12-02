@@ -356,20 +356,22 @@ def _open(request: urllib.request.Request, timeout: float) -> tuple[int, Mapping
             urlopen_in_boundary,
         )
 
-        boundary = runtime_private_boundary()
-        if boundary is not None:
-            try:
+        try:
+            # Inside the refusal handler: a configured manifest that does not load is the
+            # same coded refusal, never an uncoded manifest error (P4c-B behaviour).
+            boundary = runtime_private_boundary()
+            if boundary is not None:
                 with urlopen_in_boundary(
                     request, boundary=boundary, surface="secrets", timeout=timeout
                 ) as response:
                     return response.status, dict(response.headers), response.read()
-            except urllib.error.HTTPError as exc:
-                # The boundary always builds the error from the exchange's own headers.
-                return exc.code, dict(exc.headers), exc.read()
-            except BOUNDARY_REFUSALS:
-                raise SecretBackendRefusedError(
-                    "secret backend is not permitted by the private boundary"
-                ) from None
+        except urllib.error.HTTPError as exc:
+            # The boundary always builds the error from the exchange's own headers.
+            return exc.code, dict(exc.headers), exc.read()
+        except BOUNDARY_REFUSALS:
+            raise SecretBackendRefusedError(
+                "secret backend is not permitted by the private boundary"
+            ) from None
     try:
         answer = guarded_fetch(
             request.full_url,
