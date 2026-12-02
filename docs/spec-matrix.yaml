@@ -9924,15 +9924,29 @@ FTF-0801:
   proving_symbol: ''
   proving_test: ''
 FTF-0802:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Worker heartbeat
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803,
+    FTF-0804. The signed heartbeat (packages/component_contracts/lease_heartbeat.py: per-lease key
+    derived from the job identity key, canonical HMAC) of a lease at its fencing epoch, recorded by
+    app.compute.lease_heartbeat_store.record_heartbeat in compute_lease_heartbeats (its migration is
+    a separately numbered prerequisite in the same PR; expiry computed by the database from the
+    server setting, 30 s / 90 s by default, recorded per row), called by the worker
+    (workers/training/worker_heartbeat.py, heartbeat_binding.py) and the device-lease /
+    byoc-kubernetes heartbeat and reap-expired verbs of python -m workers.training. A lease that
+    stops beating is claimed and terminated only through FTF-0808 verified termination (for BYOC
+    under FTF-0808-P2-F1's live-scope and stored-scope checks). Inside a supervised Axolotl run the
+    beat runs in the supervisor's wait loop (worker_heartbeat.beating): a lost lease kills the
+    trainer's process group and fails the run lease_lost; the dispatcher that holds a lease while
+    it runs a job is FTF-0801. The 60 s sweep schedule and leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
+    (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
+  proving_symbol: record_heartbeat
+  proving_test: tests/tasks/test_ftf_0802.py
 FTF-0803:
   certification_state: CERTIFIED
   criticality: MUST
@@ -10070,8 +10084,12 @@ FTF-0808:
     bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
     control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
     path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
-    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
-    (Law 4).
+    Not self-certified (Law 4). FTF-0808-F1 (PROVISIONAL, certifier advisory): provision's Job create
+    is fenced on the lease still being the held one (record, Job, scope, fencing epoch) and active, so a
+    verified termination in the acquire-to-create window makes provision refuse lease_not_active with
+    nothing created; a lease released during the create is caught at the read-back and its Job
+    deleted; and the termination lists again after its own release, so a create that landed between
+    its list and its release is never believed cleared (UNKNOWN, the charge stays open).
   proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
@@ -14820,23 +14838,31 @@ FTF-R005:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_r005.py
 FTF-R006:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Integrate internal Argilla review, reviewer identity and immutable export
-  evidence_hash: ''
+  evidence_hash: 849a5896461b466959cf6f0b64bc5412c5710328
   implementation_state: IMPLEMENTED
   notes: >-
     kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
     Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a, P1b, P2 and P3 certified (client, identity
-    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168, in review):
-    the Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
+    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168): the
+    Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
     and cross-project 404, typed errors in 05-interface.yaml), migration 0048_review_export_binding
-    (renumbered from 0047 by PR #1170) binding each export approval to the item and reviewer of its
-    response, read-time source_changed_since_export; real-stack proof
-    tests/integration/test_argilla_review_export_routes.py in argilla-review-export-integration. Parent
-    still open: queue and response routes with live callers for reconcile and revocation (slice P5), the
-    reviewer UI and the Section 78.4 lifecycle record. PROVISIONAL.
-  proof_state: L1-PROVEN
+    binding each export approval to the item and reviewer of its response, read-time
+    source_changed_since_export. P5a and P5b (PR #1187, merge 849a5896): the queue routes (items,
+    responses with expected_version, reconcile, reviewers sync) with live callers for reconcile and
+    revocation, poison and PII revalidation at export time, and the Section 78.4 lifecycle record
+    (docs/operations/argilla-lifecycle.md; its backup, restore and reindex blocks are executed by
+    the real-stack proof). CERTIFIED 2026-12-02 as a whole task by an independent L2 review at main
+    849a5896: every packet clause mapped to a proof and the live route; 13 of the reviewer's own
+    faults RED; cross-tenant and cross-project refused before the Argilla binding is consulted
+    (live IDOR matrix 3108 cells, 0 failed); P1 to P4 requalified on a real Argilla server,
+    PostgreSQL, SeaweedFS and OpenBao. The reviewer UI is FTF-0520. Open and not blocking: the
+    Section 64.3 customer profile is recorded as not yet resolved; qualification scenarios Q08,
+    Q35, Q36 and Q38 belong to the release gate. Backlog FTF-R006-F1: real-stack checks for seven
+    faults that only the task proof or the IDOR matrix pin. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: build_review_export_router
   proving_test: tests/tasks/test_ftf_r006_p4.py
 FTF-R007:
