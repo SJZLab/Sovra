@@ -895,6 +895,89 @@ def front_review_findings() -> None:
     finally:
         front.close()
 
+    # round 2 (a): zero retries on the connect path too -- a listener that appears ~50 ms after a
+    # refused connect is never tried
+    import threading
+    from unittest import mock
+
+    late_port = p2.free_port()
+    late_accepts: list[int] = []
+    front, events, port = standalone(late_port)
+    answered = threading.Event()
+
+    def appear_late() -> None:
+        time.sleep(0.05)
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", late_port))
+        listener.listen(4)
+        listener.settimeout(0.1)
+        until = time.monotonic() + 1.5
+        while time.monotonic() < until:
+            try:
+                conn, _ = listener.accept()
+                late_accepts.append(1)
+                conn.close()
+            except TimeoutError:
+                continue
+        listener.close()
+        answered.set()
+
+    try:
+        threading.Thread(target=appear_late, daemon=True).start()
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        answered.wait(5)
+        check(
+            f"zero retries: a refused engine connect -> 502 engine_unreachable, a late listener never tried ({status} {payload!r} {late_accepts})",
+            status == 502 and code(payload) == "engine_unreachable" and late_accepts == [],
+        )
+    finally:
+        front.close()
+
+    # round 2 (b): the request-read watchdog is cancelled once the request is read -- an answer
+    # that streams past the read budget arrives whole
+    class SlowUpstream(Upstream):
+        def __init__(self) -> None:
+            super().__init__(None)
+            self.listener.close()
+            self.listener = socket.socket()
+            self.listener.bind(("127.0.0.1", 0))
+            self.listener.listen(4)
+            self.port = self.listener.getsockname()[1]
+
+            def serve() -> None:
+                try:
+                    conn, _ = self.listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(65536)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    )
+                    for index in range(6):
+                        time.sleep(0.3)
+                        conn.sendall(f"data: {index}\n\n".encode())
+
+            threading.Thread(target=serve, daemon=True).start()
+
+    slow = SlowUpstream()
+    with mock.patch.object(serving_front, "HEADER_TIMEOUT_S", 0.5):
+        front, events, port = standalone(slow.port, max_response_s=10.0)
+        try:
+            began = time.monotonic()
+            status, payload = call(port, "POST", "/v1/chat/completions", chat(stream=True))
+            took = time.monotonic() - began
+            check(
+                f"a read request is no longer under the read budget: a 1.8 s stream past a 0.5 s budget arrives whole ({status} {payload.count(b'data:')} chunks {took:.2f}s {events})",
+                status == 200
+                and payload.count(b"data:") == 6
+                and ("warning", "request_read_timeout") not in events,
+            )
+        finally:
+            front.close()
+            slow.close()
+
     # (3) the deadline covers reading the request: slow headers and slow bodies are closed
     front, events, port = standalone(ok.port, max_response_s=1.0)
     try:
