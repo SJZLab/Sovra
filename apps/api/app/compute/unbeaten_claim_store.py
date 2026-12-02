@@ -13,6 +13,11 @@ first beat: whichever commits first wins.
 - The trigger refuses a lease that is released (`lease_not_active`), not yet past its first-beat
   window (`not_expired`), or whose provider, holder or epoch differ (`stale_epoch`).
 
+The first-beat window has ONE definition here: the server's `HeartbeatSettings.expiry_seconds`.
+`unbeaten_leases` lists with it, and `claim_unbeaten` writes that same value into the claim row,
+where the 0057 trigger checks it against the database clock (`acquired_at + expiry_seconds`; the
+0056 CHECK bounds it to 10-1800 s). The caller never chooses it.
+
 `claimed_unbeaten` lists this organization's claim rows whose lease is still active: the sweep
 re-drives them every pass (FTF-0802's reaper never takes a claim row: it has no beat to terminate
 under). Every call runs in the caller's one tenant-scoped transaction; another organization's

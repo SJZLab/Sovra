@@ -2639,6 +2639,16 @@ def section_m() -> None:
     claims = Claims(unbeaten=[a], holders={a: ["holder-a", "active"]})
     port = LocalPort(claims.holders, fail="keep")
     first, w, claims, port, store = local([org], claims=claims, port=port, max_attempts=1)
+    open_records = [r for r in store.rows.values() if r.lease_id == a]
+    check(
+        "M8a",
+        "FTF-0802-F1 branch (a local terminate that cannot verify the holder gone): the lease stays "
+        "active and claimed, its record RECONCILIATION_REQUIRED with the charge open",
+        claims.holders[a][1] == "active"
+        and claims.claimed == [a]
+        and [(r.state, r.pending_charges_open) for r in open_records]
+        == [("RECONCILIATION_REQUIRED", True)],
+    )
     port.fail = None
     again = asyncio.run(
         sw.sweep_local(
