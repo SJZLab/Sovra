@@ -274,8 +274,7 @@ def test_refusals() -> None:
     check(
         "FTF-H027-P3A-R",
         "label values are case-sensitive: app=X and app=x are disjoint and render",
-        _code(lambda: _render(_doc(), {"data": {"app": "X"}, "telemetry": {"app": "x"}}))
-        is None,
+        _code(lambda: _render(_doc(), {"data": {"app": "X"}, "telemetry": {"app": "x"}})) is None,
     )
     check(
         "FTF-H027-P3A-R",
