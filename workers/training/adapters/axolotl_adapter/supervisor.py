@@ -76,11 +76,13 @@ import re
 import resource
 import shutil
 import signal
+import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -100,7 +102,8 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     check_installed_plugins,
     same_digest,
 )
-from workers.training.worker_heartbeat import RUN_HEARTBEAT
+from workers.training.process_identity import identity_of
+from workers.training.worker_heartbeat import RUN_HEARTBEAT, RUN_TRAINER_RECORD
 
 __all__ = [
     "AXOLOTL_RUN_ERROR_CODES",
@@ -126,6 +129,11 @@ DEVICE_PROBE_SECONDS: Final = 120
 # memory, MiB rounding) by at most this fraction; a different card is far outside it.
 GPU_MEMORY_TOLERANCE: Final = 0.1
 MAX_OPEN_FILES: Final = 4096
+# FTF-0802-F1: every child runs under the parent-death guard (`trainer_guard.py`); the guard must
+# report `ready` within this many seconds, and stops its group with this grace on its parent's death.
+TRAINER_GUARD: Final = Path(__file__).resolve().with_name("trainer_guard.py")
+GUARD_READY_SECONDS: Final = 30.0
+GUARD_GRACE_SECONDS: Final = 10.0
 
 AXOLOTL_RUN_ERROR_CODES: Final = (
     "artifact_load_failed",
@@ -147,6 +155,8 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "prepared_cache_present",
     "resume_incompatible",
     "time_limit_exceeded",
+    "trainer_guard_unavailable",
+    "trainer_identity_unrecorded",
 )
 
 REQUIRED_CHECKPOINT_FILES: Final = (
@@ -265,24 +275,81 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _lease_lost() -> AxolotlRunError:
+    return _fail("lease_lost", "the_worker_no_longer_holds_its_lease")
+
+
+def _beat_until(beat: Callable[[], bool], lease_deadline: float) -> bool:
+    """One beat in its own thread, waited for at most until the lease deadline: a beat that hangs
+    (a stalled database) is a lost lease at the deadline, never a trainer kept running past it."""
+    outcome: list[bool] = []
+    thread = threading.Thread(target=lambda: outcome.append(beat()), daemon=True)
+    thread.start()
+    thread.join(max(0.0, lease_deadline - time.monotonic()))
+    return outcome == [True]
+
+
 def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> int:
     """The trainer's exit code. With FTF-0802's heartbeat set (`worker_heartbeat.beating`), the
-    wait wakes every beat period to beat; a lost lease ends the run `lease_lost` (the caller kills
-    the whole process group). The wall-clock budget is the same either way."""
+    wait wakes every beat period to beat, and never sleeps past the worker's lease deadline; a
+    lost lease (refused, unconfirmed, or a beat still running at the deadline) ends the run
+    `lease_lost` (the caller kills the whole process group). The wall-clock budget is the same
+    either way."""
     hook = RUN_HEARTBEAT.get()
     if hook is None:
         return process.wait(timeout=seconds)
-    beat, period = hook
+    beat, period, lease_deadline = hook
     deadline = started + seconds
     while True:
-        timeout = min(period, deadline - time.monotonic())
+        now = time.monotonic()
+        lease_left = lease_deadline() - now
+        if lease_left <= 0:
+            raise _lease_lost()
+        timeout = min(period, deadline - now, lease_left)
         try:
             return process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            if timeout < period:
-                raise  # the wait ran into the wall-clock budget, not a beat period
-            if not beat():
-                raise _fail("lease_lost", "the_worker_no_longer_holds_its_lease") from None
+            if time.monotonic() >= deadline:
+                raise  # the wait ran into the wall-clock budget
+            if time.monotonic() >= lease_deadline():
+                raise _lease_lost() from None
+            if not _beat_until(beat, lease_deadline()):
+                raise _lease_lost() from None
+
+
+def _guard_ready(status: int) -> bool:
+    """True once the guard wrote `ready` on its status pipe within GUARD_READY_SECONDS."""
+    received = b""
+    until = time.monotonic() + GUARD_READY_SECONDS
+    while time.monotonic() < until:
+        readable, _, _ = select.select([status], [], [], max(0.0, until - time.monotonic()))
+        if not readable:
+            break
+        chunk = os.read(status, 16)
+        if not chunk:
+            break
+        received += chunk
+        if received == b"ready":
+            return True
+    return False
+
+
+def _start_guarded(process: subprocess.Popen[bytes], status: int, go: int) -> None:
+    """Hold the trainer until its group is guarded and, under a lease, its identity recorded."""
+    if not _guard_ready(status):
+        raise _fail("trainer_guard_unavailable", "the_trainer_cannot_run_under_its_guard")
+    record = RUN_TRAINER_RECORD.get()
+    if record is not None:
+        identity = identity_of(process.pid)
+        if identity is None:
+            raise _fail("trainer_identity_unrecorded", "the_trainer_identity_is_unreadable")
+        try:
+            record(identity)
+        except Exception:  # noqa: BLE001 -- an unrecorded trainer never starts
+            raise _fail(
+                "trainer_identity_unrecorded", "the_trainer_identity_was_not_recorded"
+            ) from None
+    os.write(go, b"g")
 
 
 def _run_child(
@@ -294,19 +361,41 @@ def _run_child(
     seconds: float,
 ) -> tuple[int, float]:
     started = time.monotonic()
+    status_r, status_w = os.pipe()
+    go_r, go_w = os.pipe()
+    guarded = [
+        sys.executable,
+        "-I",
+        str(TRAINER_GUARD),
+        str(status_w),
+        str(go_r),
+        str(GUARD_GRACE_SECONDS),
+        "--",
+        *argv,
+    ]
     with open(log_path, "ab") as log:
-        process = subprocess.Popen(  # noqa: S603  # argument array, no shell
-            list(argv),
-            cwd=cwd,
-            env=dict(environment),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            start_new_session=True,
-            preexec_fn=_limit_child,  # noqa: PLW1509  # single-threaded worker; limits only
-        )
         try:
+            process = subprocess.Popen(  # noqa: S603  # argument array, no shell
+                guarded,
+                cwd=cwd,
+                env=dict(environment),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                pass_fds=(status_w, go_r),
+                start_new_session=True,
+                preexec_fn=_limit_child,  # noqa: PLW1509  # single-threaded worker; limits only
+            )
+        finally:
+            os.close(status_w)
+            os.close(go_r)
+        try:
+            try:
+                _start_guarded(process, status_r, go_w)
+            finally:
+                os.close(status_r)
+                os.close(go_w)
             code = _wait(process, seconds, started)
         except AxolotlRunError:
             _kill_group(process)

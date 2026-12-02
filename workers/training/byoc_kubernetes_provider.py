@@ -1243,7 +1243,9 @@ class JobLeaseStore(Protocol):
 
     def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow: ...
 
-    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]: ...
+    def release(
+        self, lease_record_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[JobLeaseRow, bool]: ...
 
     def find(self, resource_id: str) -> JobLeaseRow | None: ...
 
@@ -2195,7 +2197,11 @@ class BYOCKubernetesProvider:
     def _release_after(self, result: ProvisionResult, held: JobLeaseRow) -> ProvisionResult:
         """Release a lease whose Job does not run; a release that fails is reported with it."""
         try:
-            cast(JobLeaseStore, self._job_leases).release(uuid.UUID(held.lease_record_id))
+            cast(JobLeaseStore, self._job_leases).release(
+                uuid.UUID(held.lease_record_id),
+                holder_ref=held.holder_ref,
+                fencing_epoch=held.fencing_epoch,
+            )
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             code = getattr(result, "code", getattr(result, "status", ""))
             detail = f"{code}; the job lease could not be released: {type(exc).__name__}"
@@ -2355,7 +2361,11 @@ class BYOCKubernetesProvider:
         if left:
             return "active"
         try:
-            store.release(uuid.UUID(row.lease_record_id))
+            store.release(
+                uuid.UUID(row.lease_record_id),
+                holder_ref=row.holder_ref,
+                fencing_epoch=row.fencing_epoch,
+            )
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
         # FTF-0808-F1: a provision may have created the Job between the list above and the
@@ -2469,7 +2479,9 @@ class BYOCKubernetesProvider:
                 return _blocked(
                     "terminate", "lease_store_unavailable", f"{gone} record is another job's"
                 )
-            self._job_leases.release(record_id)
+            self._job_leases.release(
+                record_id, holder_ref=row.holder_ref, fencing_epoch=row.fencing_epoch
+            )
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             detail = f"{gone} could not be released: {type(exc).__name__}"
             return _blocked("terminate", "lease_store_unavailable", detail)

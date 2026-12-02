@@ -150,10 +150,19 @@ class SqlLeaseStore:
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 
-    def release(self, lease_id: uuid.UUID) -> tuple[LeaseRow, bool]:
+    def release(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[LeaseRow, bool]:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
-                released = release_device_lease(session, self._context, self._actor, lease_id)
+                released = release_device_lease(
+                    session,
+                    self._context,
+                    self._actor,
+                    lease_id,
+                    holder_ref=holder_ref,
+                    fencing_epoch=fencing_epoch,
+                )
                 return _row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
@@ -259,10 +268,19 @@ class SqlJobLeaseStore:
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 
-    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]:
+    def release(
+        self, lease_record_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[JobLeaseRow, bool]:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
-                released = release_job_lease(session, self._context, self._actor, lease_record_id)
+                released = release_job_lease(
+                    session,
+                    self._context,
+                    self._actor,
+                    lease_record_id,
+                    holder_ref=holder_ref,
+                    fencing_epoch=fencing_epoch,
+                )
                 return _job_row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None

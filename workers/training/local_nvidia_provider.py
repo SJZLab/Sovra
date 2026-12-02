@@ -383,7 +383,9 @@ class LeaseStore(Protocol):
 
     def get(self, lease_id: uuid.UUID) -> LeaseRow: ...
 
-    def release(self, lease_id: uuid.UUID) -> tuple[LeaseRow, bool]: ...
+    def release(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[LeaseRow, bool]: ...
 
 
 @dataclass(frozen=True)

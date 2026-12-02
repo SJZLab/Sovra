@@ -17,8 +17,11 @@ organization's lease are the same `lease_not_found`.
   granted to the same holder.
 - `get_device_lease`: the lease, or `lease_not_found`.
 - `release_device_lease`: the one-way `active` -> `released` transition, by ONE conditional UPDATE
-  that matches only an active lease of this organization (the trigger in migration 0044 refuses
-  every other change). Whatever it does not match (already released, released concurrently) is a
+  that matches only an active lease of this organization AT the caller's holder and fencing epoch
+  (FTF-0802-F1; the trigger in migration 0044 refuses every other change). A lease of another
+  holder is `lease_holder_mismatch` and one at another epoch `stale_epoch`, whatever its state, so
+  a stale or foreign caller can never release (or learn it could have released) someone else's
+  lease. Otherwise whatever it does not match (already released, released concurrently) is a
   replay (`already_released`), never a second release time; an id that is not this organization's
   is `lease_not_found`.
 
@@ -96,6 +99,8 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "device_busy": "every eligible device already carries an active lease",
     "holder_conflict": "the holder already holds an active lease for a different request",
     "lease_not_found": "no lease with that id exists for this organization",
+    "lease_holder_mismatch": "the lease is held by another holder than the one releasing it",
+    "stale_epoch": "the lease is at another fencing epoch than the one releasing it",
 }
 
 
@@ -333,9 +338,17 @@ def _get_lease(
 
 
 def release_device_lease(
-    session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
+    session: Session,
+    context: TenantContext,
+    actor: DeviceLeaseActor,
+    lease_id: uuid.UUID,
+    *,
+    holder_ref: str,
+    fencing_epoch: int,
 ) -> ReleasedLease:
-    return _release_lease(session, context, actor, lease_id, PROVIDER)
+    return _release_lease(
+        session, context, actor, lease_id, PROVIDER, holder_ref=holder_ref, fencing_epoch=fencing_epoch
+    )
 
 
 def _release_lease(
@@ -344,15 +357,30 @@ def _release_lease(
     actor: DeviceLeaseActor,
     lease_id: uuid.UUID,
     provider: str,
+    *,
+    holder_ref: str,
+    fencing_epoch: int,
 ) -> ReleasedLease:
-    if not isinstance(lease_id, uuid.UUID):
+    if (
+        not isinstance(lease_id, uuid.UUID)
+        or type(holder_ref) is not str
+        or not holder_ref
+        or not _is_int(fencing_epoch)
+        or fencing_epoch < 1
+    ):
         raise DeviceLeaseError("invalid_request")
-    # One conditional UPDATE decides who released it: only an active lease of this organization
-    # matches, so a second (or concurrent) release matches nothing and is a replay.
+    # One conditional UPDATE decides who released it: only an active lease of this organization at
+    # the caller's holder and epoch matches, so a second (or concurrent) release matches nothing
+    # and is a replay, and a foreign or stale caller matches nothing either (refused below).
     statement = (
         update(ComputeDeviceLease)
         .filter_by(
-            organization_id=context.organization_id, provider=provider, id=lease_id, state=ACTIVE
+            organization_id=context.organization_id,
+            provider=provider,
+            id=lease_id,
+            state=ACTIVE,
+            holder_ref=holder_ref,
+            fencing_epoch=fencing_epoch,
         )
         .values(state=RELEASED, released_at=func.now())
         .execution_options(synchronize_session=False)
@@ -360,6 +388,10 @@ def _release_lease(
     result = execute_tenant_scoped(session, context.organization_id, statement)
     lease = _get_lease(session, context, lease_id, provider)
     session.refresh(lease)
+    if lease.holder_ref != holder_ref:
+        raise DeviceLeaseError("lease_holder_mismatch")
+    if lease.fencing_epoch != fencing_epoch:
+        raise DeviceLeaseError("stale_epoch")
     if result.rowcount != 1:
         return ReleasedLease(lease=lease, already_released=True)
     write_audit_event(
@@ -481,9 +513,23 @@ def get_job_lease(
 
 
 def release_job_lease(
-    session: Session, context: TenantContext, actor: DeviceLeaseActor, lease_id: uuid.UUID
+    session: Session,
+    context: TenantContext,
+    actor: DeviceLeaseActor,
+    lease_id: uuid.UUID,
+    *,
+    holder_ref: str,
+    fencing_epoch: int,
 ) -> ReleasedLease:
-    return _release_lease(session, context, actor, lease_id, BYOC_PROVIDER)
+    return _release_lease(
+        session,
+        context,
+        actor,
+        lease_id,
+        BYOC_PROVIDER,
+        holder_ref=holder_ref,
+        fencing_epoch=fencing_epoch,
+    )
 
 
 def find_job_lease(

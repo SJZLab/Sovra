@@ -16,11 +16,22 @@ sequence number that only grows and a `valid_until` of the server's expiry. The 
   expired, claimed for reaping, or the signature or key is unusable) raises `LeaseLost`: the worker
   must stop its job now, because someone else may already own the resource;
 - anything else (the store unreachable, a stale sequence, a message that arrived too late) is a
-  missed beat. Misses are tolerated only until the last confirmed beat is one expiry old; then the
+  missed beat. Misses are tolerated only until the worker's own deadline: the send time of the
+  last confirmed beat (or of the grant, `granted_at`) plus the expiry MINUS one interval. Then the
   worker can no longer know it still holds the lease and `LeaseLost("heartbeat_unconfirmed")` is
-  raised. A worker therefore stops by the point at which the server may reap it, as long as each
-  store call returns; a call that hangs (no database timeout) delays that check, and then the reap's
-  verified termination (FTF-0808) is what stops the job.
+  raised.
+
+The margin (FTF-0802-F1). The server's expiry counts from when the database RECEIVED the beat,
+which is never earlier than when the worker sent it, so the worker's deadline is always at least
+one interval before the server's expiry; and the reaper does not claim a lease until a further
+grace of one interval past that expiry (0058). The supervisor (`beating`) checks the deadline on
+its own clock and runs each beat in a separate thread joined only up to the deadline, so a beat
+that hangs (a stalled database) cannot hold the trainer past it: at the deadline the trainer's
+whole process group is killed, whatever the beat call is doing. A worker that is itself killed
+cannot do any of this; its trainer then dies with it (the parent-death guard,
+`adapters/axolotl_adapter/trainer_guard.py`), and the reap's local termination finds whatever is
+left through the identity recorded for the lease (`process_identity`) and kills and verifies it
+before the lease is released (FTF-0808).
 
 Reaping. `reap_expired` takes the leases the store reports as stopped (expired and unclaimed, or
 claimed earlier and still active), claims each unclaimed one (a lease that beats in the meantime
@@ -51,6 +62,7 @@ from packages.component_contracts.lease_heartbeat import (
 )
 
 __all__ = [
+    "RUN_TRAINER_RECORD",
     "BYOC_BEAT_STATES",
     "LAST_STATES",
     "FENCED_CODES",
@@ -168,6 +180,7 @@ class Heartbeater:
         expiry_seconds: int,
         monotonic: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] = _utcnow,
+        granted_at: float | None = None,
     ) -> None:
         if type(binding) is not LeaseBinding:
             raise TypeError("binding must be a LeaseBinding")
@@ -188,16 +201,25 @@ class Heartbeater:
         self._wall = wall
         self._seq = 0
         self._sent: float | None = None
-        # Holding the lease was confirmed when it was granted; the first miss counts from here.
-        self._confirmed = monotonic()
+        # Holding the lease was confirmed when it was granted (`granted_at`, on this clock; the
+        # caller passes the acquire time); the first miss counts from there, never from later.
+        now = monotonic()
+        self._confirmed = now if granted_at is None else min(granted_at, now)
 
     def due(self) -> bool:
         """True when the interval has passed since the last beat (or none was sent yet)."""
         return self._sent is None or self._monotonic() - self._sent >= self._interval
 
+    def deadline(self) -> float:
+        """The monotonic time after which this worker no longer counts on its lease: the last
+        confirmed send (or the grant) plus the expiry, minus one interval of margin."""
+        return self._confirmed + self._expiry - self._interval
+
     def beat(self, state: str) -> BeatOutcome:
         """One signed beat. Raises `LeaseLost` when the worker must stop."""
         now = self._monotonic()
+        if now >= self.deadline():
+            raise LeaseLost("heartbeat_unconfirmed")
         sent_at = self._wall()
         # Strictly increasing, also across processes beating the same lease in turn.
         seq = max(self._seq + 1, int(sent_at.timestamp() * 1_000_000))
@@ -233,24 +255,37 @@ class Heartbeater:
         return BeatOutcome(status="ACCEPTED", lease_id=b.lease_id, seq=seq)
 
     def _missed(self, now: float, seq: int, code: str) -> BeatOutcome:
-        if now - self._confirmed >= self._expiry:
+        if now >= self.deadline():
             raise LeaseLost("heartbeat_unconfirmed")
         return BeatOutcome(status="MISSED", lease_id=self._binding.lease_id, seq=seq, code=code)
 
 
 # The supervisor's wait loop (workers/training/adapters/axolotl_adapter/supervisor.py `_run_child`)
-# beats through this: (beat, period seconds). Unset, the supervisor waits exactly as before.
-RUN_HEARTBEAT: ContextVar[tuple[Callable[[], bool], float] | None] = ContextVar(
-    "axolotl_run_heartbeat", default=None
+# beats through this: (beat, period seconds, deadline). Unset, the supervisor waits as before.
+RUN_HEARTBEAT: ContextVar[tuple[Callable[[], bool], float, Callable[[], float]] | None] = (
+    ContextVar("axolotl_run_heartbeat", default=None)
+)
+# ... and records the trainer group's identity for the lease through this BEFORE the trainer may
+# start (a call that raises means no trainer). Unset: no lease, nothing to record.
+RUN_TRAINER_RECORD: ContextVar[Callable[[Any], None] | None] = ContextVar(
+    "axolotl_run_trainer_record", default=None
 )
 
 
 @contextmanager
-def beating(heartbeater: Heartbeater, state: str = "running") -> Iterator[None]:
+def beating(
+    heartbeater: Heartbeater,
+    state: str = "running",
+    *,
+    record_trainer: Callable[[Any], None] | None = None,
+) -> Iterator[None]:
     """Beat `heartbeater` on its interval while a supervised trainer runs inside this block. The
-    supervisor calls `beat()` each period; False (the lease is lost: fenced, expired, reaped or
-    unconfirmed for a whole expiry) makes it kill the trainer's whole process group and end the
-    run failed `lease_lost`. A missed beat is True (keep running) until the deadline."""
+    supervisor calls `beat()` each period, in its own thread joined at most up to `deadline()`;
+    False (the lease is lost: fenced, expired, reaped or unconfirmed), or a beat still running at
+    the deadline, makes it kill the trainer's whole process group and end the run failed
+    `lease_lost`. A missed beat is True (keep running) until the deadline. `record_trainer` (the
+    lease's trainer store) receives the trainer group's `TrainerIdentity` before the trainer may
+    start."""
 
     def beat() -> bool:
         try:
@@ -259,10 +294,12 @@ def beating(heartbeater: Heartbeater, state: str = "running") -> Iterator[None]:
             return False
         return True
 
-    token = RUN_HEARTBEAT.set((beat, float(heartbeater.interval_seconds)))
+    token = RUN_HEARTBEAT.set((beat, float(heartbeater.interval_seconds), heartbeater.deadline))
+    recorded = RUN_TRAINER_RECORD.set(record_trainer)
     try:
         yield
     finally:
+        RUN_TRAINER_RECORD.reset(recorded)
         RUN_HEARTBEAT.reset(token)
 
 
