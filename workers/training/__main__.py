@@ -113,7 +113,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
@@ -129,6 +129,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobRefused,
     KubernetesJobRequest,
     KubernetesJobStatus,
+    StorageDeclaration,
 )
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -421,6 +422,14 @@ def _byoc_policy(op: argparse.ArgumentParser) -> None:
     op.add_argument("--probe-image", required=True)
     op.add_argument("--allowed-egress", required=True, metavar="HOST:PORT")
     op.add_argument("--denied-egress", required=True, metavar="HOST:PORT")
+    # FTF-0804-P4: the job's private object storage, declared or absent (nothing implicit).
+    op.add_argument("--storage-endpoint", default=None, metavar="HOST:PORT")
+    op.add_argument(
+        "--storage-identity", default=None, choices=("workload_identity", "secret_reference")
+    )
+    op.add_argument("--storage-cloud", default=None, choices=("eks", "gke", "aks"))
+    op.add_argument("--storage-binding", default=None)
+    op.add_argument("--storage-secret", default=None, metavar="SECRET_NAME")
 
 
 def _endpoint(text: str) -> Endpoint:
@@ -463,6 +472,29 @@ def _provisioning_security(
     if args.evidence_out:
         Path(args.evidence_out).write_text(text + "\n", encoding="utf-8")
     return EXIT_SUPPORTED if isinstance(result, ProvisioningAdmitted) else EXIT_BLOCKED
+
+
+def _storage_declaration(args: argparse.Namespace) -> StorageDeclaration | None:
+    """The declared storage, or None when no storage flag is given; a partial declaration is a
+    usage error (ValueError), never a default."""
+    given = (
+        args.storage_endpoint,
+        args.storage_identity,
+        args.storage_cloud,
+        args.storage_binding,
+        args.storage_secret,
+    )
+    if all(value is None for value in given):
+        return None
+    if args.storage_endpoint is None or args.storage_identity is None:
+        raise ValueError("--storage-endpoint and --storage-identity are declared together")
+    return StorageDeclaration(
+        endpoint=_endpoint(args.storage_endpoint),
+        mode=args.storage_identity,
+        cloud=args.storage_cloud,
+        binding=args.storage_binding,
+        secret_name=args.storage_secret,
+    )
 
 
 def _job_labels(items: Sequence[str]) -> dict[str, str]:
@@ -608,6 +640,7 @@ def _byoc_kubernetes(
                 probe_image=args.probe_image,
                 allowed_egress=_endpoint(args.allowed_egress),
                 denied_egress=_endpoint(args.denied_egress),
+                storage=_storage_declaration(args),
             )
         provider = BYOCKubernetesProvider(
             kubectl=KUBECTL_FACTORY(args.context),
@@ -833,6 +866,12 @@ def _device_lease(
     lease_store: LeaseStore | None = None,
 ) -> int:
     probes_machine = args.lease_run is _lease_provision
+    verified = args.lease_run in (_lease_terminate_verified, _lease_reconcile)
+    if verified and lease_store is None and not environ.get("SOVRA_DATABASE_URL"):
+        # No database: neither the lease nor the reconciliation record can be read, so nothing
+        # is terminated -- the same typed refusal as byoc-kubernetes (never a usage error).
+        print(json.dumps(_refused_result(STORE_NOT_CONFIGURED).to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
     try:
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
@@ -975,14 +1014,12 @@ def _verified_run(
     is None and `reconcile_as` is (provider, project the command is bound to, holder)."""
 
     async def run() -> vt.TerminationResult:
-        from workers.training.reconciliation_binding import ScopeMismatchError
-
         if store is None:
             return _refused_result(STORE_NOT_CONFIGURED)
         key = reconcile_key if request is None else request.key()
         try:
             prior = await store.read(str(key))
-        except ScopeMismatchError:
+        except vt.ScopeMismatchError:
             return _refused_result(SCOPE_MISMATCH)
         except Exception:  # noqa: BLE001 -- an unreadable record terminates nothing
             return _refused_result(STORE_UNAVAILABLE)
@@ -1022,15 +1059,34 @@ def _verified_run(
 
 
 def _local_scope() -> str:
-    from workers.training.reconciliation_binding import scope_digest
-
-    return scope_digest("local_nvidia")
+    return vt.scope_digest("local_nvidia")
 
 
-def _byoc_scope_digest(args: argparse.Namespace) -> str:
-    from workers.training.reconciliation_binding import scope_digest
+SCOPE_UNVERIFIED = "reconciliation_scope_unverified"
+CLUSTER_IDENTITY_UNAVAILABLE = "cluster_identity_unavailable"
+LEASE_STORE_UNAVAILABLE = "lease_store_unavailable"
+# FTF-0808-P2-F1: how the stored lease scope gates a BYOC terminate-verified run. `match`,
+# `absent` (no lease to charge) and `released_unscoped` (a pre-0054 lease already released: the
+# store is authoritative that nothing is charged) go on; everything else is refused here, before
+# any reconciliation record is written and before any delete is sent.
+_LEASE_SCOPE_REFUSALS: Final = {
+    "mismatch": "reconciliation_scope_mismatch",
+    "unverified": SCOPE_UNVERIFIED,
+    "unknown": LEASE_STORE_UNAVAILABLE,
+}
 
-    return scope_digest("byoc_kubernetes", args.context, args.namespace)
+
+def _byoc_live_scope(provider: BYOCKubernetesProvider) -> str | vt.TerminationResult:
+    """The scope of the cluster `kubectl` is actually talking to (kube-system UID + namespace),
+    never the CLI's context name: a reused context name points at another cluster's UID. With no
+    database there is no lease store either: the documented no-database refusal, before any
+    cluster call."""
+    if not provider.lease_store_configured:
+        return _refused_result(STORE_NOT_CONFIGURED)
+    live = provider.cluster_scope_now()
+    if not isinstance(live, str):
+        return _refused_result(CLUSTER_IDENTITY_UNAVAILABLE)
+    return live
 
 
 def _lease_terminate_verified(
@@ -1088,7 +1144,13 @@ def _byoc_terminate_verified(
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(args.lease_id, live))
+    if refusal is not None:
+        return _refused_result(refusal)
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(vt.adapt_byoc_provider(provider), store, request)
 
 
@@ -1098,7 +1160,12 @@ def _byoc_reconcile(
     limits = _limits(args)
     org = _canonical_uuid(args.organization_id)
     _canonical_uuid(args.project_id)
-    store = RECONCILIATION_STORE(environ, org, _byoc_scope_digest(args))
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return live
+    # The record was written with the scope its terminate run verified against the lease; a run
+    # against any other cluster or namespace reads it as a scope mismatch and is refused.
+    store = RECONCILIATION_STORE(environ, org, live)
     return _verified_run(
         vt.adapt_byoc_provider(provider),
         store,

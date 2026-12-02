@@ -726,6 +726,10 @@ def part_h_real_providers() -> None:
         async def get_status(self, lease_id: str) -> Any:
             return self._s
 
+        async def job_lease_state(self, lease_id: str) -> str:
+            # FTF-0808-P2-F1: the shared lease store, after a verified delete, shows it released.
+            return "released"
+
     cancelled = bp.KubernetesJobCancelled(
         provider="byoc_kubernetes",
         status="TERMINATED",
@@ -1017,6 +1021,9 @@ def part_i_exactness() -> None:
 
         async def get_status(self, lease_id: str) -> Any:
             return self.s
+
+        async def job_lease_state(self, lease_id: str) -> str:
+            return "released"  # FTF-0808-P2-F1: the shared lease store shows the lease released
 
     local = lambda t=None, s=None: vt.adapt_local_nvidia_provider(Scripted(t, s))  # noqa: E731
     byoc = lambda t=None, s=None: vt.adapt_byoc_provider(Scripted(t, s))  # noqa: E731

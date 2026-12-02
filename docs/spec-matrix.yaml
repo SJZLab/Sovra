@@ -8723,7 +8723,7 @@ FTF-0514:
     (`test_us_ssn_detected`), reverted byte-identical (`diff` against a
     pre-edit backup confirmed, `git status --short` showed no diff), suite
     re-ran clean. Real CI watched to genuine completion on PR #286's
-    actual final head (`657e8d7162a31579520c70a4c70055ea01f578e5`, run
+    actual final head (`657e8d7162a31579520c70a4c70054ea01f578e5`, run
     `36138246061`, after a mid-review push added a disclosed
     tracking-only commit) -- 31/31 check runs `success`, including `gate`
     (its own `FTF-0514 negative-test proof` step confirmed passing
@@ -9962,7 +9962,12 @@ FTF-0804:
     the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
     qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
     eligibility and exact tolerations, GPU isolation on the admitted pod). P3 (estimate, cost, lease and
-    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run.
+    reconciliation hooks) remains. PROVISIONAL; not counted before a GPU run. P4: service identity and
+    private object storage (declared workload_identity or secret_reference, the closed cloud injection
+    table, one audience-bound projected token, credentials only by secretKeyRef, the endpoint on the
+    allowed egress and private in every answer, bucket and prefix from organisation and project;
+    FTF-0805 requalified); proven on kind with an in-cluster S3 store; cloud IAM enforcement stays
+    BLOCKED_EXTERNAL with exact commands.
   proof_state: L1-PROVEN
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
@@ -10040,6 +10045,11 @@ FTF-0808:
     reconciliation_alert event; proven on live Postgres (test_ftf_0808_p2_reconciliation.py) and on
     kind (byoc-kubernetes-integration). The local path ran on a simulated GPU inventory (owner rule
     2026-12-02, docs/certifications/gpu-owed.md). The Temporal activity registration is FTF-0801.
+    F1 (certifier return): migration 0054_byoc_lease_scope stores each BYOC lease's scope (sha256 of
+    provider, live kube-system UID, namespace; immutable); a BYOC terminate-verified/reconcile reads
+    the live scope and refuses another scope before any record write or delete; "job not found" is
+    believed only when the shared lease is released (the provider releases it itself only in the
+    matching scope with nothing of the Job left); no database is the typed refusal on both paths.
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py

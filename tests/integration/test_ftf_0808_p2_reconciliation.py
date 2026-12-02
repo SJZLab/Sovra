@@ -590,7 +590,166 @@ def main() -> None:
         f"...and the database is still where it was ({before.strip()}), on {REVISION}'s chain",
         current == before and bool(before.strip()),
     )
+    lease_scope_0054(env, owner, factory, migration_url, org_a, org_b)
     _finish()
+
+
+def lease_scope_0054(
+    env: Any, owner: Any, factory: Any, migration_url: str, org_a: uuid.UUID, org_b: uuid.UUID
+) -> None:
+    """FTF-0808-P2-F1, migration 0054: the BYOC lease's scope digest on real PostgreSQL."""
+    from sqlalchemy import text
+    from workers.training.device_lease_binding import SqlJobLeaseStore
+
+    leases = "compute_device_leases"
+    chain = p2._alembic(["history", "-r", "0052_compute_reconciliations:heads"], migration_url)
+    check(
+        f"0054_byoc_lease_scope is on the head's chain above 0052\n{chain.stdout}",
+        "-> 0054_byoc_lease_scope" in chain.stdout,
+    )
+    column = env.rows(
+        "SELECT is_nullable, character_maximum_length AS n FROM information_schema.columns "
+        "WHERE table_name = :t AND column_name = 'scope_digest'",
+        t=leases,
+    )
+    check(
+        f"compute_device_leases.scope_digest: nullable, 64 characters ({column})",
+        column == [{"is_nullable": "YES", "n": 64}],
+    )
+    flags = env.rows("SELECT relforcerowsecurity FROM pg_class WHERE relname = :t", t=leases)[0]
+    check("compute_device_leases keeps FORCE row-level security", flags["relforcerowsecurity"])
+    right = scope_digest("byoc_kubernetes", "kube-system-uid-a", "sovra-jobs")
+    other = scope_digest("byoc_kubernetes", "kube-system-uid-b", "sovra-jobs")
+    jobs = SqlJobLeaseStore(factory, org_a, request_id="req-0054")
+    res = str(uuid.uuid4())
+    row, replayed = jobs.acquire("holder-0054", res, right)
+    stored = env.rows(
+        f"SELECT scope_digest FROM {leases} WHERE id = CAST(:i AS uuid)", i=row.lease_record_id
+    )
+    check(
+        "as sovra_app: the digest is written in the lease INSERT and read back on the row",
+        (row.scope_digest, replayed, stored) == (right, False, [{"scope_digest": right}]),
+    )
+    again = jobs.acquire("holder-0054", res, right)
+    moved = raised(lambda: jobs.acquire("holder-0054", res, other))
+    check(
+        "the same scope replays; another scope for the same holder is holder_conflict",
+        again == (row, True)
+        and isinstance(moved, lp.LeaseStoreRefused)
+        and moved.code == "holder_conflict",
+    )
+    check(
+        "row-level security: another organization cannot see the lease",
+        SqlJobLeaseStore(factory, org_b, request_id="req-0054").find(res) is None,
+    )
+    denied = env.app_fails(
+        org_a,
+        f"UPDATE {leases} SET scope_digest = :d WHERE id = CAST(:i AS uuid)",
+        d=other,
+        i=row.lease_record_id,
+    )
+    check(
+        f"as sovra_app: UPDATE of scope_digest is refused (no column grant) ({denied})",
+        denied is not None and "permission denied" in denied,
+    )
+
+    def owner_update(org: uuid.UUID, sql: str, **params: Any) -> str | None:
+        try:
+            with owner.begin() as conn:
+                conn.execute(
+                    text("SELECT set_config('app.current_organization_id', :o, true)"),
+                    {"o": str(org)},
+                )
+                conn.execute(text(sql), params)
+        except Exception as exc:  # noqa: BLE001
+            return str(exc)
+        return None
+
+    for label, sql, params in (
+        (
+            "rewritten",
+            f"UPDATE {leases} SET scope_digest = :d WHERE id = CAST(:i AS uuid)",
+            {"d": other},
+        ),
+        (
+            "cleared to NULL",
+            f"UPDATE {leases} SET scope_digest = NULL WHERE id = CAST(:i AS uuid)",
+            {},
+        ),
+        (
+            "rewritten on release",
+            f"UPDATE {leases} SET state = 'released', released_at = now(), scope_digest = :d "
+            "WHERE id = CAST(:i AS uuid)",
+            {"d": other},
+        ),
+    ):
+        refused = owner_update(org_a, sql, i=row.lease_record_id, **params)
+        check(
+            f"even the owner: a digest {label} is refused by the one-way trigger ({refused})",
+            refused is not None and "compute_device_lease_immutable" in refused,
+        )
+    for label, digest, provider in (
+        ("an upper-case digest", right.upper(), "byoc_kubernetes"),
+        ("a 63-character digest", right[:63], "byoc_kubernetes"),
+    ):
+        refused = env.app_fails(
+            org_a,
+            f"INSERT INTO {leases} (id, organization_id, provider, holder_ref, resource_id, "
+            "scope_digest, state, created_by) VALUES (gen_random_uuid(), :o, :p, :h, :r, :d, "
+            "'active', 'test')",
+            o=str(org_a),
+            p=provider,
+            h=f"h-{uuid.uuid4().hex[:8]}",
+            r=str(uuid.uuid4()),
+            d=digest,
+        )
+        check(
+            f"CHECK: {label} is refused ({refused})",
+            refused is not None and "ck_compute_device_leases_scope_digest" in refused,
+        )
+    refused = env.app_fails(
+        org_a,
+        f"INSERT INTO {leases} (id, organization_id, provider, device_uuid, device_index, "
+        "device_name, device_memory_total_bytes, holder_ref, min_vram_bytes, scope_digest, state, "
+        "created_by) VALUES (gen_random_uuid(), :o, 'local_nvidia', 'GPU-0054', 0, 'sim', 1, :h, "
+        "1, :d, 'active', 'test')",
+        o=str(org_a),
+        h=f"h-{uuid.uuid4().hex[:8]}",
+        d=right,
+    )
+    check(
+        f"CHECK: a local_nvidia lease can never carry a scope digest ({refused})",
+        refused is not None and "ck_compute_device_leases_scope_digest" in refused,
+    )
+    released = jobs.release(uuid.UUID(row.lease_record_id))
+    check(
+        "the lease releases as before and keeps its digest",
+        released[0].state == "released" and released[0].scope_digest == right,
+    )
+    newer, _ = jobs.acquire("holder-0054-b", res, right)
+    newest = jobs.find(res)
+    check(
+        "a second lease of the same Job: find answers the newest (by the epoch sequence)",
+        newest is not None
+        and (newest.lease_record_id, newest.state) == (newer.lease_record_id, "active")
+        and newer.fencing_epoch > row.fencing_epoch,
+    )
+    down = p2._alembic(["downgrade", "0053_preflight_calibrations"], migration_url)
+    check(
+        f"a downgrade below 0054 is refused while a lease carries a digest\n{down.stderr[-300:]}",
+        down.returncode != 0 and "compute_device_leases_scope_digest_present" in down.stderr,
+    )
+    flags = env.rows("SELECT relforcerowsecurity FROM pg_class WHERE relname = :t", t=leases)[0]
+    check(
+        "...and FORCE row-level security is still on after the refused downgrade",
+        flags["relforcerowsecurity"] is True,
+    )
+    column = env.rows(
+        "SELECT 1 FROM information_schema.columns WHERE table_name = :t "
+        "AND column_name = 'scope_digest'",
+        t=leases,
+    )
+    check("...and the column and the lease's digest are still there", len(column) == 1)
 
 
 if __name__ == "__main__":
