@@ -72,6 +72,8 @@ class ServingK8s(t804.FakeK8s):
         self.dry_mutate: dict[str, Any] = {}
         self.create_mutate_kind: dict[str, Any] = {}
         self.dry_runs: list[str] = []
+        # kinds whose objects a (finalizer-held) delete leaves in place while answering success
+        self.survive_delete: set[str] = set()
 
     def __call__(self, args, *, stdin=None, timeout=60.0):
         args = list(args)
@@ -122,6 +124,7 @@ class ServingK8s(t804.FakeK8s):
                 key
                 for key, o in self.objects.items()
                 if t804._selector_match(selector, o["metadata"].get("labels", {}))
+                and key[0] not in self.survive_delete
             ]
             for key in gone:
                 del self.objects[key]
@@ -697,6 +700,12 @@ def refusals(factory: Any) -> None:
         )
 
     for kind, mutate, label in (
+        (
+            "NetworkPolicy",
+            lambda p: p["metadata"]["name"].endswith("-ingress")
+            and p["spec"].__setitem__("podSelector", {}),
+            "an ingress allowance selecting every pod",
+        ),
         ("Service", lambda s: s["spec"].__setitem__("type", "NodePort"), "a NodePort Service"),
         (
             "Service",
@@ -923,6 +932,43 @@ def cli_suite(factory: Any) -> None:
         training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved
 
 
+def withdrawal(factory: Any) -> None:
+    """A delete that answers success but leaves a Service / policy in place is never verified."""
+    for kind in ("service", "networkpolicy"):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"withdraw-{kind}").deployment
+        w.k.survive_delete = {kind}
+        stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"stop with a {kind} left after its delete: BLOCKED termination_unverified, record failed ({stopped})",
+            stopped.status == "BLOCKED"
+            and stopped.code == "termination_unverified"
+            and final.state == "failed",
+        )
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"withdraw-missing-{kind}").deployment
+        w.k.job()["spec"]["backoffLimit"] = 6
+        w.k.survive_delete = {kind}
+        w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"an unverified Job whose {kind} survives the withdrawal: the event says so",
+            any(e.get("event") == "exposure_withdrawal_unverified" for e in w.events),
+        )
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="withdraw-clean").deployment
+    w.k.job()["spec"]["backoffLimit"] = 6
+    w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        "an unverified Job whose objects all go: no withdrawal event",
+        not any(e.get("event") == "exposure_withdrawal_unverified" for e in w.events)
+        and not w.k.objects,
+    )
+
+
 def plan_binding(factory: Any) -> None:
     """The plan travels in `--plan-part` chunks; the digest of the admitted pod template's
     compared fields (command, image, args, env, mounts, probe, ...) is signed into the Job's
@@ -936,7 +982,13 @@ def plan_binding(factory: Any) -> None:
         signing_key=t804.IDENTITY_KEY,
         now=datetime.fromisoformat(job["metadata"]["creationTimestamp"]),
     )
-    projection = {f: job["spec"]["template"]["spec"].get(f) for f in bk._TEMPLATE_FIELDS}
+    template = job["spec"]["template"]["spec"]
+    projection = {
+        **{f: template.get(f) for f in bk._TEMPLATE_FIELDS},
+        "tolerations": template.get("tolerations"),
+        "backoffLimit": 0,
+        "activeDeadlineSeconds": 3600,
+    }
     digest = hashlib.sha256(
         json.dumps(projection, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -949,32 +1001,47 @@ def plan_binding(factory: Any) -> None:
     observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
     check(f"untouched template: the Job verifies ({observed})", observed.observed_state == "ready")
 
-    def swap_part(container: dict) -> None:
-        cmd = container["command"]
+    def container(job: dict) -> dict:
+        return job["spec"]["template"]["spec"]["containers"][0]
+
+    def swap_part(job: dict) -> None:
+        cmd = container(job)["command"]
         plan = json.loads("".join(cmd[6::2]))
         plan["serving_config_sha256"] = "0" * 64
         cmd[5:] = sp.plan_arguments(sp.parse_plan(json.dumps(plan)))
 
     tampers = (
         ("a different plan in the chunks", swap_part),
-        ("one chunk dropped", lambda c: c["command"].__delitem__(slice(-2, None))),
-        ("a different entry", lambda c: c["command"].__setitem__(4, "train")),
+        ("one chunk dropped", lambda j: container(j)["command"].__delitem__(slice(-2, None))),
+        ("a different entry", lambda j: container(j)["command"].__setitem__(4, "train")),
         (
             "a different image",
-            lambda c: c.__setitem__("image", "registry.example/x@sha256:" + "1" * 64),
+            lambda j: container(j).__setitem__("image", "registry.example/x@sha256:" + "1" * 64),
         ),
-        ("added args", lambda c: c.__setitem__("args", ["--mode", "serve"])),
+        ("added args", lambda j: container(j).__setitem__("args", ["--mode", "serve"])),
         (
             "an exec readiness probe",
-            lambda c: c.__setitem__("readinessProbe", {"exec": {"command": ["true"]}}),
+            lambda j: container(j).__setitem__("readinessProbe", {"exec": {"command": ["true"]}}),
         ),
-        ("an extra env var", lambda c: c["env"].append({"name": "X", "value": "1"})),
+        ("an extra env var", lambda j: container(j)["env"].append({"name": "X", "value": "1"})),
+        ("no maximum serving duration", lambda j: j["spec"].pop("activeDeadlineSeconds")),
+        (
+            "a longer maximum serving duration",
+            lambda j: j["spec"].__setitem__("activeDeadlineSeconds", 86400),
+        ),
+        ("retries allowed", lambda j: j["spec"].__setitem__("backoffLimit", 6)),
+        (
+            "a tolerate-everything toleration",
+            lambda j: j["spec"]["template"]["spec"].__setitem__(
+                "tolerations", [{"operator": "Exists"}]
+            ),
+        ),
     )
     for index, (label, tamper) in enumerate(tampers):
         w = World(factory)
         w.ready_on_first_poll()
         row = w.start(key=f"plan-tamper-{index}").deployment
-        tamper(w.k.job()["spec"]["template"]["spec"]["containers"][0])
+        tamper(w.k.job())
         exposed = len(w.k.objects)
         observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
         final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
@@ -996,6 +1063,7 @@ def main() -> None:
         happy(factory)
         lifetimes(factory)
         plan_binding(factory)
+        withdrawal(factory)
         refusals(factory)
         cli_suite(factory)
     failures = FAILURES + p2.FAILURES

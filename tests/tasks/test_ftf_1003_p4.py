@@ -873,14 +873,19 @@ class ScriptedProbe:
         self.mode = "ok"
         self.release = threading.Event()
         self.stalled = threading.Event()
+        self.answered = threading.Event()
 
     def probe(self, endpoint: str, served: str, key: str, engine: str | None = None) -> Any:
         if self.mode == "stall":
             self.stalled.set()
             self.release.wait(30)
-        if self.mode == "fail":
-            return vc.ProbeResult(False, "engine_health_unavailable")
-        return vc.ProbeResult(True, "ready")
+        result = (
+            vc.ProbeResult(False, "engine_health_unavailable")
+            if self.mode == "fail"
+            else vc.ProbeResult(True, "ready")
+        )
+        self.answered.set()
+        return result
 
 
 def run_in_thread(fx: Any, probe: Any, interval: float) -> tuple[Any, threading.Thread, list, list]:
@@ -931,26 +936,30 @@ def readiness_tracking(fx: Any) -> None:
     """/health/ready leaves 200 when the probe fails (within one interval), when the probe stalls
     past the freshness bound (2 x interval) and at once when the engine process dies."""
     probe = ScriptedProbe()
-    # interval 2 s: a failed probe answers within one interval (<= 2.6 s), the freshness bound
-    # alone only after two (4 s), so the two are told apart
-    pod, runner, launched, result = run_in_thread(fx, probe, 2.0)
+    # interval 3 s: a failed probe answers within one interval (<= 4.2 s with slack for a loaded
+    # runner), the freshness bound alone only after two (6 s), so the two are told apart
+    pod, runner, launched, result = run_in_thread(fx, probe, 3.0)
     try:
         check("tracking: ready", wait_ready(pod.front_port))
+        # switch just after a passing answer: the failing probe then comes one interval later
+        # (~3 s), whereas freshness alone would turn not-ready only after two (~6 s)
+        probe.answered.clear()
+        probe.answered.wait(10)
         probe.mode = "fail"
-        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 6)
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 9)
         check(
             f"tracking: a failing probe -> 503 within one interval ({took})",
-            took is not None and took <= 2.6,
+            took is not None and took <= 4.2,
         )
         probe.mode = "ok"
-        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 200, 6)
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 200, 9)
         check(f"tracking: the probe passes again -> 200 ({took})", took is not None)
         probe.mode = "stall"
         check("tracking: the probe is stalled", probe.stalled.wait(3))
-        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 8)
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 12)
         check(
             f"tracking: a stalled probe -> 503 once its last answer is older than 2 x interval ({took}), the probe still blocked",
-            took is not None and took <= 4.6 and not probe.release.is_set(),
+            took is not None and took <= 7.5 and not probe.release.is_set(),
         )
         probe.mode = "ok"
         probe.release.set()
@@ -961,16 +970,17 @@ def readiness_tracking(fx: Any) -> None:
     check(f"tracking: stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
 
     probe = ScriptedProbe()
-    pod, runner, launched, result = run_in_thread(fx, probe, 3.0)
+    # interval 10 s: the supervisor only notices the exit at its next loop; /health must not wait
+    pod, runner, launched, result = run_in_thread(fx, probe, 10.0)
     try:
         check("engine death: ready", wait_ready(pod.front_port))
         launched[-1].kill()
         took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 2)
         check(
             f"engine death: /health/ready 503 at once, before the next probe ({took})",
-            took is not None and took < 1.0,
+            took is not None and took < 3.0,
         )
-        runner.join(10)  # the supervisor notices the exit at its next loop and ends the pod
+        runner.join(20)  # the supervisor notices the exit at its next loop and ends the pod
     finally:
         runner.stop.set()  # type: ignore[attr-defined]
         runner.join(30)

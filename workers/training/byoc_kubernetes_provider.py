@@ -273,9 +273,18 @@ _TEMPLATE_FIELDS = (
 _CONDITION_STATUSES = ("True", "False", "Unknown")
 
 
-def _template_projection(spec: Mapping[str, object]) -> dict[str, object]:
-    """The compared Pod-spec fields (`_TEMPLATE_FIELDS`) of an admitted Pod or a live template."""
-    return {field_: spec.get(field_) for field_ in _TEMPLATE_FIELDS}
+def _template_projection(
+    job_spec: Mapping[str, object], pod_spec: Mapping[str, object], tolerations: object
+) -> dict[str, object]:
+    """What a Job's identity can bind: the compared Pod-spec fields (`_TEMPLATE_FIELDS`, of the
+    admitted Pod or the live template), the template's tolerations (as sent) and the Job's own
+    retry and deadline bounds."""
+    return {
+        **{field_: pod_spec.get(field_) for field_ in _TEMPLATE_FIELDS},
+        "tolerations": tolerations,
+        "backoffLimit": job_spec.get("backoffLimit"),
+        "activeDeadlineSeconds": job_spec.get("activeDeadlineSeconds"),
+    }
 
 
 # --------------------------------------------------------------------------------------------
@@ -1252,7 +1261,7 @@ class BYOCKubernetesProvider:
         lease_id: str,
         held: JobLeaseRow,
         request: KubernetesJobRequest,
-        admitted_spec: Mapping[str, object],
+        projection: Mapping[str, object],
     ) -> str:
         identity = mint_worker_job_identity(
             organization_id=uuid.UUID(self._org),
@@ -1262,7 +1271,7 @@ class BYOCKubernetesProvider:
             policy_version=IDENTITY_POLICY_VERSION,
             # The durable lease record is signed too: its annotation cannot be swapped.
             allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id})
-            | self._template_refs(_template_projection(admitted_spec)),
+            | self._template_refs(projection),
             issued_at=self._clock(),
             ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
             fencing_epoch=held.fencing_epoch,
@@ -1304,7 +1313,9 @@ class BYOCKubernetesProvider:
             IDENTITY_COMPONENT,
             IDENTITY_POLICY_VERSION,
             frozenset({f"{LEASE_REF_PREFIX}{record}"})
-            | self._template_refs(_template_projection(template)),
+            | self._template_refs(
+                _template_projection(_dict(job.get("spec")), template, template.get("tolerations"))
+            ),
         )
 
     def _template_refs(self, projection: Mapping[str, object]) -> frozenset[str]:
@@ -1891,7 +1902,14 @@ class BYOCKubernetesProvider:
         annotations[LEASE_RECORD_ANNOTATION] = held.lease_record_id
         annotations[EPOCH_ANNOTATION] = str(held.fencing_epoch)
         annotations[IDENTITY_ANNOTATION] = self._sign(
-            lease_id, held, request, _dict(admitted.job_manifest.get("spec"))
+            lease_id,
+            held,
+            request,
+            _template_projection(
+                _dict(job.get("spec")),
+                _dict(admitted.job_manifest.get("spec")),
+                _dict(pod.get("spec")).get("tolerations"),
+            ),
         )
         created = self._create_leased(
             job, request, fingerprint, name, lease_id, pod, admitted, held
