@@ -110,6 +110,9 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "gateway_fetch": "packages.litellm_client.gateway_transport",
     "gateway_stream_fetch": "packages.litellm_client.gateway_transport",
     "urlopen": "urllib.request",
+    "build_opener": "urllib.request",
+    "HTTPConnection": "http.client",
+    "HTTPSConnection": "http.client",
     "create_connection": "socket",
     "create_engine": "sqlalchemy",
 }
@@ -125,7 +128,9 @@ BOUNDARY_TRANSPORTS = frozenset(
 )
 GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
 GUARD_TRANSPORTS = frozenset({"guarded_fetch", "guarded_stream_fetch"})
-RAW_TRANSPORTS = frozenset({"urlopen", "create_connection"})
+RAW_TRANSPORTS = frozenset(
+    {"urlopen", "build_opener", "HTTPConnection", "HTTPSConnection", "create_connection"}
+)
 TRANSPORT_MODULES = frozenset(
     {"packages.security.outbound_guard", "packages.security.privacy_boundary"}
 )

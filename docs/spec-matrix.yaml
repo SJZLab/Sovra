@@ -13530,13 +13530,13 @@ FTF-1804:
     PROVISIONAL: docs/operations/data_flow_diagrams.md, with no production code (its `files` name
     only the page and its proof). The map is derived from the code and checked against it: the 12
     boundary surfaces and the committed manifest's endpoints, profile and digest; the 38 routers
-    mounted on the real app; the 10 process entry points and their commands; the 55 outbound call
+    mounted on the real app; the 11 process entry points and their commands; the 64 outbound call
     sites (import-resolved, with their computed route, boundary surface and live or library-only
     wiring); the cluster and Temporal clients. Every flow is drawn once in Mermaid with its trust
     boundary (security architecture TB table) and what crosses it. The strict-privacy statement is
-    computed, not asserted: today BLOCKED by 18 call sites outside the boundary (FTF-H027-P4c-B
+    computed, not asserted: today BLOCKED by 19 call sites outside the boundary (FTF-H027-P4c-B
     follow-ups, acquisition-stage GitHub and Hugging Face reads under open ruling (c), the
-    local-stack readiness check). Negative acceptance: an undocumented content path or an external
+    local-stack readiness check, the serving controller's engine probes). Negative acceptance: an undocumented content path or an external
     judge or provider route (settings, manifest or documented flow) turns it RED, shown on an
     all-bounded copy where it holds. `proving_symbol` stays blank (documentation, no new symbol).
   proof_state: L1-PROVEN

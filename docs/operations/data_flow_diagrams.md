@@ -1,7 +1,7 @@
 # Data-flow diagrams (FTF-1804)
 
-Version 1. Written against `main` at 5e8e57a4 (2026-12-02), merged with `relay/FTF-H027-P4c1-r1` at
-7d3560b6. That branch adds the `gateway` boundary surface.
+Version 1. Written against `main` at 0b8520a4 (2026-12-02), which includes FTF-H027-P4c-A and its
+`gateway` boundary surface.
 
 This page maps where Factory data goes. It covers seven categories: source, browser, control, data,
 history, model and telemetry. It describes what the code does, not what the Release 1
@@ -24,7 +24,8 @@ each list below from the repository and fails when the page differs from the cod
   - the FTF-H006 guard;
   - the private-boundary entry points;
   - the LiteLLM gateway transport;
-  - `urllib.request.urlopen`, `socket.create_connection` and `sqlalchemy.create_engine`.
+  - `urllib.request.urlopen` and `build_opener`, `http.client` connections, `socket.create_connection`
+    and `sqlalchemy.create_engine`.
 
   For each call site, the test computes the route it takes and the boundary surface the code names.
   It also computes whether an entry point imports its way to it (`live`) or none does
@@ -99,6 +100,7 @@ flowchart LR
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
   trainw[Training worker] -->|F17| pg
+  deployw[Serving controller] -->|F28| pg
 ```
 
 ### 3.2 Source and data
@@ -126,6 +128,7 @@ flowchart LR
   api -->|F15| objstore[(Private object storage)]
   trainw -->|F16| objstore
   trainw -->|F18| cluster[GPU node or Kubernetes namespace]
+  deployw[Serving controller] -->|F27| vllm[Private vLLM engine]
 ```
 
 ### 3.4 History and telemetry
@@ -168,8 +171,8 @@ the claim. The test shows this both ways:
   - a new unguarded call site;
   - a judge flow documented as leaving the deployment.
 
-Today the claim is **blocked**. The 18 blockers in section 6 are the call sites that do not go
-through the boundary. They fall into four groups:
+Today the claim is **blocked**. The 19 blockers in section 6 are the call sites that do not go
+through the boundary. They fall into three groups:
 
 - **FTF-H027-P4c-B follow-ups.** These are MLflow, Argilla, the component-binding health checks,
   the OpenBao secret lookup, the S3/MinIO source preview and the REST trace source.
@@ -177,7 +180,9 @@ through the boundary. They fall into four groups:
   allows them outside the boundary because they read by reference and stay behind the FTF-H006
   guard. They are still outbound, and they are not refused under `zero_egress`; that refusal is
   still open as ruling (c) of FTF-H027-P4c-1.
-- **The local-stack readiness check.** It opens raw TCP connections to the stack's own services.
+- **Two local probes.** These are the local-stack readiness check, which opens raw TCP connections
+  to the stack's own services, and the serving controller's probes of the vLLM engine it
+  supervises, which use `urllib.request` directly.
 
 Two of the blockers are `library-only` today: the MLflow client and the REST trace source. They
 are counted anyway, so neither can become live unnoticed.
@@ -198,11 +203,12 @@ These are the limits of this map. They are not claims about the product.
   - the FTF-H006 guard;
   - the private-boundary entry points;
   - the LiteLLM gateway transport;
-  - `urllib.request.urlopen`, `socket.create_connection` and `sqlalchemy.create_engine`.
+  - `urllib.request.urlopen` and `build_opener`, `http.client` connections, `socket.create_connection`
+    and `sqlalchemy.create_engine`.
 
   It recognises them under any import spelling, including aliased, lazy, dotted and re-exported
   names. Other network libraries are not recognised: httpx, requests, aiohttp, boto3,
-  `http.client` used directly, `socket.socket().connect` and async engines. No production module
+  `socket.socket().connect` and async engines. No production module
   uses them today. A new one would need adding to the test before it could be documented.
   Route groups mounted other than by `include_router(build_*_router(...))` in
   `apps/api/app/main.py` are caught by the real-app check, which walks `APIRoute`s. Starlette
@@ -256,7 +262,7 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
 
 ```yaml data-flow-map
 version: 1
-written_against: 5e8e57a4 + 7d3560b6
+written_against: 0b8520a4
 profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
@@ -300,6 +306,8 @@ flows:
   F22: {category: telemetry, from: api, to: logs, surface: telemetry, trust_boundary: TB7, crosses: telemetry_only, summary: "Content-free FTF-0903 events and redacted log lines"}
   F23: {category: control, from: ops, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Membership grant and revoke; upload expiry lookup"}
   F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
+  F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
+  F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
@@ -347,6 +355,7 @@ entry_points:
   - {module: app.services.environment_preflight, commands: [], flows: [F24]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
+  - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, preflight-calibration, provision, provisioning-security, reconcile, record-auto-inputs, submit, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
@@ -392,12 +401,21 @@ call_sites:
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
-  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
-  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPSConnection, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: GuardedStreamResponse, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [HTTPConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _PinnedHTTPSConnection, transports: [HTTPSConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _abort_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _build_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _prepare_pinned_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _refuse_if_deadline_expired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: BoundaryStream, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
+  - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, follow_up: "none assigned (probes of the supervised local vLLM engine; for a Control-plane ruling)"}
+  - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_engine], route: database, surface: null, flow: F17, wiring: live}
@@ -432,4 +450,5 @@ strict_privacy:
     - outside_boundary:packages.integrations.argilla.client::ArgillaTransport
     - outside_boundary:packages.integrations.mlflow.client::MlflowClient
     - outside_boundary:packages.litellm_client.secret_manager_integration::_send_once
+    - outside_boundary:workers.deploy.adapters.vllm_adapter.vllm_serving_controller::_no_proxy_opener
 ```
