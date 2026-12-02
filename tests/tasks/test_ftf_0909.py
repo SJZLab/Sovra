@@ -1063,6 +1063,38 @@ def test_fault_injection() -> None:
     check("FAULT", "module file untouched", MODULE.read_text(encoding="utf-8") == original)
 
 
+def test_unenforced_private_boundary_is_never_qualified() -> None:
+    """FTF-H027-P4b: with SOVRA_PRIVATE_BOUNDARY unset, even a report whose every other
+    probe passed lists `private_boundary_enforced` as not_run with the unset reason, and
+    the verdict is not `qualified`."""
+    import os
+
+    saved = os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+    tmp = Path(tempfile.mkdtemp(prefix="ftf0909-boundary-"))
+    try:
+        report = zeq.build_qualification_report(
+            fixture(zeq, tmp, "full"), zeq.current_target(ROOT), root=ROOT
+        )
+        probe = next(p for p in report["probes"] if p["probe_id"] == "private_boundary_enforced")
+        check(
+            "FTF-0909",
+            "an unenforced private boundary is a not_run probe with the unset reason",
+            probe["status"] == "not_run"
+            and probe["reasons"]
+            == ["private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset"]
+            and "identity" in probe["surfaces"],
+        )
+        check(
+            "FTF-0909",
+            "an unenforced private boundary is never qualified",
+            report["verdict"] != "qualified",
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if saved is not None:
+            os.environ["SOVRA_PRIVATE_BOUNDARY"] = saved
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

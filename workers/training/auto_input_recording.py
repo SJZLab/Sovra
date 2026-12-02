@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from packages.security.outbound_guard import guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -47,7 +46,11 @@ from app.training.auto_inputs_store import (
     record_token_statistics,
 )
 from workers.training.auto_input_derivation import analysis_tokenizer, derive_model_facts
-from workers.training.base_artifact_loading import FetchFn, verify_base_artifact
+from workers.training.base_artifact_loading import (
+    FetchFn,
+    _fetch_in_boundary,
+    verify_base_artifact,
+)
 from workers.training.nvidia_environment_validation import (
     BlockedEnvironment,
     SupportedNvidiaProfile,
@@ -115,7 +118,9 @@ def record_artifact_inputs(
     work_dir: Path,
     request_id: str,
     policy: ConnectionPolicy | None = None,
-    fetch: FetchFn = guarded_fetch,
+    # FTF-H027-P4b: base artifact loading's own default, through the declared boundary on
+    # `training` when one is configured (plain FTF-H006 `guarded_fetch` when not).
+    fetch: FetchFn = _fetch_in_boundary,
 ) -> RecordedArtifactInputs:
     """Verify, derive and record the model facts and token statistics. Any refusal propagates as
     the module's own typed error (`BaseArtifactLoadError`, `AutoInputDerivationError`,

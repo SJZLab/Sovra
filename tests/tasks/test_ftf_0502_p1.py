@@ -4933,6 +4933,41 @@ def test_win_reader_end_to_end_over_the_real_client() -> None:
             )
 
 
+def test_boundary_refusal_is_typed_never_an_outage() -> None:
+    """FTF-H027-P4b requalification: when the declared private boundary refuses the
+    object store, reading the dataset raises the typed refusal, never the retryable
+    `UploadStorageUnavailableError`; an S3 error is still an outage."""
+    from packages.security.privacy_boundary import DestinationOutsideBoundaryError
+
+    storage_error = None
+    fake = FakeS3()
+    fake.fail_at = 0
+    fake.error = DestinationOutsideBoundaryError("refused")
+    storage = source_module.DatasetObjectStorage(client=fake, bucket=BUCKET)
+    try:
+        list(source_module._stream(storage, "k", len(SRC_BYTES)))
+    except Exception as exc:  # noqa: BLE001 - the type is the assertion
+        storage_error = exc
+    check(
+        "FTF-0502-P1",
+        "a boundary refusal is DatasetStorageOutsideBoundaryError, not an outage",
+        type(storage_error) is source_module.DatasetStorageOutsideBoundaryError
+        and not isinstance(storage_error, UploadStorageUnavailableError)
+        and storage_error.code == "storage_outside_boundary",
+    )
+    fake = FakeS3()
+    fake.fail_at = 0
+    try:
+        list(source_module._stream(storage.__class__(client=fake, bucket=BUCKET), "k", 1))
+    except Exception as exc:  # noqa: BLE001
+        storage_error = exc
+    check(
+        "FTF-0502-P1",
+        "an S3 error answer is still UploadStorageUnavailableError",
+        type(storage_error) is UploadStorageUnavailableError,
+    )
+
+
 def test_win_content_range_parser_is_exact() -> None:
     from app.services.storage_semantics_client import _parse_content_range as parse
 
