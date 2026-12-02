@@ -981,6 +981,26 @@ def cli_suite(factory: Any) -> None:
                 and answer == {"status": "USAGE_ERROR", "detail": "ValueError"},
             )
         check("cli byoc: nothing reached the cluster", not k.jobs and not k.objects)
+        # status and stop on a live deployment (started by the controller on this same cluster)
+        w = World(factory, k=k)
+        w.ready_on_first_poll()
+        live = w.start(key="cli-live").deployment
+        for command, expected_status in (("status", "ready"), ("stop", "TERMINATED")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(
+                    ["serving", command, *scope, "--deployment-id", live.id],
+                    env,
+                    store=p2.MemoryStore(factory),
+                )
+            answer = json.loads(out.getvalue().splitlines()[-1])
+            observed = answer.get("observed_state") or answer.get("status")
+            check(
+                f"cli byoc {command} on a live deployment -> {expected_status} ({rc} {observed})",
+                rc == cli.EXIT_OK and observed == expected_status,
+            )
+        check("cli byoc stop: the Job and its objects are gone", not k.jobs and not k.objects)
+
         # a JSON-object config reaches the controller: a typed controller answer (here the real
         # admission check against this scripted cluster blocks), never a usage error
         rc, answer = start(dict(p2.SERVING), "cli-object", {"SOVRA_SERVING_BYOC_GPU_COUNT": "0"})
