@@ -927,6 +927,28 @@ def cli_suite(factory: Any) -> None:
                 store=p2.MemoryStore(factory),
             )
         check(f"cli byoc: a missing declaration is a usage error ({rc})", rc == cli.EXIT_USAGE)
+        for name in (
+            "SOVRA_SERVING_BYOC_SERVICE_ACCOUNT",
+            "SOVRA_SERVING_BYOC_PROBE_IMAGE",
+            "SOVRA_SERVING_BYOC_ALLOWED_EGRESS",
+            "SOVRA_SERVING_BYOC_DENIED_EGRESS",
+            "SOVRA_SERVING_BYOC_NAMESPACE",
+            "SOVRA_SERVING_BYOC_CONTEXT",
+        ):
+            for missing in ({k: v for k, v in env.items() if k != name}, {**env, name: ""}):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(
+                        ["serving", "status", *scope, "--deployment-id", str(uuid.uuid4())],
+                        missing,
+                        store=p2.MemoryStore(factory),
+                    )
+                answer = json.loads(out.getvalue().splitlines()[-1])
+                check(
+                    f"cli byoc: {name} unset or empty -> USAGE_ERROR naming it ({rc} {answer})",
+                    rc == cli.EXIT_USAGE
+                    and answer == {"status": "USAGE_ERROR", "detail": f"{name.lower()}_not_set"},
+                )
         check("cli byoc: nothing reached the cluster", not k.jobs and not k.objects)
     finally:
         training.KUBECTL_FACTORY, training.BYOC_JOB_LEASES, training.BYOC_IDENTITY_KEY = saved

@@ -148,11 +148,23 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
             signal.signal(sig, handler)
 
 
+class MissingSetting(ValueError):
+    """A required declaration is not set: the usage answer names it (a name, never a value)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"{name} is not set")
+        self.name = name
+
+
 def _required(environ: Mapping[str, str], name: str) -> str:
     value = environ.get(name, "")
     if not value:
-        raise ValueError(f"{name} is not set")
+        raise MissingSetting(name)
     return value
+
+
+def _usage_detail(exc: Exception) -> str:
+    return f"{exc.name.lower()}_not_set" if isinstance(exc, MissingSetting) else type(exc).__name__
 
 
 def _byoc(
@@ -297,7 +309,7 @@ def main(
         else:
             deployment_id = _uuid(args.deployment_id)
     except (ValueError, OSError) as exc:
-        _print({"status": "USAGE_ERROR", "detail": type(exc).__name__})
+        _print({"status": "USAGE_ERROR", "detail": _usage_detail(exc)})
         return EXIT_USAGE
 
     controller = ServingController(
