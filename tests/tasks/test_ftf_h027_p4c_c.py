@@ -977,6 +977,32 @@ def test_github_contracts() -> None:
         ("not JSON", b"{not json", "not valid JSON"),
         ("not an object", [], "not a JSON object"),
         ("missing its tree array", {"tree": {}}, "missing a real tree array"),
+        ("an entry that is not an object", {"tree": [5]}, "tree entry was not a JSON object"),
+        (
+            "an entry with an empty path",
+            {"tree": [{"path": "", "type": "blob", "mode": "100644", "sha": SHA}]},
+            "missing a real path",
+        ),
+        (
+            "an entry with an empty mode",
+            {"tree": [{"path": "a", "type": "blob", "mode": "", "sha": SHA}]},
+            "missing a real mode",
+        ),
+        (
+            "an entry with a numeric mode",
+            {"tree": [{"path": "a", "type": "blob", "mode": 100644, "sha": SHA}]},
+            "missing a real mode",
+        ),
+        (
+            "an entry with a numeric sha",
+            {"tree": [{"path": "a", "type": "blob", "mode": "100644", "sha": 5}]},
+            "missing a real sha",
+        ),
+        (
+            "an entry with a text size",
+            {"tree": [{"path": "a", "type": "blob", "mode": "100644", "sha": SHA, "size": "1"}]},
+            "non-integer size",
+        ),
         (
             "an entry of type 'Commit'",
             {"tree": [{"path": "lib", "type": "Commit", "mode": "160000", "sha": SHA}]},
