@@ -134,6 +134,19 @@ const CASES: Case[] = [
     ],
   },
   {
+    // FTF-0520-P1: the dataset report reads the dataset, quality and mapping on mount; lineage,
+    // split and review scans follow only once the dataset itself has answered.
+    slug: "dataset-report",
+    title: "Dataset report",
+    params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
+    mount: () => screen.getByTestId("dataset-report"),
+    urls: (v) => [
+      `${proj(v)}/datasets/${v.datasetId}`,
+      `${proj(v)}/datasets/${v.datasetId}/quality-report`,
+      `${proj(v)}/datasets/${v.datasetId}/mappings?limit=200`,
+    ],
+  },
+  {
     // FTF-H011-P4: the mapping wizard lists the dataset's saved versions on mount.
     slug: "dataset-mapping",
     title: "Dataset preview, field mapping and approval",

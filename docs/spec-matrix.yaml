@@ -9709,10 +9709,10 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: NVIDIA environment validation
-  evidence_hash: ''
+  evidence_hash: 5e8e57a476d624e92495b217d23a649f14b77933
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
@@ -9728,9 +9728,16 @@ FTF-0705:
     torch's own device order while the device facts come from nvidia-smi in PCI order, and nothing
     cross-checks them, so on a host with different GPU models qualified_device_indices can name a
     card that was never qualified (found by the FTF-R003-P2 review: a 24 GiB job ran on a 16 GiB
-    card and was reported completed). Fix slice FTF-0705-F1; requalification by an independent
-    review after it merges.
-  proof_state: L1-PROVEN
+    card and was reported completed). Fix slice FTF-0705-F1 (PR #1212, merge 5e8e57a4): the torch
+    probe runs in PCI bus order and reports the order it used; every torch device is cross-checked
+    against the nvidia-smi row at the same index (count; UUID, else name and total memory within
+    10%); a mismatch is the typed gpu_identity_mismatch. RECERTIFIED 2026-12-02 as a whole task by
+    the independent L2 reviewer who found the defect: twelve identity probes end in the right card
+    or a typed block, ten mutations RED; FTF-0702, FTF-0703, FTF-0803 and FTF-0806 HOLD. Owed on
+    real hardware: the existing run plus a run on a host with two different GPU models
+    (docs/certifications/gpu-owed.md). Backlog FTF-0705-F2: a stored hardware profile carries the
+    probe version and one without it is refused. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
@@ -9917,15 +9924,29 @@ FTF-0801:
   proving_symbol: ''
   proving_test: ''
 FTF-0802:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Worker heartbeat
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803,
+    FTF-0804. The signed heartbeat (packages/component_contracts/lease_heartbeat.py: per-lease key
+    derived from the job identity key, canonical HMAC) of a lease at its fencing epoch, recorded by
+    app.compute.lease_heartbeat_store.record_heartbeat in compute_lease_heartbeats (its migration is
+    a separately numbered prerequisite in the same PR; expiry computed by the database from the
+    server setting, 30 s / 90 s by default, recorded per row), called by the worker
+    (workers/training/worker_heartbeat.py, heartbeat_binding.py) and the device-lease /
+    byoc-kubernetes heartbeat and reap-expired verbs of python -m workers.training. A lease that
+    stops beating is claimed and terminated only through FTF-0808 verified termination (for BYOC
+    under FTF-0808-P2-F1's live-scope and stored-scope checks). Inside a supervised Axolotl run the
+    beat runs in the supervisor's wait loop (worker_heartbeat.beating): a lost lease kills the
+    trainer's process group and fails the run lease_lost; the dispatcher that holds a lease while
+    it runs a job is FTF-0801. The 60 s sweep schedule and leases that never beat are FTF-0809. Local leases are proven on a simulated GPU inventory
+    (CLAUDE.md "GPU evidence until release"; docs/certifications/gpu-owed.md).
+  proof_state: L1-PROVEN
+  proving_symbol: record_heartbeat
+  proving_test: tests/tasks/test_ftf_0802.py
 FTF-0803:
   certification_state: CERTIFIED
   criticality: MUST
@@ -10063,22 +10084,44 @@ FTF-0808:
     bounded, CLEARED is final, unknown termination stays RECONCILIATION_REQUIRED with one alert; 8
     control mutations and the 17 earlier ones RED; FTF-0803-P2 and FTF-0804-P3c HOLD. The local
     path's real-GPU run is owed (docs/certifications/gpu-owed.md); no clause needs a cloud account.
-    Backlog FTF-0808-F1: fence the Job create on the lease still being active. Not self-certified
-    (Law 4).
+    Not self-certified (Law 4). FTF-0808-F1 (PROVISIONAL, certifier advisory): provision's Job create
+    is fenced on the lease still being the held one (record, Job, scope, fencing epoch) and active, so a
+    verified termination in the acquire-to-create window makes provision refuse lease_not_active with
+    nothing created; a lease released during the create is caught at the read-back and its Job
+    deleted; and the termination lists again after its own release, so a create that landed between
+    its list and its release is never believed cleared (UNKNOWN, the charge stays open).
   proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Orphan-resource sweeper
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0807,
-    FTF-0808
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0807,
+    FTF-0808. PROVISIONAL, P1 (byoc_kubernetes): workers/training/orphan_resource_sweeper.py
+    (sweep_clusters, sweep_once); path refined from services/workflow-worker/activities/, which does
+    not exist (FTF-0808's activity lives in workers/training; Control-plane approved). Scopes come
+    from the live clusters (ruling, option C): every namespace of the configured kube contexts bound
+    by FTF-0804's organization AND project labels; each scope runs with that organization's own
+    tenant-scoped stores (no cross-tenant read, no schema change). Cleanup authority only when the
+    FTF-0804 signed identity verifies, the lease record it names is the Job's newest lease, its 0054
+    scope digest equals the live scope and that lease is released, re-read before every terminate
+    attempt; cleanup through FTF-0808 terminate_and_verify. Foreign, lookalike, other-scope,
+    unscoped, missing or superseded leases are never touched; an active lease with no Job is released
+    only after two consecutive passes and a 10-minute grace; unfinished records are worked each pass.
+    Lost credentials, unreadable clusters or stores, unbound or conflicting namespaces and leases of
+    an unknown scope alert (closed sweeper_alert event). Coverage limit: a lease whose namespace no
+    longer exists in any configured cluster is only reported (lease_scope_unknown), never cleared.
+    Live caller: `python -m workers.training byoc-kubernetes sweep --context ...` (--every 60).
+    local_nvidia waits for FTF-0802's heartbeat (P2). Proven by tests/tasks/test_ftf_0809.py and on
+    kind + Postgres (test_ftf_0809_sweeper.py, byoc-kubernetes-integration). Not self-certified
+    (Law 4).
+  proof_state: L1-PROVEN
+  proving_symbol: sweep_once
+  proving_test: tests/tasks/test_ftf_0809.py
 FTF-0810:
   certification_state: NONE
   criticality: MUST
@@ -14808,23 +14851,31 @@ FTF-R005:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_r005.py
 FTF-R006:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Integrate internal Argilla review, reviewer identity and immutable export
-  evidence_hash: ''
+  evidence_hash: 849a5896461b466959cf6f0b64bc5412c5710328
   implementation_state: IMPLEMENTED
   notes: >-
     kind=reuse_architecture; requirements=CAP-07, CAP-08, CAP-19, CAP-21; scenarios=Q08, Q35, Q36,
     Q38; deps=FTF-R002, FTF-0500, FTF-0506, FTF-0516. P1a, P1b, P2 and P3 certified (client, identity
-    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168, in review):
-    the Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
+    scope, review queues, approved immutable export; P3 certified 2026-12-02). P4 (PR #1168): the
+    Section 77.6 /reviews/{id}/exports routes on create_app() (session identity only, cross-tenant
     and cross-project 404, typed errors in 05-interface.yaml), migration 0048_review_export_binding
-    (renumbered from 0047 by PR #1170) binding each export approval to the item and reviewer of its
-    response, read-time source_changed_since_export; real-stack proof
-    tests/integration/test_argilla_review_export_routes.py in argilla-review-export-integration. Parent
-    still open: queue and response routes with live callers for reconcile and revocation (slice P5), the
-    reviewer UI and the Section 78.4 lifecycle record. PROVISIONAL.
-  proof_state: L1-PROVEN
+    binding each export approval to the item and reviewer of its response, read-time
+    source_changed_since_export. P5a and P5b (PR #1187, merge 849a5896): the queue routes (items,
+    responses with expected_version, reconcile, reviewers sync) with live callers for reconcile and
+    revocation, poison and PII revalidation at export time, and the Section 78.4 lifecycle record
+    (docs/operations/argilla-lifecycle.md; its backup, restore and reindex blocks are executed by
+    the real-stack proof). CERTIFIED 2026-12-02 as a whole task by an independent L2 review at main
+    849a5896: every packet clause mapped to a proof and the live route; 13 of the reviewer's own
+    faults RED; cross-tenant and cross-project refused before the Argilla binding is consulted
+    (live IDOR matrix 3108 cells, 0 failed); P1 to P4 requalified on a real Argilla server,
+    PostgreSQL, SeaweedFS and OpenBao. The reviewer UI is FTF-0520. Open and not blocking: the
+    Section 64.3 customer profile is recorded as not yet resolved; qualification scenarios Q08,
+    Q35, Q36 and Q38 belong to the release gate. Backlog FTF-R006-F1: real-stack checks for seven
+    faults that only the task proof or the IDOR matrix pin. Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: build_review_export_router
   proving_test: tests/tasks/test_ftf_r006_p4.py
 FTF-R007:

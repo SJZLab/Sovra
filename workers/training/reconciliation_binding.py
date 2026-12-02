@@ -35,6 +35,7 @@ from app.compute.reconciliation_store import (
     ReconciliationRecordError,
     RecordValues,
     insert_record,
+    list_open_records,
     read_record,
     update_record,
 )
@@ -112,6 +113,15 @@ class SqlReconciliationStore:
         engine = create_engine(url)
         install_tenant_pool_reset_guard(engine)
         return cls(sessionmaker(bind=engine), organization_id, scope=scope, request_id=request_id)
+
+    async def list_open(self, provider: str) -> list[ReconciliationRecord]:
+        """FTF-0809: this organization's unfinished records of `provider` in THIS store's scope."""
+        return await asyncio.to_thread(self._list_open, provider)
+
+    def _list_open(self, provider: str) -> list[ReconciliationRecord]:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            rows = list_open_records(session, self._context, provider, self._scope)
+            return [_record(row) for row in rows]
 
     async def read(self, key: str) -> ReconciliationRecord | None:
         return await asyncio.to_thread(self._read, key)
