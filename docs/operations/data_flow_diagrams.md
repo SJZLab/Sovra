@@ -305,7 +305,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: null, trust_boundary: TB4, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, reconciliation records, estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records, estimates and AUTO inputs"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
