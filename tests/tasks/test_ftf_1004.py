@@ -164,8 +164,9 @@ class Fixture:
 
 def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
     answers = {**ANSWERS, **mode.get("answers", {})}
-    served_ids = mode.get("ids", [SERVED, "tone", "billing"])
-    parent = mode.get("parent", SERVED)
+    served = mode.get("served", SERVED)
+    served_ids = mode.get("ids", [served, "tone", "billing"])
+    parent = mode.get("parent", served)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: object) -> None:
@@ -187,8 +188,12 @@ def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
             elif self.path == "/v1/models" and (self._auth() or mode.get("no_auth")):
                 self._send(
                     200,
-                    {"data": [{"id": i, "parent": None if i == SERVED else parent}
-                              for i in served_ids]},
+                    {
+                        "data": [
+                            {"id": i, "parent": mode.get("base_parent") if i == served else parent}
+                            for i in served_ids
+                        ]
+                    },
                 )  # fmt: skip
             else:
                 self._send(401, {})
@@ -199,6 +204,9 @@ def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
                 self._send(401, {})
                 return
             route = body["model"]
+            if route == served and mode.get("fail_base"):
+                self._send(500, {})
+                return
             content = answers.get(mode.get("route_alias", {}).get(route, route), "")
             self._send(
                 200,
@@ -214,7 +222,7 @@ def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
 def probe_with(plan: ll.LoraLoadingPlan, **mode: Any) -> Any:
     server, endpoint = serve_engine(**mode)
     try:
-        return ll.LoraEngineProbe(plan).probe(endpoint, SERVED, KEY)
+        return ll.LoraEngineProbe(plan).probe(endpoint, plan.served_model_name, KEY)
     finally:
         server.shutdown()
         server.server_close()
@@ -261,12 +269,12 @@ def main() -> int:
         )
 
         # negative: wrong template
-        fx.write("adapters/tone", {**fx.adapter_files(8),
-                                   "tokenizer_config.json": json.dumps({"chat_template": "x"})})  # fmt: skip
+        other_tpl = json.dumps({"chat_template": "x"})
+        fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": other_tpl})
         fx.refresh()
         refused("adapter carries another template", fx.verify, "adapter_template_mismatch")
-        fx.write("adapters/tone", {**fx.adapter_files(8),
-                                   "tokenizer_config.json": json.dumps({"chat_template": TEMPLATE})})  # fmt: skip
+        same_tpl = json.dumps({"chat_template": TEMPLATE})
+        fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": same_tpl})
         fx.refresh()
         fx.verify()  # the same template is accepted
         wrong = hashlib.sha256(b"other").hexdigest()
@@ -300,8 +308,10 @@ def main() -> int:
         fx.refresh()
         refused("name never approved", lambda: fx.verify(fx.request(adapters=["tone", "ghost"])),
                 "adapter_not_approved")  # fmt: skip
-        refused("binding for an unrequested adapter", lambda: fx.verify(fx.request(adapters=["tone"])),
-                "adapter_not_approved")  # fmt: skip
+        one = fx.request(adapters=["tone"])
+        refused(
+            "binding for an unrequested adapter", lambda: fx.verify(one), "adapter_not_approved"
+        )
         fx.verify()
 
         # readiness: every refusal leaves the endpoint NOT ready
@@ -319,12 +329,34 @@ def main() -> int:
              "adapter_route_unverified"),
             ("base output off the reference", {"answers": {SERVED: "drifted"}},
              "base_output_parity_failed"),
+            ("base listed as a child of another model", {"base_parent": "x"},
+             "served_model_missing"),
+            ("base route fails", {"fail_base": True}, "inference_probe_failed"),
+            ("base route answered by another model", {"echo": {SERVED: "tone"}},
+             "inference_probe_failed"),
             ("no authentication", {"no_auth": True}, "authentication_not_enforced"),
         ]  # fmt: skip
         for label, mode, code in cases:
             result = probe_with(plan, **mode)
             check(f"{label}: not ready", not result.ready)
             check(f"{label}: code {code} (got {result.code})", result.code == code)
+        # route names are used exactly as approved (case and padding are never normalized)
+        mixed = dataclasses.replace(plan, served_model_name="Support-V7")
+        check(
+            "mixed-case served name is ready",
+            probe_with(mixed, served="Support-V7", answers={"Support-V7": ANSWERS[SERVED]}).ready,
+        )
+        capital = dataclasses.replace(
+            plan, adapters=(dataclasses.replace(plan.adapters[0], name="Tone"), plan.adapters[1])
+        )
+        check(
+            "mixed-case adapter name is ready",
+            probe_with(
+                capital,
+                ids=[SERVED, "Tone", "billing"],
+                answers={"Tone": ANSWERS["tone"]},
+            ).ready,
+        )
         check("no authentication is flagged unsafe", probe_with(plan, no_auth=True).unsafe)
         check(
             "wrong served name", not ll.LoraEngineProbe(plan).probe("127.0.0.1:1", "x", KEY).ready

@@ -225,7 +225,7 @@ class LoraEngineProbe:
             return ProbeResult(False, "served_model_missing")
         base = f"http://{endpoint}"
         status, _ = self._http("GET", f"{base}/health")
-        if (status == 200):
+        if status != 200:
             return ProbeResult(False, "engine_health_unavailable")
         status, _ = self._http("GET", f"{base}/v1/models")
         if status != 401:
