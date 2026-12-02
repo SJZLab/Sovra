@@ -81,6 +81,7 @@ import app.reviews.review_queue_store as store  # noqa: E402
 from app.auth import oidc_login  # noqa: E402
 from app.auth.membership_store import build_role_lookup, grant_membership  # noqa: E402
 from app.auth.oidc_login import SESSION_COOKIE_NAME, SessionRevocationStore  # noqa: E402
+from app.auth.rbac_middleware import Role  # noqa: E402
 from app.auth.session_principal import SessionPrincipalResolver  # noqa: E402
 from app.auth.tenant_isolation_query_guards import tenant_scoped_session  # noqa: E402
 from app.datasets import dataset_mapping_store as mstore  # noqa: E402
@@ -451,6 +452,8 @@ def section_routes(live: Live) -> dict[str, Any]:
     world.respond(queue, 1, data, bob, "accept")
     world.respond(queue, 2, data, alice, "accept")
     world.respond(queue, 3, data, bob, "reject")
+    second_data = world.dataset("p4-src-2", "training", P2.rows_n(2, "p4b"))
+    second_queue = world.create(second_data)
     other_world = env.world("p4-other-project")
     foreign_world = env.world("p4-foreign", org=2)
 
@@ -577,12 +580,20 @@ def section_routes(live: Live) -> dict[str, Any]:
                 "GET", path(org, project, uuid.uuid4(), first.get("id")), "admin"
             ),
             "missing export": c.call("GET", path(org, project, queue.id, uuid.uuid4()), "admin"),
+            "export under a real second queue of the same project": c.call(
+                "GET", path(org, project, second_queue.id, first.get("id")), "admin"
+            ),
         }
         for label, resp in leaks.items():
             check(
                 f"Y4: {label} answers exactly like a missing queue ({resp.status} {resp.raw!r})",
                 (resp.status, resp.raw) == (missing.status, missing.raw) and missing.status == 404,
             )
+        second_list = c.call("GET", path(org, project, second_queue.id), "admin")
+        check(
+            f"Y4: a real second queue of the same project lists none of the first queue's exports ({second_list.raw[:120]!r})",
+            second_list.status == 200 and second_list.json["items"] == [],
+        )
         one = c.call("GET", path(org, project, queue.id, first.get("id")), "ml")
         check(
             "Y4: the owner project reads its export (200)",
@@ -699,7 +710,40 @@ def section_v1(live: Live) -> None:
     carol, dave = world.reviewer("p4-carol"), world.reviewer("p4-dave")
     world.respond(queue, 0, data, carol, "accept")
     world.respond(queue, 1, data, dave, "accept")
-    # carol leaves the queue's scope (membership removed, identity still active)
+    with running_app(live.app()) as address:
+        c = Client(address)
+        c.login("admin", live.subjects["admin"])
+        before = c.call(
+            "POST",
+            path(org, project, queue.id),
+            "admin",
+            body(name="v1-before"),
+            key="p4-k-v1-before",
+        )
+        check(
+            f"Y7/V1: with carol a member, her accept counts ({before.status} {(before.json or {}).get('record_count')})",
+            before.status == 201 and before.json.get("record_count") == 2,
+        )
+    # carol joins the scope of ANOTHER project of the same organization (a real workspace) ...
+    other = env.world("p4-v1-other-scope")
+    other_scope = identity_store.ensure_review_scope(
+        env.factory,
+        organization_id=org,
+        project_id=other.project_id,
+        component_binding_id=world._binding,
+        client=world.client,
+    )
+    identity_store.sync_workspace_membership(
+        env.factory,
+        organization_id=org,
+        issuer=ISSUER,
+        subject=carol.subject,
+        role=Role.ML_ENGINEER,
+        scope=other_scope,
+        identity=carol.identity,
+        client=world.client,
+    )
+    # ... and leaves this queue's scope (membership removed, identity still active)
     identity_store.sync_workspace_membership(
         env.factory,
         organization_id=org,
@@ -711,13 +755,30 @@ def section_v1(live: Live) -> None:
         client=world.client,
     )
     member = env.scalar(
-        "SELECT status FROM argilla_workspace_members WHERE identity_id = :i", i=carol.identity.id
+        "SELECT status FROM argilla_workspace_members WHERE identity_id = :i AND scope_id = :s",
+        i=carol.identity.id,
+        s=world.scope.id,
     )
-    check(f"Y7/V1: carol is no longer an active member ({member})", member != "active")
+    elsewhere = env.scalar(
+        "SELECT status FROM argilla_workspace_members WHERE identity_id = :i AND scope_id = :s",
+        i=carol.identity.id,
+        s=other_scope.id,
+    )
+    check(
+        f"Y7/V1: carol left this scope ({member}) but is active in another scope of the org ({elsewhere})",
+        member != "active" and elsewhere == "active",
+    )
     with running_app(live.app()) as address:
         c = Client(address)
         c.login("admin", live.subjects["admin"])
         coll = path(org, project, queue.id)
+        stale = c.call("GET", path(org, project, queue.id, before.json["id"]), "admin").json
+        check(
+            f"Y7/V3: the earlier export now reports the change, though carol is active elsewhere ({stale.get('source_change_reasons')})",
+            stale.get("source_changed_since_export") is True
+            and stale.get("source_change_reasons") == ["approvals_changed"]
+            and stale.get("record_count") == 2,
+        )
         r = c.call("POST", coll, "admin", body(name="v1-nonmember"), key="p4-k-v1-nonmember")
         prov = P3.provenance(env, (r.json or {}).get("id"))
         check(

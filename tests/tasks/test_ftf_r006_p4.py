@@ -341,7 +341,15 @@ def test_c_identity() -> None:
     client.cookies.set("sovra_session", "valid:viewer")
     check("C", "viewer may not list (403)", client.get(url).status_code == 403)
     client.cookies.set("sovra_session", "valid:ml")
-    for query in ("limit=0", "limit=201", "limit=x", "limit=-1", "after=nope"):
+    for query in (
+        "limit=0",
+        "limit=201",
+        "limit=x",
+        "limit=-1",
+        "after=nope",
+        "limit=%C2%B2",
+        "limit=%D9%A3",
+    ):
         r = client.get(f"{url}?{query}")
         check("C", f"list ?{query} is 400", r.status_code == 400)
     check(
@@ -407,6 +415,7 @@ def test_d_owner_client() -> None:
         "the binding is read through the queue's scope, Argilla only",
         "argilla_review_scopes" in session.statements[0]
         and "component_key = 'argilla'" in session.statements[0]
+        and "b.organization_id = s.organization_id" in session.statements[0]
         and seen["params"] == {"scope": uuid.UUID(int=7)},
     )
     if api is not None:
@@ -424,6 +433,12 @@ def test_d_owner_client() -> None:
     for label, row, kwargs, code in (
         ("no binding", None, {}, "argilla_not_configured"),
         ("a worker_package binding", ("worker_package", None, ref), {}, "argilla_not_configured"),
+        (
+            "an existing_gateway binding with an endpoint",
+            ("existing_gateway", "https://a.internal", ref),
+            {},
+            "argilla_not_configured",
+        ),
         ("no endpoint", ("internal_service", None, ref), {}, "argilla_not_configured"),
         (
             "no secret reference",
@@ -994,6 +1009,45 @@ def test_h_create_replay_and_identity() -> None:
             and one.json()["id"] == body["id"]
             and "replayed" not in one.json(),
         )
+        other_queue = uuid.uuid4()
+        env.sql(
+            "INSERT INTO review_queues (id, organization_id, project_id, dataset_id, dataset_name, "
+            "dataset_purpose, dataset_version, dataset_sha256, scope_id, argilla_dataset_id, "
+            "argilla_dataset_name, quality_report_id, quality_report_sha256, "
+            "excluded_positions_sha256, queue_snapshot_sha256, record_count, schema_version, status, "
+            "created_by) VALUES (:i, :o, :p, :d, 'other', 'training', 1, :h, :s, NULL, 'other', :q, "
+            ":h, :h, :h, 1, 'v1', 'ready', 'seed')",
+            i=other_queue,
+            o=env.org,
+            p=env.project,
+            d=uuid.uuid4(),
+            h="0" * 64,
+            s=queue.scope_id,
+            q=uuid.uuid4(),
+        )
+        own_other = str(uuid.uuid4())
+        env.sql(
+            "INSERT INTO review_exports (id, organization_id, project_id, queue_id, idempotency_key, "
+            "target_purpose, target_dataset_name, export_mapping_sha256, status, failure_code, "
+            "created_by) VALUES (:i, :o, :p, :q, 'other-key-1', 'training', 'other', :m, 'failed', "
+            "'no_approved_records', 'seed')",
+            i=own_other,
+            o=env.org,
+            p=env.project,
+            q=other_queue,
+            m="0" * 64,
+        )
+        listed_other = r.get(other_queue).json()
+        check(
+            "H",
+            "a real second queue of the same project lists only its own exports",
+            [i["id"] for i in listed_other["items"]] == [own_other],
+        )
+        check(
+            "H",
+            "a real second queue reads its own export",
+            r.get(other_queue, own_other).status_code == 200,
+        )
         missing = r.get(uuid.uuid4())
         check(
             "H",
@@ -1008,6 +1062,8 @@ def test_h_create_replay_and_identity() -> None:
                 r.post(queue.id, "p4-key-xproj", project=uuid.uuid4()),
             ),
             ("an export under another queue", r.get(uuid.uuid4(), body["id"])),
+            ("an export under a real second queue", r.get(other_queue, body["id"])),
+            ("a second queue's export under this queue", r.get(queue.id, own_other)),
             ("a missing export", r.get(queue.id, uuid.uuid4())),
         ):
             check(
@@ -1082,14 +1138,24 @@ def test_h_v3_at_read_time() -> None:
             "UPDATE argilla_workspace_members SET status = 'revoked' WHERE identity_id = :i",
             i=alice.identity_id,
         )
+        # ... while still an active member of ANOTHER scope of the same organization
+        env.sql(
+            "INSERT INTO argilla_workspace_members (organization_id, scope_id, identity_id, status) "
+            "VALUES (:o, :s, :i, 'active')",
+            o=env.org,
+            s=uuid.uuid4(),
+            i=alice.identity_id,
+        )
         check(
             "H",
             "a reviewer who left the scope makes the export stale (the ruling)",
             flag() == (True, ["approvals_changed"]),
         )
         env.sql(
-            "UPDATE argilla_workspace_members SET status = 'active' WHERE identity_id = :i",
+            "UPDATE argilla_workspace_members SET status = 'active' WHERE identity_id = :i "
+            "AND scope_id = :s",
             i=alice.identity_id,
+            s=queue.scope_id,
         )
         env.sql(
             "UPDATE argilla_reviewer_identities SET status = 'revoked' WHERE id = :i",

@@ -485,7 +485,7 @@ def _parse_limit(request: Request) -> int:
     raw = request.query_params.get("limit")
     if raw is None:
         return _DEFAULT_LIMIT
-    if not raw.isdigit() or not 1 <= int(raw) <= _MAX_LIMIT:
+    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= _MAX_LIMIT:
         raise HTTPException(status_code=400, detail="invalid_limit")
     return int(raw)
 
