@@ -59,7 +59,8 @@ import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from types import MappingProxyType
+from typing import Final, Literal, Protocol
 
 from workers.training.compute_estimation import (
     BlockedEstimate,
@@ -561,6 +562,13 @@ class TerminationBlocked:
         }
 
 
+# A trainer's kill-and-verify verdict -> the block it means (None: verified gone). A verdict not
+# listed here is `trainer_unverified`.
+_VERDICT_BLOCKS: Final[Mapping[str, str | None]] = MappingProxyType(
+    {GONE: None, ANOTHER_HOST: "lease_on_another_host"}
+)
+
+
 def _termination_blocked(code: str) -> TerminationBlocked:
     return TerminationBlocked(
         provider="local_nvidia",
@@ -817,11 +825,10 @@ class LocalNvidiaProvider:
         except Exception:  # noqa: BLE001 -- unreadable facts never release a lease
             return _termination_blocked("trainer_store_unavailable")
         for trainer in [*trainers, *(started or ())]:
-            verdict = self._kill_and_verify(trainer)
-            if verdict != GONE:
-                return _termination_blocked(
-                    "lease_on_another_host" if verdict == ANOTHER_HOST else "trainer_unverified"
-                )
+            # Only an exact `gone` passes; any other verdict (or an unknown one) blocks.
+            blocked = _VERDICT_BLOCKS.get(self._kill_and_verify(trainer), "trainer_unverified")
+            if blocked is not None:
+                return _termination_blocked(blocked)
         # A lease with no recorded trainer must be past its expiry + grace, unless the in-process
         # caller attests exactly what it started under the lease (`started`, verified gone above).
         if not trainers and started is None and due is not True:

@@ -61,13 +61,3 @@ entries:
     operator: M1
     line: 516
     reason: "Reason text only, as S07: the header-larger-than-file branch keeps the same error code and outcome under the mutant (40,000 fuzzed headers, 0 differences). Reviewed equivalent S08 (FTF-H010-P3a round-4 ruling; L2 2026-10-22, PR #839)."
-  - file: workers/training/local_nvidia_provider.py
-    function: LocalNvidiaProvider._verify_free
-    operator: M9
-    line: 821
-    reason: "`GONE` is the module constant 'gone' (workers/training/process_identity.py), already lowercase with no whitespace, so `.strip().lower()` on it is the identity. The verdict side of the comparison is pinned (a verdict differing only in case is trainer_unverified, test_ftf_0802_f1.py K8). FTF-0802-F1."
-  - file: workers/training/local_nvidia_provider.py
-    function: LocalNvidiaProvider._verify_free
-    operator: M9
-    line: 823
-    reason: "`ANOTHER_HOST` is the module constant 'another_host' (workers/training/process_identity.py), already lowercase with no whitespace, so `.strip().lower()` on it is the identity. The mutant on `verdict` in the same comparison is killed (test_ftf_0802_f1.py K8). FTF-0802-F1."
