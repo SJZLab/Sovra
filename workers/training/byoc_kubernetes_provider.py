@@ -159,6 +159,8 @@ REFUSAL_CODES: tuple[str, ...] = (
     "holder_conflict",
     "job_not_found",
     "logs_not_available",
+    # FTF-0808-F1: the job's lease was released or superseded before (or while) it was created.
+    "lease_not_active",
 )
 # BLOCKED: the cluster could not be shown to be safe or its state could not be read.
 BLOCKED_CODES: tuple[str, ...] = (
@@ -2055,6 +2057,12 @@ class BYOCKubernetesProvider:
         held: JobLeaseRow,
     ) -> ProvisionResult:
         evidence = dict(admitted.evidence)
+        # FTF-0808-F1: a verified termination may release this lease between the acquire and the
+        # create (it sees no Job yet); the create is fenced on the lease still being this one,
+        # active, in this scope and at this epoch. Nothing is created otherwise.
+        fenced = self._lease_fence(held, "before the create")
+        if fenced is not None:
+            return fenced
         created = self._kubectl(
             ("create", "-o", "json", "-f", "-"),
             stdin=json.dumps(job),
@@ -2104,7 +2112,42 @@ class BYOCKubernetesProvider:
                 return _blocked("provision", "termination_unverified", detail)
             detail = f"the live job template differs from the admitted pod: {', '.join(drift)}"
             return _blocked("provision", "job_template_mutated", detail)
+        # The lease may have been released after the fence and before the create returned: a
+        # Job whose lease is no longer active is removed, never left running uncharged.
+        fenced = self._lease_fence(held, "after the create")
+        if fenced is not None:
+            cleanup = self._delete_and_verify(name, lease_id)
+            if cleanup is not None:
+                detail = f"{fenced.detail}; cleanup unverified: {cleanup}"
+                return _blocked("provision", "termination_unverified", detail)
+            return fenced
         return self._lease_from_job(obj, request, fingerprint, False, evidence, held)
+
+    def _lease_fence(self, held: JobLeaseRow, when: str) -> Unsuccessful | None:
+        """None while the stored lease is still exactly `held` (same record, Job, scope and
+        fencing epoch) and active; otherwise the typed refusal (a store fault is BLOCKED)."""
+        try:
+            row = cast(JobLeaseStore, self._job_leases).get(uuid.UUID(held.lease_record_id))
+        except Exception as exc:  # noqa: BLE001 -- an unreadable lease never admits a create
+            detail = f"the job lease could not be re-read {when}: {type(exc).__name__}"
+            return _blocked("provision", "lease_store_unavailable", detail)
+        if (
+            row.lease_record_id,
+            row.resource_id,
+            row.scope_digest,
+            row.fencing_epoch,
+            row.state,
+        ) != (
+            held.lease_record_id,
+            held.resource_id,
+            held.scope_digest,
+            held.fencing_epoch,
+            "active",
+        ):
+            return _refused(
+                "provision", "lease_not_active", f"the job lease was released or superseded {when}"
+            )
+        return None
 
     def _acquire(self, holder_ref: str, lease_id: str) -> JobLeaseRow | Unsuccessful:
         """The holder's durable lease on this Job (a replay returns the same row and epoch),
@@ -2298,7 +2341,15 @@ class BYOCKubernetesProvider:
             store.release(uuid.UUID(row.lease_record_id))
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
-        return "released"
+        # FTF-0808-F1: a provision may have created the Job between the list above and the
+        # release (its own post-create fence saw the lease still active). Listed again after the
+        # release: anything of the lease there means the release raced a create, so nothing is
+        # believed cleared (the verified termination stays open and re-drives the delete).
+        try:
+            left = len(self._list("jobs", lease_id)) + len(self._list("pods", lease_id))
+        except _ClusterUnreadable:
+            return "unknown"
+        return "unknown" if left else "released"
 
     def _sweep_json(self, args: Sequence[str]) -> dict:
         return _sweep_read(self._kubectl, args)

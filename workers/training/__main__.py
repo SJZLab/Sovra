@@ -88,6 +88,18 @@ namespace) is `reconciliation_scope_mismatch`. A `RECONCILIATION_REQUIRED` resul
 content-free `reconciliation_alert` event on stderr. `--deadline-seconds` may only lower the
 900 s cap (0 or less, or above 900, is a usage error) and `--max-attempts` is 1-5. Exit 0 for
 CLEARED, 3 for RECONCILIATION_REQUIRED or REFUSED, 2 for a usage error.
+
+`device-lease heartbeat|reap-expired` and `byoc-kubernetes heartbeat|reap-expired` are FTF-0802's
+worker heartbeat (`worker_heartbeat`, store `heartbeat_binding`, app-role `SOVRA_DATABASE_URL`).
+`heartbeat` sends ONE signed beat for a stored lease at its stored holder and fencing epoch, under
+the per-lease key derived from the job identity key (`SOVRA_JOB_IDENTITY_KEY_REF`); the BYOC form
+beats only after a verified read-back of the tenant's own Job (a finished, foreign or invisible
+Job is not beaten). The server's interval and expiry come from `SOVRA_HEARTBEAT_INTERVAL_SECONDS`
+and `SOVRA_HEARTBEAT_EXPIRY_SECONDS` (30 s / 90 s; out of bounds is a usage error). Exit 0 for
+ACCEPTED, 3 for a missed beat or a refusal (`LEASE_LOST` means the lease is no longer this
+worker's). `reap-expired` claims every lease of that provider (and, for BYOC, of that project) that
+stopped beating and hands each to the verified termination above; it never releases a lease
+itself. Exit 0 when every claimed lease is CLEARED (or none stopped), 3 otherwise.
 """
 
 from __future__ import annotations
@@ -109,6 +121,7 @@ from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
 from workers.training import orphan_resource_sweeper as sweeper
 from workers.training import verified_termination as vt
+from workers.training import worker_heartbeat as wh
 from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
@@ -118,6 +131,7 @@ from workers.training.byoc_kubernetes_provider import (
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
+    KubernetesJobStatus,
     StorageDeclaration,
     SweepBinding,
     discover_sweep_scopes,
@@ -254,6 +268,18 @@ def _parser() -> argparse.ArgumentParser:
     lease_reconcile.add_argument("--holder-ref", required=True)
     _verified_limits(lease_reconcile)
     lease_reconcile.set_defaults(lease_run=_lease_reconcile)
+    lease_beat = lease_ops.add_parser("heartbeat", help="send one signed heartbeat for a lease")
+    _beat_args(lease_beat)
+    lease_beat.add_argument("--organization-id", required=True)
+    lease_beat.add_argument("--project-id", required=True)
+    lease_beat.add_argument("--state", required=True, choices=sorted(wh.LAST_STATES))
+    lease_beat.set_defaults(handler=_heartbeat_command, lease_run=_lease_heartbeat)
+    lease_reap = lease_ops.add_parser(
+        "reap-expired", help="terminate (verified) every lease that stopped beating"
+    )
+    lease_reap.add_argument("--organization-id", required=True)
+    _verified_limits(lease_reap)
+    lease_reap.set_defaults(handler=_heartbeat_command, lease_run=_lease_reap)
     lease.set_defaults(handler=_device_lease)
 
     estimate = commands.add_parser(
@@ -361,6 +387,19 @@ def _parser() -> argparse.ArgumentParser:
     byoc_reconcile.add_argument("--key", required=True)
     _verified_limits(byoc_reconcile)
     byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
+    byoc_beat = byoc_ops.add_parser(
+        "heartbeat", help="read the tenant's own Job back, then send one signed heartbeat"
+    )
+    _byoc_scope(byoc_beat)
+    _beat_args(byoc_beat)
+    byoc_beat.add_argument("--lease-record-id", required=True)
+    byoc_beat.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_heartbeat)
+    byoc_reap = byoc_ops.add_parser(
+        "reap-expired", help="terminate (verified) every job lease that stopped beating"
+    )
+    _byoc_scope(byoc_reap)
+    _verified_limits(byoc_reap)
+    byoc_reap.set_defaults(handler=_heartbeat_command, byoc_run=_byoc_reap)
     byoc_sweep = byoc_ops.add_parser(
         "sweep",
         help="FTF-0809: find and terminate orphaned Factory-owned jobs (signed, leased, in scope) "
@@ -380,6 +419,11 @@ def _parser() -> argparse.ArgumentParser:
     byoc_sweep.set_defaults(byoc_run=_byoc_sweep)
     byoc.set_defaults(handler=_byoc_kubernetes)
     return parser
+
+
+def _beat_args(op: argparse.ArgumentParser) -> None:
+    for flag in ("--job-id", "--lease-id", "--worker-id"):
+        op.add_argument(flag, required=True)
 
 
 def _verified_limits(op: argparse.ArgumentParser) -> None:
@@ -1358,6 +1402,269 @@ def _canonical_uuid(value: str) -> uuid.UUID:
     if str(parsed) != value:
         raise ValueError("ids must be canonical lowercase UUIDs")
     return parsed
+
+
+# --- FTF-0802: worker heartbeat and the reaping of leases that stopped beating ---------------
+
+HEARTBEAT_STORE_NOT_CONFIGURED = "heartbeat_store_not_configured"
+
+
+class HeartbeatRefusal:
+    """A heartbeat command that sent no accepted beat: refused before or by the store, or
+    `LEASE_LOST` (the lease is no longer this worker's)."""
+
+    ok = False
+
+    def __init__(self, status: str, code: str) -> None:
+        self.status, self.code = status, code
+
+    def to_dict(self) -> dict[str, object]:
+        return {"status": self.status, "code": self.code}
+
+
+def _sql_heartbeat_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID, server_key: bytes | None
+) -> Any:
+    """The durable heartbeat store when the worker has a database, else None (REFUSED)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.heartbeat_binding import SqlHeartbeatStore
+
+    return SqlHeartbeatStore.from_environment(
+        environ, organization_id, server_key=server_key, request_id=f"heartbeat-{uuid.uuid4()}"
+    )
+
+
+# The heartbeat store; the task test swaps it for a double.
+HEARTBEAT_STORE: Callable[[Mapping[str, str], uuid.UUID, bytes | None], Any] = _sql_heartbeat_store
+
+
+def _beat_once(
+    store: Any, binding: wh.LeaseBinding, server_key: bytes, state: str
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    from packages.component_contracts.lease_heartbeat import derive_lease_key
+
+    key = derive_lease_key(
+        server_key,
+        uuid.UUID(binding.organization_id),
+        uuid.UUID(binding.lease_id),
+        binding.fencing_epoch,
+    )
+    beater = wh.Heartbeater(
+        binding,
+        key,
+        store,
+        interval_seconds=store.settings.interval_seconds,
+        expiry_seconds=store.settings.expiry_seconds,
+    )
+    try:
+        return beater.beat(state)
+    except wh.LeaseLost as lost:
+        return HeartbeatRefusal("LEASE_LOST", lost.code)
+
+
+def _beat_setup(
+    args: argparse.Namespace, environ: Mapping[str, str]
+) -> tuple[uuid.UUID, Any, bytes] | HeartbeatRefusal:
+    org = _canonical_uuid(args.organization_id)
+    for value in (args.project_id, args.job_id, args.lease_id):
+        _canonical_uuid(value)
+    server_key = BYOC_IDENTITY_KEY(environ)
+    if server_key is None:
+        return HeartbeatRefusal("REFUSED", "key_not_configured")
+    store = HEARTBEAT_STORE(environ, org, server_key)
+    if store is None:
+        return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
+    return org, store, server_key
+
+
+def _stored_binding(
+    store: Any,
+    args: argparse.Namespace,
+    org: uuid.UUID,
+    record_id: str,
+    provider: str,
+    resource_id: str | None,
+) -> wh.LeaseBinding | HeartbeatRefusal:
+    """The lease exactly as stored; another provider's, another resource's, another tenant's and
+    an unknown lease all read `lease_not_found`."""
+    try:
+        facts = store.lease(_canonical_uuid(record_id))
+    except wh.HeartbeatRefused as refused:
+        return HeartbeatRefusal("REFUSED", refused.code)
+    if (facts.provider, facts.resource_id) != (provider, resource_id):
+        return HeartbeatRefusal("REFUSED", "lease_not_found")
+    return wh.LeaseBinding(
+        organization_id=str(org),
+        project_id=args.project_id,
+        job_id=args.job_id,
+        lease_id=record_id,
+        provider=provider,
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        worker_id=args.worker_id,
+    )
+
+
+def _lease_heartbeat(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    setup = _beat_setup(args, environ)
+    if isinstance(setup, HeartbeatRefusal):
+        return setup
+    org, store, server_key = setup
+    binding = _stored_binding(store, args, org, args.lease_id, "local_nvidia", None)
+    if isinstance(binding, HeartbeatRefusal):
+        return binding
+    return _beat_once(store, binding, server_key, args.state)
+
+
+def _byoc_heartbeat(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.BeatOutcome | HeartbeatRefusal:
+    setup = _beat_setup(args, environ)
+    if isinstance(setup, HeartbeatRefusal):
+        return setup
+    org, store, server_key = setup
+    # Beat only for the tenant's own Job, read back now with its signed identity verified: a Job
+    # that is gone, foreign, unreadable or finished is not beaten.
+    status = provider.get_status_now(args.lease_id)
+    if not isinstance(status, KubernetesJobStatus):
+        return HeartbeatRefusal("REFUSED", str(getattr(status, "code", "job_not_found")))
+    state = wh.byoc_beat_state(status.state)
+    if state is None:
+        return HeartbeatRefusal("REFUSED", "job_finished")
+    binding = _stored_binding(
+        store, args, org, args.lease_record_id, "byoc_kubernetes", args.lease_id
+    )
+    if isinstance(binding, HeartbeatRefusal):
+        return binding
+    return _beat_once(store, binding, server_key, state)
+
+
+def _reap(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    provider_name: str,
+    port: vt.ProviderPort,
+    scope: str,
+    project_id: str | None,
+    *,
+    local: bool,
+    precheck: Callable[[Any], vt.TerminationResult | None] | None = None,
+) -> wh.ReapReport | HeartbeatRefusal:
+    attempts, deadline = _limits(args)
+    org = _canonical_uuid(args.organization_id)
+    store = HEARTBEAT_STORE(environ, org, None)
+    if store is None:
+        return HeartbeatRefusal("REFUSED", HEARTBEAT_STORE_NOT_CONFIGURED)
+    records = RECONCILIATION_STORE(environ, org, scope)
+
+    def terminate(stopped: Any) -> vt.TerminationResult:
+        refused = None if precheck is None else precheck(stopped)
+        if refused is not None:
+            return refused
+        request = vt.TerminationRequest(
+            organization_id=str(org),
+            project_id=stopped.project_id,
+            job_id=stopped.job_id,
+            # The provider's own id: the device lease itself, or the BYOC Job's lease id.
+            lease_id=stopped.lease_id if local else stopped.resource_id,
+            provider=provider_name,
+            request_id=f"reap-{uuid.uuid4()}",
+            holder_ref=stopped.holder_ref if local else None,
+            max_attempts=attempts,
+            deadline_seconds=deadline,
+        )
+        # A BYOC Job removed outside the provider clears only when FTF-0808-P2-F1's read-back
+        # finds its lease released (scope-checked); that read-back releases it, not this reap.
+        return _verified_run(port, records, request)
+
+    return wh.reap_expired(store, provider_name, terminate, project_id=project_id)
+
+
+def _lease_reap(
+    provider: LocalNvidiaProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.ReapReport | HeartbeatRefusal:
+    port = vt.adapt_local_nvidia_provider(provider)
+    return _reap(args, environ, "local_nvidia", port, _local_scope(), None, local=True)
+
+
+def _byoc_reap(
+    provider: BYOCKubernetesProvider, args: argparse.Namespace, environ: Mapping[str, str]
+) -> wh.ReapReport | HeartbeatRefusal:
+    """The BYOC reap under FTF-0808-P2-F1's scope rules: the live cluster scope (never the context
+    name), each stopped lease's stored scope checked before its termination (another cluster's or
+    namespace's lease, an unscoped one or an unreadable store is refused, never cleared), and the
+    records under that live scope."""
+    _canonical_uuid(args.project_id)
+    live = _byoc_live_scope(provider)
+    if not isinstance(live, str):
+        return HeartbeatRefusal("REFUSED", live.code)
+
+    def scope_check(stopped: Any) -> vt.TerminationResult | None:
+        refusal = _LEASE_SCOPE_REFUSALS.get(provider.lease_scope_now(stopped.resource_id, live))
+        return None if refusal is None else _refused_result(refusal)
+
+    port = vt.adapt_byoc_provider(provider)
+    return _reap(
+        args,
+        environ,
+        "byoc_kubernetes",
+        port,
+        live,
+        args.project_id,
+        local=False,
+        precheck=scope_check,
+    )
+
+
+def _heartbeat_command(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`device-lease heartbeat|reap-expired` and `byoc-kubernetes heartbeat|reap-expired`: build
+    the provider the verb needs (no machine probe; BYOC job leases only for the reap, which
+    releases them), run it, print the typed result and exit 0 only for ACCEPTED / REAPED."""
+    try:
+        org = _canonical_uuid(args.organization_id)
+        provider: LocalNvidiaProvider | BYOCKubernetesProvider
+        run: Callable[..., Any] | None = getattr(args, "lease_run", None)
+        if run is not None:
+            provider = LocalNvidiaProvider(
+                approved_paths=ApprovedLocalPaths.from_environment(environ),
+                work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+                min_free_storage_bytes=1,
+                object_store=None,
+                allow_development_host=False,
+                host=host,
+                lease_store=LEASE_STORE(environ, org),
+            )
+        else:
+            run = args.byoc_run
+            assert run is not None
+            provider = BYOCKubernetesProvider(
+                kubectl=KUBECTL_FACTORY(args.context),
+                organization_id=args.organization_id,
+                project_id=args.project_id,
+                namespace=args.namespace,
+                admission=None,
+                gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
+                controls=BYOC_CONTROLS,
+                events=_event_to_stderr,
+                job_leases=BYOC_JOB_LEASES(environ, org) if run is _byoc_reap else None,
+                identity_key=BYOC_IDENTITY_KEY(environ),
+            )
+        result = run(provider, args, environ)
+    except (ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    print(json.dumps(result.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if result.ok else EXIT_BLOCKED
+
+
+# The local lease store for the heartbeat command's provider; the task test swaps it for a double.
+LEASE_STORE: Callable[[Mapping[str, str], uuid.UUID], LeaseStore] = _sql_lease_store
 
 
 def _exact(value: object, keys: tuple[str, ...], name: str) -> dict[str, Any]:
