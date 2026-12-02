@@ -135,11 +135,11 @@ def verify_lora_loading(
     names = request.get("adapters", [])
     if type(names) is not list:
         raise _fail("adapter_config_invalid", "adapters_must_be_a_list")
-    by_binding: dict[str, LoraAdapterBinding] = {}
-    for binding in bindings:
-        if binding.name in by_binding or _NAME.fullmatch(binding.name) is None:
-            raise _fail("adapter_config_invalid", "binding_names_invalid")
-        by_binding[binding.name] = binding
+    by_binding = {binding.name: binding for binding in bindings}
+    if len(by_binding) != len(bindings) or any(
+        _NAME.fullmatch(name) is None for name in by_binding
+    ):
+        raise _fail("adapter_config_invalid", "binding_names_invalid")
     if set(by_binding) != set(names):
         # a binding for an adapter that is not requested, or an adapter with no binding
         raise _fail("adapter_not_approved", "adapter_set_differs_from_bindings")

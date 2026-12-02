@@ -92,13 +92,13 @@ class ToolNameResult:
 def _validate_name_set(value: object, *, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, Sequence) or isinstance(value, str | bytes):
         raise ToolNameGraderError(
-            f"{field_name} must be a sequence of tool-name strings, " f"not {type(value).__name__}"
+            f"{field_name} must be a sequence of tool-name strings, not {type(value).__name__}"
         )
     names: list[str] = []
     for item in value:
         if not isinstance(item, str) or not item:
             raise ToolNameGraderError(
-                f"every value in {field_name} must be a non-empty string, " f"not {item!r}"
+                f"every value in {field_name} must be a non-empty string, not {item!r}"
             )
         names.append(item)
     return tuple(names)

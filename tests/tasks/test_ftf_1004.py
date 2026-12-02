@@ -414,9 +414,13 @@ def main() -> int:
             ).ready,
         )
         check("no authentication is flagged unsafe", probe_with(plan, no_auth=True).unsafe)
-        check(
-            "wrong served name", not ll.LoraEngineProbe(plan).probe("127.0.0.1:1", "x", KEY).ready
-        )
+        server, endpoint = serve_engine()
+        try:
+            other = ll.LoraEngineProbe(plan).probe(endpoint, "other", KEY)
+        finally:
+            server.shutdown()
+            server.server_close()
+        check("a different served name is refused", other.code == "served_model_missing")
         check("engine down is not ready",
               not ll.LoraEngineProbe(plan).probe("127.0.0.1:1", SERVED, KEY).ready)  # fmt: skip
     finally:

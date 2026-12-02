@@ -188,8 +188,10 @@ _TYPE_CHECKERS: dict[str, Callable[[Any], bool]] = {
     "string": lambda value: isinstance(value, str),
     "number": _is_number,
     # JSON Schema 2020-12 treats 1.0 as an integer.
-    "integer": lambda value: (isinstance(value, int) and not isinstance(value, bool))
-    or (isinstance(value, float) and math.isfinite(value) and value.is_integer()),
+    "integer": lambda value: (
+        (isinstance(value, int) and not isinstance(value, bool))
+        or (isinstance(value, float) and math.isfinite(value) and value.is_integer())
+    ),
 }
 
 
