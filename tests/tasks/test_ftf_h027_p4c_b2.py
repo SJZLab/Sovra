@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -77,10 +78,15 @@ def _stand_in() -> tuple[int, _Server]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             state.requests += 1
+            body = b"ok"
+            if self.path.startswith("/v1/secret/data/"):  # OpenBao KV v2
+                body = json.dumps(
+                    {"data": {"data": {"api_key": "sk-dev"}, "metadata": {"version": 1}}}
+                ).encode()
             self.send_response(200)
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b"ok")
+            self.wfile.write(body)
 
         def log_message(self, *args: object) -> None:
             return
@@ -439,6 +445,58 @@ def test_vllm_route() -> None:
     )
 
 
+def test_secret_backend_guard() -> None:
+    """Certifier advisory 2 (FTF-H027-P4c-B): with no private boundary the OpenBao read goes
+    through the FTF-H006 guard -- a cloud-metadata or link-local address is refused (typed,
+    content-free, no request), while a local development server is still reached."""
+    from packages.litellm_client import secret_manager_integration as smi
+
+    cid = "FTF-H027-P4C-B2-SECRETS"
+    ref = "openbao://secret/factory/org1/api_key"
+    before = SERVER.requests
+    dev = _outcome(
+        partial(
+            smi.resolve_secret_ref,
+            ref,
+            config=smi.OpenBaoConfig(address=f"http://127.0.0.1:{PORT}", token="t"),
+        )
+    )
+    check(
+        cid,
+        f"no boundary: a local development OpenBao is read through the guard ({dev!r})",
+        dev == "sk-dev" and SERVER.requests - before == 1,
+    )
+    for label, address in (
+        ("the cloud-metadata address", "http://169.254.169.254"),
+        ("a link-local address", "http://169.254.10.10:8200"),
+    ):
+        out = _outcome(
+            partial(
+                smi.resolve_secret_ref,
+                ref,
+                config=smi.OpenBaoConfig(address=address, token="t"),
+            )
+        )
+        check(
+            cid,
+            f"no boundary: {label} is refused by the guard, typed and content-free ({out!r})",
+            type(out) is smi.SecretBackendRefusedError
+            and str(out) == "secret backend is not permitted by the connection policy"
+            and "169.254" not in str(out),
+        )
+    policy = smi.secret_backend_policy()
+    check(
+        cid,
+        f"the no-boundary policy is the stated one ({policy})",
+        policy.allowed_schemes == frozenset({"http", "https"})
+        and policy.allow_redirects is False
+        and policy.max_redirects == 0
+        and 8200 in (policy.allowed_ports or ())
+        and {str(n) for n in policy.explicit_private_allowlist}
+        == {"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"},
+    )
+
+
 def test_route() -> None:
     cid = "FTF-H027-P4C-B2-ROUTE"
     from fastapi import FastAPI
@@ -490,8 +548,31 @@ def test_route() -> None:
 CRUD = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_crud.py"
 ROUTES = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_routes.py"
 HELPER = ROOT / "packages" / "security" / "boundary_refusal.py"
+SECRETS = ROOT / "packages" / "litellm_client" / "secret_manager_integration.py"
 
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        SECRETS,
+        "the no-boundary secret read left raw",
+        r"(?s)        answer = guarded_fetch\(\n.*?\n        \)\n",
+        "        import types as _types\n\n"
+        "        with urllib.request.urlopen(request, timeout=timeout) as _raw:  # noqa: S310\n"
+        "            answer = _types.SimpleNamespace(\n"
+        "                status=_raw.status, headers=dict(_raw.headers), body=_raw.read()\n"
+        "            )\n",
+    ),
+    (
+        SECRETS,
+        "link-local addresses allowlisted for the secret backend",
+        r'    ipaddress\.ip_network\("fc00::/7"\),\n',
+        '    ipaddress.ip_network("fc00::/7"),\n    ipaddress.ip_network("169.254.0.0/16"),\n',
+    ),
+    (
+        SECRETS,
+        "a guard refusal reported as an outage",
+        r"    except OutboundPolicyError:\n        raise SecretBackendRefusedError\(",
+        "    except ZeroDivisionError:\n        raise SecretBackendRefusedError(",
+    ),
     (CRUD, "MLflow on the wrong surface", r'"mlflow": "registry"', '"mlflow": "data"'),
     (CRUD, "Argilla probe on another surface", r'surface="review"', 'surface="registry"'),
     (
@@ -607,6 +688,7 @@ def main() -> int:
     test_state()
     test_vllm_route()
     test_route()
+    test_secret_backend_guard()
     if (
         os.environ.get("FTFH027P4CB2_SUITE_FAULT") != "1"
         and not FAILURES

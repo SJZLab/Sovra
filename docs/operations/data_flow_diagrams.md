@@ -432,7 +432,7 @@ call_sites:
   - {module: packages.litellm_client.real_structured_output_probe, symbol: probe_structured_output, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.real_tool_call_probe, symbol: probe_tool_call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.route_attestation, symbol: attest_route, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: library-only}
-  - {module: packages.litellm_client.secret_manager_integration, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: secrets, flow: F10, wiring: live}
+  - {module: packages.litellm_client.secret_manager_integration, symbol: _open, transports: [guarded_fetch, urlopen_in_boundary], route: boundary_or_guard, surface: secrets, flow: F10, wiring: live}
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}

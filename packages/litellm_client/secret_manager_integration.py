@@ -75,6 +75,7 @@ enforcement point, since the backend alone would still serve it.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -87,6 +88,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
+
+from packages.security.outbound_guard import OutboundGuardError, guarded_fetch
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
 __all__ = [
     "OpenBaoConfig",
@@ -303,42 +307,82 @@ def _send_once(
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with _open(request, timeout) as response:
-            return response.status, dict(response.headers), response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, dict(exc.headers or {}), exc.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return _open(request, timeout)
+    except (urllib.error.URLError, TimeoutError, OSError, OutboundGuardError) as exc:
         raise SecretBackendError(f"secret backend request to {url_path} failed") from exc
 
 
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
 
 
-def _open(request: urllib.request.Request, timeout: float) -> Any:
-    """Plain urllib with no private boundary; through it on the `secrets` surface with one
-    (FTF-H027-P4c-B). The boundary module is imported only when it may apply (already
-    loaded, or the variable is present); once it may, the process's cached
-    `runtime_private_boundary()` decides. A refusal is `SecretBackendRefusedError`, raised
-    straight out of `_request`, so it is never retried."""
-    if (
-        "packages.security.privacy_boundary" not in sys.modules
-        and _BOUNDARY_ENV_VAR not in os.environ
-    ):
-        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
-    from packages.security.privacy_boundary import (
-        BOUNDARY_REFUSALS,
-        runtime_private_boundary,
-        urlopen_in_boundary,
+# A self-hosted OpenBao is commonly on loopback or a private network.
+_SECRET_BACKEND_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def secret_backend_policy() -> ConnectionPolicy:
+    """The FTF-H006 policy for the secret backend when no private boundary is configured
+    (FTF-H027-P4c-B2, certifier advisory): http or https (the configuration already demands
+    https in production), any port (OpenBao listens on 8200), no redirects, and the loopback
+    and private ranges a self-hosted OpenBao uses allowlisted. A cloud-metadata address is
+    refused by H006 whatever the allowlist, and so is any other address H006 refuses."""
+    return ConnectionPolicy(
+        name="secret-backend",
+        allowed_schemes=frozenset({"http", "https"}),
+        allowed_ports=frozenset(range(1, 65536)),
+        explicit_private_allowlist=_SECRET_BACKEND_PRIVATE_NETWORKS,
+        allow_redirects=False,
     )
 
-    try:
-        return urlopen_in_boundary(
-            request, boundary=runtime_private_boundary(), surface="secrets", timeout=timeout
+
+def _open(request: urllib.request.Request, timeout: float) -> tuple[int, Mapping[str, str], bytes]:
+    """One exchange with the secret backend, as `(status, headers, body)`. With a private
+    boundary configured, through it on the `secrets` surface (FTF-H027-P4c-B); a refusal is
+    `SecretBackendRefusedError`, raised straight out of `_request`, so it is never retried.
+    With none, through the FTF-H006 guard under `secret_backend_policy()` (FTF-H027-P4c-B2);
+    a policy refusal is the same `SecretBackendRefusedError` kind, never an outage. The
+    boundary module is imported only when it may apply (already loaded, or the variable is
+    present); once it may, the process's cached `runtime_private_boundary()` decides."""
+    if "packages.security.privacy_boundary" in sys.modules or _BOUNDARY_ENV_VAR in os.environ:
+        from packages.security.privacy_boundary import (
+            BOUNDARY_REFUSALS,
+            runtime_private_boundary,
+            urlopen_in_boundary,
         )
-    except BOUNDARY_REFUSALS:
+
+        boundary = runtime_private_boundary()
+        if boundary is not None:
+            try:
+                with urlopen_in_boundary(
+                    request, boundary=boundary, surface="secrets", timeout=timeout
+                ) as response:
+                    return response.status, dict(response.headers), response.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, dict(exc.headers or {}), exc.read()
+            except BOUNDARY_REFUSALS:
+                raise SecretBackendRefusedError(
+                    "secret backend is not permitted by the private boundary"
+                ) from None
+    try:
+        answer = guarded_fetch(
+            request.full_url,
+            secret_backend_policy(),
+            method=request.get_method(),
+            headers=dict(request.header_items()),
+            body=request.data if isinstance(request.data, bytes) else None,
+            timeout=timeout,
+        )
+    except OutboundPolicyError:
         raise SecretBackendRefusedError(
-            "secret backend is not permitted by the private boundary"
+            "secret backend is not permitted by the connection policy"
         ) from None
+    return answer.status, dict(answer.headers), answer.body
 
 
 def require_secret_backend_in_boundary(address: str | None, boundary: Any) -> None:
