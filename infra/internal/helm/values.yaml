@@ -1,0 +1,38 @@
+# FTF-R008-P2a -- values for the INTERNAL_PRODUCTION placement. Every image is pinned by digest;
+# every credential is a reference to a Secret the operator creates from the organisation's secret
+# store (never a value in this file).
+
+# TLS on every link (Control-plane ruling, 2026-12-02). By default the chart issues its own
+# placement CA and one certificate per service at render time (Helm genCA / genSignedCert): the CA
+# key exists only while rendering and is never stored. The set is all-or-nothing: an install that
+# finds every certificate Secret keeps them all; a missing one, or `rotate: true`, regenerates the
+# whole set under a new CA, and every pod rolls (checksum annotation). See README.md, "Limits".
+tls:
+  # Regenerate every certificate under a new CA on the next install or upgrade.
+  rotate: false
+  # Validity of the generated CA and certificates, in days.
+  days: 365
+  # Operators with their own PKI: the name of an existing `kubernetes.io/tls` Secret for every
+  # service below, and of a Secret holding the CA bundle (key `ca.crt`). When `enabled`, the chart
+  # generates nothing and the render fails if any name is missing.
+  existingSecrets:
+    enabled: false
+    caBundle: ""
+    services: {}
+  # The services that terminate TLS, each with the in-cluster DNS names its certificate carries
+  # (service name, namespace-qualified and cluster-qualified; no wildcard).
+  services:
+    - factory-api
+    - factory-web
+    - postgres
+    - redis
+    - seaweedfs-mlflow
+    - seaweedfs-factory
+    - openbao
+    - mlflow
+    - opensearch
+    - argilla-server
+    - temporal
+
+# The cluster domain used in certificate names.
+clusterDomain: cluster.local

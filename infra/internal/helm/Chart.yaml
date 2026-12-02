@@ -1,0 +1,11 @@
+# FTF-R008-P2a -- the INTERNAL_PRODUCTION placement (FINE_TUNING_FACTORY_RELEASE_1.md Section 71.1,
+# 79.2): the Factory and its in-cluster components as one version-pinned Helm chart. No sub-chart,
+# no dependency pulled from a repository, no operator: everything this chart renders is in this
+# directory. The organisation's replicated PostgreSQL and object store are provided dependencies
+# (Control-plane ruling D3), not deployed by this chart.
+apiVersion: v2
+name: sovra-internal
+description: Sovra Model Factory, INTERNAL_PRODUCTION placement
+type: application
+version: 0.1.0
+appVersion: "r1"
