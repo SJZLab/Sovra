@@ -20,6 +20,7 @@ import type { Route } from "./browser/ftf_0520_entry";
 import {
   axeProblems,
   keyboardProblems,
+  mirrorWalk,
   overflowProblems,
   regionScrollProblems,
   rtlProblems,
@@ -295,6 +296,29 @@ describe("[F0520-BROWSER] states, headings and bilingual behaviour in a real bro
     }
   }, 60_000);
 
+  test("P4-F1 every section's Reload keeps focus on that section's heading (en and ar)", async () => {
+    for (const locale of ["en", "ar"] as Locale[]) {
+      const page = await openState(find("every load fails"), locale, "light");
+      try {
+        for (const key of ["lineage", "quality", "mapping", "splits", "review"]) {
+          await page.getByTestId(`${key}-error-reload`).focus();
+          await page.keyboard.press("Enter");
+          await page.getByTestId(`${key}-error`).waitFor({ state: "visible" });
+          const at = await page.evaluate(() => {
+            const el = document.activeElement as HTMLElement;
+            return {
+              tag: el.tagName,
+              section: el.closest("section")?.getAttribute("data-testid") ?? null,
+            };
+          });
+          expect(at, `${locale} ${key}`).toEqual({ tag: "H2", section: `section-${key}` });
+        }
+      } finally {
+        await page.close();
+      }
+    }
+  }, 90_000);
+
   test("NEG1 nothing recorded yet shows Validation required twice and no success word or badge", async () => {
     const page = await openState(find("nothing recorded yet"), "en", "light");
     try {
@@ -386,32 +410,15 @@ describe("[F0520-BROWSER] states, headings and bilingual behaviour in a real bro
           );
         });
         expect(firstCellRightAligned, id).toBe(true);
-        // Forward and reverse keyboard order are mirror images of each other.
-        const walk = async (key: string, n: number) => {
-          const seen: string[] = [];
-          for (let i = 0; i < n; i++) {
-            await page.keyboard.press(key);
-            seen.push(
-              await page.evaluate(() => {
-                const el = document.activeElement as HTMLElement;
-                return `${el.tagName}|${el.getAttribute("data-testid") ?? ""}|${el.textContent?.slice(0, 20) ?? ""}`;
-              }),
-            );
-          }
-          return seen;
-        };
-        const count = await page.evaluate(
-          () =>
-            Array.from(
-              document.querySelectorAll(
-                '[data-testid="dataset-report"] button, [data-testid="dataset-report"] a[href], [data-testid="dataset-report"] [tabindex="0"]',
-              ),
-            ).length,
-        );
-        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-        const forward = await walk("Tab", count);
-        const backward = await walk("Shift+Tab", count - 1);
-        expect(backward, id).toEqual(forward.slice(0, -1).reverse());
+        // Forward and reverse keyboard order are mirror images of each other, walked between two
+        // sentinels so the result never depends on the browser's end-of-document behaviour.
+        const { forward, backward } = await mirrorWalk(page, '[data-testid="dataset-report"]');
+        expect(forward.at(-1), id).toMatch(/^BUTTON\|walk-end\|/);
+        expect(forward.length, id).toBeGreaterThan(3);
+        expect(backward, id).toEqual([
+          ...forward.slice(0, -1).reverse(),
+          "BUTTON|walk-start|walk-start",
+        ]);
       } finally {
         await page.close();
       }
