@@ -979,6 +979,31 @@ def section_law17(live: Live) -> None:
             and r.json.get("status") == "completed",
         )
 
+        # The store's state updates are per export: an outage on one export never touches another
+        # pending one, and a verdict on one never fails another.
+        def stamp(key: str) -> Any:
+            return env.rows(
+                "SELECT status, last_error, updated_at FROM review_exports WHERE idempotency_key = :k",
+                k=key,
+            )[0]
+
+        world.server.stop()
+        try:
+            c.call("POST", coll, "admin", body(name="out-a"), key="p4-k-out-a")
+            held = stamp("p4-k-out-a")
+            c.call("POST", coll, "admin", body(name="out-b"), key="p4-k-out-b")
+            check(
+                f"Y8: an outage on one export leaves another pending export untouched ({held} -> {stamp('p4-k-out-a')})",
+                held[0] == "pending" and stamp("p4-k-out-a") == held,
+            )
+        finally:
+            world.server.start()
+        r = c.call("POST", coll, "admin", body(name="dup-again"), key="p4-k-dup-again")
+        check(
+            f"Y8: a verdict on one export never fails another pending one ({r.detail} {stamp('p4-k-out-a')})",
+            r.detail == "duplicate_export" and stamp("p4-k-out-a") == held,
+        )
+
         # Six concurrent requests with one new key over a new read: one completion, the rest
         # replays or a typed conflict -- never two 201s.
         world.respond(queue, 1, data, erin, "accept")

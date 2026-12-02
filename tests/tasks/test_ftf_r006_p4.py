@@ -1400,6 +1400,29 @@ def test_h_law17_and_refusals() -> None:
             and resumed.json()["last_error"] is None,
         )
 
+        def stamp(key: str) -> Any:
+            return env.sql(
+                "SELECT status, last_error, updated_at FROM review_exports WHERE idempotency_key = :k",
+                k=key,
+            )[0]
+
+        env.server.healthy = False
+        r.post(queue.id, "p4-key-out-a", name="out-a")
+        held = stamp("p4-key-out-a")
+        r.post(queue.id, "p4-key-out-b", name="out-b")
+        env.server.healthy = True
+        check(
+            "H",
+            "an outage on one export leaves another pending export untouched",
+            held[0] == "pending" and stamp("p4-key-out-a") == held,
+        )
+        dup = r.post(queue.id, "p4-key-dup-again", name="dup-again")
+        check(
+            "H",
+            f"a verdict on one export never fails another pending one ({dup.json().get('detail')})",
+            dup.json().get("detail") == "duplicate_export" and stamp("p4-key-out-a") == held,
+        )
+
         before = env.counts()
         for label, setup, status, code in (
             ("a bad target purpose", lambda: None, 400, "target_purpose_refused"),
