@@ -17,7 +17,7 @@ Downgrade is refused while any lease carries a digest (it would drop where that 
 FORCE is lifted only inside the (transactional) downgrade to see every tenant's rows.
 
 Revision ID: 0055_byoc_lease_scope
-Revises: 0052_compute_reconciliations
+Revises: 0053_preflight_calibrations
 Create Date: 2026-12-02
 """
 
@@ -28,9 +28,9 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0055_byoc_lease_scope"
-# Temporary parent: 0054_serving_deployments (FTF-1003-P2) is ahead of this in the chain and is
-# not on main yet; the control plane restacks this onto it before merge.
-down_revision = "0052_compute_reconciliations"
+# Temporary parent: main's head 0053. 0054_serving_deployments (FTF-1003-P2) is ahead of this in
+# the chain and is not on main yet; the control plane restacks or reorders before merge.
+down_revision = "0053_preflight_calibrations"
 branch_labels = None
 depends_on = None
 

@@ -9684,8 +9684,11 @@ FTF-0703:
     FTF-0806. Slice FTF-0703-P1 (PR #1173): estimate_training, called by the POST
     /training/estimate route mounted in apps/api/app/main.py; FTF-0806 estimate_compute per
     recorded device, dated FTF-1301 rate, uncertainty and the Section 70.3 paid-start verdict.
-    NOT COUNTED: the measured preflight calibration (FTF-0703-P2) and the estimate on a real GPU
-    (BLOCKED_EXTERNAL on a host without an NVIDIA GPU, as FTF-0806).
+    Slice FTF-0703-P2 (PR #1188): the measured preflight calibration (migration 0053,
+    workers/training/preflight_calibration.py, the preflight-calibration worker entry) is the
+    estimate's throughput for the very device it was measured on. Real-GPU clauses proven on a
+    simulated GPU and owed on real hardware (CLAUDE.md "GPU evidence until release"); the live
+    path is BLOCKED_EXTERNAL on a host without an NVIDIA GPU.
   proof_state: L1-PROVEN
   proving_symbol: estimate_training
   proving_test: tests/tasks/test_ftf_0703.py

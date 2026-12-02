@@ -574,6 +574,7 @@ def main() -> None:
     )
 
     # --- the downgrade is refused while a record exists ---
+    before = p2._alembic(["current"], migration_url).stdout
     down = p2._alembic(["downgrade", PARENT], migration_url)
     check(
         f"a downgrade while records exist is refused\n{down.stderr[-300:]}",
@@ -585,8 +586,10 @@ def main() -> None:
         flags["relforcerowsecurity"] is True,
     )
     current = p2._alembic(["current"], migration_url).stdout
-    # FTF-0808-P2-F1: 0055 now sits above 0052, so "unchanged" is the head, not 0052 itself.
-    check(f"...and the database is still at its head {heads[0]}", heads[0] in current)
+    check(
+        f"...and the database is still where it was ({before.strip()}), on {REVISION}'s chain",
+        current == before and bool(before.strip()),
+    )
     lease_scope_0055(env, owner, factory, migration_url, org_a, org_b)
     _finish()
 
@@ -723,7 +726,15 @@ def lease_scope_0055(
         "the lease releases as before and keeps its digest",
         released[0].state == "released" and released[0].scope_digest == right,
     )
-    down = p2._alembic(["downgrade", "0052_compute_reconciliations"], migration_url)
+    newer, _ = jobs.acquire("holder-0055-b", res, right)
+    newest = jobs.find(res)
+    check(
+        "a second lease of the same Job: find answers the newest (by the epoch sequence)",
+        newest is not None
+        and (newest.lease_record_id, newest.state) == (newer.lease_record_id, "active")
+        and newer.fencing_epoch > row.fencing_epoch,
+    )
+    down = p2._alembic(["downgrade", "0053_preflight_calibrations"], migration_url)
     check(
         f"a downgrade below 0055 is refused while a lease carries a digest\n{down.stderr[-300:]}",
         down.returncode != 0 and "compute_device_leases_scope_digest_present" in down.stderr,
