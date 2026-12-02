@@ -3097,11 +3097,13 @@ def section_n() -> None:
                 f"{why} propagates as itself (never 'a beat won')",
                 raised is error and len(session.expunged) == 1,
             )
-        try:
-            ucs.UnbeatenClaimError("made_up")
-            unknown = False
-        except ValueError:
-            unknown = True
+        unknown = True
+        for bad in ("made_up", "NOT_EXPIRED", " not_expired"):
+            try:
+                ucs.UnbeatenClaimError(bad)
+                unknown = False
+            except ValueError:
+                pass
         check(
             "N8",
             "an unknown claim error code is refused",
@@ -3120,9 +3122,9 @@ def section_n() -> None:
             listed == [ucs.ClaimedLease(str(lease_id), "local_nvidia", "holder-1", 7)]
             and db.calls[0][1].endswith(
                 "FROM compute_device_leases JOIN compute_lease_heartbeats ON compute_lease_heartbeats.lease_id = compute_device_leases.id "
-                "\nWHERE compute_device_leases.organization_id = %(organization_id_1)s::UUID "
+                "\nWHERE compute_device_leases.provider = %(provider_1)s AND compute_device_leases.state = %(state_1)s "
+                "AND compute_device_leases.organization_id = %(organization_id_1)s::UUID "
                 "AND compute_lease_heartbeats.organization_id = %(organization_id_2)s::UUID "
-                "AND compute_device_leases.provider = %(provider_1)s AND compute_device_leases.state = %(state_1)s "
                 "AND compute_lease_heartbeats.job_id IS NULL AND compute_lease_heartbeats.reaped_at IS NOT NULL "
                 "ORDER BY compute_lease_heartbeats.reaped_at, compute_lease_heartbeats.lease_id"
             ),
@@ -3216,6 +3218,17 @@ def section_n() -> None:
         (r.status, r.code, r.provider, r.alerts_undelivered)
         == ("BLOCKED", "lease_store_unavailable", "local_nvidia", 1)
         and r.to_dict()["provider"] == "local_nvidia",
+    )
+    claims = Claims(unbeaten=[a], lost={a: "lease_has_heartbeat"}, holders={a: ["h", "active"]})
+    claims.fail = "claimed"
+    result, *_ = local([t4.ORG], claims=claims, port=LocalPort(claims.holders))
+    r = result.organizations[0][1]
+    check(
+        "N15b",
+        "a pass BLOCKED after a lost claim keeps that finding and terminated nothing",
+        r.status == "BLOCKED"
+        and [(f.lease_id, f.classification) for f in r.findings] == [(a, "claim_lost")]
+        and r.terminations == (),
     )
     claims = Claims(unbeaten=[a], lost={a: "lease_has_heartbeat"}, holders={a: ["h", "active"]})
     result, w, *_ = local(

@@ -73,7 +73,7 @@ class UnbeatenClaimError(Exception):
     """A refusal with a stable `code`; the text is the code and nothing else."""
 
     def __init__(self, code: str) -> None:
-        if code not in ERROR_CODES:
+        if ERROR_CODES.get(code) is None:
             raise ValueError("unknown unbeaten claim error code")
         super().__init__(code)
         self.code = code
@@ -188,12 +188,11 @@ def claimed_unbeaten(
         raise UnbeatenClaimError("invalid_request")
     statement: Any = (
         select(ComputeDeviceLease)
+        .filter_by(provider=provider, state="active")
         .join(LeaseHeartbeatRow, LeaseHeartbeatRow.lease_id == ComputeDeviceLease.id)
         .where(
             ComputeDeviceLease.organization_id == context.organization_id,
             LeaseHeartbeatRow.organization_id == context.organization_id,
-            ComputeDeviceLease.provider == provider,
-            ComputeDeviceLease.state == "active",
             LeaseHeartbeatRow.job_id.is_(None),
             LeaseHeartbeatRow.reaped_at.is_not(None),
         )

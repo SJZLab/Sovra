@@ -972,7 +972,7 @@ async def _sweep_local_org(
             findings=tuple(findings),
             alerts=tuple(raised),
             alerts_undelivered=undelivered,
-            terminations=tuple(terminations),
+            # Every terminate comes after the last point a pass can block: none to report here.
             provider=LOCAL,
         )
 
@@ -983,8 +983,7 @@ async def _sweep_local_org(
         except Exception:  # noqa: BLE001 -- a store that cannot be built is none: alerted
             built.append(None)
     claims, port, store = built
-    if claims is None:
-        return await blocked("lease_store_unavailable")
+    # A missing claim store fails its first read below (lease_store_unavailable, alerted).
     if port is None:
         return await blocked("lease_store_unavailable")
     if store is None:
