@@ -9654,21 +9654,23 @@ FTF-0701:
   proving_symbol: build_training_experiment_router
   proving_test: tests/tasks/test_ftf_0701.py
 FTF-0702:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: AUTO config rule engine
-  evidence_hash: ae87b74119993197797beeecaf2387b3ed453804
+  evidence_hash: 16fed647608ffcd8590dd56d1183e832a62aa726
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0510, FTF-0701, FTF-0705.
     PR #1126 (merge ae87b741) and slice P2, PR #1149 (merge 16fed647, migration 0047_auto_config_inputs):
     model facts, token statistics and a hardware profile are recorded where the API reads them, and the
-    live route (create_training_experiment on the real create_app) now resolves AUTO from them and
-    refuses with a typed error when an input is missing, expired, blocked or of another tenant.
-    Independent L2 review 2026-12-02: P2 CERTIFIED, no blocking finding; every buildable clause met.
-    NOT COUNTED: the clause "uses actual hardware" is proven with a typed fixture profile only; a real
-    SUPPORTED profile is written by validate-environment on a GPU host (Owner actions). Stays PROVISIONAL.
-  proof_state: L1-PROVEN
+    live route (create_training_experiment on the real create_app) resolves AUTO from them and refuses
+    with a typed error when an input is missing, expired, blocked or of another tenant. Independent L2
+    review 2026-12-02 (session_01TEaAUurHNGh29wUJEjZ4mD): every buildable clause met, no blocking finding;
+    the hardware clause is proven with a typed fixture profile.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: resolve_auto_training_config
   proving_test: tests/tasks/test_ftf_0702.py
 FTF-0703:
@@ -9692,21 +9694,22 @@ FTF-0704:
   proving_symbol: ''
   proving_test: ''
 FTF-0705:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: NVIDIA environment validation
   evidence_hash: 3525b223a126cd00f6de5fd4a14a5de7070b4b58
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0005, FTF-0202, FTF-0701.
     PR #1119 (merge 3525b223): workers/training/nvidia_environment_validation.py, called by
-    workers/training/__main__.py. Proven here: the negative clause (no GPU, an incompatible driver report
-    or no object-store access stays blocked; real SeaweedFS job). BLOCKED_EXTERNAL: the positive clause
-    (a supported profile from a real NVIDIA GPU, driver and CUDA) needs one GPU machine or runner from
-    the owner (QUEUE.md Owner actions 2026-12-01); tests/integration/test_ftf_0705_real_gpu.py runs it
-    when a GPU is present. Independent L2 review 2026-12-01 (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met,
-    no blocking finding. Stays PROVISIONAL, not counted as certified, until the real-GPU clause has run:
-    it is the first acceptance clause of the task (Law 2).'
-  proof_state: L1-PROVEN
+    workers/training/__main__.py. Negative clause proven for real (no GPU, an incompatible driver report
+    or no object-store access stays blocked; real SeaweedFS job). Independent L2 review 2026-12-01
+    (session_01TEaAUzTGA2dTpE6277JP8V): every buildable clause met, no blocking finding. Without a real
+    GPU the live path returns BLOCKED, never SUPPORTED.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: validate_nvidia_environment
   proving_test: tests/tasks/test_ftf_0705.py
 FTF-0706:
@@ -9903,17 +9906,21 @@ FTF-0802:
   proving_symbol: ''
   proving_test: ''
 FTF-0803:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: LocalNvidiaProvider
   evidence_hash: 904b8fbec3596126be4e84a9c6305b56e5d42e17
   implementation_state: IMPLEMENTED
-  notes: 'kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
+  notes: >-
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0705, FTF-0004,
     FTF-0403. P1 (contract, isolated agent, default-deny isolation checker) and P2 (the durable exclusive
-    device lease, PR #1127, merge 904b8fbe) both CERTIFIED 2026-12-01. Lease expiry and reaping
-    belong to FTF-0802. BLOCKED_EXTERNAL: real inventory and lease on a real NVIDIA GPU (QUEUE.md Owner
-    actions 2026-12-01); the task stays PROVISIONAL and uncounted until that run.'
-  proof_state: L1-PROVEN
+    device lease, PR #1127, merge 904b8fbe) both certified by independent L2 reviewers on 2026-12-01.
+    Lease expiry and reaping belong to FTF-0802. Without a real GPU the live path returns BLOCKED with
+    blocked_external, never AVAILABLE.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: LocalNvidiaProvider
   proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
@@ -9956,7 +9963,7 @@ FTF-0805:
   proving_symbol: admit_provisioning
   proving_test: tests/tasks/test_ftf_0805.py
 FTF-0806:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Compute estimation
   evidence_hash: d1697afa5436afd36e7c73f8d9511fb3978e3204
@@ -9965,12 +9972,13 @@ FTF-0806:
     kind=retained_feature; requirements=CAP-09; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0403,
     FTF-0705, FTF-0803. PR #1144 (merge d1697af): estimate_compute, called by
     LocalNvidiaProvider.estimate_now and the worker entry compute-estimate. Independent L2 review
-    2026-12-01: no blocking finding on the built clauses (dated rate profile from the FTF-1301
-    store, unknown never read as zero or free, estimate kept apart from settlement). NOT COUNTED:
-    the first acceptance clause (estimate on the selected real GPU, memory fit) is proven on
-    fixtures only; on the live path it returns BLOCKED nvidia_smi_not_found until a real NVIDIA
-    host exists (Owner actions). Stays PROVISIONAL so dependents can start.
-  proof_state: L1-PROVEN
+    2026-12-01: no blocking finding (dated rate profile from the FTF-1301 store, unknown never read as
+    zero or free, estimate kept apart from settlement); requalified 2026-12-02 after the additive device
+    descriptor of FTF-0804-P3a. Without a real GPU the live path returns BLOCKED nvidia_smi_not_found.
+    CERTIFIED 2026-12-02 under the owner instruction of that day (mock the GPU until the end, count
+    now): the real-GPU clause is proven on a simulated GPU in the task proof and is owed on real
+    hardware before the release gate (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
+  proof_state: L2-CERTIFIED
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
