@@ -69,6 +69,7 @@ from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 import app.reviews.review_export_routes as routes  # noqa: E402
 import app.reviews.review_export_store as xstore  # noqa: E402
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
+from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E402
 from app.datasets.dataset_mapping_store import MappingStoreError  # noqa: E402
 from app.datasets.dataset_source_connection_routes import DATASET_SOURCE_ROLES  # noqa: E402
 from app.datasets.dataset_upload_store import DatasetNotFoundError  # noqa: E402
@@ -725,7 +726,11 @@ class Routes:
         self.owner_calls: list[uuid.UUID] = []
         harness = self
 
+        self.tenant_error = False
+
         def passthrough(session: Any, organization_id: Any, statement: Any, params: Any = None):
+            if harness.tenant_error:
+                raise TenantContextError("no tenant context")
             if organization_id != env.org:
                 raise AssertionError("a route statement was scoped to the wrong organization")
             raw = statement.text if hasattr(statement, "text") else str(statement)
@@ -1235,7 +1240,14 @@ def test_h_law17_and_refusals() -> None:
         ):
             setup()
             purpose = "baseline_only" if label == "a bad target purpose" else "validation"
+            resolved = len(r.mapping_calls)
             got = r.post(queue.id, f"p4-key-ref-{abs(hash(label)) % 10**8}", purpose=purpose)
+            if code == "sealed_purpose_refused":
+                check(
+                    "H",
+                    f"{label}: refused before any mapping is resolved",
+                    len(r.mapping_calls) == resolved,
+                )
             check(
                 "H",
                 f"{label} -> {status} {code} ({got.status_code} {got.text[:120]})",
@@ -1289,6 +1301,284 @@ def test_h_law17_and_refusals() -> None:
         )
 
 
+# ------------------------------------------------------------------- I exactness pins
+
+
+def _full_env() -> dict[str, str]:
+    import test_ftf_0103a as t0103a
+
+    return t0103a._full_app_env()
+
+
+def test_i_create_app_and_defaults() -> None:
+    import os
+
+    import test_ftf_0103a as t0103a
+
+    env = _full_env()
+    added = set(env) - set(os.environ)
+    old = {k: os.environ[k] for k in env if k in os.environ}
+    os.environ.update(env)
+    try:
+        import app.main as main_module
+
+        app = main_module.create_app()
+    finally:
+        for key in added:
+            os.environ.pop(key, None)
+        os.environ.update(old)
+    check("I", "the real create_app() returns an app", isinstance(app, FastAPI))
+    client = TestClient(app, raise_server_exceptions=False)
+    url = BASE.format(organization_id=ORG, project_id=uuid.uuid4(), queue_id=uuid.uuid4())
+    for method, path in (("GET", url), ("GET", url + f"/{uuid.uuid4()}"), ("POST", url)):
+        got = client.request(
+            method,
+            path,
+            json={"target_purpose": "training", "dataset_name": "x"} if method == "POST" else None,
+            headers={"X-Sovra-Subject": "admin"},
+        )
+        check(
+            "I",
+            f"the real app serves {method} {path[-12:]} behind the real session (401)",
+            (got.status_code, got.json().get("detail")) == (401, "not_authenticated"),
+        )
+    before = len(t0103a.FAILURES)
+    t0103a.test_create_app_honours_the_production_flag()
+    check(
+        "I",
+        "create_app() still honours the production flag (FTF-0103A check)",
+        len(t0103a.FAILURES) == before,
+    )
+
+    check(
+        "I",
+        "the default Argilla policy is named for this route",
+        routes._default_policy().name == "argilla-review-export",
+    )
+    saved = {
+        k: os.environ.get(k)
+        for k in (
+            "SOVRA_OPENBAO_ADDR",
+            "SOVRA_OPENBAO_TOKEN",
+            "SOVRA_UPLOAD_S3_ENDPOINT",
+            "SOVRA_UPLOAD_S3_BUCKET",
+            "SOVRA_UPLOAD_S3_ACCESS_KEY",
+            "SOVRA_UPLOAD_S3_SECRET_KEY",
+        )
+    }
+    try:
+        for key in saved:
+            os.environ.pop(key, None)
+        check("I", "no OpenBao configured -> None", routes._default_openbao() is None)
+        check("I", "no storage configured -> None", routes._default_storage() is None)
+        os.environ.update(
+            {
+                "SOVRA_OPENBAO_ADDR": "https://bao.internal.example:8200",
+                "SOVRA_OPENBAO_TOKEN": "t-123",
+                "SOVRA_UPLOAD_S3_ENDPOINT": "https://s3.internal.example:9000",
+                "SOVRA_UPLOAD_S3_BUCKET": "datasets",
+                "SOVRA_UPLOAD_S3_ACCESS_KEY": "a",
+                "SOVRA_UPLOAD_S3_SECRET_KEY": "b",
+            }
+        )
+        bao = routes._default_openbao()
+        check(
+            "I",
+            "a configured OpenBao is read from the environment",
+            bao is not None and bao.address.startswith("https://bao.internal.example"),
+        )
+        store = routes._default_storage()
+        check(
+            "I",
+            "configured storage is read from the environment",
+            store is not None and store.bucket == "datasets",
+        )
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def test_i_exact_matching() -> None:
+    for code in ("not_found", "invalid_body", "request_too_large", "argilla_unavailable"):
+        for variant in (code.upper(), f" {code}", f"{code} "):
+            check(
+                "I",
+                f"_status_for({variant!r}) is not {code}'s status",
+                routes._status_for(variant) == 409,
+            )
+    i1, r1, r2 = uuid.UUID(int=1), uuid.UUID(int=11), uuid.UUID(int=12)
+    base = [(i1, r1, "a" * 64, "accept", True)]
+    exported = {(i1, r1, "a" * 64)}
+    check(
+        "I",
+        "an ineligible accept beside an eligible one is not an approval",
+        routes.changed_reasons(
+            item_statuses=["pending"],
+            responses=[*base, (i1, r2, "b" * 64, "accept", False)],
+            exported=exported,
+        )
+        == [],
+    )
+    check(
+        "I",
+        "a decision that is not exactly 'accept' is not an approval",
+        routes.changed_reasons(
+            item_statuses=["pending"],
+            responses=[(i1, r1, "a" * 64, "Accept", True)],
+            exported=exported,
+        )
+        == ["approvals_changed"],
+    )
+    check(
+        "I",
+        "an item status that is not exactly 'pending' is drift",
+        routes.changed_reasons(item_statuses=["Pending"], responses=base, exported=exported)
+        == ["review_item_drift"],
+    )
+    row = SimpleNamespace(
+        _mapping={"ID": uuid.UUID(int=5), "Created_At": None, "id": uuid.UUID(int=6)},
+        status="Completed",
+        id=uuid.UUID(int=6),
+    )
+    body = routes._serialize(row, None)
+    check(
+        "I",
+        "only the exact id / time column names are converted",
+        body["ID"] == uuid.UUID(int=5) and body["id"] == str(uuid.UUID(int=6)),
+    )
+    check(
+        "I",
+        "a status that is not exactly 'completed' gets no drift flag",
+        routes._export_view(None, None, None, row)["source_changed_since_export"] is None,
+    )
+    check(
+        "I",
+        "an unknown code is a 500 internal_error, never a guessed status",
+        (routes._error("Not_Found").status_code, json.loads(routes._error("Not_Found").body))
+        == (500, {"detail": "internal_error"}),
+    )
+    roles = {"admin": Role.WORKSPACE_ADMIN, "ml": Role.ML_ENGINEER}
+    client = _client(roles)
+    url = BASE.format(organization_id=ORG, project_id=uuid.uuid4(), queue_id=uuid.uuid4())
+    client.cookies.set("sovra_session", "valid:admin")
+    filler = 16 * 1024 - len(
+        json.dumps({"target_purpose": "training", "dataset_name": ""}, separators=(",", ":"))
+    )
+    raw = json.dumps(
+        {"target_purpose": "training", "dataset_name": "x" * filler}, separators=(",", ":")
+    ).encode()
+    got = client.post(
+        url,
+        content=raw,
+        headers={"Content-Type": "application/json", "Idempotency-Key": "p4-key-size"},
+    )
+    check(
+        "I",
+        f"a body of exactly the limit ({len(raw)} bytes) is not 413",
+        len(raw) == 16 * 1024 and got.status_code != 413,
+    )
+    client.cookies.set("sovra_session", "valid:ml")
+    check("I", "limit=200 is accepted (not 400)", client.get(url + "?limit=200").status_code != 400)
+
+
+def test_i_route_edges() -> None:
+    with harness(records=2) as (env, r):
+        bob = env.reviewer("bob")
+        queue = P3T.reviewed(env, {0: [(bob, "accept")]})
+        r.tenant_error = True
+        for label, got in (
+            ("list", r.get(queue.id)),
+            ("get", r.get(queue.id, uuid.uuid4())),
+            ("create", r.post(queue.id, "p4-key-tenant")),
+        ):
+            check(
+                "I",
+                f"a refused tenant context on {label} is 404 not_found",
+                (got.status_code, got.json()) == (404, {"detail": "not_found"}),
+            )
+        r.tenant_error = False
+
+        def insert(key: str, status: str, failure: str | None) -> str:
+            export_id = str(uuid.uuid4())
+            env.sql(
+                "INSERT INTO review_exports (id, organization_id, project_id, queue_id, idempotency_key, target_purpose, target_dataset_name, export_mapping_sha256, status, failure_code, created_by) VALUES (:i, :o, :p, :q, :k, 'training', 'reviewed', :m, :s, :f, 'someone')",
+                i=export_id,
+                o=env.org,
+                p=env.project,
+                q=queue.id,
+                k=key,
+                m="0" * 64,
+                s=status,
+                f=failure,
+            )
+            return export_id
+
+        insert("p4-key-odd-pending", "PENDING", None)
+        got = r.post(queue.id, "p4-key-odd-pending")
+        check(
+            "I",
+            "only exactly 'pending' resumes; any other stored status is a replay",
+            got.status_code == 200 and got.json()["replayed"] is True and r.owner_calls == [],
+        )
+        insert("p4-key-odd-failed", "FAILED", "duplicate_export")
+        got = r.post(queue.id, "p4-key-odd-failed")
+        check(
+            "I",
+            "only exactly 'failed' replays as a failure",
+            got.status_code == 200 and got.json()["status"] == "FAILED",
+        )
+
+        raced = insert("p4-key-raced", "failed", "duplicate_export")
+        saved = routes.create_review_export
+        routes.create_review_export = lambda *a, **k: SimpleNamespace(id=uuid.UUID(raced))
+        try:
+            got = r.post(queue.id, "p4-key-raced-2")
+        finally:
+            routes.create_review_export = saved
+        check(
+            "I",
+            f"a store result that is a failed row is answered as that failure, replayed ({got.status_code})",
+            got.status_code == 409
+            and got.json()["detail"] == "duplicate_export"
+            and got.json()["replayed"] is True
+            and got.json()["export"]["id"] == raced,
+        )
+
+        pending = insert("p4-key-weird", "pending", None)
+        env.sql(
+            "UPDATE review_exports SET last_error = 'argilla_unavailable' WHERE id = :i", i=pending
+        )
+
+        def weird(code: str) -> Any:
+            def fail(*a: Any, **k: Any) -> Any:
+                exc = xstore.ReviewExportError("argilla_unavailable")
+                exc.code = code
+                raise exc
+
+            return fail
+
+        for code, shows in (
+            ("Queue_Not_Found", False),
+            (" argilla_unavailable", False),
+            ("argilla_unavailable", True),
+        ):
+            routes.create_review_export = weird(code)
+            try:
+                got = r.post(queue.id, "p4-key-weird")
+            finally:
+                routes.create_review_export = saved
+            body = got.json()
+            expected = (503, "argilla_unavailable") if shows else (500, "internal_error")
+            check(
+                "I",
+                f"store code {code!r} -> {expected} with the row shown={shows} ({got.status_code} {body.get('detail')})",
+                (got.status_code, body["detail"]) == expected and ("export" in body) is shows,
+            )
+
+
 def main() -> None:
     for test in (
         test_a_wiring,
@@ -1301,6 +1591,9 @@ def main() -> None:
         test_h_create_replay_and_identity,
         test_h_v3_at_read_time,
         test_h_law17_and_refusals,
+        test_i_create_app_and_defaults,
+        test_i_exact_matching,
+        test_i_route_edges,
     ):
         try:
             test()

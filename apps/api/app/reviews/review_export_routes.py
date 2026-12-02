@@ -446,11 +446,16 @@ def _read_by_key(session: Session, context: TenantContext, queue: _Queue, key: s
 
 
 def _error(code: str, export: dict[str, Any] | None = None, **extra: Any) -> JSONResponse:
+    """`code` must be one of `ERROR_STATUS`; anything else is answered as a 500
+    `internal_error` (fail closed, never a guessed status)."""
+    status = ERROR_STATUS.get(code)
+    if status is None:
+        code, status = "internal_error", 500
     body: dict[str, Any] = {"detail": code}
     if export is not None:
         body["export"] = export
     body.update(extra)
-    return JSONResponse(body, status_code=ERROR_STATUS[code])
+    return JSONResponse(body, status_code=status)
 
 
 def _idempotency_key(request: Request) -> str:
@@ -587,7 +592,7 @@ def build_review_export_router(
                     view = _export_view(session, context, queue, prior)
                     if prior.status == "failed":
                         return _error(prior.failure_code, view, replayed=True)
-                    return JSONResponse(dict(view, replayed=True), status_code=200)
+                    return JSONResponse(dict(view, replayed=True))
                 try:
                     dataset = get_dataset(
                         session,
@@ -660,11 +665,12 @@ def build_review_export_router(
         if failure is not None:
             if failure == "queue_not_found":
                 failure = "not_found"
-            # A claimed export carries its row; a refusal before the claim wrote nothing (a row
-            # under this key, if any, is an earlier attempt and is shown only once it is ours).
-            claimed = outcome is not None and (
-                (outcome["status"] == "failed" and outcome["failure_code"] == failure)
-                or (outcome["status"] == "pending" and failure in _PENDING_CODES)
+            # A claimed export carries its row: it is `failed` with this code or `pending` with
+            # this outage. A refusal before the claim wrote nothing, so a row under this key (an
+            # earlier attempt) does not carry this code and is not shown.
+            claimed = outcome is not None and failure in (
+                outcome["failure_code"],
+                outcome["last_error"],
             )
             return _error(failure, outcome if claimed else None)
         assert outcome is not None
