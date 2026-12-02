@@ -231,7 +231,8 @@ def policy_flags(allowed: str, denied: str) -> list[str]:
 def worker(
     case: str, op: str, *args: str, org: str = ORG, project: str = PROJ, context: str = ""
 ) -> tuple[int, dict]:
-    if op == "validate":
+    if op == "validate" and "--allowed-egress" not in args:
+        # P4's validate calls bring their own policy flags (the store is the allowed egress).
         args = (*POLICY, *args)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     argv = [
@@ -941,11 +942,20 @@ out = {}
 out["own_put"] = call("PUT", own_bucket, prefix + "probe.txt", payload)[0]
 code, body = call("GET", own_bucket, prefix + "probe.txt")
 out["own_get"], out["own_body_ok"] = code, body == payload
-for label, bucket, other_prefix in json.loads(sys.argv[1]):
+for label, bucket, other_prefix in json.loads(sys.argv[-1]):
     out[label + "_put"] = call("PUT", bucket, other_prefix + "probe.txt", b"x")[0]
     out[label + "_get"] = call("GET", bucket, other_prefix + "seed.txt")[0]
 print("SOVRA-P4-RESULT " + json.dumps(out, sort_keys=True))
 """
+
+
+# The provider caps one command argument at MAX_ARG_CHARS (1024): the script travels as chunks
+# below that cap, joined and executed by a one-line loader; the attack list is the last argument.
+JOB_LOADER = "import sys; exec(''.join(sys.argv[1:-1]))"
+
+
+def job_chunks(size: int = 900) -> list[str]:
+    return [JOB_S3[i : i + size] for i in range(0, len(JOB_S3), size)]
 
 
 def _identity(name: str, key: str, secret: str, bucket: str) -> dict[str, object]:
@@ -1126,7 +1136,7 @@ def run_p4(allowed_ip: str) -> None:
             "--image",
             PYTHON_IMAGE,
             "--command-json",
-            json.dumps(["python", "-B", "-c", JOB_S3, json.dumps(attacks)]),
+            json.dumps(["python", "-B", "-c", JOB_LOADER, *job_chunks(), json.dumps(attacks)]),
             "--cpu-millicores",
             "200",
             "--memory-mib",
