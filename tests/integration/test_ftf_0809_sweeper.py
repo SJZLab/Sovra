@@ -293,7 +293,7 @@ def run(owner: Any) -> None:
         "a credential without RBAC: BLOCKED credentials_lost, one sweeper_alert, exit 3, nothing "
         "deleted",
         rc == 3
-        and lines
+        and bool(lines)
         and lines[0].get("status") == "BLOCKED"
         and lines[0].get("code") == "credentials_lost"
         and alerts(events) == ["credentials_lost"]
@@ -308,7 +308,7 @@ def run(owner: Any) -> None:
         "unauthorized",
         "a rejected credential (401): BLOCKED credentials_lost, one sweeper_alert, exit 3",
         rc == 3
-        and lines
+        and bool(lines)
         and lines[0].get("code") == "credentials_lost"
         and alerts(events) == ["credentials_lost"],
         lines,
@@ -320,7 +320,7 @@ def run(owner: Any) -> None:
         "no-database",
         "no database: BLOCKED lease_store_unavailable, one sweeper_alert, exit 3",
         rc == 3
-        and lines
+        and bool(lines)
         and lines[0].get("code") == "lease_store_unavailable"
         and alerts(events) == ["lease_store_unavailable"],
         lines,
