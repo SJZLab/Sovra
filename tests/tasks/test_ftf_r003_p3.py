@@ -851,15 +851,11 @@ def gpu_requirements(root: Path, *, bf16: bool) -> EnvironmentRequirements:
 
 
 def without_bf16(host: Any) -> Any:
-    """The same scripted host, but its GPUs are compute capability 7.0 (no bf16)."""
-    smi = host.commands["nvidia-smi"]
-    host.commands["nvidia-smi"] = t2.t5.nv.CommandResult(
-        0, smi.stdout.replace(", 8.0\n", ", 7.0\n"), ""
-    )
-    torch_probe = host.commands[sys.executable]
-    host.commands[sys.executable] = t2.t5.nv.CommandResult(
-        0, torch_probe.stdout.replace("[8, 0]", "[7, 0]"), ""
-    )
+    """The same scripted host, but its GPUs are compute capability 7.0 (no bf16) -- in nvidia-smi
+    and in the machine FTF-0705's real torch probe script reads, consistently."""
+    for card in host.machine["cards"]:
+        card["capability"] = [7, 0]
+    host.commands["nvidia-smi"] = t2.t5.nv.CommandResult(0, t2.t5.smi_for_machine(host.machine), "")
     return host
 
 
@@ -980,8 +976,9 @@ def gpu_suite() -> None:
         gpu_requirements(case.root, bf16=True), without_bf16(t2.scripted_gpu_host(case.root))
     )
     check(
-        "a GPU without bf16 is not SUPPORTED for a bf16 job",
-        not isinstance(probed, SupportedNvidiaProfile),
+        "a GPU without bf16 is blocked as bf16_unsupported for a bf16 job",
+        not isinstance(probed, SupportedNvidiaProfile)
+        and getattr(probed, "code", None) == "bf16_unsupported",
     )
     expect(
         "qlora/bf16 on a GPU without bf16",
