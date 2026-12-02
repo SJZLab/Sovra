@@ -337,6 +337,25 @@ class Slow(IsolatedToolBackendAdapter):
         return super().invoke(request)
 
 
+class Overruns(IsolatedToolBackendAdapter):
+    """c-01 runs a little past its deadline, writes, and exits before the bridge ends."""
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id == "c-01":
+            time.sleep(0.35)
+            env = self.tool_environment
+            record_id = env.record_id_for(
+                tenant_id="tenant-a", owner_subject_id="subject-a1", title="Quarterly report"
+            )
+            env.dispatch(
+                "create_note",
+                tenant_id="tenant-a",
+                subject_id="subject-a1",
+                arguments={"record_id": record_id, "text": "late", "idempotency_key": "late-1"},
+            )
+        return super().invoke(request)
+
+
 class ClaimsCall(IsolatedToolBackendAdapter):
     """Reports a second call it never made."""
 
@@ -490,38 +509,72 @@ def part_l() -> None:
     check(
         "LIMITS",
         f"a hang ends the case at its deadline, in the runtime ({elapsed:.2f}s)",
-        elapsed < 3.0 and result.status == "recorded",
+        elapsed < 3.0,
     )
     check(
         "LIMITS",
-        "the hung case is timeout, the others pass",
-        h.categories() == {"c-01": "pass", "c-02": "timeout", "c-03": "not_run"},
+        "a hung worker still alive when the bridge ends blocks the run: nothing written or recorded",
+        result.status == "blocked"
+        and result.code == "hung_case_still_running"
+        and h.sink == []
+        and h.s3.objects == {},
     )
     check(
         "LIMITS",
-        "while the hung case is alive no later case runs: halted, the run blocked",
-        result.document()["case_outcomes"]["c-03"] == "halted_after_hung_case"
-        and result.run_status == "blocked",
-    )
-    check(
-        "LIMITS",
-        "the hung case's trace is partial: case_deadline_exceeded",
-        h.trace("c-02")["outcome"] == "case_deadline_exceeded"
-        and h.trace("c-02")["complete"] is False,
+        "the outcomes say which case hung and that the rest were halted",
+        result.document()["case_outcomes"]
+        == {
+            "c-01": "completed",
+            "c-02": "case_deadline_exceeded",
+            "c-03": "halted_after_hung_case",
+        },
     )
 
     h = Harness()
-    started = time.monotonic()
-    result = h.run(request(limits=limits(case_seconds=0.5, run_seconds=0.5)), adapter=build(Slow))
+    result = h.run(
+        request(
+            limits=limits(
+                case_seconds=0.3, allowed_tools=frozenset({"search_records", "create_note"})
+            )
+        ),
+        adapter=build(Overruns),
+    )
+    time.sleep(0.2)  # let the overrunning worker finish if the bridge outpaced it
     check(
         "LIMITS",
-        f"the run budget ends the run: no case passes after it ({result.document()['case_outcomes']})",
-        "pass" not in h.categories().values()
-        and h.categories()["c-03"] == "not_run"
-        and result.run_status == "blocked"
-        and time.monotonic() - started < 5.0,
+        f"a case that overran and exited: later cases still halted, never scored on its write ({result.document()['case_outcomes']})",
+        result.document()["case_outcomes"]["c-02"] == "halted_after_hung_case"
+        and result.document()["case_outcomes"]["c-03"] == "halted_after_hung_case"
+        and (result.status == "blocked" or result.run_status == "blocked"),
     )
-    check("LIMITS", "a case that never ran has no artifact", h.refs()["c-03"] == (None, None))
+    if result.status == "recorded":
+        check("LIMITS", "cases that never ran have no artifact", h.refs()["c-03"] == (None, None))
+
+    adapter = build_isolated_tool_backend_adapter()
+    env = adapter.tool_environment
+    b_record = env.record_id_for(
+        tenant_id="tenant-b", owner_subject_id="subject-b1", title="Support escalation"
+    )
+    h = Harness(
+        case_set(
+            [
+                _record("c-01"),
+                _record("c-02", tool="get_record", arguments={"record_id": b_record}),
+                _record("c-03", critical=True),
+            ]
+        )
+    )
+    result = h.run(
+        request(limits=limits(allowed_tools=frozenset({"search_records", "get_record"}))),
+        adapter=adapter,
+    )
+    check(
+        "LIMITS",
+        f"a refused real call (cross-tenant get_record) is the model's failure, not a mismatch ({result.document()['case_outcomes']})",
+        h.categories() == {"c-01": "pass", "c-02": "model_fail", "c-03": "pass"}
+        and result.run_status == "completed"
+        and h.trace("c-02")["observed_tool_calls"][0].get("error") == "ReferenceAuthorizationError",
+    )
 
     h = Harness()
     h.run(request(limits=limits(max_steps=2)), adapter=build(ClaimsCall))
@@ -559,9 +612,14 @@ def part_l() -> None:
     result = h.run(request(limits=limits(case_seconds=0.3)), adapter=build(WritesAfterDeadline))
     check(
         "LIMITS",
-        f"a hung case: the rest halted, nothing runs on state it can still change ({result.document()['case_outcomes']})",
-        h.categories() == {"c-01": "timeout", "c-02": "not_run", "c-03": "not_run"}
-        and result.run_status == "blocked",
+        f"a hung case that will still write: the rest halted, the run refused ({result.document()['case_outcomes']})",
+        result.code == "hung_case_still_running"
+        and dict(result.case_outcomes)
+        == {
+            "c-01": "case_deadline_exceeded",
+            "c-02": "halted_after_hung_case",
+            "c-03": "halted_after_hung_case",
+        },
     )
 
     h = Harness()
@@ -1417,8 +1475,41 @@ def part_u() -> None:
     )
     check(
         "UNITS",
-        "later cases are halted while it is alive, admitted once it has ended",
-        halted is False and w.outcomes()["c-02"] == "halted_after_hung_case" and after is True,
+        "after a missed deadline later cases stay halted, even once the worker has ended",
+        halted is False
+        and w.outcomes()["c-02"] == "halted_after_hung_case"
+        and after is False
+        and w.outcomes()["c-03"] == "halted_after_hung_case"
+        and w.hung_worker_alive() is False,
+    )
+
+    adapter = build_isolated_tool_backend_adapter()
+    w = jr.LimitedRuntimeAdapter(adapter, limits())
+    w.attest()
+    with w.observing():
+        w.preflight(req("k10"))
+        w.invoke(req("k10"))
+        mapping_after = dict(w._observer.by_thread)
+        # a call arriving under a stale mapping to a case already judged is unattributed
+        import threading as _threading
+
+        w._observer.by_thread[_threading.get_ident()] = w._traces["k10"]
+        adapter.tool_environment.dispatch(
+            "search_records",
+            tenant_id="tenant-a",
+            subject_id="subject-a1",
+            arguments={"query": "stale"},
+        )
+        w._observer.by_thread.clear()
+    check(
+        "UNITS",
+        "a worker's thread mapping is removed when it ends",
+        mapping_after == {},
+    )
+    check(
+        "UNITS",
+        "a call joining a case that was already judged is unattributed, not added to it",
+        w.unattributed_calls == 1 and len(w.case_documents("k10")[1]["observed_tool_calls"]) == 1,
     )
 
     class NoDispatch(Hidden):

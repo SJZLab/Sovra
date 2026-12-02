@@ -40,9 +40,14 @@ code=...)`, never a run and never a partial record:
      observable backend has `observed_tool_calls: null` in its trace (disclosed, never guessed;
      a dispatch that bypasses the instance attribute is not observed);
    * a hung case: its worker keeps running after the deadline, on the same backend. Its later
-     calls are still recorded in its own trace (`after_deadline: true`), and while it is alive no
-     further case runs (`halted_after_hung_case`, `not_run`), so the run is blocked rather than
-     scoring cases on state a timed-out case can still change;
+     calls are still recorded in its own trace (`after_deadline: true`); after any missed
+     deadline no further case runs (`halted_after_hung_case`, `not_run`), so the run is blocked
+     rather than scoring cases on state a timed-out case may have changed; a hung worker still
+     alive when the bridge ends blocks the run outright (`hung_case_still_running`), since what
+     it does next is seen by nothing. A thread's calls are attributed only while it is that
+     case's live worker: a later thread reusing its ident, or a call joining a case already
+     judged, is unattributed and blocks the run. A dispatch that raised is not counted as an
+     effective call (a backend that writes and then raises is not distinguished: disclosed);
 4. every case that ran gets two encrypted artifacts through `write_case_artifact` (FTF-0614-P1):
    the raw output (the adapter's own result) and the step trace (each tool call with its
    arguments and result, the observed dispatches, timings, the outcome and its limit). A trace of a
@@ -281,6 +286,7 @@ class _CaseTrace:
     observed: list[dict[str, Any]] | None = None
     result: AdapterInvokeResult | None = None
     deadline_passed: bool = False
+    checked: bool = False  # its calls were compared and judged; nothing may join them afterwards
 
 
 @dataclass
@@ -369,7 +375,7 @@ class LimitedRuntimeAdapter:
             }
             with observer.lock:
                 trace = observer.by_thread.get(threading.get_ident())
-                if trace is None or trace.observed is None:
+                if trace is None or trace.observed is None or trace.checked:
                     observer.late_calls += 1
                 else:
                     if trace.deadline_passed:
@@ -418,9 +424,10 @@ class LimitedRuntimeAdapter:
 
     def preflight(self, request: AdapterInvokeRequest) -> bool:
         trace = self._trace(request)
-        if any(worker.is_alive() for worker in self._hung):
-            # a timed-out case is still running on the shared tool backend: no later case may run
-            # on state it can still change (its outcome would not be independent)
+        if self._hung:
+            # a case missed its deadline: its worker may still be running, or may have run past
+            # the deadline and changed the shared tool backend before exiting. No later case runs
+            # on that state (its outcome would not be independent), whether or not it is alive.
             trace.outcome = "halted_after_hung_case"
             return False
         if self._run_remaining() <= 0:
@@ -461,13 +468,20 @@ class LimitedRuntimeAdapter:
         box: dict[str, Any] = {}
 
         def work() -> None:
+            ident = threading.get_ident()
             if observer is not None:
                 with observer.lock:
-                    observer.by_thread[threading.get_ident()] = trace
+                    observer.by_thread[ident] = trace
             try:
                 box["result"] = self._inner.invoke(request)
             except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
                 box["error"] = exc
+            finally:
+                # the ident is free for reuse once this thread ends: a later thread with the same
+                # ident must never be attributed to this (already checked) case
+                if observer is not None:
+                    with observer.lock:
+                        observer.by_thread.pop(ident, None)
 
         trace.started = self._clock()
         worker = threading.Thread(target=work, name=f"sovra-case-{request.case_id}", daemon=True)
@@ -531,8 +545,12 @@ class LimitedRuntimeAdapter:
             # reported ones: an extra one is unreported, a missing one was claimed but never made
             trace.outcome = mismatch
             result = self._synthesized(request, "cancelled", result.side_effects, mismatch)
+        trace.checked = True
         self._results[request.case_id] = result
         return result
+
+    def hung_worker_alive(self) -> bool:
+        return any(worker.is_alive() for worker in self._hung)
 
     def collect_outcome(self, case_id: str) -> AdapterInvokeResult:
         if case_id in self._results:
@@ -690,9 +708,14 @@ def run_development_suite(
                 run_id=request.bridge_run_id,
                 workspace_parent=workspace_parent,
             )
+            # still observing: a hung worker alive now could change state after the evidence is
+            # taken, and its later calls would be seen by nothing
+            still_running = limited.hung_worker_alive()
     except BridgeError as exc:
         return _blocked(exc.code)
     outcomes = tuple(sorted(limited.outcomes().items()))
+    if still_running:
+        return JobResult(status="blocked", code="hung_case_still_running", case_outcomes=outcomes)
     if limited.unattributed_calls:
         # a real call on the backend that no case's worker made (a thread the adapter started,
         # anything else in the process): its effect cannot be bound to a case -> nothing recorded
