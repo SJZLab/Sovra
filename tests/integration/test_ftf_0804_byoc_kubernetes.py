@@ -40,6 +40,13 @@ and `sovra.io/project-id` labels.
   validate-controls (P3b) validate runs FTF-0805's read-only controls: AVAILABLE on the admitted
                     namespace, admission_blocked naming the open policy while tenant-open exists
   events (P3b)      every worker command writes one span and one log content-free event to stderr
+  lease (P3c)       submit records a byoc_kubernetes lease in the real FTF-0803-P2 table (Postgres,
+                    migrated here) and stamps its record and fencing epoch on the Job; cancel
+                    releases it (read back from the database)
+  identity (P3c)    the Job carries an FTF-R002 envelope signed with a key the worker resolves from
+                    a secret REFERENCE through FTF-0202 on a real OpenBao dev server (TLS, its own
+                    CA; the key is generated here); a Job whose envelope is replaced is
+                    job_not_found to status, and reachable again once it is restored
 
 Requires Docker, kind and kubectl on PATH (the CI job `byoc-kubernetes-integration` installs the
 same pinned versions as `provisioning-security-integration`).
@@ -51,6 +58,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import secrets
 import subprocess
 import sys
 import time
@@ -59,6 +68,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
 
 def _load(name: str, rel: str) -> Any:
@@ -100,6 +111,107 @@ def k(*args: str, check_rc: bool = True) -> subprocess.CompletedProcess[str]:
     return npt.kubectl(CLUSTER, *args, check=check_rc)
 
 
+# P3c: the worker's database (sovra_app) and OpenBao settings; set by start_backends().
+BACKEND_ENV: dict[str, str] = {}
+BAO_ADDRESS = "https://127.0.0.1:8218"
+# A fresh root token for the throwaway dev server, generated per run.
+BAO_TOKEN = "sovra-ftf-0804-" + secrets.token_hex(16)
+
+
+def start_backends(tmp: Path) -> tuple[Any, subprocess.Popen[str]]:
+    """Postgres migrated to head with this test's organizations, and an OpenBao dev server with
+    TLS holding a freshly generated job identity key. Returns (owner engine, OpenBao process)."""
+    import shutil
+    import ssl
+    import urllib.request
+    import uuid as uuidlib
+
+    from packages.litellm_client import secret_manager_integration as smi
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.auth.organization_workspace_schema import Organization
+
+    p2 = _load("ftf0803p2_real", "tests/integration/test_ftf_0803_p2_device_leases.py")
+    migration_url = os.environ["SOVRA_DATABASE_URL"]
+    done = p2._alembic(["upgrade", "head"], migration_url)
+    check(
+        "backends",
+        "alembic upgrade head on the worker's database",
+        done.returncode == 0,
+        done.stderr[-2000:],
+    )
+    owner = create_engine(migration_url)
+    with Session(owner) as session:
+        for org_id, slug in ((ORG, "byoc-a"), (OTHER_ORG, "byoc-b")):
+            session.add(Organization(id=uuidlib.UUID(org_id), name=slug, slug=slug))
+        session.commit()
+    BACKEND_ENV["SOVRA_DATABASE_URL"] = p2._app_role_url(
+        migration_url, os.environ["SOVRA_APP_DB_PASSWORD"]
+    )
+    certs = tmp / "bao-tls"
+    certs.mkdir(parents=True, exist_ok=True)
+    binary = os.environ.get("SOVRA_BAO_BINARY") or shutil.which("bao") or "bao"
+    process = subprocess.Popen(
+        [
+            binary,
+            "server",
+            "-dev",
+            "-dev-tls",
+            f"-dev-tls-cert-dir={certs}",
+            f"-dev-listen-address={BAO_ADDRESS.removeprefix('https://')}",
+            f"-dev-root-token-id={BAO_TOKEN}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    deadline, ca = time.monotonic() + 60, None
+    while time.monotonic() < deadline:
+        found = sorted(certs.glob("*-ca.pem"))
+        if found:
+            try:
+                ctx = ssl.create_default_context(cafile=str(found[0]))
+                with urllib.request.urlopen(f"{BAO_ADDRESS}/v1/sys/health", context=ctx, timeout=2):  # noqa: S310
+                    ca = str(found[0])
+                    break
+            except OSError:
+                pass
+        time.sleep(0.5)
+    check("backends", "the OpenBao dev server answers over TLS with its own CA", ca is not None)
+    os.environ["SSL_CERT_FILE"] = str(ca)
+    config = smi.OpenBaoConfig.from_env(
+        {"SOVRA_OPENBAO_ADDR": BAO_ADDRESS, "SOVRA_OPENBAO_TOKEN": BAO_TOKEN}
+    )
+    ref = smi.store_secret_ref(
+        config=config,
+        mount="secret",
+        path="sovra/job-identity",
+        field="key",
+        value=secrets.token_hex(32),
+    )
+    BACKEND_ENV.update(
+        {
+            "SOVRA_OPENBAO_ADDR": BAO_ADDRESS,
+            "SOVRA_OPENBAO_TOKEN": BAO_TOKEN,
+            "SOVRA_JOB_IDENTITY_KEY_REF": ref,
+            "SSL_CERT_FILE": str(ca),
+        }
+    )
+    return owner, process
+
+
+def lease_state(owner: Any, record: str) -> str | None:
+    from sqlalchemy import text
+
+    with owner.connect() as conn:
+        row = conn.execute(
+            text("SELECT state, provider FROM compute_device_leases WHERE id = CAST(:i AS uuid)"),
+            {"i": record},
+        ).first()
+    return None if row is None or row[1] != "byoc_kubernetes" else str(row[0])
+
+
 # The admission policy flags `validate` and `submit` take (set once the endpoints are known).
 POLICY: list[str] = []
 EVENTS: dict[str, list[dict]] = {}
@@ -136,7 +248,14 @@ def worker(
         *args,
     ]
     print("+", " ".join(argv), flush=True)
-    done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=900)
+    done = subprocess.run(
+        argv,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        env={**os.environ, **BACKEND_ENV},
+    )
     print(done.stdout[-3000:])
     if done.stderr.strip():
         print(done.stderr[-2000:], file=sys.stderr)
@@ -202,7 +321,7 @@ def jobs_named(name: str) -> bool:
     return bool(out.stdout.strip())
 
 
-def run() -> None:
+def run(owner: Any) -> None:
     npt.create_cluster(CLUSTER, node_image=npt.NODE_IMAGE_ENFORCING, install_calico=True)
     allowed_ip, denied_ip = psi.setup_namespace(CLUSTER)
     allowed, denied = f"{allowed_ip}:8080", f"{denied_ip}:8080"
@@ -272,6 +391,24 @@ def run() -> None:
         and labels.get(LEASE_LABEL) == lease_id
         and job["spec"]["backoffLimit"] == 0,
         labels,
+    )
+    annotations = job["metadata"].get("annotations", {})
+    record = str(lease.get("lease_record_id"))
+    check(
+        "lease",
+        "submit recorded an active lease in Postgres; the Job carries its record and epoch",
+        lease_state(owner, record) == "active"
+        and annotations.get("sovra.io/lease-record-id") == record
+        and annotations.get("sovra.io/fencing-epoch") == str(lease.get("fencing_epoch"))
+        and int(lease.get("fencing_epoch") or 0) > 0,
+        {"lease": lease, "annotations": annotations},
+    )
+    check(
+        "identity",
+        "the Job carries a signed identity envelope (two base64url parts, no key material)",
+        str(annotations.get("sovra.io/job-identity", "")).count(".") == 1
+        and BACKEND_ENV["SOVRA_JOB_IDENTITY_KEY_REF"].startswith("openbao://"),
+        annotations,
     )
     check(
         "submit-cpu",
@@ -428,6 +565,13 @@ def run() -> None:
         cancelled,
     )
     check(
+        "lease",
+        "cancel released the Job's lease in Postgres after the verified deletion",
+        cancelled.get("lease_released") is True
+        and lease_state(owner, str(long_lease.get("lease_record_id"))) == "released",
+        cancelled,
+    )
+    check(
         "cancel",
         "no Job and no pod of the lease remains (read independently)",
         jobs_for(long_id) == [],
@@ -441,6 +585,26 @@ def run() -> None:
         after,
     )
     check("cancel", "the other job was not touched", jobs_named(str(lease.get("job_name"))))
+
+    # P3c identity: a Job whose envelope is replaced is not this tenant's job to the provider.
+    job_name = str(lease.get("job_name"))
+    original = str(annotations.get("sovra.io/job-identity"))
+    k("-n", NS, "annotate", "job", job_name, "--overwrite", "sovra.io/job-identity=forged.value")
+    rc, forged = worker("identity", "status", "--lease-id", lease_id)
+    check(
+        "identity",
+        "a Job whose identity envelope was replaced -> status job_not_found (exit 3)",
+        rc == 3 and forged.get("code") == "job_not_found",
+        forged,
+    )
+    k("-n", NS, "annotate", "job", job_name, "--overwrite", f"sovra.io/job-identity={original}")
+    rc, restored = worker("identity", "status", "--lease-id", lease_id)
+    check(
+        "identity",
+        "with its signed envelope restored the Job is reachable again",
+        rc == 0 and restored.get("status") == "STATUS",
+        restored,
+    )
 
     # Round 2 (B1): a NetworkPolicy selecting only a tenant label (never a job label FTF-0805 used
     # to look at) with open egress. Admission must refuse it and no Job may be created.
@@ -724,10 +888,15 @@ def psi_probes() -> tuple[str, ...]:
 
 
 def main() -> int:
+    import tempfile
+
+    owner, bao = start_backends(Path(tempfile.mkdtemp(prefix="ftf0804-")))
     try:
-        run()
+        run(owner)
     finally:
         npt.delete_cluster(CLUSTER)
+        bao.terminate()
+        bao.wait(timeout=30)
     if _failures:
         print(f"\nFTF-0804 integration: {len(_failures)} FAILED")
         for f in _failures:
