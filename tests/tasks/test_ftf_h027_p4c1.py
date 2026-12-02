@@ -1189,7 +1189,11 @@ def main() -> int:
     test_registry_digest_routing()
     test_loader_refusals()
     test_content_length()
-    if os.environ.get("FTFH027P4C1_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
+    if (
+        os.environ.get("FTFH027P4C1_SUITE_FAULT") != "1"
+        and not FAILURES
+        and not UNDER_MUTATION_GATE
+    ):
         run_faults()
     if FAILURES:
         print("\n".join(FAILURES))
