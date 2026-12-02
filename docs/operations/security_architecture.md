@@ -379,7 +379,7 @@ controls:
       - tests/integration/test_ftf_0902_network_policy_enforcement.py
     wiring: library-only
     proof: Rendered policy enforced on a real kind cluster with Calico in CI; denial probes refused.
-    limits: Local kind cluster only, no production cluster or cloud CNI; see R03.
+    limits: Local kind cluster only, no production cluster or cloud CNI; see R03. The BYOC serving controller (FTF-1003-P4, not yet certified) renders its pods' deny-all isolation with this template and adds one declared-client ingress allowance, both re-checked as the API server returns them.
   - id: C-TEL-01
     title: Content-free telemetry
     areas: [prompt_telemetry_leakage]
@@ -535,7 +535,7 @@ controls:
     wiring: operator-cli
     entry: [workers/training/__main__.py]
     proof: On kind with Calico, admission turns red naming the control when the NetworkPolicy, Pod Security level, cluster-admin binding, ResourceQuota or token automount is wrong; on kindnet it is BLOCKED.
-    limits: Local kind cluster only; see R03 and R06.
+    limits: Local kind cluster only; see R03 and R06. The BYOC serving Job (FTF-1003-P4, not yet certified) is admitted through the same admission, its pod additionally re-checked for hostNetwork/hostPort, a read-only declared claim and a secretKeyRef key, and its Service is ClusterIP only.
   - id: C-REV-01
     title: Argilla reviewer identity, scope and revocation
     areas: [review_export_integrity]
