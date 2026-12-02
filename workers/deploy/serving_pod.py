@@ -202,6 +202,11 @@ class _State:
     live: bool = False
     ready: bool = False
     last_ready_at: float | None = None
+    process: subprocess.Popen[bytes] | None = None
+
+    def engine_running(self) -> bool:
+        # a local check of the engine process (no request): a dead engine is never live or ready
+        return self.process is not None and self.process.poll() is None
 
 
 def run_pod(
@@ -262,7 +267,8 @@ def run_pod(
             state.last_ready_at is not None
             and clock() - state.last_ready_at <= 2 * probe_interval_s
         )
-        ok = state.live if which == "live" else state.live and state.ready and fresh
+        live = state.live and state.engine_running()
+        ok = live if which == "live" else live and state.ready and fresh
         # Unauthenticated (the kubelet's probe): a status only -- no model name, path, digest,
         # identity or key -- and never an engine request: it reads the last answer of the
         # bounded-cadence authenticated probe (`_supervise`), stale after two intervals.
@@ -296,7 +302,7 @@ def run_pod(
             process.kill()
             process.wait()
             return end("FAILED", "engine_exited", EXIT_FAILED)
-        state.live = True
+        state.process, state.live = process, True
         emit({"status": "STARTING", "deployment_id": plan.deployment_id})
         code = _supervise(
             plan,

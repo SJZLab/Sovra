@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call,name-defined,valid-type,func-returns-value"
+# mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call,name-defined,valid-type,func-returns-value,has-type"
 # ruff: noqa: E501
 """FTF-1003-P4 -- the BYOC serving controller against FTF-0804's scripted kubectl.
 
@@ -132,9 +132,29 @@ class ServingK8s(t804.FakeK8s):
         (job,) = self.jobs.values()
         return job
 
-    def set_job(self, **status: Any) -> None:
-        for job in self.jobs.values():
+    def set_job(self, *, pod_ready: bool | None = None, **status: Any) -> None:
+        """The Job's status and, like the Job controller + kubelet, its pod: owned by the Job,
+        carrying the template's labels, Ready while the Job counts it ready (unless overridden)."""
+        for name, job in self.jobs.items():
             job["status"] = {"conditions": [], **status}
+            ready = status.get("ready", 0) >= 1 if pod_ready is None else pod_ready
+            self.pods = [p for p in self.pods if p["metadata"]["name"] != f"{name}-pod"]
+            self.pods.append(
+                {
+                    "metadata": {
+                        "name": f"{name}-pod",
+                        "creationTimestamp": "2026-12-01T12:00:01Z",
+                        "labels": dict(job["spec"]["template"]["metadata"]["labels"]),
+                        "ownerReferences": [
+                            {"kind": "Job", "uid": job["metadata"]["uid"], "controller": True}
+                        ],
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                    },
+                }
+            )
 
 
 DECLARATION = bm.ServingPodDeclaration(
@@ -327,6 +347,40 @@ def happy(factory: Any) -> None:
     check(
         "status: ready again",
         status.observed_state == "ready" and status.deployment.state == "ready",
+    )
+    for label, change in (
+        (
+            "the Job counts ready but its pod's Ready condition is False",
+            lambda pod: pod["status"]["conditions"][0].__setitem__("status", "False"),
+        ),
+        (
+            "the Ready pod is owned by another Job",
+            lambda pod: pod["metadata"]["ownerReferences"][0].__setitem__("uid", "job-uid-999"),
+        ),
+        (
+            "the Ready pod is not the controller's",
+            lambda pod: pod["metadata"]["ownerReferences"][0].__setitem__("controller", False),
+        ),
+        (
+            "the Ready pod lacks the lease label",
+            lambda pod: pod["metadata"]["labels"].pop(bk.LEASE_LABEL),
+        ),
+        ("no pod at all", None),
+    ):
+        w.k.set_job(active=1, ready=1)
+        if change is None:
+            w.k.pods.clear()
+        else:
+            change(w.k.pods[-1])
+        status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"status: {label} -> never ready ({status.observed_state})",
+            status.observed_state == "unknown",
+        )
+    w.k.set_job(active=1, ready=1)
+    check(
+        "status: the verified Job's own Ready pod -> ready",
+        w.controller.status(p2.PROJECT, uuid.UUID(row.id)).observed_state == "ready",
     )
     w.k.set_job(active=1, ready=1, conditions=[{"type": "Complete", "status": "Unknown"}])
     status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
@@ -661,6 +715,50 @@ def refusals(factory: Any) -> None:
             and p["spec"]["ingress"][0]["from"].__setitem__(0, {}),
             "an open ingress peer",
         ),
+        (
+            "NetworkPolicy",
+            lambda p: p["spec"].get("ingress")
+            and p["spec"]["ingress"][0]["from"].append({"ipBlock": {"cidr": "0.0.0.0/0"}}),
+            "an ipBlock ingress peer",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["spec"].get("ingress")
+            and p["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"].__setitem__(
+                "app", "other"
+            ),
+            "a different client's pod labels",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["spec"].get("ingress")
+            and p["spec"]["ingress"][0]["from"][0].pop("namespaceSelector"),
+            "the client's namespace selector dropped (any namespace)",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["metadata"]["name"].endswith("-isolation")
+            and p["spec"].__setitem__("ingress", [{}]),
+            "an isolation policy admitting all ingress",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["metadata"]["name"].endswith("-isolation")
+            and p["spec"].__setitem__("egress", [{}]),
+            "an isolation policy admitting all egress",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["metadata"]["name"].endswith("-isolation")
+            and p["spec"].__setitem__("policyTypes", ["Ingress"]),
+            "an isolation policy without Egress",
+        ),
+        (
+            "NetworkPolicy",
+            lambda p: p["metadata"]["name"].endswith("-isolation")
+            and p["spec"].__setitem__("podSelector", {}),
+            "an isolation policy selecting every pod",
+        ),
     ):
         for stage in ("dry", "create"):
             w = World(factory)
@@ -826,45 +924,58 @@ def cli_suite(factory: Any) -> None:
 
 
 def plan_binding(factory: Any) -> None:
-    """The plan travels in `--plan-part` chunks; the digest of the whole command is signed into
-    the Job's identity envelope, so a Job handed any other plan never verifies."""
+    """The plan travels in `--plan-part` chunks; the digest of the admitted pod template's
+    compared fields (command, image, args, env, mounts, probe, ...) is signed into the Job's
+    identity envelope, so a Job carrying any other template never verifies."""
     w = World(factory)
     w.ready_on_first_poll()
     row = w.start(key="plan-bound").deployment
     job = w.k.job()
-    command = job["spec"]["template"]["spec"]["containers"][0]["command"]
     identity = verify_worker_job_identity(
         job["metadata"]["annotations"][bk.IDENTITY_ANNOTATION],
         signing_key=t804.IDENTITY_KEY,
         now=datetime.fromisoformat(job["metadata"]["creationTimestamp"]),
     )
-    digest = hashlib.sha256(json.dumps(command, separators=(",", ":")).encode()).hexdigest()
+    projection = {f: job["spec"]["template"]["spec"].get(f) for f in bk._TEMPLATE_FIELDS}
+    digest = hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     record = job["metadata"]["annotations"][bk.LEASE_RECORD_ANNOTATION]
     check(
-        f"identity: signs the lease record and the digest of the whole command ({identity.allowed_object_refs})",
+        f"identity: signs the lease record and the digest of the admitted template ({identity.allowed_object_refs})",
         identity.allowed_object_refs
-        == frozenset({bk.LEASE_REF_PREFIX + record, bs.COMMAND_REF_PREFIX + digest}),
+        == frozenset({bk.LEASE_REF_PREFIX + record, bs.TEMPLATE_REF_PREFIX + digest}),
     )
     observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
-    check(f"untouched command: the Job verifies ({observed})", observed.observed_state == "ready")
+    check(f"untouched template: the Job verifies ({observed})", observed.observed_state == "ready")
 
-    def swap_part(cmd: list) -> None:
+    def swap_part(container: dict) -> None:
+        cmd = container["command"]
         plan = json.loads("".join(cmd[6::2]))
         plan["serving_config_sha256"] = "0" * 64
         cmd[5:] = sp.plan_arguments(sp.parse_plan(json.dumps(plan)))
 
-    for index, (label, tamper) in enumerate(
+    tampers = (
+        ("a different plan in the chunks", swap_part),
+        ("one chunk dropped", lambda c: c["command"].__delitem__(slice(-2, None))),
+        ("a different entry", lambda c: c["command"].__setitem__(4, "train")),
         (
-            ("a different plan in the chunks", swap_part),
-            ("one chunk dropped", lambda cmd: cmd.__delitem__(slice(-2, None))),
-            ("a different entry", lambda cmd: cmd.__setitem__(4, "train")),
-        )
-    ):
+            "a different image",
+            lambda c: c.__setitem__("image", "registry.example/x@sha256:" + "1" * 64),
+        ),
+        ("added args", lambda c: c.__setitem__("args", ["--mode", "serve"])),
+        (
+            "an exec readiness probe",
+            lambda c: c.__setitem__("readinessProbe", {"exec": {"command": ["true"]}}),
+        ),
+        ("an extra env var", lambda c: c["env"].append({"name": "X", "value": "1"})),
+    )
+    for index, (label, tamper) in enumerate(tampers):
         w = World(factory)
         w.ready_on_first_poll()
         row = w.start(key=f"plan-tamper-{index}").deployment
-        job = w.k.job()
-        tamper(job["spec"]["template"]["spec"]["containers"][0]["command"])
+        tamper(w.k.job()["spec"]["template"]["spec"]["containers"][0])
+        exposed = len(w.k.objects)
         observed = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
         final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
         check(
@@ -872,6 +983,10 @@ def plan_binding(factory: Any) -> None:
             observed.observation == "serving_job_missing"
             and final.state == "failed"
             and final.failure_code == "serving_job_missing",
+        )
+        check(
+            f"{label}: the endpoint is withdrawn (Service and policies deleted: {exposed} -> {len(w.k.objects)})",
+            exposed == 3 and not w.k.objects,
         )
 
 

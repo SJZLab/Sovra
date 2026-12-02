@@ -273,6 +273,11 @@ _TEMPLATE_FIELDS = (
 _CONDITION_STATUSES = ("True", "False", "Unknown")
 
 
+def _template_projection(spec: Mapping[str, object]) -> dict[str, object]:
+    """The compared Pod-spec fields (`_TEMPLATE_FIELDS`) of an admitted Pod or a live template."""
+    return {field_: spec.get(field_) for field_ in _TEMPLATE_FIELDS}
+
+
 # --------------------------------------------------------------------------------------------
 # Request and admission policy
 # --------------------------------------------------------------------------------------------
@@ -1242,7 +1247,13 @@ class BYOCKubernetesProvider:
             return _refused(operation, "job_not_found", "no such job")
         return jobs[0]
 
-    def _sign(self, lease_id: str, held: JobLeaseRow, request: KubernetesJobRequest) -> str:
+    def _sign(
+        self,
+        lease_id: str,
+        held: JobLeaseRow,
+        request: KubernetesJobRequest,
+        admitted_spec: Mapping[str, object],
+    ) -> str:
         identity = mint_worker_job_identity(
             organization_id=uuid.UUID(self._org),
             project_id=uuid.UUID(self._project),
@@ -1251,7 +1262,7 @@ class BYOCKubernetesProvider:
             policy_version=IDENTITY_POLICY_VERSION,
             # The durable lease record is signed too: its annotation cannot be swapped.
             allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id})
-            | self._command_refs(request.command),
+            | self._template_refs(_template_projection(admitted_spec)),
             issued_at=self._clock(),
             ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
             fencing_epoch=held.fencing_epoch,
@@ -1268,12 +1279,6 @@ class BYOCKubernetesProvider:
         token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
         record = annotations.get(LEASE_RECORD_ANNOTATION)
         template = _dict(_dict(_dict(job.get("spec")).get("template")).get("spec"))
-        containers = template.get("containers")
-        command = (
-            _dict(containers[0]).get("command")
-            if isinstance(containers, list) and containers
-            else None
-        )
         try:
             created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
             # A missing or non-string token, or a naive creation time, is refused by the verifier.
@@ -1299,13 +1304,15 @@ class BYOCKubernetesProvider:
             IDENTITY_COMPONENT,
             IDENTITY_POLICY_VERSION,
             frozenset({f"{LEASE_REF_PREFIX}{record}"})
-            | self._command_refs(tuple(command) if isinstance(command, list) else ()),
+            | self._template_refs(_template_projection(template)),
         )
 
-    def _command_refs(self, command: tuple[str, ...]) -> frozenset[str]:
-        """Object refs that bind the Job's container command into its signed identity. None
-        here; a subclass whose command carries state the record depends on (the serving pod's
-        plan) binds a digest of it, so a Job whose command differs never verifies."""
+    def _template_refs(self, projection: Mapping[str, object]) -> frozenset[str]:
+        """Object refs that bind the Job's pod template into its signed identity. None here; a
+        subclass whose template carries state the record depends on (the serving pod's plan,
+        image, probe) binds a digest of it. Signed from the ADMITTED pod and verified against the
+        live template: creation already requires the two to be equal on these fields
+        (`_template_drift`), so any later difference (a recreated Job) never verifies."""
         return frozenset()
 
     def _job_name(self, holder_ref: str) -> str:
@@ -1883,7 +1890,9 @@ class BYOCKubernetesProvider:
         annotations = cast(dict, cast(dict, job["metadata"])["annotations"])
         annotations[LEASE_RECORD_ANNOTATION] = held.lease_record_id
         annotations[EPOCH_ANNOTATION] = str(held.fencing_epoch)
-        annotations[IDENTITY_ANNOTATION] = self._sign(lease_id, held, request)
+        annotations[IDENTITY_ANNOTATION] = self._sign(
+            lease_id, held, request, _dict(admitted.job_manifest.get("spec"))
+        )
         created = self._create_leased(
             job, request, fingerprint, name, lease_id, pod, admitted, held
         )

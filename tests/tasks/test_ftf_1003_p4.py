@@ -866,6 +866,117 @@ def health_burst(fx: Any) -> None:
     check(f"burst: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
 
 
+class ScriptedProbe:
+    """The pod's authenticated probe, scripted: `ok`, `fail`, or `stall` (blocks until released)."""
+
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.release = threading.Event()
+        self.stalled = threading.Event()
+
+    def probe(self, endpoint: str, served: str, key: str, engine: str | None = None) -> Any:
+        if self.mode == "stall":
+            self.stalled.set()
+            self.release.wait(30)
+        if self.mode == "fail":
+            return vc.ProbeResult(False, "engine_health_unavailable")
+        return vc.ProbeResult(True, "ready")
+
+
+def run_in_thread(fx: Any, probe: Any, interval: float) -> tuple[Any, threading.Thread, list, list]:
+    entry = _load_entry()
+    pod = Pod(fx)
+    launched: list = []
+    launch = entry.stand_in_launcher("serve")
+
+    def recording(argv: Any, env: Any, cwd: Path) -> Any:
+        launched.append(launch(argv, env, cwd))
+        return launched[-1]
+
+    stop, result = threading.Event(), []
+    runner = threading.Thread(
+        target=lambda: result.append(
+            sp.run_pod(
+                pod.plan(),
+                api_key="sk-pod-key",
+                validate=lambda compiled: None,
+                launch=recording,
+                probe=probe,
+                stop=stop,
+                run_dir=Path(pod.fx.base) / f"track-{uuid.uuid4().hex[:6]}",
+                events=lambda event: None,
+                emit=lambda document: None,
+                probe_interval_s=interval,
+                startup_timeout_s=30.0,
+                stop_grace_s=2.0,
+            )
+        ),
+        daemon=True,
+    )
+    runner.stop = stop  # type: ignore[attr-defined]
+    runner.start()
+    return pod, runner, launched, result
+
+
+def until(predicate: Any, timeout: float) -> float | None:
+    began = time.monotonic()
+    while time.monotonic() - began < timeout:
+        if predicate():
+            return time.monotonic() - began
+        time.sleep(0.05)
+    return None
+
+
+def readiness_tracking(fx: Any) -> None:
+    """/health/ready leaves 200 when the probe fails (within one interval), when the probe stalls
+    past the freshness bound (2 x interval) and at once when the engine process dies."""
+    probe = ScriptedProbe()
+    # interval 2 s: a failed probe answers within one interval (<= 2.6 s), the freshness bound
+    # alone only after two (4 s), so the two are told apart
+    pod, runner, launched, result = run_in_thread(fx, probe, 2.0)
+    try:
+        check("tracking: ready", wait_ready(pod.front_port))
+        probe.mode = "fail"
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 6)
+        check(
+            f"tracking: a failing probe -> 503 within one interval ({took})",
+            took is not None and took <= 2.6,
+        )
+        probe.mode = "ok"
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 200, 6)
+        check(f"tracking: the probe passes again -> 200 ({took})", took is not None)
+        probe.mode = "stall"
+        check("tracking: the probe is stalled", probe.stalled.wait(3))
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 8)
+        check(
+            f"tracking: a stalled probe -> 503 once its last answer is older than 2 x interval ({took}), the probe still blocked",
+            took is not None and took <= 4.6 and not probe.release.is_set(),
+        )
+        probe.mode = "ok"
+        probe.release.set()
+    finally:
+        probe.release.set()
+        runner.stop.set()  # type: ignore[attr-defined]
+        runner.join(30)
+    check(f"tracking: stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
+
+    probe = ScriptedProbe()
+    pod, runner, launched, result = run_in_thread(fx, probe, 3.0)
+    try:
+        check("engine death: ready", wait_ready(pod.front_port))
+        launched[-1].kill()
+        took = until(lambda: get(pod.front_port, "/health/ready")[0] == 503, 2)
+        check(
+            f"engine death: /health/ready 503 at once, before the next probe ({took})",
+            took is not None and took < 1.0,
+        )
+        runner.join(10)  # the supervisor notices the exit at its next loop and ends the pod
+    finally:
+        runner.stop.set()  # type: ignore[attr-defined]
+        runner.join(30)
+    check(f"engine death: the pod ends FAILED ({result})", result == [sp.EXIT_FAILED])
+
+
 def _load_entry() -> Any:
     import importlib.util
 
@@ -883,6 +994,7 @@ def main() -> None:
         plan_suite(fx)
         pod_suite(fx)
         health_burst(fx)
+        readiness_tracking(fx)
     finally:
         fx.close()
     failures = FAILURES + p1.FAILURES

@@ -86,7 +86,7 @@ _DIGEST_IMAGE: Final = re.compile(r"[a-z0-9./_:-]{1,255}@sha256:[0-9a-f]{64}")
 # what each Job reading means for a live record
 _LIVE: Final = frozenset({"starting", "ready", "unknown"})
 _CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
-COMMAND_REF_PREFIX: Final = "serving-command:sha256:"
+TEMPLATE_REF_PREFIX: Final = "serving-template:sha256:"
 
 
 class ServingPodRefused(ValueError):
@@ -104,14 +104,13 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         super().__init__(**kwargs)
         self._serving = serving
 
-    def _command_refs(self, command: tuple[str, ...]) -> frozenset[str]:
-        # The pod's plan travels in the command as `--plan-part` chunks; the digest of the whole
-        # command is signed into the Job's identity, so a Job carrying any other plan (or entry)
-        # than the one the controller signed never verifies and reads as no Job at all.
-        digest = hashlib.sha256(
-            json.dumps(list(command), separators=(",", ":")).encode()
-        ).hexdigest()
-        return frozenset({COMMAND_REF_PREFIX + digest})
+    def _template_refs(self, projection: Mapping[str, object]) -> frozenset[str]:
+        # The pod's plan travels in its command as `--plan-part` chunks, beside the image, args,
+        # env, mounts and the readiness probe: the digest of the admitted template's compared
+        # fields is signed into the Job's identity, so a Job carrying any other plan, entry,
+        # image or probe than the one the controller admitted never verifies (reads as no Job).
+        canonical = json.dumps(projection, sort_keys=True, separators=(",", ":"))
+        return frozenset({TEMPLATE_REF_PREFIX + hashlib.sha256(canonical.encode()).hexdigest()})
 
     def _pod_manifest(self, policy: Any, request: Any, name: str, lease_id: str, pool: Any) -> Any:
         target, pod = super()._pod_manifest(policy, request, name, lease_id, pool)
@@ -249,6 +248,14 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
     def _delete_and_verify(self, name: str, lease_id: str) -> str | None:
         """The Service and policies first (the endpoint disappears before the engine stops),
         then FTF-0804's verified Job deletion."""
+        withdrawn = self.withdraw_exposure(lease_id)
+        if withdrawn is not None:
+            return withdrawn
+        return super()._delete_and_verify(name, lease_id)
+
+    def withdraw_exposure(self, lease_id: str) -> str | None:
+        """Delete the lease's Service and policies (selected by the tenant and lease labels this
+        provider put on them) and verify none remain. None when gone; otherwise what failed."""
         deleted = self._kubectl(
             (
                 "-n",
@@ -272,7 +279,33 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
             return str(exc)
         if left:
             return f"{left} serving object(s) of the job remain"
-        return super()._delete_and_verify(name, lease_id)
+        return None
+
+    def pod_ready(self, lease_id: str) -> bool:
+        """A pod of THIS verified Job (its controller ownerReference names the Job's uid) that
+        carries the tenant and lease labels and whose kubelet Ready condition is True."""
+        job = self._job_for("get_status", lease_id)
+        if not isinstance(job, dict):
+            return False
+        uid = _dict(job.get("metadata")).get("uid")
+        try:
+            pods = self._list("pods", lease_id)
+        except _ClusterUnreadable:
+            return False
+        for pod in pods:
+            metadata, status = _dict(pod.get("metadata")), _dict(pod.get("status"))
+            owned = any(
+                isinstance(ref, dict)
+                and (ref.get("kind"), ref.get("uid"), ref.get("controller")) == ("Job", uid, True)
+                for ref in metadata.get("ownerReferences") or []
+            )
+            ready = any(
+                isinstance(c, dict) and (c.get("type"), c.get("status")) == ("Ready", "True")
+                for c in status.get("conditions") or []
+            )
+            if uid and owned and ready and self._owned(pod, lease_id):
+                return True
+        return False
 
     def deadline_elapsed(self, lease_id: str) -> bool:
         """True when Kubernetes failed the Job at its activeDeadlineSeconds."""
@@ -566,7 +599,11 @@ class ByocServingController:
             ended = self._end(row, code)
             closed = ended.deployment or row
             return _status(closed, closed.state, code)
-        ready = job.state == "running" and job.ready >= 1
+        # Ready = the verified Job's identity (above) AND its ready count AND a Ready pod of
+        # that Job carrying the lease label (the kubelet's /health/ready probe is its only signal)
+        ready = (
+            job.state == "running" and job.ready >= 1 and self._provider.pod_ready(row.provider_ref)
+        )
         target = "ready" if ready else ("starting" if row.state == "starting" else "unknown")
         if target != row.state:
             row = self._store.transition(
@@ -611,8 +648,15 @@ class ByocServingController:
         result = self._provider.terminate_now(row.provider_ref)
         status, code = getattr(result, "status", None), getattr(result, "code", None)
         if code == "job_not_found":
-            # the Job is gone, but its lease could not be released through it: the record stays
-            # failed (never terminated) until FTF-0808 reconciliation releases the lease
+            # No verified Job (gone, or one whose signed identity does not hold): its endpoint is
+            # withdrawn so no declared client reaches an unverified pod. The lease could not be
+            # released through it: the record stays failed (never terminated) until FTF-0808
+            # reconciliation releases the lease.
+            withdrawn = self._provider.withdraw_exposure(row.provider_ref)
+            if withdrawn is not None:
+                self._emit(
+                    {"event": "exposure_withdrawal_unverified", "deployment": {"id": row.id}}
+                )
             if row.state != "failed":
                 row = self._store.transition(
                     project,

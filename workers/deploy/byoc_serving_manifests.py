@@ -262,11 +262,7 @@ def build_network_policies(
             allow_dns=False,
         )
     )
-    peer: dict[str, object] = {}
-    if declaration.client.namespace_labels:
-        peer["namespaceSelector"] = {"matchLabels": dict(declaration.client.namespace_labels)}
-    if declaration.client.pod_labels:
-        peer["podSelector"] = {"matchLabels": dict(declaration.client.pod_labels)}
+    peer = declared_peer(declaration)
     ingress: dict[str, object] = {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -289,8 +285,19 @@ def build_network_policies(
     return [isolation, ingress]
 
 
+def declared_peer(declaration: ServingPodDeclaration) -> dict[str, object]:
+    """The one ingress peer: the declared client's namespace and / or pod labels."""
+    peer: dict[str, object] = {}
+    if declaration.client.namespace_labels:
+        peer["namespaceSelector"] = {"matchLabels": dict(declaration.client.namespace_labels)}
+    if declaration.client.pod_labels:
+        peer["podSelector"] = {"matchLabels": dict(declaration.client.pod_labels)}
+    return peer
+
+
 def ingress_exposure(policy: Mapping[str, object], declaration: ServingPodDeclaration) -> list[str]:
-    """Findings on the ingress allowance as admitted: any open peer, port or policy type."""
+    """Findings on the ingress allowance as admitted: any peer other than exactly the declared
+    client (an ipBlock, an empty or widened selector, a second peer), any other port or type."""
     spec = _dict(policy.get("spec"))
     findings = []
     if spec.get("policyTypes") != ["Ingress"]:
@@ -299,16 +306,8 @@ def ingress_exposure(policy: Mapping[str, object], declaration: ServingPodDeclar
     if not isinstance(rules, list) or len(rules) != 1:
         return [*findings, "ingress_rules"]
     rule = _dict(rules[0])
-    peers = rule.get("from")
-    if not isinstance(peers, list) or len(peers) != 1:
+    if rule.get("from") != [declared_peer(declaration)]:
         findings.append("ingress_from")
-    else:
-        peer = _dict(peers[0])
-        if "ipBlock" in peer or not (peer.get("podSelector") or peer.get("namespaceSelector")):
-            findings.append("ingress_from")
-        for key in ("podSelector", "namespaceSelector"):
-            if key in peer and not _dict(peer[key]).get("matchLabels"):
-                findings.append("ingress_from")
     if rule.get("ports") != [{"protocol": "TCP", "port": declaration.front_port}]:
         findings.append("ingress_ports")
     return findings
