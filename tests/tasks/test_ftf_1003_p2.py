@@ -2200,6 +2200,40 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
         and left == []
         and [c[0] for c in case.leases.calls] == ["acquire", "release"],
     )
+    # ... and a group that does not empty after the KILL keeps the lease: FAILED
+    # termination_unverified, the record failed, nothing released
+    seen.clear()
+    calls: list[str] = []
+    case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
+    original_terminate = case.provider.terminate_now
+
+    def terminate(lease_id: str) -> Any:
+        calls.append("terminate")
+        return original_terminate(lease_id)
+
+    def stuck(pgid: int, start: int | None) -> list[int]:
+        calls.append("members")
+        return [pgid]
+
+    case.provider.terminate_now = terminate  # type: ignore[method-assign]
+    with (
+        mock.patch.object(vc, "process_start_time", unreadable),
+        mock.patch.object(vc, "group_members", stuck),
+    ):
+        result = case.start(key="identity-unreadable-stuck")
+    check(
+        f"identity unreadable, group not emptied: FAILED termination_unverified, record failed, lease KEPT ({result.status} {result.code} {getattr(result.deployment, 'state', None)} {[c[0] for c in case.leases.calls]})",
+        (result.status, result.code) == ("FAILED", "termination_unverified")
+        and result.deployment.state == "failed"
+        and result.deployment.failure_code == "termination_unverified"
+        and [c[0] for c in case.leases.calls] == ["acquire"]
+        and "terminate" not in calls
+        and calls.count("members") > 1,
+    )
+    if seen:
+        reap([seen[0]])
+        for pid in vc.group_members(seen[0], None):
+            reap([pid])
     # (2) the real binding: an unreachable database is StoreUnavailable on every call
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker as maker

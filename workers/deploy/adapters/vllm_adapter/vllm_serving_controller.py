@@ -761,7 +761,7 @@ class ServingController:
             emptied = self._group_emptied(process.pid)
             process.wait()
             if not emptied:
-                self._move(row, "failed", "termination_unverified")
+                row = self._move(row, "failed", "termination_unverified")
                 return ServingOutcome("FAILED", "termination_unverified", row)
             return self._close(row, lease.lease_id, "engine_exited")
         self._write_run_file(run_file, row, process.pid, start_time)
