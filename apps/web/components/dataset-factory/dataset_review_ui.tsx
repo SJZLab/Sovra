@@ -43,6 +43,7 @@ import {
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { Malformed, Refused, detailOf, must, refusalOf, send, type Refusal } from "./review_http";
 import { ExportSection } from "./dataset_review_export_ui";
+import { journeyHref } from "./journey_href";
 import { reviewError, tR, type MRKey } from "./strings_0520_review";
 
 // ---------------------------------------------------------------------------------------------
@@ -1144,14 +1145,16 @@ function ReviewInner({
     );
   })();
 
-  const params = new URLSearchParams({ organizationId, projectId, datasetId }).toString();
   return (
     <div lang={lang} dir={dir} data-testid="dataset-review" style={rootStyle}>
       <Breadcrumbs
         locale={locale}
         items={[
           { label: tr("home"), href: "/" },
-          { label: tr("report"), href: `/dataset-report?${params}` },
+          {
+            label: tr("report"),
+            href: journeyHref("dataset-report", { organizationId, projectId, datasetId }, locale),
+          },
           { label: tr("title") },
         ]}
       />
@@ -1172,7 +1175,7 @@ function ReviewInner({
             myRole.state === "ok" && (ADMIN_ROLES as readonly string[]).includes(myRole.role)
           }
           reportHref={(id) =>
-            `/dataset-report?${new URLSearchParams({ organizationId, projectId, datasetId: id }).toString()}`
+            journeyHref("dataset-report", { organizationId, projectId, datasetId: id }, locale)
           }
           locale={locale}
           num={num}

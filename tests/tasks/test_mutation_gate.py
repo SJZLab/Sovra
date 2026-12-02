@@ -744,6 +744,89 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
         red.unlink()
 
 
+def _m9(source: str) -> list[str]:
+    mutants = mg.generate_mutants("apps/api/m9.py", source.encode(), None, ("M9",))
+    return sorted(m.summary for m in mutants)
+
+
+def test_no_normalization_mutant_on_an_already_normalized_module_constant() -> None:
+    # `C.strip().lower()` is `C` when C is a module constant bound once to a normalized string
+    # literal: the mutant on that operand is equivalent by construction, so it is not generated
+    # (2026-12-02: two workers asked for allowlist entries for exactly this). Every other
+    # operand, and every name the rule cannot prove, still gets its mutant.
+    both = ["C -> C.strip().lower()", "p -> p.strip().lower()"]
+    cases: list[tuple[str, str, list[str]]] = [
+        (
+            "normalized constant: only the other side is mutated",
+            'C = ".gitattributes"\n\n\ndef f(p):\n    return p == C\n',
+            ["p -> p.strip().lower()"],
+        ),
+        (
+            "annotated normalized constant",
+            'C: str = "blob"\n\n\ndef f(p):\n    return C != p\n',
+            ["p -> p.strip().lower()"],
+        ),
+        ("upper-case value", 'C = "Abc"\n\n\ndef f(p):\n    return p == C\n', both),
+        ("padded value", 'C = " abc"\n\n\ndef f(p):\n    return p == C\n', both),
+        (
+            "assigned twice at module level",
+            'C = "a"\nC = "b"\n\n\ndef f(p):\n    return p == C\n',
+            both,
+        ),
+        (
+            "rebound through global",
+            'C = "a"\n\n\ndef g():\n    global C\n    C = "B"\n\n\n'
+            "def f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "shadowed by a parameter",
+            'C = "a"\n\n\ndef f(p, C):\n    return p == C\n',
+            both,
+        ),
+        (
+            "shadowed by a loop target elsewhere",
+            'C = "a"\n\n\ndef g(xs):\n    for C in xs:\n        pass\n\n\n'
+            "def f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "function-local constant",
+            'def f(p):\n    C = "a"\n    return p == C\n',
+            both,
+        ),
+        (
+            "imported constant",
+            "from x import C\n\n\ndef f(p):\n    return p == C\n",
+            both,
+        ),
+        (
+            "not a string literal",
+            'C = "a" + "b"\n\n\ndef f(p):\n    return p == C\n',
+            both,
+        ),
+        (
+            "attribute operand",
+            'C = "a"\n\n\ndef f(p, o):\n    return p == o.C\n',
+            ["o.C -> o.C.strip().lower()", "p -> p.strip().lower()"],
+        ),
+        (
+            "membership probe that is a normalized constant",
+            'C = "a"\n\n\ndef f(s):\n    return C in s\n',
+            [],
+        ),
+    ]
+    for label, source, expected in cases:
+        got = _m9(source)
+        check(CID, f"M9 on a module constant: {label} (got {got})", got == expected)
+    tree = mg.ast.parse('A = "a"\nB = "B"\nC = "c"\nC = "d"\nD = 1\n')
+    check(
+        CID,
+        "normalized_constants names only single-bound, normalized string constants",
+        mg.normalized_constants(tree) == frozenset({"A"}),
+    )
+
+
 def test_mutation_roots_cover_every_production_python_tree() -> None:
     # FTF-0902 round 4 passed vacuously ("targets=[]") because packages/security was outside the
     # roots the gate mutates. Every package and the gate/sync scripts must be in scope; the gate
@@ -769,6 +852,7 @@ def main() -> None:
         base = Path(tmp)
         repo = make_repo(base)
         test_mutation_roots_cover_every_production_python_tree()
+        test_no_normalization_mutant_on_an_already_normalized_module_constant()
         test_every_operator_generates_a_localized_parseable_mutant()
         test_weak_test_reports_survivors_and_fails(repo)
         test_strong_test_kills_every_mutant(repo)

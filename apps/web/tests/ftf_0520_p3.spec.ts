@@ -746,3 +746,31 @@ test("P4-G17 Resume after a code-less 5xx re-sends the SAME Idempotency-Key and 
   expect(posts()[1]!.key).toBe(posts()[0]!.key);
   expect(posts()[1]!.body).toEqual(posts()[0]!.body);
 });
+
+// ---- FTF-H029-P0-F1 N1: a link to another journey keeps the language ---------------------------
+test("N1 under ar the breadcrumb to the report, the export result and the done link carry lang=ar", async () => {
+  const report = (dataset: string, tail: string) =>
+    `/dataset-report?organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}${tail}`;
+  for (const locale of ["ar", "en"] as const) {
+    install(base("workspace_admin", [exportRow(EXPORT_DONE, "completed")]), [
+      [201, { ...exportRow(EXPORT_DONE, "completed"), replayed: false }],
+    ]);
+    mount(locale);
+    await settled();
+    const tail = locale === "ar" ? "&lang=ar" : "";
+    const crumbs = screen.getByRole("navigation").querySelectorAll("a");
+    expect(
+      [...crumbs].map((a) => a.getAttribute("href")),
+      locale,
+    ).toEqual(["/", report(DATASET, tail)]);
+    expect(screen.getByTestId(`export-result-${EXPORT_DONE}`).getAttribute("href"), locale).toBe(
+      report(RESULT_DATASET, tail),
+    );
+    await startExport();
+    await waitFor(() => expect(screen.getByTestId("export-done-link")).toBeTruthy());
+    expect(screen.getByTestId("export-done-link").getAttribute("href"), locale).toBe(
+      report(RESULT_DATASET, tail),
+    );
+    cleanup();
+  }
+});

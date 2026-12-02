@@ -47,6 +47,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c_c.py
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -55,8 +56,9 @@ import socket
 import subprocess
 import sys
 import threading
+import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,6 +71,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import packages.security.privacy_boundary as pb  # noqa: E402
 from packages.security import acquisition_egress  # noqa: E402
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 
 import app.artifacts.base_model_revision_digest_resolver as digest  # noqa: E402
@@ -327,6 +330,9 @@ CASES: list[tuple[str, Any, object, bool]] = [
     ("no profile", None, None, True),
     ("no profile, host declared", _boundary(source=[EP]), None, True),
     ("an unknown profile", _boundary(source=[EP]), "custom", True),
+    ("an upper-case profile name", None, "STANDARD", True),
+    ("a padded profile name", None, " standard", True),
+    ("an upper-case profile name, host declared", _boundary(source=[EP]), "STANDARD", True),
     ("a profile that is not a string", _boundary(source=[EP]), 1, True),
     ("standard, a configured boundary that does not load", "broken", "standard", True),
 ]
@@ -519,8 +525,13 @@ def _routes_answer_403(cid: str) -> None:
     org, project, connection = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     admin = AuthenticatedPrincipal(issuer="https://issuer.example", subject="admin-1")
 
+    answer: dict[str, object] = {"value": token_mod.GitHubDestinationRefusedError()}
+
     def refuse(*_a: object, **_k: object) -> Any:
-        raise token_mod.GitHubDestinationRefusedError()
+        value = answer["value"]
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     @contextlib.contextmanager
     def no_session(*_a: object, **_k: object) -> Any:
@@ -581,6 +592,67 @@ def _routes_answer_403(cid: str) -> None:
                 response.status_code == 403
                 and response.json().get("detail") == "acquisition_destination_refused",
             )
+        # Every other outcome each route maps, so the refusal's place in the chain is pinned.
+        repo_page = listing.GitHubRepositoryPage(
+            repositories=(), page=1, per_page=30, has_next_page=False
+        )
+        branch_page = branches.GitHubBranchPage(
+            branches=(), page=1, per_page=30, has_next_page=False
+        )
+        resolved = branches.GitHubResolvedRef(ref="main", resolved_commit_sha=SHA)
+        github_outcomes: list[tuple[object, int]] = [
+            (token_mod.GitHubCredentialRevokedError("revoked"), 401),
+            (token_mod.GitHubRateLimitExceededError("limited"), 429),
+            (token_mod.GitHubConnectionError("down"), 502),
+        ]
+        table: list[tuple[str, str, list[tuple[object, int]]]] = [
+            (
+                "repository listing",
+                f"{base}/github-repositories",
+                [
+                    (listing_routes.ProjectNotFoundError("missing"), 404),
+                    (listing.InvalidPaginationError("bad page"), 400),
+                    *github_outcomes,
+                    (repo_page, 200),
+                ],
+            ),
+            (
+                "branch listing",
+                f"{base}/github-branches",
+                [
+                    (branch_routes.ProjectNotFoundError("missing"), 404),
+                    (branches.InvalidPaginationError("bad page"), 400),
+                    (branches.InvalidRepositoryIdentityError("bad repo"), 400),
+                    (token_mod.GitHubRepositoryAccessDeniedError("denied"), 404),
+                    *github_outcomes,
+                    (branch_page, 200),
+                ],
+            ),
+            (
+                "ref resolution",
+                f"{base}/github-resolve-ref",
+                [
+                    (branch_routes.ProjectNotFoundError("missing"), 404),
+                    (branch_routes.TargetApplicationConnectionNotFoundError("missing"), 404),
+                    (branch_routes.TargetApplicationConnectionStateError("revoked"), 409),
+                    (branches.InvalidRefError("bad ref"), 400),
+                    (branches.InvalidRepositoryIdentityError("bad repo"), 400),
+                    (token_mod.GitHubRepositoryAccessDeniedError("denied"), 404),
+                    *github_outcomes,
+                    (resolved, 200),
+                ],
+            ),
+        ]
+        for label, path, outcomes in table:
+            for value, status in outcomes:
+                answer["value"] = value
+                response = client.post(path, json=body)
+                check(
+                    cid,
+                    f"{label} route: {type(value).__name__} is HTTP {status} "
+                    f"({response.status_code})",
+                    response.status_code == status,
+                )
     finally:
         for module, name, original in patched:
             setattr(module, name, original)
@@ -638,6 +710,446 @@ def test_wiring() -> None:
     )
 
 
+# -- the touched functions' own contract branches ------------------------------------------
+#
+# `scripts/mutation_gate.py` judges every function this slice touches. The pre-existing
+# branches of those functions (status, shape and budget checks; the CRUD's audit-then-re-raise;
+# the routes' status mapping) are pinned here with scripted replies, under a `standard` profile.
+
+
+def _reply(body: object, status: int = 200) -> GuardedResponse:
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return GuardedResponse(status=status, headers={}, body=data, final_url=BASE)
+
+
+def _scripted(table: Mapping[str, object]) -> tuple[Callable[..., GuardedResponse], list[str]]:
+    """A fetch answering by the first URL fragment that matches (an exception is raised)."""
+    sent: list[str] = []
+
+    def fetch(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
+        sent.append(url)
+        for fragment, answer in table.items():
+            if fragment in url:
+                if isinstance(answer, Exception):
+                    raise answer
+                assert isinstance(answer, GuardedResponse)
+                return answer
+        raise AssertionError(f"unscripted {url}")
+
+    return fetch, sent
+
+
+REVISION = "b" * 40
+
+
+def _hf(table: Mapping[str, object], repo: str = "org/model") -> tuple[Any, list[str]]:
+    fetch, sent = _scripted(table)
+    out = _outcome(
+        partial(
+            hf.resolve_huggingface_snapshot,
+            repo,
+            REVISION,
+            trust_remote_code_allowed=False,
+            base_url=BASE,
+            policy=POLICY,
+            fetch=fetch,
+            security_profile="standard",
+        )
+    )
+    return out, sent
+
+
+def _revision(*names: object, **extra: object) -> GuardedResponse:
+    siblings = [n if isinstance(n, dict) else {"rfilename": n} for n in names]
+    return _reply({"sha": SHA, "siblings": siblings, "config": {}, **extra})
+
+
+def test_hugging_face_contracts() -> None:
+    cid = "FTF-H027-P4C-C-HF_SNAPSHOT"
+    ok = {"/api/models/": _revision("config.json"), "/resolve/": _reply(b"{}")}
+
+    out, sent = _hf(ok, repo="not a repository id")
+    check(
+        cid,
+        f"an invalid repository id is refused before any request ({out!r})",
+        type(out) is hf.HuggingFaceResolutionError and sent == [],
+    )
+    out, _sent = _hf({"/api/models/": OutboundGuardError("down")})
+    check(
+        cid,
+        f"an unreachable revision endpoint is the module's error ({out!r})",
+        type(out) is hf.HuggingFaceResolutionError and "could not reach" in str(out),
+    )
+    out, _sent = _hf({"/api/models/": _reply({"error": "boom"}, status=500)})
+    check(
+        cid,
+        f"a non-200 revision answer is named ({out!r})",
+        type(out) is hf.HuggingFaceResolutionError and "unexpected HTTP 500" in str(out),
+    )
+    for sha in (5, ""):
+        out, _sent = _hf({"/api/models/": _reply({"sha": sha, "siblings": []})})
+        check(
+            cid,
+            f"a revision answer without a real sha ({sha!r}) is refused ({out!r})",
+            type(out) is hf.HuggingFaceResolutionError and "missing a real commit sha" in str(out),
+        )
+    odd = _revision(
+        {"rfilename": 5}, {"rfilename": "config.json", "lfs": {"sha256": 5}}, gated=True
+    )
+    out, _sent = _hf({"/api/models/": odd, "/resolve/": _reply(b"{}")})
+    check(
+        cid,
+        f"a sibling without a string name and a non-string declared digest are ignored, and "
+        f"the result carries the request's own identity ({out!r})",
+        isinstance(out, hf.HuggingFaceResolutionResult)
+        and out.repo_id == "org/model"
+        and out.requested_revision == REVISION
+        and out.resolved_commit_sha == SHA
+        and out.gated is True
+        and [f.filename for f in out.files] == ["config.json"],
+    )
+    out, _sent = _hf(
+        {"/api/models/": _revision("config.json"), "/resolve/": OutboundGuardError("down")}
+    )
+    check(
+        cid,
+        f"an unreachable file download is the module's error ({out!r})",
+        type(out) is hf.HuggingFaceResolutionError and "could not download" in str(out),
+    )
+    out, _sent = _hf({"/api/models/": _revision("config.json"), "/resolve/": _reply(b"", 404)})
+    check(
+        cid,
+        f"a non-200 file answer is named ({out!r})",
+        type(out) is hf.HuggingFaceResolutionError and "unexpected HTTP 404" in str(out),
+    )
+    saved = (hf.MAX_ACQUIRED_FILES, hf.MAX_TOTAL_ACQUIRED_BYTES)
+    try:
+        hf.MAX_ACQUIRED_FILES = 2
+        two = {"/api/models/": _revision("a.json", "b.json"), "/resolve/": _reply(b"12345")}
+        three = {
+            "/api/models/": _revision("a.json", "b.json", "c.json"),
+            "/resolve/": _reply(b"12345"),
+        }
+        at, _s = _hf(two)
+        over, _s = _hf(three)
+        check(
+            cid,
+            f"the file budget admits exactly its limit and refuses one more ({at!r}, {over!r})",
+            isinstance(at, hf.HuggingFaceResolutionResult)
+            and type(over) is hf.AcquisitionBudgetExceededError,
+        )
+        hf.MAX_ACQUIRED_FILES = saved[0]
+        hf.MAX_TOTAL_ACQUIRED_BYTES = 10
+        at, _s = _hf(two)
+        hf.MAX_TOTAL_ACQUIRED_BYTES = 9
+        over, _s = _hf(two)
+        check(
+            cid,
+            f"the byte budget admits exactly its limit and refuses one byte more "
+            f"({at!r}, {over!r})",
+            isinstance(at, hf.HuggingFaceResolutionResult)
+            and type(over) is hf.AcquisitionBudgetExceededError,
+        )
+    finally:
+        hf.MAX_ACQUIRED_FILES, hf.MAX_TOTAL_ACQUIRED_BYTES = saved
+
+    cid = "FTF-H027-P4C-C-HF_ARTIFACT"
+    for source_type in ("private_s3", "HUGGINGFACE"):
+        artifact = _hf_artifact()
+        artifact.source_type = source_type
+        fetch, sent = _scripted(ok)
+        out = _outcome(
+            partial(
+                hf.resolve_and_verify_huggingface_artifact,
+                artifact,
+                base_url=BASE,
+                policy=POLICY,
+                fetch=fetch,
+                security_profile="standard",
+            )
+        )
+        check(
+            cid,
+            f"an artifact whose source type is {source_type!r} is refused before any request "
+            f"({out!r})",
+            type(out) is hf.HuggingFaceResolutionError and sent == [],
+        )
+
+    cid = "FTF-H027-P4C-C-HF_DIGEST"
+    wrong = digest.LocalFilesystemResolutionInputs(approved_root=ROOT / "no-such-root")
+    for source_type, expected in (
+        ("huggingface", digest.BaseModelDigestResolutionError),
+        ("private_s3", digest.BaseModelDigestResolutionError),
+        ("HUGGINGFACE", digest.UnsupportedSourceTypeError),
+        ("PRIVATE_S3", digest.UnsupportedSourceTypeError),
+        ("LOCAL_FILESYSTEM", digest.UnsupportedSourceTypeError),
+    ):
+        artifact = _hf_artifact()
+        artifact.source_type = source_type
+        out = _outcome(partial(digest.compute_candidate_weights_digest, artifact, wrong))
+        check(
+            cid,
+            f"source type {source_type!r} with local-filesystem inputs: {expected.__name__} "
+            f"({out!r})",
+            type(out) is expected,
+        )
+
+
+def test_github_contracts() -> None:
+    down = {"": OutboundGuardError("down")}
+    for name, call in (
+        (
+            "GITHUB_ACCESS",
+            lambda f: token_mod.validate_github_repository_access(
+                "o/r",
+                access_mode="read_only",
+                token="ghs_test",
+                fetch=f,
+                security_profile="standard",
+                **GH,
+            ),
+        ),
+        (
+            "GITHUB_LIST",
+            lambda f: listing.list_accessible_repositories(
+                token="ghs_test", fetch=f, security_profile="standard", **GH
+            ),
+        ),
+        (
+            "GITHUB_BRANCHES",
+            lambda f: branches.list_branches(fetch=f, security_profile="standard", **REPO),
+        ),
+        (
+            "GITHUB_REF",
+            lambda f: branches.resolve_ref_to_commit(
+                ref="main", fetch=f, security_profile="standard", **REPO
+            ),
+        ),
+    ):
+        fetch, _sent = _scripted(down)
+        out = _outcome(partial(call, fetch))
+        check(
+            f"FTF-H027-P4C-C-{name}",
+            f"an unreachable GitHub is the module's own connection error ({out!r})",
+            type(out) is token_mod.GitHubConnectionError and "could not reach GitHub" in str(out),
+        )
+
+    fetch, _sent = _scripted({"/repos/": _reply({"full_name": "o/r", "default_branch": ""})})
+    out = _outcome(
+        partial(
+            token_mod.validate_github_repository_access,
+            "o/r",
+            access_mode="read_only",
+            token="ghs_test",
+            fetch=fetch,
+            security_profile="standard",
+            **GH,
+        )
+    )
+    check(
+        "FTF-H027-P4C-C-GITHUB_ACCESS",
+        f"a repository answer with an empty default branch is refused ({out!r})",
+        type(out) is token_mod.GitHubConnectionError and "default_branch" in str(out),
+    )
+
+    cid = "FTF-H027-P4C-C-GITHUB_COMMIT"
+    for label, body, expected, message in (
+        ("not JSON", b"{not json", token_mod.GitHubConnectionError, "not valid JSON"),
+        ("an empty tree sha", {"tree": {"sha": ""}}, snapshot.MissingCommitTreeError, "tree.sha"),
+    ):
+        fetch, _sent = _scripted({"/git/commits/": _reply(body)})
+        out = _outcome(
+            partial(
+                snapshot.fetch_commit_tree_sha,
+                commit_sha=SHA,
+                fetch=fetch,
+                security_profile="standard",
+                **REPO,
+            )
+        )
+        check(
+            cid,
+            f"a commit object that is {label} is refused ({out!r})",
+            type(out) is expected and message in str(out),
+        )
+    cid = "FTF-H027-P4C-C-GITHUB_TREE"
+    tree_cases: list[tuple[str, object, str]] = [
+        ("not JSON", b"{not json", "not valid JSON"),
+        ("not an object", [], "not a JSON object"),
+        ("missing its tree array", {"tree": {}}, "missing a real tree array"),
+        ("an entry that is not an object", {"tree": [5]}, "tree entry was not a JSON object"),
+        (
+            "an entry with an empty path",
+            {"tree": [{"path": "", "type": "blob", "mode": "100644", "sha": SHA}]},
+            "missing a real path",
+        ),
+        (
+            "an entry with an empty mode",
+            {"tree": [{"path": "a", "type": "blob", "mode": "", "sha": SHA}]},
+            "missing a real mode",
+        ),
+        (
+            "an entry with a numeric mode",
+            {"tree": [{"path": "a", "type": "blob", "mode": 100644, "sha": SHA}]},
+            "missing a real mode",
+        ),
+        (
+            "an entry with a numeric sha",
+            {"tree": [{"path": "a", "type": "blob", "mode": "100644", "sha": 5}]},
+            "missing a real sha",
+        ),
+        (
+            "an entry with a text size",
+            {"tree": [{"path": "a", "type": "blob", "mode": "100644", "sha": SHA, "size": "1"}]},
+            "non-integer size",
+        ),
+        (
+            "an entry of type 'Commit'",
+            {"tree": [{"path": "lib", "type": "Commit", "mode": "160000", "sha": SHA}]},
+            "unexpected type",
+        ),
+        (
+            "an entry of type ' blob'",
+            {"tree": [{"path": "a", "type": " blob", "mode": "100644", "sha": SHA}]},
+            "unexpected type",
+        ),
+    ]
+    for label, tree_body, message in tree_cases:
+        fetch, _sent = _scripted({"/git/trees/": _reply(tree_body)})
+        out = _outcome(
+            partial(
+                snapshot.list_tree_recursive,
+                tree_sha=TREE,
+                fetch=fetch,
+                security_profile="standard",
+                **REPO,
+            )
+        )
+        check(
+            cid,
+            f"a tree listing that is {label} is refused ({out!r})",
+            type(out) is token_mod.GitHubConnectionError and message in str(out),
+        )
+    cid = "FTF-H027-P4C-C-GITHUB_CAPTURE"
+    tree = {
+        "sha": TREE,
+        "truncated": False,
+        "tree": [
+            {"path": ".GitAttributes", "type": "blob", "mode": "100644", "sha": SHA, "size": 1},
+            {"path": "lib", "type": "commit", "mode": "160000", "sha": SHA},
+        ],
+    }
+    fetch, sent = _scripted(
+        {
+            "/commits/main": _reply({"sha": SHA}),
+            "/git/commits/": _reply({"sha": SHA, "tree": {"sha": TREE}}),
+            "/git/trees/": _reply(tree),
+        }
+    )
+    out = _outcome(
+        partial(
+            snapshot.capture_github_source_snapshot,
+            ref="main",
+            fetch=fetch,
+            security_profile="standard",
+            **REPO,
+        )
+    )
+    check(
+        cid,
+        f"a capture reads `.gitattributes` only by its exact name and lists submodules "
+        f"({out!r}, {len(sent)} requests)",
+        isinstance(out, snapshot.GitHubSourceCapture)
+        and out.submodule_paths == ("lib",)
+        and out.lfs_tracked_paths == ()
+        and len(sent) == 3,
+    )
+
+
+def test_crud_contracts() -> None:
+    """Each GitHub CRUD entry returns the resolver's result, and on a GitHub error writes its
+    audit row, commits it and re-raises the same error."""
+    import unittest.mock
+
+    import app.target_connectors.github_branch_ref_crud as branch_crud
+    import app.target_connectors.github_repository_listing_crud as listing_crud
+    import app.target_connectors.github_source_snapshot_crud as snapshot_crud
+
+    cid = "FTF-H027-P4C-C-WIRING"
+    project = types.SimpleNamespace(security_profile="standard")
+    context = types.SimpleNamespace(organization_id=uuid.uuid4())
+    page = listing.GitHubRepositoryPage(repositories=(), page=1, per_page=30, has_next_page=False)
+    for module, entry, resolver, kwargs, result in (
+        (
+            listing_crud,
+            "list_project_accessible_github_repositories",
+            "list_accessible_repositories",
+            {"page": 1, "per_page": 30},
+            page,
+        ),
+        (
+            branch_crud,
+            "list_project_github_branches",
+            "list_branches",
+            {"repository_identity": "o/r", "page": 1, "per_page": 30},
+            branches.GitHubBranchPage(branches=(), page=1, per_page=30, has_next_page=False),
+        ),
+        (
+            snapshot_crud,
+            "capture_and_create_github_source_snapshot",
+            "capture_github_source_snapshot",
+            {"connection_id": uuid.uuid4(), "repository_identity": "o/r", "ref": "main"},
+            page,
+        ),
+    ):
+        for answer in (result, token_mod.GitHubConnectionError("down")):
+            audits: list[dict[str, Any]] = []
+
+            def resolve(*_a: object, answer: object = answer, **_k: object) -> object:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            session = unittest.mock.MagicMock()
+            patches = {
+                "_authorize_project_or_raise": lambda *_a, **_k: None,
+                "get_project": lambda *_a, **_k: project,
+                resolver: resolve,
+                "write_audit_event": lambda *_a, sink=audits, **k: sink.append(k),
+            }
+            if hasattr(module, "get_target_application_connection"):
+                patches["get_target_application_connection"] = lambda *_a, **_k: None
+            with contextlib.ExitStack() as stack:
+                for name, value in patches.items():
+                    stack.enter_context(unittest.mock.patch.object(module, name, value))
+                connection = kwargs.get("connection_id")
+                args: tuple[Any, ...] = (session, context, uuid.uuid4())
+                rest = {k: v for k, v in kwargs.items() if k != "connection_id"}
+                if connection is not None:
+                    args = (*args, connection)
+                actor = module.ActorInfo(actor_type="user", actor_id="u", request_id="r")
+                out = _outcome(
+                    partial(getattr(module, entry), *args, credential="t", actor=actor, **rest)
+                )
+            if isinstance(answer, Exception):
+                check(
+                    cid,
+                    f"{entry}: a GitHub error is audited, committed and re-raised ({out!r})",
+                    out is answer
+                    and len(audits) == 1
+                    and audits[0]["details"]["reason"] == "GitHubConnectionError"
+                    and session.commit.called,
+                )
+            # The capture CRUD's success path (it stores a snapshot) is proven against real
+            # Postgres in tests/integration/test_ftf_h027_p4c_c_project_profile.py.
+            elif module is not snapshot_crud:
+                check(
+                    cid,
+                    f"{entry}: returns the resolver's own result ({out!r})",
+                    out is answer,
+                )
+
+
 # -- self-injected faults -----------------------------------------------------------------------
 
 HELPER = ROOT / "packages" / "security" / "acquisition_egress.py"
@@ -670,8 +1182,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "the boundary's floor ignored",
-        r"if _RANK\[floor\] > _RANK\[effective\]:",
-        "if False:",
+        r"effective = max\(effective, boundary\.profile, key=_RANK\.__getitem__\)",
+        "pass",
     ),
     (HELPER, "any declared surface accepted", r"ACQUISITION_SURFACE, url\)", '"data", url)'),
     (
@@ -799,6 +1311,9 @@ def main() -> int:
     test_resolvers()
     test_helper()
     test_wiring()
+    test_hugging_face_contracts()
+    test_github_contracts()
+    test_crud_contracts()
     if (
         os.environ.get("FTFH027P4CC_SUITE_FAULT") != "1"
         and not FAILURES

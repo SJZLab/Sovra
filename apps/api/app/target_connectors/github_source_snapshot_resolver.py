@@ -83,6 +83,7 @@ import fnmatch
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 from packages.security.acquisition_egress import acquisition_fetch
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
@@ -116,6 +117,7 @@ __all__ = [
     "capture_github_source_snapshot",
     "fetch_commit_tree_sha",
     "list_tree_recursive",
+    "TreeEntryType",
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -146,10 +148,20 @@ class UnsafeSourceTreeEntryError(GitHubConnectionError):
     negative_acceptance."""
 
 
+class TreeEntryType(StrEnum):
+    """The only tree-entry types `_parse_tree_entry` admits (GitHub's own `type` values; a
+    `commit` entry is a submodule gitlink). A str-valued enum, so it still serializes as the
+    GitHub string, while callers compare members by identity (FTF-H027-P4c-C)."""
+
+    BLOB = "blob"
+    TREE = "tree"
+    COMMIT = "commit"
+
+
 @dataclass(frozen=True)
 class GitHubTreeEntry:
     path: str
-    entry_type: str  # "blob" | "tree" | "commit" (a submodule gitlink)
+    entry_type: TreeEntryType
     mode: str
     sha: str
     size: int | None
@@ -288,7 +300,9 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
     if size is not None and not isinstance(size, int):
         raise GitHubConnectionError("GitHub's own tree entry has a non-integer size")
     _validate_entry_path_safety(path)
-    return GitHubTreeEntry(path=path, entry_type=entry_type, mode=mode, sha=sha, size=size)
+    return GitHubTreeEntry(
+        path=path, entry_type=TreeEntryType(entry_type), mode=mode, sha=sha, size=size
+    )
 
 
 def _validate_entry_path_safety(path: str) -> None:
@@ -466,11 +480,12 @@ def capture_github_source_snapshot(
             "partial tree"
         )
 
-    submodule_paths = tuple(e.path for e in entries if e.entry_type == "commit")
+    submodule_paths = tuple(e.path for e in entries if e.entry_type is TreeEntryType.COMMIT)
 
     lfs_tracked_paths: tuple[str, ...] = ()
     gitattributes_entry = next(
-        (e for e in entries if e.path == GITATTRIBUTES_PATH and e.entry_type == "blob"), None
+        (e for e in entries if e.path == GITATTRIBUTES_PATH and e.entry_type is TreeEntryType.BLOB),
+        None,
     )
     if gitattributes_entry is not None:
         gitattributes_text = _fetch_blob_text(
@@ -487,7 +502,7 @@ def capture_github_source_snapshot(
             lfs_tracked_paths = tuple(
                 e.path
                 for e in entries
-                if e.entry_type == "blob"
+                if e.entry_type is TreeEntryType.BLOB
                 and any(fnmatch.fnmatch(e.path, pattern) for pattern in patterns)
             )
 

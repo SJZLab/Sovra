@@ -189,6 +189,6 @@ def build_github_repository_listing_router(
             raise HTTPException(status_code=403, detail=exc.code) from exc
         except GitHubConnectionError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     return router

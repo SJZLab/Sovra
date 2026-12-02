@@ -42,8 +42,9 @@ ACQUISITION_SURFACE = "source"
 ACQUISITION_REFUSAL_MESSAGE = (
     "the destination is not permitted by the project's security profile or the private boundary"
 )
-# Least to most restrictive (FTF-0402's SECURITY_PROFILE_LEVELS).
-_RANK = {"standard": 0, "zero_egress": 1, "air_gapped": 2}
+# Least to most restrictive: FTF-0402's SECURITY_PROFILE_LEVELS, the same tuple the boundary
+# parser admits, so a parsed boundary's profile always ranks.
+_RANK = {name: rank for rank, name in enumerate(pb.SECURITY_PROFILE_LEVELS)}
 
 R = TypeVar("R")
 
@@ -69,9 +70,9 @@ def _admit(
         security_profile if type(security_profile) is str and security_profile in _RANK else None
     )
     if effective is not None and boundary is not None:
-        floor = boundary.profile if boundary.profile in _RANK else "air_gapped"
-        if _RANK[floor] > _RANK[effective]:
-            effective = floor
+        # A parsed boundary's profile is always one of SECURITY_PROFILE_LEVELS (the parser
+        # refuses any other), so it ranks; the stricter of the two is the effective profile.
+        effective = max(effective, boundary.profile, key=_RANK.__getitem__)
     if effective == "standard":
         return effective, None
     if effective is not None and boundary is not None:
