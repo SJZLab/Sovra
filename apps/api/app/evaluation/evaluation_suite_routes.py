@@ -270,10 +270,13 @@ def build_evaluation_suite_router(
         except (
             ProjectNotFoundError,
             EvaluationSuiteManifestNotFoundError,
+            # A manifest of another project of this organisation answers exactly like a missing
+            # one (FTF-1504-F2): no existence oracle across projects, whoever the principal is.
+            EvaluationSuiteManifestMismatchError,
             TenantContextError,
         ) as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
-        except (EvaluationSuiteManifestMismatchError, EvaluationSuiteManifestNotLockedError) as exc:
+        except EvaluationSuiteManifestNotLockedError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except EvaluationSuiteReviewerNotMemberError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

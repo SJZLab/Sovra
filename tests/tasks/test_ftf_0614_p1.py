@@ -305,8 +305,11 @@ def part_m_sql() -> None:
         timeout=300,
         check=False,
     )
+    # The head moves with every later migration, so pin the chain, not the head: exactly one
+    # head, and this revision on the way to it (2026-12-02: a literal head pin turned main red
+    # when 0050 landed).
     history = subprocess.run(
-        ["uv", "run", "alembic", "history"],
+        ["uv", "run", "alembic", "history", "-r", f"{DOWN_REVISION}:heads"],
         cwd=ROOT / "apps" / "api",
         capture_output=True,
         text=True,
@@ -314,16 +317,12 @@ def part_m_sql() -> None:
         timeout=300,
         check=False,
     )
-    # one head with this migration on its chain (later migrations sit on top of it; pinning the
-    # head itself broke as soon as main gained 0050)
     check(
         "MIGRATION",
-        f"one alembic head, with {REVISION} on its chain ({heads.stdout.strip()})",
+        f"exactly one alembic head, with {REVISION} on its chain ({heads.stdout.strip()})",
         heads.stdout.count("(head)") == 1
-        and re.search(
-            rf"(^|\n){re.escape(DOWN_REVISION)} -> {re.escape(REVISION)}[ ,]", history.stdout
-        )
-        is not None,
+        and len(heads.stdout.split()) == 2
+        and f"{DOWN_REVISION} -> {REVISION}" in history.stdout,
     )
 
 
