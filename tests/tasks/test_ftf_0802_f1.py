@@ -1704,6 +1704,13 @@ def part_m() -> None:
         )
         and m58.GUARD_0058 != m57.GUARD_0057,
     )
+    check(
+        "M1",
+        "the trainer guard refuses a lease already claimed for reaping (a reaped heartbeat or claim row)",
+        "IF EXISTS (SELECT 1 FROM compute_lease_heartbeats hb WHERE hb.lease_id = NEW.lease_id "
+        "AND hb.reaped_at IS NOT NULL) THEN RAISE EXCEPTION 'lease_trainer_lease_not_active'"
+        in m58.TRAINER_SQL,
+    )
     ops = _Ops()
     m58.op = ops
     m58.upgrade()

@@ -18,7 +18,8 @@ Three changes, one revision (Control-plane ruling: one file, on 0057).
    gone before the lease is released (`workers/training/process_identity.py`). Content-free (ids
    and numbers only). Insert-only: `sovra_app` has SELECT and INSERT, no UPDATE, no DELETE. The
    guard trigger accepts a row only for an ACTIVE `local_nvidia` lease of the row's organization
-   at the row's holder and fencing epoch, and stamps `recorded_at` with the database clock. ENABLE
+   at the row's holder and fencing epoch, not yet claimed for reaping (no reaped heartbeat or
+   claim row), and stamps `recorded_at` with the database clock. ENABLE
    + FORCE row-level security with the `tenant_isolation` policy.
 
 3. The reap grace. A lease is claimed for reaping only a further `interval_seconds` past its
@@ -121,6 +122,10 @@ TRAINER_SQL = (
     "IF l.provider IS DISTINCT FROM 'local_nvidia' OR l.state IS DISTINCT FROM 'active' THEN "
     + _raise("lease_trainer_lease_not_active")
     + " END IF; "
+    # A lease already claimed for reaping (its heartbeat row, or its claim row, is reaped) is on
+    # its way to verified termination: no trainer may start under it.
+    f"IF EXISTS (SELECT 1 FROM {HEARTBEATS} hb WHERE hb.lease_id = NEW.lease_id "
+    "AND hb.reaped_at IS NOT NULL) THEN " + _raise("lease_trainer_lease_not_active") + " END IF; "
     "IF l.holder_ref IS DISTINCT FROM NEW.holder_ref "
     "OR l.fencing_epoch IS DISTINCT FROM NEW.fencing_epoch THEN "
     + _raise("lease_trainer_stale_epoch")

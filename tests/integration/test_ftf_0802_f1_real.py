@@ -70,7 +70,7 @@ MIG_0057 = _load("_f1_0057", "apps/api/alembic/versions/0057_unbeaten_lease_clai
 MIG_0058 = _load("_f1_0058", "apps/api/alembic/versions/0058_lease_fencing_and_trainers.py")
 
 from packages.component_contracts.lease_heartbeat import derive_lease_key  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import local_nvidia_provider as lp  # noqa: E402
@@ -636,6 +636,27 @@ def main() -> None:
         "a byoc_kubernetes lease is refused lease_not_active",
         code_of(
             lambda: record(org_a, t_job.lease_record_id, "t-byoc", t_job.fencing_epoch, ident(5004))
+        )
+        == "lease_not_active",
+    )
+    t_reaped = acquire(leases_a, "t-reaped", dev_id("trp"))
+    with owner.begin() as conn:  # a claim row, as the reaper leaves it (triggers off: setup only)
+        conn.execute(text("SET LOCAL session_replication_role = replica"))
+        conn.execute(
+            text(
+                f"INSERT INTO {BEATS} (lease_id, organization_id, provider, holder_ref, fencing_epoch, "
+                "interval_seconds, expiry_seconds, reap_request_id, reaped_at) VALUES (CAST(:l AS uuid), "
+                "CAST(:o AS uuid), 'local_nvidia', :h, :e, 5, 10, 'claim-t-reaped', now())"
+            ),
+            {"l": t_reaped.lease_id, "o": str(org_a), "h": "t-reaped", "e": t_reaped.fencing_epoch},
+        )
+    check(
+        "T9b",
+        "an active lease already claimed for reaping (a reaped row) is refused lease_not_active",
+        code_of(
+            lambda: record(
+                org_a, t_reaped.lease_id, "t-reaped", t_reaped.fencing_epoch, ident(5006)
+            )
         )
         == "lease_not_active",
     )
