@@ -34,7 +34,12 @@ def option(argv: list[str], name: str) -> str:
 
 def main() -> None:
     mode, argv = sys.argv[1], sys.argv[2:]
-    record: dict[str, Any] = {"argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "requests": []}
+    record: dict[str, Any] = {
+        "argv": argv,
+        "env": dict(os.environ),
+        "cwd": os.getcwd(),
+        "requests": [],
+    }
     path = Path("stand-in-record.json")
 
     def save() -> None:
