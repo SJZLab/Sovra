@@ -83,6 +83,7 @@ from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
     BYOCKubernetesProvider,
+    JobLeaseStore,
     KubernetesJobBlocked,
     KubernetesJobRefused,
     KubernetesJobRequest,
@@ -394,6 +395,57 @@ def _byoc_cancel(
     return asyncio.run(provider.terminate(args.lease_id))
 
 
+def _sql_job_lease_store(
+    environ: Mapping[str, str], organization_id: uuid.UUID
+) -> JobLeaseStore | None:
+    """The durable job lease store when the worker has a database; without one, submit is BLOCKED
+    `lease_store_not_configured` (never a Job without a lease record)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.device_lease_binding import SqlJobLeaseStore
+
+    return SqlJobLeaseStore.from_environment(
+        environ, organization_id, request_id=f"byoc-job-lease-{uuid.uuid4()}"
+    )
+
+
+IDENTITY_KEY_REF_ENV = "SOVRA_JOB_IDENTITY_KEY_REF"
+
+
+def _resolve_identity_key(environ: Mapping[str, str]) -> bytes | None:
+    """The job identity signing key, read through the secret manager (FTF-0202 OpenBao) from the
+    REFERENCE in SOVRA_JOB_IDENTITY_KEY_REF; never a plain value from the environment. Absent or
+    unresolvable -> None (the provider is then BLOCKED `identity_key_not_configured`). The key is
+    never printed; a failure names only its class."""
+    ref = environ.get(IDENTITY_KEY_REF_ENV, "")
+    if not ref:
+        return None
+    from packages.litellm_client.secret_manager_integration import (
+        OpenBaoConfig,
+        resolve_secret_ref,
+    )
+
+    try:
+        value = resolve_secret_ref(ref, config=OpenBaoConfig.from_env(environ))
+    except Exception as exc:  # noqa: BLE001 -- any resolution failure fails closed
+        print(
+            json.dumps({"identity_key": "unresolved", "reason": type(exc).__name__}),
+            file=sys.stderr,
+        )
+        return None
+    key = value.encode("utf-8")
+    return key if len(key) >= 32 else None
+
+
+# The identity key resolver and the job lease store; the task test swaps both for doubles.
+BYOC_IDENTITY_KEY: Callable[[Mapping[str, str]], bytes | None] = _resolve_identity_key
+
+BYOC_JOB_LEASES: Callable[[Mapping[str, str], uuid.UUID], JobLeaseStore | None] = (
+    _sql_job_lease_store
+)
+
+
 def _event_to_stderr(event: TelemetryEvent) -> None:
     """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
     print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
@@ -421,6 +473,16 @@ def _byoc_kubernetes(
             gpu_toleration_keys=tuple(args.gpu_toleration_key or ("nvidia.com/gpu",)),
             controls=BYOC_CONTROLS,
             events=_event_to_stderr,
+            job_leases=(
+                BYOC_JOB_LEASES(environ, uuid.UUID(args.organization_id))
+                if args.byoc_run in (_byoc_submit, _byoc_cancel)
+                else None
+            ),
+            identity_key=(
+                None
+                if args.byoc_run in (_byoc_validate, _byoc_estimate)
+                else BYOC_IDENTITY_KEY(environ)
+            ),
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:
