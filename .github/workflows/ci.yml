@@ -3245,6 +3245,14 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p2.py
       - name: Prove the Axolotl supervisor with a real CPU training run
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p2_real_run.py
+      - name: Prove the in-trainer preflight, resume and simulated-GPU clauses (FTF-R003-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
+      - name: Allow an unprivileged network namespace for the network-denied training run
+        # ubuntu-24.04 restricts unprivileged user namespaces through AppArmor; the P3 proof runs
+        # the trainer under `unshare -rn` (and reports BLOCKED_EXTERNAL if it still cannot).
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Prove real CPU training (tensors, gradients, artifact, resume, no network) (FTF-R003-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
