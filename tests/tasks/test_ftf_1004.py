@@ -184,11 +184,11 @@ def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
-                self._send(200, {})
+                self._send(mode.get("health", 200), {})
             elif self.path == "/v1/models" and (self._auth() or mode.get("no_auth")):
                 self._send(
                     200,
-                    {
+                    mode["data"] if "data" in mode else {
                         "data": [
                             {"id": i, "parent": mode.get("base_parent") if i == served else parent}
                             for i in served_ids
@@ -210,9 +210,17 @@ def serve_engine(**mode: Any) -> tuple[HTTPServer, str]:
             content = answers.get(mode.get("route_alias", {}).get(route, route), "")
             self._send(
                 200,
-                {"model": mode.get("echo", {}).get(route, route),
-                 "choices": [{"message": {"role": "assistant", "content": content}}]},
-            )  # fmt: skip
+                {
+                    **(
+                        {}
+                        if mode.get("no_model")
+                        else {"model": mode.get("echo", {}).get(route, route)}
+                    ),
+                    "choices": [
+                        {"message": {"role": "assistant", "content": mode.get("content", content)}}
+                    ],
+                },
+            )
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -314,6 +322,48 @@ def main() -> int:
         )
         fx.verify()
 
+        # negative: unreadable inputs refuse with a typed code (never an unhandled error)
+        refused("adapters not a list", lambda: fx.verify(fx.request(adapters="tone")),
+                "adapter_config_invalid", "adapters_must_be_a_list")  # fmt: skip
+        good = fx.bindings()
+        for label, bad in (
+            ("uppercase binding name", dataclasses.replace(good[0], name="Tone")),
+            ("padded binding name", dataclasses.replace(good[0], name=" tone")),
+        ):
+            refused(label, lambda bad=bad: fx.verify(bindings=(bad, good[1])),
+                    "adapter_config_invalid", "binding_names_invalid")  # fmt: skip
+        refused("duplicate binding", lambda: fx.verify(bindings=(good[0], good[0], good[1])),
+                "adapter_config_invalid", "binding_names_invalid")  # fmt: skip
+        for label, rank in (("string rank", "8"), ("boolean rank", True), ("zero rank", 0)):
+            fx.write("adapters/tone", fx.adapter_files(rank))  # type: ignore[arg-type]
+            fx.refresh()
+            declared = 1 if rank is True else 0 if rank == 0 else 8
+            refused(label, lambda declared=declared: fx.verify(bindings=(
+                dataclasses.replace(good[0], declared_rank=declared), good[1])),
+                "adapter_config_invalid", "adapter_rank_unreadable")  # fmt: skip
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+        refused("declared rank is not an integer", lambda: fx.verify(bindings=(
+            dataclasses.replace(good[0], declared_rank="8"), good[1])),  # type: ignore[arg-type]
+            "adapter_config_invalid", "adapter_rank_unreadable")  # fmt: skip
+        fx.write("adapters/tone", fx.adapter_files(1))  # the smallest rank is a valid rank
+        fx.refresh()
+        fx.verify(bindings=(dataclasses.replace(good[0], declared_rank=1), good[1]))
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+        # a template that is not text, and an adapter tokenizer config with no template
+        cfg = json.dumps({"chat_template": 5})
+        fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": cfg})
+        fx.refresh()
+        refused("template is not text", fx.verify, "adapter_config_invalid",
+                "chat_template_is_not_text")  # fmt: skip
+        cfg = json.dumps({"bos_token": "<s>"})
+        fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": cfg})
+        fx.refresh()
+        fx.verify()  # no template of its own: the base's applies
+        fx.write("adapters/tone", fx.adapter_files(8))
+        fx.refresh()
+
         # readiness: every refusal leaves the endpoint NOT ready
         plan = fx.plan()
         cases: list[tuple[str, dict[str, Any], str]] = [
@@ -334,6 +384,12 @@ def main() -> int:
             ("base route fails", {"fail_base": True}, "inference_probe_failed"),
             ("base route answered by another model", {"echo": {SERVED: "tone"}},
              "inference_probe_failed"),
+            ("health 503", {"health": 503}, "engine_health_unavailable"),
+            ("listing is not an object", {"data": []}, "served_model_missing"),
+            ("listing entries are not objects", {"data": {"data": ["x"]}},
+             "served_model_missing"),
+            ("answer content is not text", {"content": 5}, "inference_probe_failed"),
+            ("answer names no model", {"no_model": True}, "inference_probe_failed"),
             ("no authentication", {"no_auth": True}, "authentication_not_enforced"),
         ]  # fmt: skip
         for label, mode, code in cases:
