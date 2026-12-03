@@ -849,8 +849,8 @@ export function DatasetIssueResolutionUI({
       // Reload so the state, evidence and resolution version shown are the server's, not ours.
       setSubmitting(false);
       announcer.finish(null);
-      // FTF-0516-F2: focus to the recorded outcome (a role=status region); a failed reload takes
-      // focus to its error instead (load() does that).
+      // FTF-0516-F2: focus to the recorded outcome (a role=status region). If the reload that follows
+      // fails, its error is announced (role=alert) and focus stays on the recorded outcome.
       focusNext(
         () =>
           rootRef.current?.querySelector<HTMLElement>('[data-testid="recorded-decision"]') ?? null,
