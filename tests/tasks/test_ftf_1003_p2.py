@@ -2578,23 +2578,31 @@ def unverified_termination(fx: Any, gate: Gate, factory: Any) -> None:
         asked.append((pid, start_time))
         return False
 
-    case.controller._stop_engine = unverifiable  # type: ignore[method-assign]
-    case.store.unreachable = {"transition"}
-    thread.join(30)
-    # without the branch the controller waits on an engine it never verified gone: no answer
-    result = getattr(case, "result", None) if not thread.is_alive() else None
-    outcome = result.to_dict() if result is not None else "no answer (still waiting on the engine)"
-    check(
-        f"store lost + unverifiable end: BLOCKED termination_unverified, lease KEPT, engine untouched ({outcome} {[c[0] for c in case.leases.calls]} {asked})",
-        result is not None
-        and (result.status, result.code) == ("BLOCKED", "termination_unverified")
-        and [c[0] for c in case.leases.calls] == ["acquire"]
-        and [pid for pid, _ in asked] == [engine_pid]
-        and running(engine_pid)
-        and not thread.is_alive(),
-    )
-    with contextlib.suppress(OSError):
-        os.killpg(engine_pid, signal.SIGKILL)
+    try:
+        case.controller._stop_engine = unverifiable  # type: ignore[method-assign]
+        case.store.unreachable = {"transition"}
+        thread.join(30)
+        # without the branch the controller waits on an engine it never verified gone: no answer
+        result = getattr(case, "result", None) if not thread.is_alive() else None
+        outcome = (
+            result.to_dict() if result is not None else "no answer (still waiting on the engine)"
+        )
+        check(
+            f"store lost + unverifiable end: BLOCKED termination_unverified, lease KEPT, engine untouched ({outcome} {[c[0] for c in case.leases.calls]} {asked})",
+            result is not None
+            and (result.status, result.code) == ("BLOCKED", "termination_unverified")
+            and result.deployment is not None
+            and result.deployment.id == row.id
+            and any(e["event"] == "store_unavailable" for e in case.events)
+            and [c[0] for c in case.leases.calls] == ["acquire"]
+            and [pid for pid, _ in asked] == [engine_pid]
+            and running(engine_pid)
+            and not thread.is_alive(),
+        )
+    finally:
+        # also when a mutant run stops at the first failed check (MUTATION_GATE_MUTANT)
+        with contextlib.suppress(OSError):
+            os.killpg(engine_pid, signal.SIGKILL)
 
 
 def scripted_stop(
