@@ -353,11 +353,36 @@ def supervisor_suite() -> None:
     )
 
 
+def held_out_supervisor_suite() -> None:
+    _case, compiled, job = t2.compiled_job()
+    out = job / "output"
+    record = Path(tempfile.mkdtemp(prefix="ftf0713-ho-rec-"))
+    source = t2.synthetic_output(Path(tempfile.mkdtemp(prefix="ftf0713-ho-syn-")) / "output")
+    held_out = dataclasses.replace(
+        compiled,
+        datasets=tuple(
+            dataclasses.replace(d, role="final_qualification") if d.role == "validation" else d
+            for d in compiled.datasets
+        ),
+    )
+    expect(
+        "S7 a run whose inputs list a held-out split publishes nothing",
+        lambda: t2.supervise(held_out, job, t3.trainer(source, out, record)),
+        "held_out_data_refused",
+        "only_train_and_validation_roles",
+    )
+    check(
+        "S7b no publication was written",
+        not (job / "publication.json").exists() and not (job / "publication.json.tmp").exists(),
+    )
+
+
 def main() -> None:
     manifest_suite()
     eligibility_suite()
     reader_suite()
     supervisor_suite()
+    held_out_supervisor_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
