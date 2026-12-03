@@ -217,7 +217,7 @@ def list_accessible_repositories(
     one page at a time. Raises one of this module's/FTF-04A02's own error
     classes for every negative_acceptance case; never returns a partial or
     fabricated page."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     validated_page = _validate_page(page)
     validated_per_page = _validate_per_page(per_page)
     credential = _validate_token(token)

@@ -819,11 +819,12 @@ INTERNAL_SERVICES = frozenset(
         "factory-web",
         "training-worker",
         "evaluation-worker",
+        "orphan-sweeper",
         "vllm",
     }
 )
 INTERNAL_PRODUCTS = frozenset(
-    {"evaluation-worker", "factory-api", "factory-web", "training-worker"}
+    {"evaluation-worker", "factory-api", "factory-web", "orphan-sweeper", "training-worker"}
 )
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "postgres"): (
@@ -1077,7 +1078,23 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
         {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
     ),
+    # FTF-0809-P3 (Control-plane ruling 2026-12-02): plain keys only -- no profile, no device, no
+    # pid; `tmpfs` holds only the liveness file, at exactly ORPHAN_SWEEPER_TMPFS.
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset(
+        {
+            "build",
+            "depends_on",
+            "environment",
+            "healthcheck",
+            "networks",
+            "restart",
+            "secrets",
+            "tmpfs",
+            "user",
+        }
+    ),
 }
+ORPHAN_SWEEPER_TMPFS = ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
 INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset({"data"}),
@@ -1097,6 +1114,7 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-web"): frozenset({"edge"}),
     (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
 FRONT_DOOR_NETWORKS = {"edge": frozenset({"factory-api", "factory-web"})}
@@ -1208,6 +1226,7 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
             "sovra_s3_factory_secret_key",
         }
     ),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"sovra_db_sovra_app"}),
 }
 # product service -> every interpolated value it may hold: field path -> exact literal
 PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
@@ -1239,6 +1258,10 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
     },
     (INTERNAL_COMPOSE, "evaluation-worker"): {
         "environment.SOVRA_EVALUATION_WORKER_ID": "${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}",
+    },
+    (INTERNAL_COMPOSE, "orphan-sweeper"): {
+        "environment.SOVRA_SWEEP_ORGANIZATIONS": "${SOVRA_SWEEP_ORGANIZATIONS:-}",
+        "environment.SOVRA_SWEEP_EVERY_SECONDS": "${SOVRA_SWEEP_EVERY_SECONDS:-60}",
     },
 }
 FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
@@ -1292,6 +1315,7 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
     },
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "orphan-sweeper": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # resolved: the context is the repository root (made absolute before comparing)
 INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
@@ -1303,6 +1327,7 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     },
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "orphan-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # FTF-R008-P1-F1 (P1a-1): an internal network of this file is exactly internal AND gateway-isolated,
 # so the host has no address on the bridge and cannot reach a store directly; no IPv6 (enable_ipv6
@@ -1411,7 +1436,7 @@ ALLOWED_TOP_RAW[INTERNAL_COMPOSE] = {
 }
 # files whose services are held to INTERNAL_SERVICE_NETWORKS instead of the default network
 ENUMERATED_NETWORK_FILES = frozenset({INTERNAL_COMPOSE})
-PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles"})
+PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles", "tmpfs"})
 VLLM = (INTERNAL_COMPOSE, "vllm")
 # An environment key that names a credential; a *_SECRET_REF is a reference, never the value.
 _CREDENTIAL_ENV = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
@@ -1532,6 +1557,9 @@ def internal_product_violations(
         found.append(f"{name}: ports {keys.get('ports')!r} are not {ports!r}")
     if keys.get("profiles") != SERVICE_PROFILES.get(pair):
         found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
+    tmpfs = ORPHAN_SWEEPER_TMPFS if pair == (INTERNAL_COMPOSE, "orphan-sweeper") else None
+    if keys.get("tmpfs") != tmpfs:
+        found.append(f"{name}: tmpfs {keys.get('tmpfs')!r} is not {tmpfs!r}")
     build = INTERNAL_BUILDS_RAW.get(name)
     if resolved and isinstance(INTERNAL_BUILDS_RESOLVED.get(name), dict):
         build = {**INTERNAL_BUILDS_RESOLVED[name], "context": str(repo)}  # type: ignore[dict-item]

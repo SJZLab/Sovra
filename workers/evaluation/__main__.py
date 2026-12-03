@@ -32,7 +32,8 @@ EXIT_USAGE = 2
 EXIT_BLOCKED = 3
 DATABASE_URL_ENV = "SOVRA_DATABASE_URL"
 WORKER_ID_ENV = "SOVRA_EVALUATION_WORKER_ID"
-_EXIT_CODES = {"recorded": EXIT_RECORDED, "blocked": EXIT_BLOCKED}
+# P3 ruling (a): a route the gateway's key or DNS leaves unusable is `blocked_external`, exit 3
+_EXIT_CODES = {"recorded": EXIT_RECORDED, "blocked": EXIT_BLOCKED, "blocked_external": EXIT_BLOCKED}
 
 
 def _api_on_path() -> None:
@@ -66,6 +67,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--case-seconds", type=float, required=True)
     run.add_argument("--run-seconds", type=float, required=True)
     run.add_argument("--allowed-tool", action="append", required=True)
+    # FTF-0614-P3: the organization's LiteLLM model route (alias) on its gateway connection
+    run.add_argument("--model-route")
+    run.add_argument("--gateway-connection-id", type=_canonical_id)
     return parser
 
 
@@ -81,6 +85,7 @@ def run_development_suite_command(
     from app.db.tenant_context import TenantContext, tenant_scoped_session_for
     from app.evaluation.evaluation_run_store import EvaluationRunActor
     from workers.evaluation.case_artifact_writer import CaseArtifactStorage
+    from workers.evaluation.gateway_route import openbao_credential_resolver
     from workers.evaluation.job_runner import JobRequest, RunLimits, run_development_suite
 
     url = environ.get(DATABASE_URL_ENV, "")
@@ -110,6 +115,8 @@ def run_development_suite_command(
         bridge_run_id=args.bridge_run_id,
         limits=limits,
         actor=EvaluationRunActor("worker", worker_id, "evaluator", f"eval-job-{uuid.uuid4()}"),
+        model_route=args.model_route,
+        gateway_connection_id=args.gateway_connection_id,
     )
     try:
         result = run_development_suite(
@@ -117,6 +124,7 @@ def run_development_suite_command(
             open_session=lambda: tenant_scoped_session_for(factory, context),
             release_connections=engine.dispose,
             storage=storage,
+            credential_resolver=openbao_credential_resolver(environ),
         )
     finally:
         engine.dispose()
