@@ -1643,6 +1643,13 @@ def front_review_findings() -> None:
                     conn.setblocking(True)
                     if data == b"" or data.startswith(b"HTTP/1.1"):
                         closed_at = time.monotonic() - began
+                        if label == "a slow body":
+                            # the read deadline shuts only the read side, so the front still
+                            # answers its typed refusal before it closes (never a bare close)
+                            check(
+                                f"slow body: the deadline answers a typed 400 request_incomplete ({data[:60]!r})",
+                                data.startswith(b"HTTP/1.1 400") and b"request_incomplete" in data,
+                            )
                         break
                 except BlockingIOError:
                     conn.setblocking(True)
