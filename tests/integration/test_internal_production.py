@@ -692,6 +692,16 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"{d.get('kind')} {d.get('metadata', {}).get('name')}: mentions {word} (the chart never initialises or unseals OpenBao)",
             )
 
+    # R13 (FTF-R008-P2a2b-F1): no script the chart renders passes a secret on a command line
+    # (tests/integration/script_argv.py); the chart's files are checked directly too (check_files).
+    from script_argv import argv_secret_findings
+
+    for d in by_kind(docs, "ConfigMap"):
+        for key, text in (d.get("data") or {}).items():
+            if key.endswith(".sh"):
+                for finding in argv_secret_findings(f"{d['metadata']['name']}/{key}", text):
+                    check("R13", False, finding)
+
     # R06 certificates: own in-cluster names only, one CA
     errors.extend(check_certificates(docs))
 
@@ -1212,7 +1222,12 @@ def check_files() -> list[str]:
     orig = ROOT / "infra/internal/postgres/init-databases.sh"
     if copy_.read_bytes() != orig.read_bytes():
         return ["R10: the stand-in init script differs from the compact placement's"]
-    return []
+    from script_argv import argv_secret_findings
+
+    found = []
+    for path in sorted((CHART / "files").rglob("*.sh")):
+        found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
+    return ["R13: " + f for f in found]
 
 
 def strict_privacy(docs: Docs) -> list[str]:
@@ -1790,6 +1805,42 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _container(d, "Deployment", "redis").update(imagePullPolicy="Never"),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
+    (
+        "R13",
+        "the Temporal schema Job's password on its command line",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "-u temporal --db $db",
+            "-u temporal --pw $SQL_PASSWORD --db $db",
+            key="schema.sh",
+        ),
+    ),
+    (
+        "R13",
+        "OpenSearch hashing a password given on hash.sh's command line",
+        lambda d: _script(
+            d, "-opensearch-start", "hash.sh -env SOVRA_HASH_INPUT", 'hash.sh -p "$1"'
+        ),
+    ),
+    (
+        "R13",
+        "Argilla URL-encoding a secret read inside a command's arguments",
+        lambda d: _script(
+            d, "-argilla-start", '$(q "$db_pw")', '$(q "$(secret sovra_db_argilla)")'
+        ),
+    ),
+    (
+        "R13",
+        "the stand-in PostgreSQL giving a role's password to psql as an argument",
+        lambda d: _script(
+            d,
+            "-postgres-config",
+            '-v role="$1" -v limit="$3"',
+            '-v role="$1" -v pw="$SOVRA_ROLE_PASSWORD" -v limit="$3"',
+            key="init-databases.sh",
+        ),
+    ),
     (
         "R05",
         "a Job that initialises OpenBao",
@@ -3003,6 +3054,125 @@ except urllib.error.HTTPError as e:
     )
 
 
+# A sampler in the same container as a start step (FTF-R008-P2a2b-F1): every process's command line,
+# read over and over until the step ends, is compared with every mounted secret's value (fixed
+# strings from a file, never from a command line). It prints counts only, never a value.
+ARGV_SAMPLER = r"""
+for f in /run/secrets/*; do cat "$f"; echo; done > /tmp/.sovra-sv
+rm -f /tmp/.sovra-done
+(
+  n=0
+  while [ ! -e /tmp/.sovra-done ]; do
+    for p in /proc/[0-9]*; do tr '\000' '\n' < "$p/cmdline" 2>/dev/null; echo; done
+    n=$((n + 1)); echo "$n" > /tmp/.sovra-n
+  done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
+) &
+sampler=$!
+sleep 1
+STEP || true
+touch /tmp/.sovra-done; wait $sampler
+echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
+rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+"""
+
+# (kind, workload, container, start step): each workload's own pod template, image, Secrets and
+# mounts, the step run under the sampler; a long-running process stops after its start-up steps.
+ARGV_STEPS = (
+    ("job", "temporal-schema", "schema", "sh /etc/sovra/start/schema.sh > /dev/null 2>&1"),
+    (
+        "statefulset",
+        "opensearch",
+        "opensearch",
+        "timeout 40 sh /etc/sovra/start/start.sh > /dev/null 2>&1",
+    ),
+    (
+        "deployment",
+        "argilla",
+        "server",
+        "timeout 90 bash /etc/sovra/start/start.sh server > /dev/null 2>&1",
+    ),
+    ("deployment", "mlflow", "mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1"),
+    (
+        "statefulset",
+        "postgres",
+        "postgres",
+        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
+        " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key"
+        " > /dev/null 2>&1",
+    ),
+)
+
+
+def argv_copy(kind: str, name: str, container: str, step: str) -> str:
+    """Run `step` under the sampler in a copy of the workload's pod template: one container, its
+    labels (so the NetworkPolicies treat it as the workload), never Ready (so no Service sends it
+    traffic), its claim volumes as empty directories; returns the sampler's counts."""
+    obj = json.loads(kube("get", kind, name, "-o", "json").stdout or "{}")
+    tmpl = obj["spec"]["template"]
+    spec = tmpl["spec"]
+    c = next(x for x in spec["containers"] if x["name"] == container)
+    c["command"] = ["sh", "-c", ARGV_SAMPLER.replace("STEP", step)]
+    c.pop("args", None)
+    c.pop("livenessProbe", None)
+    c["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
+    c.pop("ports", None)
+    spec["containers"] = [c]
+    spec["restartPolicy"] = "Never"
+    names = {v["name"] for v in spec.get("volumes") or []}
+    for claim in obj["spec"].get("volumeClaimTemplates") or []:
+        if claim["metadata"]["name"] not in names:
+            spec.setdefault("volumes", []).append(
+                {"name": claim["metadata"]["name"], "emptyDir": {}}
+            )
+    pod = f"argv-{name}"
+    labels = {**tmpl["metadata"]["labels"], "sovra.dev/probe": "argv"}
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": labels},
+        "spec": spec,
+    }
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    phase = ""
+    deadline = time.monotonic() + 400
+    while time.monotonic() < deadline:
+        phase = kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip()
+        if phase in ("Succeeded", "Failed"):
+            break
+        time.sleep(3)
+    logs = kube("logs", pod, "-c", container)
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    return (logs.stdout + logs.stderr).strip()[-400:] + f" phase={phase}"
+
+
+def argv_live() -> None:
+    """L17 (FTF-R008-P2a2b-F1): during each changed start step (the stand-in PostgreSQL's role init,
+    the Temporal schema tool, OpenSearch's password hashing, Argilla's owner creation, MLflow's
+    URL encoding) no process's command line holds a mounted secret's value; a step that does put
+    one there is caught."""
+    control = argv_copy(
+        "job",
+        "temporal-schema",
+        "schema",
+        'sh -c "sleep 3" "$(cat /run/secrets/sovra_db_temporal)"',
+    )
+    live_check(
+        "L17",
+        "the command-line sampler catches a secret placed on a command line (control)",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
+        control,
+    )
+    for kind, name, container, step in ARGV_STEPS:
+        out = argv_copy(kind, name, container, step)
+        live_check(
+            "L17",
+            f"{name}: no command line during its start holds a mounted secret's value",
+            re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out),
+            out,
+        )
+
+
 def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[str, str]) -> str:
     """Run `command` in a fresh pod carrying the Factory API's pod labels (so the release's
     NetworkPolicies treat it as the API: default deny, DNS, and the API's links only) with each
@@ -3295,6 +3465,7 @@ def run_live() -> int:
         mlflow_live(creds)
         argilla_live(creds)
         temporal_live()
+        argv_live()
         openbao_live()
         tls_upgrade(tag, extra)
     finally:
