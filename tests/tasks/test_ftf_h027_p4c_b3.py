@@ -7,7 +7,11 @@ Control-plane ruling (2026-12-03 08:36Z), points (a) to (c):
   (a) plain http is admitted only for a destination that an ENFORCED boundary declares on the
       component kind's own surface (exact scheme, host and port); with no boundary the health
       policy stays https-only, unchanged; a declared endpoint on another surface, an undeclared
-      one, userinfo, a redirect and a name resolving outside its declared network stay refused
+      one, userinfo, a redirect and a name resolving outside its declared network stay refused.
+      Under an enforced boundary the http decision for a mapped kind is the boundary's, so an
+      undeclared http endpoint (or one declared only on another surface) is the boundary's
+      refusal with its event -- the outcome ruling point (d) requires live when an operator
+      removes a component's surface entry
   (b) a denial by the caller's own policy (scheme, port, shape) is its own result -- ("unhealthy",
       "destination_denied"), as FTF-R002 has always reported it with no boundary -- and is never
       "not permitted by the private boundary"; it records no boundary refusal event (it is the
@@ -191,16 +195,16 @@ def test_http() -> None:
         out, reached, events = _probe(kind, URL, _boundary(**{other: [EP]}))
         check(
             cid,
-            f"{kind}: http declared only on {other} -> the caller's https-only policy denies it, "
-            f"not reached, no boundary event ({out!r}, {reached}, {events})",
-            out == ("unhealthy", "destination_denied") and reached == 0 and events == (),
+            f"{kind}: http declared only on {other} -> the boundary's refusal, not reached, one "
+            f"event on {surface} ({out!r}, {reached}, {events})",
+            _refused(out) and reached == 0 and len(events) == 1 and events[0][0] == surface,
         )
         out, reached, events = _probe(kind, URL, _boundary())
         check(
             cid,
-            f"{kind}: http undeclared -> denied by the caller's policy, not reached "
-            f"({out!r}, {reached}, {events})",
-            out == ("unhealthy", "destination_denied") and reached == 0 and events == (),
+            f"{kind}: http undeclared -> the boundary's refusal, not reached, one event on "
+            f"{surface} ({out!r}, {reached}, {events})",
+            _refused(out) and reached == 0 and len(events) == 1 and events[0][0] == surface,
         )
         out, reached, events = _probe(kind, URL, None)
         check(
@@ -295,7 +299,7 @@ def test_enforced() -> None:
     # the process's loaded boundary declaring the endpoint, http is admitted.
     with _ProcessBoundary(_boundary(registry=[EP])):
         policy = crud.health_policy_for(
-            crud.default_component_health_policy(), URL, "mlflow", pb.runtime_private_boundary()
+            crud.default_component_health_policy(), "mlflow", pb.runtime_private_boundary()
         )
     check(
         cid,
@@ -304,7 +308,7 @@ def test_enforced() -> None:
         and policy.allow_redirects is False
         and policy.allowed_ports == crud.default_component_health_policy().allowed_ports,
     )
-    plain = crud.health_policy_for(crud.default_component_health_policy(), URL, "mlflow", None)
+    plain = crud.health_policy_for(crud.default_component_health_policy(), "mlflow", None)
     check(
         cid,
         "with no boundary the policy is returned unchanged",
@@ -312,7 +316,7 @@ def test_enforced() -> None:
     )
     for kind in ("vllm", None, 7):
         got = crud.health_policy_for(
-            crud.default_component_health_policy(), URL, kind, _boundary(registry=[EP])
+            crud.default_component_health_policy(), kind, _boundary(registry=[EP])
         )
         check(
             cid,
@@ -491,9 +495,10 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         CRUD,
-        "http admitted when nothing is declared",
-        r"    if endpoint is None:\n        # \(classification matches",
-        "    if False:\n        # (classification matches",
+        "the registry health probe dialled outside the boundary",
+        r'return pb\.guarded_fetch_in_boundary\(url, policy, surface="registry", \*\*kwargs\)',
+        "return __import__('packages.security.outbound_guard', fromlist=['g'])"
+        ".guarded_fetch(url, policy, **kwargs)",
     ),
     (
         CRUD,

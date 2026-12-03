@@ -429,24 +429,21 @@ def _classify_health_detail(exc: OutboundGuardError) -> str:
 
 def health_policy_for(
     policy: ConnectionPolicy,
-    approved_endpoint: str,
     component_key: object,
     boundary: pb.PrivateBoundary | None,
 ) -> ConnectionPolicy:
-    """The policy a health probe of `approved_endpoint` runs under (FTF-H027-P4c-B3, Control-plane
-    ruling 2026-12-03 08:36Z). Plain http is admitted only when an ENFORCED boundary declares the
-    exact scheme, host and port on the component kind's own surface: the operator's declaration
-    of a private endpoint is the trust decision, and the boundary still pins the address into
-    the declared network. Otherwise the caller's policy is returned unchanged (https only by
-    default), so with no boundary nothing changes."""
+    """The policy a component health probe runs under (FTF-H027-P4c-B3, Control-plane ruling
+    2026-12-03 08:36Z). Under an ENFORCED boundary, for a kind mapped to a surface, plain http is
+    left to the boundary: its probe goes only through that surface, which dials a destination
+    only when the exact scheme, host and port are declared there (the operator's declaration of
+    a private endpoint is the trust decision) and pins the address into the declared network; an
+    undeclared http endpoint, or one declared only on another surface, is the boundary's typed
+    refusal with its event. Otherwise the caller's policy is returned unchanged (https only by
+    default), so with no boundary, or for an unmapped kind, nothing changes."""
     surface = (
         COMPONENT_HEALTH_SURFACES.get(component_key) if isinstance(component_key, str) else None
     )
     if boundary is None or surface is None:
-        return policy
-    endpoint = pb.classify_destination(boundary, surface, approved_endpoint).endpoint
-    if endpoint is None:
-        # (classification matches the exact scheme: an http URL matches only an http declaration)
         return policy
     return replace(policy, allowed_schemes=policy.allowed_schemes | {"http"})
 
@@ -508,7 +505,7 @@ def compute_health(
         refusal = ComponentBindingNotPermittedError()
         pb._record_refusal(surface or "unknown", refusal)
         raise refusal from None
-    policy = health_policy_for(policy, approved_endpoint, component_key, boundary)
+    policy = health_policy_for(policy, component_key, boundary)
     try:
         # The caller's own policy (scheme, port, shape) first: a denial there is the binding's
         # configuration, reported as such -- never as a boundary refusal, and no boundary event.
