@@ -31,7 +31,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -254,10 +254,12 @@ def eligibility_suite() -> None:
     )
 
 
-def publication(manifest: cm.PublishedManifest | None) -> dict[str, Any]:
+def publication(
+    manifest: cm.PublishedManifest | None, files: Sequence[tuple[str, int, str]] = FULL
+) -> dict[str, Any]:
     document: dict[str, Any] = {
         "generation": 1,
-        "checkpoints": [{"step": 4, "files": [list(f) for f in FULL]}],
+        "checkpoints": [{"step": 4, "files": [list(f) for f in files]}],
     }
     if manifest is not None:
         document["manifest"] = json.loads(json.dumps(dict(manifest.document)))
@@ -279,7 +281,7 @@ def reader_suite() -> None:
             f"R2b a manifest {label} reads as absent",
             cm.resume_eligibility(doc, 4) == (False, ("manifest_absent",)),
         )
-    lacking = publication(build(checkpoints=[(4, ARTIFACT)]))
+    lacking = publication(build(checkpoints=[(4, ARTIFACT)]), ARTIFACT)
     check(
         "R3 a not-eligible checkpoint reads as not eligible with its reasons",
         cm.resume_eligibility(lacking, 4)[0] is False
