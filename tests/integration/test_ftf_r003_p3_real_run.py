@@ -691,7 +691,7 @@ def _gpu_arguments(
     if "--oversize" in argv:
         at = argv.index("--oversize")
         sizes = argv[at + 1 : at + 3]
-        if len(sizes) != 2 or not all(v.isdigit() and int(v) > 0 for v in sizes):
+        if len(sizes) != 2 or not all(v.isascii() and v.isdigit() and int(v) > 0 for v in sizes):
             return None
         oversize = (int(sizes[0]), int(sizes[1]))
         argv = argv[:at] + argv[at + 3 :]
