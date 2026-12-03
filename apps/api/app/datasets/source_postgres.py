@@ -43,7 +43,10 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
+import socket
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -60,7 +63,12 @@ from packages.security.url_policy import (
 )
 from psycopg import sql
 
-from app.datasets.source_ingestion import MAX_EXTRACT_BYTES, ExtractChunk, SourceIngestionError
+from app.datasets.source_ingestion import (
+    MAX_EXTRACT_BYTES,
+    ExtractChunk,
+    SourceIngestionError,
+    StepClock,
+)
 
 __all__ = [
     "PAGE_ROWS",
@@ -83,6 +91,17 @@ MAX_FILTERS = 16
 STATEMENT_TIMEOUT_MS = 30_000
 CAPTURE_TIMEOUT_MS = 300_000
 CONNECT_TIMEOUT_SECONDS = 10
+# FTF-H012-P3-F1: client-side bounds on the source connection, beside the server's own
+# statement_timeout (which a hostile server need not keep). tcp_user_timeout ends a connection
+# whose sent data goes unacknowledged for 30 s; the keepalives find a silent peer within
+# 10 + 3 x 5 s. A server that keeps answering but slowly is bounded by `_SocketWatchdog`.
+SOURCE_KEEPALIVES: Mapping[str, int] = {
+    "tcp_user_timeout": 30_000,
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+}
 CONTENT_TYPE = "application/jsonl"
 
 _CONFIG_KEYS = frozenset(
@@ -292,15 +311,75 @@ def _verdict(exc: psycopg.Error) -> SourceIngestionError:
     return SourceIngestionError("source_query_failed")
 
 
+class _SocketWatchdog:
+    """FTF-H012-P3-F1: the step's time on one source connection. When it is spent the
+    connection's socket is shut down -- through a duplicate of libpq's descriptor, from the
+    timer's thread -- so a read blocked on a slow or silent server returns at once with an
+    error, which the caller reports as `source_too_slow`. `shutdown` acts on the socket, not
+    the descriptor, and only wakes the blocked `recv`; libpq then closes its own descriptor."""
+
+    def __init__(self, clock: StepClock) -> None:
+        self._clock = clock
+        self._conn: Any = None
+        self._lock = threading.Lock()
+        self._done = False
+        self._expired = False
+        self._timer: threading.Timer | None = None
+
+    def start(self, conn: Any) -> None:
+        self._conn = conn
+        self._timer = threading.Timer(max(self._clock.remaining(), 0.0), self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._expired = True
+        try:
+            duplicate = os.dup(self._conn.pgconn.socket)
+        except (OSError, psycopg.Error, AttributeError):
+            return
+        try:
+            sock = socket.socket(fileno=duplicate)
+        except OSError:
+            os.close(duplicate)
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    @property
+    def expired(self) -> bool:
+        return self._expired
+
+    def verdict(self, exc: psycopg.Error) -> SourceIngestionError:
+        if self._expired:
+            return SourceIngestionError("source_too_slow", transient=True)
+        return _verdict(exc)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._done = True
+        if self._timer is not None:
+            self._timer.cancel()
+
+
 def connect_source(
     grant: PostgresSourceGrant,
     address: str,
     *,
     timeout_ms: int,
     connect: Connect = psycopg.connect,
+    watchdog: _SocketWatchdog | None = None,
 ) -> Any:
     """A read-only connection to exactly `address`, with every libpq parameter given explicitly
-    (the password is never looked up in a password file)."""
+    (the password is never looked up in a password file). `watchdog` starts on the connection
+    as soon as it exists, so the read-only check is bounded too."""
     tls = _TLS.get(grant.sslmode, {})
     try:
         conn = connect(
@@ -313,6 +392,7 @@ def connect_source(
             sslmode=grant.sslmode,
             **tls,
             connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            **SOURCE_KEEPALIVES,
             application_name="sovra-dataset-source",
             client_encoding="UTF8",
             options=(
@@ -328,6 +408,8 @@ def connect_source(
         if exc.sqlstate is None and _LOGIN_REFUSED.search(message) is not None:
             raise SourceIngestionError("source_access_denied") from None
         raise _verdict(exc) from None
+    if watchdog is not None:
+        watchdog.start(conn)
     conn.read_only = True
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
     try:
@@ -336,7 +418,7 @@ def connect_source(
             state = cur.fetchone()
     except psycopg.Error as exc:
         conn.close()
-        raise _verdict(exc) from None
+        raise (watchdog.verdict(exc) if watchdog is not None else _verdict(exc)) from None
     if state is None or state[0] != "on":
         # Defence in depth: the session must really be read-only before anything is read.
         conn.close()
@@ -443,9 +525,17 @@ def snapshot_postgres_source(
     *,
     connect: Connect = psycopg.connect,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    step: StepClock | None = None,
 ) -> PostgresSnapshot:
-    """Pins what the grant names, in one REPEATABLE READ transaction."""
-    conn = connect_source(grant, address, timeout_ms=CAPTURE_TIMEOUT_MS, connect=connect)
+    """Pins what the grant names, in one REPEATABLE READ transaction, within the step's time."""
+    watchdog = _SocketWatchdog(step if step is not None else StepClock())
+    try:
+        conn = connect_source(
+            grant, address, timeout_ms=CAPTURE_TIMEOUT_MS, connect=connect, watchdog=watchdog
+        )
+    except BaseException:
+        watchdog.stop()
+        raise
     try:
         with conn.transaction(), conn.cursor() as cur:
             # A role that could write to the granted relation is not a read-only grant.
@@ -487,8 +577,9 @@ def snapshot_postgres_source(
             cur.execute(query, _params(grant))
             rows, keyed, distinct, size, fingerprint = cur.fetchone()
     except psycopg.Error as exc:
-        raise _verdict(exc) from None
+        raise watchdog.verdict(exc) from None
     finally:
+        watchdog.stop()
         conn.close()
     if rows == 0:
         raise SourceIngestionError("source_empty")
@@ -521,6 +612,7 @@ def postgres_extract_chunks(
     *,
     connect: Connect = psycopg.connect,
     page_rows: int = PAGE_ROWS,
+    step: StepClock | None = None,
 ) -> Iterator[ExtractChunk]:
     """The extract from the row after key `position` (None: from the first row), one keyset page
     per chunk. Each chunk's position is the key it starts after, so a chunk can be re-read
@@ -529,10 +621,20 @@ def postgres_extract_chunks(
         raise SourceIngestionError("watermark_invalid")
     key = _ordered_key(grant, snapshot.key_type)
     after = sql.SQL("{} > %s").format(key)
-    conn = connect_source(grant, address, timeout_ms=STATEMENT_TIMEOUT_MS, connect=connect)
+    clock = step if step is not None else StepClock()
+    watchdog = _SocketWatchdog(clock)
+    try:
+        conn = connect_source(
+            grant, address, timeout_ms=STATEMENT_TIMEOUT_MS, connect=connect, watchdog=watchdog
+        )
+    except BaseException:
+        watchdog.stop()
+        raise
     try:
         last: object = position
         while True:
+            # Between pages; a page blocked mid-read is the watchdog's.
+            clock.require()
             query = sql.SQL(
                 "SELECT t.{k}, {line} FROM {rel} t{where} ORDER BY {key} LIMIT %s"
             ).format(
@@ -548,7 +650,7 @@ def postgres_extract_chunks(
                     cur.execute(query, params)
                     page = cur.fetchall()
             except psycopg.Error as exc:
-                raise _verdict(exc) from None
+                raise watchdog.verdict(exc) from None
             if not page:
                 return
             data = b"".join(line.encode("utf-8") + b"\n" for _key, line in page)
@@ -557,6 +659,7 @@ def postgres_extract_chunks(
             if len(page) < page_rows:
                 return
     finally:
+        watchdog.stop()
         conn.close()
 
 

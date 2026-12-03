@@ -48,12 +48,17 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from packages.security.outbound_guard import (
+    FETCH_BODY_S,
+    HEADER_DEADLINE_S,
+    BodyBudget,
+    GuardDeadlineError,
     GuardedResponse,
     OutboundGuardError,
     guarded_fetch,
     guarded_stream_fetch,
 )
 from packages.security.privacy_boundary import (
+    BoundaryDeadlineError,
     BoundaryTransportError,
     DestinationOutsideBoundaryError,
     PrivacyBoundaryError,
@@ -84,8 +89,11 @@ from app.datasets.s3_minio_source_validation_metadata_preview import (
 )
 from app.datasets.source_ingestion import (
     MAX_EXTRACT_BYTES,
+    SOURCE_MIN_RATE_BPS,
+    SOURCE_RATE_WINDOW_S,
     ExtractChunk,
     SourceIngestionError,
+    StepClock,
 )
 from app.services.storage_semantics_client import (
     S3Credentials,
@@ -231,19 +239,42 @@ class _GuardedStream:
 
     def read(self, size: int) -> bytes:
         reader = getattr(self._response, "read_chunk", None) or self._response.read
-        return bytes(reader(size))
+        try:
+            return bytes(reader(size))
+        except (GuardDeadlineError, BoundaryDeadlineError):
+            raise _too_slow() from None
 
     def close(self) -> None:
         self._response.close()
 
 
+def _too_slow() -> SourceIngestionError:
+    """The source answered below the floor or past the step's time (FTF-H012-P3-F1)."""
+    return SourceIngestionError("source_too_slow", transient=True)
+
+
 class SourceTransport:
     """Every source request of an ingestion: through the declared private boundary's `source`
-    surface when one is set, otherwise through FTF-H006 with `policy`."""
+    surface when one is set, otherwise through FTF-H006 with `policy`.
 
-    def __init__(self, policy: ConnectionPolicy, boundary: PrivateBoundary | None) -> None:
+    Every request is bounded by the step's `clock` (FTF-H012-P3-F1): its header phase by the
+    smaller of the guard's HEADER_DEADLINE_S and the step's time left, and its body by the
+    step's time left -- streamed bodies (S3 windows, REST pages) also by the
+    SOURCE_MIN_RATE_BPS floor. A request past either is `source_too_slow` (transient)."""
+
+    def __init__(
+        self,
+        policy: ConnectionPolicy,
+        boundary: PrivateBoundary | None,
+        clock: StepClock | None = None,
+    ) -> None:
         self.policy = policy
         self.boundary = boundary
+        self.clock = clock if clock is not None else StepClock()
+
+    def _deadline(self) -> tuple[float, float]:
+        left = self.clock.require()
+        return min(HEADER_DEADLINE_S, left), left
 
     def fetch(
         self,
@@ -255,9 +286,19 @@ class SourceTransport:
         timeout: float = _TIMEOUT_SECONDS,
     ) -> GuardedResponse:
         """The `fetch` FTF-0500B's listing calls (one bounded listing page)."""
-        if self.boundary is None:
-            return guarded_fetch(url, policy, method=method, headers=headers, timeout=timeout)
+        deadline, left = self._deadline()
+        body = BodyBudget(total_s=min(FETCH_BODY_S, left))
         try:
+            if self.boundary is None:
+                return guarded_fetch(
+                    url,
+                    policy,
+                    method=method,
+                    headers=headers,
+                    timeout=timeout,
+                    deadline=deadline,
+                    body_budget=body,
+                )
             result = boundary_fetch(
                 self.boundary,
                 "source",
@@ -266,8 +307,12 @@ class SourceTransport:
                 # The boundary sets Host from the declared endpoint itself.
                 headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
                 timeout=timeout,
+                deadline=deadline,
+                body_budget=body,
                 **boundary_profiles(self.boundary),
             )
+        except (GuardDeadlineError, BoundaryDeadlineError):
+            raise _too_slow() from None
         except BoundaryTransportError:
             raise OutboundGuardError("in-boundary source request failed") from None
         return GuardedResponse(
@@ -275,20 +320,35 @@ class SourceTransport:
         )
 
     def open(self, url: str, headers: dict[str, str]) -> _Stream:
-        if self.boundary is None:
-            return _GuardedStream(
-                guarded_stream_fetch(
-                    url, self.policy, method="GET", headers=headers, timeout=_TIMEOUT_SECONDS
-                )
-            )
-        stream = open_boundary_stream(
-            self.boundary,
-            "source",
-            url,
-            headers=headers,
-            timeout=_TIMEOUT_SECONDS,
-            **boundary_profiles(self.boundary),
+        deadline, left = self._deadline()
+        body = BodyBudget(
+            total_s=left, min_rate_bps=SOURCE_MIN_RATE_BPS, window_s=SOURCE_RATE_WINDOW_S
         )
+        try:
+            if self.boundary is None:
+                return _GuardedStream(
+                    guarded_stream_fetch(
+                        url,
+                        self.policy,
+                        method="GET",
+                        headers=headers,
+                        timeout=_TIMEOUT_SECONDS,
+                        deadline=deadline,
+                        body_budget=body,
+                    )
+                )
+            stream = open_boundary_stream(
+                self.boundary,
+                "source",
+                url,
+                headers=headers,
+                timeout=_TIMEOUT_SECONDS,
+                deadline=deadline,
+                body_budget=body,
+                **boundary_profiles(self.boundary),
+            )
+        except (GuardDeadlineError, BoundaryDeadlineError):
+            raise _too_slow() from None
         return _GuardedStream(_BoundaryAdapter(stream))
 
 
@@ -316,6 +376,8 @@ def _refusal(exc: BaseException) -> SourceIngestionError:
     ):
         # An undeclared source is an external route: the boundary's profile refuses it.
         return SourceIngestionError("source_outside_boundary")
+    if isinstance(exc, GuardDeadlineError | BoundaryDeadlineError):
+        return _too_slow()
     if isinstance(exc, OutboundGuardError | BoundaryTransportError | OSError | HTTPException):
         return SourceIngestionError("source_unavailable", transient=True)
     return SourceIngestionError("source_refused_by_policy")

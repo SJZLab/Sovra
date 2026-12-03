@@ -488,6 +488,18 @@ def commit_progress(
     session.flush()
 
 
+_PROGRESS_KEYS = ("position", "skip", "parts", "bytes_written", "done")
+
+
+def _stalled(current: dict, started: dict) -> dict:
+    same = all(current.get(key) == started.get(key) for key in _PROGRESS_KEYS)
+    count = int(current.get("stalled_steps", 0)) + 1 if same else 0
+    watermark = {key: current[key] for key in _PROGRESS_KEYS}
+    if count:
+        watermark["stalled_steps"] = count
+    return watermark
+
+
 def record_outcome(
     session: Session,
     context: TenantContext,
@@ -498,10 +510,17 @@ def record_outcome(
     transient: bool,
     now: datetime,
     actor: UploadActor,
+    stalled_from: dict | None = None,
 ) -> DatasetSourceIngestion:
     """Ends the step: `blocked` with `last_error` (resumable) or `failed` with `failure_code`
-    (final), releasing the lease. Fenced by `token`."""
+    (final), releasing the lease. Fenced by `token`.
+
+    `stalled_from` is the watermark the step started from (FTF-H012-P3-F1): a blocked step
+    that stored nothing past it adds one to the watermark's `stalled_steps`, so repeated
+    blocks on the same watermark are counted, never shown as progress."""
     row = _fenced(session, context, row_ids, token)
+    if transient and stalled_from is not None:
+        row.watermark_json = _stalled(row.watermark_json, stalled_from)
     _finish(row, now, failed=not transient, code=code)
     _audit(
         session,
