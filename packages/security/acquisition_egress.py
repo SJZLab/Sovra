@@ -77,9 +77,10 @@ def _admit(
     security_profile: object,
     refused: Callable[[], Exception],
     explicit_policy: ConnectionPolicy | None = None,
-) -> tuple[str, pb.BoundaryEndpoint | None]:
-    """The effective profile and, under a strict one, the declared endpoint the read goes to;
-    otherwise raises `refused()` and records one refusal event on `source`. Under a strict
+) -> tuple[str, ConnectionPolicy | None]:
+    """The effective profile and, under a strict one, the policy the declared read goes
+    through the boundary under (the endpoint's own, or the caller's explicit one); otherwise
+    raises `refused()` and records one refusal event on `source`. Under a strict
     profile a caller's explicit policy must also admit the URL's shape (ruling b: a caller
     tightens, never widens), so that refusal is recorded like any other."""
     try:
@@ -98,14 +99,16 @@ def _admit(
         return effective, None
     if effective is not None and boundary is not None:
         endpoint = pb.classify_destination(boundary, ACQUISITION_SURFACE, url).endpoint
-        # Only an HTTP(S) declaration can carry a read (a `tcp` endpoint on `source` is
-        # refused here, typed and recorded, never an uncoded boundary error later).
-        if (
-            endpoint is not None
-            and endpoint.scheme in pb.FETCH_SCHEMES
-            and _shape_admitted(url, explicit_policy)
-        ):
-            return effective, endpoint
+        if endpoint is not None and _shape_admitted(url, explicit_policy):
+            try:
+                # Only an HTTP(S) declaration carries a read: the boundary's own policy
+                # builder refuses any other (a `tcp` endpoint on `source`), and that is this
+                # refusal -- typed and recorded, never an uncoded boundary error later.
+                endpoint_policy = pb.endpoint_connection_policy(endpoint)
+            except pb.InvalidBoundaryRequestError:
+                pass
+            else:
+                return effective, (endpoint_policy if explicit_policy is None else explicit_policy)
     refusal = refused()
     pb._record_refusal(ACQUISITION_SURFACE, refusal)
     raise refusal
@@ -147,15 +150,13 @@ def acquisition_fetch(
     through `fetch` as before."""
 
     def checked(url: str, policy: ConnectionPolicy, **kwargs: Any) -> R:
-        _effective, endpoint = _admit(url, security_profile, refused, explicit_policy)
-        if endpoint is None:
+        _effective, read_policy = _admit(url, security_profile, refused, explicit_policy)
+        if read_policy is None:
             return fetch(url, policy, **kwargs)
         try:
             answer = pb.guarded_fetch_in_boundary(
                 url,
-                pb.endpoint_connection_policy(endpoint)
-                if explicit_policy is None
-                else explicit_policy,
+                read_policy,
                 surface=ACQUISITION_SURFACE,
                 **kwargs,
             )
