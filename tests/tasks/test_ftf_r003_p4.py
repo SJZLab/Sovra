@@ -38,11 +38,13 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "apps" / "api"))
 _spec = importlib.util.spec_from_file_location(
     "ftf_r003_p3_task", ROOT / "tests" / "tasks" / "test_ftf_r003_p3.py"
 )
@@ -468,16 +470,25 @@ def lease_suite() -> None:
     )
     # Bound to another project or job: nothing about the lease is told apart from an unknown one,
     # whatever would have refused next (its state, the profile, the publication).
-    elsewhere = (OTHER_PROJECT, JOB, WORKER)
     broken_job, broken_digest = _broken_publication()
-    bound_cases: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("cuda with no profile", {"device": "cuda"}),
-        ("released", {"store": Store(bound=elsewhere, facts=facts(state="released"))}),
-        ("a broken publication", {"job": broken_job, "digest": broken_digest}),
-        ("another worker", {"store": Store(bound=(PROJECT, JOB, "worker-2"))}),
-    )
-    for label, kwargs in bound_cases:
-        kwargs.setdefault("store", Store(bound=elsewhere))
+    bound_cases: list[tuple[str, tuple[str, str, str], dict[str, Any]]] = []
+    for where, other in (
+        ("another project", (OTHER_PROJECT, JOB, WORKER)),
+        ("another job", (PROJECT, OTHER_PROJECT, WORKER)),
+        ("another worker", (PROJECT, JOB, "worker-2")),
+    ):
+        bound_cases += [
+            (f"{where}, cuda with no profile", other, {"device": "cuda"}),
+            (
+                f"{where}, released",
+                other,
+                {"store": Store(bound=other, facts=facts(state="released"))},
+            ),
+            (f"{where}, a broken publication", other, {"job": broken_job, "digest": broken_digest}),
+            (f"{where}, plain", other, {}),
+        ]
+    for label, other, kwargs in bound_cases:
+        kwargs.setdefault("store", Store(bound=other))
         target = kwargs.pop("job", job)
         target_digest = kwargs.pop("digest", digest)
         code, answer = run_command(target, target_digest, interpreter=interp, **kwargs)
@@ -803,6 +814,250 @@ def published_suite() -> None:
     )
 
 
+FACTORY: Any = "FACTORY"
+
+
+class _Rows:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def first(self) -> Any:
+        return self.value
+
+    def scalars(self) -> _Rows:
+        return self
+
+
+def store_suite() -> None:
+    """The read-only binding read and the profile reader, over a recording session (the live
+    database half is tests/integration/test_ftf_r003_p4_lease.py)."""
+    from sqlalchemy.dialects import postgresql
+    from workers.training import heartbeat_binding as binding_mod
+
+    from app.compute import lease_heartbeat_store as store
+
+    org, lease = uuid.UUID(ORG), uuid.UUID(LEASE)
+    calls: list[tuple[Any, str, dict[str, Any]]] = []
+    answer: list[Any] = [None]
+
+    def execute(session: Any, organization: Any, statement: Any) -> _Rows:
+        compiled = statement.compile(dialect=postgresql.dialect())
+        calls.append((organization, str(compiled), dict(compiled.params)))
+        return _Rows(answer[0])
+
+    saved = store.execute_tenant_scoped
+    store.execute_tenant_scoped = execute
+    try:
+        ctx = SimpleNamespace(organization_id=org)
+        answer[0] = (uuid.UUID(PROJECT), uuid.UUID(JOB), WORKER)
+        got = store.lease_binding(None, ctx, lease)
+        check(
+            "lease_binding: the stored project, job and worker, as strings",
+            got == (PROJECT, JOB, WORKER),
+        )
+        organization, sql, params = calls[-1]
+        check(
+            "lease_binding: one read of this organization's heartbeat row of this lease",
+            organization == org
+            and sql.startswith(
+                "SELECT compute_lease_heartbeats.project_id, compute_lease_heartbeats.job_id, "
+                "compute_lease_heartbeats.worker_id \nFROM compute_lease_heartbeats"
+            )
+            and sql.endswith(
+                "WHERE compute_lease_heartbeats.organization_id = %(organization_id_1)s::UUID "
+                "AND compute_lease_heartbeats.lease_id = %(lease_id_1)s::UUID"
+            )
+            and params == {"organization_id_1": org, "lease_id_1": lease}
+            and "FOR UPDATE" not in sql,
+        )
+        count = len(calls)
+        check(
+            "lease_binding: a text id reads nothing and is None",
+            store.lease_binding(None, ctx, LEASE) is None and len(calls) == count,
+        )
+        answer[0] = None
+        check("lease_binding: never beaten is None", store.lease_binding(None, ctx, lease) is None)
+        answer[0] = (None, None, None)
+        check(
+            "lease_binding: an unbeaten-lease claim row (no job) is None",
+            store.lease_binding(None, ctx, lease) is None,
+        )
+        answer[0] = (uuid.UUID(PROJECT), None, None)
+        check(
+            "lease_binding: a row without a job is None",
+            store.lease_binding(None, ctx, lease) is None,
+        )
+    finally:
+        store.execute_tenant_scoped = saved
+
+    # SqlHeartbeatStore.binding: one tenant-scoped session, the store's own organization.
+    sessions: list[Any] = []
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Any:
+        sessions.append((factory, context))
+        yield "SESSION"
+
+    seen: list[Any] = []
+
+    def _seen_binding(s: Any, c: Any, i: Any) -> tuple[str, str, str]:
+        seen.append((s, c, i))
+        return ("p", "j", "w")
+
+    saved_scoped, saved_binding = binding_mod.tenant_scoped_session_for, binding_mod.lease_binding
+    try:
+        binding_mod.tenant_scoped_session_for = scoped
+        binding_mod.lease_binding = _seen_binding
+        bs = binding_mod.SqlHeartbeatStore(
+            FACTORY, org, settings=store.HeartbeatSettings(10, 30), server_key=KEY,
+            request_id="req-p4",
+        )  # fmt: skip
+        got = bs.binding(lease)
+        check(
+            "SqlHeartbeatStore.binding reads through one tenant-scoped session",
+            got == ("p", "j", "w")
+            and seen == [("SESSION", bs._context, lease)]
+            and sessions == [("FACTORY", bs._context)]
+            and bs._context.organization_id == org,
+        )
+        binding_mod.lease_binding = lambda s, c, i: None
+        check("SqlHeartbeatStore.binding: never beaten is None", bs.binding(lease) is None)
+
+        def refused(s: Any, c: Any, i: Any) -> Any:
+            raise store.LeaseHeartbeatError("lease_not_found")
+
+        binding_mod.lease_binding = refused
+        try:
+            bs.binding(lease)
+            code = None
+        except wh.HeartbeatRefused as exc:
+            code = exc.code
+        check(
+            "SqlHeartbeatStore.binding: a store refusal keeps its code", code == "lease_not_found"
+        )
+    finally:
+        binding_mod.tenant_scoped_session_for = saved_scoped
+        binding_mod.lease_binding = saved_binding
+    profiles_suite()
+
+
+def _profile_row(**over: Any) -> Any:
+    from workers.training.nvidia_environment_validation import GpuDevice, SupportedNvidiaProfile
+
+    gpus = tuple(
+        GpuDevice(
+            index=n, name=f"GPU {n}", uuid=f"GPU-{n}", driver_version="550.54.15",
+            memory_total_bytes=(80 + n) << 30, memory_free_bytes=79 << 30,
+            compute_capability=(8, 0),
+        )
+        for n in (0, 1)
+    )  # fmt: skip
+    profile = SupportedNvidiaProfile(
+        status="SUPPORTED", host_profile="linux", in_container=True, driver_version="550.54.15",
+        cuda_version="12.4", torch_version="2.4.0", gpus=gpus, qualified_device_indices=(1,),
+        bf16_supported=True, storage_path="/srv", storage_free_bytes=1 << 40,
+        object_store_bucket="b", probes=(),
+    )  # fmt: skip
+    values: dict[str, Any] = {
+        "status": "SUPPORTED",
+        "profile_json": json.loads(json.dumps(profile.to_dict())),
+        "expires_at": NOW + timedelta(hours=1),
+    }
+    values.update(over)
+    return SimpleNamespace(**values)
+
+
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+
+def profiles_suite() -> None:
+    from sqlalchemy.dialects import postgresql
+
+    import app.auth.tenant_isolation_query_guards as guards
+    import app.db.tenant_context as tenant_context
+
+    org = uuid.UUID(ORG)
+    calls: list[tuple[Any, str, dict[str, Any]]] = []
+    answer: list[Any] = [None]
+    sessions: list[Any] = []
+
+    def execute(session: Any, organization: Any, statement: Any) -> _Rows:
+        compiled = statement.compile(dialect=postgresql.dialect())
+        calls.append((organization, str(compiled), dict(compiled.params)))
+        return _Rows(answer[0])
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Any:
+        sessions.append((factory, context.organization_id))
+        yield "SESSION"
+
+    saved = (guards.execute_tenant_scoped, tenant_context.tenant_scoped_session_for)
+    guards.execute_tenant_scoped = execute
+    tenant_context.tenant_scoped_session_for = scoped
+    try:
+        reader = tj.SqlHardwareProfiles(FACTORY, org, now=lambda: NOW)
+        answer[0] = _profile_row()
+        gpu = reader.leased_gpu(WORKER, "GPU-1")
+        check(
+            "the latest unexpired SUPPORTED profile qualifies the leased device: its GPU",
+            gpu == sv.QualifiedGpu(index=1, name="GPU 1", memory_total_bytes=81 << 30),
+        )
+        organization, sql, params = calls[-1]
+        check(
+            "one read: this organization's and this worker's latest profile row",
+            organization == org
+            and sessions[-1] == (FACTORY, org)
+            and "FROM worker_hardware_profiles" in sql
+            and "WHERE worker_hardware_profiles.organization_id = %(organization_id_1)s::UUID "
+            "AND worker_hardware_profiles.worker_id = %(worker_id_1)s"
+            in sql
+            and sql.endswith(
+                "ORDER BY worker_hardware_profiles.recorded_at DESC, "
+                "worker_hardware_profiles.id DESC \n LIMIT %(param_1)s"
+            )
+            and params == {"organization_id_1": org, "worker_id_1": WORKER, "param_1": 1}
+            and "status" not in sql.split("WHERE")[1],
+        )
+        for label, row, device in (
+            ("a device it does not qualify", _profile_row(), "GPU-0"),
+            ("a device it does not list", _profile_row(), "GPU-9"),
+            ("no profile", None, "GPU-1"),
+            ("expired at this instant", _profile_row(expires_at=NOW), "GPU-1"),
+            ("a BLOCKED row", _profile_row(status="BLOCKED"), "GPU-1"),
+            ("an unreadable profile", _profile_row(profile_json={"status": "SUPPORTED"}), "GPU-1"),
+            (
+                "a blocked profile under a SUPPORTED status",
+                _profile_row(profile_json={**_profile_row().profile_json, "status": "BLOCKED"}),
+                "GPU-1",
+            ),
+        ):
+            answer[0] = row
+            check(
+                f"profile reader: {label} gives nothing", reader.leased_gpu(WORKER, device) is None
+            )
+        answer[0] = _profile_row(expires_at=(NOW + timedelta(seconds=1)).replace(tzinfo=None))
+        check(
+            "profile reader: a naive expiry is read as UTC",
+            reader.leased_gpu(WORKER, "GPU-1") is not None,
+        )
+        answer[0] = _profile_row(expires_at=NOW.replace(tzinfo=None))
+        check("profile reader: a naive expiry at this instant is expired",
+              reader.leased_gpu(WORKER, "GPU-1") is None)  # fmt: skip
+        default = tj.SqlHardwareProfiles(FACTORY, org)
+        answer[0] = _profile_row(expires_at=datetime.now(UTC) + timedelta(hours=1))
+        check(
+            "profile reader: the default clock is now",
+            default.leased_gpu(WORKER, "GPU-1") is not None,
+        )
+        answer[0] = _profile_row(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        check(
+            "profile reader: the default clock sees an expired row",
+            default.leased_gpu(WORKER, "GPU-1") is None,
+        )
+    finally:
+        guards.execute_tenant_scoped, tenant_context.tenant_scoped_session_for = saved
+
+
 def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path, str]:
     from workers.training.training_job_preparation import prepare_training_job
 
@@ -928,13 +1183,15 @@ def wiring_suite() -> None:
 
 def main() -> None:
     logging.disable(logging.CRITICAL)
+    # Cheapest first: under the mutation gate the first failed check ends the run.
+    store_suite()
+    wiring_suite()
     inputs_suite()
     lease_suite()
-    run_suite()
-    budget_suite()
     published_suite()
     owner_suite()
-    wiring_suite()
+    budget_suite()
+    run_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} {CID} check(s) failed")
