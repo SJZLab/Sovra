@@ -884,6 +884,39 @@ def deadline_edge() -> None:
             sock.close()
 
 
+def health_answer_split() -> None:
+    """The front's /health/live and /health/ready are the controller's two separate answers: an
+    engine that is live but not ready is 200 live and 503 ready (never one for the other)."""
+    controller = vc.ServingController(
+        organization_id=p2.ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=p2.Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: 10.0,
+    )
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    row = type("Row", (), {"id": "dep-live-not-ready"})()
+    controller._supervision = vc._Supervision(
+        row,
+        running,
+        1,
+        "l",
+        last_ready_at=10.0,
+        ready=False,
+    )
+    live, ready = controller._health_answer("live"), controller._health_answer("ready")
+    check(
+        f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
+        live[0] == 200 and ready[0] == 503 and b'"unavailable"' in ready[1],
+    )
+    controller._supervision.ready = True
+    both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
+    check(f"live and ready: both 200 ({both})", both == (200, 200))
+
+
 def answer_tracking() -> None:
     """P3 review round 5: `_Answer` knows a Content-Length answer complete exactly at its last
     byte -- not one byte early (a last byte arriving alone), never from body bytes that look like a
@@ -1447,6 +1480,7 @@ def main() -> None:
     front_review_findings()
     answer_completion()
     answer_tracking()
+    health_answer_split()
     deadline_edge()
     health_checks_through_front()
     escaped_fault()
