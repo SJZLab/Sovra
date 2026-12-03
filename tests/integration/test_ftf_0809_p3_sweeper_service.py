@@ -246,6 +246,23 @@ def red_case(base: dict[str, str]) -> None:
         lease_state(env, lease) == "active" and record_state(env, lease) == "",
         (lease_state(env, lease), record_state(env, lease)),
     )
+    # The new read as the application role, inside the deployed container (row-level security):
+    # this organization sees its active lease's device; another organization sees nothing.
+    probe = (
+        "import os, sys, uuid; os.environ['PGPASSWORD'] = open('/run/secrets/sovra_db_sovra_app')"
+        ".read(); from workers.training.device_lease_binding import SqlLeaseStore as S; "
+        "print(sorted(S.from_environment(os.environ, uuid.UUID(sys.argv[1]), request_id='p3')"
+        ".active_device_uuids()))"
+    )
+    mine_run = sh(["docker", "exec", cid, "python", "-c", probe, org])
+    mine = mine_run.stdout.strip()
+    other = sh(["docker", "exec", cid, "python", "-c", probe, str(uuid.uuid4())]).stdout.strip()
+    check(
+        "R4",
+        "as sovra_app: the organization reads its active lease's device; another reads nothing",
+        mine == f"['GPU-00000000-0809-4003-8000-{org[-12:]}']" and other == "[]",
+        (mine, other, mine_run.stderr[-600:]),
+    )
 
 
 def configured_case(base: dict[str, str]) -> None:

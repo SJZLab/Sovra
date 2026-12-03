@@ -271,6 +271,35 @@ def section_g(module: Any = sw) -> list[bool]:
         result.to_dict()["gpu_processes"]["check"] == "not_run"
         and codes(alerts) == ["organizations_not_configured"],
     )
+    for why, kw in (
+        ("only the probe", {"gpu_devices": lambda: frozenset({GPU_C})}),
+        ("only the lease reader", {"active_devices_for": lambda org: frozenset()}),
+    ):
+        w = t9.world()
+        holders: dict[str, Any] = {}
+        claims = t9.Claims(holders=holders)
+        try:
+            half = asyncio.run(
+                module.sweep_local(
+                    (ORG,),
+                    request_id="sweep-p3",
+                    claims_for=lambda org, claims=claims: claims,
+                    port_for=lambda org, claims=claims: t9.LocalPort(claims.holders),
+                    store_for=lambda org, w=w: w.store,
+                    alerts=Alerts(),
+                    termination_alerts=w.termination_alerts,
+                    sleep=t9._no_sleep,
+                    **kw,
+                )
+            )
+            check_value = half.to_dict()["gpu_processes"]["check"]
+        except Exception as exc:  # noqa: BLE001
+            check_value = f"raised {type(exc).__name__}"
+        pin(
+            f"G10b {why}",
+            f"{why} given: the check does not run ({check_value})",
+            check_value == "not_run",
+        )
     result, alerts = local((ORG,), module)
     pin(
         "G10",
@@ -367,7 +396,7 @@ def section_p(module: Any = worker) -> list[bool]:
         except Exception as exc:  # noqa: BLE001
             return exc, host
 
-    got, host = probe(CommandResult(0, f"{GPU_A}\n{GPU_B}\n\n{GPU_A}\n", ""))
+    got, host = probe(CommandResult(0, f"  {GPU_A}  \n{GPU_B}\n\n{GPU_A}\t\n", ""))
     pin(
         "P1",
         f"the devices of the host's compute processes, de-duplicated ({got})",
@@ -671,6 +700,116 @@ def section_i() -> None:
         )
 
 
+# --- S: the active-lease read (the store, on SQLite) and its binding -----------------------------
+
+
+def section_s() -> None:
+    import contextlib
+    import uuid as uuidlib
+    from datetime import UTC, datetime
+
+    import workers.training.device_lease_binding as dlb
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+    from sqlalchemy.schema import CreateTable
+
+    import app.compute.device_lease_store as dls
+    from app.db.tenant_context import TenantContext
+
+    engine = create_engine(
+        "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+    )
+    ddl = str(CreateTable(dls.ComputeDeviceLease.__table__).compile(engine))
+    with engine.begin() as conn:
+        conn.execute(text(ddl.replace(" UUID", " TEXT")))
+    org_a, org_b = uuidlib.UUID(ORG), uuidlib.UUID(ORG_B)
+    rows = [
+        (org_a, "local_nvidia", GPU_B, "active", 7),
+        (org_a, "local_nvidia", GPU_A, "active", 3),
+        (org_a, "local_nvidia", GPU_C, "released", 1),
+        (org_a, "byoc_kubernetes", None, "active", 2),
+        (org_b, "local_nvidia", "GPU-0b0b0b0b-0000-4000-8000-000000000000", "active", 4),
+    ]
+    with Session(engine) as session:
+        for org, provider, device, state, epoch in rows:
+            session.add(
+                dls.ComputeDeviceLease(
+                    id=uuidlib.uuid4(),
+                    organization_id=org,
+                    provider=provider,
+                    device_uuid=device,
+                    holder_ref=f"h-{epoch}",
+                    fencing_epoch=epoch,
+                    state=state,
+                    acquired_at=datetime.now(UTC),
+                    created_by="test",
+                )
+            )
+        session.commit()
+    seen: list[Any] = []
+    real_exec = dls.execute_tenant_scoped
+
+    def exec_scoped(session: Any, org: Any, statement: Any, params: Any = None) -> Any:
+        seen.append((org, statement))
+        return session.execute(statement)
+
+    dls.execute_tenant_scoped = exec_scoped
+    try:
+        with Session(engine) as session:
+            got = dls.list_active_device_leases(session, TenantContext(organization_id=org_a))
+    finally:
+        dls.execute_tenant_scoped = real_exec
+    sql = str(seen[0][1].compile(compile_kwargs={"literal_binds": True})) if seen else ""
+    check(
+        "S1",
+        f"the store lists this organization's active local leases, oldest epoch first ({[r.device_uuid for r in got]})",
+        isinstance(got, list)
+        and [r.device_uuid for r in got] == [GPU_A, GPU_B]
+        and seen[0][0] == org_a
+        and f"LIMIT {dls.MAX_LISTED_JOB_LEASES + 1}" in sql,
+    )
+
+    class Row:
+        def __init__(self, device: Any) -> None:
+            self.device_uuid = device
+
+    def binding(listed: list[Any]) -> Any:
+        real_session, real_list = dlb.tenant_scoped_session_for, dlb.list_active_device_leases
+
+        @contextlib.contextmanager
+        def scoped(factory: Any, context: Any) -> Any:
+            yield object()
+
+        dlb.tenant_scoped_session_for = scoped
+        dlb.list_active_device_leases = lambda session, context: listed
+        try:
+            return dlb.SqlLeaseStore(lambda: None, org_a, request_id="r").active_device_uuids()
+        except Exception as exc:  # noqa: BLE001
+            return exc
+        finally:
+            dlb.tenant_scoped_session_for, dlb.list_active_device_leases = real_session, real_list
+
+    got_b = binding([Row(GPU_A), Row(None), Row(GPU_B), Row(GPU_A)])
+    check(
+        "S2",
+        f"the binding answers the devices as a frozenset, none skipped ({got_b})",
+        got_b == frozenset({GPU_A, GPU_B}),
+    )
+    bound = dls.MAX_LISTED_JOB_LEASES
+    check(
+        "S3",
+        "exactly the store's bound is read",
+        binding([Row(GPU_A)] * bound) == frozenset({GPU_A}),
+    )
+    over = binding([Row(GPU_A)] * (bound + 1))
+    check(
+        "S4",
+        f"a list cut at the bound is refused, never read as complete ({over!r})",
+        isinstance(over, ValueError),
+    )
+
+
 # --- M: each pin RED on its mutant ---------------------------------------------------------------
 
 
@@ -804,6 +943,7 @@ def main() -> None:
         section_p()
         section_w()
         section_i()
+        section_s()
         section_m()
     if FAILURES:
         print("\n".join(FAILURES))

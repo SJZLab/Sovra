@@ -165,9 +165,11 @@ class SqlLeaseStore:
         A list cut at the store's bound is refused (`ValueError`), never read as complete."""
         with tenant_scoped_session_for(self._session_factory, self._context) as session:
             rows = list_active_device_leases(session, self._context)
-        if len(rows) > MAX_LISTED_JOB_LEASES:
+            # Read inside the unit of work: its commit expires the rows.
+            devices = [row.device_uuid for row in rows]
+        if len(devices) > MAX_LISTED_JOB_LEASES:
             raise ValueError("too many active device leases to attribute")
-        return frozenset(str(row.device_uuid) for row in rows if row.device_uuid)
+        return frozenset(str(device) for device in devices if device)
 
 
 def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:

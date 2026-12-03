@@ -962,6 +962,8 @@ class LocalSweepResult:
     # `lease_store_unavailable` (either: nothing attributed, the pass is BLOCKED).
     gpu_check: str = "not_run"
     unattributed_devices: int = 0
+    # The GPU check could not attribute (an unreadable process or lease list): the pass is BLOCKED.
+    gpu_blocked: bool = False
 
     @property
     def needs_attention(self) -> bool:
@@ -974,7 +976,7 @@ class LocalSweepResult:
             "status": BLOCKED
             if not self.organizations
             or any((r.status,) == (BLOCKED,) for _org, r in self.organizations)
-            or self.gpu_check in _GPU_CHECK_BLOCKED
+            or self.gpu_blocked
             else SWEPT,
             "provider": LOCAL,
             "organizations": [
@@ -1100,6 +1102,7 @@ async def sweep_local(
         undelivered,
         gpu_check=check,
         unattributed_devices=unattributed,
+        gpu_blocked=check in _GPU_CHECK_BLOCKED,
     )
 
 
