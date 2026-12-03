@@ -78,11 +78,17 @@ export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
       );
     await expect
       .poll(async () => (await saying()).filter((t) => t.includes(a.start)).length, {
-        message: where("start said once"),
+        message: where("start said"),
         timeout: 1400,
         interval: 50,
       })
-      .toBe(1);
+      .toBeGreaterThan(0);
+    // Once both 1 s timers have had time to fire, it is said by exactly one region.
+    await page.waitForTimeout(250);
+    expect(
+      (await saying()).filter((t) => t.includes(a.start)).length,
+      where("start said once"),
+    ).toBe(1);
     expect(await activeId(page), where("still on the trigger after the start")).toBe(triggerId);
   }
   const target = a.mode === "refuse" ? a.focusRefused : a.focusOk;
@@ -110,4 +116,67 @@ export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
     ),
     where("status region is a polite live region, exposed"),
   ).toBe("status|polite|true");
+}
+
+/**
+ * FTF-UX07 (the FTF-0516-F2 r1 regression class): the user presses the action, then moves focus
+ * elsewhere while it runs. When it settles (its result is announced), focus must still be where
+ * the user went. `elsewhere` is either a field on the screen or a control added outside it.
+ */
+export async function walkMovedOn(
+  page: Page,
+  a: {
+    where: string;
+    trigger: Locator;
+    status: string;
+    result: string;
+    elsewhere?: Locator;
+    /** data-testid of the element that shows busy (defaults to the trigger). */
+    busyOn?: string;
+  },
+): Promise<void> {
+  ux07.mode = "slow";
+  const where = (step: string) => `${a.where} [moved on]: ${step}`;
+  let target = a.elsewhere;
+  if (!target) {
+    await page.evaluate(() => {
+      if (document.querySelector('[data-testid="ux07-elsewhere"]')) return;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = "elsewhere";
+      b.setAttribute("data-testid", "ux07-elsewhere");
+      document.body.appendChild(b);
+    });
+    target = page.getByTestId("ux07-elsewhere");
+  }
+  await a.trigger.focus();
+  await page.keyboard.press("Enter");
+  const busy = a.busyOn ? page.getByTestId(a.busyOn) : a.trigger;
+  await expect
+    .poll(() => busy.getAttribute("aria-busy"), {
+      message: where("busy"),
+      timeout: 1000,
+      interval: 25,
+    })
+    .toBe("true");
+  await target.focus();
+  const mark = await target.evaluate((el) => {
+    el.setAttribute("data-ux07-moved", "1");
+    return true;
+  });
+  expect(mark).toBe(true);
+  // Settled: the busy element is no longer busy (a stale identical result cannot pass early).
+  await expect
+    .poll(() => busy.getAttribute("aria-busy"), { message: where("settled"), timeout: 5000 })
+    .not.toBe("true");
+  expect(await page.getByTestId(a.status).textContent(), where("result said")).toBe(a.result);
+  await page.waitForTimeout(200);
+  expect(
+    await page.evaluate(() => document.activeElement?.getAttribute("data-ux07-moved") ?? "OTHER"),
+    where("focus stays where the user moved it"),
+  ).toBe("1");
+  await target.evaluate((el) => el.removeAttribute("data-ux07-moved"));
+  // The control added outside the screen is test scaffolding: remove it (it sits outside landmarks).
+  if (!a.elsewhere)
+    await page.evaluate(() => document.querySelector('[data-testid="ux07-elsewhere"]')?.remove());
 }

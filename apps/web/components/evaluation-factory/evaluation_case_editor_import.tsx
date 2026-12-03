@@ -646,6 +646,7 @@ export function EvaluationCaseEditorImport({
     setRestrictedSave(null);
     setListLoading(true);
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let loaded: { count: number; firstNew: string | null } | null = null;
     const query = after === null ? "" : `?after=${encodeURIComponent(after)}`;
     try {
@@ -741,6 +742,7 @@ export function EvaluationCaseEditorImport({
     setImporting(true);
     setImportRows(parsed.cases);
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let imported: number | null = null;
     try {
       const response = await fetch(listUrl, {
@@ -848,6 +850,7 @@ export function EvaluationCaseEditorImport({
     }
     setSaving(true);
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let saved = false;
     try {
       const response = await fetch(

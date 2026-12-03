@@ -289,6 +289,7 @@ function CandidateSelection({
     setFailure(null);
     setFailureRoute("candidates");
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let count: number | null = null;
     try {
       const response = await fetch(
@@ -337,6 +338,7 @@ function CandidateSelection({
     setFailure(null);
     setFailureRoute("select");
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let recorded = false;
     try {
       const response = await fetch(

@@ -44,7 +44,7 @@ import { t04a21 } from "../../components/target-application/strings_04a21";
 import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
 import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
-import { walkAction } from "./ux07_walk";
+import { walkAction, walkMovedOn } from "./ux07_walk";
 import {
   DATASET_F2,
   ISSUE_A,
@@ -766,6 +766,18 @@ test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus 
           focusRefused: "github-repository-error",
         });
       }
+      if (mode === "fast") {
+        // Moved on: into the token field of the same form, and to a control outside the screen.
+        for (const elsewhere of [page.getByTestId("github-credential-input"), undefined]) {
+          await walkMovedOn(page, {
+            where: `${where} Load repositories`,
+            trigger: page.getByTestId("github-load-repositories-button"),
+            status: "github-repository-status",
+            result: t04a03("loadedResult", locale, { count: 1 }),
+            elsewhere,
+          });
+        }
+      }
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }
@@ -820,6 +832,25 @@ test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep f
         result: t04a04("resolvedResult", locale),
         focusOk: "github-resolved-ref-notice",
       });
+      if (mode === "fast") {
+        // Moved on: into the ref field, and to a control outside the screen.
+        for (const elsewhere of [page.getByTestId("github-ref-input"), undefined]) {
+          await walkMovedOn(page, {
+            where: `${where} Load branches`,
+            trigger: page.getByTestId("github-load-branches-button"),
+            status: "github-branch-status",
+            result: t04a04("branchesResult", locale, { count: 1 }),
+            elsewhere,
+          });
+        }
+        await walkMovedOn(page, {
+          where: `${where} Resolve`,
+          trigger: page.getByTestId("github-resolve-ref-button"),
+          status: "github-branch-status",
+          result: t04a04("resolvedResult", locale),
+          elsewhere: page.getByTestId("github-ref-input"),
+        });
+      }
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }
@@ -886,6 +917,14 @@ test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus 
         result: t04a18("candidatesResult", locale, { count: 0 }),
         focusOk: "candidate-empty",
       });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Load`,
+          trigger: page.getByTestId("candidate-load-button"),
+          status: "candidate-status",
+          result: t04a18("candidatesResult", locale, { count: 0 }),
+        });
+      }
       expect(await axeOn(page), `${where} ${mode} empty: axe`).toEqual([]);
       await context.close();
     }
@@ -1014,6 +1053,17 @@ test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lo
         await page.getByTestId("manifest-retry-button").click();
         await page.waitForSelector('[data-testid="manifest-heading"]');
       }
+      if (mode === "fast") {
+        // Moved on: Save, then the user goes back into the field they edited.
+        await page.getByTestId("field-input-agent_name").fill("support-agent-3");
+        await walkMovedOn(page, {
+          where: `${where} Save draft`,
+          trigger: page.getByTestId("save-draft-button"),
+          status: "manifest-request-status",
+          result: tt("savedOk"),
+          elsewhere: page.getByTestId("field-input-agent_name"),
+        });
+      }
       await page.getByTestId("field-input-agent_name").fill("support-agent-2");
       for (const step of steps) {
         await walkAction(page, {
@@ -1101,6 +1151,23 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
         focusOk: "notice",
         focusRefused: "edit-error",
       });
+      if (mode === "fast") {
+        // Moved on: Save, then into a field of the same form.
+        await page.getByTestId("field-language").fill("de");
+        await walkMovedOn(page, {
+          where: `${where} Save`,
+          trigger: page.getByTestId("save-case-button"),
+          status: "cases-status",
+          result: tt("savedResult"),
+          elsewhere: page.getByTestId("field-language"),
+        });
+        await walkMovedOn(page, {
+          where: `${where} Load cases`,
+          trigger: page.getByTestId("load-cases-button"),
+          status: "cases-status",
+          result: tt("casesResult", { count: 1 }),
+        });
+      }
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }
@@ -1159,6 +1226,14 @@ test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (
         result: said("lockedResult"),
         focusOk: "suite-lock-notice",
       });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Reload`,
+          trigger: page.getByTestId("suite-lock-load-button"),
+          status: "suite-lock-status",
+          result: said("loadedResult").replace("{count}", "1"),
+        });
+      }
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }
@@ -1236,6 +1311,14 @@ test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy 
         focusOk: "preview-result",
         focusRefused: "preview-error",
       });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Preview again`,
+          trigger: page.getByTestId("preview-again"),
+          status: "mapping-request-status",
+          result: m("previewResult"),
+        });
+      }
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }

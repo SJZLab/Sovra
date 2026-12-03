@@ -751,6 +751,7 @@ function ManifestReviewEditInner({
     setActionFailure(null);
     setNotice(null);
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let done: ManifestRecord | null = null;
     try {
       const result = await request(

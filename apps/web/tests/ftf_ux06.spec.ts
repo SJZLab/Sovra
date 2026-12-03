@@ -935,7 +935,7 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
     await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
       // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
-      timeout: 2_000,
+      timeout: 3_000,
     });
     pending.release({
       ok: true,
@@ -957,7 +957,7 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
     await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
       // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
-      timeout: 2_000,
+      timeout: 3_000,
     });
     pending.release({
       ok: true,

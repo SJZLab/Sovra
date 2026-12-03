@@ -20,7 +20,7 @@ const SR_ONLY: CSSProperties = {
  */
 export function useRequestAnnouncer(testId = "request-status"): {
   region: ReactElement;
-  start: (text: string) => void;
+  start: (text?: string) => void;
   finish: (text: string | null) => void;
 } {
   const [text, setText] = useState("");
@@ -31,10 +31,13 @@ export function useRequestAnnouncer(testId = "request-status"): {
     },
     [],
   );
-  const start = (busyText: string) => {
+  // With no text, start only clears the region (a screen whose Pending already says the start
+  // phrase): the result that follows is then spoken even when it repeats the previous one.
+  const start = (busyText?: string) => {
     if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
     setText("");
-    timer.current = setTimeout(() => setText(busyText), BUSY_AFTER_MS);
+    if (busyText !== undefined) timer.current = setTimeout(() => setText(busyText), BUSY_AFTER_MS);
   };
   const finish = (doneText: string | null) => {
     if (timer.current) clearTimeout(timer.current);

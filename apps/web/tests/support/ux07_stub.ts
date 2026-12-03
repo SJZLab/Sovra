@@ -213,7 +213,7 @@ const routes: Route[] = [
         url.pathname,
       )!;
       return [
-        200,
+        201,
         {
           candidate_id: candidate,
           target_source_snapshot_id: snapshot,

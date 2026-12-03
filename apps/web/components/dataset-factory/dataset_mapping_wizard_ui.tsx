@@ -1688,17 +1688,28 @@ function Inner({
   // FTF-UX07: a retry keeps the error and its Reload button on screen (busy) until it settles,
   // then focus goes to the versions heading or back to the error, and the result is announced.
   const [versionsRetrying, setVersionsRetrying] = useState(false);
+  const retryPending = useRef(false);
   const loadVersions = useCallback(
     async (retry = false) => {
       const mine = ++seq.current;
       const current = () => alive.current && mine === seq.current;
       let loadedCount: number | null = null;
       if (retry) {
+        retryPending.current = true;
         setVersionsRetrying(true);
         announcer.start(tr("loading", locale));
-      } else setVersions({ state: "loading" });
+      } else {
+        // A load that supersedes a retry ends it: its button is no longer busy, its phrase is gone.
+        if (retryPending.current) {
+          retryPending.current = false;
+          setVersionsRetrying(false);
+          announcer.start();
+        }
+        setVersions({ state: "loading" });
+      }
       const settle = () => {
         if (!retry || !current()) return;
+        retryPending.current = false;
         setVersionsRetrying(false);
         const n = loadedCount;
         announcer.finish(n === null ? null : tr("versionsResult", locale, { n }));
@@ -1789,6 +1800,7 @@ function Inner({
     const body = formatBlock(draft) ?? {};
     setProbe({ state: "loading" });
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let outcome: "next" | "here" | "error" = "error";
     try {
       const r = await call(`${base}/mapping-probe`, {
@@ -1874,6 +1886,7 @@ function Inner({
     const text = canonicalJson(doc);
     setPreview({ state: "loading" });
     // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
     let ready = false;
     try {
       const r = await call(`${base}/mapping-preview`, {
