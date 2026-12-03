@@ -4,11 +4,14 @@ Control-plane condition (2026-12-03): the code changes that let the chart point 
 one-shot jobs at the provided stores keep today's compact values by default and refuse a setting
 that is set but empty, never falling back to a default.
 
-C1 buckets.py: unset parts give the compact endpoint (http://seaweedfs-factory:8333); the chart's
-   https endpoint is used as given; a part set but empty, a scheme other than http/https and a
-   non-numeric port are each refused.
-C2 migrate.py: SOVRA_DB_HOST unset keeps `postgres`; set to a host it is used; set but empty the
-   job stops before any connection.
+C1 infra/internal/factory/buckets.py: unset parts give the compact endpoint
+   (http://seaweedfs-factory:8333); the chart's https endpoint is used as given; a part set but
+   empty, a scheme other than http/https (in any case) and a non-numeric port are each refused.
+C2 infra/internal/factory/migrate.py: SOVRA_DB_HOST unset keeps `postgres`; set to a host it is
+   used; set but empty the job stops before any connection.
+C3 buckets.main with a fake S3 client and clock: only a missing bucket is created (names compared
+   exactly); a not-ready store is retried; a final refusal stops at once; the wait is bounded, to
+   the second.
 
 The API's TLS refusals (a certificate without its key; an unreadable file) and the rendered
 manifests' verify-full / HTTPS-only rule are proven by tests/integration/test_internal_production.py
@@ -23,6 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 FACTORY = ROOT / "infra/internal/factory"
@@ -85,6 +89,122 @@ def c1_buckets() -> None:
         "a non-numeric port is refused",
         refused(endpoint, {**chart, "SOVRA_STORAGE_S3_PORT": "443x"}) != "",
     )
+    check(
+        "C1",
+        "a scheme in another case is refused (no normalising)",
+        refused(endpoint, {**chart, "SOVRA_STORAGE_S3_SCHEME": "HTTPS"}) != "",
+    )
+
+
+class FakeClock:
+    """time.monotonic / time.sleep for buckets.main: sleeping advances the clock; a runaway loop
+    is stopped after `limit` sleeps."""
+
+    def __init__(self, limit: int = 50) -> None:
+        self.now = 0.0
+        self.sleeps = 0
+        self.limit = limit
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps += 1
+        if self.sleeps > self.limit:
+            raise RuntimeError("buckets.main did not stop")
+        self.now += seconds
+
+
+class FakeS3:
+    """The S3 client buckets.main builds: list_buckets answers from `script` (an exception to
+    raise, or the bucket names), create_bucket is recorded."""
+
+    def __init__(self, script: list[object]) -> None:
+        self.script = script
+        self.lists = 0
+        self.created: list[str] = []
+
+    def list_buckets(self) -> dict[str, object]:
+        step = self.script[min(self.lists, len(self.script) - 1)]
+        self.lists += 1
+        if isinstance(step, BaseException):
+            raise step
+        return {"Buckets": [{"Name": n} for n in step]}  # type: ignore[attr-defined]
+
+    def create_bucket(self, Bucket: str) -> None:  # noqa: N803 - boto3's keyword
+        self.created.append(Bucket)
+
+
+def run_main(
+    script: list[object], bound: str = "120", buckets_override: tuple[str, ...] | None = None
+) -> tuple[int | str, FakeS3, FakeClock]:
+    buckets: Any = load("buckets")
+    fake = FakeS3(script)
+    clock = FakeClock()
+    buckets.boto3 = type("B", (), {"client": staticmethod(lambda *a, **k: fake)})
+    buckets._secret = lambda name: "not-a-real-key"
+    buckets.time = clock
+    if buckets_override is not None:
+        buckets.BUCKETS = buckets_override
+    old = os.environ.get("SOVRA_BUCKET_WAIT_SECONDS")
+    os.environ["SOVRA_BUCKET_WAIT_SECONDS"] = bound
+    try:
+        rc: int | str = buckets.main()
+    except Exception as exc:  # noqa: BLE001 - a runaway or crash is a failed check
+        rc = type(exc).__name__
+    finally:
+        if old is None:
+            os.environ.pop("SOVRA_BUCKET_WAIT_SECONDS", None)
+        else:
+            os.environ["SOVRA_BUCKET_WAIT_SECONDS"] = old
+    return rc, fake, clock
+
+
+def c3_buckets_main() -> None:
+    from botocore.exceptions import ClientError
+
+    def error(code: str, status: int) -> ClientError:
+        return ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "ListBuckets"
+        )
+
+    rc, fake, _ = run_main([["sovra-training"]])
+    check(
+        "C3",
+        "only the missing bucket is created; an existing one is left as it is",
+        rc == 0 and fake.created == ["sovra-evaluation"],
+        (rc, fake.created),
+    )
+    rc, fake, _ = run_main([["Sovra-Training"]], buckets_override=("Sovra-Training",))
+    check(
+        "C3",
+        "a bucket name is compared exactly (no normalising)",
+        rc == 0 and fake.created == [],
+        (rc, fake.created),
+    )
+    rc, fake, clock = run_main([error("ServiceUnavailable", 503), []])
+    check(
+        "C3",
+        "storage not ready yet: retried, then both buckets created",
+        rc == 0 and fake.lists == 2 and clock.sleeps == 1 and len(fake.created) == 2,
+        (rc, fake.lists, clock.sleeps, fake.created),
+    )
+    rc, fake, clock = run_main([error("AccessDenied", 403)])
+    check(
+        "C3",
+        "a final refusal stops at once (one attempt, exit 1)",
+        rc == 1 and fake.lists == 1 and clock.sleeps == 0 and fake.created == [],
+        (rc, fake.lists, clock.sleeps),
+    )
+    # Delays 1, 2, 4, 5, 5...: with a 12 s bound the attempt at t=7 (7 + 5 == 12, not past it)
+    # still sleeps, and the one at t=12 stops: five attempts, then exit 1.
+    rc, fake, clock = run_main([error("ServiceUnavailable", 503)], bound="12")
+    check(
+        "C3",
+        "never usable: bounded, exactly at the deadline (five attempts in 12 s), exit 1",
+        rc == 1 and fake.lists == 5 and clock.sleeps == 4 and fake.created == [],
+        (rc, fake.lists, clock.sleeps),
+    )
 
 
 def c2_migrate() -> None:
@@ -129,6 +249,7 @@ def main() -> int:
     sys.path.insert(0, str(ROOT))
     c1_buckets()
     c2_migrate()
+    c3_buckets_main()
     if FAILURES:
         print(f"\nFTF-R008-P2a jobs: {len(FAILURES)} FAILED")
         return 1
