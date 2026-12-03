@@ -699,6 +699,12 @@ def _byoc_kubernetes(
                 if args.byoc_run in (_byoc_validate, _byoc_estimate)
                 else BYOC_IDENTITY_KEY(environ)
             ),
+            # FTF-0808-F2: a submission whose own cleanup is unverified records it (open charge).
+            reconciliation_store_for=(
+                _provision_records(environ, args.organization_id)
+                if args.byoc_run is _byoc_submit
+                else None
+            ),
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:
@@ -969,6 +975,20 @@ RECONCILIATION_STORE: Callable[
     [Mapping[str, str], uuid.UUID, str], vt.ReconciliationStore | None
 ] = _sql_reconciliation_store
 VERIFIED_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+def _provision_records(
+    environ: Mapping[str, str], organization_id: str
+) -> Callable[[str], vt.ReconciliationStore | None]:
+    """FTF-0808-F2: the tenant's record store for the lease's scope, built only when a
+    submission's own cleanup could not be verified (a store that cannot be built is then said
+    as `record_unwritten`, never a reason to refuse the submission up front)."""
+    org = _canonical_uuid(organization_id)
+
+    def store_for(scope: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, org, scope)
+
+    return store_for
 
 
 class _AlertEvents:
