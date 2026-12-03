@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 
 import { BUSY_AFTER_MS } from "./Pending";
 
@@ -24,6 +25,12 @@ export function useRequestAnnouncer(testId = "request-status"): {
   finish: (text: string | null) => void;
 } {
   const [text, setText] = useState("");
+  // FTF-UX07: the region lives at the end of <body>, not inside the screen. A modal dialog hides
+  // everything outside itself from assistive technology except live regions -- and it keeps every
+  // ANCESTOR of a live region visible, so a region inside the screen would leave the screen behind
+  // the dialog exposed. At body level only the region itself stays exposed.
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  useEffect(() => setHost(document.body), []);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -44,10 +51,11 @@ export function useRequestAnnouncer(testId = "request-status"): {
     timer.current = null;
     setText(doneText ?? "");
   };
-  const region = (
+  const node = (
     <p role="status" aria-live="polite" data-testid={testId} style={SR_ONLY}>
       {text}
     </p>
   );
+  const region = <>{host ? createPortal(node, host) : null}</>;
   return { region, start, finish };
 }
