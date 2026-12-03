@@ -370,6 +370,7 @@ def test_happy_path_resolves_and_verifies_real_files() -> None:
         trust_remote_code_allowed=False,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     names = sorted(f.filename for f in result.files)
     check(
@@ -414,6 +415,7 @@ def test_happy_path_resolves_and_verifies_real_files() -> None:
         trust_remote_code_allowed=False,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-0302",
@@ -432,6 +434,7 @@ def test_nested_and_unrecognized_files_are_never_requested() -> None:
         trust_remote_code_allowed=False,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     requested = REQUEST_LOG[before:]
     check(
@@ -452,6 +455,7 @@ def test_floating_revision_is_rejected_before_any_network_call() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL or "https://127.0.0.1:1",
             policy=_policy() if _BASE_URL else hf_resolver.default_huggingface_resolver_policy(),
+            security_profile="standard",
         )
     except hf_resolver.FloatingRevisionError:
         raised = True
@@ -478,6 +482,7 @@ def test_gated_repository_is_rejected() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except hf_resolver.GatedRepositoryUnavailableError:
         raised = True
@@ -501,6 +506,7 @@ def test_remote_code_without_review_is_rejected() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except hf_resolver.RemoteCodeNotAllowedError:
         raised = True
@@ -527,6 +533,7 @@ def test_remote_code_with_explicit_review_is_allowed() -> None:
         trust_remote_code_allowed=True,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     names = sorted(f.filename for f in result.files)
     check(
@@ -549,6 +556,7 @@ def test_digest_mismatch_is_detected() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except hf_resolver.ResolvedFileDigestMismatchError:
         raised = True
@@ -571,6 +579,7 @@ def test_no_recognized_artifact_files_raises() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except hf_resolver.NoRecognizedArtifactFilesError:
         raised = True
@@ -591,6 +600,7 @@ def test_license_gate_blocks_before_any_network_call() -> None:
             artifact,
             base_url=_BASE_URL or "https://127.0.0.1:1",
             policy=_policy() if _BASE_URL else hf_resolver.default_huggingface_resolver_policy(),
+            security_profile="standard",
         )
     except LicenseNotAcceptedError:
         raised = True
@@ -612,7 +622,7 @@ def test_license_accepted_artifact_resolves_end_to_end() -> None:
         return
     artifact = _make_artifact(license_accepted=True)
     result = hf_resolver.resolve_and_verify_huggingface_artifact(
-        artifact, base_url=_BASE_URL, policy=_policy()
+        artifact, base_url=_BASE_URL, policy=_policy(), security_profile="standard"
     )
     check(
         "FTF-0302",
@@ -629,7 +639,7 @@ def test_wrong_source_type_is_rejected() -> None:
     raised = False
     try:
         hf_resolver.resolve_and_verify_huggingface_artifact(
-            artifact, base_url=_BASE_URL or "https://x"
+            artifact, base_url=_BASE_URL or "https://x", security_profile="standard"
         )
     except hf_resolver.HuggingFaceResolutionError:
         raised = True
@@ -654,6 +664,7 @@ def test_destination_denied_is_a_real_policy_check() -> None:
             trust_remote_code_allowed=False,
             base_url=_BASE_URL,
             policy=hf_resolver.default_huggingface_resolver_policy(),
+            security_profile="standard",
         )
     except OutboundPolicyError:
         denied = True
@@ -696,6 +707,7 @@ def test_fault_injection_digest_mismatch_check_is_load_bearing() -> None:
                 trust_remote_code_allowed=False,
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             no_longer_raises = True
         except hf_resolver.ResolvedFileDigestMismatchError:
@@ -723,6 +735,7 @@ def test_fault_injection_digest_mismatch_check_is_load_bearing() -> None:
                 trust_remote_code_allowed=False,
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
         except hf_resolver.ResolvedFileDigestMismatchError:
             restored_raises = True
@@ -759,6 +772,7 @@ def test_fault_injection_floating_revision_check_is_load_bearing() -> None:
                 policy=_policy()
                 if _BASE_URL
                 else hf_resolver.default_huggingface_resolver_policy(),
+                security_profile="standard",
             )
             no_longer_raises = True
         except hf_resolver.FloatingRevisionError:
@@ -789,6 +803,7 @@ def test_fault_injection_floating_revision_check_is_load_bearing() -> None:
                 policy=_policy()
                 if _BASE_URL
                 else hf_resolver.default_huggingface_resolver_policy(),
+                security_profile="standard",
             )
         except hf_resolver.FloatingRevisionError:
             restored_raises = True

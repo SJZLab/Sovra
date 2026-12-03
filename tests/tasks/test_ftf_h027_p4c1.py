@@ -952,8 +952,10 @@ def test_acquisition_stage() -> None:
     hf_default = {f.name: f.default for f in dataclasses.fields(digest.HuggingFaceResolutionInputs)}
     check(
         "FTF-H027-P4C1-Q",
-        "(b) the base-model digest resolver's Hugging Face inputs default to the H006 guard",
-        hf_default["fetch"] is guarded_fetch,
+        "(b) the base-model digest resolver's Hugging Face inputs name no transport of their own: "
+        "the Hugging Face resolver's own H006 default applies, behind FTF-H027-P4c-C's "
+        "profile check",
+        hf_default["fetch"] is None,
     )
 
 

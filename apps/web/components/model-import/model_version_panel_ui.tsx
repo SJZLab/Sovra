@@ -1050,16 +1050,18 @@ function Inner({
           )
         }
       >
+        {/* FTF-H010-F1: Cancel ("Keep") comes first, so the dialog opens on it -- Enter, Enter never
+            revokes. The same pattern as FTF-0520's confirms. */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+          <Button data-testid="dialog-cancel" onClick={() => setDialog(null)}>
+            {tr("keep", locale)}
+          </Button>
           <Button
             variant={dialog?.kind === "revoke" ? "danger" : "primary"}
             data-testid="dialog-confirm"
             onClick={confirm}
           >
             {tr(dialog?.kind === "revoke" ? "confirmRevoke" : "confirmAssign", locale)}
-          </Button>
-          <Button data-testid="dialog-cancel" onClick={() => setDialog(null)}>
-            {tr("keep", locale)}
           </Button>
         </div>
       </Dialog>

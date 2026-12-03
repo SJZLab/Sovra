@@ -1395,22 +1395,22 @@ SWEEP_EXCLUDED_MODULES: dict[str, str] = {
         "health checks: P4c-B2 (second PR, named in this one)"
     ),
     "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_app_token_read_only_secret_integration.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_branch_ref_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/target_connectors/github_accessible_repository_listing.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/artifacts/hugging_face_artifact_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
     "apps/api/app/artifacts/base_model_revision_digest_resolver.py": (
-        "acquisition-stage resolver: awaiting the Control-plane ruling"
+        "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
     ),
 }
 

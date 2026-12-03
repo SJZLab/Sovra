@@ -147,8 +147,11 @@ def main() -> None:
                 save()
                 self.close_connection = True
                 return
-            self._send(200, {"choices": [{"index": 0, "message": {"role": "assistant",
-                                                                  "content": "ok"}}]})  # fmt: skip
+            self._send(200, {"id": "chatcmpl-stand-in", "model": body.get("model"),
+                             "choices": [{"index": 0, "finish_reason": "length",
+                                          "message": {"role": "assistant", "content": "ok"}}],
+                             "usage": {"prompt_tokens": 9, "completion_tokens": 1,
+                                       "total_tokens": 10}})  # fmt: skip
 
         def _client_closed(self, wait: float) -> bool:
             readable, _, _ = select.select([self.connection], [], [], wait)

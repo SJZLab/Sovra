@@ -71,9 +71,11 @@ services:
       seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: &seaweedfs-health
-      # Ready once the master answers and the S3 gateway refuses an unsigned request (403); both
-      # probes run inside the container (the master listens on its loopback only).
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/1.1 403'"]
+      # Ready once the master and the filer answer (bucket creation goes through the filer) and the
+      # S3 gateway refuses an unsigned request (403); all probes run inside the container, on its
+      # loopback. A signed probe is not possible here without a credential on a command line or a
+      # new tool in the image, so the bucket one-shots wait, bounded, for a signed answer instead.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -O /dev/null http://127.0.0.1:8888/ && wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/1.1 403'"]
       interval: 5s
       timeout: 5s
       retries: 30

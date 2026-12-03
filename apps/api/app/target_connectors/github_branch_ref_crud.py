@@ -69,6 +69,7 @@ from app.auth.resource_authorization import (  # noqa: E402
     authorize_resource_ownership,
 )
 from app.db.tenant_context import TenantContext  # noqa: E402
+from app.projects.project_crud import get_project  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 from app.target_connectors.github_branch_ref_resolver import (  # noqa: E402
     DEFAULT_GITHUB_API_BASE_URL,
@@ -159,6 +160,8 @@ def list_project_github_branches(
     `github_repository_listing_routes.py`'s own factories already
     established."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-H027-P4c-C: the resolver is refused under a strict profile unless its host is declared.
+    security_profile = get_project(session, context, project_id).security_profile
 
     try:
         page_result = list_branches(
@@ -168,6 +171,7 @@ def list_project_github_branches(
             per_page=per_page,
             base_url=base_url,
             policy=policy,
+            security_profile=security_profile,
         )
     except GitHubConnectionError as exc:
         write_audit_event(
@@ -238,6 +242,8 @@ def resolve_project_github_ref(
     `github_branch_ref_resolver`'s own `GitHubConnectionError` subclasses
     -- never silently returns a partial or fabricated result."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-H027-P4c-C: the resolver is refused under a strict profile unless its host is declared.
+    security_profile = get_project(session, context, project_id).security_profile
     # FTF-1504-F2: the connection named in the body must belong to this project BEFORE the
     # GitHub call, so another project's or organization's connection (or a never-issued id) is
     # refused exactly like a missing one, with no outbound call and no audit row.
@@ -250,6 +256,7 @@ def resolve_project_github_ref(
             ref=ref,
             base_url=base_url,
             policy=policy,
+            security_profile=security_profile,
         )
     except GitHubConnectionError as exc:
         write_audit_event(

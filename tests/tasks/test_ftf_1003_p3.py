@@ -765,6 +765,43 @@ class ScriptedUpstream:
         self.listener.close()
 
 
+def health_checks_through_front() -> None:
+    """FTF-1005 on P3: the default probe sends the engine's native health route and the
+    discrimination request to the engine's loopback address, and the API, key check and
+    inference through the serving address (the bounded front, which never forwards /health)."""
+    from workers.deploy.adapters.vllm_adapter import serving_health_checks as shc
+
+    calls: list[tuple[str, str]] = []
+    completion = {
+        "model": "m",
+        "choices": [{"message": {"role": "assistant"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+    }
+
+    def http(method: str, url: str, headers: Any = None, body: Any = None) -> tuple[int, bytes]:
+        host, _, path = url.removeprefix("http://").partition("/")
+        calls.append((host, "/" + path))
+        if host == "127.0.0.1:2":  # the engine
+            return (200, b"") if path == "health" else (404, b"")
+        if path == "v1/models":
+            return (200, b'{"data": [{"id": "m"}]}') if headers else (401, b"")
+        if path == "v1/chat/completions":
+            return 200, json.dumps(completion).encode()
+        return 404, b""
+
+    result = shc.ServingHealthChecks(http=http).probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:2")
+    engine_paths = [path for host, path in calls if host == "127.0.0.1:2"]
+    front_paths = [path for host, path in calls if host == "10.0.0.9:1"]
+    check(
+        f"ready with native health and discrimination on the engine, the rest through the front ({result} {calls})",
+        result.ready
+        and len(engine_paths) == 2
+        and engine_paths[0] == "/health"
+        and engine_paths[1].startswith("/health-")
+        and front_paths == ["/v1/models", "/v1/models", "/v1/chat/completions"],
+    )
+
+
 def answer_tracking() -> None:
     """P3 review round 5: `_Answer` knows a Content-Length answer complete exactly at its last
     byte -- not one byte early (a last byte arriving alone), never from body bytes that look like a
@@ -1328,6 +1365,7 @@ def main() -> None:
     front_review_findings()
     answer_completion()
     answer_tracking()
+    health_checks_through_front()
     escaped_fault()
     watchdogs_released()
     request_line_bound()

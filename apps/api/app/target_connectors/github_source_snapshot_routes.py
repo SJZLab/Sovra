@@ -47,6 +47,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     DEFAULT_GITHUB_API_BASE_URL,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
 )
@@ -234,6 +235,9 @@ def build_github_source_snapshot_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (IncompleteSourceTreeError, UnsafeSourceTreeEntryError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except GitHubDestinationRefusedError as exc:
+            # FTF-H027-P4c-C: a refusal by the project's security profile, never an outage.
+            raise HTTPException(status_code=403, detail=exc.code) from exc
         except GitHubConnectionError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)
