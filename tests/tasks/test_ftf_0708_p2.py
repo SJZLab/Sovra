@@ -100,7 +100,8 @@ def main() -> None:
     resume = cc.compile_resume_config(compiled, job_directory=job, checkpoint=resumed_from)
     check(
         "C5 a resume config keeps the filter off",
-        resume.config.get(KEY) is False and json.loads(json.dumps(resume.config))[KEY] is False,
+        resume.config.get(KEY) is False
+        and json.loads(resume.config_path.read_text())[KEY] is False,
     )
     if FAILURES:
         print("\n".join(FAILURES))
