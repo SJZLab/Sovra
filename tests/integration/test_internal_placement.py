@@ -3266,12 +3266,12 @@ EOF""",
 # over until the step ends, is compared with every mounted secret's value (fixed strings, from a
 # file, never from a command line). Prints counts only, never a value.
 ARGV_SAMPLER = r"""
-for f in /run/secrets/*; do cat "$f"; echo; done > /tmp/.sovra-sv
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
 rm -f /tmp/.sovra-done
 (
   n=0
   while [ ! -e /tmp/.sovra-done ]; do
-    for p in /proc/[0-9]*; do tr '\000' '\n' < "$p/cmdline" 2>/dev/null; echo; done
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
     n=$((n + 1)); echo "$n" > /tmp/.sovra-n
   done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
 ) &
@@ -3323,7 +3323,7 @@ def argv_live_checks(env: dict[str, str]) -> None:
     OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
     control = argv_sample(
-        env, "temporal-schema", 'sh -c "sleep 3" "$(cat /run/secrets/sovra_db_temporal)"', ()
+        env, "temporal-schema", 'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"', ()
     )
     live_check(
         "P13",
@@ -3336,7 +3336,7 @@ def argv_live_checks(env: dict[str, str]) -> None:
         live_check(
             "P13",
             f"{service}: no command line during its start holds a mounted secret's value",
-            re.search(r"argv_samples=[1-9]\d* argv_hits=0$", out),
+            re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
             out,
         )
 

@@ -3058,12 +3058,12 @@ except urllib.error.HTTPError as e:
 # read over and over until the step ends, is compared with every mounted secret's value (fixed
 # strings from a file, never from a command line). It prints counts only, never a value.
 ARGV_SAMPLER = r"""
-for f in /run/secrets/*; do cat "$f"; echo; done > /tmp/.sovra-sv
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
 rm -f /tmp/.sovra-done
 (
   n=0
   while [ ! -e /tmp/.sovra-done ]; do
-    for p in /proc/[0-9]*; do tr '\000' '\n' < "$p/cmdline" 2>/dev/null; echo; done
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
     n=$((n + 1)); echo "$n" > /tmp/.sovra-n
   done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
 ) &
@@ -3155,7 +3155,7 @@ def argv_live() -> None:
         "job",
         "temporal-schema",
         "schema",
-        'sh -c "sleep 3" "$(cat /run/secrets/sovra_db_temporal)"',
+        'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"',
     )
     live_check(
         "L17",
