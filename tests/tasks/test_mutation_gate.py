@@ -706,6 +706,46 @@ def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) ->
     )
 
 
+ENV_PROBE = f"{PY} tests/test_env_probe.py"
+# Passes on a complete run and fails only when the gate marks the run as one against a mutant.
+ENV_PROBE_TEST = (
+    TEST_PRELUDE
+    + """
+import os
+sys.exit(1 if os.environ.get("MUTATION_GATE_MUTANT") == "1" else 0)
+"""
+)
+
+
+def test_only_a_run_against_a_mutant_carries_the_mutant_marker(repo: Path) -> None:
+    # A slow proof may stop at its first failed check when it runs against a mutant. The marker
+    # must be there for every mutant run and for no baseline run, also when the gate itself is
+    # started from an environment that already has it.
+    probe = repo / "tests" / "test_env_probe.py"
+    probe.write_text(ENV_PROBE_TEST, encoding="utf-8")
+    outer = os.environ.get(mg.MUTANT_ENV)
+    try:
+        for inherited in (None, "1"):
+            if inherited is None:
+                os.environ.pop(mg.MUTANT_ENV, None)
+            else:
+                os.environ[mg.MUTANT_ENV] = inherited
+            code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE)
+            statuses = {m["status"] for m in data.get("mutants", [])}
+            check(
+                CID,
+                f"mutant marker: unset for the baseline, set for every mutant run (inherited="
+                f"{inherited!r}, got {code}, {statuses})",
+                code == 0 and statuses == {"KILLED"} and "BASELINE RED" not in out,
+            )
+    finally:
+        if outer is None:
+            os.environ.pop(mg.MUTANT_ENV, None)
+        else:
+            os.environ[mg.MUTANT_ENV] = outer
+        probe.unlink()
+
+
 def _broken_gate(base: Path, old: str, new: str) -> Path:
     """A copy of the real gate with one fault injected (Law 1 on the gate)."""
     scripts = base / "scripts"
@@ -795,6 +835,34 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
         )
     finally:
         red.unlink()
+    # A gate that never marks a mutant run, and one that marks the baseline too.
+    probe = repo / "tests" / "test_env_probe.py"
+    probe.write_text(ENV_PROBE_TEST, encoding="utf-8")
+    try:
+        unmarked = _broken_gate(
+            base / "fi6",
+            "run_command(cmd, root, mutant_env, args.timeout)",
+            "run_command(cmd, root, env, args.timeout)",
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE, gate=unmarked)
+        check(
+            CID,
+            "fault injection: a gate that does not mark mutant runs is caught (survivors remain)",
+            code == 1 and bool([m for m in data.get("mutants", []) if m["status"] == "SURVIVED"]),
+        )
+        marks_baseline = _broken_gate(
+            base / "fi7",
+            "        env.pop(MUTANT_ENV, None)  # a baseline is always a complete run\n",
+            '        env[MUTANT_ENV] = "1"\n',
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE, gate=marks_baseline)
+        check(
+            CID,
+            "fault injection: a gate that marks the baseline run is caught (baseline red)",
+            code == 1 and "BASELINE RED" in out,
+        )
+    finally:
+        probe.unlink()
 
 
 def _m9(source: str) -> list[str]:
@@ -916,6 +984,7 @@ def main() -> None:
         test_interrupt_restores_tree(repo)
         test_a_mutant_runs_against_the_tests_that_reference_its_module(repo)
         test_an_unchanged_proof_judges_only_the_modules_it_references(repo)
+        test_only_a_run_against_a_mutant_carries_the_mutant_marker(repo)
         test_fault_injection_this_test_rejects_a_broken_gate(repo, base)
 
     if FAILURES:
