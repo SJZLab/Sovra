@@ -52,6 +52,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from workers.training import worker_heartbeat as wh
@@ -81,6 +82,8 @@ __all__ = [
 
 LEASE_PROVIDER: Final = "local_nvidia"
 DEVICES: Final = ("cpu", "cuda")
+# The device decided once, exactly as given: cpu or cuda, nothing in between.
+_ON_GPU: Final = MappingProxyType({"cpu": False, "cuda": True})
 ACTIVE: Final = "active"
 # A heartbeat refusal that means "not this caller's lease": it answers like an unknown lease.
 _NOT_FOUND: Final = frozenset({"lease_not_found", "worker_mismatch"})
@@ -243,8 +246,10 @@ def run_compiled_job(
     no lease (the device, the inputs and their owner, CPU eligibility) comes first, then the
     read-only lease and profile checks and the publication; the first beat is the last step
     before the run."""
-    if request.device not in DEVICES:
+    on_gpu = _ON_GPU.get(request.device)
+    if on_gpu is None:
         return _blocked("device_invalid")
+    device = "cuda" if on_gpu else "cpu"
     try:
         job = load_compiled_inputs(request.job_directory, request.inputs_sha256)
     except AxolotlConfigError as refused:
@@ -258,7 +263,7 @@ def run_compiled_job(
         # The compile recorded whom the inputs are for (P5's `prepare` always does): a run claimed
         # for another organization or project never starts.
         return _blocked("inputs_not_this_project", "compiled_for_another_organization_or_project")
-    if request.device == "cpu" and not _cpu_eligible(compiled.config):
+    if not on_gpu and not _cpu_eligible(compiled.config):
         # `cpu` is a real CPU run of a job compiled for one (fp32 LoRA), never a GPU job's stand-in.
         return _blocked("cpu_proof_not_eligible", "cpu_runs_fp32_lora_only")
     if server_key is None:
@@ -269,7 +274,7 @@ def run_compiled_job(
     if isinstance(facts, JobOutcome):
         return facts
     gpus: tuple[QualifiedGpu, ...] = ()
-    if request.device == "cuda":
+    if on_gpu:
         device_uuid = leased_device_uuid()
         reader = profiles()
         gpu = (
@@ -299,7 +304,7 @@ def run_compiled_job(
                 receipt = supervise_axolotl_run(
                     compiled,
                     job_directory=request.job_directory,
-                    device=request.device,
+                    device=device,
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,
@@ -310,7 +315,7 @@ def run_compiled_job(
                     compiled,
                     job_directory=request.job_directory,
                     step=state.resume_step,
-                    device=request.device,
+                    device=device,
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,

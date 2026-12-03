@@ -36,6 +36,7 @@ import os
 import shutil
 import sys
 import time
+import unittest.mock
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -65,7 +66,7 @@ CID = "FTF-R003-P4"
 FAILURES: list[str] = []
 KEY = b"k" * 48
 ORG = "aaaaaaaa-1111-4111-8111-111111111111"
-PROJECT = "22222222-2222-4222-8222-222222222222"
+PROJECT = "bbbbbbbb-2222-4222-8222-222222222222"
 JOB = "33333333-3333-4333-8333-333333333333"
 LEASE = "44444444-4444-4444-8444-444444444444"
 OTHER_PROJECT = "55555555-5555-4555-8555-555555555555"
@@ -259,6 +260,12 @@ def inputs_suite() -> None:
         "inputs_tampered",
         "manifest_differs_from_recorded_digest",
     )
+    try:
+        cc.load_compiled_inputs(job, "0" * 64)
+        state = None
+    except cc.AxolotlConfigError as refused:
+        state = refused.state
+    check("an inputs refusal is BLOCKED (nothing ran), not FAILED", state == "blocked")
     expect(
         "the digest in upper case",
         lambda: cc.load_compiled_inputs(job, digest.upper()),
@@ -552,7 +559,13 @@ def lease_suite() -> None:
     check("the compiled fp32 LoRA job is cpu-eligible", tj._cpu_eligible(comp.config))
     # The inputs are checked after the lease: a tampered job never runs, even under a good lease.
     untouched = Store()
-    refused("a wrong inputs digest", "inputs_tampered", store=untouched, inputs_sha256="0" * 64)
+    tampered = refused(
+        "a wrong inputs digest", "inputs_tampered", store=untouched, inputs_sha256="0" * 64
+    )
+    check(
+        "the refusal says why",
+        tampered.get("reason") == "manifest_differs_from_recorded_digest",
+    )
     check(
         "refused before the lease is read or beaten: the lease is left exactly as it was",
         untouched.asked == [] and untouched.beats == [] and untouched.bound is None,
@@ -599,6 +612,13 @@ def run_suite() -> None:
         and receipt.get("global_step") == 8
         and receipt.get("publication_generation") == 1
         and receipt.get("resumed_from_step") is None,
+    )
+    check(
+        "the receipt carries the run's status, config hashes and final loss",
+        receipt.get("status") == "completed"
+        and receipt.get("config_sha256") == t2.sha(job / "axolotl" / "config.yml")
+        and receipt.get("training_config_sha256") == job.name
+        and type(receipt.get("final_loss")) is float,
     )
     publication = job / "publication.json"
     check(
@@ -718,6 +738,87 @@ def run_suite() -> None:
     check("...nothing published", not (job / "publication.json").exists())
 
 
+def edges_suite() -> None:
+    """Exact comparisons: codes, states, devices and owners are matched as given, never folded."""
+    comp, job, digest = compiled()
+    record = t3.scratch("rec")
+    interp = t3.trainer(t2.synthetic_output(t3.scratch("syn") / "o"), job / "output", record)
+    for label, store, code in (
+        ("a store refusal keeps its code", Store(facts=wh.HeartbeatRefused("store_unavailable")),
+         "store_unavailable"),
+        ("a refusal code is matched exactly, never folded",
+         Store(facts=wh.HeartbeatRefused(" Lease_Not_Found")), " Lease_Not_Found"),
+        ("a state is matched exactly: ACTIVE is not active",
+         Store(facts=SimpleNamespace(provider="local_nvidia", resource_id=None, holder_ref=HOLDER,
+                                     fencing_epoch=7, state="ACTIVE")), "lease_not_active"),
+    ):  # fmt: skip
+        code_, result = run_command(job, digest, store=store, interpreter=interp)
+        check(f"{label} (got {result})", result.get("code") == code and store.beats == [])
+    with unittest.mock.patch.object(
+        wh.Heartbeater, "beat", side_effect=wh.LeaseLost(" Worker_Mismatch")
+    ):
+        code_, result = run_command(job, digest, store=Store(), interpreter=interp)
+    check(
+        f"a lost-lease code on the first beat is matched exactly (got {result})",
+        result.get("code") == " Worker_Mismatch",
+    )
+    check("...nothing launched", launches(record) == [])
+
+    def direct(**over: Any) -> tj.JobOutcome:
+        values: dict[str, Any] = {
+            "organization_id": uuid.UUID(ORG),
+            "project_id": PROJECT,
+            "job_id": JOB,
+            "lease_id": LEASE,
+            "holder_ref": HOLDER,
+            "worker_id": WORKER,
+            "job_directory": job,
+            "inputs_sha256": digest,
+            "device": "cpu",
+        }
+        values.update(over)
+        return tj.run_compiled_job(
+            tj.JobRequest(**values),
+            server_key=None,
+            store=None,
+            leased_device_uuid=lambda: None,
+            profiles=lambda: None,
+            interpreter="/nonexistent",
+        )
+
+    for device in ("CPU", "cuda ", "tpu", ""):
+        check(f"device {device!r}: device_invalid", direct(device=device).code == "device_invalid")
+    check("a valid request reaches the lease (no key here)", direct().code == "key_not_configured")
+    owned, owned_digest = owned_job(ORG, PROJECT)
+    check(
+        "a project id differing only in case is another project's",
+        direct(job_directory=owned, inputs_sha256=owned_digest, project_id=PROJECT.upper()).code
+        == "inputs_not_this_project",
+    )
+    upper = cc.CompiledJob(
+        inputs=comp, max_wall_clock_seconds=60.0, organization_id=None,
+        project_id=PROJECT.upper(),
+    )  # fmt: skip
+    with unittest.mock.patch.object(tj, "load_compiled_inputs", return_value=upper):
+        check(
+            "a recorded owner is compared as recorded, not folded",
+            direct(project_id=PROJECT.upper()).code == "key_not_configured"
+            and direct().code == "inputs_not_this_project",
+        )
+    # The manifest's training config hash is compared to the directory name exactly.
+    manifest = job / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    document["training_config_sha256"] = job.name.upper()
+    shouting = job.parent / job.name.upper()
+    shutil.copytree(job, shouting, symlinks=True)
+    (shouting / "axolotl" / "compiled.json").write_text(json.dumps(document))
+    read = cc.load_compiled_inputs(shouting, t2.sha(shouting / "axolotl" / "compiled.json"))
+    check(
+        "a directory named exactly as its recorded config hash is accepted as recorded",
+        read.inputs.training_config_sha256 == job.name.upper(),
+    )
+
+
 def budget_suite() -> None:
     """The run's wall clock is the budget the compile recorded, on the fresh and the resume path."""
     for path in ("fresh", "resume"):
@@ -780,7 +881,10 @@ def published_suite() -> None:
     state = sv.published_state(job, sha)
     check(
         "the last checkpoint changed: not complete, resume from the intact step 4",
-        state is not None and not state.complete and state.resume_step == 4,
+        state is not None
+        and not state.complete
+        and state.resume_step == 4
+        and state.generation == 1,
     )
     late.write_bytes(saved)
     early = out / "checkpoint-4" / "trainer_state.json"
@@ -802,6 +906,33 @@ def published_suite() -> None:
         state is not None and not state.complete and state.resume_step == 4,
     )
     artifact.write_bytes(artifact_bytes)
+    # A checkpoint replaced by a symlink to identical bytes is not the published directory.
+    real = out / "checkpoint-4"
+    copy_of = t3.scratch("cp") / "checkpoint-4"
+    shutil.copytree(real, copy_of)
+    moved = out.parent / "checkpoint-4.orig"
+    real.rename(moved)
+    real.symlink_to(copy_of)
+    expect(
+        "a checkpoint that is a symlink is not intact",
+        lambda: sv.published_state(job, sha),
+        "resume_incompatible",
+        "no_intact_published_checkpoint_to_resume_from",
+    )
+    real.unlink()
+    moved.rename(real)
+    publication = job / "publication.json"
+    original = publication.read_text()
+    for label, text, reason in (
+        ("an unreadable publication", "not json", "publication_unreadable"),
+        ("a publication without its generation", json.dumps({"checkpoints": []}),
+         "publication_unreadable"),
+        ("a publication with no checkpoint", json.dumps({**json.loads(original),
+         "checkpoints": []}), "no_published_checkpoint"),
+    ):  # fmt: skip
+        publication.write_text(text)
+        expect(label, lambda: sv.published_state(job, sha), "resume_incompatible", reason)
+    publication.write_text(original)
     # Through the command: a publication of another config in the job is never "done".
     publication = job / "publication.json"
     document = json.loads(publication.read_text())
@@ -997,7 +1128,7 @@ def profiles_suite() -> None:
     try:
         reader = tj.SqlHardwareProfiles(FACTORY, org, now=lambda: NOW)
         answer[0] = _profile_row()
-        gpu = reader.leased_gpu(WORKER, "GPU-1")
+        gpu = reader.leased_gpu("Worker-1 ", "GPU-1")
         check(
             "the latest unexpired SUPPORTED profile qualifies the leased device: its GPU",
             gpu == sv.QualifiedGpu(index=1, name="GPU 1", memory_total_bytes=81 << 30),
@@ -1015,7 +1146,7 @@ def profiles_suite() -> None:
                 "ORDER BY worker_hardware_profiles.recorded_at DESC, "
                 "worker_hardware_profiles.id DESC \n LIMIT %(param_1)s"
             )
-            and params == {"organization_id_1": org, "worker_id_1": WORKER, "param_1": 1}
+            and params == {"organization_id_1": org, "worker_id_1": "Worker-1 ", "param_1": 1}
             and "status" not in sql.split("WHERE")[1],
         )
         for label, row, device in (
@@ -1187,6 +1318,7 @@ def main() -> None:
     store_suite()
     wiring_suite()
     inputs_suite()
+    edges_suite()
     lease_suite()
     published_suite()
     owner_suite()
