@@ -1318,6 +1318,42 @@ def part_d_binding() -> None:
         binding.get_cost_binding = saved_get_binding
         binding.tenant_scoped_session_for = saved[0]
         binding.get_device_lease = saved[1]
+    saved_entries = binding.read_cost_entries
+    binding.read_cost_entries = lambda session, context, lease: (_ for _ in ()).throw(
+        store.CostLedgerError("invalid_request")
+    )
+    binding.tenant_scoped_session_for = scoped
+    binding.get_device_lease = lambda session, context, lease: state["lease"]
+    binding.get_cost_binding = lambda session, context, lease: None
+    binding.read_record = lambda session, context, key: state["record"]
+    binding.get_cost_profile = lambda session, context, profile: state["profile"]
+    try:
+        binding.load_cost_inputs(
+            "f",
+            ORG1,
+            provider="local_nvidia",
+            job_id="job-1",
+            lease_id=LEASE,
+            cost_profile_id=PROFILE,
+        )
+        entries_msg = ""
+    except ValueError as exc:
+        entries_msg = str(exc)
+    finally:
+        binding.read_cost_entries = saved_entries
+        (
+            binding.tenant_scoped_session_for,
+            binding.get_device_lease,
+            binding.get_job_lease,
+            binding.read_record,
+            binding.get_cost_profile,
+            binding.get_cost_binding,
+        ) = saved[:6]
+    check(
+        "D15c",
+        "a store refusal while reading the ledger floor is a ValueError carrying its code",
+        entries_msg == "cost ledger refused: invalid_request",
+    )
     check(
         "D15b",
         "a store refusal while reading the binding is a ValueError carrying its code",
