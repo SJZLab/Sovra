@@ -67,6 +67,7 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
     EngineRunReceipt,
     QualifiedGpu,
     published_state,
+    require_compiled_base,
     resume_axolotl_run,
     supervise_axolotl_run,
 )
@@ -273,6 +274,14 @@ def run_compiled_job(
     if not on_gpu and not _cpu_eligible(compiled.config):
         # `cpu` is a real CPU run of a job compiled for one (fp32 LoRA), never a GPU job's stand-in.
         return _blocked("cpu_proof_not_eligible", "cpu_runs_fp32_lora_only")
+    # FTF-R003-P4-F1: the base on disk is the base the job was compiled against (FTF-0706 verified
+    # it at prepare); a compile that recorded none is never run on trust.
+    if job.base_manifest_sha256 is None:
+        return _blocked("base_manifest_missing", "job_compiled_without_its_base_manifest")
+    try:
+        require_compiled_base(compiled.config, job.base_manifest_sha256)
+    except AxolotlRunError as refused:
+        return _blocked(refused.code, refused.reason)
     if server_key is None:
         return _blocked("key_not_configured")
     if store is None:
@@ -333,6 +342,7 @@ def run_compiled_job(
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,
+                    compiled_base_sha256=job.base_manifest_sha256,
                 )
             else:
                 assert state.resume_step is not None
@@ -344,6 +354,7 @@ def run_compiled_job(
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,
+                    compiled_base_sha256=job.base_manifest_sha256,
                 )
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"

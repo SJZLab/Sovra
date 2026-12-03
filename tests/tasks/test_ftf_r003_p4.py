@@ -36,6 +36,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 import unittest.mock
 import uuid
@@ -873,6 +874,7 @@ def edges_suite() -> None:
     upper = cc.CompiledJob(
         inputs=comp, max_wall_clock_seconds=60.0, organization_id=None,
         project_id=PROJECT.upper(),
+        base_manifest_sha256=cc.load_compiled_inputs(job, digest).base_manifest_sha256,
     )  # fmt: skip
     with unittest.mock.patch.object(tj, "load_compiled_inputs", return_value=upper):
         check(
@@ -1368,6 +1370,169 @@ def gpu_profile(*devices: tuple[int, int, int], bf16: bool = True, leased: int =
     return dc.replace(full, gpus=(chosen,), qualified_device_indices=(chosen.index,))
 
 
+def base_suite() -> None:
+    """FTF-R003-P4-F1 (Law 15): the base the job was compiled against is bound under the inputs
+    digest; a base changed after the compile is never trained on or published."""
+
+    def base_of(job: Path) -> Path:
+        return Path(json.loads((job / "axolotl" / "config.yml").read_text())["base_model"])
+
+    comp, job, digest = compiled()
+    recorded = cc.load_compiled_inputs(job, digest).base_manifest_sha256
+    check(
+        "the compile records the base manifest (FTF-0708-P1's own) under the inputs digest",
+        recorded == sv.base_manifest_sha256(base_of(job))
+        and json.loads((job / "axolotl" / "compiled.json").read_text())["base_manifest_sha256"]
+        == recorded,
+    )
+
+    def changed(label: str, edit: Callable[[Path], object]) -> None:
+        _c, j, d = compiled()
+        record = t3.scratch("rec")
+        source = t2.synthetic_output(t3.scratch("syn") / "output")
+        interp = t3.trainer(source, j / "output", record)
+        edit(base_of(j))
+        store = Store()
+        exit_code, result = run_command(j, d, store=store, interpreter=interp)
+        check(
+            f"a base {label} after the compile: BLOCKED base_modified (got {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == "base_modified",
+        )
+        check(
+            f"a base {label}: no child, no beat, nothing published",
+            launches(record) == []
+            and store.beats == []
+            and store.asked == []
+            and not (j / "publication.json").exists(),
+        )
+
+    def first_file(base: Path) -> Path:
+        return sorted(p for p in base.rglob("*") if p.is_file())[0]
+
+    changed("file changed", lambda b: first_file(b).write_bytes(first_file(b).read_bytes() + b" "))
+    changed("file added", lambda b: (b / "extra.bin").write_bytes(b"x"))
+    changed("file removed", lambda b: first_file(b).unlink())
+
+    def symlinked(base: Path) -> None:
+        target = first_file(base)
+        kept = Path(tempfile.mkdtemp()) / "kept"
+        kept.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(kept)
+
+    changed("file replaced by a symlink to the same bytes", symlinked)
+
+    # The recorded value edited: the manifest digest refuses it.
+    _c, j, d = compiled()
+    manifest = j / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    document["base_manifest_sha256"] = "0" * 64
+    manifest.write_text(json.dumps(document))
+    code_, result = run_command(j, d, store=Store(), interpreter="/nonexistent")
+    check(
+        f"the recorded base manifest edited: inputs_tampered (got {result})",
+        result.get("code") == "inputs_tampered",
+    )
+    # Without the recorded value (an older manifest): never run on trust.
+    _c, j, _d = compiled()
+    manifest = j / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    del document["base_manifest_sha256"]
+    manifest.write_text(json.dumps(document))
+    store = Store()
+    code_, result = run_command(j, t2.sha(manifest), store=store, interpreter="/nonexistent")
+    check(
+        f"a compiled job without its base manifest: base_manifest_missing (got {result})",
+        result.get("code") == "base_manifest_missing" and store.asked == [],
+    )
+    check(
+        "...the loader reads it as absent, never as something else",
+        cc.load_compiled_inputs(j, t2.sha(manifest)).base_manifest_sha256 is None,
+    )
+    for label, value in (("not hex", "z" * 64), ("short", "0" * 63), ("upper case", "A" * 64),
+                         ("not a string", 7)):  # fmt: skip
+        _c, j, _d = compiled()
+        manifest = j / "axolotl" / "compiled.json"
+        document = json.loads(manifest.read_text())
+        document["base_manifest_sha256"] = value
+        manifest.write_text(json.dumps(document))
+        expect(
+            f"a recorded base manifest that is {label}",
+            functools.partial(cc.load_compiled_inputs, j, t2.sha(manifest)),
+            "inputs_tampered",
+            "manifest_unreadable",
+        )
+
+    # The supervisor holds the launch to it too (the window between the run's check and launch),
+    # on the fresh and the resume path, before any child and before a resume config is written.
+    comp, job, digest = compiled()
+    record = t3.scratch("rec")
+    spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+    expect(
+        "the supervisor, handed another base manifest",
+        lambda: sv.supervise_axolotl_run(
+            comp, job_directory=job, device="cpu", wall_clock_seconds=60, interpreter=spy,
+            compiled_base_sha256="0" * 64,
+        ),
+        "base_modified",
+        "base_differs_from_the_compiled_base",
+    )  # fmt: skip
+    check("...before any child", launches(record) == [])
+    out = job / "output"
+    first = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+    t2.supervise(comp, job, t3.trainer(first, out, t3.scratch("r")))
+    configs = sorted(p.name for p in (job / "axolotl").iterdir())
+    expect(
+        "a resume onto another base",
+        lambda: sv.resume_axolotl_run(
+            comp, job_directory=job, step=4, device="cpu", wall_clock_seconds=60,
+            interpreter=spy, compiled_base_sha256="0" * 64,
+        ),
+        "base_modified",
+    )  # fmt: skip
+    check(
+        "...no resume config written, no child",
+        sorted(p.name for p in (job / "axolotl").iterdir()) == configs and launches(record) == [],
+    )
+    check(
+        "the compile refuses a base that is not plain files",
+        _compile_refusal_on_symlinked_base() == "base_modified",
+    )
+
+
+def _compile_refusal_on_symlinked_base() -> str | None:
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build()
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    target = sorted(p for p in prepared.base.directory.rglob("*") if p.is_file())[0]
+    kept = Path(tempfile.mkdtemp()) / "kept"
+    kept.write_bytes(target.read_bytes())
+    target.unlink()
+    target.symlink_to(kept)
+    try:
+        cc.compile_axolotl_inputs(
+            case.config,
+            job_directory=prepared.job_directory,
+            base_directory=prepared.base.directory,
+            renderer=prepared.chat_renderer,
+            splits=case.splits(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return str(getattr(exc, "code", type(exc).__name__))
+    return None
+
+
 def gate_suite() -> None:
     """FTF-R003-P4-F1: on `--device cuda` the job is judged on the leased GPU by FTF-0709's gate,
     on the inputs the compile recorded, before any beat or child; nothing runs on trust."""
@@ -1638,6 +1803,7 @@ def main() -> None:
     published_suite()
     owner_suite()
     gate_suite()
+    base_suite()
     budget_suite()
     run_suite()
     if FAILURES:

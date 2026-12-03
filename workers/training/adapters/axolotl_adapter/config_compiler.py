@@ -136,6 +136,7 @@ CONFIG_NAME: Final = "config.yml"
 # manifest together.
 INPUTS_MANIFEST: Final = "compiled.json"
 INPUTS_FORMAT: Final = 1
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _RESUME_CONFIG: Final = re.compile(r"resume-[1-9][0-9]{0,9}\.yml")
 STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
@@ -180,6 +181,7 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "dataset_identity_mismatch",
     "dataset_path_not_bound",
     "dataset_role_invalid",
+    "base_modified",
     "external_callback_refused",
     "final_data_refused",
     "inputs_missing",
@@ -952,6 +954,7 @@ def compile_axolotl_inputs(
             organization_id=organization_id,
             project_id=project_id,
             launch_gate=launch_gate,
+            base_manifest_sha256=_compiled_base_manifest(base_directory),
         )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
@@ -981,8 +984,11 @@ def _manifest_document(
     organization_id: str | None,
     project_id: str | None,
     launch_gate: Mapping[str, Any] | None = None,
+    base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
-    gate = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
+    gate: dict[str, Any] = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
+    if base_manifest_sha256 is not None:
+        gate["base_manifest_sha256"] = base_manifest_sha256
     owner = {
         key: value
         for key, value in (("organization_id", organization_id), ("project_id", project_id))
@@ -1012,6 +1018,20 @@ def _manifest_document(
     }
 
 
+def _compiled_base_manifest(base_directory: Path) -> str:
+    """FTF-R003-P4-F1: the manifest of the base the job is compiled against (FTF-0708-P1's own
+    `base_manifest_sha256`), recorded under the inputs digest for the launch to require."""
+    from workers.training.adapters.axolotl_adapter.supervisor import (
+        AxolotlRunError,
+        base_manifest_sha256,
+    )
+
+    try:
+        return base_manifest_sha256(base_directory)
+    except AxolotlRunError:
+        raise _fail("base_modified", "base_is_not_plain_verified_files") from None
+
+
 def _write_manifest(directory: Path, **values: Any) -> None:
     raw = (_canonical(_manifest_document(**values)) + "\n").encode("ascii")
     fd = os.open(directory / INPUTS_MANIFEST, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1035,8 +1055,10 @@ class CompiledJob:
     max_wall_clock_seconds: float
     organization_id: str | None
     project_id: str | None
-    # FTF-R003-P4-F1: the launch gate's recorded inputs (None when the compile recorded none).
+    # FTF-R003-P4-F1: the launch gate's recorded inputs (None when the compile recorded none)
+    # and the manifest of the base the job was compiled against (None: an older manifest).
     launch_gate: Mapping[str, Any] | None = None
+    base_manifest_sha256: str | None = None
 
 
 def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
@@ -1083,8 +1105,10 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         seconds = manifest["max_wall_clock_seconds"]
         owner = {key: manifest.get(key) for key in ("organization_id", "project_id")}
         gate = manifest.get("launch_gate")
+        base = manifest.get("base_manifest_sha256")
         if (
             (gate is not None and type(gate) is not dict)
+            or (base is not None and (type(base) is not str or not _SHA256_HEX.fullmatch(base)))
             or any(v is not None and not _canonical_uuid(v) for v in owner.values())
             or type(seconds) is not float
             or not math.isfinite(seconds)
@@ -1143,6 +1167,7 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         organization_id=owner["organization_id"],
         project_id=owner["project_id"],
         launch_gate=gate,
+        base_manifest_sha256=base,
     )
 
 
