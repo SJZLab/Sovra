@@ -21,6 +21,7 @@ for pair in temporal:temporal temporal_visibility:visibility; do
 	elif grep -qi "already exists" /tmp/setup.log; then
 		echo "$db: schema version table already present"
 	else
+		# temporal-sql-tool is not given the password on its command line and does not print it.
 		cat /tmp/setup.log >&2
 		exit 1
 	fi

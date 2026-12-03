@@ -54,7 +54,8 @@ import asyncio
 from argilla_server.cli.database.users.create import _create
 from argilla_server.models import UserRole
 def read(name):
-    value = open("/run/secrets/" + name).read()
+    # As the shell's $(cat) does: a trailing newline is not part of the value.
+    value = open("/run/secrets/" + name).read().rstrip("\n")
     if not value:
         raise SystemExit(1)
     return value

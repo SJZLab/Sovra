@@ -3125,7 +3125,18 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
                 {"name": claim["metadata"]["name"], "emptyDir": {}}
             )
     pod = f"argv-{name}"
-    labels = {**tmpl["metadata"]["labels"], "sovra.dev/probe": "argv"}
+    # The workload's own labels (the NetworkPolicies select on them), never a controller's: a Job's
+    # controller-uid and job-name labels are dropped so no controller adopts the copy.
+    controller = {
+        "controller-uid",
+        "batch.kubernetes.io/controller-uid",
+        "job-name",
+        "batch.kubernetes.io/job-name",
+    }
+    labels = {
+        **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
+        "sovra.dev/probe": "argv",
+    }
     manifest = {
         "apiVersion": "v1",
         "kind": "Pod",

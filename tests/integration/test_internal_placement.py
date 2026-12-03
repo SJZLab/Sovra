@@ -990,6 +990,15 @@ EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee1998
 
 FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     (
+        "Redis's health check given its password as an argument",
+        _sub(
+            "script:redis/start.sh",
+            "REDISCLI_AUTH=$pw redis-cli",
+            'redis-cli -a "$(cat /run/secrets/sovra_redis_argilla)"',
+        ),
+        "S18",
+    ),
+    (
         "the Temporal schema tool given its password on its command line",
         _sub(
             "script:temporal/schema.sh",

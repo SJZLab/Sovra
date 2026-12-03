@@ -7,9 +7,10 @@ test_internal_production.py, the chart), each over its own scripts.
 
 Two rules, checked on the script text:
 
-1. A Secret file's value is read only as the whole value of an assignment: ``NAME=$(secret x)`` or
-   ``NAME="$(secret x)"``, alone on its line or as the environment prefix of one command. It is
-   never inside a command's arguments (``cmd "$(secret x)"``, ``$(fn "$(secret x)")``).
+1. A Secret file's value (``$(secret x)`` or ``$(cat /run/secrets/x)``) is read only as the whole
+   value of an assignment, alone on its line or as the environment prefix of one command, or as
+   an argument of the shell builtin ``printf``. It is never inside a command's arguments
+   (``cmd "$(secret x)"``, ``$(fn "$(secret x)")``).
 2. None of the argument forms that carry a credential appears: ``--pw``, ``--password``,
    ``--api-key``, ``hash.sh -p``, ``-v pw=``, and no inline program reads ``sys.argv`` (a value
    handed to ``python -c`` as an argument).
@@ -22,9 +23,9 @@ from __future__ import annotations
 
 import re
 
-_READ = re.compile(r"\$\(secret\b")
+_READ = re.compile(r"\$\((?:secret\b|cat\s+/run/secrets/)")
 _ASSIGN = re.compile(
-    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:\$\(secret\s+[^()]+\)|"\$\(secret\s+[^()]+\)")(?:\s*$|\s+\S)"""
+    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:\$\((?:secret|cat)\s+[^()]+\)|"\$\((?:secret|cat)\s+[^()]+\)")(?:\s*$|\s+\S)"""
 )
 FORBIDDEN = ("--pw", "--password", "--api-key", "hash.sh -p", "-v pw=", "sys.argv")
 
@@ -37,7 +38,10 @@ def argv_secret_findings(name: str, text: str) -> list[str]:
         if not code.strip():
             continue
         reads = len(_READ.findall(code))
-        if reads and (reads != 1 or not _ASSIGN.match(code)):
+        # `printf` is a shell builtin: its arguments are never a process's command line (the
+        # health checks hand curl its credential this way, on stdin).
+        builtin = code.lstrip().startswith("printf ")
+        if reads and not builtin and (reads != 1 or not _ASSIGN.match(code)):
             findings.append(f"{name}:{number}: a secret is read inside a command's arguments")
         for form in FORBIDDEN:
             if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(form) + r"(?![A-Za-z0-9_])", code):
