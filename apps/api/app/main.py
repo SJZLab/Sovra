@@ -126,6 +126,7 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from packages.litellm_client.gateway_transport import require_gateway_in_boundary
 from packages.litellm_client.secret_manager_integration import require_secret_backend_in_boundary
 from packages.security.boundary_database import create_platform_engine
 from packages.security.privacy_boundary import runtime_private_boundary
@@ -222,6 +223,8 @@ def create_app() -> FastAPI:
     require_identity_provider_in_boundary(settings, boundary)
     # FTF-H027-P4c-B: likewise the configured secret backend must be declared on `secrets`.
     require_secret_backend_in_boundary(os.environ.get("SOVRA_OPENBAO_ADDR"), boundary)
+    # FTF-H027-P3b: and the configured LiteLLM gateway must be declared on `gateway`.
+    require_gateway_in_boundary(os.environ.get("SOVRA_LITELLM_GATEWAY_URL"), boundary)
     app_settings = Settings.from_env()
 
     # See module docstring: resolving `*_secret_ref` to a real value is a

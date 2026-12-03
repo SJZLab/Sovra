@@ -1,0 +1,88 @@
+{{- /*
+FTF-R008-P2a2b -- Redis, Argilla's job queue only (Section 79.1: it serves its owning component
+only), from the pinned image of the compact placement. TLS only: the plaintext port is 0 and the
+listener is the chart's certificate for `redis` on 6379. The default user is off; the one `argilla`
+user's password is a Secret file. No persistence: it holds Argilla's background job queue only, and
+a restart loses queued jobs, never review data (README.md, "Limits").
+Only the Argilla server and worker reach it (NetworkPolicy).
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-redis-start
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "redis") | nindent 4 }}
+data:
+  start.sh: |-
+{{ .Files.Get "files/redis/start.sh" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "redis") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "redis") | nindent 4 }}
+  ports:
+    - {name: redis-tls, port: 6379, targetPort: 6379}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "redis") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "redis") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "redis") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "redis") }}
+        checksum/start: {{ .Files.Get "files/redis/start.sh" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis
+          image: {{ .Values.images.redis }}
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, /etc/sovra/start/start.sh]
+          ports:
+            - {name: redis-tls, containerPort: 6379}
+          readinessProbe:
+            exec:
+              command: [/bin/sh, /etc/sovra/start/start.sh, health]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: data, mountPath: /data}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: data, emptyDir: {}}
+        - name: start
+          configMap:
+            name: {{ .Release.Name }}-redis-start
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "redis") | nindent 8 }}
+        {{- include "sovra.caVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "redis" "key" "argilla_password" "file" "sovra_redis_argilla"))) | nindent 8 }}

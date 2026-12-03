@@ -1395,9 +1395,22 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("workers/evaluation/llm_judge_grader.py", "_judge_fetch"): "routed: judge",
     ("workers/training/object_store_probe.py", "_open"): "routed: training",
     ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
-    ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
-        "excluded: local-stack operator readiness probe (P3b local stack)"
+    # FTF-1003-P3: the serving controller's bounded front relays a client's request to the
+    # engine it supervises on loopback -- not an egress, no boundary surface applies. Accepted
+    # only as a PROVEN loopback relay (FTF-1804 F37 loopback_proof), never as a named skip.
+    # Statically, `test_front_relay_pinned` reddens this sweep if the relay's target expression,
+    # the guard that decides on it, the ENGINE_HOST literal or the single store of the engine
+    # port changes. At run time, test_ftf_1003_p3's `relay_target_proof` proves what the static
+    # pin cannot: the guard's own verdicts, the forwarded headers, and a transport reached by
+    # another spelling (`getattr(socket, ...)`).
+    ("workers/deploy/adapters/vllm_adapter/serving_front.py", "_relay"): (
+        "proven loopback relay to the controller's own engine (FTF-1003-P3; FTF-1804 F37"
+        " loopback_proof; target pinned by test_front_relay_pinned)"
     ),
+    # FTF-H027-P3b: the readiness probe, one connector per surface (connect_in_boundary when set).
+    ("apps/api/app/config/docker_local_stack.py", "_connect_data"): "routed: data",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_history"): "routed: history",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_gateway"): "routed: gateway",
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
@@ -1470,6 +1483,178 @@ def _transport_sites() -> list[tuple[str, str, str]]:
 
             visit(tree)
     return found
+
+
+FRONT_RELAY = "workers/deploy/adapters/vllm_adapter/serving_front.py"
+FRONT_RELAY_TARGET = "(ENGINE_HOST, self._engine_port)"
+
+
+def _front_relay_problems(source: str) -> list[str]:
+    """Why the front's relay is no longer the proven loopback relay its sweep exclusion names
+    (empty = still pinned): ENGINE_HOST is the one module literal "127.0.0.1", never reassigned;
+    `_relay` makes exactly one transport call, to exactly `FRONT_RELAY_TARGET`; and before it,
+    the literal-loopback guard `loopback_target` is asked about that same target."""
+    tree = ast.parse(source)
+    problems: list[str] = []
+    literal = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(t) for t in node.targets] == ["ENGINE_HOST"]
+    ]
+    if len(literal) != 1 or ast.unparse(literal[0].value) != "'127.0.0.1'":
+        problems.append("ENGINE_HOST is not the one module literal '127.0.0.1'")
+    stores = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and node.id == "ENGINE_HOST"
+            and isinstance(node.ctx, ast.Store)
+        )
+        or (isinstance(node, ast.Global) and "ENGINE_HOST" in node.names)
+        or (
+            isinstance(node, ast.Attribute)
+            and node.attr == "ENGINE_HOST"
+            and isinstance(node.ctx, ast.Store)
+        )
+    ]
+    if len(stores) != 1:
+        problems.append(f"ENGINE_HOST is assigned {len(stores)} times")
+    relay = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_relay"
+    ]
+    if len(relay) != 1:
+        return [*problems, "no single _relay"]
+    calls = [node for node in ast.walk(relay[0]) if isinstance(node, ast.Call)]
+    transports = [c for c in calls if ast.unparse(c.func).split(".")[-1] in _TRANSPORT_NAMES]
+    if len(transports) != 1 or ast.unparse(transports[0].func) != "socket.create_connection":
+        problems.append(
+            f"_relay makes {len(transports)} transport calls, not one create_connection"
+        )
+    elif not transports[0].args or ast.unparse(transports[0].args[0]) != FRONT_RELAY_TARGET:
+        problems.append("_relay's target expression changed")
+    else:
+        # the guard must decide: `if not loopback_target(<same target>): return ...` before connect
+        guards = [
+            node
+            for node in ast.walk(relay[0])
+            if isinstance(node, ast.If)
+            and ast.unparse(node.test) == "not loopback_target(ENGINE_HOST, self._engine_port)"
+            and isinstance(node.body[0], ast.Return)
+            and node.lineno < transports[0].lineno
+        ]
+        if not guards:
+            problems.append("no literal-loopback guard on the same target before the connect")
+    # the port half of the target: set once, in ServingFront.__init__, from its own parameter --
+    # never from a request, and never through setattr, __dict__, a method or a property
+    port_stores = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "_engine_port"
+        and isinstance(node.ctx, ast.Store | ast.Del)
+    ]
+    inits = [
+        fn
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef) and cls.name == "ServingFront"
+        for fn in cls.body
+        if isinstance(fn, ast.FunctionDef) and fn.name == "__init__"
+    ]
+    in_init = [
+        node
+        for fn in inits
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(t) for t in node.targets] == ["self._engine_port"]
+        and ast.unparse(node.value) == "engine_port"
+    ]
+    if len(port_stores) != 1 or len(in_init) != 1:
+        problems.append(f"_engine_port is stored {len(port_stores)} times, not once from __init__")
+    if any(
+        (isinstance(node, ast.Constant) and node.value == "_engine_port")
+        or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
+        for node in ast.walk(tree)
+    ) or any(
+        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "_engine_port"
+        for node in ast.walk(tree)
+    ):
+        problems.append("_engine_port is reachable by name (setattr, __dict__) or as a method")
+    return problems
+
+
+def test_front_relay_pinned() -> None:
+    cid = "FTF-H027-P4C-B-FRONT-RELAY"
+    # (the module that builds the front never writing its port is pinned in test_ftf_1003_p3)
+    source = (ROOT / FRONT_RELAY).read_text(encoding="utf-8")
+    problems = _front_relay_problems(source)
+    check(
+        cid, f"the front's relay is the pinned, proven loopback relay ({problems})", problems == []
+    )
+    check(
+        cid,
+        "the sweep exclusion names its proof",
+        "FTF-1804 F37 loopback_proof" in SWEEP_ALLOWED[(FRONT_RELAY, "_relay")],
+    )
+    faults = {
+        "target from a header": (FRONT_RELAY_TARGET, "(handler.headers.get('Host'), 80)"),
+        "target port from the request": (FRONT_RELAY_TARGET, "(ENGINE_HOST, int(path[1:]))"),
+        "non-loopback literal": ('ENGINE_HOST = "127.0.0.1"', 'ENGINE_HOST = "10.0.0.5"'),
+        "hostname literal": ('ENGINE_HOST = "127.0.0.1"', 'ENGINE_HOST = "localhost"'),
+        "guard dropped": (
+            "if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "if False:",
+        ),
+        "guard result ignored": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):\n"
+            '            return self.refuse(connection, 500, "engine_target_not_loopback")\n',
+            "        loopback_target(ENGINE_HOST, self._engine_port)\n",
+        ),
+        "port from a request header": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "        self._engine_port = int(handler.headers.get('X-Engine-Port', 0))\n"
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+        ),
+        "port through setattr": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "        setattr(self, '_engine_port', 1)\n"
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+        ),
+        "port through __dict__": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "        self.__dict__['_engine_port'] = 1\n"
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+        ),
+        "port through __dict__.update": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "        self.__dict__.update(_engine_port=1)\n"
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+        ),
+        "port as a property": (
+            "    def start(self) -> None:",
+            "    @property\n    def _engine_port(self) -> int:\n        return 1\n\n"
+            "    def start(self) -> None:",
+        ),
+        "port not from the parameter": (
+            "        self._engine_port = engine_port\n",
+            "        self._engine_port = limits.max_in_flight\n",
+        ),
+        "a second connect": (
+            "upstream = socket.create_connection(",
+            "socket.create_connection(('10.0.0.5', 80))\n"
+            "            upstream = socket.create_connection(",
+        ),
+    }
+    red = []
+    for name, (old, new) in faults.items():
+        if source.count(old) < 1:
+            red.append(f"{name}: anchor missing")
+            continue
+        red.append(name if _front_relay_problems(source.replace(old, new, 1)) else f"{name}: GREEN")
+    check(cid, f"every fault on the relay's target reddens the pin ({red})", red == list(faults))
 
 
 def test_sweep() -> None:
@@ -2206,6 +2391,7 @@ def main() -> int:
     test_boundary_deadline_edges()
     test_migrations_refused()
     test_sweep()
+    test_front_relay_pinned()
     if (
         os.environ.get("FTFH027P4CB_SUITE_FAULT") != "1"
         and not FAILURES

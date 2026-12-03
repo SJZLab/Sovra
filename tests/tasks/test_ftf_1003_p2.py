@@ -43,6 +43,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
 
+import ftf_1003_mutant_exit as mutant_exit  # noqa: E402
 import ftf_1003_serving_harness as harness  # noqa: E402
 import test_ftf_0705 as t5  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
@@ -86,11 +87,11 @@ CONFIG_SHA = "b" * 64
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
-        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+        if mutant_exit.mutant_run():
             # the mutation gate's marker (set only for a mutant run, never a baseline): the
-            # first failed check already kills the mutant, so stop here instead of timing out
-            print(f"FAIL [{CID}] {description}", flush=True)
-            sys.exit(1)
+            # first failed check already kills the mutant; stop here, ending every process this
+            # proof started so none keeps the gate's output pipe open
+            mutant_exit.end_mutant_run(f"FAIL [{CID}] {description}")
 
 
 def code_of(action: Callable[[], object]) -> str | None:
@@ -979,11 +980,12 @@ class Case:
         gate.version.weights_digest = fx.artifact.registry_weights_digest
         self.store = MemoryStore(factory)
         self.run_dir = Path(tempfile.mkdtemp(dir=fx.base))
-        self.port, self.health_port = free_port(), free_port()
+        self.port, self.health_port, self.engine_port = free_port(), free_port(), free_port()
         self.settings = vc.ServingSettings(
             bind_host="127.0.0.1",
             port=self.port,
             health_port=self.health_port,
+            engine_port=self.engine_port,
             api_key_secret_ref=p1.SECRET_REF,
             approved_roots=(fx.root,),
             run_dir=self.run_dir,
@@ -1104,6 +1106,10 @@ SERVING: dict[str, object] = {
     "served_model_name": "support-agent-v7",
     "max_model_len": 4096,
     "max_num_seqs": 16,
+    "max_num_queued_reqs": 64,
+    "max_request_bytes": 65536,
+    "max_output_tokens": 512,
+    "max_response_s": 120,
     "gpu_memory_utilization": 0.85,
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
@@ -2659,9 +2665,18 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
         return [pgid]
 
     case.provider.terminate_now = terminate  # type: ignore[method-assign]
+    # the kill-and-verify wait (10 s) passes on a virtual clock: each controller sleep advances
+    # it, so the group is still checked many times but the proof does not wait out real seconds
+    skew = [0.0]
+
+    def advance(seconds: float) -> None:
+        skew[0] += seconds
+
     with (
         mock.patch.object(vc, "process_start_time", unreadable),
         mock.patch.object(vc, "group_members", stuck),
+        mock.patch.object(case.controller, "_clock", lambda: time.monotonic() + skew[0]),
+        mock.patch.object(case.controller, "_sleep", advance),
     ):
         result = case.start(key="identity-unreadable-stuck")
     check(
@@ -2922,7 +2937,7 @@ def scripted_stop(
     calls: list[tuple[str, ...]] = []
     alive_it, clock_it = iter(alive), iter(clock)
     settings = vc.ServingSettings(
-        "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, stop_grace_s=grace
+        "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, stop_grace_s=grace
     )
     controller = vc.ServingController(
         organization_id=ORG,
@@ -2954,7 +2969,7 @@ def scripted_group_emptied(members: list[bool], clock: list[float]) -> tuple[boo
     calls: list[str] = []
     members_it, clock_it = iter(members), iter(clock)
     settings = vc.ServingSettings(
-        "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+        "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
     )
     controller = vc.ServingController(
         organization_id=ORG,
@@ -3007,7 +3022,7 @@ def edge_suite() -> None:
     idle = vc.ServingController(
         organization_id=ORG,
         settings=vc.ServingSettings(
-            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+            "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
         ),
         store=None,  # type: ignore[arg-type]
         secrets_source=Secret(),
@@ -3020,7 +3035,15 @@ def edge_suite() -> None:
     timed = vc.ServingController(
         organization_id=ORG,
         settings=vc.ServingSettings(
-            "127.0.0.1", 1, 2, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1, probe_interval_s=0.5
+            "127.0.0.1",
+            1,
+            2,
+            3,
+            p1.SECRET_REF,
+            (Path("/srv"),),
+            Path("/run"),
+            1,
+            probe_interval_s=0.5,
         ),
         store=None,  # type: ignore[arg-type]
         secrets_source=Secret(),
@@ -3336,6 +3359,7 @@ def settings_suite() -> None:
         "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
         "SOVRA_SERVING_PORT": "8100",
         "SOVRA_SERVING_HEALTH_PORT": "8101",
+        "SOVRA_SERVING_ENGINE_PORT": "8102",
         "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
         "SOVRA_SERVING_APPROVED_ROOTS": f"/srv/a{os.pathsep}/srv/b",
         "SOVRA_SERVING_RUN_DIR": "/run/x",
@@ -3349,6 +3373,7 @@ def settings_suite() -> None:
             "127.0.0.1",
             8100,
             8101,
+            8102,
             p1.SECRET_REF,
             (Path("/srv/a"), Path("/srv/b")),
             Path("/run/x"),
@@ -3360,12 +3385,26 @@ def settings_suite() -> None:
     )
     declared = got.declaration()
     check(
-        "declaration",
+        "declaration: the engine is declared on loopback and the engine port only",
         declared
         == sc.ServingDeclaration(
-            "127.0.0.1", (8100,), p1.SECRET_REF, (Path("/srv/a"), Path("/srv/b"))
-        ),
+            "127.0.0.1", (8102,), p1.SECRET_REF, (Path("/srv/a"), Path("/srv/b"))
+        )
+        and vc.ServingSettings.from_environment({**base, "SOVRA_SERVING_BIND_HOST": "10.0.0.5"})
+        .declaration()
+        .bind_host
+        == "127.0.0.1",
     )
+    for clash in (
+        {"SOVRA_SERVING_ENGINE_PORT": "8100"},
+        {"SOVRA_SERVING_ENGINE_PORT": "8101"},
+        {"SOVRA_SERVING_HEALTH_PORT": "8100"},
+    ):
+        try:
+            vc.ServingSettings.from_environment({**base, **clash})
+            check(f"settings: ports must differ {clash}", False)
+        except ValueError:
+            pass
     tuned = vc.ServingSettings.from_environment(
         {
             **base,
@@ -3400,7 +3439,7 @@ def settings_suite() -> None:
         except ValueError:
             pass
     check("v6 health server class", vc._V6Server.address_family == socket.AF_INET6)
-    for name in ("SOVRA_SERVING_PORT", "SOVRA_SERVING_HEALTH_PORT"):
+    for name in ("SOVRA_SERVING_PORT", "SOVRA_SERVING_HEALTH_PORT", "SOVRA_SERVING_ENGINE_PORT"):
         for value, ok in (
             ("0", False),
             ("65536", False),
@@ -3450,6 +3489,7 @@ def cli_suite() -> None:
                 "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
                 "SOVRA_SERVING_PORT": str(port),
                 "SOVRA_SERVING_HEALTH_PORT": str(health_port),
+                "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
                 "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
                 "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
                 "SOVRA_SERVING_RUN_DIR": str(run_dir),
@@ -3750,6 +3790,7 @@ def cli_store_unreachable() -> None:
             "SOVRA_DATABASE_URL": f"postgresql+psycopg://x:y@127.0.0.1:{closed}/z",
             "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
             "SOVRA_SERVING_PORT": str(free_port()),
+            "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
             "SOVRA_SERVING_HEALTH_PORT": str(free_port()),
             "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
             "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
