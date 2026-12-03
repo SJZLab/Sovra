@@ -82,6 +82,7 @@ import {
 import {
   Banner,
   Button,
+  Dialog,
   EmptyState,
   ErrorSummary,
   Field,
@@ -567,6 +568,7 @@ export function MandateEditorAndConflictResolutionUI({
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const discardCloseFocus = useRef<string | null>(null);
 
   useEffect(() => {
     identityRef.current = identity;
@@ -735,19 +737,25 @@ export function MandateEditorAndConflictResolutionUI({
     setNewActionReason("");
     setAddErrors([]);
     setSaveFailure(null);
+    // The trigger just disappeared; the Dialog hands focus to where the work is.
+    discardCloseFocus.current = `#mandate-${MANDATE_TEXT_FIELDS[0]}`;
     setDirty(false);
     setConfirmingDiscard(false);
-    // The trigger just disappeared; keep the keyboard user where the work is.
-    queueMicrotask(() => focusById(`mandate-${MANDATE_TEXT_FIELDS[0]}`));
   }
 
+  // FTF-04A22-F1: the discard confirm is the shared modal Dialog (focus trap, Escape, initial
+  // focus on Keep, rendered first). `discardCloseFocus` names where focus goes when it closes: the
+  // Discard trigger on Keep / Escape, the first field after discarding. A "#id" is an element id,
+  // anything else a data-testid.
   function closeDiscard() {
     setConfirmingDiscard(false);
-    queueMicrotask(() =>
-      rootRef.current
-        ?.querySelector<HTMLElement>('[data-testid="mandate-discard-button"]')
-        ?.focus(),
-    );
+  }
+  function discardCloseTarget(): HTMLElement | null {
+    const target = discardCloseFocus.current;
+    if (!target) return null;
+    return target.startsWith("#")
+      ? document.getElementById(target.slice(1))
+      : (rootRef.current?.querySelector<HTMLElement>(`[data-testid="${target}"]`) ?? null);
   }
 
   async function handleSave() {
@@ -1172,12 +1180,8 @@ export function MandateEditorAndConflictResolutionUI({
                   data-testid="mandate-discard-button"
                   disabled={busy}
                   onClick={() => {
+                    discardCloseFocus.current = "mandate-discard-button";
                     setConfirmingDiscard(true);
-                    queueMicrotask(() =>
-                      rootRef.current
-                        ?.querySelector<HTMLElement>('[data-testid="mandate-discard-keep"]')
-                        ?.focus(),
-                    );
                   }}
                 >
                   {t("discard")}
@@ -1185,32 +1189,30 @@ export function MandateEditorAndConflictResolutionUI({
               )}
             </div>
             {saving && <Pending label={t("saving")} locale={locale} />}
-            {dirty && confirmingDiscard && (
-              <div
-                role="alertdialog"
-                aria-label={t("discard")}
-                aria-describedby="mandate-discard-body"
-                data-testid="mandate-discard-confirm"
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") closeDiscard();
-                }}
-                style={{ display: "grid", gap: "var(--space-3)" }}
-              >
-                <p id="mandate-discard-body">{t("discardConfirm")}</p>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-3)" }}>
-                  <Button data-testid="mandate-discard-keep" onClick={closeDiscard}>
-                    {t("discardKeep")}
-                  </Button>
-                  <Button
-                    variant="danger"
-                    data-testid="mandate-discard-confirm-button"
-                    onClick={discardEdits}
-                  >
-                    {t("discard")}
-                  </Button>
-                </div>
+            <Dialog
+              open={dirty && confirmingDiscard}
+              onOpenChange={(open) => {
+                if (!open) closeDiscard();
+              }}
+              title={t("discard")}
+              description={<span id="mandate-discard-body">{t("discardConfirm")}</span>}
+              locale={locale}
+              data-testid="mandate-discard-confirm"
+              restoreFocusTo={discardCloseTarget}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-3)" }}>
+                <Button data-testid="mandate-discard-keep" onClick={closeDiscard}>
+                  {t("discardKeep")}
+                </Button>
+                <Button
+                  variant="danger"
+                  data-testid="mandate-discard-confirm-button"
+                  onClick={discardEdits}
+                >
+                  {t("discard")}
+                </Button>
               </div>
-            )}
+            </Dialog>
           </section>
         )}
       </div>
