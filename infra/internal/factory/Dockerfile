@@ -27,7 +27,11 @@ RUN --mount=type=secret,id=build_ca,required=false \
     if [ -s /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi \
     && uv sync --frozen --no-dev --all-packages --no-cache \
     && rm -f /usr/local/bin/uv /usr/local/bin/uvx
-# Unprivileged: no root, no writable image layer needed (state lives in Postgres and object storage).
+# The training worker's scratch directory (SOVRA_TRAINING_WORK_DIR in compose), owned by the worker
+# user so a job can stage files there; nothing else in the image is writable (FTF-R008-P1-F1, A7).
+RUN mkdir -p /var/lib/sovra/training-work && chown 10001:10001 /var/lib/sovra/training-work \
+    && chmod 0700 /var/lib/sovra/training-work
+# Unprivileged: no root; state lives in Postgres and object storage.
 USER 10001:10001
 ENV HOME=/tmp PATH=/opt/venv/bin:$PATH PYTHONPATH=/srv/sovra:/srv/sovra/apps/api
 # One entry point; the deployment picks the process with SOVRA_FACTORY_ROLE (run.sh).

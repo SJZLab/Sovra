@@ -301,7 +301,7 @@ def validate_github_repository_access(
     Raises one of this module's own error classes for every
     negative_acceptance case; never returns a partial or fabricated
     result."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     identity = _validate_repository_identity(repository_identity)
     _validate_access_mode(access_mode)
     credential = _validate_token(token)

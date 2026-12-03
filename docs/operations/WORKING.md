@@ -53,7 +53,10 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    (scripts/mutation_gate.py): import the module you prove by name in its task test. CI runs the
    task tests the PR changes (`--test`), then every unchanged tests/tasks and tests/reference
    file that references a changed module (`--also-test`). Run it locally with the same two
-   lists; a mutant only an integration suite kills needs a task test.
+   lists; a mutant only an integration suite kills needs a task test. An `--also-test` that
+   is red before any mutation fails the gate: your change broke a proof you did not edit, so
+   fix it. `--drop-red-also-tests` is only for a machine that cannot run that proof; say so
+   in the PR (2026-12-02: a dropped red proof reached CI as a red gate).
    **A relay PR does not edit docs/certifications/gpu-owed.md, QUEUE.md or PROGRESS.md.** The
    owed-evidence row goes in the PR description; the Control plane writes it at certification
    (2026-12-02: two record PRs conflicted with open slices on those files).

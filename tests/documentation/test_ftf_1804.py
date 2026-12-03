@@ -1509,7 +1509,7 @@ FAULTS: list[Fault] = [
             "apps/api/app/target_connectors/github_branch_ref_resolver.py",
             lambda s: _mutate(
                 s,
-                "fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)",
+                "fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)",
                 "pass",
             ),
         ),

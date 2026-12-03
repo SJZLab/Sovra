@@ -640,14 +640,46 @@ def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) ->
             and "DROPPED (references no mutated module)" in out
             and all(m.get("killed_by") != INDIRECT_STRONG for m in data.get("mutants", [])),
         )
-        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING)
+        # A referencing proof that is red before any mutation is an existing proof this change
+        # broke: the gate fails and runs no mutant, also when the change's own test is strong.
+        for own in (WEAK, STRONG):
+            code, out, data = run_gate(repo, *FILES, "--test", own, "--also-test", RED_REFERENCING)
+            check(
+                CID,
+                f"also-test: a referencing proof red on the unmutated tree fails the gate and no "
+                f"mutant is judged (got {code})",
+                code == 1
+                and "1 ALSO-TEST(S) RED ON THE UNMUTATED TREE" in out
+                and RED_REFERENCING in out
+                and "BASELINE RED" not in out
+                and not [
+                    m for m in data.get("mutants", []) if m["status"] in ("KILLED", "SURVIVED")
+                ]
+                and guard_bytes(repo) == GUARD.encode(),
+            )
+        # With the explicit opt-out it is dropped and listed, and it kills nothing.
+        code, out, data = run_gate(
+            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, "--drop-red-also-tests"
+        )
         check(
             CID,
-            f"also-test: a proof red on the unmutated tree is dropped and kills nothing (got "
-            f"{code})",
+            f"also-test: with --drop-red-also-tests a red proof is dropped, listed, and kills "
+            f"nothing (got {code})",
             weak_scenario_ok(repo, code, out, data)
             and "DROPPED (baseline FAIL)" in out
+            and "1 ALSO-TEST(S) RED ON THE UNMUTATED TREE" in out
+            and "--drop-red-also-tests given" in out
             and "BASELINE RED" not in out
+            and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", STRONG, "--also-test", RED_REFERENCING, "--drop-red-also-tests"
+        )
+        check(
+            CID,
+            f"also-test: the opt-out with a strong own test passes on that test alone (got {code})",
+            code == 0
+            and {m["status"] for m in data.get("mutants", [])} == {"KILLED"}
             and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
         )
         code, out, data = run_gate(repo, *FILES, "--test", RED_REFERENCING, "--also-test", STRONG)
@@ -733,12 +765,33 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
             "if False:\n                # Not this change",
         )
         code, out, data = run_gate(
-            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, gate=keeps_red
+            repo,
+            *FILES,
+            "--test",
+            WEAK,
+            "--also-test",
+            RED_REFERENCING,
+            "--drop-red-also-tests",
+            gate=keeps_red,
         )
         check(
             CID,
             "fault injection: a gate that keeps a red also-test is rejected by the predicate",
             not weak_scenario_ok(repo, code, out, data),
+        )
+        # A gate that does not fail on a red referencing also-test (the silent drop).
+        silent = _broken_gate(
+            base / "fi5",
+            "            if not args.drop_red_also_tests:\n",
+            "            if False:\n",
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", STRONG, "--also-test", RED_REFERENCING, gate=silent
+        )
+        check(
+            CID,
+            "fault injection: a gate that silently drops a red also-test is caught (it exits 0)",
+            code == 0,
         )
     finally:
         red.unlink()

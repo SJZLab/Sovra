@@ -71,9 +71,11 @@ services:
       seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: &seaweedfs-health
-      # Ready once the master answers and the S3 gateway refuses an unsigned request (403); both
-      # probes run inside the container (the master listens on its loopback only).
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/1.1 403'"]
+      # Ready once the master and the filer answer (bucket creation goes through the filer) and the
+      # S3 gateway refuses an unsigned request (403); all probes run inside the container, on its
+      # loopback. A signed probe is not possible here without a credential on a command line or a
+      # new tool in the image, so the bucket one-shots wait, bounded, for a signed answer instead.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -O /dev/null http://127.0.0.1:8888/ && wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/1.1 403'"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -339,7 +341,7 @@ services:
       SOVRA_FACTORY_ROLE: training
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
       SOVRA_TRAINING_WORKER_ID: ${SOVRA_TRAINING_WORKER_ID:-training-worker}
-      SOVRA_TRAINING_WORK_DIR: /tmp/work
+      SOVRA_TRAINING_WORK_DIR: /var/lib/sovra/training-work
       SOVRA_TRAINING_OBJECT_STORE_BUCKET: sovra-training
       SOVRA_STORAGE_S3_SCHEME: http
       SOVRA_STORAGE_S3_HOST: seaweedfs-factory
@@ -394,11 +396,15 @@ services:
 networks:
   # Every network is internal: no route off the host. Only `edge`, which only the front door
   # joins, is not (its egress to the organization's IdP and LiteLLM is restricted in P2).
+  # FTF-R008-P1-F1: `internal` alone still gives the host an address on each bridge, so a process
+  # on the host reaches every store directly. Gateway mode `isolated` (Docker Engine 28.0 or
+  # later; an older engine refuses the option) gives the bridge no host address. IPv6 is not
+  # enabled on any of them, so there is no IPv6 gateway to isolate.
   edge: {}
-  data: {internal: true}
-  control: {internal: true}
-  review: {internal: true}
-  secrets: {internal: true}
+  data: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  control: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  secrets: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
 
 volumes:
   postgres_data:
