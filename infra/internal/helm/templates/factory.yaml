@@ -132,6 +132,7 @@ spec:
         {{- include "sovra.labels" (dict "root" . "name" "factory-api") | nindent 8 }}
       annotations:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "factory-api") }}
+        sovra.dev/temporal-tls-checksum: {{ include "sovra.temporalTls.checksum" (dict "root" . "part" "client") }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -222,10 +223,14 @@ spec:
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
             - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
             - {name: trust, mountPath: /etc/sovra/trust, readOnly: true}
+            # FTF-R008-P2a2b: the API's client certificate for Temporal's frontend, issued by
+            # Temporal's own CA (with that CA, to verify the server); no other workload has one.
+            - {name: temporal-tls, mountPath: /etc/sovra/temporal-client, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
         - {name: tmp, emptyDir: {}}
         - {name: trust, emptyDir: {}}
+        {{- include "sovra.temporalTls.volume" (dict "root" . "part" "client") | nindent 8 }}
         {{- include "sovra.caVolume" . | nindent 8 }}
         {{- include "sovra.tlsVolume" (dict "root" . "service" "factory-api") | nindent 8 }}
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
