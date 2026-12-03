@@ -110,7 +110,9 @@ import dataclasses
 import json
 import os
 import re
+import signal
 import sys
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -155,6 +157,7 @@ from workers.training.local_nvidia_provider import (
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
     HostAccess,
+    RealHostAccess,
     SupportedNvidiaProfile,
     validate_nvidia_environment,
 )
@@ -1469,6 +1472,38 @@ def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -
     return tuple(given)
 
 
+# FTF-0809-P3: the deployed sweeper's liveness file (time and status of the last pass, written
+# atomically after each pass). When it is set, a pass that runs longer than PASS_DEADLINE_FACTOR
+# times --every ends the process (SIGALRM), so the container's restart policy applies.
+SWEEP_LIVENESS_FILE_ENV = "SOVRA_SWEEP_LIVENESS_FILE"
+PASS_DEADLINE_FACTOR = 5
+GPU_PROCESS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
+
+
+def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
+    """FTF-0809-P3: the devices this host's GPU compute processes run on (their UUIDs only; no
+    pid or command line is read). No `nvidia-smi` on the host is `GpuProcessesAbsent`; any other
+    failure or an unexpected line is an unreadable inventory (raised)."""
+    done = host.run(GPU_PROCESS_QUERY, timeout=30)
+    if done.returncode is None and not done.timed_out:
+        raise sweeper.GpuProcessesAbsent()
+    if done.timed_out or done.returncode != 0:
+        raise RuntimeError("the GPU process list could not be read")
+    stripped = [line.strip() for line in done.stdout.splitlines()]
+    devices = {line for line in stripped if line}
+    if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
+        raise RuntimeError("the GPU process list is malformed")
+    return frozenset(devices)
+
+
+def _write_liveness(path: str, status: str, at: float) -> None:
+    """Time and status only (no organization, lease or device), replaced atomically."""
+    target = Path(path)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"at": round(at, 3), "status": status}) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def _device_lease_sweep(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
@@ -1503,11 +1538,22 @@ def _device_lease_sweep(
     def store_for(org: str) -> vt.ReconciliationStore | None:
         return RECONCILIATION_STORE(environ, _canonical_uuid(org), sweeper.LOCAL_SCOPE)
 
-    async def run() -> list[sweeper.LocalSweepResult]:
-        done: list[sweeper.LocalSweepResult] = []
+    def active_devices_for(org: str) -> frozenset[str]:
+        store = LEASE_STORE(environ, _canonical_uuid(org))
+        return cast(Any, store).active_device_uuids()
+
+    probe_host: HostAccess = host if host is not None else RealHostAccess()
+    liveness = environ.get(SWEEP_LIVENESS_FILE_ENV, "")
+    passes_run = attention = 0
+    last: sweeper.LocalSweepResult | None = None
+
+    async def run() -> None:
+        nonlocal passes_run, attention, last
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
+            if liveness:
+                signal.alarm(int(every * PASS_DEADLINE_FACTOR))
             result = await sweeper.sweep_local(
                 organizations,
                 request_id=f"sweep-{uuid.uuid4()}",
@@ -1519,19 +1565,32 @@ def _device_lease_sweep(
                 sleep=VERIFIED_SLEEP,
                 on_event=_sweep_events(_event_to_stderr),
                 max_attempts=attempts,
+                gpu_devices=lambda: _gpu_compute_devices(probe_host),
+                active_devices_for=active_devices_for,
             )
-            print(json.dumps(result.to_dict(), sort_keys=True))
-            done.append(result)
-        return done
+            if liveness:
+                signal.alarm(0)
+            line = result.to_dict()
+            print(json.dumps(line, sort_keys=True), flush=True)
+            passes_run += 1
+            attention += result.needs_attention
+            last = result
+            if liveness:
+                _write_liveness(liveness, str(line["status"]), time.time())
 
-    passes_done = asyncio.run(run())
-    attention = sum(p.needs_attention for p in passes_done)
+    try:
+        asyncio.run(run())
+    except OSError:
+        # The liveness file cannot be written: never run on unseen; the restart policy applies.
+        print(json.dumps({"status": "BLOCKED", "detail": "liveness_unwritable"}), file=sys.stderr)
+        return EXIT_BLOCKED
+    assert last is not None
     text = json.dumps(
         {
             "status": "SWEEP_RUN",
-            "passes": len(passes_done),
+            "passes": passes_run,
             "passes_needing_attention": attention,
-            "last": passes_done[-1].to_dict(),
+            "last": last.to_dict(),
         },
         sort_keys=True,
     )
