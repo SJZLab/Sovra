@@ -6169,6 +6169,8 @@ jobs:
         run: uv run python3 tests/integration/test_internal_placement.py
       - name: FTF-0809-P3 -- the deployed orphan sweeper with nobody invoking a CLI (compose; reuses the Factory image built above)
         run: uv run python3 tests/integration/test_ftf_0809_p3_sweeper_service.py
+      - name: FTF-0809-P3-F1 -- the deployed sweeper on a SIMULATED GPU (test-only compose override puts a scripted nvidia-smi on its PATH, owner rule 2026-12-02); a free device's never-beaten lease released and CLEARED, a busy one held RECONCILIATION_REQUIRED, both kill points re-driven, no pid in any log (reuses the Factory image built above)
+        run: uv run python3 tests/integration/test_ftf_0809_p3_f1_sweeper_service.py
 
   ci-verdict:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
