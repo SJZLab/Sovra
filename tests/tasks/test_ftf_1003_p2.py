@@ -43,6 +43,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
 
+import ftf_1003_serving_harness as harness  # noqa: E402
 import test_ftf_0705 as t5  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError, IntegrityError  # noqa: E402
@@ -771,6 +772,127 @@ def free_port() -> int:
             return port
 
 
+def recorded_engines(run_dir: Path) -> set[tuple[int, int]]:
+    """(engine pid, engine start time) of every run file in the run directory."""
+    found: set[tuple[int, int]] = set()
+    for path in run_dir.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError):
+            doc = json.loads(path.read_text())
+            if isinstance(doc.get("engine_pid"), int) and isinstance(
+                doc.get("engine_start_time"), int
+            ):
+                found.add((doc["engine_pid"], doc["engine_start_time"]))
+    return found
+
+
+def compute_lease(**kw: Any) -> lp.ComputeLease:
+    """The ComputeLease the provider grants for `t803.lease_row()` (holder job-1, epoch 7)."""
+    row = t803.lease_row(**kw)
+    return lp.ComputeLease(
+        provider="local_nvidia",
+        status="LEASED",
+        lease_id=row.lease_id,
+        holder_ref=row.holder_ref,
+        state="active",
+        device_index=row.device_index,
+        device_uuid=row.device_uuid,
+        device_name=row.device_name,
+        device_memory_total_bytes=row.device_memory_total_bytes,
+        min_vram_bytes=row.min_vram_bytes,
+        fencing_epoch=row.fencing_epoch,
+        acquired_at=row.acquired_at,
+        replayed=False,
+    )
+
+
+HOLDER = t803.lease_row().holder_ref
+EPOCH = t803.lease_row().fencing_epoch
+
+
+def check_bound_release(
+    label: str, case: Any, *, engine: bool, prefix: tuple[str, ...] = ("acquire",)
+) -> None:
+    """FTF-0802-F1: the lease was released through ONE kill-and-verify terminate bound to the
+    lease's holder and fencing epoch: started=() when no engine ran, started=(the engine's group
+    identity,) once it was stopped (never still alive), after nvidia-smi listed the device on this
+    host and no compute app on it; the store release carries the same holder and epoch."""
+    calls = [c[0] for c in case.leases.calls]
+    check(
+        f"{label}: lease read back, then released ({calls})",
+        calls == [*prefix, "get", "release"],
+    )
+    release = case.leases.calls[-1][1] if case.leases.calls else ()
+    check(
+        f"{label}: the store release is bound to holder and epoch ({release})",
+        len(release) == 3
+        and str(release[0]) == t803.LEASE_A
+        and release[1] == HOLDER
+        and release[2] == EPOCH,
+    )
+    check(
+        f"{label}: exactly one terminate_now ({len(case.terminations)})",
+        len(case.terminations) == 1,
+    )
+    if len(case.terminations) != 1:
+        return
+    done = case.terminations[0]
+    check(
+        f"{label}: terminate_now bound to the lease's holder and epoch ({done['holder_ref']} {done['fencing_epoch']})",
+        done["lease_id"] == t803.LEASE_A
+        and done["holder_ref"] == HOLDER
+        and done["fencing_epoch"] == EPOCH,
+    )
+    check(
+        f"{label}: TERMINATED released ({done['result']})",
+        isinstance(done["result"], lp.TerminationResult)
+        and done["result"].status == "TERMINATED"
+        and done["result"].state == "released",
+    )
+    started = done["started"]
+    if not engine:
+        check(f"{label}: started=() (no engine ran) ({started})", started == ())
+    else:
+        from workers.training import process_identity as pi
+
+        ident = started[0] if started else None
+        check(
+            f"{label}: started=(the engine group it stopped,) ({started})",
+            ident is not None
+            and len(started) == 1
+            and ident.pgid == ident.leader_pid
+            and (ident.leader_pid, ident.leader_start_ticks) in done["recorded_engines"]
+            and ident.host_id == pi.current_host_id()
+            and ident.boot_id == pi.current_boot_id(),
+        )
+        check(
+            f"{label}: the engine was gone before the release ({done['alive_at_call']})",
+            done["alive_at_call"] == [False],
+        )
+    check(
+        f"{label}: nvidia-smi device list then compute apps ({case.host.termination_calls})",
+        case.host.termination_calls == [harness.GPU_QUERY, harness.APPS_QUERY],
+    )
+    check(
+        f"{label}: no recorded trainer read, the expiry rule waived by `started`",
+        [c[0] for c in case.facts.calls] == ["trainers"],
+    )
+
+
+def check_lease_held(
+    label: str, case: Any, code: str, prefix: tuple[str, ...] = ("acquire",)
+) -> None:
+    """The provider refused to release: TerminationBlocked `code`, no store release call."""
+    calls = [c[0] for c in case.leases.calls]
+    check(f"{label}: the lease stays held ({calls})", calls == [*prefix, "get"])
+    results = [t["result"] for t in case.terminations]
+    check(
+        f"{label}: the provider answered BLOCKED {code} ({results})",
+        len(results) == 1
+        and isinstance(results[0], lp.TerminationBlocked)
+        and results[0].code == code,
+    )
+
+
 class MemoryStore:
     """The `ServingStore` port over the REAL store module on SQLite (via the real binding)."""
 
@@ -870,10 +992,19 @@ class Case:
             probe_interval_s=0.05,
             stop_grace_s=grace,
         )
-        self.host = host or t5.Host()
-        self.host.work_dirs.add(os.path.realpath(self.run_dir))
-        self.host.existing.add(os.path.realpath(self.run_dir))
+        base_host = host or t5.Host()
+        base_host.work_dirs.add(os.path.realpath(self.run_dir))
+        base_host.existing.add(os.path.realpath(self.run_dir))
+        # FTF-0802-F1: the release is a kill-and-verify terminate; nvidia-smi's two termination
+        # queries are simulated (CLAUDE.md "GPU evidence until release"): the device list is the
+        # recorded host's, the compute apps are the engines in this run directory still alive.
+        self.host = harness.ServingHost(base_host, self.run_dir)
         self.leases = lease_store or t803.FakeLeaseStore()
+        # no recorded trainer and NOT reap-due: a release is only possible through what the
+        # controller itself started (`started`), never through the expiry rule
+        self.facts = t803.FakeFacts()
+        self.facts.trainer_list = []
+        self.facts.due = False
         self.provider = lp.LocalNvidiaProvider(
             approved_paths=lp.ApprovedLocalPaths((str(fx.base),)),
             work_dir=str(self.run_dir),
@@ -881,7 +1012,30 @@ class Case:
             object_store=t5.Store(),
             host=self.host,
             lease_store=self.leases,
+            termination_facts=self.facts,
         )
+        # every terminate_now the controller makes: its arguments, the engines recorded in the
+        # run directory at that moment, whether any started group was still alive, the answer
+        self.terminations: list[dict[str, Any]] = []
+        real_terminate = self.provider.terminate_now
+
+        def recording_terminate(lease_id: str, **kw: Any) -> Any:
+            started = kw.get("started")
+            entry: dict[str, Any] = {
+                "lease_id": lease_id,
+                "holder_ref": kw.get("holder_ref"),
+                "fencing_epoch": kw.get("fencing_epoch"),
+                "started": None if started is None else tuple(started),
+                "recorded_engines": recorded_engines(self.run_dir),
+                "alive_at_call": [
+                    vc._alive(i.leader_pid, i.leader_start_ticks) for i in (started or ())
+                ],
+            }
+            entry["result"] = real_terminate(lease_id, **kw)
+            self.terminations.append(entry)
+            return entry["result"]
+
+        self.provider.terminate_now = recording_terminate
         self.secret = secret or Secret()
         self.events: list[dict[str, object]] = []
         self.validated: list[Any] = []
@@ -1163,6 +1317,13 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         },
     )
     engine_pid = doc["engine_pid"]
+    # the simulated compute-apps answer is live: the running engine is listed on its device
+    apps = case.host.run(harness.APPS_QUERY, 5.0)
+    check(
+        f"happy: while serving, nvidia-smi lists the engine on the leased device ({apps.stdout!r})",
+        apps.returncode == 0 and apps.stdout == f"{t803.REAL_UUID}, {engine_pid}\n",
+    )
+    case.host.termination_calls.clear()
     case.controller.request_stop()
     thread.join(20)
     result = case.result
@@ -1176,10 +1337,13 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and result.deployment.state == "terminated",
     )
     check("happy: engine is gone", vc.process_start_time(engine_pid) is None)
+    check_bound_release("happy", case, engine=True)
     check(
-        "happy: lease released",
-        [c[0] for c in case.leases.calls] == ["acquire", "release"]
-        and str(case.leases.calls[1][1][0]) == t803.LEASE_A,
+        "happy: the released engine group is the recorded engine",
+        bool(case.terminations)
+        and bool(case.terminations[0]["started"])
+        and case.terminations[0]["started"][0].leader_pid == engine_pid
+        and case.terminations[0]["started"][0].leader_start_ticks == doc["engine_start_time"],
     )
     check("happy: run file removed", not run_file.exists())
     check("happy: health endpoint closed", get_status(f"{base_url}/health/live") == 0)
@@ -1192,8 +1356,17 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
         and final.observation == "recorded",
     )
     check("happy: health after stop", case.controller.health() == (False, False))
-    replay = case.controller.stop(PROJECT, uuid.UUID(deployment_id))
-    check("happy: stop replay", replay.status == "TERMINATED" and replay.deployment is not None)
+    # (only once the record is closed: a stop of a still-open record would signal the recorded
+    # controller, which is this very test process)
+    replay = (
+        case.controller.stop(PROJECT, uuid.UUID(deployment_id))
+        if case.store.get(PROJECT, uuid.UUID(deployment_id)).state == "terminated"
+        else None
+    )
+    check(
+        "happy: stop replay",
+        replay is not None and replay.status == "TERMINATED" and replay.deployment is not None,
+    )
     check(
         "happy: outcome dict",
         result.to_dict()["status"] == "TERMINATED"
@@ -1232,9 +1405,7 @@ def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
             and result.deployment.failure_code == code,
         )
         check(f"{mode}: events {events}", [e["event"] for e in case.events] == events)
-        check(
-            f"{mode}: lease released", [c[0] for c in case.leases.calls] == ["acquire", "release"]
-        )
+        check_bound_release(mode, case, engine=True)
         check(f"{mode}: never reported ready", not any(e["event"] == "ready" for e in case.events))
         check(f"{mode}: outcome dict", result.to_dict()["code"] == code)
     # flap: ready, then the engine stops answering -> unknown, never failed while it runs
@@ -1258,6 +1429,7 @@ def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
     case.controller.request_stop()
     thread.join(20)
     check("ignore_term: killed after the grace -> TERMINATED", case.result.status == "TERMINATED")
+    check_bound_release("ignore_term", case, engine=True)
     # launch failure: no process at all
     case, result = run_mode(fx, gate, factory, "serve", command=[str(fx.base / "no-such-engine")])
     check(
@@ -1266,10 +1438,7 @@ def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
         and result.code == "engine_launch_failed"
         and result.deployment.state == "terminated",
     )
-    check(
-        "launch failure: lease released",
-        [c[0] for c in case.leases.calls] == ["acquire", "release"],
-    )
+    check_bound_release("launch failure", case, engine=False)
     check(
         "launch failure: no starting event",
         [e["event"] for e in case.events] == ["failed", "terminated"],
@@ -1285,6 +1454,46 @@ def failure_modes(fx: Any, gate: Gate, factory: Any) -> None:
         and case.result.code == "lease_release_failed"
         and case.result.deployment.state == "failed",
     )
+    # FTF-0802-F1: the device still busy on this host, or a device this host does not list, or an
+    # unreadable probe: the provider refuses to release, the lease stays held and the outcome is
+    # FAILED lease_release_failed (the record keeps the first failure)
+    for label, field, answer, code in (
+        (
+            "device still busy",
+            "apps",
+            t5.nv.CommandResult(0, f"{t803.REAL_UUID}, 4242\n", ""),
+            "device_still_in_use",
+        ),
+        (
+            "device not on this host",
+            "gpus",
+            t5.nv.CommandResult(0, f"{t803.OTHER_UUID}\n", ""),
+            "lease_on_another_host",
+        ),
+        (
+            "device list unreadable",
+            "gpus",
+            t5.nv.CommandResult(9, "", "nvidia-smi failed"),
+            "gpu_probe_unreadable",
+        ),
+    ):
+        case = Case(fx, gate, factory, mode="exit")
+        setattr(case.host, field, answer)
+        thread = case.start_async(f"exit-held-{field}-{code.replace('_', '-')}")
+        thread.join(30)
+        check(
+            f"{label}: FAILED lease_release_failed, record failed engine_exited ({case.result})",
+            case.result is not None
+            and case.result.status == "FAILED"
+            and case.result.code == "lease_release_failed"
+            and case.result.deployment.state == "failed"
+            and case.result.deployment.failure_code == "engine_exited",
+        )
+        check_lease_held(label, case, code)
+        check(
+            f"{label}: the run file stays (the deployment is not closed)",
+            any(case.run_dir.glob("*.json")),
+        )
 
 
 def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
@@ -1314,7 +1523,7 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
         expected = (
             calls_expected
             if calls_expected is not None
-            else (["acquire", "release"] if leased else [])
+            else (["acquire", "get", "release"] if leased else [])
         )
         check(f"{label}: lease calls {calls}", calls == expected)
 
@@ -1486,6 +1695,16 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
         "deployment_key_in_use",
         leased=True,
     )
+    check_bound_release("live key in use", case, engine=False)
+    case = Case(fx, gate, factory)
+    case.store.create_error = "deployment_key_in_use"
+    case.host.apps = t5.nv.CommandResult(0, f"{t803.REAL_UUID}, 4242\n", "")
+    result = case.start()
+    check(
+        f"live key in use, device busy: still REFUSED deployment_key_in_use ({result.status} {result.code})",
+        result.status == "REFUSED" and result.code == "deployment_key_in_use",
+    )
+    check_lease_held("live key in use, device busy", case, "device_still_in_use")
     # a launched engine whose identity cannot be read is ended, never supervised blind
     from unittest import mock
 
@@ -1503,10 +1722,7 @@ def refusals_before_launch(fx: Any, gate: Gate, factory: Any) -> None:
         and time.monotonic() - began < 10,
     )
     del record
-    check(
-        f"no start time: the lease is released ({case.leases.calls})",
-        [c[0] for c in case.leases.calls] == ["acquire", "release"],
-    )
+    check_bound_release("no start time", case, engine=False)
 
 
 def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
@@ -1653,6 +1869,47 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
             }
         )
     )
+    # FTF-0802-F1: the lease's holder and epoch are read back (get_status_now) before the
+    # release; an unreadable status leaves the lease held and the record open, even though the
+    # engine itself was stopped
+    case.leases.get_result = lp.LeaseStoreRefused("lease_not_found")
+    result = case.controller.stop(PROJECT, deployment_id)
+    orphan.wait(10)
+    check(
+        f"orphan stop, lease status unreadable: BLOCKED engine_state_unknown ({result.status} {result.code})",
+        result.status == "BLOCKED"
+        and result.code == "engine_state_unknown"
+        and result.deployment.state == "starting",
+    )
+    check(
+        f"orphan stop, lease status unreadable: the lease stays held, nothing terminated ({case.leases.calls})",
+        [c[0] for c in case.leases.calls] == ["get"]
+        and case.terminations == []
+        and run_file.exists()
+        and case.store.get(PROJECT, deployment_id).state == "starting",
+    )
+    check(
+        "orphan stop, lease status unreadable: the engine was stopped",
+        orphan.returncode is not None,
+    )
+    case.leases.get_result = t803.lease_row()
+    case.leases.calls.clear()
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    start_time = vc.process_start_time(orphan.pid)
+    run_file.write_text(
+        json.dumps(
+            {
+                "deployment_id": row.id,
+                "lease_id": t803.LEASE_A,
+                "controller_pid": 1,
+                "controller_start_time": -1,
+                "engine_pid": orphan.pid,
+                "engine_start_time": start_time,
+            }
+        )
+    )
     result = case.controller.stop(PROJECT, deployment_id)
     orphan.wait(10)
     check(
@@ -1662,10 +1919,17 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
         and result.deployment.state == "terminated",
     )
     check(
-        "orphan stop: process gone, lease released, run file removed",
-        orphan.returncode is not None
-        and [c[0] for c in case.leases.calls] == ["release"]
-        and not run_file.exists(),
+        "orphan stop: process gone, run file removed",
+        orphan.returncode is not None and not run_file.exists(),
+    )
+    # the lease read back by get_status_now, then the terminate's own read, then the bound release
+    check_bound_release("orphan stop", case, engine=True, prefix=("get",))
+    check(
+        "orphan stop: the released group is the recorded orphan",
+        bool(case.terminations)
+        and bool(case.terminations[0]["started"])
+        and case.terminations[0]["started"][0].leader_pid == orphan.pid
+        and case.terminations[0]["started"][0].leader_start_ticks == start_time,
     )
     # a reused pid (start time differs) is never signalled
     row2 = case.store.create(
@@ -1932,10 +2196,10 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
         result.status == "TERMINATED"
         and result.deployment.state == "terminated"
         and result.deployment.failure_code is None
-        and [c[0] for c in case.leases.calls] == ["acquire", "release"]
         and [e["event"] for e in case.events] == ["terminated"]
         and not (case.run_dir / result.deployment.id / "stand-in-record.json").exists(),
     )
+    check_bound_release("stop before the launch", case, engine=False)
     # (4) a failed lease release after a clean stop is recorded as failed, never left ready
     case = Case(fx, gate, factory)
     case.leases.release_result = lp.LeaseStoreRefused("lease_not_found")
@@ -1953,6 +2217,47 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
         and case.result.deployment.state == "failed"
         and case.result.deployment.failure_code == "lease_release_failed",
     )
+    # (4b) FTF-0802-F1: after a clean stop, a device still busy (another compute process) or a
+    # device this host does not list keeps the lease held: FAILED lease_release_failed
+    for label, field, answer, code in (
+        (
+            "busy device after stop",
+            "apps",
+            t5.nv.CommandResult(0, f"{t803.OTHER_UUID}, 1\n{t803.REAL_UUID}, 4242\n", ""),
+            "device_still_in_use",
+        ),
+        (
+            "foreign device after stop",
+            "gpus",
+            t5.nv.CommandResult(0, f"{t803.OTHER_UUID}\n", ""),
+            "lease_on_another_host",
+        ),
+        (
+            "malformed compute apps after stop",
+            "apps",
+            t5.nv.CommandResult(0, "garbage\n", ""),
+            "gpu_probe_unreadable",
+        ),
+    ):
+        case = Case(fx, gate, factory)
+        thread = case.start_async(f"held-{field}-{code.replace('_', '-')}")
+        check(f"{label}: ready first", case.wait_event("ready"))
+        setattr(case.host, field, answer)
+        case.controller.request_stop()
+        thread.join(20)
+        check(
+            f"{label}: FAILED lease_release_failed, record failed ({case.result})",
+            case.result is not None
+            and case.result.status == "FAILED"
+            and case.result.code == "lease_release_failed"
+            and case.result.deployment.state == "failed"
+            and case.result.deployment.failure_code == "lease_release_failed",
+        )
+        check_lease_held(label, case, code)
+        check(
+            f"{label}: the engine itself was stopped and verified gone",
+            len(case.terminations) == 1 and case.terminations[0]["alive_at_call"] == [False],
+        )
     # (5) readiness is fresh only within one probe round of the last full probe
     #     (readiness_window_s: 0.05 + 50 = 50.05 s here)
     case = Case(fx, gate, factory)
@@ -1961,7 +2266,7 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
     alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         case.controller._supervision = vc._Supervision(
-            row, alive, 0, t803.LEASE_A, last_ready_at=50.0, ready=True, ever_ready=True
+            row, alive, 0, compute_lease(), last_ready_at=50.0, ready=True, ever_ready=True
         )
         check("fresh within one probe round", case.controller.health() == (True, True))
         case.controller._supervision.last_ready_at = 49.9
@@ -2013,8 +2318,9 @@ def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
         and not alive,
     )
     check(
-        "... and only then the lease is released",
-        [c[0] for c in case.leases.calls] == ["acquire", "release"],
+        f"... and only then the lease is released (FTF-0802-F1: read back, then the bound release; "
+        f"{[c[0] for c in case.leases.calls]})",
+        [c[0] for c in case.leases.calls] == ["acquire", "get", "release"],
     )
     reap(alive)
     # repro B: a clean stop; the leader exits on TERM, a same-group worker ignores it
@@ -2037,8 +2343,8 @@ def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
         case.result.status == "TERMINATED" and workers and not alive,
     )
     check(
-        "... and the lease released after it",
-        [c[0] for c in case.leases.calls] == ["acquire", "release"],
+        f"... and the lease released after it ({[c[0] for c in case.leases.calls]})",
+        [c[0] for c in case.leases.calls] == ["acquire", "get", "release"],
     )
     reap(alive)
     # the orphan path (`stop` with the controller gone): the leader already exited, its worker runs
@@ -2087,11 +2393,11 @@ def group_termination(fx: Any, gate: Gate, factory: Any) -> None:
     result = case.controller.stop(PROJECT, uuid.UUID(row.id))
     time.sleep(0.2)
     check(
-        f"orphan group: stop ends the worker, then FAILED controller_lost, lease released ({result.status} {result.code})",
+        f"orphan group: stop ends the worker, then FAILED controller_lost, lease released ({result.status} {result.code} {[c[0] for c in case.leases.calls]})",
         result.status == "FAILED"
         and result.code == "controller_lost"
         and not running(worker)
-        and [c[0] for c in case.leases.calls] == ["release"],
+        and [c[0] for c in case.leases.calls] == ["get", "get", "release"],
     )
     reap([worker])
     # a reused pid as it really happens: the recorded engine started BEFORE the process that now
@@ -2308,10 +2614,10 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
     except subprocess.TimeoutExpired:
         pass
     check(
-        f"threaded leader: stop KILLs it before releasing ({result.status} {result.code} rc={leader.returncode})",
+        f"threaded leader: stop KILLs it before releasing ({result.status} {result.code} rc={leader.returncode} {[c[0] for c in case.leases.calls]})",
         leader.returncode is not None
         and result.code == "controller_lost"
-        and [c[0] for c in case.leases.calls] == ["release"],
+        and [c[0] for c in case.leases.calls] == ["get", "get", "release"],
     )
     if leader.returncode is None:
         leader.kill()
@@ -2332,10 +2638,10 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
         result = case.start(key="identity-unreadable")
     left = vc.group_members(seen[0], None) if seen else [-1]
     check(
-        f"identity unreadable at launch: the whole group is gone before the lease is released ({result.status} {result.code} left={left})",
+        f"identity unreadable at launch: the whole group is gone before the lease is released ({result.status} {result.code} left={left} {[c[0] for c in case.leases.calls]})",
         (result.status, result.code) == ("FAILED", "engine_exited")
         and left == []
-        and [c[0] for c in case.leases.calls] == ["acquire", "release"],
+        and [c[0] for c in case.leases.calls] == ["acquire", "get", "release"],
     )
     # ... and a group that does not empty after the KILL keeps the lease: FAILED
     # termination_unverified, the record failed, nothing released
@@ -2344,9 +2650,9 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
     case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
     original_terminate = case.provider.terminate_now
 
-    def terminate(lease_id: str) -> Any:
+    def terminate(lease_id: str, **bound: Any) -> Any:
         calls.append("terminate")
-        return original_terminate(lease_id)
+        return original_terminate(lease_id, **bound)
 
     def stuck(pgid: int, start: int | None) -> list[int]:
         calls.append("members")
@@ -2427,7 +2733,8 @@ def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
             f"database unreachable {label}: BLOCKED store_unavailable, nothing launched, no lease left ({result.to_dict()} {released})",
             (result.status, result.code) == ("BLOCKED", "store_unavailable")
             and result.blocked_external
-            and released in ([], ["acquire", "release"])
+            # FTF-0802-F1: the bound release reads the lease back first
+            and released in ([], ["acquire", "get", "release"])
             and (released == []) == (kind == "approve"),
         )
     # lost while supervising: the next write (ready -> unknown) fails
@@ -2450,7 +2757,7 @@ def store_loss_and_run_file(fx: Any, gate: Gate, factory: Any) -> None:
     check(
         f"... the engine group is gone, the lease released, the health endpoint closed ({health})",
         not running(engine_pid)
-        and [c[0] for c in case.leases.calls] == ["acquire", "release"]
+        and [c[0] for c in case.leases.calls] == ["acquire", "get", "release"]
         and health == 0,
     )
     case.store.unreachable = set()
@@ -2721,7 +3028,9 @@ def edge_suite() -> None:
         clock=lambda: now[0],
     )
     running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
-    timed._supervision = vc._Supervision(None, running, 1, "l", last_ready_at=10.0, ready=True)
+    timed._supervision = vc._Supervision(
+        None, running, 1, compute_lease(), last_ready_at=10.0, ready=True
+    )
     for at, expected in ((10.0, (True, True)), (60.5, (True, True)), (60.5001, (True, False))):
         now[0] = at
         check(f"health freshness at {at}: {expected}", timed.health() == expected)
@@ -3150,14 +3459,19 @@ def cli_suite() -> None:
             }
             config = fx.base / "serving.json"
             config.write_text(json.dumps(SERVING))
-            host = t5.Host()
-            host.work_dirs.add(os.path.realpath(run_dir))
-            host.existing.add(os.path.realpath(run_dir))
+            base_host = t5.Host()
+            base_host.work_dirs.add(os.path.realpath(run_dir))
+            base_host.existing.add(os.path.realpath(run_dir))
+            host = harness.ServingHost(base_host, run_dir)
             memory = MemoryStore(factory)
             leases = t803.FakeLeaseStore()
+            facts = t803.FakeFacts()
+            facts.trainer_list = []
+            facts.due = False
             parts = {
                 "host": host,
                 "lease_store": leases,
+                "termination_facts": facts,
                 "store": memory,
                 "secrets_source": Secret(),
                 "object_store": t5.Store(),
@@ -3231,6 +3545,19 @@ def cli_suite() -> None:
                 "usage: config missing",
                 cli.main([*start[:-1], str(fx.base / "nope")], env, **parts) == cli.EXIT_USAGE,
             )
+            # FTF-0802-F1: injected stores but no trainer facts and no database: the entry builds
+            # the SQL trainer facts and fails closed as a usage error before anything is leased
+            no_facts = {k: v for k, v in parts.items() if k != "termination_facts"}
+            out = io_capture()
+            with out:
+                rc = cli.main(start, env, **no_facts)
+            check(
+                f"cli start without trainer facts or a database: usage error, nothing leased ({out.text()!r})",
+                rc == cli.EXIT_USAGE
+                and json.loads(out.text().splitlines()[-1])
+                == {"status": "USAGE_ERROR", "detail": "ValueError"}
+                and leases.calls == [],
+            )
             out = io_capture()
             stopper = threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGTERM))
             stopper.start()
@@ -3248,6 +3575,18 @@ def cli_suite() -> None:
                 "cli start: signal handlers restored",
                 signal.getsignal(signal.SIGTERM) == signal.SIG_DFL,
             )
+            release = [c for c in leases.calls if c[0] == "release"]
+            check(
+                f"cli start: the lease released once, bound to holder and epoch ({leases.calls})",
+                [c[0] for c in leases.calls] == ["acquire", "get", "release"]
+                and len(release) == 1
+                and release[0][1][1:] == (HOLDER, EPOCH),
+            )
+            check(
+                f"cli start: the release verified the device on this host ({host.termination_calls})",
+                host.termination_calls == [harness.GPU_QUERY, harness.APPS_QUERY]
+                and [c[0] for c in facts.calls] == ["trainers"],
+            )
             deployment_id = lines[-1]["deployment"]["id"]
             ids = [
                 "--organization-id",
@@ -3262,6 +3601,11 @@ def cli_suite() -> None:
                 ("health", "HEALTH"),
                 ("stop", "TERMINATED"),
             ):
+                if command == "stop" and lines[-1].get("status") != "TERMINATED":
+                    # a stop of a record left open would signal its recorded controller: this
+                    # very test process (the start above already failed its check)
+                    check("cli stop: skipped, the start did not close the record", False)
+                    continue
                 out = io_capture()
                 with out:
                     rc = cli.main(["serving", command, *ids], env, **parts)

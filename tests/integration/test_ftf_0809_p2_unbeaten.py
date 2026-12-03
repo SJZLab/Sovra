@@ -37,7 +37,7 @@ import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -105,11 +105,67 @@ def _function_body(sql: str) -> str:
     return sql.split("$$")[1]
 
 
+# FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): a local terminate kills and verifies the
+# lease's trainers and the device free on THIS host before it releases. The GPU is simulated here:
+# nvidia-smi is a scripted HostAccess and the trainer facts are a fake (no trainer recorded, reap
+# due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
+GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+GPU_PROCESSES_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
+
+
+class ScriptedHost:
+    """A simulated host: `gpus` is nvidia-smi's device list, `apps` its compute-apps listing."""
+
+    def __init__(self, gpus: str, apps: str = "") -> None:
+        self.answers = {GPU_LIST_ARGV: gpus, GPU_APPS_ARGV: apps}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        argv = tuple(argv)
+        self.calls.append(argv)
+        if argv == GPU_PROCESSES_ARGV:
+            # FTF-0809-P3's GPU check: the devices of the scripted compute apps (UUIDs only).
+            apps = self.answers.get(GPU_APPS_ARGV) or ""
+            devices = sorted(
+                {row.split(",")[0].strip() for row in apps.splitlines() if row.strip()}
+            )
+            return CommandResult(returncode=0, stdout="".join(f"{d}\n" for d in devices), stderr="")
+        out = self.answers.get(argv)
+        if out is None:
+            return CommandResult(returncode=9, stdout="", stderr="simulated failure")
+        return CommandResult(returncode=0, stdout=out, stderr="")
+
+
+class NoTrainerFacts:
+    """Fake termination facts: no trainer recorded for any lease; reap-due as scripted."""
+
+    def __init__(self, reap_due: bool) -> None:
+        self.due = reap_due
+        self.asked: list[str] = []
+
+    def trainers(self, lease_id: uuid.UUID) -> list[Any]:
+        self.asked.append(str(lease_id))
+        return []
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        return self.due
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
     done = p2._alembic(["upgrade", REVISION], migration_url)
     check(f"alembic upgrade {REVISION}\n{done.stderr[-1500:]}", done.returncode == 0)
+    # Pinned by name: a database already past it (0058, FTF-0802-F1, from an earlier proof in the
+    # same job) is brought back down to exactly this revision, never left above it.
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"alembic downgrade {REVISION} (exactly this revision)\n{done.stderr[-1500:]}",
+        done.returncode == 0,
+    )
     chain = p2._alembic(["history", "-r", f"{PARENT}:{REVISION}"], migration_url).stdout
     check(
         f"the chain is {PARENT} -> {BASE} -> {REVISION} ({chain.strip()!r})",
@@ -167,6 +223,14 @@ def main() -> None:
         and bool(env.rows("SELECT 1 FROM pg_constraint WHERE conname = :c", c=m57.KIND)),
     )
 
+    # The code under test is head's: 0058 (FTF-0802-F1) keeps 0057's claim rules but judges a
+    # never-beaten lease by its OWN first-beat window (stored at acquire) plus one interval of
+    # grace. The migration checks above and below stay pinned to 0057 by name.
+    done = p2._alembic(["upgrade", "head"], migration_url)
+    check(
+        f"alembic upgrade head for the behaviour proofs\n{done.stderr[-800:]}", done.returncode == 0
+    )
+
     suffix = uuid.uuid4().hex[:8]
     with Session(owner) as session:
         orgs = [
@@ -176,8 +240,13 @@ def main() -> None:
         session.add_all(orgs)
         session.commit()
         org_a, org_b = orgs[0].id, orgs[1].id
-    leases_a = SqlLeaseStore(factory, org_a, request_id="req-0809p2")
-    leases_b = SqlLeaseStore(factory, org_b, request_id="req-0809p2-b")
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production.
+    leases_a = SqlLeaseStore(
+        factory, org_a, request_id="req-0809p2", first_beat_seconds=FAST.expiry_seconds
+    )
+    leases_b = SqlLeaseStore(
+        factory, org_b, request_id="req-0809p2-b", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(n: int) -> Any:
         return lp.InventoryDevice(
@@ -383,7 +452,9 @@ def main() -> None:
     age(racer_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     raw_beat(beat_tx, racer_lease, org_a)  # inside the window, not committed yet
-    time.sleep(3)  # the window closes while the beat is in flight
+    # The window closes while the beat is in flight, and (FTF-0802-F1) the claim's grace of one
+    # interval passes too.
+    time.sleep(3 + FAST.interval_seconds)
     result: list[Any] = []
 
     def claim_racer() -> None:
@@ -420,7 +491,7 @@ def main() -> None:
     age(claim_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     beat_tx.execute(text("SELECT now()"))  # its transaction time is now inside the window
-    time.sleep(3)
+    time.sleep(3 + FAST.interval_seconds)  # past the window and (FTF-0802-F1) its grace
     claim_tx = app_session(org_a)
     ucs.claim_unbeaten(
         claim_tx,
@@ -504,15 +575,56 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
+    # Every device this proof acquires (0-6) is listed on the simulated host.
+    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(7)))
+    facts = NoTrainerFacts(reap_due=True)
+
     def cli(
         *argv: str, environ: dict[str, str] = cli_env
     ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = cli_module.main(["device-lease", "sweep", *argv], environ)
+        saved_facts = cli_module.TRAINER_FACTS
+        cli_module.TRAINER_FACTS = cast(Any, lambda environ, org: facts)
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli_module.main(
+                    ["device-lease", "sweep", *argv], environ, host=cast(Any, host)
+                )
+        finally:
+            cli_module.TRAINER_FACTS = saved_facts
         lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
         events = [json.loads(x) for x in err.getvalue().splitlines() if x.startswith("{")]
         return rc, lines, events
+
+    def record_of(lease_id: str) -> list[dict[str, Any]]:
+        return env.rows(
+            "SELECT lease_id, state, project_id, pending_charges_open FROM "
+            "compute_reconciliation_records WHERE lease_id = :l",
+            l=lease_id,
+        )
+
+    # FTF-0802-F1: a claimed lease whose device cannot be verified free (a compute process still
+    # on it) is NOT released: RECONCILIATION_REQUIRED with the charge open, the lease still active.
+    host.answers[GPU_APPS_ARGV] = f"{device(0).uuid}, 4242\n{device(2).uuid}, 4343\n"
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {
+        f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
+    }
+    unverified = record_of(young.lease_id)
+    check(
+        f"FTF-0802-F1: the device still in use -> the claimed lease is not released, its record "
+        f"RECONCILIATION_REQUIRED with the charge open ({rc} {by_lease} {unverified})",
+        by_lease.get(young.lease_id, ("",))[0] == "orphan_unresolved"
+        and by_lease.get(claim_lease.lease_id, ("",))[0] == "orphan_unresolved"
+        and lease_state(young.lease_id) == "active"
+        and lease_state(claim_lease.lease_id) == "active"
+        and [(r["state"], r["pending_charges_open"]) for r in unverified]
+        == [("RECONCILIATION_REQUIRED", True)]
+        and young.lease_id in facts.asked
+        and GPU_APPS_ARGV in host.calls,
+    )
+    host.answers[GPU_APPS_ARGV] = ""
 
     rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
     org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
@@ -531,13 +643,9 @@ def main() -> None:
         and lease_state(racer_lease.lease_id) == "active"
         and lease_state(other.lease_id) == "active",
     )
-    records = env.rows(
-        "SELECT lease_id, state, project_id, pending_charges_open FROM compute_reconciliation_records "
-        "WHERE lease_id = :l",
-        l=young.lease_id,
-    )
+    records = record_of(young.lease_id)
     check(
-        f"...through FTF-0808: the record is CLEARED, project 'unbound', no charge open ({records})",
+        f"...through FTF-0808 (the same record re-driven): the record is CLEARED, project 'unbound', no charge open ({records})",
         len(records) == 1
         and records[0]["state"] == "CLEARED"
         and records[0]["project_id"] == "unbound"
@@ -591,6 +699,11 @@ def main() -> None:
     )
 
     # --- downgrade: refused while a claim row exists, then exact ---
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"back to {REVISION} by name for the downgrade proofs\n{done.stderr[-800:]}",
+        done.returncode == 0,
+    )
     down = p2._alembic(["downgrade", BASE], migration_url)
     check(
         "downgrade to 0056 is REFUSED while a claim row exists",

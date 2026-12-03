@@ -45,7 +45,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, cast
 
 __all__ = [
     "CLEARED",
@@ -69,6 +69,7 @@ __all__ = [
     "TerminationResult",
     "adapt_byoc_provider",
     "adapt_local_nvidia_provider",
+    "bind_port",
     "terminate_and_verify",
 ]
 
@@ -79,6 +80,7 @@ TERMINATING: Final = "TERMINATING"
 STATES: Final = (TERMINATING, CLEARED, RECONCILIATION_REQUIRED)
 
 _NEEDS_HOLDER: Final = {"local_nvidia": True, "byoc_kubernetes": False}
+MAX_FENCING_EPOCH: Final = 2**63 - 1
 MAX_ATTEMPTS_CAP: Final = 5
 DEADLINE_CAP_SECONDS: Final = 900.0
 BACKOFF_CAP_SECONDS: Final = 60.0
@@ -148,6 +150,9 @@ class TerminationRequest:
     provider: str
     request_id: str
     holder_ref: str | None = None
+    # FTF-0802-F1: the lease's fencing epoch (required for a local lease), so a stale caller can
+    # never terminate (and release) a replacement lease at a later epoch.
+    fencing_epoch: int | None = None
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS
     backoff_seconds: float = DEFAULT_BACKOFF_SECONDS
@@ -172,6 +177,19 @@ class TerminationRequest:
         # A local lease needs its holder; a BYOC Job's authority is the provider's signed identity.
         needs_holder = _NEEDS_HOLDER.get(self.provider)
         if needs_holder is None or needs_holder != (self.holder_ref is not None):
+            raise TerminationRequestError("invalid_request")
+        # FTF-0802-F1: a local lease is terminated only at its holder AND fencing epoch. A BYOC
+        # request may carry the epoch (the CLI always does; the port then refuses a Job whose
+        # lease is at another epoch); the sweeper's BYOC paths name no epoch, their authority is
+        # the signed identity plus the newest-lease check (FTF-0809).
+        # (`needs_holder` is True exactly for a local lease: the provider is one of the two keys.)
+        if (self.fencing_epoch is None and needs_holder) or (
+            self.fencing_epoch is not None
+            and (
+                type(self.fencing_epoch) is not int
+                or not 1 <= self.fencing_epoch <= MAX_FENCING_EPOCH
+            )
+        ):
             raise TerminationRequestError("invalid_request")
         if (
             isinstance(self.max_attempts, bool)
@@ -391,6 +409,7 @@ async def terminate_and_verify(
         except Exception:  # noqa: BLE001 -- a failing event sink never changes a result
             return
 
+    provider = bind_port(provider, request)
     try:
         prior = await store.read(request.key())
     except Exception:  # noqa: BLE001
@@ -541,13 +560,13 @@ async def _unresolved(
 
 
 class _LocalProvider(Protocol):
-    async def terminate(self, lease_id: str) -> object: ...
+    async def terminate(self, lease_id: str, *, holder_ref: str, fencing_epoch: int) -> object: ...
 
     async def get_status(self, lease_id: str) -> object: ...
 
 
 class _ByocProvider(Protocol):
-    async def terminate(self, lease_id: str) -> object: ...
+    async def terminate(self, lease_id: str, *, fencing_epoch: int | None = None) -> object: ...
 
     async def get_status(self, lease_id: str) -> object: ...
 
@@ -559,11 +578,28 @@ def _attr(obj: object, name: str) -> object:
 
 
 class _LocalNvidiaPort:
-    def __init__(self, provider: _LocalProvider) -> None:
+    def __init__(
+        self,
+        provider: _LocalProvider,
+        holder_ref: str | None = None,
+        fencing_epoch: int | None = None,
+    ) -> None:
         self._provider = provider
+        self._holder_ref = holder_ref
+        self._fencing_epoch = fencing_epoch
+
+    def bound(self, request: TerminationRequest) -> _LocalNvidiaPort:
+        return _LocalNvidiaPort(self._provider, request.holder_ref, request.fencing_epoch)
 
     async def terminate(self, lease_id: str) -> TerminationOutcome:
-        result = await self._provider.terminate(lease_id)
+        # FTF-0802-F1: the provider kills and verifies the lease's trainer and the device free on
+        # this host BEFORE it releases; TERMINATED + released therefore means verified free. A
+        # port not bound to a request's holder and epoch never terminates anything.
+        if self._holder_ref is None or self._fencing_epoch is None:
+            return TerminationOutcome(kind=OutcomeKind.REFUSED, code="invalid_request")
+        result = await self._provider.terminate(
+            lease_id, holder_ref=self._holder_ref, fencing_epoch=self._fencing_epoch
+        )
         status = _attr(result, "status")
         if status == "TERMINATED" and _attr(result, "state") == "released":
             return TerminationOutcome(kind=OutcomeKind.TERMINATED, verified=True)
@@ -589,11 +625,15 @@ class _LocalNvidiaPort:
 
 
 class _ByocPort:
-    def __init__(self, provider: _ByocProvider) -> None:
+    def __init__(self, provider: _ByocProvider, fencing_epoch: int | None = None) -> None:
         self._provider = provider
+        self._fencing_epoch = fencing_epoch
+
+    def bound(self, request: TerminationRequest) -> _ByocPort:
+        return _ByocPort(self._provider, request.fencing_epoch)
 
     async def terminate(self, lease_id: str) -> TerminationOutcome:
-        result = await self._provider.terminate(lease_id)
+        result = await self._provider.terminate(lease_id, fencing_epoch=self._fencing_epoch)
         if _attr(result, "status") == "TERMINATED" and _attr(result, "verified") is True:
             return TerminationOutcome(kind=OutcomeKind.TERMINATED, verified=True)
         return _unsuccessful(result)
@@ -628,8 +668,20 @@ def _unsuccessful(result: object) -> TerminationOutcome:
 
 
 def adapt_local_nvidia_provider(provider: _LocalProvider) -> ProviderPort:
+    """The local port. `terminate_and_verify` binds it to each request's holder and fencing
+    epoch (`bound`); unbound it refuses every terminate."""
     return _LocalNvidiaPort(provider)
 
 
 def adapt_byoc_provider(provider: _ByocProvider) -> ProviderPort:
+    """The BYOC port. Bound to a request (by `terminate_and_verify`), it terminates only a Job
+    whose lease is at the request's fencing epoch (`stale_epoch` otherwise)."""
     return _ByocPort(provider)
+
+
+def bind_port(port: ProviderPort, request: TerminationRequest) -> ProviderPort:
+    """The port bound to `request` when it can be (a port with `bound`), else the port itself."""
+    bound = getattr(port, "bound", None)
+    if callable(bound):
+        return cast(ProviderPort, bound(request))
+    return port
