@@ -1909,7 +1909,16 @@ def run_0808_f2(owner: Any) -> None:
     deadline = time.monotonic() + 180
     while jobs_named(str(ran.get("job"))) and time.monotonic() < deadline:
         time.sleep(3)
-    rc, cleared = worker("0808-f2", "reconcile", "--key", key)
+    from sqlalchemy import text
+
+    with owner.connect() as conn:  # FTF-0802-F1: the reconcile names the lease's fencing epoch
+        f2_epoch = str(
+            conn.execute(
+                text("SELECT fencing_epoch FROM compute_device_leases WHERE id = CAST(:l AS uuid)"),
+                {"l": lease},
+            ).scalar_one()
+        )
+    rc, cleared = worker("0808-f2", "reconcile", "--key", key, "--fencing-epoch", f2_epoch)
     after = reconciliation_record(owner, lease)
     check(
         "0808-f2",
