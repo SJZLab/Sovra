@@ -103,6 +103,16 @@ ACCEPTED, 3 for a missed beat or a refusal (`LEASE_LOST` means the lease is no l
 worker's). `reap-expired` claims every lease of that provider (and, for BYOC, of that project) that
 stopped beating and hands each to the verified termination above; it never releases a lease
 itself. Exit 0 when every claimed lease is CLEARED (or none stopped), 3 otherwise.
+
+`training-job run` (FTF-R003-P4, `workers/training/training_job.py`) runs one already-compiled job
+(`--job-directory`, whose `axolotl/compiled.json` must hash to `--inputs-sha256`) under an ACTIVE
+`local_nvidia` lease of this organization held by `--holder-ref`, bound to `--project-id` /
+`--job-id` / `--worker-id` by its first heartbeat and beating while it runs; every run needs the
+lease, `--device cpu` included (the lease is the job's authority and fence, not only its GPU). It
+resumes from the job's latest intact published checkpoint when later published files are gone,
+and does nothing for a complete publication (`ALREADY_PUBLISHED`). It acquires and releases
+nothing. Exit 0 for COMPLETED / ALREADY_PUBLISHED, 3 for BLOCKED (nothing launched) or FAILED.
+Admission, the prepare and compile, and the activity that invokes it are FTF-0801's.
 """
 
 from __future__ import annotations
@@ -351,6 +361,35 @@ def _parser() -> argparse.ArgumentParser:
         help="append the reconciled cost to the ledger (a BLOCKED cost writes nothing)",
     )
     cost.set_defaults(handler=_compute_cost)
+
+    job = commands.add_parser(
+        "training-job", help="run one compiled training job under its device lease (FTF-R003-P4)"
+    )
+    job_ops = job.add_subparsers(dest="job_command", required=True)
+    run_help = (
+        "run (or resume) one compiled job under an ACTIVE local_nvidia lease; every run, "
+        "--device cpu included, needs the lease: it is the job's authority and fence (holder, "
+        "fencing epoch, heartbeat), not only its GPU. It acquires, releases and reserves nothing. "
+        "The BYOC form is FTF-0804/FTF-0801's; admission and the compile are FTF-0801's."
+    )
+    job_run = job_ops.add_parser(
+        "run",
+        description=run_help,
+        help=run_help,
+    )
+    for flag in (
+        "--job-directory",
+        "--inputs-sha256",
+        "--organization-id",
+        "--project-id",
+        "--job-id",
+        "--lease-id",
+        "--holder-ref",
+        "--worker-id",
+    ):
+        job_run.add_argument(flag, required=True)
+    job_run.add_argument("--device", required=True, choices=("cpu", "cuda"))
+    job_run.set_defaults(handler=_training_job_run)
 
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
@@ -1990,6 +2029,74 @@ def _heartbeat_command(
 
 # The local lease store for the heartbeat command's provider; the task test swaps it for a double.
 LEASE_STORE: Callable[[Mapping[str, str], uuid.UUID], LeaseStore] = _sql_lease_store
+
+
+# --- FTF-R003-P4: one compiled training job, run under its device lease ----------------------
+
+
+def _sql_hardware_profiles(environ: Mapping[str, str], organization_id: uuid.UUID) -> Any:
+    """The stored FTF-0705 hardware profiles (app role), or None without a database."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.training_job import SqlHardwareProfiles
+
+    return SqlHardwareProfiles(recording.session_factory_from_environment(environ), organization_id)
+
+
+# The profile reader and the trainer's interpreter; the task test swaps both.
+HARDWARE_PROFILES: Callable[[Mapping[str, str], uuid.UUID], Any] = _sql_hardware_profiles
+TRAINING_INTERPRETER: Callable[[], str] = lambda: sys.executable  # noqa: E731
+
+
+def _training_job_run(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`training-job run`: see `workers/training/training_job.py`."""
+    from workers.training import training_job as tj
+
+    try:
+        org = _canonical_uuid(args.organization_id)
+        for value in (args.project_id, args.job_id, args.lease_id):
+            _canonical_uuid(value)
+        directory = Path(args.job_directory)
+        if not directory.is_absolute():
+            raise ValueError("--job-directory must be an absolute path")
+        request = tj.JobRequest(
+            organization_id=org,
+            project_id=args.project_id,
+            job_id=args.job_id,
+            lease_id=args.lease_id,
+            holder_ref=args.holder_ref,
+            worker_id=args.worker_id,
+            job_directory=directory,
+            inputs_sha256=args.inputs_sha256,
+            device=args.device,
+        )
+        server_key = BYOC_IDENTITY_KEY(environ)
+        store = None if server_key is None else HEARTBEAT_STORE(environ, org, server_key)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+
+    def leased_device_uuid() -> str | None:
+        try:
+            row = LEASE_STORE(environ, org).get(uuid.UUID(args.lease_id))
+        except Exception:  # noqa: BLE001 -- an unreadable lease has no device: profile_missing
+            return None
+        return row.device_uuid or None
+
+    outcome = tj.run_compiled_job(
+        request,
+        server_key=server_key,
+        store=store,
+        leased_device_uuid=leased_device_uuid,
+        profiles=lambda: HARDWARE_PROFILES(environ, org),
+        interpreter=TRAINING_INTERPRETER(),
+    )
+    print(json.dumps(outcome.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if outcome.ok else EXIT_BLOCKED
 
 
 def _exact(value: object, keys: tuple[str, ...], name: str) -> dict[str, Any]:

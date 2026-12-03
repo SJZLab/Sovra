@@ -57,7 +57,8 @@ data:
       registry:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
         - {name: mlflow, scheme: https, host: mlflow, port: 5443, network: {{ $svcnet }}}
-      history: []
+      history:
+        - {name: temporal, scheme: tcp, host: temporal, port: 7233, network: {{ $svcnet }}}
       browser:
         - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
       telemetry: []
@@ -67,4 +68,5 @@ data:
         - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ include "sovra.network" (dict "cidr" $gw.network "what" "provided.modelGateway.network") }}}
       secrets:
         - {name: openbao, scheme: https, host: openbao, port: 8200, network: {{ $svcnet }}}
-      review: []
+      review:
+        - {name: argilla, scheme: https, host: argilla, port: 6900, network: {{ $svcnet }}}

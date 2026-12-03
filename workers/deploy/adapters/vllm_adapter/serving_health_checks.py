@@ -21,6 +21,17 @@ bounded uncached inference probe, not only process liveness"):
          completion token with no cached prompt tokens. A process that is alive and answers
          `/health` but cannot produce that is `live` and not `ready`.
 
+What the controller uses (through `probe`): `ready`, and `unsafe` (which ends the deployment). The
+report's `live` is computed and reported per check, but the controller's own `/health/live` is
+PROCESS liveness (its supervised engine process is running), not this engine-native answer.
+
+Limits, stated: the discrimination request runs once per engine address for the life of this
+object (one controller, one deployment), so an engine replaced at the same address is not
+re-discriminated; and since each step's socket operations are bounded (`_PROBE_TIMEOUT_S`), an
+engine whose every step answers just under that bound stays ready for up to the controller's
+readiness window (interval + len(PROBE_STEPS) x 10 s); a probe that takes longer than the window
+lets readiness go stale (fails closed).
+
 Every report is content-free: codes and per-step timings only, never a prompt, an answer, a key or a
 response body.
 """
@@ -119,11 +130,18 @@ class ServingHealthChecks:
         self._clock = clock
         self._discriminating: set[str] = set()
 
-    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult:
-        report = self.check(endpoint, served_model_name, api_key)
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult:
+        report = self.check(endpoint, served_model_name, api_key, engine)
         return ProbeResult(report.ready, report.code, report.unsafe)
 
-    def check(self, endpoint: str, served_model_name: str, api_key: str) -> HealthReport:
+    def check(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> HealthReport:
+        """`endpoint` is the serving address (FTF-1003-P3: the bounded front); `engine` is the
+        engine's own loopback address, where its native health route and the discrimination
+        request go (the front never forwards them). None = the engine answers on `endpoint`."""
         steps: list[tuple[str, int]] = []
 
         def timed(step: str, *args: Any, **kwargs: Any) -> tuple[int, bytes]:
@@ -136,7 +154,8 @@ class ServingHealthChecks:
             return HealthReport(live, ready, code, unsafe, tuple(steps))
 
         base = f"http://{endpoint}"
-        status, _ = timed("native_health", "GET", f"{base}{self._native}")
+        native = f"http://{engine or endpoint}"
+        status, _ = timed("native_health", "GET", f"{native}{self._native}")
         if status != 200:
             return report(False, False, "engine_health_unavailable")
         status, _ = timed("models_unauthenticated", "GET", f"{base}/v1/models")
@@ -171,12 +190,12 @@ class ServingHealthChecks:
         # once per endpoint (it describes the endpoint, not a probe; the controller's freshness
         # window covers a round that includes it): a "health" route that answers 200 for a route the
         # engine does not have is no proof
-        if endpoint not in self._discriminating:
-            absent = f"{base}/{self._native.strip('/')}-{secrets.token_hex(8)}"
+        if native not in self._discriminating:
+            absent = f"{native}/{self._native.strip('/')}-{secrets.token_hex(8)}"
             status, _ = timed("native_health_discrimination", "GET", absent)
             if status != 404:  # 200 = catch-all; 0 = no answer: neither proves the route is real
                 return report(False, False, "native_health_not_discriminating")
-            self._discriminating.add(endpoint)
+            self._discriminating.add(native)
         return report(True, True, "ready")
 
     @staticmethod
