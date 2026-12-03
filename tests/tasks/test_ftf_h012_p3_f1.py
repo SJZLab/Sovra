@@ -183,6 +183,8 @@ class _Drip(socketserver.BaseRequestHandler):
             elif mode == "stall":
                 self.request.sendall(head + body[:1])
                 time.sleep(30.0)
+            elif mode == "nolen":
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body)
             elif mode == "pause":
                 self.request.sendall(head)
                 time.sleep(1.0)
@@ -571,6 +573,27 @@ def part_g() -> None:
         f"({type(got).__name__})",
         isinstance(got, og.HTTPException) and not isinstance(got, og.OutboundGuardError),
     )
+    # A read the meter cut that still returns quietly (as some Python versions do after the
+    # socket is shut down) is a deadline, never a complete body.
+    real_capped = og.read_capped
+
+    def quiet_after_budget(*_a: Any, **_k: Any) -> bytes:
+        time.sleep(0.5)
+        return b"partial"
+
+    og.read_capped = quiet_after_budget
+    try:
+        quiet = outcome(
+            lambda: og.guarded_fetch(f"{BASE}/fast", POLICY, body_budget=og.BodyBudget(total_s=0.2))
+        )
+    finally:
+        og.read_capped = real_capped
+    check(
+        cid,
+        f"a buffered read that returns quietly after the budget is spent is BodyTooSlowError "
+        f"({type(quiet).__name__})",
+        isinstance(quiet, og.BodyTooSlowError),
+    )
     # The read-side total: a read after the total is refused even when the watchdog has not
     # run yet (a 60 s timer cannot be what fires here; the clock is moved past it).
     aborted: list[bool] = []
@@ -891,6 +914,18 @@ def part_b() -> None:
     with pb.open_boundary_stream(declared, "source", f"{BASE}/fast", **PROFILES) as sized:
         first = sized.read(10)
     check(cid, f"a sized read returns exactly its size ({len(first)})", first == BODY[:10])
+
+    def whole_read() -> bytes:
+        with pb.open_boundary_stream(declared, "source", f"{BASE}/nolen", **PROFILES) as nolen:
+            return bytes(nolen.read())
+
+    unsized = outcome(whole_read)
+    check(
+        cid,
+        f"a whole read of a body with no Content-Length is read to its end "
+        f"({len(unsized) if isinstance(unsized, bytes) else unsized!r})",
+        unsized == BODY,
+    )
     # The header deadline does not shorten the body's reads in the boundary either.
     paused_stream = outcome(
         lambda: drain(
@@ -992,6 +1027,36 @@ def part_b() -> None:
         ]
     finally:
         pb._open = real_open_fn
+
+    class _QuietRead(_BrokenRead):
+        def read(self, _n: int) -> bytes:
+            time.sleep(0.4)
+            return b"partial"
+
+    pb._open = lambda *_a, **_k: (_NoSock(), _QuietRead())  # type: ignore[assignment]
+    try:
+        quiet_kind = type(
+            outcome(
+                partial(
+                    pb._perform,
+                    f"{BASE}/x",
+                    cast(Any, None),
+                    "GET",
+                    {},
+                    None,
+                    5.0,
+                    body_budget=og.BodyBudget(total_s=0.2),
+                )
+            )
+        ).__name__
+    finally:
+        pb._open = real_open_fn
+    check(
+        cid,
+        f"a buffered boundary read that returns quietly after the budget is spent is "
+        f"BoundaryDeadlineError ({quiet_kind})",
+        quiet_kind == "BoundaryDeadlineError",
+    )
     check(
         cid,
         f"a buffered read broken after the watchdog is BoundaryDeadlineError, inside the budget "
