@@ -672,8 +672,21 @@ function txtData(key: M0501Key, vars: Record<string, string>): Txt {
   return { en: fill(M0501[key].en), ar: fill(M0501[key].ar) };
 }
 
+// FTF-0501-F4 (N1): a refusal for who the user is (no permission, another tenant, signed out) is
+// never worded as retryable: it names the recovery that applies, in both languages.
+const ACCESS_RECOVERY: Record<string, "recoveryPermission" | "recoverySignIn"> = {
+  role_not_authorized: "recoveryPermission",
+  tenant_mismatch: "recoveryPermission",
+  not_authenticated: "recoverySignIn",
+};
+function accessRecovery(detail: string | null): Txt | null {
+  if (detail === null || !Object.hasOwn(ACCESS_RECOVERY, detail)) return null;
+  const key = ACCESS_RECOVERY[detail]!;
+  return { en: phrase(key, "en"), ar: phrase(key, "ar") };
+}
+
 function describeText(status: number, detail: string | null): Txt {
-  const known = detail === null ? null : codeText(detail);
+  const known = detail === null ? null : (codeText(detail) ?? accessRecovery(detail));
   if (known) return known;
   const base = txt("requestFailed", { status });
   return detail === null
@@ -700,9 +713,9 @@ async function readDetail(response: Response): Promise<string | null> {
 }
 
 function describeFailure(status: number, detail: string | null): string {
-  return detail !== null && ERROR_MESSAGES[detail] !== undefined
-    ? ERROR_MESSAGES[detail]
-    : `request failed (${status}); this can be retried`;
+  if (detail !== null && ERROR_MESSAGES[detail] !== undefined) return ERROR_MESSAGES[detail];
+  const access = accessRecovery(detail);
+  return access ? (access.en as string) : `request failed (${status}); this can be retried`;
 }
 
 /** Only the server's own known (status, code) pairs are terminal or typed.

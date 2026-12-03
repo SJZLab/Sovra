@@ -477,3 +477,29 @@ test("F3-6 an unknown rejection reason names the next step in English too, the c
   await waitFor(() => expect(screen.getByTestId("upload-open-report")).toBeTruthy());
   expect(screen.getByTestId("upload-open-report").getAttribute("href")).toContain("lang=ar");
 });
+
+// FTF-0501-F4 (N1): a refused start for who the user is never reads as retryable; it names the
+// recovery that applies (permission, or signing in again), in English and Arabic.
+import { phrase } from "../components/ui/phrases";
+
+test("F4-1 role_not_authorized, tenant_mismatch and not_authenticated name their recovery, never 'can be retried' (en and ar)", async () => {
+  const cases = [
+    [403, "role_not_authorized", "recoveryPermission"],
+    [403, "tenant_mismatch", "recoveryPermission"],
+    [401, "not_authenticated", "recoverySignIn"],
+  ] as const;
+  for (const locale of ["en", "ar"] as const) {
+    for (const [status, code, key] of cases) {
+      cleanup();
+      replies = {};
+      window.localStorage.clear();
+      render(createElement(ResumableDatasetUploadUI, { ...PROPS, locale }));
+      enqueue("POST", SESSIONS_URL, fail(status, code));
+      await selectFileAndStart(testFile(FILE_BYTES));
+      await waitFor(() => expect(focused()).toBe("upload-error-text"));
+      const text = screen.getByTestId("upload-error-text").textContent ?? "";
+      expect(text, `${locale} ${code}`).toContain(phrase(key, locale));
+      expect(text, `${locale} ${code}`).not.toMatch(/retried|إعادة المحاولة/);
+    }
+  }
+});
