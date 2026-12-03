@@ -323,7 +323,7 @@ class _SocketWatchdog:
         self._conn: Any = None
         self._lock = threading.Lock()
         self._done = False
-        self._expired = False
+        self.expired = False
         self._timer: threading.Timer | None = None
 
     def start(self, conn: Any) -> None:
@@ -336,7 +336,7 @@ class _SocketWatchdog:
         with self._lock:
             if self._done:
                 return
-            self._expired = True
+            self.expired = True
         try:
             duplicate = os.dup(self._conn.pgconn.socket)
         except (OSError, psycopg.Error, AttributeError):
@@ -353,12 +353,8 @@ class _SocketWatchdog:
         finally:
             sock.close()
 
-    @property
-    def expired(self) -> bool:
-        return self._expired
-
     def verdict(self, exc: psycopg.Error) -> SourceIngestionError:
-        if self._expired:
+        if self.expired:
             return SourceIngestionError("source_too_slow", transient=True)
         return _verdict(exc)
 

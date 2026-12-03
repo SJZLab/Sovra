@@ -1222,10 +1222,9 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
             self._meter.stop()
         return data
 
-    def _read_metered(self, amt: int | None) -> tuple[bytes, bool]:
+    def _read_metered(self, amt: int | None) -> bytes:
         """Reads `amt` bytes (all, for None) one socket read at a time, metering each, so a
-        rate floor binds inside one large read and not only between reads. Returns the data
-        and whether the body ended."""
+        rate floor binds inside one large read and not only between reads."""
         parts: list[bytes] = []
         got = 0
         while amt is None or got < amt:
@@ -1240,23 +1239,26 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
                 raise BoundaryTransportError("in-boundary read failed") from None
             self._metered(chunk)
             if not chunk:
-                return b"".join(parts), True
+                break
             parts.append(chunk)
             got += len(chunk)
-        return b"".join(parts), False
+        return b"".join(parts)
 
     def read(self, amt: int | None = None) -> bytes:
-        data, ended = self._read_metered(amt)
+        if amt is None and self._response.length is not None:
+            # A whole-body read of a sized body is a read of its declared size, so its
+            # truncation is the sized-read rule below (FTF-H012-P3-F1).
+            amt = self._response.length
+        data = self._read_metered(amt)
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.
         # A read that comes back empty, or short of a sized request (FTF-H027-P4c), while
-        # declared bytes are still owed is a cut-off connection, not the end of the data;
-        # so is a read whose metered socket reads reached the end first (FTF-H012-P3-F1).
+        # declared bytes are still owed is a cut-off connection, not the end of the data.
         if (
             (self._response.length or 0) > 0
             and amt != 0
-            and (not data or (amt is None and ended) or (amt is not None and len(data) < amt))
+            and (not data or (amt is not None and len(data) < amt))
         ):
             raise BoundaryTransportError("in-boundary response ended early") from None
         return data

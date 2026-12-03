@@ -41,6 +41,7 @@ import math
 import os
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -166,6 +167,16 @@ class _Drip(socketserver.BaseRequestHandler):
                     b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: "
                     + target
                     + b"\r\nConnection: close\r\n\r\n"
+                )
+            elif mode == "garbage":
+                self.request.sendall(b"NOT HTTP AT ALL\r\n\r\n")
+            elif mode == "big":
+                huge = b"y" * (2 * 1024 * 1024)
+                self.request.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(len(huge)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + huge
                 )
             elif mode == "pause":
                 self.request.sendall(head)
@@ -406,7 +417,7 @@ def part_g() -> None:
     for expire, want in ((True, og.BodyTooSlowError), (False, ConnectionResetError)):
         broken_meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
         if expire:
-            broken_meter._expired = True
+            broken_meter.expired = True
         streamed = og.GuardedStreamResponse(
             status=200,
             headers={},
@@ -509,6 +520,33 @@ def part_g() -> None:
         f"max_redirects=1 follows one redirect and refuses the second "
         f"({type(hop).__name__}, {type(hops).__name__})",
         hop == BODY and type(hops).__name__ == "OutboundPolicyError",
+    )
+    # The final URL is the one answered: the request's own, unless a redirect was followed.
+    plain_fetch = outcome(lambda: og.guarded_fetch(f"{BASE}/fast", POLICY))
+    unfollowed = outcome(
+        lambda: og.guarded_fetch(f"{BASE}/r1", dataclasses.replace(POLICY, allow_redirects=False))
+    )
+    followed = outcome(
+        lambda: og.guarded_fetch(
+            f"{BASE}/r1", dataclasses.replace(POLICY, allow_redirects=True, max_redirects=1)
+        )
+    )
+    check(
+        cid,
+        f"final_url: the request's own, or the followed target "
+        f"({[getattr(r, 'final_url', r) for r in (plain_fetch, unfollowed, followed)]})",
+        getattr(plain_fetch, "final_url", None) == f"{BASE}/fast"
+        and getattr(unfollowed, "final_url", None) == f"{BASE}/r1"
+        and getattr(unfollowed, "status", None) == 302
+        and getattr(followed, "final_url", None) == f"{BASE}/fast",
+    )
+    # A malformed answer inside the deadline is the parser's own HTTPException, as before.
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/garbage", POLICY))
+    check(
+        cid,
+        f"a malformed status line is the parser's HTTPException, not a wrapped failure "
+        f"({type(got).__name__})",
+        isinstance(got, og.HTTPException) and not isinstance(got, og.OutboundGuardError),
     )
     # The read-side total: a read after the total is refused even when the watchdog has not
     # run yet (a 60 s timer cannot be what fires here; the clock is moved past it).
@@ -778,7 +816,7 @@ def part_b() -> None:
             self.headers: dict[str, str] = {}
             self._response = _Raising(exc)
             self._meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
-            self._meter._expired = expired
+            self._meter.expired = expired
 
     seen_kinds = []
     for exc, expired in (
@@ -798,6 +836,38 @@ def part_b() -> None:
         seen_kinds
         == ["BodyTooSlowError", "BodyTooSlowError", "ConnectionResetError", "StreamCutError"],
     )
+    oversized = outcome(lambda: pb.boundary_fetch(declared, "source", f"{BASE}/big", **PROFILES))
+    check(
+        cid,
+        f"boundary_fetch refuses an answer over its size bound ({type(oversized).__name__}: {oversized})",
+        type(oversized) is pb.BoundaryTransportError and "size bound" in str(oversized),
+    )
+    before_method = SERVER_STATS["connections"]
+    methods = [
+        type(
+            outcome(
+                partial(pb.boundary_fetch, declared, "source", f"{BASE}/fast", method=m, **PROFILES)
+            )
+        ).__name__
+        for m in cast(tuple[Any, ...], ("DELETE", "get", None))
+    ]
+    check(
+        cid,
+        f"boundary_fetch refuses a method it does not permit before any socket ({methods})",
+        methods == ["InvalidBoundaryRequestError"] * 3
+        and SERVER_STATS["connections"] == before_method,
+    )
+    raw_telemetry = outcome(
+        lambda: pb.boundary_fetch(declared, "telemetry", f"{BASE}/fast", **PROFILES)
+    )
+    check(
+        cid,
+        f"boundary_fetch never sends a raw body to the telemetry surface ({type(raw_telemetry).__name__})",
+        type(raw_telemetry) is pb.RawTelemetryRefusedError,
+    )
+    with pb.open_boundary_stream(declared, "source", f"{BASE}/fast", **PROFILES) as sized:
+        first = sized.read(10)
+    check(cid, f"a sized read returns exactly its size ({len(first)})", first == BODY[:10])
     # Every entry point refuses a body budget that is not a BodyBudget, before any socket.
     not_a_budget: Any = (1.0, None, 20.0)
     refusers: tuple[tuple[str, Callable[[], Any]], ...] = (
@@ -1274,7 +1344,9 @@ def part_e() -> None:
     # The runtime hands each transport the step's own clock, or a fresh one on its budget.
     from app.datasets import dataset_source_ingestion_service as svc
 
-    runtime = svc.IngestionRuntime(storage=None, secret_config=None, step_budget_s=7.0)
+    runtime = svc.IngestionRuntime(
+        storage=cast(Any, None), secret_config=cast(Any, None), step_budget_s=7.0
+    )
     s3_grant = s3.parse_s3_source_grant(
         {
             "endpoint": "https://s3.customer.example:9443",
@@ -1443,6 +1515,22 @@ def part_p() -> None:
         cid,
         "a driver error before the budget is the driver's own verdict, not source_too_slow",
         quiet.verdict(psycopg.OperationalError("x")).code != "source_too_slow",
+    )
+    # A timer that fires after the step stopped it (a race with stop) does nothing.
+    raced = pg._SocketWatchdog(si.StepClock(30.0))
+    pair = socket.socketpair()
+    raced.start(_FakeConn(pair[1]))
+    raced.stop()
+    raced._fire()
+    pair[0].sendall(b"x")
+    still_open = pair[1].recv(1) == b"x"
+    pair[0].close()
+    pair[1].close()
+    check(
+        cid,
+        f"a watchdog fired after stop() marks nothing and leaves the socket open "
+        f"({raced.expired}, {still_open})",
+        not raced.expired and still_open,
     )
     pages: list[str] = []
 
@@ -1628,14 +1716,54 @@ def part_x() -> None:
     )
 
 
+# Under the mutation gate only: the part that exercises the mutated file runs first, so a
+# killed mutant fails in its own part instead of after the whole proof. Every part still runs
+# when the first one passes, so the result never changes, only how soon a failure is seen.
+PARTS_BY_FILE: dict[str, str] = {
+    "packages/security/outbound_guard.py": "gbx",
+    "packages/security/privacy_boundary.py": "bs",
+    "apps/api/app/datasets/source_s3.py": "sr",
+    "apps/api/app/datasets/source_ingestion.py": "es",
+    "apps/api/app/datasets/dataset_source_ingestion_service.py": "e",
+    "apps/api/app/datasets/dataset_source_ingestion_store.py": "e",
+    "apps/api/app/datasets/source_postgres.py": "p",
+    "packages/litellm_client/gateway_transport.py": "x",
+    "apps/api/app/services/storage_semantics_client.py": "x",
+    "apps/api/app/artifacts/private_s3_artifact_resolver.py": "x",
+}
+
+
+def _part_order() -> str:
+    order = "gbsrexp"
+    if not FAIL_FAST:
+        return order
+    try:
+        changed = subprocess.run(
+            ["git", "diff", "--name-only", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return order
+    first = "".join(PARTS_BY_FILE.get(name, "") for name in changed)
+    return "".join(dict.fromkeys(first + order))
+
+
 def main() -> int:
-    part_g()
-    part_b()
-    part_s()
-    part_r()
-    part_e()
-    part_x()
-    part_p()
+    parts = {
+        "g": part_g,
+        "b": part_b,
+        "s": part_s,
+        "r": part_r,
+        "e": part_e,
+        "x": part_x,
+        "p": part_p,
+    }
+    for name in _part_order():
+        parts[name]()
     if FAILURES:
         print(f"FTF-H012-P3-F1: {len(FAILURES)} failure(s)")
         return 1

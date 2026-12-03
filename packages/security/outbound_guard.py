@@ -303,7 +303,7 @@ class BodyMeter:
         self._samples: deque[tuple[float, int]] = deque([(self._started, 0)])
         self._lock = threading.Lock()
         self._done = False
-        self._expired = False
+        self.expired = False
         self._timer = threading.Timer(budget.total_s, self._expire)
         self._timer.daemon = True
         self._timer.start()
@@ -312,17 +312,13 @@ class BodyMeter:
         with self._lock:
             if self._done:
                 return
-            self._expired = True
+            self.expired = True
         self._abort()
-
-    @property
-    def expired(self) -> bool:
-        return self._expired
 
     def check(self, n: int) -> None:
         """After a read of `n` bytes (0 at the end of the body): raises `BodyTooSlowError`
         when the budget is spent or the rate is under the floor."""
-        if self._expired:
+        if self.expired:
             raise BodyTooSlowError("the response body exceeded its time budget")
         now = time.monotonic()
         if now - self._started >= self._budget.total_s:
