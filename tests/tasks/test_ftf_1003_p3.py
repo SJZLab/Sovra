@@ -294,6 +294,10 @@ def cli_evidence() -> None:
             "SOVRA_SERVING_MIN_VRAM_GB": "8",
             "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
         }
+        # FTF-0802-F1: the provider's kill-and-verify release reads recorded trainers; none here
+        facts = p2.t803.FakeFacts()
+        facts.trainer_list = []
+        facts.due = False
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(
@@ -313,6 +317,7 @@ def cli_evidence() -> None:
                 store=p2.MemoryStore(factory),
                 secrets_source=p2.Secret(),
                 object_store=p2.t5.Store(),
+                termination_facts=facts,
             )
         answer = [json.loads(line) for line in out.getvalue().splitlines()]
         events = [json.loads(line) for line in err.getvalue().splitlines()]
