@@ -1067,7 +1067,10 @@ components:
           minimum: 0
           description: >-
             Steps in step_unit. Never aggregated or compared across step_unit
-            values.
+            values. Null where no count exists (with a termination): a
+            calls_unobserved case that was invoked and returned no result
+            reported nothing; it is excluded from steps per task, with the
+            denominator stated.
         step_unit:
           type: [string, 'null']
           enum: [tool_dispatch, model_turn, reported_tool_call, null]

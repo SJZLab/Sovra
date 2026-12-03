@@ -1011,11 +1011,15 @@ class LimitedRuntimeAdapter:
         detection = self._detection(trace)
         if detection == TOOL_DETECTION_CALLS_UNOBSERVED:
             # the runner sees no call: the adapter's own reported calls (what its step-limit verdict
-            # was judged on), labelled as reported; retries are unknown, never a fabricated 0
+            # was judged on), labelled as reported; retries are unknown, never a fabricated 0. A
+            # case invoked that returned no AdapterInvokeResult (it raised, hung, broke the
+            # contract) reported nothing: no count exists, so none is stored (NULL, never an
+            # invented 0); a case refused before invoke reported nothing either -- a true 0
+            invoked_without_result = trace.started is not None and trace.result is None
             return CaseTermination(
                 reason=trace.outcome,
                 tool_loop_detection=detection,
-                steps_used=len(trace.reported_tools),
+                steps_used=None if invoked_without_result else len(trace.reported_tools),
                 step_unit="reported_tool_call",
                 retries=None,
             )

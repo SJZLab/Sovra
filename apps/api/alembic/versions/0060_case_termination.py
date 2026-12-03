@@ -10,7 +10,7 @@ and steps per task are read from one table, never from the encrypted step traces
   state (repetition was not judged: "no loop found" is not "not looked for"); `calls_unobserved`
   when the runner sees no tool call at all (an adapter without an observable backend);
 - `steps_used` -- the steps the case used, in `step_unit`; never aggregated or compared across
-  units;
+  units; NULL where no count exists (excluded from steps per task, denominator stated);
 - `step_unit` -- what a step is (Section 25: one iteration of the runtime loop): `model_turn` for
   a case that made a model request (FTF-0615 S4), `tool_dispatch` for a model-less case (one real
   tool call the runner saw), `reported_tool_call` for a model-less case whose calls the runner
@@ -23,8 +23,10 @@ refusal and the model's own refusal all classify REFUSAL and score `model_fail`,
 "model refusals" may be computed from `status`/`failure_reason` alone.
 
 The database checks:
-- the reason, the detection, the step count and the unit are all set or all NULL (a run recorded
-  before this migration has none); retries are NULL exactly when the detection is
+- the reason, the detection and the unit are all set or all NULL (a run recorded before this
+  migration has none); the step count is set with them, except NULL where no count exists -- a
+  `calls_unobserved` / `reported_tool_call` case that was invoked and returned no result (the
+  store, which knows the reason, pins which cases; the database cannot see "invoked"); retries are NULL exactly when the detection is
   `calls_unobserved` (and on an older row);
 - the reason, the detection and the step unit are in their closed sets;
 - a `reported_tool_call` count only on a `calls_unobserved` row, and a `calls_unobserved` row
@@ -79,7 +81,7 @@ _DETECTION = ("active", "state_unobservable", "calls_unobserved")
 _STEP_UNITS = ("tool_dispatch", "model_turn", "reported_tool_call")
 _COLUMNS = ("termination_reason", "tool_loop_detection", "steps_used", "step_unit", "retries")
 # set together or not at all; `retries` follows its own rule (unknown when calls are unobserved)
-_TOGETHER = ("termination_reason", "tool_loop_detection", "steps_used", "step_unit")
+_TOGETHER = ("termination_reason", "tool_loop_detection", "step_unit")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -90,6 +92,13 @@ _CHECKS = {
     # num_nulls, not `a IS NULL AND ...`: a CHECK that evaluates to NULL passes
     "ck_evaluation_case_results_termination_complete": (
         f"num_nulls({', '.join(_TOGETHER)}) IN (0, {len(_TOGETHER)})"
+    ),
+    # steps are known with every termination, except where no count exists: an unobserved
+    # backend's case that was invoked and returned no result (the store pins which reasons)
+    "ck_evaluation_case_results_steps_known": (
+        "(termination_reason IS NULL AND steps_used IS NULL) OR (termination_reason IS NOT NULL "
+        "AND (steps_used IS NOT NULL OR (tool_loop_detection = 'calls_unobserved' "
+        "AND step_unit = 'reported_tool_call')))"
     ),
     # retries are tool calls that repeated a call that had raised: unknown (NULL) exactly when the
     # runner saw no tool call (calls_unobserved), never a fabricated 0; NULL for an older row

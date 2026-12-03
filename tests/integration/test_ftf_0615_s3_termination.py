@@ -59,6 +59,7 @@ CONSTRAINTS = {
     "ck_evaluation_case_results_tool_loop_detection",
     "ck_evaluation_case_results_step_unit",
     "ck_evaluation_case_results_retries_known",
+    "ck_evaluation_case_results_steps_known",
     "ck_evaluation_case_results_step_unit_source",
     "ck_evaluation_case_results_termination_counts",
     "ck_evaluation_case_results_runaway_is_failure",
@@ -158,7 +159,7 @@ def main() -> None:
             "SELECT conname FROM pg_constraint WHERE conrelid = 'evaluation_case_results'::regclass AND contype = 'c'"
         )
     }
-    check("the eight termination checks exist", CONSTRAINTS <= constraints)
+    check("the nine termination checks exist", CONSTRAINTS <= constraints)
     rls = rows(
         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'evaluation_case_results'"
     )[0]
@@ -347,7 +348,18 @@ def main() -> None:
         return go
 
     for label, assignments, target in (
-        ("three of the four values set together", "steps_used = NULL", row),
+        ("two of the three labels set together", "tool_loop_detection = NULL, retries = NULL", row),
+        ("no step count where calls are seen", "steps_used = NULL", row),
+        (
+            "no step count in model turns where no call is seen",
+            "tool_loop_detection = 'calls_unobserved', step_unit = 'model_turn', steps_used = NULL, retries = NULL",
+            row,
+        ),
+        (
+            "a step count with no termination",
+            "termination_reason = NULL, tool_loop_detection = NULL, step_unit = NULL, retries = NULL",
+            row,
+        ),
         ("a NULL step unit", "step_unit = NULL", row),
         ("unknown retries where calls are seen", "retries = NULL", row),
         (
@@ -407,6 +419,15 @@ def main() -> None:
         p1.code_of(
             owner_set(
                 "tool_loop_detection = 'calls_unobserved', step_unit = 'reported_tool_call', steps_used = 3, retries = NULL"
+            )
+        )
+        is None,
+    )
+    check(
+        "... and no count where none exists: an unobserved backend's case invoked with no result",
+        p1.code_of(
+            owner_set(
+                "tool_loop_detection = 'calls_unobserved', step_unit = 'reported_tool_call', steps_used = NULL, retries = NULL"
             )
         )
         is None,

@@ -39,13 +39,17 @@ state -- or `calls_unobserved` -- no call seen at all), the steps it used
 tool call -- for a model-less one; Section 25's step is one iteration of the runtime loop) and
 how many real tool calls retried a call that had raised (`retries`; NULL, never a fabricated 0,
 when no call is seen). `steps_used` is never aggregated or compared across `step_unit` values, and
-a `reported_tool_call` count is the adapter's own unverified claim. It is the queryable source
+a `reported_tool_call` count is the adapter's own unverified claim. `steps_used` is NULL where no
+count exists -- a `calls_unobserved` case that was invoked and returned no result
+(`adapter_exception`, `case_deadline_exceeded`, `adapter_contract_violation`, or an assistant
+loop that raised): it reported nothing, and 0 would be invented. A NULL `steps_used` is excluded
+from steps per task, with the denominator stated (FTF-0618). It is the queryable source
 of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
 a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
 all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
 classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
-runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection,
-steps and unit are set together or not at all; a run recorded before the migration has none,
+runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection and
+unit are set together or not at all, and steps with them except where no count exists; a run recorded before the migration has none,
 and its result document (and `result_sha256`) is unchanged.
 
 Case artifacts (FTF-0614-P1, Section 6.19 `raw_output_uri encrypted` / `tool_trace_uri`): a case
@@ -210,6 +214,10 @@ _REPORTED: Final = "reported_tool_call"
 # a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
 _RUNAWAY_REASONS: Final = frozenset({"loop_detected", "max_steps_exceeded"})
 _MAX_STEPS_STORED: Final = 1_000_000
+# the reasons of a case that was invoked and returned no AdapterInvokeResult
+_NO_RESULT_REASONS: Final = frozenset(
+    {"adapter_exception", "case_deadline_exceeded", "adapter_contract_violation"}
+)
 TERMINATION_COLUMNS: Final = (
     "termination_reason",
     "tool_loop_detection",
@@ -280,7 +288,7 @@ class CaseTermination:
 
     reason: str
     tool_loop_detection: str
-    steps_used: int
+    steps_used: int | None  # None: no count exists (see the module docstring)
     step_unit: str
     retries: int | None  # None exactly when calls are unobserved (unknown, never a fabricated 0)
 
@@ -547,11 +555,19 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
     # retries are unknown exactly when no call is seen: never a fabricated 0
     if (retries is None) is not unobserved:
         raise _fail("invalid_evaluation_run")
-    if type(steps) is not int or not 0 <= steps <= _MAX_STEPS_STORED:
+    if steps is None:
+        # no count exists only where the adapter reported nothing because it was invoked and
+        # returned no result: on the unobserved backend, for a reason that has no result (an
+        # assistant loop that raised is one too); everywhere else the count is known
+        if unit != _REPORTED or (reason not in _NO_RESULT_REASONS and reason != "loop_detected"):
+            raise _fail("invalid_evaluation_run")
+    elif type(steps) is not int or not 0 <= steps <= _MAX_STEPS_STORED:
         raise _fail("invalid_evaluation_run")
+    elif unit == _REPORTED and reason in _NO_RESULT_REASONS:
+        raise _fail("invalid_evaluation_run")  # an invoked case with no result reported no count
     if retries is not None and (type(retries) is not int or not 0 <= retries <= _MAX_STEPS_STORED):
         raise _fail("invalid_evaluation_run")
-    if unit == "tool_dispatch" and retries is not None and retries > steps:
+    if unit == "tool_dispatch" and retries is not None and steps is not None and retries > steps:
         raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
     if reason in _RUNAWAY_REASONS and category != "model_fail":
         raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error

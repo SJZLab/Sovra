@@ -27,6 +27,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -141,7 +142,8 @@ _UPGRADE = [
     f"{_T} ADD COLUMN steps_used INTEGER;",
     f"{_T} ADD COLUMN step_unit VARCHAR(24);",
     f"{_T} ADD COLUMN retries INTEGER;",
-    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_complete CHECK (num_nulls(termination_reason, tool_loop_detection, steps_used, step_unit) IN (0, 4));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_complete CHECK (num_nulls(termination_reason, tool_loop_detection, step_unit) IN (0, 3));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_steps_known CHECK ((termination_reason IS NULL AND steps_used IS NULL) OR (termination_reason IS NOT NULL AND (steps_used IS NOT NULL OR (tool_loop_detection = 'calls_unobserved' AND step_unit = 'reported_tool_call'))));",
     f"{_T} ADD CONSTRAINT ck_evaluation_case_results_retries_known CHECK ((tool_loop_detection IS NULL AND retries IS NULL) OR (tool_loop_detection IS NOT NULL AND (retries IS NULL) = (tool_loop_detection = 'calls_unobserved')));",
     f"{_T} ADD CONSTRAINT ck_evaluation_case_results_step_unit_source CHECK (step_unit IS NULL OR ((step_unit <> 'reported_tool_call' OR tool_loop_detection = 'calls_unobserved') AND (tool_loop_detection <> 'calls_unobserved' OR step_unit IN ('reported_tool_call', 'model_turn'))));",
     f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_reason CHECK (termination_reason IS NULL OR termination_reason IN ({_REASONS_SQL}));",
@@ -162,6 +164,7 @@ _DOWNGRADE = [
             "termination_reason",
             "step_unit_source",
             "retries_known",
+            "steps_known",
             "termination_complete",
         )
     ),
@@ -316,6 +319,51 @@ def part_runner() -> None:
                 "tool_policy_denied", "calls_unobserved", 0, "reported_tool_call", None
             ),
         },
+    )
+    # an unobserved backend's case that was invoked and returned no result reported nothing: no
+    # count exists, so steps_used is NULL (never an invented 0); one that returned a result stores
+    # its reported count (c-02 above: 1), and one refused before invoke a true 0 (above)
+    class _UnobservedNoResult(t15.Unobserved):
+        def __init__(self, how: str) -> None:
+            super().__init__()
+            self._how = how
+
+        def invoke(self, request: Any) -> Any:
+            if self._how == "raises":
+                raise LookupError("boom")
+            if self._how == "hangs":
+                time.sleep(1.0)
+            return "not an AdapterInvokeResult"
+
+    no_result: dict[str, Any] = {}
+    for how, seconds in (("raises", 5.0), ("hangs", 0.2), ("breaks the contract", 5.0)):
+        w = jr.LimitedRuntimeAdapter(_UnobservedNoResult(how), p2.limits(case_seconds=seconds))
+        try:
+            w.invoke(p2._req("k1"))
+        except LookupError:
+            pass
+        no_result[how] = w.case_termination("k1")
+    check(
+        "RUNNER",
+        f"invoked on an unobserved backend with no result: no count exists, steps_used NULL ({no_result})",
+        no_result
+        == {
+            "raises": Term("adapter_exception", "calls_unobserved", None, "reported_tool_call", None),
+            "hangs": Term(
+                "case_deadline_exceeded", "calls_unobserved", None, "reported_tool_call", None
+            ),
+            "breaks the contract": Term(
+                "adapter_contract_violation", "calls_unobserved", None, "reported_tool_call", None
+            ),
+        },
+    )
+    w = jr.LimitedRuntimeAdapter(t15.Unobserved(), p2.limits(max_steps=5))
+    w.invoke(p2._req("c-01"))
+    check(
+        "RUNNER",
+        f"... while an invoked case that returned a result stores its reported count ({w.case_termination('c-01')})",
+        w.case_termination("c-01")
+        == Term("completed", "calls_unobserved", 3, "reported_tool_call", None),
     )
     limited = jr.LimitedRuntimeAdapter(
         jr.build_isolated_tool_backend_adapter(), p2.limits(max_steps=1)
@@ -492,6 +540,38 @@ def part_store() -> None:
             (Term("completed", "calls_unobserved", -1, "reported_tool_call", None),),
         ),
         (
+            "no count for an invoked case with no result where calls are seen",
+            (Term("adapter_exception", "active", None, "tool_dispatch", 0),),
+        ),
+        (
+            "no count for a case that reported (a completed result)",
+            (Term("completed", "calls_unobserved", None, "reported_tool_call", None),),
+        ),
+        (
+            "no count for a step-limit end judged on its reported calls",
+            (Term("max_steps_exceeded", "calls_unobserved", None, "reported_tool_call", None),),
+        ),
+        (
+            "no count for a case refused before invoke",
+            (Term("tool_policy_denied", "calls_unobserved", None, "reported_tool_call", None),),
+        ),
+        (
+            "no count in model turns",
+            (Term("adapter_exception", "calls_unobserved", None, "model_turn", None),),
+        ),
+        (
+            "an invented 0 for an invoked case with no result (adapter_exception)",
+            (Term("adapter_exception", "calls_unobserved", 0, "reported_tool_call", None),),
+        ),
+        (
+            "an invented 0 for a hung case",
+            (Term("case_deadline_exceeded", "calls_unobserved", 0, "reported_tool_call", None),),
+        ),
+        (
+            "an invented 0 for a broken contract",
+            (Term("adapter_contract_violation", "calls_unobserved", 0, "reported_tool_call", None),),
+        ),
+        (
             "a step unit with a trailing space",
             (Term("completed", "active", 1, "tool_dispatch ", 0),),
         ),
@@ -536,7 +616,8 @@ def part_store() -> None:
         terms = (
             *terms[:3],
             Term("error", "active", 1, "model_turn", 4),  # one turn asked for five calls
-            Term("adapter_exception", "calls_unobserved", 0, "reported_tool_call", None),
+            # invoked, no result: no count exists (NULL, never an invented 0)
+            Term("adapter_exception", "calls_unobserved", None, "reported_tool_call", None),
             # S4: a model-driven case on an unobserved backend counts the turns the hook sees
             Term("case_deadline_exceeded", "calls_unobserved", 2, "model_turn", None),
         )
