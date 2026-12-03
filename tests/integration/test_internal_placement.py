@@ -651,6 +651,26 @@ def check_static(t: Texts) -> list[str]:
         and "--disable-security-middleware" not in t["mlflow"],
         "MLflow's Host guard is not exactly mlflow:5000 (or the security middleware is off)",
     )
+    mlflow_env = json.dumps(
+        ((compose.get("services") or {}).get("mlflow") or {}).get("environment")
+    )
+    check(
+        "S10",
+        "MLFLOW_SERVER_" not in mlflow_env and "MLFLOW_SERVER_" not in t["mlflow"],
+        "MLflow's server security settings are overridden from the environment",
+    )
+    # P1-F1: every network service of a deployed entry states the ports it listens on
+    for e in entries:
+        if (
+            e["provision"] == "deployed"
+            and e["kind"] != "one_shot_job"
+            and e["auth"]["method"] != "not_a_network_service"
+        ):
+            check(
+                "S08",
+                sorted(e.get("listens") or {}) == sorted(e["compose_services"]),
+                f"{e['id']}: `listens` does not name exactly its compose services",
+            )
     check(
         "S10",
         "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true" in t["temporal"],
@@ -1058,6 +1078,20 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "MLflow accepting any Host header",
         _sub("mlflow", "\t--allowed-hosts mlflow:5000 \\\n", "\t--allowed-hosts '*' \\\n"),
         "S10",
+    ),
+    (
+        "MLflow's security middleware disabled from the environment",
+        _sub(
+            "compose",
+            "  mlflow:\n",
+            "  mlflow:\n    environment: {MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE: 'true'}\n",
+        ),
+        "S10",
+    ),
+    (
+        "a network service without its listening ports in the inventory",
+        _sub("inventory", "    listens: {redis: [6379]}\n", ""),
+        "S08",
     ),
     (
         "MLflow's security middleware disabled",
@@ -1500,6 +1534,12 @@ def artifact_verdict_faults() -> int:
         "a served route the probe does not call": out(clean, [*rules, ["/new-artifact", "GET"]]),
         "foreign read answered to sovra-factory": out(alter(0, factory=200)),
         "foreign bytes returned with a refusal": out(alter(0, factory_leak=True)),
+        "a filtering route answered with the foreign content": out(
+            alter(0, filters=True, factory=200, admin_sees=True, factory_leak=True)
+        ),
+        "a filtering route whose admin answer lacks the content (vacuous)": out(
+            alter(0, filters=True, factory=200, admin_sees=False)
+        ),
         "no credential answered": out(alter(1, none=200)),
         "foreign write accepted": out(alter(1, factory=200)),
         "the admin cannot read the target": out(alter(0, admin=404)),
@@ -1737,8 +1777,12 @@ def mlflow_artifact_verdict(out: str) -> dict[str, bool]:
     return {
         "every served artifact route is probed, and only those": bool(served) and served == probed,
         "no credential: 401 on every route": all(row["none"] == 401 for row in rows),
-        "sovra-factory on another experiment: 403 on every route, no bytes": all(
-            row["factory"] == 403 and not row.get("factory_leak") and not row.get("none_leak")
+        "sovra-factory on another experiment: 403 on every route (200 only where MLflow filters"
+        " the answer, and then without the content the admin sees), no bytes": all(
+            (row["factory"] == 403 or (row.get("filters") and row["factory"] == 200))
+            and not row.get("factory_leak")
+            and not row.get("none_leak")
+            and (not row.get("filters") or row.get("admin_sees") is True)
             for row in rows
         ),
         "the admin reads every foreign target (the targets are real)": all(
@@ -2517,17 +2561,34 @@ EOF""",
         if e.get("front_door")
         for svc in e["compose_services"]
     }
-    listened, reached, probed = {}, [], 0
-    for svc, cid in running_containers(env).items():
+    listened, reached, probed, door_reached = {}, [], 0, []
+    running = running_containers(env)
+    for svc, cid in running.items():
         ports = container_listeners(cid)
         listened[svc] = ports
         for net, ip in container_addresses(cid).items():
             for port in ports:
                 probed += 1
-                if host_open(ip, port) and not (
-                    net == f"{PROJECT}_edge" and door_port.get(svc) == port
-                ):
+                answered = host_open(ip, port)
+                if net == f"{PROJECT}_edge" and door_port.get(svc) == port:
+                    if answered:
+                        door_reached.append(svc)
+                elif answered:
                     reached.append(f"{svc} {net} {ip}:{port}")
+    compose_doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    unprofiled = {s for s in declared if not (compose_doc["services"].get(s) or {}).get("profiles")}
+    live_check(
+        "P09",
+        "every declared long-running service outside a profile is running",
+        unprofiled <= set(running),
+        sorted(unprofiled - set(running)),
+    )
+    live_check(
+        "P09",
+        "the same host probe does reach each front door on its own edge address and port",
+        sorted(door_reached) == sorted(door_port),
+        (door_reached, door_port),
+    )
     live_check(
         "P09",
         "every running container's listening ports are exactly the inventory's `listens`",

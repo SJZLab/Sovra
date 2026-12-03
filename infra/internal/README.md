@@ -10,8 +10,12 @@ statically and then live.
 - **Docker Engine 28.0 or later.** The `data`, `control`, `review` and `secrets` networks are
   internal *and* gateway-isolated (`com.docker.network.bridge.gateway_mode_ipv4: isolated`), so the
   host has no address on them and cannot reach a store directly. An older engine refuses or
-  silently ignores the option. Check with `docker version --format '{{.Server.Version}}'` before the
-  first start; the placement test's P09 fails if the host can reach any container port.
+  silently ignores the option (the `isolated` mode shipped in 28.0.0, moby/moby#49262). Check with
+  `docker version --format '{{.Server.Version}}'` before the first start; the placement test's P09
+  fails if the host can reach any container port.
+- **Upgrading a running placement.** Compose refuses to reuse a network whose options changed
+  ("network ... has incorrect option"). Run `docker compose -f infra/internal/compose.yaml down`
+  (without `-v`, so volumes are kept) before the first `up` with the isolated networks.
 - IPv6 is not enabled on any network, so there is no IPv6 gateway to isolate.
 - Only the two front doors publish ports: the API on 8080 and the web UI on 3000, both bound to
   `SOVRA_FRONT_DOOR_ADDRESS` (default `127.0.0.1`).
@@ -34,7 +38,8 @@ Without a proxy, leave it unset.
 
 OpenBao starts sealed and uninitialised. Before initialisation, `/v1/sys/init` is reachable only from
 the `secrets` network, whose one member is OpenBao itself, and the host has no address on that
-network. Initialise it from inside its own container:
+network. Anyone with access to the host's Docker API can still attach a container to that network,
+so Docker API access is the operator boundary here. Initialise it from inside its own container:
 
 ```sh
 docker compose -f infra/internal/compose.yaml exec -e BAO_ADDR=http://127.0.0.1:8200 openbao bao operator init

@@ -59,12 +59,15 @@ entries:
       client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
       {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
       this flag equal to what the client supports.
+      MLflow 3.18 also refuses any Host header but `mlflow:5000` (--allowed-hosts): a binding's
+      approved endpoint must be exactly http://mlflow:5000, not another name or a port-less URL.
   - id: vllm
     kind: component_service
     owner: vllm
     provision: deployed
     placement: isolated
     compose_services: [vllm]
+    listens: {vllm: [8000]}
     image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
     auth: {method: api_key, principals: [sovra-vllm], tls: false}
     backup: none (serves verified artifacts from the read-only model volume)

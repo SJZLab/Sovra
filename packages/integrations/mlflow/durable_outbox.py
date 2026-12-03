@@ -323,11 +323,12 @@ def client_from_binding(
         raise TrackingRejectedError(f"binding endpoint is not usable: {exc}") from None
 
 
-# A secret that starts as a JSON object, array or string (after any leading whitespace or a
-# byte-order mark) is a structured credential, never a Bearer token: a stray space, a BOM or a
-# `["user", "pass"]` pair must not send the password inside a Bearer header. Only the exact
-# basic object is accepted; every other such value is refused (FTF-R008-P1-F1, A5).
-_JSON_SHAPED = re.compile(r'[\s\ufeff]*[{\["]')
+# A secret that starts as a JSON object, array or string (after any leading whitespace, a
+# byte-order mark, a zero-width space or a word joiner) is a structured credential, never a
+# Bearer token: such a prefix or a `["user", "pass"]` pair must not send the password inside a
+# Bearer header. Only the exact basic object is accepted; every other such value is refused
+# (FTF-R008-P1-F1, A5).
+_JSON_SHAPED = re.compile(r'[\s\ufeff\u200b\u2060]*[{\["]')
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

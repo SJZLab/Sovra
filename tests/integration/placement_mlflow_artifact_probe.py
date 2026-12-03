@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -31,9 +32,11 @@ FACTORY = ("sovra-factory", os.environ["FACTORY_PW"])
 SECRET_BYTES = b"SOVRA-FOREIGN-ARTIFACT-BYTES"
 
 
-def call(method, path, who=None, body=None, raw=None, ctype="application/json"):
+def call(method, path, who=None, body=None, raw=None, ctype="application/json", headers=None):
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(BASE + path, method=method, data=data)
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
     if who is not None:
         token = base64.b64encode(f"{who[0]}:{who[1]}".encode()).decode()
         req.add_header("Authorization", "Basic " + token)
@@ -88,14 +91,52 @@ def make_trace(experiment_id: str) -> str:
     return trace_id
 
 
+# A Flask view reads the artifact store (or trace data kept there) when its source names one of
+# these; such a route is in scope even when "artifact" is not in its path (traces/get, batchGet).
+_READS_ARTIFACTS = re.compile(
+    r"artifact_repo|_get_artifact_repo|download_artifacts|_get_trace_artifact|get_trace\b"
+    r"|batch_get_traces"
+)
+
+
 def routes() -> list[list[str]]:
+    """Every artifact-serving (rule, method) the installed server registers: Flask rules whose
+    path names an artifact or whose view reads the artifact store, and the native ASGI (FastAPI)
+    routes, which answer before Flask, keyed `asgi:<path>`: those naming an artifact, and the
+    OTLP trace ingest."""
+    import inspect
+
     from mlflow.server import app
+    from mlflow.server.fastapi_app import create_fastapi_app
 
     found = set()
     for rule in app.url_map.iter_rules():
-        if "artifact" in rule.rule:
+        try:
+            source = inspect.getsource(inspect.unwrap(app.view_functions[rule.endpoint]))
+        except (OSError, TypeError):
+            source = ""
+        if "artifact" in rule.rule or _READS_ARTIFACTS.search(source):
             for method in sorted(rule.methods - {"HEAD", "OPTIONS"}):
                 found.add((rule.rule, method))
+
+    asgi = create_fastapi_app(app)
+
+    def walk(items, prefix=""):
+        for item in items:
+            if getattr(item, "methods", None) and getattr(item, "path", None):
+                yield prefix + item.path, item.methods
+            sub = getattr(item, "original_router", None) or getattr(item, "router", None)
+            if sub is not None and sub is not asgi.router:
+                yield from walk(sub.routes, prefix + (getattr(item, "prefix", "") or ""))
+
+    seen_asgi = 0
+    for path, methods in walk(asgi.routes):
+        seen_asgi += 1
+        if "artifact" in path or path.endswith("/traces"):
+            for method in sorted(set(methods) - {"HEAD", "OPTIONS"}):
+                found.add(("asgi:" + path, method))
+    if not seen_asgi:
+        raise SystemExit("no ASGI route enumerated: the route walk no longer matches this MLflow")
     return sorted([list(r) for r in found])
 
 
@@ -272,17 +313,72 @@ def main() -> int:
             True,
         ),
     ]
+    # trace content (span data) is served on routes without "artifact" in the path
+    for pre in ("/api", "/ajax-api"):
+        table += [
+            (
+                f"{pre}/3.0/mlflow/traces/get",
+                "GET",
+                f"{pre}/3.0/mlflow/traces/get?trace_id={trace_id}",
+                None,
+                None,
+                True,
+            ),
+            (
+                f"{pre}/3.0/mlflow/traces/batchGet",
+                "GET",
+                f"{pre}/3.0/mlflow/traces/batchGet?trace_ids={trace_id}",
+                None,
+                None,
+                True,
+            ),
+        ]
+    # the native ASGI routes answer these URLs before Flask: the same requests, keyed by them
+    for pre in ("/api", "/ajax-api"):
+        ma = f"{pre}/2.0/mlflow-artifacts/artifacts"
+        table += [
+            (
+                f"asgi:{ma}/{{artifact_path:path}}",
+                "GET",
+                f"{ma}/{foreign}/secret.txt",
+                None,
+                None,
+                True,
+            ),
+            (
+                f"asgi:{ma}/{{artifact_path:path}}",
+                "PUT",
+                f"{ma}/{foreign}/intruder.txt",
+                None,
+                b"intruder",
+                False,
+            ),
+        ]
+    # OTLP ingest: spans written into the admin's experiment
+    otlp = {"x-mlflow-experiment-id": eid}
+    table.append(("asgi:/v1/traces", "POST", "/v1/traces", None, b"", False, otlp))
+    markers = (SECRET_BYTES, b"secret.txt", b"sovra-foreign-span", trace_id.encode())
     results = []
-    for rule, method, path, body, raw, read in table:
+    for entry in table:
+        rule, method, path, body, raw, read = entry[:6]
+        headers = entry[6] if len(entry) > 6 else None
         row = {"rule": rule, "method": method, "read": read}
+        ctype = "application/json"
+        if raw is not None:
+            ctype = "application/x-protobuf" if headers else "application/octet-stream"
         for who_name, who in (("none", None), ("factory", FACTORY)):
-            ctype = "application/octet-stream" if raw is not None else "application/json"
-            status, payload = call(method, path, who, body, raw, ctype)
+            status, payload = call(method, path, who, body, raw, ctype, headers)
             row[who_name] = status
-            if SECRET_BYTES in payload or b"secret.txt" in payload:
+            if any(m in payload for m in markers):
                 row[who_name + "_leak"] = True
         if read:
-            row["admin"] = call(method, path, ADMIN)[0]
+            status, payload = call(method, path, ADMIN, headers=headers)
+            row["admin"] = status
+            # the admin's answer carries the foreign content, so a 200 without it is a real refusal
+            row["admin_sees"] = any(m in payload for m in markers)
+        if rule.endswith("/traces/batchGet"):
+            # MLflow answers 200 and drops traces the caller cannot read (redact_batch_trace_*)
+            row["filters"] = True
         results.append(row)
     own_rows = {
         "get-artifact": f"/get-artifact?path=mine.txt&run_uuid={own_rid}",
