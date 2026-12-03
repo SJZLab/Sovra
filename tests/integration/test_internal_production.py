@@ -1416,6 +1416,7 @@ print('wrong=' + t(lambda: c(os.environ['AK'], 'wrong-secret').head_bucket(Bucke
         "factory-api",
         """
 from packages.security import privacy_boundary as pb
+from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
 b = pb.runtime_private_boundary()
 def kind(surface, url):
     return pb.classify_destination(b, surface, url).destination.kind
@@ -1424,7 +1425,9 @@ print('undeclared=' + kind('data', 'https://example.invalid/'))
 try:
     pb.boundary_fetch(b, 'data', 'https://example.invalid/', organization_profile='zero_egress', project_profile='zero_egress')
     print('fetch=answered')
-except pb.PrivacyBoundaryError as e:
+except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
+    # zero_egress: the profile refuses the external route first, the boundary otherwise; both
+    # before any socket opens.
     print('fetch=refused:' + e.code)
 """,
     )
