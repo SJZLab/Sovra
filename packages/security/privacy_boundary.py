@@ -1173,6 +1173,10 @@ def send_boundary_telemetry(
     )
 
 
+# One socket read of a metered boundary stream (FTF-H012-P3-F1).
+_READ_STEP = 64 * 1024
+
+
 class BoundaryStream(AbstractContextManager["BoundaryStream"]):
     """An open in-boundary response whose body the caller reads in pieces.
 
@@ -1220,16 +1224,35 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
             self._meter.stop()
         return data
 
+    def _read_metered(self, amt: int | None) -> tuple[bytes, bool]:
+        """Reads `amt` bytes (all, for None) one socket read at a time, metering each, so a
+        rate floor binds inside one large read and not only between reads. Returns the data
+        and whether the body ended."""
+        if amt == 0:
+            return b"", False
+        parts: list[bytes] = []
+        got = 0
+        while amt is None or got < amt:
+            want = _READ_STEP if amt is None else min(amt - got, _READ_STEP)
+            try:
+                chunk = self._response.read1(want)
+            except (OSError, HTTPException, ValueError):
+                if self._meter.expired:
+                    raise BoundaryDeadlineError(
+                        "in-boundary response exceeded its time budget"
+                    ) from None
+                raise BoundaryTransportError("in-boundary read failed") from None
+            self._metered(chunk)
+            if not chunk:
+                return b"".join(parts), True
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts), False
+
     def read(self, amt: int | None = None) -> bytes:
-        try:
-            data = self._response.read(amt)
-        except (OSError, HTTPException, ValueError):
-            if self._meter.expired:
-                raise BoundaryDeadlineError(
-                    "in-boundary response exceeded its time budget"
-                ) from None
-            raise BoundaryTransportError("in-boundary read failed") from None
-        data = self._metered(data)
+        data, ended = self._read_metered(amt)
+        if ended and (self._response.length or 0) > 0:
+            raise BoundaryTransportError("in-boundary response ended early") from None
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.

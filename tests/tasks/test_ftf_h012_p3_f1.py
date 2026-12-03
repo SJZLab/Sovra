@@ -94,7 +94,9 @@ PAGE = b'{"items": [{"id": 1}, {"id": 2}], "next": null}'
 
 class _Drip(socketserver.BaseRequestHandler):
     """Answers by path. /hdrip: the status line and headers one byte per 50 ms. /bdrip: headers
-    at once, then the body one byte per 100 ms. /slow: 10 bytes per 100 ms (100 B/s). /fast: a
+    at once, then the body one byte per 100 ms. /cdrip: the same with no Content-Length (the body
+    ends when the connection closes, so a cut body reads as a clean end). /short: 100 bytes of the
+    declared body, then a close. /slow: 10 bytes per 100 ms (100 B/s). /fast: a
     200 kB body at once. /rest/*: the same, as a REST page with its version header."""
 
     def handle(self) -> None:
@@ -117,6 +119,9 @@ class _Drip(socketserver.BaseRequestHandler):
             + b"Connection: close\r\n\r\n"
         )
         mode = path.rsplit("/", 1)[-1]
+        if mode == "cdrip":
+            head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+            mode = "bdrip"
         try:
             if mode == "hdrip":
                 for byte in head:
@@ -128,6 +133,8 @@ class _Drip(socketserver.BaseRequestHandler):
                 for byte in body:
                     self.request.sendall(bytes([byte]))
                     time.sleep(0.1)
+            elif mode == "short":
+                self.request.sendall(head + body[:100])
             elif mode == "slow":
                 self.request.sendall(head)
                 for at in range(0, len(body), 10):
@@ -214,6 +221,34 @@ def part_g() -> None:
         cid,
         f"a buffered body past its total is BodyTooSlowError ({type(got).__name__}, {took:.2f} s)",
         isinstance(got, og.BodyTooSlowError) and took < 2.0,
+    )
+    # A close-delimited body cut by the watchdog ends like a complete one; the meter's mark,
+    # not the read, is what makes it a failure.
+    got, took = timed(
+        lambda: og.guarded_fetch(f"{BASE}/cdrip", POLICY, body_budget=og.BodyBudget(total_s=0.5))
+    )
+    check(
+        cid,
+        f"a buffered close-delimited body past its total is BodyTooSlowError, never a short body "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.BodyTooSlowError) and took < 2.0,
+    )
+    # The read-side total: a read after the total is refused even when the watchdog has not
+    # run yet (a 60 s timer cannot be what fires here; the clock is moved past it).
+    aborted: list[bool] = []
+    meter = og.BodyMeter(lambda: aborted.append(True), og.BodyBudget(total_s=60.0))
+    real_monotonic = og.time.monotonic
+    og.time.monotonic = lambda: real_monotonic() + 61.0
+    try:
+        got = outcome(lambda: meter.check(1))
+    finally:
+        og.time.monotonic = real_monotonic
+        meter.stop()
+    check(
+        cid,
+        f"a read after the total is BodyTooSlowError and aborts, before the watchdog runs "
+        f"({type(got).__name__}, {aborted})",
+        isinstance(got, og.BodyTooSlowError) and aborted == [True],
     )
     floor = og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5)
     got, took = timed(
@@ -407,6 +442,49 @@ def part_b() -> None:
         cid,
         f"open_boundary_stream: a body past its total is BoundaryDeadlineError ({type(got).__name__}, {took:.2f} s)",
         isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: drain(
+            pb.open_boundary_stream(
+                declared,
+                "source",
+                f"{BASE}/cdrip",
+                body_budget=og.BodyBudget(total_s=0.5),
+                **PROFILES,
+            )
+        )
+    )
+    check(
+        cid,
+        f"open_boundary_stream: a close-delimited body past its total is BoundaryDeadlineError, "
+        f"never a clean end ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+    for amt in (None, 4096):
+        with pb.open_boundary_stream(declared, "source", f"{BASE}/short", **PROFILES) as cut:
+            got = outcome(partial(cut.read, amt))
+        check(
+            cid,
+            f"open_boundary_stream: a body cut short of its Content-Length is a transport "
+            f"failure on the first read({amt}), never a short body ({type(got).__name__})",
+            type(got) is pb.BoundaryTransportError,
+        )
+    got, took = timed(
+        lambda: drain(
+            pb.open_boundary_stream(
+                declared,
+                "source",
+                f"{BASE}/slow",
+                body_budget=og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5),
+                **PROFILES,
+            )
+        )
+    )
+    check(
+        cid,
+        f"open_boundary_stream: a body under its floor is BoundaryDeadlineError long before its "
+        f"total ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 5.0,
     )
     got, took = timed(
         lambda: pb.boundary_fetch(declared, "source", f"{BASE}/hdrip", deadline=0.5, **PROFILES)
