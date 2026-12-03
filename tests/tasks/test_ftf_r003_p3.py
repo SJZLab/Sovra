@@ -34,6 +34,7 @@ import functools
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -81,6 +82,13 @@ BASE = "base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight"
 def check(description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # scripts/mutation_gate.py sets this only while a mutant is under test, never for the
+            # baseline: the first failed check already kills the mutant, so stop here instead of
+            # running the real-child suites to the end. The failure is recorded first, so even a
+            # caller that swallowed this exit could not turn the run into a pass.
+            print(FAILURES[-1])
+            sys.exit(1)
 
 
 def expect(
