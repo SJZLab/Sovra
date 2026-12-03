@@ -84,6 +84,13 @@ CID = "FTF-R003-P2"
 def check(description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # scripts/mutation_gate.py sets this only while a mutant is under test, never for the
+            # baseline: the first failed check already kills the mutant, so stop here instead of
+            # running the real-child suites to the end. The failure is recorded first, so even a
+            # caller that swallowed this exit could not turn the run into a pass.
+            print(FAILURES[-1])
+            sys.exit(1)
 
 
 def requirements(root: Path) -> EnvironmentRequirements:
@@ -264,10 +271,22 @@ def compiled_job(
     return case, compiled, prepared.job_directory
 
 
+# FTF-R003-P3: the supervisor runs the preflight child (`-I <preflight_step.py> <config> <scratch>`)
+# before the trainer and the checkpoint content child (`-I <checkpoint_check.py> <dir>...`) before
+# load-back. These stand-ins answer both with correct verdicts (the synthetic checkpoints hold
+# placeholder bytes); the refusals of both are FTF-R003-P3's tests.
+PREFLIGHT_STUB = Path(__file__).resolve().with_name("ftf_r003_preflight_stub.py")
+CHECKPOINT_STUB = Path(__file__).resolve().with_name("ftf_r003_checkpoint_stub.py")
+PREFLIGHT_STANDIN = (
+    f'case "$2" in *preflight_step.py) exec {sys.executable} {PREFLIGHT_STUB} "$3";;\n'
+    f'  *checkpoint_check.py) shift 2; exec {sys.executable} {CHECKPOINT_STUB} "$@";; esac\n'
+)
+
+
 def interpreter(body: str) -> str:
     """An executable stand-in for the interpreter, receiving the supervisor's exact argv."""
     path = Path(tempfile.mkdtemp(prefix="ftfr003-interp-")) / "python"
-    path.write_text("#!/bin/bash\n" + body)
+    path.write_text("#!/bin/bash\n" + PREFLIGHT_STANDIN + body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return str(path)
 
