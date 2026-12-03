@@ -1015,6 +1015,16 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
             "network": "10.0.0.0/8",
         }
     ]
+    # FTF-H027-P3b: and the configured LiteLLM gateway on its gateway surface (start check).
+    document["surfaces"]["gateway"] = [
+        {
+            "name": "litellm",
+            "scheme": "https",
+            "host": "litellm.internal.example",
+            "port": 443,
+            "network": "10.0.0.0/8",
+        }
+    ]
     with_idp = Path(tempfile.mkdtemp(prefix="ftf0103a-")) / "boundary.yaml"
     with_idp.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     refused: BaseException | None = None
@@ -1036,6 +1046,7 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
             {
                 "SOVRA_OIDC_TOKEN_ENDPOINT": "https://idp.internal.example:443/token",
                 "SOVRA_OIDC_JWKS_URI": "https://idp.internal.example:443/jwks",
+                "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example:443",
                 "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app:s3cr3t@127.0.0.1:5432/sovra",
             }
         )
@@ -1045,6 +1056,7 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
                 {
                     "SOVRA_OIDC_TOKEN_ENDPOINT": "https://idp.internal.example:443/token",
                     "SOVRA_OIDC_JWKS_URI": "https://idp.internal.example:443/jwks",
+                    "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example:443",
                 }
             )
         except PlatformDatabaseNotPermittedError as exc:

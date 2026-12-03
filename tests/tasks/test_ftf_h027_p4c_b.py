@@ -1395,21 +1395,22 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("workers/evaluation/llm_judge_grader.py", "_judge_fetch"): "routed: judge",
     ("workers/training/object_store_probe.py", "_open"): "routed: training",
     ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
-    ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
-        "excluded: local-stack operator readiness probe (P3b local stack)"
-    ),
     # FTF-1003-P3: the serving controller's bounded front relays a client's request to the
     # engine it supervises on loopback -- not an egress, no boundary surface applies. Accepted
-    # only as a PROVEN loopback relay (FTF-1804 F35 loopback_proof), never as a named skip.
+    # only as a PROVEN loopback relay (FTF-1804 F37 loopback_proof), never as a named skip.
     # Statically, `test_front_relay_pinned` reddens this sweep if the relay's target expression,
     # the guard that decides on it, the ENGINE_HOST literal or the single store of the engine
     # port changes. At run time, test_ftf_1003_p3's `relay_target_proof` proves what the static
     # pin cannot: the guard's own verdicts, the forwarded headers, and a transport reached by
     # another spelling (`getattr(socket, ...)`).
     ("workers/deploy/adapters/vllm_adapter/serving_front.py", "_relay"): (
-        "proven loopback relay to the controller's own engine (FTF-1003-P3; FTF-1804 F35"
+        "proven loopback relay to the controller's own engine (FTF-1003-P3; FTF-1804 F37"
         " loopback_proof; target pinned by test_front_relay_pinned)"
     ),
+    # FTF-H027-P3b: the readiness probe, one connector per surface (connect_in_boundary when set).
+    ("apps/api/app/config/docker_local_stack.py", "_connect_data"): "routed: data",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_history"): "routed: history",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_gateway"): "routed: gateway",
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
@@ -1596,7 +1597,7 @@ def test_front_relay_pinned() -> None:
     check(
         cid,
         "the sweep exclusion names its proof",
-        "FTF-1804 F35 loopback_proof" in SWEEP_ALLOWED[(FRONT_RELAY, "_relay")],
+        "FTF-1804 F37 loopback_proof" in SWEEP_ALLOWED[(FRONT_RELAY, "_relay")],
     )
     faults = {
         "target from a header": (FRONT_RELAY_TARGET, "(handler.headers.get('Host'), 80)"),
