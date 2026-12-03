@@ -27,6 +27,7 @@ its own (roles are cluster-wide). Run: `uv run python3 tests/integration/test_ft
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -111,6 +112,7 @@ def _function_body(sql: str) -> str:
 # due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
 GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
 GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+GPU_DEVICES_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
 
 
 class ScriptedHost:
@@ -126,6 +128,16 @@ class ScriptedHost:
         argv = tuple(argv)
         self.calls.append(argv)
         out = self.answers.get(argv)
+        if argv == GPU_DEVICES_ARGV:
+            # FTF-0809-P3's per-pass GPU check: the devices of the same compute-apps listing.
+            apps = self.answers.get(GPU_APPS_ARGV)
+            out = (
+                None
+                if apps is None
+                else "".join(
+                    line.split(",")[0].strip() + "\n" for line in apps.splitlines() if line.strip()
+                )
+            )
         if out is None:
             return CommandResult(returncode=9, stdout="", stderr="simulated failure")
         return CommandResult(returncode=0, stdout=out, stderr="")
@@ -688,6 +700,81 @@ def main() -> None:
         and lines[0].get("status") == "BLOCKED"
         and [e.get("code") for e in events if e.get("event") == "sweeper_alert"]
         == ["organizations_not_configured"],
+    )
+
+    # --- FTF-0809-P3-F1: an unfinished local record is re-driven by the next pass ---
+    # A pass killed after the release and before the CLEARED write leaves the record TERMINATING
+    # with the lease released (the claim list no longer shows it). Each organization's record is
+    # written through its own tenant's store, as a crashed run would have left it.
+    from workers.training import verified_termination as vt
+    from workers.training.reconciliation_binding import SqlReconciliationStore
+
+    stranded: dict[str, Any] = {}
+    for org, leases, holder, n in (
+        (org_a, leases_a, "holder-f1-a", 0),
+        (org_b, leases_b, "holder-f1-b", 3),
+    ):
+        lease = acquire(leases, holder, n)
+        store = SqlReconciliationStore(
+            factory, org, scope=vt.scope_digest("local_nvidia"), request_id="req-f1"
+        )
+        key = f"{org}/{lease.lease_id}/{lease.lease_id}"
+        asyncio.run(store.read(key))
+        asyncio.run(
+            store.write(
+                vt.ReconciliationRecord(
+                    key=key,
+                    organization_id=str(org),
+                    project_id="unbound",
+                    job_id=lease.lease_id,
+                    lease_id=lease.lease_id,
+                    provider="local_nvidia",
+                    state="TERMINATING",
+                    attempts=0,
+                    last_code="intent",
+                    pending_charges_open=True,
+                    request_id="req-f1",
+                )
+            )
+        )
+        leases.release(
+            uuid.UUID(lease.lease_id), holder_ref=holder, fencing_epoch=lease.fencing_epoch
+        )
+        stranded[str(org)] = lease
+    a_lease, b_lease = stranded[str(org_a)], stranded[str(org_b)]
+    seen_by_a = asyncio.run(
+        SqlReconciliationStore(
+            factory, org_a, scope=vt.scope_digest("local_nvidia"), request_id="req-f1-list"
+        ).list_open("local_nvidia")
+    )
+    check(
+        "F1: as sovra_app, organization A's open local records do not include B's",
+        b_lease.lease_id not in {r.lease_id for r in seen_by_a}
+        and a_lease.lease_id in {r.lease_id for r in seen_by_a},
+    )
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        f"F1: the next pass re-drives A's TERMINATING record of a released lease to CLEARED "
+        f"(charge closed), exit 0 ({rc} {by_lease} {record_of(a_lease.lease_id)})",
+        rc == 0
+        and by_lease.get(a_lease.lease_id) == "record_cleared"
+        and [(r["state"], r["pending_charges_open"]) for r in record_of(a_lease.lease_id)]
+        == [("CLEARED", False)],
+    )
+    check(
+        "F1: ...B's open record is neither seen nor touched by A's pass (still TERMINATING)",
+        b_lease.lease_id not in by_lease
+        and [r["state"] for r in record_of(b_lease.lease_id)] == ["TERMINATING"],
+    )
+    rc, lines, events = cli("--organization-id", str(org_b), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        "F1: B's own pass clears B's record",
+        by_lease.get(b_lease.lease_id) == "record_cleared"
+        and [r["state"] for r in record_of(b_lease.lease_id)] == ["CLEARED"],
     )
 
     # --- downgrade: refused while a claim row exists, then exact ---

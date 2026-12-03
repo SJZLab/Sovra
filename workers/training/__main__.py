@@ -1549,6 +1549,29 @@ def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
     return frozenset(devices)
 
 
+def _overrun_line(request_id: str) -> bytes:
+    """FTF-0809-P3-F1: the one content-free `sweeper_alert` an overrunning pass leaves on stderr,
+    built before the pass so the signal handler only writes bytes and exits."""
+    event = emit_event(
+        "sweeper_alert",
+        {"request_id": request_id, "provider": "local_nvidia", "code": "pass_overrun"},
+    )
+    return (json.dumps({"event": event.kind, **event.fields}, sort_keys=True) + "\n").encode()
+
+
+def _overrun_handler(line: bytes) -> Callable[[int, object], None]:
+    """Async-signal-simple: write the prepared line, then end the process with EXIT_BLOCKED
+    (os._exit: no cleanup runs, so no liveness file is written on the way out)."""
+
+    def handle(_signum: int, _frame: object) -> None:
+        try:
+            os.write(2, line)
+        finally:
+            os._exit(EXIT_BLOCKED)
+
+    return handle
+
+
 def _write_liveness(path: str, status: str, at: float) -> None:
     """Time and status only (no organization, lease or device), replaced atomically."""
     target = Path(path)
@@ -1606,11 +1629,13 @@ def _device_lease_sweep(
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
+            request_id = f"sweep-{uuid.uuid4()}"
             if liveness:
+                signal.signal(signal.SIGALRM, _overrun_handler(_overrun_line(request_id)))
                 signal.alarm(int(every * PASS_DEADLINE_FACTOR))
             result = await sweeper.sweep_local(
                 organizations,
-                request_id=f"sweep-{uuid.uuid4()}",
+                request_id=request_id,
                 claims_for=lambda org: UNBEATEN_CLAIMS(environ, _canonical_uuid(org)),
                 port_for=port_for,
                 store_for=store_for,
@@ -1621,6 +1646,9 @@ def _device_lease_sweep(
                 max_attempts=attempts,
                 gpu_devices=lambda: _gpu_compute_devices(probe_host),
                 active_devices_for=active_devices_for,
+                leases_for=lambda org: cast(
+                    "sweeper.LocalLeases", LEASE_STORE(environ, _canonical_uuid(org))
+                ),
             )
             if liveness:
                 signal.alarm(0)

@@ -117,6 +117,9 @@ CLASSES: Final = (
     # longer past its window or it was released meanwhile), and one claimed and cleared.
     "claim_lost",
     "unbeaten_cleared",
+    # FTF-0809-P3-F1: an unfinished local record (TERMINATING / RECONCILIATION_REQUIRED) cleared
+    # by the pass's re-drive.
+    "record_cleared",
 )
 
 # Closed alert codes (packages/security/content_free_telemetry.SWEEPER_ALERT_CODES).
@@ -141,6 +144,7 @@ ALERT_CODES: Final = (
     "unsigned_job_claims_lease",
     "organizations_not_configured",
     "unattributed_gpu_process",
+    "pass_overrun",
 )
 
 # A signed Job's class that also raises an alert (and which alert).
@@ -957,6 +961,13 @@ class LocalClaims(Protocol):
     def claimed_unbeaten(self, provider: str) -> object: ...
 
 
+class LocalLeases(Protocol):
+    """FTF-0809-P3-F1: one organization's local lease store, read for a re-driven record's holder
+    and fencing epoch (`LeaseStoreRefused` for a refused read)."""
+
+    def get(self, lease_id: uuid.UUID) -> object: ...
+
+
 @dataclass(frozen=True)
 class LocalSweepResult:
     organizations: tuple[tuple[str, SweepResult], ...]
@@ -1039,6 +1050,7 @@ async def sweep_local(
     max_attempts: int = vt.DEFAULT_MAX_ATTEMPTS,
     gpu_devices: Callable[[], frozenset[str]] | None = None,
     active_devices_for: Callable[[str], frozenset[str]] | None = None,
+    leases_for: Callable[[str], LocalLeases | None] | None = None,
 ) -> LocalSweepResult:
     """One pass over the configured organizations' local device leases that NEVER beat (FTF-0802
     reaps the ones that stopped beating). Each is claimed first (0057: the claim and a late first
@@ -1092,6 +1104,7 @@ async def sweep_local(
                     monotonic=monotonic,
                     on_event=on_event,
                     max_attempts=max_attempts,
+                    leases_for=leases_for,
                 ),
             )
         )
@@ -1108,6 +1121,24 @@ async def sweep_local(
         unattributed_devices=unattributed,
         gpu_blocked=blocked,
     )
+
+
+async def _local_lease_row(leases: LocalLeases | None, lease_id: str) -> tuple[str, int] | str:
+    """FTF-0809-P3-F1: the holder and fencing epoch a re-driven local record is terminated under
+    (FTF-0802-F1: a local terminate names both). No store or a store fault is
+    `lease_store_unavailable`; a lease the store does not hold is `lease_record_missing`."""
+    if leases is None:
+        return "lease_store_unavailable"
+    try:
+        row = await asyncio.to_thread(leases.get, uuid.UUID(lease_id))
+    except LeaseStoreRefused:
+        return "lease_record_missing"
+    except Exception:  # noqa: BLE001
+        return "lease_store_unavailable"
+    holder, epoch = getattr(row, "holder_ref", None), getattr(row, "fencing_epoch", None)
+    if not isinstance(holder, str) or type(epoch) is not int:
+        return "lease_store_unavailable"
+    return holder, epoch
 
 
 async def _gpu_check(
@@ -1159,6 +1190,7 @@ async def _sweep_local_org(
     monotonic: Callable[[], float],
     on_event: Callable[[Mapping[str, object]], None],
     max_attempts: int,
+    leases_for: Callable[[str], LocalLeases | None] | None = None,
 ) -> SweepResult:
     raised: list[str] = []
     undelivered = 0
@@ -1185,7 +1217,7 @@ async def _sweep_local_org(
             findings=tuple(findings),
             alerts=tuple(raised),
             alerts_undelivered=undelivered,
-            # Every terminate comes after the last point a pass can block: none to report here.
+            terminations=tuple(terminations),
             provider=LOCAL,
         )
 
@@ -1256,6 +1288,66 @@ async def _sweep_local_org(
             await alert("orphan_termination_refused", lease_id)
         # RECONCILIATION_REQUIRED raised FTF-0808's own alert; the claim row keeps it in the
         # next pass's claimed list, so it is re-driven until it clears.
+        findings.append(SweepFinding(lease_id, "orphan_unresolved", result.code))
+
+    # FTF-0809-P3-F1: this organization's unfinished local records (a pass, a service or an
+    # operator CLI that died between the intent write and CLEARED, an earlier
+    # RECONCILIATION_REQUIRED) are re-driven here, every pass, through the same verified path.
+    # A released lease reads back absent and the record clears; one that cannot be cleared is
+    # alerted and makes the pass need attention. Records this pass already worked are skipped.
+    handled = {f.lease_id for f in findings}
+    try:
+        open_records = await getattr(store, "list_open")(LOCAL)  # noqa: B009
+    except Exception:  # noqa: BLE001 -- an unreadable record list is never "none open"
+        return await blocked("reconciliation_store_unavailable")
+    if not isinstance(open_records, list) or len(open_records) > MAX_OPEN_RECORDS:
+        return await blocked("reconciliation_store_unavailable")
+    leases: LocalLeases | None = None
+    for record in open_records:
+        if not isinstance(record, vt.ReconciliationRecord):
+            return await blocked("reconciliation_store_unavailable")
+        if (record.organization_id, record.provider) != (org, LOCAL) or not {
+            record.lease_id
+        }.isdisjoint(handled):
+            continue
+        if leases is None:
+            try:
+                leases = leases_for(org) if leases_for is not None else None
+            except Exception:  # noqa: BLE001 -- no lease store: the record cannot be worked
+                leases = None
+        lease_id = record.lease_id
+        row = await _local_lease_row(leases, lease_id)
+        if isinstance(row, str):
+            await alert(row, lease_id)
+            findings.append(SweepFinding(lease_id, "orphan_unresolved", row))
+            continue
+        holder, epoch = row
+        request = vt.TerminationRequest(
+            organization_id=org,
+            project_id=record.project_id,
+            job_id=record.job_id,
+            lease_id=lease_id,
+            provider=LOCAL,
+            request_id=f"sweep-{uuid.uuid4()}",
+            holder_ref=holder,
+            fencing_epoch=epoch,
+            max_attempts=max_attempts,
+        )
+        result = await vt.terminate_and_verify(
+            request,
+            provider=cast(vt.ProviderPort, port),
+            store=cast(vt.ReconciliationStore, store),
+            alerts=termination_alerts,
+            sleep=sleep,
+            monotonic=monotonic,
+            on_event=on_event,
+        )
+        terminations.append(result.to_dict())
+        if (result.status,) == (vt.CLEARED,):
+            findings.append(SweepFinding(lease_id, "record_cleared", result.code))
+            continue
+        if (result.status,) == (vt.REFUSED,):
+            await alert("orphan_termination_refused", lease_id)
         findings.append(SweepFinding(lease_id, "orphan_unresolved", result.code))
     return SweepResult(
         status=SWEPT,
