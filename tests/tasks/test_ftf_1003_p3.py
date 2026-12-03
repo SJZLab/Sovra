@@ -560,7 +560,10 @@ def front_allow_list_and_bounds() -> None:
             )
             first = b""
             while b"data:" not in first:
-                first += conn.recv(65536)
+                piece = conn.recv(65536)
+                if not piece:  # closed before any data: the check below fails, never a spin
+                    break
+                first += piece
             first_at = time.monotonic() - began
             rest = b""
             while chunk := conn.recv(65536):
