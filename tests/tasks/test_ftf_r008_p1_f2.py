@@ -22,7 +22,10 @@ tests/integration/test_internal_placement.py P04 and statically by its S16):
      such as artifactLocation, runLink, modelId, runId, or an unknown key) is refused; a run_id is
      checked as readable even when the source is a Factory bucket.
   G9 a body over the 1 MiB cap is 413; a Basic credential with no colon is 401.
-  G7 fail closed: an unreadable or malformed policy table, or a missing setting, stops the app
+  G10 a websocket is closed (1008), never forwarded; /health is open only as exactly GET or HEAD
+      /health (POST, a trailing slash, another name or case need a credential).
+  G7 fail closed: an unreadable or malformed policy table (including a method outside the exact
+     upper-case set), or a missing setting, stops the app
      factory (the server never answers, its health check fails).
 C1-C3 drive packages/integrations/mlflow/client.py's ensure_registered_model against a scripted
 server, because MLflow's auth app answers a missing registered model with a plain-text 403:
@@ -468,7 +471,22 @@ def g7() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         bad = Path(tmp) / "route-policy.json"
-        for label, text in (("an unparseable", "{not json"), ("a class-less", '{"factory": []}')):
+        lower = (
+            '{"factory": [["post", "/api/2.0/mlflow/model-versions/create"]], "admin": [], '
+            '"deny": []}'
+        )
+        options = '{"factory": [], "admin": [["OPTIONS", "/api/2.0/mlflow/runs/get"]], "deny": []}'
+        twice = (
+            '{"factory": [["GET", "/api/2.0/mlflow/runs/get"]], '
+            '"admin": [["GET", "/api/2.0/mlflow/runs/get"]], "deny": []}'
+        )
+        for label, text in (
+            ("an unparseable", "{not json"),
+            ("a class-less", '{"factory": []}'),
+            ("a lower-case method's", lower),
+            ("an OPTIONS method's", options),
+            ("a route classified twice", twice),
+        ):
             bad.write_text(text, encoding="utf-8")
             try:
                 gate.Policy.load(bad)
@@ -476,6 +494,21 @@ def g7() -> None:
             except (ValueError, KeyError):
                 loaded = False
             check("G7", f"{label} policy table refuses to load", not loaded)
+    # A valid table passes the table checks: it fails, if at all, only on building werkzeug's map
+    # (not installed in this test environment), never with a ValueError about the table.
+    valid = {
+        "factory": [["POST", "/api/2.0/mlflow/model-versions/create"]],
+        "admin": [["GET", "/api/2.0/mlflow/experiments/search"]],
+        "deny": [["DELETE", "/api/2.0/mlflow/experiments/delete"]],
+    }
+    try:
+        policy = gate.Policy(valid)
+        outcome = "built" if len(policy.classes) == 3 else "incomplete"
+    except ModuleNotFoundError:
+        outcome = "built"
+    except ValueError as exc:
+        outcome = f"refused: {exc}"
+    check("G7", "a valid upper-case table passes the table checks", outcome == "built", outcome)
     settings = {
         "SOVRA_MLFLOW_FACTORY_USER": "sovra-factory",
         "SOVRA_MLFLOW_ADMIN_USER": "sovra-admin",
@@ -626,9 +659,53 @@ def g9() -> None:
     check("G9", "a Basic credential with no colon is 401", got == (401, "unauthenticated"), got)
 
 
+def g10() -> None:
+    """R3-A2: a websocket is closed by the gate, never forwarded; /health is open only as exactly
+    GET (or HEAD) /health."""
+    inner = Inner()
+    app = make(inner)
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    asyncio.run(app({"type": "websocket", "path": "/ws", "headers": []}, receive, send))
+    check(
+        "G10",
+        "a websocket is closed (1008) and never reaches MLflow",
+        sent == [{"type": "websocket.close", "code": 1008}] and not inner.calls,
+        (sent, inner.calls),
+    )
+    for method, path in (
+        ("POST", "/health"),
+        ("GET", "/health/"),
+        ("GET", "/healthz"),
+        ("GET", "/Health"),
+        ("PUT", "/health"),
+    ):
+        inner = Inner()
+        got = request(make(inner), method, path, [])
+        check(
+            "G10",
+            f"{method} {path} without a credential is not the open /health (401)",
+            got == (401, "unauthenticated") and not inner.calls,
+            (got, inner.calls),
+        )
+    inner = Inner()
+    check(
+        "G10",
+        "HEAD /health is open",
+        request(make(inner), "HEAD", "/health", []) == (200, "") and inner.calls,
+    )
+
+
 def main() -> int:
     g1_g2()
     g9()
+    g10()
     g3_g5()
     g8()
     g6()

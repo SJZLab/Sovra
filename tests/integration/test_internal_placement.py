@@ -763,7 +763,9 @@ def check_static(t: Texts) -> list[str]:
     check("S16", not open_family, f"a denied family is admitted: {open_family[:3]}")
     check(
         "S10",
-        re.search(r"^\t--allowed-hosts mlflow:5000 \\$", t["mlflow"], re.M) is not None
+        re.search(r'^\t--allowed-hosts "\$allowed_host" \\$', t["mlflow"], re.M) is not None
+        and "allowed_host=$(setting SOVRA_MLFLOW_ALLOWED_HOST mlflow:5000)" in t["mlflow"]
+        and "SOVRA_MLFLOW_ALLOWED_HOST" not in t["compose"]
         and "--disable-security-middleware" not in t["mlflow"],
         "MLflow's Host guard is not exactly mlflow:5000 (or the security middleware is off)",
     )
@@ -1262,7 +1264,11 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "MLflow accepting any Host header",
-        _sub("mlflow", "\t--allowed-hosts mlflow:5000 \\\n", "\t--allowed-hosts '*' \\\n"),
+        _sub(
+            "mlflow",
+            "setting SOVRA_MLFLOW_ALLOWED_HOST mlflow:5000)",
+            "setting SOVRA_MLFLOW_ALLOWED_HOST '*')",
+        ),
         "S10",
     ),
     (
@@ -1283,8 +1289,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "MLflow's security middleware disabled",
         _sub(
             "mlflow",
-            "\t--allowed-hosts mlflow:5000 \\\n",
-            "\t--allowed-hosts mlflow:5000 --disable-security-middleware \\\n",
+            '\t--allowed-hosts "$allowed_host" \\\n',
+            '\t--allowed-hosts "$allowed_host" --disable-security-middleware \\\n',
         ),
         "S10",
     ),
