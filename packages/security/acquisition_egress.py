@@ -60,11 +60,28 @@ class AcquisitionDestinationRefusedError(Exception):
     code = "acquisition_destination_refused"
 
 
+def _shape_admitted(url: str, explicit_policy: ConnectionPolicy | None) -> bool:
+    """Whether a caller's explicit policy admits the URL's shape (scheme, port, userinfo);
+    with none, the declaration alone decides. Pure."""
+    if explicit_policy is None:
+        return True
+    try:
+        validate_url_shape(url, explicit_policy)
+    except OutboundPolicyError:
+        return False
+    return True
+
+
 def _admit(
-    url: str, security_profile: object, refused: Callable[[], Exception]
+    url: str,
+    security_profile: object,
+    refused: Callable[[], Exception],
+    explicit_policy: ConnectionPolicy | None = None,
 ) -> tuple[str, pb.BoundaryEndpoint | None]:
     """The effective profile and, under a strict one, the declared endpoint the read goes to;
-    otherwise raises `refused()` and records one refusal event on `source`."""
+    otherwise raises `refused()` and records one refusal event on `source`. Under a strict
+    profile a caller's explicit policy must also admit the URL's shape (ruling b: a caller
+    tightens, never widens), so that refusal is recorded like any other."""
     try:
         boundary = pb.runtime_private_boundary()
     except pb.PrivacyBoundaryError:
@@ -81,7 +98,7 @@ def _admit(
         return effective, None
     if effective is not None and boundary is not None:
         endpoint = pb.classify_destination(boundary, ACQUISITION_SURFACE, url).endpoint
-        if endpoint is not None:
+        if endpoint is not None and _shape_admitted(url, explicit_policy):
             return effective, endpoint
     refusal = refused()
     pb._record_refusal(ACQUISITION_SURFACE, refusal)
@@ -124,18 +141,9 @@ def acquisition_fetch(
     through `fetch` as before."""
 
     def checked(url: str, policy: ConnectionPolicy, **kwargs: Any) -> R:
-        _effective, endpoint = _admit(url, security_profile, refused)
+        _effective, endpoint = _admit(url, security_profile, refused, explicit_policy)
         if endpoint is None:
             return fetch(url, policy, **kwargs)
-        if explicit_policy is not None:
-            # The explicit policy's own URL shape (scheme, port) is checked here, so a refusal
-            # it causes is recorded like the boundary's own; the boundary checks it again.
-            try:
-                validate_url_shape(url, explicit_policy)
-            except OutboundPolicyError:
-                refusal = refused()
-                pb._record_refusal(ACQUISITION_SURFACE, refusal)
-                raise refusal from None
         try:
             answer = pb.guarded_fetch_in_boundary(
                 url,

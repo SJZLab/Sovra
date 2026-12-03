@@ -1393,7 +1393,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "an undeclared host admitted under a strict profile",
-        r"if endpoint is not None:\n            return effective, endpoint",
+        r"if endpoint is not None and _shape_admitted\(url, explicit_policy\):\n"
+        r"            return effective, endpoint",
         "return effective, endpoint",
     ),
     (
@@ -1417,11 +1418,9 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         HELPER,
-        "an explicit policy's shape refusal left unrecorded",
-        r"                refusal = refused\(\)\n"
-        r"                pb\._record_refusal\(ACQUISITION_SURFACE, refusal\)\n"
-        r"                raise refusal from None",
-        "                raise refused() from None",
+        "an explicit policy's shape left to the boundary, unrecorded",
+        r"if endpoint is not None and _shape_admitted\(url, explicit_policy\):",
+        "if endpoint is not None:",
     ),
     (
         BOUNDARY,
