@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "boundary_id": "sovra-internal-compact",
+  "profile": "zero_egress",
+  "deployment": {
+    "account": "operator-host",
+    "cluster": "none",
+    "network": "sovra-internal-compose",
+    "storage": "seaweedfs-factory",
+    "region": "operator-site",
+    "operator_identities": ["placement-operator"]
+  },
+  "threat_model_exclusions": [
+    "authorized_operator_access",
+    "model_memorization",
+    "privileged_host_compromise",
+    "ciphertext_only_capture"
+  ],
+  "surfaces": {
+    "source": [],
+    "preview": [],
+    "data": [
+      {"name": "postgres", "scheme": "tcp", "host": "postgres", "port": 5432, "network": "10.231.0.0/24"},
+      {"name": "object-store", "scheme": "http", "host": "seaweedfs-factory", "port": 8333, "network": "10.231.0.0/24"}
+    ],
+    "embedding": [],
+    "training": [
+      {"name": "object-store", "scheme": "http", "host": "seaweedfs-factory", "port": 8333, "network": "10.231.0.0/24"}
+    ],
+    "judge": [],
+    "registry": [
+      {"name": "mlflow", "scheme": "http", "host": "mlflow", "port": 5000, "network": "10.231.0.0/23"}
+    ],
+    "history": [
+      {"name": "temporal", "scheme": "tcp", "host": "temporal", "port": 7233, "network": "10.231.0.0/23"}
+    ],
+    "browser": [],
+    "telemetry": [],
+    "identity": [],
+    "gateway": [],
+    "secrets": [
+      {"name": "openbao", "scheme": "http", "host": "openbao", "port": 8200, "network": "10.231.4.0/24"}
+    ],
+    "review": [
+      {"name": "argilla", "scheme": "http", "host": "argilla-server", "port": 6900, "network": "10.231.0.0/22"}
+    ]
+  }
+}
