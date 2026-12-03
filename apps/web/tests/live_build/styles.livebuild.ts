@@ -1607,7 +1607,8 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
                 return (copy.textContent ?? "").replace(/\s+/g, " ").trim();
               };
               for (const alert of Array.from(document.querySelectorAll('[role="alert"]'))) {
-                const parts = [textOf(alert)];
+                const own_ = textOf(alert);
+                const parts = [own_];
                 for (const el of [
                   alert,
                   ...Array.from(alert.querySelectorAll("[aria-describedby]")),
@@ -1619,9 +1620,13 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
                 const scope = parts.join(" ").trim();
                 if (scope === "") continue;
                 // In this mode every request is refused for access: each alert says the map's
-                // reason, not a status-only line that happens to sit next to another alert's.
-                if (!scope.includes(own.reason))
-                  out.push(`an alert without the map's reason: ${scope.slice(0, 160)}`);
+                // reason in its OWN content -- a live alert announces its content, not its
+                // description, so a status-only alert whose recovery line happens to hold the
+                // map's words still fails a screen-reader user.
+                if (!own_.includes(own.reason))
+                  out.push(
+                    `an alert that does not say the map's reason itself: ${scope.slice(0, 160)}`,
+                  );
                 // The map's own sentences may name a step that ends "then try again" (reload,
                 // then try again): only words the screen adds around them are judged.
                 const added = scope.split(own.reason).join(" ").split(own.next).join(" ");
