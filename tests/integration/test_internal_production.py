@@ -1420,24 +1420,12 @@ def exec_py(target: str, code: str, timeout: float = 120) -> str:
     return (out.stdout + out.stderr).strip()
 
 
-def probe_pod(name: str, code: str) -> str:
-    """Run `code` in a fresh pod outside the release (no release labels: no policy selects it, so
-    it is an outside client: the front doors admit it, the stores do not). The output is read with
-    `kubectl logs` once the pod has finished: an attached `run -i` loses the output of a pod that
-    exits before the attach (a fast refusal)."""
+def run_to_end(name: str, run_args: list[str]) -> tuple[str, str]:
+    """`kubectl run <name> <run_args>` (no attach), wait until the pod has finished, and return
+    (its phase, its logs). An attached `run -i` loses the output of a pod that exits before the
+    attach (a fast refusal), so the logs are read once it has ended."""
     kube("delete", "pod", name, "--ignore-not-found", "--wait=true", timeout=120)
-    kube(
-        "run",
-        name,
-        "--restart=Never",
-        f"--image={PY}",
-        "--command",
-        "--",
-        "python3",
-        "-c",
-        code,
-        timeout=120,
-    )
+    kube("run", name, "--restart=Never", *run_args, timeout=120)
     phase = ""
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
@@ -1449,9 +1437,14 @@ def probe_pod(name: str, code: str) -> str:
         time.sleep(2)
     logs = kube("logs", name, timeout=60)
     kube("delete", "pod", name, "--ignore-not-found", "--wait=false", timeout=60)
-    return (logs.stdout + logs.stderr).strip() + (
-        "" if phase == "Succeeded" else f"\nphase={phase}"
-    )
+    return phase, (logs.stdout + logs.stderr).strip()
+
+
+def probe_pod(name: str, code: str) -> str:
+    """Run `code` in a fresh pod outside the release (no release labels: no policy selects it, so
+    it is an outside client: the front doors admit it, the stores do not)."""
+    phase, logs = run_to_end(name, [f"--image={PY}", "--command", "--", "python3", "-c", code])
+    return logs + ("" if phase == "Succeeded" else f"\nphase={phase}")
 
 
 def create_cluster() -> None:
@@ -1964,62 +1957,53 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     )
 
     # L08 refusals at start
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "api-half-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--env=SOVRA_FACTORY_ROLE=api",
-        "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
-        timeout=180,
+        [
+            f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--env=SOVRA_FACTORY_ROLE=api",
+            "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
+        ],
     )
     live_check(
         "L08",
         "the API with a certificate but no key refuses to start",
-        "must both name non-empty files" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "must both name non-empty files" in out,
+        f"phase={phase} {out[-800:]}",
     )
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "api-unreadable-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--env=SOVRA_FACTORY_ROLE=api",
-        "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
-        "--env=SOVRA_API_TLS_KEY_FILE=/etc/shadow",
-        timeout=180,
+        [
+            f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--env=SOVRA_FACTORY_ROLE=api",
+            "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
+            "--env=SOVRA_API_TLS_KEY_FILE=/etc/shadow",
+        ],
     )
     live_check(
         "L08",
         "the API with a key file it cannot read refuses to start",
-        "must both name non-empty files" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "must both name non-empty files" in out,
+        f"phase={phase} {out[-800:]}",
     )
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "web-no-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['web']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--command",
-        "--",
-        "node",
-        "/srv/sovra/apps/web/server/https.mjs",
-        timeout=180,
+        [
+            f"--image={BUILT['web']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--command",
+            "--",
+            "node",
+            "/srv/sovra/apps/web/server/https.mjs",
+        ],
     )
     live_check(
         "L08",
         "the web without its certificate refuses to start",
-        "SOVRA_WEB_TLS_CERT_FILE" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "SOVRA_WEB_TLS_CERT_FILE" in out,
+        f"phase={phase} {out[-800:]}",
     )
 
 
