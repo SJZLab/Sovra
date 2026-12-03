@@ -21,6 +21,7 @@ tests/integration/test_internal_placement.py P04 and statically by its S16):
      the two checked routes any body key outside the exact proto-name allowlist (a camelCase alias
      such as artifactLocation, runLink, modelId, runId, or an unknown key) is refused; a run_id is
      checked as readable even when the source is a Factory bucket.
+  G9 a body over the 1 MiB cap is 413; a Basic credential with no colon is 401.
   G7 fail closed: an unreadable or malformed policy table, or a missing setting, stops the app
      factory (the server never answers, its health check fails).
 C1-C3 drive packages/integrations/mlflow/client.py's ensure_registered_model against a scripted
@@ -90,7 +91,8 @@ class FakePolicy:
 
 
 class Inner:
-    """MLflow stand-in: records what reaches it; runs/get answers by run id."""
+    """MLflow stand-in: records what reaches it; runs/get answers by run id AND by who asks (the
+    caller's own Basic credential must be forwarded: only sovra-factory may read RUN)."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, bytes]] = []
@@ -110,7 +112,7 @@ class Inner:
             run_id = query.split("run_id=", 1)[-1] if "run_id=" in query else ""
             if not run_id:
                 pass  # a plain pass-through call in G2
-            elif run_id in self.readable:
+            elif run_id in self.readable and gate._basic_user(scope["headers"]) == "sovra-factory":
                 payload = json.dumps({"run": {"info": {"artifact_uri": RUN_URI}}}).encode()
             else:
                 status, payload = 403, b"Permission denied"
@@ -611,8 +613,22 @@ def g8() -> None:
         )
 
 
+def g9() -> None:
+    """The gate's own parsing limits: an oversize body and a Basic credential with no colon."""
+    f = basic("sovra-factory")
+    inner = Inner()
+    big = {"name": "e", "tags": [{"key": "k", "value": "x" * (2 * 1024 * 1024)}]}
+    got = request(make(inner), "POST", "/api/2.0/mlflow/experiments/create", f, big)
+    check("G9", "a body over the cap is 413", got == (413, "refused") and not inner.calls, got)
+    nocolon = [(b"authorization", b"Basic " + base64.b64encode(b"sovra-factory"))]
+    inner = Inner()
+    got = request(make(inner), "GET", "/api/2.0/mlflow/runs/get", nocolon)
+    check("G9", "a Basic credential with no colon is 401", got == (401, "unauthenticated"), got)
+
+
 def main() -> int:
     g1_g2()
+    g9()
     g3_g5()
     g8()
     g6()

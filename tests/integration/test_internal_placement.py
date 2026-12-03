@@ -710,6 +710,14 @@ def check_static(t: Texts) -> list[str]:
         ),
         "the MLflow image does not start through the gate (code, entry point or settings missing)",
     )
+    # The root the gate refuses Factory prefixes against is the bucket MLflow really serves from.
+    root = re.findall(r"SOVRA_MLFLOW_ARTIFACT_ROOT=(\S+)", t["mlflow"])
+    dest = re.findall(r"--artifacts-destination (\S+)", t["mlflow"])
+    check(
+        "S16",
+        len(root) == 1 and root == dest,
+        "the gate's artifact root is not MLflow's --artifacts-destination",
+    )
     # S16 (FTF-R008-P1-F2): the gate's pinned policy. The factory routes are exactly the calls
     # the Factory's client makes; no denied family is admitted to anyone; no route twice.
     try:
@@ -1189,6 +1197,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     (
         "a gate setting dropped from the entrypoint",
         _sub("mlflow", " SOVRA_MLFLOW_ARTIFACT_ROOT=s3://mlflow-artifacts", ""),
+        "S16",
+    ),
+    (
+        "the gate's artifact root differing from MLflow's artifact destination",
+        _sub(
+            "mlflow",
+            "--artifacts-destination s3://mlflow-artifacts",
+            "--artifacts-destination s3://sovra-mlflow",
+        ),
         "S16",
     ),
     (
