@@ -175,7 +175,11 @@ LOOP_METHODS = frozenset(
         "sock_recv",
         "sock_recv_into",
         "sock_recvfrom",
+        "sock_recvfrom_into",
         "sock_sendto",
+        "sock_sendfile",
+        "getaddrinfo",
+        "getnameinfo",
     }
 )
 BOUNDARY_TRANSPORTS = frozenset(
@@ -248,7 +252,113 @@ NETWORK_LIBRARIES = (
     "xmlrpc.client",
     "paramiko",
     "kubernetes",
+    # Network paths inside libraries whose other modules are local (MODULE_RULES).
+    "logging.handlers",
+    "multiprocessing.connection",
+    "multiprocessing.managers",
+    "torch.hub",
+    "nntplib",
+    "telnetlib",
+    "webbrowser",
 )
+# FTF-1804-F2 (review r1): every module the scanned code imports has a rule. A module (or its
+# dotted parent) must be a network library above, a local module below, or a third-party
+# runtime below; an import of anything else is RED (M15) until it is classified here.
+LOCAL_MODULES: Mapping[str, str] = {
+    **dict.fromkeys(
+        (
+            "__future__",
+            "argparse",
+            "array",
+            "ast",
+            "base64",
+            "binascii",
+            "bisect",
+            "codecs",
+            "collections",
+            "configparser",
+            "contextlib",
+            "contextvars",
+            "copy",
+            "csv",
+            "dataclasses",
+            "datetime",
+            "decimal",
+            "enum",
+            "errno",
+            "fnmatch",
+            "fractions",
+            "functools",
+            "hashlib",
+            "hmac",
+            "io",
+            "ipaddress",
+            "itertools",
+            "json",
+            "math",
+            "operator",
+            "os",
+            "pathlib",
+            "platform",
+            "re",
+            "secrets",
+            "shutil",
+            "stat",
+            "struct",
+            "sys",
+            "tarfile",
+            "tempfile",
+            "time",
+            "tomllib",
+            "traceback",
+            "types",
+            "typing",
+            "unicodedata",
+            "uuid",
+            "warnings",
+            "weakref",
+            "zipfile",
+            "zlib",
+            "threading",
+            "signal",
+            "resource",
+        ),
+        "standard library: computation, files, processes and the interpreter -- no network API",
+    ),
+    "ctypes": "loads local shared libraries (the NVIDIA probe); no network API",
+    "subprocess": "runs local programs; the one network client binary it runs (kubectl) is "
+    "covered by cluster_clients",
+    "importlib": "imports local modules; a dynamic import of a network library is a limit of "
+    "this static scan (docs section 5)",
+    "logging": "local log records; its network handlers are `logging.handlers`, a network library",
+    "urllib.parse": "parses URLs; opens nothing",
+    "urllib.error": "exception types",
+    "http": "status codes (http.HTTPStatus); `http.client` and `http.server` are network libraries",
+    "xml": "parses XML text; opens nothing",
+    "yaml": "parses YAML text; opens nothing",
+    "jinja2": "renders templates; opens nothing",
+    "itsdangerous": "signs and verifies tokens; opens nothing",
+    "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",
+    "fastapi": "the inbound API framework; this map documents outbound paths",
+    "safetensors": "reads and writes tensor files; opens nothing",
+    "tokenizers": "local tokenization; opens nothing",
+    "torch": "tensors on the local device; its one network path, `torch.hub`, is a network "
+    "library here",
+}
+# Libraries that make network calls of their own (a model hub download, an evaluation
+# provider, an inbound server) which this map does not inventory: listed so each is a
+# reviewed decision, with the control that governs it (docs section 5).
+RUNTIME_LIBRARIES: Mapping[str, str] = {
+    "transformers": "can download from the Hugging Face hub on its own; model loading runs "
+    "from verified local files under the network policy (FTF-0902)",
+    "peft": "can download adapters from the hub on its own; same control as transformers",
+    "axolotl": "the training runtime (a child process in production); the network policy "
+    "(FTF-0902, FTF-H027-P3a) governs it",
+    "vllm": "the serving engine; its own calls are governed by the network policy",
+    "inspect_ai": "the evaluation runtime; its own calls are governed by the Inspect runtime "
+    "guard (C-EVAL-01)",
+    "uvicorn": "the inbound ASGI server; this map documents outbound paths",
+}
 # Libraries judged by a closed list instead of name by name: only these names open a
 # connection, so everything else they export is not a network use.
 CLOSED_NETWORK_NAMES: Mapping[str, tuple[frozenset[str], str]] = {
@@ -995,6 +1105,7 @@ class Derived:
     # FTF-1804-F2: "module: name (library)" for each network-library name with no rule, and
     # each scoped exclusion that no longer matches a use.
     unruled_network_uses: list[str] = field(default_factory=list)
+    unclassified_imports: list[str] = field(default_factory=list)
     stale_exclusions: list[str] = field(default_factory=list)
 
 
@@ -1055,31 +1166,83 @@ def derive_network_uses(files: Files) -> tuple[list[str], list[str]]:
     resolve = _resolver(files)
     unruled: set[str] = set()
     used_scoped: set[tuple[str, str]] = set()
+
+    def judge(me: str, qualified: str | None, statement: bool = False) -> None:
+        library = _library_of(qualified) if qualified else None
+        if qualified is None or library is None or resolve(qualified) is not None:
+            return
+        if library in CLOSED_NETWORK_NAMES:
+            if qualified.rsplit(".", 1)[-1] not in CLOSED_NETWORK_NAMES[library][0]:
+                return
+        elif any(_in_library(qualified, n) for n in NON_NETWORK):
+            return
+        elif (me, qualified) in SCOPED_NON_NETWORK:
+            # The import statement alone does not keep a scoped exclusion alive: only a use does.
+            if not statement:
+                used_scoped.add((me, qualified))
+            return
+        unruled.add(f"{me}: {qualified} ({library})")
+
     for rel, tree in _trees(files).items():
         me = module_name(rel)
         names, modules = _import_maps(tree)
         parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for node in ast.walk(tree):
+            # A `from <library> import X` is judged as a use of X itself, so a name imported
+            # only to be re-exported (or never called here) still needs its rule.
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                for a in node.names:
+                    if a.name != "*":
+                        judge(me, f"{node.module}.{a.name}", statement=True)
+                    elif _library_of(node.module):
+                        unruled.add(f"{me}: {node.module}.* ({_library_of(node.module)})")
+                continue
             # Only the whole dotted chain counts: `psycopg.sql.SQL`, not its `psycopg` part.
             if not isinstance(node, ast.Name | ast.Attribute) or isinstance(
                 parents.get(node), ast.Attribute
             ):
                 continue
-            qualified = _qualified(node, names, modules)
-            library = _library_of(qualified) if qualified else None
-            if qualified is None or library is None or resolve(qualified) is not None:
-                continue
-            if library in CLOSED_NETWORK_NAMES:
-                if qualified.rsplit(".", 1)[-1] not in CLOSED_NETWORK_NAMES[library][0]:
-                    continue
-            elif any(_in_library(qualified, n) for n in NON_NETWORK):
-                continue
-            elif (me, qualified) in SCOPED_NON_NETWORK:
-                used_scoped.add((me, qualified))
-                continue
-            unruled.add(f"{me}: {qualified} ({library})")
+            judge(me, _qualified(node, names, modules))
     stale = sorted(f"{m}: {n}" for m, n in set(SCOPED_NON_NETWORK) - used_scoped)
     return sorted(unruled), stale
+
+
+def _module_rule(module: str) -> str | None:
+    """The table a module's rule comes from: its most specific dotted prefix wins."""
+    tables = (
+        ("network library", dict.fromkeys(NETWORK_LIBRARIES, "")),
+        ("local module", LOCAL_MODULES),
+        ("runtime library", RUNTIME_LIBRARIES),
+    )
+    best: tuple[int, str] | None = None
+    for kind, table in tables:
+        for name in table:
+            if _in_library(module, name) and (best is None or len(name) > best[0]):
+                best = (len(name), kind)
+    return None if best is None else best[1]
+
+
+def derive_unclassified_imports(files: Files) -> list[str]:
+    """FTF-1804-F2 (review r1): every module the scanned code imports, other than its own
+    first-party packages, has a rule -- network library, local module or runtime library."""
+    # First-party: a scanned module's package, or a directory of this repository (evals/...).
+    first_party = {module_name(rel).split(".")[0] for rel in files} | {"app"}
+    first_party |= {p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".")}
+    out: set[str] = set()
+    for rel, tree in _trees(files).items():
+        me = module_name(rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                imported = [node.module]
+            else:
+                continue
+            for module in imported:
+                if module.split(".")[0] in first_party or _module_rule(module):
+                    continue
+                out.add(f"{me}: {module}")
+    return sorted(out)
 
 
 def derive(files: Files) -> Derived:
@@ -1095,6 +1258,7 @@ def derive(files: Files) -> Derived:
         temporal_clients=derive_temporal_clients(files),
         public_sites=derive_public_sites(files, sites),
         unruled_network_uses=unruled,
+        unclassified_imports=derive_unclassified_imports(files),
         stale_exclusions=stale,
     )
 
@@ -1108,6 +1272,18 @@ def check_document(
         if not condition:
             errors.append(f"{tag}: {detail}")
 
+    # A merge conflict: inside the generated block --write resolves it, so say so (M14);
+    # anywhere else a person resolves it (M01).
+    markers = [m.start() for m in CONFLICT_MARKER.finditer(text)]
+    if markers:
+        span = generated_span(text)
+        inside = span is not None and all(span[0] <= at < span[1] for at in markers)
+        if inside:
+            return [f"M14: merge conflict markers in the generated block; {WRITE_FIX}"]
+        return [
+            "M01: merge conflict markers outside the generated block; resolve them by hand, "
+            f"then {WRITE_FIX}"
+        ]
     try:
         doc = map_block(text)
     except (ValueError, yaml.YAMLError) as exc:
@@ -1388,7 +1564,7 @@ def check_document(
     # M14 -- the generated block is exactly what --write writes, and no hand field is UNSET
     # (FTF-1804-F3).
     span = generated_span(text)
-    fix = "run `python3 tests/documentation/test_ftf_1804.py --write` (it also resolves a merge conflict in the block)"
+    fix = WRITE_FIX
     if span is None:
         check("M14", False, f"the generated block markers are missing or repeated; {fix}")
     else:
@@ -1421,9 +1597,16 @@ def check_document(
         f"it opens nothing): {d.unruled_network_uses[:4]}",
     )
     check(
+        "M15",
+        not d.unclassified_imports,
+        "imported modules with no rule (classify each in NETWORK_LIBRARIES, LOCAL_MODULES or "
+        f"RUNTIME_LIBRARIES, with the reason): {d.unclassified_imports[:4]}",
+    )
+    check(
         "M15", not d.stale_exclusions, f"exclusions no use needs any more: {d.stale_exclusions[:4]}"
     )
     reasons = [*NON_NETWORK.values(), *SCOPED_NON_NETWORK.values()]
+    reasons += [*LOCAL_MODULES.values(), *RUNTIME_LIBRARIES.values()]
     reasons += [r for _, r in CLOSED_NETWORK_NAMES.values()]
     check(
         "M15", all(isinstance(r, str) and r.strip() for r in reasons), "an exclusion with no reason"
@@ -1451,6 +1634,11 @@ GEN_BEGIN = (
 )
 GEN_END = "# END GENERATED ftf-1804"
 UNSET = "UNSET"
+WRITE_FIX = (
+    "run `python3 tests/documentation/test_ftf_1804.py --write` "
+    "(it also resolves a merge conflict in the block)"
+)
+CONFLICT_MARKER = re.compile(r"^(?:<{7}|={7}|>{7})(?: |$)", re.M)
 GEN_SECTIONS = ("route_groups", "entry_points", "call_sites", "cluster_clients")
 HAND_FIELDS: Mapping[str, tuple[str, ...]] = {
     "route_groups": ("category", "flows"),
@@ -2113,6 +2301,59 @@ FAULTS: list[Fault] = [
         "M15",
     ),
     (
+        "an imported module with no rule (a new third-party library)",
+        None,
+        _add_file(
+            "workers/data/feed_pull.py",
+            "import feedparser\n\n\ndef pull(url):\n    return feedparser.parse(url)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "an imported stdlib module with no rule",
+        None,
+        _add_file(
+            "workers/data/mail_pull.py",
+            "import mailbox\n\n\ndef pull(path):\n    return mailbox.mbox(path)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a network-library name imported and re-exported, never called here",
+        None,
+        _add_file(
+            "workers/data/net_reexport.py",
+            'from httpx import get as fetch\n\n__all__ = ["fetch"]\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a star import from a network library",
+        None,
+        _add_file("workers/data/net_star.py", "from socket import *  # noqa: F403\n"),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a closed-list engine factory imported from its defining module",
+        None,
+        _add_file(
+            "workers/data/deep_engine.py",
+            "from sqlalchemy.engine.create import create_engine\n\n\n"
+            "def engine(url):\n    return create_engine(url)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
         "a raw socket in a module its scoped exclusion does not name",
         None,
         _add_file(
@@ -2473,6 +2714,32 @@ def generated_block_shown_both_ways(text: str, d: Derived, manifest: str) -> lis
     )
     if not ok:
         out.append("--write did not resolve a conflict inside the block")
+    # The conflicted page itself is RED with the --write instruction (M14), and a conflict
+    # outside the block is RED with the resolve-by-hand instruction (M01).
+    told = check_document(conflicted, d, manifest)
+    said = told == [f"M14: merge conflict markers in the generated block; {WRITE_FIX}"]
+    print(f"{'ok  ' if said else 'FAIL'} a conflict inside the block is RED (M14) naming --write")
+    if not said:
+        out.append(f"a conflict inside the block did not name --write: {told[:2]}")
+    j = next(n for n, line in enumerate(lines) if line.startswith("| `identity_only`"))
+    prose = "\n".join(
+        [
+            *lines[:j],
+            "<<<<<<< ours",
+            lines[j],
+            "=======",
+            lines[j],
+            ">>>>>>> theirs",
+            *lines[j + 1 :],
+        ]
+    )
+    told = check_document(prose, d, manifest)
+    said = len(told) == 1 and told[0].startswith("M01: merge conflict markers outside")
+    print(
+        f"{'ok  ' if said else 'FAIL'} a conflict outside the block is RED (M01) to resolve by hand"
+    )
+    if not said:
+        out.append(f"a conflict outside the block was not M01: {told[:2]}")
     other = row.replace("flow: null", "flow: F05")
     disagreeing = "\n".join(
         [*lines[:i], "<<<<<<< ours", row, "=======", other, ">>>>>>> theirs", *lines[i + 1 :]]

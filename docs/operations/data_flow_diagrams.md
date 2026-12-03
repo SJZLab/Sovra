@@ -249,7 +249,19 @@ These are the limits of this map. They are not claims about the product.
   - for asyncio and SQLAlchemy, a closed list of the only names that open a connection;
   - for the others, one entry per name, some of them scoped to one module.
 
-  An unknown name, or an exclusion no use still needs, is RED. The REST JSON and agent-trace source
+  A `from <library> import X` counts as a use of X, so a name imported only to be re-exported
+  needs a rule too, and a star import from one of them is RED.
+
+  Every module the scanned code imports, other than the repository's own packages, is classified,
+  by its most specific dotted name: a network library above, a local module in `LOCAL_MODULES`
+  (the standard library's computation and file modules, YAML, Jinja and the like, each with the
+  reason it opens nothing), or a runtime library in `RUNTIME_LIBRARIES` (transformers, peft,
+  Axolotl, vLLM, Inspect and uvicorn, each with the control that governs its own calls). A module
+  with no class is RED, so a new dependency is a reviewed decision.
+
+  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. The scan
+  reads import statements, so a dynamic import (`importlib.import_module` with a computed name,
+  `__import__`) is not seen. The REST JSON and agent-trace source
   (`app.datasets.source_rest`, FTF-H012-P3) adds no call site: every request goes through
   `SourceTransport` (F05).
   Route groups mounted other than by `include_router(build_*_router(...))` in
