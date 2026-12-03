@@ -79,6 +79,8 @@ class ServingK8s(t804.FakeK8s):
         self.dry_mutate: dict[str, Any] = {}
         self.create_mutate_kind: dict[str, Any] = {}
         self.dry_runs: list[str] = []
+        # kinds whose (non-dry-run) create the API server refuses
+        self.create_fail_kind: set[str] = set()
         # kinds whose objects a (finalizer-held) delete leaves in place while answering success
         self.survive_delete: set[str] = set()
 
@@ -87,6 +89,10 @@ class ServingK8s(t804.FakeK8s):
         if "create" in args and stdin is not None:
             manifest = json.loads(stdin)
             kind = manifest.get("kind")
+            if not manifest.get("apiVersion"):
+                # like the API server's client-side validation: no group/version, no object
+                self.calls.append((tuple(args), stdin, timeout))
+                return R(1, "", 'error: error validating "STDIN": apiVersion not set')
             if "--dry-run=server" in args:
                 self.calls.append((tuple(args), stdin, timeout))
                 self.dry_runs.append(kind)
@@ -104,6 +110,8 @@ class ServingK8s(t804.FakeK8s):
                 return R(0, json.dumps(admitted), "")
             if kind in ("Service", "NetworkPolicy"):
                 self.calls.append((tuple(args), stdin, timeout))
+                if kind in self.create_fail_kind:
+                    return R(1, "", f"Error from server (Forbidden): {kind} create refused")
                 stored = copy.deepcopy(manifest)
                 if kind in self.create_mutate_kind:
                     self.create_mutate_kind[kind](stored)
@@ -189,6 +197,9 @@ SETTINGS = bs.ByocServingSettings(
 )
 
 
+SLEEP_BOUND = 500  # far above any wait here (startup_timeout_s 30 at poll_interval_s 1)
+
+
 class World:
     def __init__(
         self, factory: Any, k: ServingK8s | None = None, settings: bs.ByocServingSettings = SETTINGS
@@ -213,8 +224,15 @@ class World:
         self.now = [0.0]
         self.on_sleep: list[Any] = []
         self.events: list[dict] = []
+        self.sleeps = 0
 
         def sleep(seconds: float) -> None:
+            # the controller's waits run on this virtual clock, and are bounded: a wait that
+            # never ends (e.g. a startup timeout that never fires) fails here at once
+            self.sleeps += 1
+            if self.sleeps > SLEEP_BOUND:
+                check(f"the controller's wait ends within {SLEEP_BOUND} polls", False)
+                raise RuntimeError("unbounded controller wait")
             self.now[0] += seconds
             if self.on_sleep:
                 self.on_sleep.pop(0)()
@@ -1459,6 +1477,340 @@ def plan_binding(factory: Any) -> None:
         )
 
 
+def exposed_by(w: World) -> list[tuple[str | None, list]]:
+    """Record what `expose` answered and which serving objects existed when it answered."""
+    real, seen = w.provider.expose, []
+
+    def recording(lease_id: str) -> str | None:
+        problem = real(lease_id)
+        seen.append((problem, sorted(w.k.objects)))
+        return problem
+
+    w.provider.expose = recording
+    return seen
+
+
+class OddStore:
+    """The real store with `get` answering a non-canonical row (fields overridden) and
+    `transition` recorded instead of applied (the overridden row never reaches the database)."""
+
+    def __init__(self, inner: Any, **override: Any) -> None:
+        self.inner, self.override = inner, override
+        self.transitions: list[dict[str, Any]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> Any:
+        import dataclasses
+
+        return dataclasses.replace(self.inner.get(project_id, deployment_id), **self.override)
+
+    def transition(self, project_id: Any, deployment_id: Any, **kw: Any) -> Any:
+        import dataclasses
+
+        self.transitions.append(kw)
+        row = self.inner.get(project_id, deployment_id)
+        return dataclasses.replace(
+            row, state=kw["state"], failure_code=kw.get("failure_code", row.failure_code)
+        )
+
+
+def boundaries(factory: Any) -> None:
+    """Each stage, guard and boundary of the controller and provider, pinned by its typed answer."""
+    import dataclasses
+
+    # expose: every manifest is dry-run BEFORE it is created; each stage's finding is its own
+    lease_of_service = lambda s: s["metadata"]["labels"].pop(bk.LEASE_LABEL)  # noqa: E731
+    for label, setup, problem, objects in (
+        (
+            "a NodePort at the dry run",
+            lambda k: k.dry_mutate.__setitem__(
+                "Service", lambda s: s["spec"].__setitem__("type", "NodePort")
+            ),
+            "dry_run_exposed:type",
+            2,  # the two policies; the Service itself was never created
+        ),
+        (
+            "a NodePort once created",
+            lambda k: k.create_mutate_kind.__setitem__(
+                "Service", lambda s: s["spec"].__setitem__("type", "NodePort")
+            ),
+            "created_exposed:type",
+            3,
+        ),
+        (
+            "a Service whose create the API server refuses",
+            lambda k: k.create_fail_kind.add("Service"),
+            "create_refused",
+            2,
+        ),
+        (
+            "a dry-run Service without the lease label",
+            lambda k: k.dry_mutate.__setitem__("Service", lease_of_service),
+            "dry_run_exposed:labels",
+            2,
+        ),
+        (
+            "a created Service without the lease label",
+            lambda k: k.create_mutate_kind.__setitem__("Service", lease_of_service),
+            "created_exposed:labels",
+            3,
+        ),
+    ):
+        w = World(factory)
+        w.ready_on_first_poll()
+        setup(w.k)
+        seen = exposed_by(w)
+        result = w.start(key=f"stage-{abs(hash(label)) % 100000}")
+        check(
+            f"expose: {label} -> {problem} with {objects} object(s) created, BLOCKED serving_exposure_refused ({seen} {result})",
+            len(seen) == 1
+            and seen[0][0] == problem
+            and len(seen[0][1]) == objects
+            and (result.status, result.code) == ("BLOCKED", "serving_exposure_refused")
+            and not w.k.jobs,
+        )
+    w = World(factory)
+    w.ready_on_first_poll()
+    seen = exposed_by(w)
+    w.start(key="stage-order")
+    order = [
+        ("dry" if "--dry-run=server" in args else "create", json.loads(stdin)["metadata"]["name"])
+        for args, stdin, _t in w.k.calls
+        if "create" in args
+        and stdin is not None
+        and json.loads(stdin)["kind"] != "Pod"
+        and json.loads(stdin)["kind"] != "Job"
+    ]
+    names = list(dict.fromkeys(name for _stage, name in order))
+    check(
+        f"expose: each object dry-run, then created, in turn ({order})",
+        seen == [(None, seen[0][1])]
+        and len(names) == 3
+        and order == [(stage, name) for name in names for stage in ("dry", "create")],
+    )
+
+    # a Job failing while the controller waits for readiness: FAILED with its code, at once
+    w = World(factory)
+    w.on_sleep.append(
+        lambda: w.k.set_job(
+            failed=1,
+            conditions=[{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}],
+        )
+    )
+    result = w.start(key="fails-starting")
+    check(
+        f"startup: a Job failing before ready -> FAILED serving_duration_elapsed, record terminated, after one poll ({result} {w.sleeps})",
+        (result.status, result.code) == ("FAILED", "serving_duration_elapsed")
+        and result.deployment.state == "terminated"
+        and w.sleeps == 1
+        and not w.k.jobs
+        and not w.active_leases(),
+    )
+
+    # status / stop answer only records of this provider, by its exact name
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="provider-name").deployment
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: answered as byoc_kubernetes ({status.to_dict().get('provider')})",
+        status.provider == "byoc_kubernetes" and status.to_dict()["provider"] == "byoc_kubernetes",
+    )
+    real_store = w.controller._store
+    for provider in ("BYOC_KUBERNETES", " byoc_kubernetes", "local_nvidia"):
+        w.controller._store = OddStore(real_store, serving_provider=provider)
+        status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"status/stop: a record of provider {provider!r} -> REFUSED deployment_not_found, nothing deleted ({status} {stopped})",
+            (getattr(status, "status", None), getattr(status, "code", None))
+            == ("REFUSED", "deployment_not_found")
+            and (stopped.status, stopped.code) == ("REFUSED", "deployment_not_found")
+            and w.controller._store.transitions == []
+            and len(w.k.jobs) == 1
+            and len(w.k.objects) == 3,
+        )
+    w.controller._store = real_store
+
+    # a Job state is read exactly: a non-canonical "running" is never ready
+    real_status = w.provider.get_status_now
+    w.provider.get_status_now = lambda lease: dataclasses.replace(
+        real_status(lease), state="Running "
+    )
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    w.provider.get_status_now = real_status
+    check(
+        f"status: a Job state 'Running ' is not running -> unknown, never ready ({status})",
+        status.observed_state == "unknown" and status.deployment.state == "unknown",
+    )
+
+    # a closed record is answered from the record: no cluster read
+    w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    calls = len(w.k.calls)
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: a terminated record -> recorded, the cluster untouched ({status} {len(w.k.calls) - calls})",
+        (status.observed_state, status.observation, status.deployment.state)
+        == ("terminated", "recorded", "terminated")
+        and len(w.k.calls) == calls,
+    )
+
+    # _end: a state is "failed" only by its exact name
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="odd-failed").deployment
+    w.k.jobs.clear()
+    w.controller._store = odd = OddStore(w.controller._store, state="Failed ")
+    stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"stop on a vanished Job, record state 'Failed ' (not 'failed'): recorded failed serving_job_missing ({stopped} {odd.transitions})",
+        (stopped.status, stopped.code) == ("BLOCKED", "serving_job_missing")
+        and odd.transitions
+        == [{"observed": "Failed ", "state": "failed", "failure_code": "serving_job_missing"}],
+    )
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="odd-failed-unverified").deployment
+    w.k.survive_delete = {"service"}
+    w.controller._store = odd = OddStore(w.controller._store, state="Failed ")
+    stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"stop not verified, record state 'Failed ' (not 'failed'): recorded failed termination_unverified ({stopped} {odd.transitions})",
+        (stopped.status, stopped.code) == ("BLOCKED", "termination_unverified")
+        and odd.transitions
+        == [{"observed": "Failed ", "state": "failed", "failure_code": "termination_unverified"}],
+    )
+
+    # the provider's reads on a lease with no verified Job: nothing, never an error
+    w = World(factory)
+    w.ready_on_first_poll()
+    lease_id = w.start(key="no-job-reads").deployment.provider_ref
+    w.k.jobs.clear()
+    check(
+        "termination message / deadline: no verified Job -> None / False",
+        w.provider.termination_message(lease_id) is None
+        and w.provider.deadline_elapsed(lease_id) is False,
+    )
+
+    # settings: the inclusive bounds and the environment's defaults and values
+    for label, kwargs in (
+        ("the highest engine port", {"engine_port": 65535}),
+        ("the lowest engine port", {"engine_port": 1024}),
+        ("the shortest duration", {"max_serving_seconds": 60}),
+        ("the longest duration", {"max_serving_seconds": 7 * 24 * 3600}),
+    ):
+        try:
+            accepted = bs.ByocServingSettings(**{**SETTINGS.__dict__, **kwargs})
+            check(
+                f"settings: {label} accepted",
+                all(getattr(accepted, k) == v for k, v in kwargs.items()),
+            )
+        except ValueError as exc:
+            check(f"settings: {label} accepted ({exc})", False)
+    for label, kwargs in (
+        ("engine port above 65535", {"engine_port": 65536}),
+        ("engine port below 1024", {"engine_port": 1023}),
+    ):
+        try:
+            bs.ByocServingSettings(**{**SETTINGS.__dict__, **kwargs})
+            check(f"settings: {label} refused", False)
+        except ValueError:
+            pass
+    env = {
+        "SOVRA_SERVING_BYOC_IMAGE": IMAGE,
+        "SOVRA_SERVING_ENGINE_PORT": "8000",
+        "SOVRA_SERVING_PORT": "8100",
+        "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM": "sovra-weights",
+        "SOVRA_SERVING_BYOC_KEY_SECRET": "serving-key",
+        "SOVRA_SERVING_BYOC_KEY_SECRET_KEY": "api-key",
+        "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "app=support-agent",
+        "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS": "3600",
+    }
+    defaults = bs.ByocServingSettings.from_environment(env)
+    check(
+        "settings: the environment's defaults",
+        (
+            defaults.gpu_count,
+            defaults.poll_interval_s,
+            defaults.startup_timeout_s,
+            defaults.cpu_millicores,
+            defaults.memory_mib,
+            defaults.ephemeral_storage_mib,
+        )
+        == (1, 5.0, 900.0, 4000, 32768, 20480),
+    )
+    given = bs.ByocServingSettings.from_environment(
+        {
+            **env,
+            "SOVRA_SERVING_BYOC_GPU_COUNT": "2",
+            "SOVRA_SERVING_PROBE_INTERVAL_S": "2.5",
+            "SOVRA_SERVING_STARTUP_TIMEOUT_S": "120",
+        }
+    )
+    check(
+        "settings: the environment's values",
+        (given.gpu_count, given.poll_interval_s, given.startup_timeout_s) == (2, 2.5, 120.0),
+    )
+    for name in (
+        "SOVRA_SERVING_BYOC_IMAGE",
+        "SOVRA_SERVING_ENGINE_PORT",
+        "SOVRA_SERVING_PORT",
+        "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM",
+        "SOVRA_SERVING_BYOC_KEY_SECRET",
+        "SOVRA_SERVING_BYOC_KEY_SECRET_KEY",
+        "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS",
+    ):
+        for missing in ({k: v for k, v in env.items() if k != name}, {**env, name: ""}):
+            try:
+                bs.ByocServingSettings.from_environment(missing)
+                check(f"settings: {name} required", False)
+            except ValueError as exc:
+                check(
+                    f"settings: {name} unset or empty -> named ({exc})",
+                    str(exc) == f"{name} is not set",
+                )
+
+    # manifests: the selector's 16-label bound, readiness keys compared exactly
+    for count, ok in ((16, True), (17, False)):
+        try:
+            bm.ClientSelector({}, {f"k{i}": "v" for i in range(count)})
+            dataclasses.replace(
+                DECLARATION, client=bm.ClientSelector({}, {f"k{i}": "v" for i in range(count)})
+            )
+            check(f"selector: {count} labels {'accepted' if ok else 'refused'}", ok)
+        except ValueError:
+            check(f"selector: {count} labels {'accepted' if ok else 'refused'}", not ok)
+    target = {"path": "/health/ready", "port": 8100}
+    for label, probe, expected in (
+        (
+            "a tcpSocket handler beside the httpGet",
+            {"httpGet": target, "tcpSocket": {"port": 8100}},
+            ["readiness_probe_handler"],
+        ),
+        (
+            "a grpc handler beside the httpGet",
+            {"httpGet": target, "grpc": {"port": 8100}},
+            ["readiness_probe_handler"],
+        ),
+        ("a 'Scheme' key", {"httpGet": {**target, "Scheme": "HTTPS"}}, ["readiness_probe_target"]),
+        (
+            "a 'Path' key",
+            {"httpGet": {"Path": "/health/ready", "port": 8100}},
+            ["readiness_probe_target"],
+        ),
+        ("the declared probe", {"httpGet": target}, []),
+    ):
+        found = bm.probe_findings([{"readinessProbe": probe}], DECLARATION)
+        check(f"probe: {label} -> {expected} ({found})", found == expected)
+    service = bm.build_service(name="s", namespace=NS, labels={}, selector={"a": "b"}, port=8100)
+    check(
+        "service: a complete v1 Service manifest",
+        (service["apiVersion"], service["kind"]) == ("v1", "Service"),
+    )
+
+
 def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
@@ -1468,6 +1820,7 @@ def main() -> None:
         withdrawal(factory)
         gpu_tolerations(factory)
         refusals(factory)
+        boundaries(factory)
         cli_suite(factory)
     failures = FAILURES + p2.FAILURES
     if failures:

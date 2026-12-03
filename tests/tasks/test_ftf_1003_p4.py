@@ -619,6 +619,7 @@ def plan_suite(fx: Any) -> None:
         ("sha malformed", {"serving_config_sha256": "z" * 64}),
         ("same ports", {"front_port": document["engine_port"]}),
         ("low port", {"front_port": 80}),
+        ("port above 65535", {"front_port": 65536}),
         ("port a string", {"engine_port": "8000"}),
         ("request not an object", {"request": []}),
         ("mount relative", {"weights_mount": "weights"}),
@@ -629,6 +630,12 @@ def plan_suite(fx: Any) -> None:
             check(f"plan json: {label} refused", False)
         except ValueError:
             pass
+    for port in (1024, 65535):
+        try:
+            edge = sp.parse_plan(json.dumps({**document, "front_port": port}))
+            check(f"plan json: front port {port} accepted", edge.front_port == port)
+        except ValueError as exc:
+            check(f"plan json: front port {port} accepted ({exc})", False)
     missing = dict(document)
     missing.pop("source_uri")
     try:
@@ -942,6 +949,174 @@ def health_burst(fx: Any) -> None:
         stop.set()
         runner.join(30)
     check(f"burst: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
+
+
+def pod_boundaries(fx: Any) -> None:
+    """The production launcher, the argv re-check, and the two clock boundaries, each pinned."""
+    import types
+
+    # (a) launch_pinned_engine: the pinned command with the compiled argv, the given environment
+    # and directory, stdin never inherited, its own session/process group, the log in cwd
+    run_dir = Path(fx.base) / f"launch-{uuid.uuid4().hex[:6]}"
+    run_dir.mkdir()
+    script = (
+        "import json, os, sys; print(json.dumps({'argv': sys.argv[1:], "
+        "'devnull': os.path.samestat(os.fstat(0), os.stat(os.devnull)), "
+        "'session': os.getsid(0) == os.getpid(), 'group': os.getpgrp() == os.getpid(), "
+        "'cwd': os.getcwd(), 'marker': os.environ.get('SOVRA_LAUNCH_MARKER'), "
+        "'home': os.environ.get('HOME')}))"
+    )
+    saved_stdin = os.dup(0)
+    read_end, write_end = os.pipe()
+    os.dup2(read_end, 0)  # a stdin the launcher must NOT pass on to the engine
+    try:
+        with (
+            mock.patch.object(sp, "ENGINE_PYTHON", Path(sys.executable)),
+            mock.patch.object(sp, "ENGINE_MODULE", ("-c", script)),
+        ):
+            process = sp.launch_pinned_engine(
+                ("--port", "8000"), {"SOVRA_LAUNCH_MARKER": "m1"}, run_dir
+            )
+    finally:
+        os.dup2(saved_stdin, 0)
+        for fd in (saved_stdin, read_end, write_end):
+            os.close(fd)
+    launched = isinstance(process, subprocess.Popen)
+    if launched:
+        process.wait(30)
+    try:
+        record = json.loads((run_dir / "engine.log").read_text())
+    except (OSError, ValueError):
+        record = {}
+    check(
+        f"launcher: a Popen of the pinned command, stdin /dev/null, its own session and group, the given env/cwd, output in engine.log ({process!r} {record})",
+        launched
+        and record
+        == {
+            "argv": ["--port", "8000"],
+            "devnull": True,
+            "session": True,
+            "group": True,
+            "cwd": str(run_dir),
+            "marker": "m1",
+            "home": None,
+        },
+    )
+
+    # (b) the verified compile's argv is re-checked after the identity check, before any launch
+    pod = Pod(fx)
+    checked: list[Any] = []
+
+    def refusing(argv: Any, declaration: Any) -> None:
+        checked.append((argv, declaration))
+        raise sc.VllmServingConfigError("serving_value_invalid", "test_argv", state=sc.STATE_FAILED)
+
+    launches: list[Any] = []
+    documents: list[Any] = []
+
+    def never(argv: Any, env: Any, cwd: Path) -> Any:
+        launches.append(argv)
+        raise OSError("an argv the re-check refuses is never launched")
+
+    with mock.patch.object(sp, "check_vllm_arguments", refusing):
+        rc = sp.run_pod(
+            pod.plan(),
+            api_key="sk-pod-key",
+            validate=lambda compiled: None,
+            final=lambda document: None,
+            launch=never,
+            probe=ScriptedProbe(),
+            stop=threading.Event(),
+            run_dir=Path(pod.fx.base) / f"argv-{uuid.uuid4().hex[:6]}",
+            events=lambda event: None,
+            emit=documents.append,
+        )
+    last = documents[-1] if documents else {}
+    check(
+        f"pod: the argv re-check refuses -> REFUSED serving_value_invalid, nothing launched ({rc} {last} {len(checked)} {launches})",
+        rc == sp.EXIT_REFUSED
+        and (last.get("status"), last.get("code")) == ("REFUSED", "serving_value_invalid")
+        and len(checked) == 1
+        and checked[0][1] == pod.plan().declaration
+        and launches == [],
+    )
+
+    # (c) _supervise: still starting exactly AT the startup timeout, timed out just past it
+    ticks = iter([0.0, 30.0, 30.5])
+    probes: list[str] = []
+
+    class NotReady:
+        def probe(self, endpoint: str, served: str, key: str, engine: str | None = None) -> Any:
+            probes.append(endpoint)
+            return vc.ProbeResult(False, "engine_health_unavailable")
+
+    never_stopped = types.SimpleNamespace(is_set=lambda: False, wait=lambda seconds: False)
+    try:
+        code = sp._supervise(
+            pod.plan(),
+            types.SimpleNamespace(poll=lambda: None),
+            "served",
+            "sk-pod-key",
+            NotReady(),
+            sp._State(),
+            never_stopped,
+            lambda: next(ticks),
+            30.0,
+            1.0,
+        )
+    except StopIteration:
+        code = "clock_exhausted"
+    check(
+        f"supervise: not timed out at exactly startup_timeout_s, timed out past it ({code} after {len(probes)} probes)",
+        code == "startup_timeout" and len(probes) == 2,
+    )
+
+    # (d) /health/ready: fresh up to and including the readiness window, stale past it
+    entry = _load_entry()
+    pod = Pod(fx)
+    interval = 1000.0  # one probe, then the supervisor waits on `stop`
+    window = vc.readiness_window_s(interval)
+    base = 64.0
+    now: list[float | None] = [base]
+    stop = threading.Event()
+    result: list[int] = []
+    runner = threading.Thread(
+        target=lambda: result.append(
+            sp.run_pod(
+                pod.plan(),
+                api_key="sk-pod-key",
+                validate=lambda compiled: None,
+                launch=entry.stand_in_launcher("serve"),
+                probe=ScriptedProbe(),
+                stop=stop,
+                run_dir=Path(pod.fx.base) / f"window-{uuid.uuid4().hex[:6]}",
+                events=lambda event: None,
+                emit=lambda document: None,
+                final=lambda document: None,
+                clock=lambda: time.monotonic() if now[0] is None else now[0],
+                probe_interval_s=interval,
+                startup_timeout_s=30.0,
+                stop_grace_s=2.0,
+            )
+        ),
+        daemon=True,
+    )
+    runner.start()
+    try:
+        ready = wait_ready(pod.front_port)
+        now[0] = base + window
+        at_window = get(pod.front_port, "/health/ready")[0]
+        now[0] = base + window + 0.5
+        past_window = get(pod.front_port, "/health/ready")[0]
+        check(
+            f"health window: ready, still 200 at exactly the window, 503 past it ({ready} {at_window} {past_window})",
+            ready and (base + window) - base == window and (at_window, past_window) == (200, 503),
+        )
+    finally:
+        now[0] = None
+        stop.set()
+        runner.join(30)
+    check(f"health window: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
 
 
 class ScriptedProbe:
@@ -1285,6 +1460,7 @@ def main() -> None:
         readiness_tracking(fx)
         pod_group_termination(fx)
         pod_fail_closed(fx)
+        pod_boundaries(fx)
         termination_message_writer(fx)
         pod_codes_closed()
     finally:
