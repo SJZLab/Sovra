@@ -38,9 +38,6 @@ p2i: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf1003p2i"] = p2i
 _spec.loader.exec_module(p2i)
 
-sys.path.insert(0, str(ROOT / "tests" / "tasks"))
-import ftf_1003_serving_harness as harness  # noqa: E402
-
 
 def blocked(reason: str) -> None:
     print(f"BLOCKED_EXTERNAL: {reason}")
@@ -265,6 +262,11 @@ def main() -> None:
             os.environ.get("SOVRA_FTF1003_API_KEY", ""),
             engine=f"127.0.0.1:{env['SOVRA_SERVING_ENGINE_PORT']}",
         )
+        # imported only here, after the GPU and input checks: a host without the task doubles'
+        # dependencies still reports BLOCKED_EXTERNAL rather than crashing on import
+        sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+        import ftf_1003_serving_harness as harness
+
         problems = harness.ftf_1005_problems(report)
         p2i.check(
             f"FTF-1005 on the real engine: one fresh probe round is ready with every step ({problems} {report.to_dict()})",
