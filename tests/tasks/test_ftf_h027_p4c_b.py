@@ -1380,9 +1380,10 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("workers/evaluation/llm_judge_grader.py", "_judge_fetch"): "routed: judge",
     ("workers/training/object_store_probe.py", "_open"): "routed: training",
     ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
-    ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
-        "routed: the endpoint's surface (connect_in_boundary when set; FTF-H027-P3b)"
-    ),
+    # FTF-H027-P3b: the readiness probe, one connector per surface (connect_in_boundary when set).
+    ("apps/api/app/config/docker_local_stack.py", "_connect_data"): "routed: data",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_history"): "routed: history",
+    ("apps/api/app/config/docker_local_stack.py", "_connect_gateway"): "routed: gateway",
 }
 
 # Modules whose transports are excluded wholesale, with the reason (PR body sweep table).
