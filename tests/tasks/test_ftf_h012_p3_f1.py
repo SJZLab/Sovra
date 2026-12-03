@@ -1886,6 +1886,45 @@ def part_x() -> None:
             security_profile="standard",
         )
     )
+    # The second file's total is what is left after the first, never below the default: with
+    # a 61 MiB budget and a 2 MiB first file, 59 MiB is left, so the second gets 60 s.
+    mib = 1024 * 1024
+    second: list[Any] = []
+
+    def two_files(url: str, _policy: Any, **kwargs: Any) -> og.GuardedResponse:
+        second.append(kwargs.get("body_budget"))
+        body = (
+            json.dumps(
+                {
+                    "sha": "b" * 40,
+                    "siblings": [{"rfilename": "a.safetensors"}, {"rfilename": "b.safetensors"}],
+                }
+            ).encode()
+            if "/api/models/" in url
+            else b"y" * (2 * mib)
+        )
+        return og.GuardedResponse(status=200, headers={}, body=body, final_url=url)
+
+    saved_max = hf.MAX_TOTAL_ACQUIRED_BYTES
+    hf.MAX_TOTAL_ACQUIRED_BYTES = 61 * mib
+    try:
+        outcome(
+            lambda: hf.resolve_huggingface_snapshot(
+                "org/model",
+                "b" * 40,
+                trust_remote_code_allowed=False,
+                fetch=two_files,
+                security_profile="standard",
+            )
+        )
+    finally:
+        hf.MAX_TOTAL_ACQUIRED_BYTES = saved_max
+    totals = [getattr(b, "total_s", None) for b in second]
+    check(
+        cid,
+        f"a later model file gets what is left of the budget, never below the default ({totals})",
+        totals == [None, 61.0, 60.0],
+    )
     check(
         cid,
         f"a Hugging Face model file gets the acquisition budget at 1 MiB/s; the revision lookup "
