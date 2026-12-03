@@ -20,6 +20,10 @@ open without limit. This proof runs every bound against a REAL local server that
   R  a REST page (P3) dripped through the real guard is `source_too_slow`.
   E  the step itself: past half its budget a step ends after the part it stored; a blocked step
      that stored nothing adds to `stalled_steps`, one that stored something resets it.
+  X  the callers whose defaults would be wrong: the gateway's streamed completion has a 600 s
+     total and no rate floor; the Factory's object store streams with a 1 MiB/s floor and an
+     upload deadline grown by the request body; a large artifact is read with a total sized
+     from its expected size.
   P  PostgreSQL (P2): every connection carries the keepalive and tcp_user_timeout settings; the
      watchdog shuts a blocked socket down and turns the driver error into `source_too_slow`; a
      spent step budget stops before the next page. (A real blocked query is in the P2
@@ -797,12 +801,93 @@ def part_p() -> None:
     )
 
 
+def part_x() -> None:
+    cid = "FTF-H012-P3-F1 X"
+    from packages.litellm_client import gateway_transport as gt
+
+    from app.artifacts import private_s3_artifact_resolver as art
+    from app.services import storage_semantics_client as sc
+
+    seen: dict[str, Any] = {}
+    saved_stream = (gt.guarded_stream_fetch, pb.guarded_stream_fetch_in_boundary)
+
+    def capture(url: str, policy: Any, **kw: Any) -> None:
+        seen["gateway"] = kw
+
+    # Either path: the plain guard, or the boundary's (taken once the boundary module is loaded).
+    gt.guarded_stream_fetch = capture  # type: ignore[assignment]
+    pb.guarded_stream_fetch_in_boundary = capture
+    try:
+        gt.gateway_stream_fetch(f"{BASE}/fast", POLICY, method="POST")
+    finally:
+        gt.guarded_stream_fetch, pb.guarded_stream_fetch_in_boundary = saved_stream
+    budget = seen.get("gateway", {}).get("body_budget")
+    check(
+        cid,
+        f"a streamed gateway completion: 600 s total, no rate floor ({budget!r})",
+        isinstance(budget, og.BodyBudget)
+        and budget.total_s == 600.0
+        and budget.min_rate_bps is None,
+    )
+    saved_open = sc.urlopen_in_boundary
+    sc.urlopen_in_boundary = lambda request, **kw: seen.update(storage=kw)
+    try:
+        client = sc.S3Client(
+            sc.S3Endpoint("http", "127.0.0.1", PORT), sc.S3Credentials("k", "s"), boundary=None
+        )
+        client._open(
+            urllib.request.Request(f"{BASE}/b/k", data=b"z" * (2 * 1024 * 1024), method="PUT")
+        )
+    finally:
+        sc.urlopen_in_boundary = saved_open
+    storage = seen.get("storage", {})
+    check(
+        cid,
+        f"the object store streams with a 1 MiB/s floor, and a 2 MiB upload gets 2 s more than the header deadline ({storage.get('deadline')}, {storage.get('body_budget')!r})",
+        storage.get("body_budget") == sc.STORAGE_BODY
+        and sc.STORAGE_BODY.min_rate_bps == 1024 * 1024
+        and storage.get("deadline") == og.HEADER_DEADLINE_S + 2.0,
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_fetch(url: str, policy: Any, **kw: Any) -> Any:
+        calls.append(kw)
+        raise og.OutboundGuardError("stop")
+
+    connection = art.PrivateS3ConnectionConfig(
+        endpoint=sc.S3Endpoint("http", "127.0.0.1", PORT),
+        credentials=sc.S3Credentials("k", "s"),
+        expected_bucket="sovra-models",
+        tenant_key_prefix="t/",
+    )
+    for size in (1024, 10 * 1024**3):
+        outcome(
+            partial(
+                art.resolve_private_s3_object,
+                "s3://sovra-models/t/model.bin",
+                "v1",
+                connection=connection,
+                expected_size_bytes=size,
+                fetch=fake_fetch,
+            )
+        )
+    small, large = (calls + [{}, {}])[:2]
+    check(
+        cid,
+        f"a small artifact keeps the guard's default; a 10 GiB one gets 10240 s at 1 MiB/s ({small.get('body_budget')!r}, {large.get('body_budget')!r})",
+        "body_budget" not in small
+        and isinstance(large.get("body_budget"), og.BodyBudget)
+        and large["body_budget"].total_s == 10 * 1024**3 / art.ARTIFACT_MIN_RATE_BPS == 10240.0,
+    )
+
+
 def main() -> int:
     part_g()
     part_b()
     part_s()
     part_r()
     part_e()
+    part_x()
     part_p()
     if FAILURES:
         print(f"FTF-H012-P3-F1: {len(FAILURES)} failure(s)")
