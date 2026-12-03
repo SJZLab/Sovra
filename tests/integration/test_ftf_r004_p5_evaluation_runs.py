@@ -980,6 +980,11 @@ def main() -> None:
                     "input_tokens": None,
                     "output_tokens": None,
                     "inference_cost": None,
+                    # FTF-0615 S3: why the case ended (none recorded by these runs)
+                    "termination_reason": c["termination_reason"],
+                    "tool_loop_detection": c["tool_loop_detection"],
+                    "steps_used": c["steps_used"],
+                    "retries": c["retries"],
                 }
                 for c in case_rows
             ),
