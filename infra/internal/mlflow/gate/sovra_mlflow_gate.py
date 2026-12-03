@@ -164,17 +164,21 @@ class Policy:
     """The pinned (method, rule) -> class table, matched with werkzeug (Flask's own router)."""
 
     def __init__(self, table: dict[str, list[list[str]]]) -> None:
-        from werkzeug.routing import Map, Rule
-
+        # The table is checked in full before werkzeug is imported (fail closed, testable alone).
         self.classes: dict[tuple[str, str], str] = {}
-        rules = []
         for cls in CLASSES:
             for method, rule in table.get(cls, []):
+                if method not in METHODS:
+                    # werkzeug upper-cases a method before matching, so a lower-case entry would
+                    # match requests whose (method, rule) key the body checks never see.
+                    raise ValueError(f"policy method not permitted: {method!r} {rule}")
                 key = (method, rule)
                 if key in self.classes:
                     raise ValueError(f"route classified twice: {method} {rule}")
                 self.classes[key] = cls
-                rules.append(Rule(rule, methods=[method], endpoint=f"{method} {rule}"))
+        from werkzeug.routing import Map, Rule
+
+        rules = [Rule(r, methods=[m], endpoint=f"{m} {r}") for (m, r) in self.classes]
         self._map = Map(rules, strict_slashes=False, merge_slashes=False)
 
     @classmethod

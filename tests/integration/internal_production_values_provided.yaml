@@ -14,6 +14,9 @@ provided:
     factory:
       host: s3.sovra.invalid
       port: 443
+    mlflow:
+      host: s3-mlflow.sovra.invalid
+      port: 9443
   network: 10.20.0.0/16
   caSecret: sovra-provided-ca
   identityProvider:
