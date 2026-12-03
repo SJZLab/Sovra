@@ -560,8 +560,8 @@ def check_preflight_report(
     trainer row differs from them), the first collated batch is made of those rows with no
     label on padding, the loss is finite, every LoRA weight trains with a finite gradient (every
     `lora_B` one non-zero; `lora_A` is exactly zero on the first step because `lora_B` starts at
-    zero), A and B factors come in pairs, and there is a frozen base whose parameters neither train
-    nor get a gradient. Returns the loss and the adapter
+    zero), every module with an A factor has its B factor and none has only one, and there is a
+    frozen base whose parameters neither train nor get a gradient. Returns the loss and the adapter
     gradient norms; anything else is `preflight_failed`."""
     if type(report) is not dict:
         raise _preflight_refused("preflight_report_missing")
@@ -597,9 +597,11 @@ def check_preflight_report(
         gradients[name] = norm
     if not gradients:
         raise _preflight_refused("no_adapter_parameter")
-    a_factors = sum(".lora_A." in name for name in gradients)
-    if a_factors != sum(".lora_B." in name for name in gradients):
-        # every module adapts with one A and one B factor (a missing lora_B is never trained)
+    # every module adapts with one A and one B factor (a missing lora_B is never trained): the
+    # modules with an A factor are exactly the modules with a B factor
+    if {n.replace(".lora_A.", ".") for n in gradients if ".lora_A." in n} != {
+        n.replace(".lora_B.", ".") for n in gradients if ".lora_B." in n
+    }:
         raise _preflight_refused("adapter_factors_unpaired")
     if frozen == 0:
         raise _preflight_refused("no_frozen_base_parameter")

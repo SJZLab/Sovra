@@ -329,6 +329,13 @@ def judge_suite() -> None:
             "adapter_factors_unpaired",
         ),
         (
+            "equal counts, but lora_A and lora_B on different modules",
+            lambda r: r["parameters"].__setitem__(
+                LORA_B.replace("q_proj", "v_proj"), r["parameters"].pop(LORA_B)
+            ),
+            "adapter_factors_unpaired",
+        ),
+        (
             "no frozen base parameter",
             lambda r: r["parameters"].pop(BASE),
             "no_frozen_base_parameter",
@@ -647,9 +654,10 @@ def dataclass_replace(compiled: Any, document: dict[str, Any], path: Path) -> An
 
 
 def budget_suite() -> None:
-    """The content check and the load-back are charged to the job's `wall_clock_seconds`, not
-    only bounded by their own caps: a child that hangs after the trainer stops at the job's
-    deadline, with that phase's own typed code."""
+    """The content check, the preflight and the load-back are charged to the job's
+    `wall_clock_seconds`, not only bounded by their own caps: a child that hangs after the trainer
+    stops at the job's deadline, with that phase's own typed code, and a resume's preflight gets
+    only what its content check left."""
     source = t2.synthetic_output(scratch("syn") / "output")
     stub_preflight = f'exec {sys.executable} {t2.PREFLIGHT_STUB} "$3"'
     stub_checkpoints = f'shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} "$@"'
@@ -681,6 +689,47 @@ def budget_suite() -> None:
             getattr(exc, "reason", "").endswith("timed_out"),
         )
         check(f"{label}: nothing published", not (j / "publication.json").exists())
+
+    # Before a resume the content check runs first; the preflight then gets only what is left of
+    # the job's budget, never a fresh `wall_clock_seconds` of its own.
+    _c, comp, j = t2.compiled_job()
+    first = t2.synthetic_output(scratch("syn") / "output", steps=(4,))
+    rec = scratch("rec")
+    t2.supervise(comp, j, trainer(first, j / "output", rec))
+    launched = len((rec / "launches").read_text().splitlines())
+    marks = scratch("marks")
+    started = time.monotonic()
+    expect(
+        "a resume whose content check used most of a 6-second budget: the preflight is cut off",
+        lambda: sv.resume_axolotl_run(
+            comp,
+            job_directory=j,
+            step=4,
+            device="cpu",
+            wall_clock_seconds=6,
+            interpreter=trainer(
+                first,
+                j / "output",
+                rec,
+                checkpoints=f'sleep 3; shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} "$@"',
+                preflight=f"sleep 5; touch {marks}/preflight-finished; "
+                f'exec {sys.executable} {t2.PREFLIGHT_STUB} "$3"',
+            ),
+        ),
+        "time_limit_exceeded",
+    )
+    took = time.monotonic() - started
+    check(
+        "the preflight after a slow content check was killed at the job's deadline, not run out",
+        not (marks / "preflight-finished").exists(),
+    )
+    # Generous on a loaded runner (the input checks before the deadline is set are included); the
+    # marker above is what tells a preflight cut off from one run to its end.
+    check(f"the resume stopped near the job's deadline ({took:.1f}s), not long after", took < 12)
+    check(
+        "no trainer was launched after the preflight was cut off",
+        len((rec / "launches").read_text().splitlines()) == launched,
+    )
 
 
 # -- checkpoint contents -------------------------------------------------------------------------
