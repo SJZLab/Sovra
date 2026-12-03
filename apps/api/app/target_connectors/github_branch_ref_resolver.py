@@ -313,7 +313,7 @@ def list_branches(
     at selection time for that. Raises one of this module's/FTF-04A02's
     own error classes for every negative_acceptance case; never returns a
     partial or fabricated page."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     identity = _validate_repository_identity(repository_identity)
     validated_page = _validate_page(page)
     validated_per_page = _validate_per_page(per_page)
@@ -382,7 +382,7 @@ def resolve_ref_to_commit(
     (this task's own negative_acceptance), or one of this module's/
     FTF-04A02's own other error classes; never returns a partial or
     fabricated result."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     identity = _validate_repository_identity(repository_identity)
     validated_ref = _validate_ref(ref)
     credential = _validate_token(token)

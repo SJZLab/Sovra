@@ -116,18 +116,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.product_truth_check import SOURCE_ROOTS  # noqa: E402
 
-# The gate mutates production Python beyond product_truth_check's SOURCE_ROOTS: every package
-# under packages/ (security, litellm_client, storage, ...) and the gate/sync scripts under
-# scripts/ are production code too. A narrower root set made the gate pass vacuously
-# ("targets=[]") on PRs that only touched them (FTF-0902 round 4, 2026-10-06).
-# The gate never mutates itself.
 # Set to "1" in the environment of a test command only while it runs against a mutant (never
 # for a baseline run). A slow proof may read it to exit non-zero at its first failed check: a
 # mutant is killed by any failure, so the rest of the run adds nothing. It must never change a
 # passing run or turn a failure into success.
 MUTANT_ENV = "MUTATION_GATE_MUTANT"
 
-MUTATION_ROOTS = sorted(set(SOURCE_ROOTS) | {"packages", "scripts"})
+# The gate mutates production Python beyond product_truth_check's SOURCE_ROOTS: every package
+# under packages/ (security, litellm_client, storage, ...) and the gate/sync scripts under
+# scripts/ are production code too. A narrower root set made the gate pass vacuously
+# ("targets=[]") on PRs that only touched them (FTF-0902 round 4, 2026-10-06).
+# The gate never mutates itself.
+# `infra` holds code the placement runs (database and bucket one-shots, the MLflow gate): it is
+# production code although it is not an application source root.
+MUTATION_ROOTS = sorted(set(SOURCE_ROOTS) | {"packages", "scripts", "infra"})
+# Tracked Python that is deliberately outside the roots: build and planning tooling, editor
+# skills and documentation. Anything else outside the roots fails the gate's own test, so a new
+# production tree cannot stay unmutated unnoticed.
+NOT_PRODUCT_PREFIXES = ("tools/", ".claude/", "docs/")
 _SELF = "scripts/mutation_gate.py"
 
 DEFAULT_ALLOWLIST = "docs/certifications/mutation-allowlist.yaml"
