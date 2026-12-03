@@ -406,6 +406,17 @@ def https_step_errors(ci_text: str, suite_text: str) -> list[str]:
     return errors
 
 
+def _without_https_step(ci_text: str) -> str:
+    import yaml
+
+    data = yaml.safe_load(ci_text)
+    job = data["jobs"]["web-live-build-integration"]
+    job["steps"] = [
+        st for st in job["steps"] if (st.get("env") or {}).get("LIVE_BUILD_SERVER") != "https"
+    ]
+    return str(yaml.safe_dump(data))
+
+
 def c6_https_run_pinned() -> None:
     ci_text = CI.read_text(encoding="utf-8")
     suite = LIVE_BUILD.read_text(encoding="utf-8")
@@ -417,6 +428,7 @@ def c6_https_run_pinned() -> None:
         errors,
     )
     for label, ci_f, suite_f in (
+        ("the CI step removed", _without_https_step(ci_text), suite),
         (
             "the CI step set to http",
             ci_text.replace("LIVE_BUILD_SERVER: https", "LIVE_BUILD_SERVER: http", 1),
