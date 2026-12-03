@@ -71,7 +71,7 @@ spec:
       containers:
         - name: {{ $role }}
           image: {{ $.Values.images.argilla }}
-          imagePullPolicy: {{ $.Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/bash, /etc/sovra/start/start.sh, {{ $role }}]
           env:
             {{- range $env }}

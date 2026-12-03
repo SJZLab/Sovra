@@ -49,7 +49,7 @@ spec:
       containers:
         - name: schema
           image: {{ .Values.images.temporalAdminTools }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/schema.sh]
           env:
             {{- range $env }}
@@ -113,7 +113,7 @@ spec:
       initContainers:
         - name: config
           image: {{ .Values.images.temporal }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh, config]
           securityContext:
             {{- include "sovra.containerSecurity" . | nindent 12 }}
@@ -123,7 +123,7 @@ spec:
       containers:
         - name: temporal
           image: {{ .Values.images.temporal }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh]
           env:
             {{- range $env }}

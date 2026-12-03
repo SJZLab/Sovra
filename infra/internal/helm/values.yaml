@@ -12,6 +12,8 @@ images:
   # (MLflow 3.18.0 behind the deployment's default-deny gate) and infra/internal/openbao.
   mlflow: {repository: sovra-internal-mlflow, tag: ""}
   openbao: {repository: sovra-internal-openbao, tag: ""}
+  # For the Factory's own images above only. Third-party images are pinned by digest and always
+  # IfNotPresent (a digest never changes).
   pullPolicy: IfNotPresent
   # Third-party images, by digest only (the static check refuses a tag).
   postgres: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571

@@ -58,7 +58,7 @@ spec:
       containers:
         - name: redis
           image: {{ .Values.images.redis }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh]
           ports:
             - {name: redis-tls, containerPort: 6379}

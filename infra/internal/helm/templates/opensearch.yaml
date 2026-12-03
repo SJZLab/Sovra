@@ -60,7 +60,7 @@ spec:
       initContainers:
         - name: config
           image: {{ .Values.images.opensearch }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh, config]
           securityContext:
             {{- include "sovra.containerSecurity" . | nindent 12 }}
@@ -70,7 +70,7 @@ spec:
       containers:
         - name: opensearch
           image: {{ .Values.images.opensearch }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh]
           env:
             - {name: DISABLE_INSTALL_DEMO_CONFIG, value: "true"}

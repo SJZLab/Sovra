@@ -322,6 +322,14 @@ def check_rendered(docs: Docs) -> list[str]:
             )
             if built:
                 check("R01", not image.endswith(":"), f"{name}: built image without a tag")
+            else:
+                # A digest never changes: pulled when absent, never `Never` (CI loads only the
+                # images it builds).
+                check(
+                    "R01",
+                    c.get("imagePullPolicy") == "IfNotPresent",
+                    f"{name}/{c['name']}: third-party image pull policy is not IfNotPresent",
+                )
 
     # R02 replicas, PDB, spread
     deployments = {d["metadata"]["name"]: d for d in by_kind(docs, "Deployment")}
@@ -1736,6 +1744,11 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _container(d, "StatefulSet", "openbao").update(
             command=None, args=["-config=/etc/sovra/openbao/config.hcl"]
         ),
+    ),
+    (
+        "R01",
+        "a third-party image that is never pulled",
+        lambda d: _container(d, "Deployment", "redis").update(imagePullPolicy="Never"),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
     (
