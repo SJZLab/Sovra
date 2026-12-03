@@ -11539,7 +11539,8 @@ FTF-1006:
     it, to the engine and to the LiteLLM alias, and judges only the structured tool_calls (text JSON or
     markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
     string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
-    targets pass. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
+    targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
+    proves the template renders a tool result, not comprehension. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
     deployment (FTF-1008) do not call it yet, so there is no proving_symbol. Real parser and template
     output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed row in the
     PR description).

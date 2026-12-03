@@ -26,6 +26,11 @@ The same check runs against the serving endpoint and against the LiteLLM route (
 it; the model is `capable` only when BOTH pass. Every report is content-free: codes and per-step
 timings, never a prompt, an answer, an argument, a key or a response body.
 
+Stated limits: the second turn proves the template renders a tool result and the model answers
+without a further call (not that it understood the result); `capable` means the LiteLLM alias
+answers correctly, and binding the alias to this engine is the staging deployment's (FTF-1008)
+job.
+
 Not wired into a running caller yet (the ModelVersion capability record of FTF-1001 and the staging
 deployment of FTF-1008 are its consumers); disclosed in docs/spec-matrix.yaml. Real parser and
 template output on a GPU is proven against a simulated engine and owed on real hardware.
