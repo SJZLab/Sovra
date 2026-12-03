@@ -1585,37 +1585,9 @@ def _front_relay_problems(source: str) -> list[str]:
     return problems
 
 
-FRONT_CONSTRUCTOR = "workers/deploy/adapters/vllm_adapter/vllm_serving_controller.py"
-
-
-def _outside_port_writes(source: str) -> list[str]:
-    """The module that builds the front never writes its engine port afterwards (by attribute,
-    by name or by keyword): the port reaches the front only as its constructor argument."""
-    tree = ast.parse(source)
-    return [
-        ast.unparse(node)
-        for node in ast.walk(tree)
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr == "_engine_port"
-            and isinstance(node.ctx, ast.Store | ast.Del)
-        )
-        or (isinstance(node, ast.Constant) and node.value == "_engine_port")
-        or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
-    ]
-
-
 def test_front_relay_pinned() -> None:
     cid = "FTF-H027-P4C-B-FRONT-RELAY"
-    constructor = (ROOT / FRONT_CONSTRUCTOR).read_text(encoding="utf-8")
-    writes = _outside_port_writes(constructor)
-    check(
-        cid,
-        f"the controller never writes the front's engine port ({writes})",
-        writes == []
-        and _outside_port_writes(constructor + "\nfront._engine_port = 8001\n") != []
-        and _outside_port_writes(constructor + "\nsetattr(front, '_engine_port', 1)\n") != [],
-    )
+    # (the module that builds the front never writing its port is pinned in test_ftf_1003_p3)
     source = (ROOT / FRONT_RELAY).read_text(encoding="utf-8")
     problems = _front_relay_problems(source)
     check(

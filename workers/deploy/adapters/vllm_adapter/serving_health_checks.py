@@ -21,15 +21,16 @@ bounded uncached inference probe, not only process liveness"):
          completion token with no cached prompt tokens. A process that is alive and answers
          `/health` but cannot produce that is `live` and not `ready`.
 
-What the controller uses: only `ready` (through `probe`). The report's `live` is computed and
-reported per check, but the controller's own `/health/live` is PROCESS liveness (its supervised
-engine process is running), not this engine-native answer.
+What the controller uses (through `probe`): `ready`, and `unsafe` (which ends the deployment). The
+report's `live` is computed and reported per check, but the controller's own `/health/live` is
+PROCESS liveness (its supervised engine process is running), not this engine-native answer.
 
 Limits, stated: the discrimination request runs once per engine address for the life of this
 object (one controller, one deployment), so an engine replaced at the same address is not
-re-discriminated; and since each step is bounded per request (`_PROBE_TIMEOUT_S`), an engine whose
-every step answers just under that bound stays ready for up to the controller's readiness window
-(interval + len(PROBE_STEPS) x 10 s).
+re-discriminated; and since each step's socket operations are bounded (`_PROBE_TIMEOUT_S`), an
+engine whose every step answers just under that bound stays ready for up to the controller's
+readiness window (interval + len(PROBE_STEPS) x 10 s); a probe that takes longer than the window
+lets readiness go stale (fails closed).
 
 Every report is content-free: codes and per-step timings only, never a prompt, an answer, a key or a
 response body.

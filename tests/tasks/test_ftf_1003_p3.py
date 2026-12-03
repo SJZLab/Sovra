@@ -342,9 +342,18 @@ def cli_evidence() -> None:
 KEY = "sk-test-key"
 
 
-def raw(port: int, request: bytes, *, read: bool = True, timeout: float = 10.0) -> bytes:
+def raw(
+    port: int,
+    request: bytes,
+    *,
+    read: bool = True,
+    timeout: float = 10.0,
+    half_close: bool = False,
+) -> bytes:
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
         conn.sendall(request)
+        if half_close:
+            conn.shutdown(socket.SHUT_WR)  # the body ends here: the front reads EOF at once
         if not read:
             return b""
         chunks = []
@@ -536,6 +545,9 @@ def front_allow_list_and_bounds() -> None:
             port,
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{}",
             timeout=15,
+            # the client ends its side: a short body is answered at once (the read-deadline
+            # path is its own proof, "a slow body: closed by the request deadline")
+            half_close=True,
         )
         check(
             f"front: a short body -> 400 request_incomplete ({answer[:40]!r})",
@@ -730,9 +742,27 @@ def front_deadline_and_capacity() -> None:
         status, _, _ = admitted(lambda: call(port, "POST", "/v1/chat/completions", chat()))
         check(f"front: the slot is free again ({status})", status == 200)
 
-        # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed
-        idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(5)]
-        time.sleep(0.2)
+        # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed.
+        # Hold 5 connections the front ACCEPTED: one opened while the controller's own probe
+        # held a slot is answered (503) at once and does not count. The wait per connection is
+        # short -- this fixture's 1 s deadline closes idle connections.
+        idle: list[socket.socket] = []
+        for _ in range(40):
+            if len(idle) == 5:
+                break
+            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+            conn.settimeout(0.03)
+            try:
+                conn.recv(65536)  # any answer (or a close) means it was refused
+                refused = True
+            except TimeoutError:
+                refused = False
+            if refused:
+                conn.close()
+                time.sleep(0.02)
+            else:
+                idle.append(conn)
+        check(f"front: 5 idle connections held ({len(idle)})", len(idle) == 5)
         try:
             answer = raw(port, b"GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n")
             check(
@@ -1049,6 +1079,36 @@ def relay_target_proof() -> None:
         )
     finally:
         front.close()
+
+
+def controller_never_writes_front_port() -> None:
+    """The H027 sweep's relay exclusion pins the port's single store inside serving_front.py; the
+    module that builds the front (the controller) never writes the front's engine port after
+    construction -- by attribute, by name or by keyword: it reaches the front only as its
+    constructor argument."""
+    import ast
+
+    def writes(source: str) -> list[str]:
+        return [
+            ast.unparse(node)
+            for node in ast.walk(ast.parse(source))
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "_engine_port"
+                and isinstance(node.ctx, ast.Store | ast.Del)
+            )
+            or (isinstance(node, ast.Constant) and node.value == "_engine_port")
+            or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
+        ]
+
+    source = Path(vc.__file__).read_text(encoding="utf-8")
+    check(
+        f"the controller never writes the front's engine port ({writes(source)})",
+        writes(source) == []
+        and writes(source + "\nfront._engine_port = 8001\n") != []
+        and writes(source + "\nsetattr(front, '_engine_port', 1)\n") != []
+        and writes(source + "\nfront.__dict__.update(_engine_port=1)\n") != [],
+    )
 
 
 def answer_tracking() -> None:
@@ -1604,23 +1664,26 @@ def front_fails_closed() -> None:
 
 
 def main() -> None:
-    lifecycle_evidence()
-    refusal_evidence()
-    failure_evidence()
-    cli_evidence()
-    front_allow_list_and_bounds()
-    front_deadline_and_capacity()
-    front_fails_closed()
-    front_review_findings()
-    answer_completion()
-    answer_tracking()
-    relay_target_proof()
+    # Cheapest first (measured): under MUTATION_GATE_MUTANT a mutant stops at its first failed
+    # check, so the sections that cost under a second run before the deadline-bound front proofs.
+    controller_never_writes_front_port()
     health_answer_split()
     deadline_edge()
     health_checks_through_front()
+    refusal_evidence()
+    cli_evidence()
+    front_fails_closed()
+    answer_tracking()
     escaped_fault()
     watchdogs_released()
+    lifecycle_evidence()
+    failure_evidence()
+    answer_completion()
+    relay_target_proof()
     request_line_bound()
+    front_allow_list_and_bounds()
+    front_deadline_and_capacity()
+    front_review_findings()
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))
