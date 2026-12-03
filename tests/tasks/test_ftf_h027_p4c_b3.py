@@ -500,6 +500,121 @@ def test_write() -> None:
     )
 
 
+def _update(stored: Any, **kwargs: Any) -> Any:
+    import unittest.mock
+
+    with (
+        unittest.mock.patch.object(crud, "_fetch_or_raise", return_value=stored),
+        unittest.mock.patch.object(crud, "write_audit_event"),
+    ):
+        return _outcome(
+            partial(
+                crud.update_component_binding,
+                unittest.mock.MagicMock(),
+                unittest.mock.MagicMock(),
+                uuid.uuid4(),
+                actor=crud.ActorInfo("user", "u", "r"),
+                **kwargs,
+            )
+        )
+
+
+def test_write_unchanged() -> None:
+    """The rest of the two functions this slice changed (update_component_binding and the
+    endpoint/model validation), pinned here so the change cannot loosen them unseen."""
+    cid = "FTF-H027-P4C-B3-WRITE"
+    https = "https://registry.example.internal/health"
+    err = schema.ComponentBindingValidationError
+
+    def binding(mode: str | None = "internal_service", row_version: int = 1) -> Any:
+        kw: dict[str, Any] = {"component_key": "mlflow"}
+        if mode is not None:
+            kw["deployment_mode"] = mode
+        if mode != "worker_package":
+            kw["approved_endpoint"] = https
+        b = schema.ComponentBinding(**kw)
+        b.row_version = row_version
+        return b
+
+    b = binding(row_version=3)
+    out = _update(b, expected_row_version=2, secret_reference="openbao://sovra/mlflow-tracker")
+    check(
+        cid,
+        f"update with a stale row_version -> conflict, untouched ({out!r})",
+        type(out) is crud.ComponentBindingVersionConflictError
+        and b.secret_reference is None
+        and b.row_version == 3,
+    )
+    b = binding("worker_package")
+    out = _update(b, expected_row_version=1, approved_endpoint=https)
+    check(
+        cid,
+        f"update of a worker_package binding with an endpoint -> refused ({out!r})",
+        type(out) is err and b.approved_endpoint is None,
+    )
+    b = binding(None)
+    out = _update(b, expected_row_version=1, approved_endpoint=https + "2")
+    check(
+        cid,
+        f"update of a binding with no mode loaded -> stored ({out!r})",
+        out is b and b.approved_endpoint == https + "2",
+    )
+    b = binding()
+    out = _update(b, expected_row_version=1, secret_reference="openbao://sovra/mlflow-tracker")
+    check(
+        cid,
+        f"update of the secret reference alone -> stored, version bumped ({out!r})",
+        out is b
+        and b.secret_reference == "openbao://sovra/mlflow-tracker"
+        and b.approved_endpoint == https
+        and b.row_version == 2,
+    )
+    b = binding()
+    out = _update(b, expected_row_version=1)
+    check(
+        cid,
+        f"update with nothing to change -> refused ({out!r})",
+        type(out) is err and b.row_version == 1,
+    )
+
+    v = schema.validate_approved_endpoint_or_none
+    for bad in ("", 7):
+        out = _outcome(partial(v, bad))
+        check(cid, f"approved_endpoint {bad!r} -> refused ({out!r})", type(out) is err)
+    base = "https://registry.example.internal/"
+    longest = base + "a" * (schema.APPROVED_ENDPOINT_MAX_LENGTH - len(base))
+    check(
+        cid, "an endpoint at the length limit is admitted", _outcome(partial(v, longest)) == longest
+    )
+    out = _outcome(partial(v, longest + "a"))
+    check(cid, f"an endpoint past the length limit -> refused ({out!r})", type(out) is err)
+
+    for field in ("security_zone_scope", "network_policy_identity", "compatibility_lock_reference"):
+        out = _outcome(
+            partial(
+                schema.ComponentBinding,
+                component_key="mlflow",
+                deployment_mode="internal_service",
+                approved_endpoint=https,
+                **{field: ""},
+            )
+        )
+        check(cid, f"an empty {field} -> refused ({out!r})", type(out) is err)
+    # Partial models (a field not given) take the same decisions as before, never a crash.
+    for label, kw, ok in (
+        ("no mode", {"component_key": "mlflow"}, True),
+        ("no kind", {"deployment_mode": "internal_service", "approved_endpoint": https}, True),
+        ("axolotl, no mode", {"component_key": "axolotl"}, False),
+        ("litellm, no mode", {"component_key": "litellm"}, False),
+    ):
+        out = _outcome(partial(schema.ComponentBinding, **kw))
+        check(
+            cid,
+            f"a model with {label} -> {'built' if ok else 'refused, typed'} ({out!r})",
+            isinstance(out, schema.ComponentBinding) if ok else type(out) is err,
+        )
+
+
 FAULTS: list[tuple[Path, str, str, str]] = [
     (
         SCHEMA,
@@ -616,6 +731,7 @@ def main() -> int:
     test_denial()
     test_enforced()
     test_write()
+    test_write_unchanged()
     if (
         os.environ.get("FTFH027P4CB3_SUITE_FAULT") != "1"
         and not FAILURES
