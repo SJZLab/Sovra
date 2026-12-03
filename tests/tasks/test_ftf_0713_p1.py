@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import importlib.util
 import json
 import os
@@ -47,6 +48,7 @@ t2 = t3.t2
 
 # Imported by name so the mutation gate runs this file against mutants of the modules it proves.
 from workers.training.adapters.axolotl_adapter import checkpoint_manifest as cm  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
 FAILURES: list[str] = []
 CID = "FTF-0713-P1"
@@ -191,7 +193,7 @@ def manifest_suite() -> None:
         held_out = (DATASETS[0], dataclasses.replace(DATASETS[1], role=role))
         expect(
             f"M8 a {role!r} dataset never enters the manifest (Law 12)",
-            lambda held_out=held_out: build(datasets=held_out),
+            functools.partial(build, datasets=held_out),
             "held_out_data_refused",
             "only_train_and_validation_roles",
         )
@@ -365,11 +367,17 @@ def held_out_supervisor_suite() -> None:
             for d in compiled.datasets
         ),
     )
-    expect(
-        "S7 a run whose inputs list a held-out split publishes nothing",
-        lambda: t2.supervise(held_out, job, t3.trainer(source, out, record)),
-        "held_out_data_refused",
-        "only_train_and_validation_roles",
+    refusal: object = None
+    try:
+        t2.supervise(held_out, job, t3.trainer(source, out, record))
+    except Exception as exc:  # noqa: BLE001
+        refusal = exc
+    check(
+        "S7 a run whose inputs list a held-out split is the supervisor's typed refusal "
+        f"held_out_data_refused/only_train_and_validation_roles (got {refusal!r})",
+        isinstance(refusal, sv.AxolotlRunError)
+        and (refusal.code, refusal.reason)
+        == ("held_out_data_refused", "only_train_and_validation_roles"),
     )
     check(
         "S7b no publication was written",
