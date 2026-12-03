@@ -1111,12 +1111,23 @@ test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy 
       // Field labels end with "(required)" / "(optional)": match their start.
       const label = (text: string) =>
         page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-      ux07.mode = "fast";
+      // The versions list is refused on open, so the page starts on its error and Reload.
+      ux07.mode = "refuse";
       await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
         waitUntil: "networkidle",
       });
-      await page.getByRole("radio", { name: m("fmtJsonl") }).check();
       const common = { mode, status: "mapping-request-status" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload versions`,
+        trigger: page.getByTestId("mapping-versions-reload"),
+        start: m("loading"),
+        result: m("versionsResult", 0),
+        focusOk: "mapping-versions-heading",
+        focusRefused: "mapping-versions-error",
+      });
+      ux07.mode = "fast";
+      await page.getByRole("radio", { name: m("fmtJsonl") }).check();
       await walkAction(page, {
         ...common,
         where: `${where} Read file`,

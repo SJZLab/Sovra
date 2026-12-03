@@ -552,6 +552,10 @@ const M = {
   previewing: { en: "Building the preview…", ar: "جارٍ إنشاء المعاينة…" },
   // FTF-UX07: results announced at any speed.
   readResult: { en: "File read.", ar: "تمت قراءة الملف." },
+  versionsResult: {
+    en: "Mapping versions loaded: {n}.",
+    ar: "تم تحميل إصدارات الربط، عددها: {n}.",
+  },
   previewResult: { en: "Preview ready.", ar: "المعاينة جاهزة." },
   previewHeading: { en: "Preview", ar: "المعاينة" },
   previewStale: {
@@ -1681,33 +1685,60 @@ function Inner({
   const announcer = useRequestAnnouncer("mapping-request-status");
   const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
-  const loadVersions = useCallback(async () => {
-    const mine = ++seq.current;
-    const current = () => alive.current && mine === seq.current;
-    setVersions({ state: "loading" });
-    try {
-      const r = await call(`${base}/mappings?limit=${LIST_LIMIT}`);
-      if (!current()) return;
-      const page = r.ok && !r.unreadable ? parseMappingPage(r.body) : null;
-      if (page && page.items.every((m) => m.datasetId === datasetId)) {
-        setVersions({ state: "ok", data: page });
-        return;
+  // FTF-UX07: a retry keeps the error and its Reload button on screen (busy) until it settles,
+  // then focus goes to the versions heading or back to the error, and the result is announced.
+  const [versionsRetrying, setVersionsRetrying] = useState(false);
+  const loadVersions = useCallback(
+    async (retry = false) => {
+      const mine = ++seq.current;
+      const current = () => alive.current && mine === seq.current;
+      let loadedCount: number | null = null;
+      if (retry) {
+        setVersionsRetrying(true);
+        announcer.start(tr("loading", locale));
+      } else setVersions({ state: "loading" });
+      const settle = () => {
+        if (!retry || !current()) return;
+        setVersionsRetrying(false);
+        const n = loadedCount;
+        announcer.finish(n === null ? null : tr("versionsResult", locale, { n }));
+        focusNext(() =>
+          find(
+            n === null
+              ? '[data-testid="mapping-versions-error"]'
+              : '[data-testid="mapping-versions-heading"]',
+          ),
+        );
+      };
+      try {
+        const r = await call(`${base}/mappings?limit=${LIST_LIMIT}`);
+        if (!current()) return;
+        const page = r.ok && !r.unreadable ? parseMappingPage(r.body) : null;
+        if (page && page.items.every((m) => m.datasetId === datasetId)) {
+          setVersions({ state: "ok", data: page });
+          loadedCount = page.items.length;
+          return;
+        }
+        if (r.ok) {
+          setVersions({
+            state: "error",
+            error: uiError(tr("malformed", locale), "retry"),
+            code: null,
+          });
+          return;
+        }
+        const { error, code } = replyError(r, locale, false);
+        setVersions({ state: "error", error, code });
+      } catch (caught) {
+        if (current())
+          setVersions({ state: "error", error: networkError(caught, locale), code: null });
+      } finally {
+        settle();
       }
-      if (r.ok) {
-        setVersions({
-          state: "error",
-          error: uiError(tr("malformed", locale), "retry"),
-          code: null,
-        });
-        return;
-      }
-      const { error, code } = replyError(r, locale, false);
-      setVersions({ state: "error", error, code });
-    } catch (caught) {
-      if (current())
-        setVersions({ state: "error", error: networkError(caught, locale), code: null });
-    }
-  }, [base, datasetId, locale]);
+      // `announcer`, `focusNext` and `find` only use refs and state setters (stable across renders).
+    },
+    [base, datasetId, locale],
+  );
 
   useEffect(() => {
     void loadVersions();
@@ -2193,9 +2224,15 @@ function Inner({
       );
     if (versions.state === "error")
       return (
-        <div data-testid="mapping-versions-error">
+        <div data-testid="mapping-versions-error" tabIndex={-1}>
           <AlertMessage error={versions.error} locale={locale} testId="mapping-versions-alert" />
-          <Button onClick={() => void loadVersions()}>{tr("reloadVersions", locale)}</Button>
+          <Button
+            data-testid="mapping-versions-reload"
+            busy={versionsRetrying}
+            onClick={() => void loadVersions(true)}
+          >
+            {tr("reloadVersions", locale)}
+          </Button>
         </div>
       );
     const items = versions.data.items;
@@ -3801,7 +3838,9 @@ function Inner({
         {notice}
       </p>
       <section aria-labelledby={`${uid}-h-versions`}>
-        <h3 id={`${uid}-h-versions`}>{tr("versionsHeading", locale)}</h3>
+        <h3 id={`${uid}-h-versions`} data-testid="mapping-versions-heading" tabIndex={-1}>
+          {tr("versionsHeading", locale)}
+        </h3>
         {versionsSection()}
       </section>
       <nav aria-label={tr("stepsLabel", locale)}>

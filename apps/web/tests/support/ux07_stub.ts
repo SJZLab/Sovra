@@ -276,7 +276,7 @@ const routes: Route[] = [
     method: "GET",
     path: new RegExp(`^${PROJECT_PATH}/datasets/${DATASET_MAP}/mappings$`),
     ok: () => [200, { items: [], next_after: null }],
-    refuse: [200, { items: [], next_after: null }],
+    refuse: [404, { detail: "dataset_not_found" }],
   },
   {
     method: "POST",
