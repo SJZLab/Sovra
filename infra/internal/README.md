@@ -46,3 +46,45 @@ docker compose -f infra/internal/compose.yaml exec -e BAO_ADDR=http://127.0.0.1:
 ```
 
 Keep the unseal keys and the raft snapshots outside the deployment.
+
+## Private boundary (FTF-H027-P3b)
+
+The placement runs with the private boundary enforced. `boundary.json` is the committed manifest:
+
+- **Profile:** `zero_egress`. The internal networks have no route out, and the manifest says the same thing.
+- **What it declares:** each component by its compose DNS name and port, on exactly the networks it is reached on. Each internal network has a fixed subnet in `10.231.0.0/16` for this purpose.
+
+| Surface | Endpoint | Network |
+|---|---|---|
+| `data` | `postgres:5432` (tcp), `seaweedfs-factory:8333` | `data` (10.231.0.0/24) |
+| `training` | `seaweedfs-factory:8333` | `data` |
+| `registry` | `mlflow:5000` | `data` + `control` (10.231.0.0/23) |
+| `history` | `temporal:7233` (tcp) | `data` + `control` |
+| `review` | `argilla-server:6900` | `data` + `review` + `control` (10.231.0.0/22) |
+| `secrets` | `openbao:8200` | `secrets` (10.231.4.0/24) |
+
+**Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker` and `orphan-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
+
+**Which ones do not.** Some containers are covered at the network level only:
+- The two one-shot setup jobs: `factory-migrate` (psycopg) and `factory-buckets` (boto3). Their clients are not routed.
+- The reused engines: MLflow, Argilla, Temporal, OpenBao and the stores. The application boundary does not apply inside them.
+
+### What the operator adds: the identity provider and the LiteLLM gateway
+
+These are the organization's own services, so the committed file cannot name them. Its `identity` and `gateway` surfaces are empty. **With the committed file unchanged, the API refuses to start** with a typed reason: `identity provider host is not permitted by the private boundary`. If the identity provider is declared but the gateway is not, the reason is `the LiteLLM gateway host is not permitted by the private boundary`. Deny is the default.
+
+1. Copy `boundary.json`.
+2. Add the two endpoints. Use the exact scheme, host and port of `SOVRA_OIDC_TOKEN_ENDPOINT` and `SOVRA_OIDC_JWKS_URI` (one endpoint when they share a host and port), and of `SOVRA_LITELLM_GATEWAY_URL`. Each `network` is the private CIDR the name resolves into, and no wider. For example:
+
+   ```json
+   "identity": [{"name": "idp", "scheme": "https", "host": "idp.corp.internal", "port": 443, "network": "10.20.30.0/24"}],
+   "gateway": [{"name": "litellm", "scheme": "https", "host": "litellm.corp.internal", "port": 443, "network": "10.20.40.0/24"}]
+   ```
+
+3. Start with `SOVRA_BOUNDARY_MANIFEST=/path/to/your/boundary.json`.
+
+**When this file changes in a release,** for example to add a component, merge the change into your copy. A copy that lacks a newly declared service fails closed: a typed refusal at start, or at the first call to that service. It never fails open.
+
+**An identity provider or gateway at a public address** is refused by this placement. Many hosted ones are public. The manifest schema admits only private networks (10/8, 172.16/12, 192.168/16, loopback and fc00::/7) on every profile, `standard` included. No existing profile lets a public endpoint be declared. An organization in this position needs its identity provider and gateway reachable at a private address, for example through a private endpoint or an internal proxy.
+
+**Upgrading.** The fixed subnets change the internal networks' options. Run `docker compose -f infra/internal/compose.yaml down` (without `-v`) before the first `up` with this version. The subnets must not overlap a network the host already uses.
