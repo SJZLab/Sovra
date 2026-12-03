@@ -1,6 +1,7 @@
 #!/bin/sh
 # TEST HARNESS ONLY (FTF-0809-P3-F1): a simulated nvidia-smi, mounted into the orphan-sweeper
-# container by tests/integration/ftf_0809_p3_f1_gpu_sim/compose.gpu-sim.yaml and nowhere else.
+# container by the temporary override tests/integration/test_ftf_0809_p3_f1_sweeper_service.py
+# writes, and nowhere else.
 # The GPU is simulated in this test by the owner rule of 2026-12-02 (CLAUDE.md "GPU evidence until
 # release"); the real-host command is owed in docs/certifications/gpu-owed.md. It answers only
 # the two queries the Factory asks, from listings the test writes:

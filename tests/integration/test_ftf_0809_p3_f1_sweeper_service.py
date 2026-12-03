@@ -4,8 +4,10 @@ whose GPU is SIMULATED (owner rule 2026-12-02, CLAUDE.md "GPU evidence until rel
 
 The stack is the real Postgres, the real migration job and the real `orphan-sweeper` service of
 infra/internal/compose.yaml, built from the Factory image, every secret generated in this run.
-Nobody runs a CLI. The only addition is the TEST-ONLY override
-tests/integration/ftf_0809_p3_f1_gpu_sim/compose.gpu-sim.yaml, which puts a scripted nvidia-smi
+Nobody runs a CLI. The only addition is a TEST-ONLY compose override this test writes to a
+temporary directory
+(`OVERRIDE_YAML`, never committed: FTF-0803's compose allow-list is unchanged), which puts the
+scripted nvidia-smi of tests/integration/ftf_0809_p3_f1_gpu_sim/
 first on the sweeper container's PATH; it answers FTF-0802-F1's two queries (`--query-gpu=uuid`
 and the one compute-process query `--query-compute-apps=gpu_uuid,pid`) from listings this test
 writes. Production code reads no simulated tool: the shipped compose file is unchanged and the
@@ -47,6 +49,7 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import redirect_stdout
@@ -55,7 +58,21 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SIM_DIR = ROOT / "tests" / "integration" / "ftf_0809_p3_f1_gpu_sim"
-OVERRIDE = SIM_DIR / "compose.gpu-sim.yaml"
+# TEST HARNESS ONLY: the override is written to a temporary directory for this run and never
+# committed, so the repository holds no compose file beyond FTF-0803's allow-list. It puts the
+# simulated nvidia-smi first on the orphan-sweeper container's PATH (owner rule 2026-12-02).
+SIM_PATH = "/opt/sovra-gpu-sim:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+OVERRIDE_YAML = """\
+services:
+  orphan-sweeper:
+    environment:
+      PATH: {sim_path}:/sbin:/bin
+    volumes:
+      - {sim_dir}:/opt/sovra-gpu-sim:ro
+    tmpfs:
+      - /run/sovra-gpu-sim:size=64k,mode=0700,uid=10001,gid=10001
+"""
+OVERRIDE: list[Path] = []
 
 
 def _load(name: str, rel: str) -> Any:
@@ -93,7 +110,7 @@ def sh(args: list[str], env: dict[str, str] | None = None, timeout: int = 900) -
 
 def compose(env: dict[str, str], *args: str, timeout: int = 900) -> Any:
     return sh(
-        ["docker", "compose", "-p", PROJECT, "-f", str(pl.COMPOSE), "-f", str(OVERRIDE), *args],
+        ["docker", "compose", "-p", PROJECT, "-f", str(pl.COMPOSE), "-f", str(OVERRIDE[0]), *args],
         env=env,
         timeout=timeout,
     )
@@ -468,8 +485,12 @@ def main() -> int:
         **secrets_env,
         **pl.SETTINGS,
         "SOVRA_SWEEP_EVERY_SECONDS": str(EVERY),
-        "SOVRA_TEST_GPU_SIM_DIR": str(SIM_DIR),
     }
+    scratch = tempfile.TemporaryDirectory()
+    OVERRIDE.append(Path(scratch.name) / "gpu-sim.override.yaml")
+    OVERRIDE[0].write_text(
+        OVERRIDE_YAML.format(sim_dir=SIM_DIR, sim_path=SIM_PATH), encoding="utf-8"
+    )
     try:
         image()
         run(base)
@@ -478,6 +499,7 @@ def main() -> int:
         print(compose(base, "logs", "--tail", "80").stdout[-8000:])
     finally:
         compose(base, "down", "-v", "--remove-orphans", timeout=600)
+        scratch.cleanup()
     if FAILURES:
         print(f"\n{CID} deployed sweeper on a simulated GPU: {len(FAILURES)} FAILED")
         for failure in FAILURES:
