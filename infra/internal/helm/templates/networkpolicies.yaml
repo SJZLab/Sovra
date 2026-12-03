@@ -56,7 +56,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $door.name }}-front-door
+  name: {{ printf "%s-%s-front-door" $root.Release.Name $door.name }}
   labels:
     {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
 spec:
@@ -82,7 +82,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ printf "%s-to-%s" $l.from $l.to }}
+  name: {{ printf "%s-%s-to-%s" $root.Release.Name $l.from $l.to }}
   labels:
     {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
 spec:
@@ -107,7 +107,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ printf "%s-from-%s" $l.to $l.from }}
+  name: {{ printf "%s-%s-from-%s" $root.Release.Name $l.to $l.from }}
   labels:
     {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
 spec:
@@ -129,7 +129,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ printf "factory-api-to-%s" $p.to }}
+  name: {{ printf "%s-factory-api-to-%s" $root.Release.Name $p.to }}
   labels:
     {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
 spec:
