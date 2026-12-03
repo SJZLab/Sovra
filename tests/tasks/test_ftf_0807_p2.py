@@ -667,7 +667,7 @@ def part_c_store() -> None:
             and s.execute(text("SELECT count(*) FROM compute_cost_bindings")).scalar() == 0,
         )
     with world() as (s, ctx, state):
-        bad: dict[str, Any] = {
+        bad_ids: dict[str, Any] = {
             "lease_id": "x",
             "project_id": "x",
             "cost_profile_id": "x",
@@ -675,7 +675,7 @@ def part_c_store() -> None:
             "job_id": "a b",
             "gpu_count": 0,
         }
-        for field, value in {**bad, "gpu_count": 4097}.items():
+        for field, value in {**bad_ids, "gpu_count": 4097}.items():
             check(
                 "C7",
                 f"{field}={value!r} is invalid_request",
