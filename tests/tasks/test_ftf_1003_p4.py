@@ -60,7 +60,11 @@ ENTRY = ROOT / "tests" / "tasks" / "ftf_1003_pod_stand_in.py"
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
-        print(f"FAIL [{CID}] {description}")
+        print(f"FAIL [{CID}] {description}", flush=True)
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # the mutation gate's marker (set only for a mutant run, never a baseline): the
+            # first failed check already kills the mutant, so stop here instead of timing out
+            sys.exit(1)
 
 
 def refused(label: str, action: Any, code: str, reason: str | None = None) -> None:
