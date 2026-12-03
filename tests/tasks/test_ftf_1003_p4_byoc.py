@@ -636,6 +636,22 @@ def lifetimes(factory: Any) -> None:
             "serving_config_mismatch",
         ),
         (
+            "a message that is JSON but not an object falls back to the log",
+            '{"outcome": "serving_config_mismatch"}',
+            "[1]",
+            "state",
+            True,
+            "serving_config_mismatch",
+        ),
+        (
+            "a message nested 4000 deep falls back to the log",
+            '{"outcome": "serving_config_mismatch"}',
+            "[" * 4000,
+            "state",
+            True,
+            "serving_config_mismatch",
+        ),
+        (
             "an unknown code is never accepted",
             "",
             '{"outcome": "all_good"}',
@@ -756,6 +772,15 @@ def lifetimes(factory: Any) -> None:
         "termination message: a pod labelled alike that the lease's Job does not control is never read",
         w.provider.termination_message(lease_id) == "new",
     )
+    (job,) = w.k.jobs.values()
+    uid = job["metadata"].pop("uid")
+    unowned = {"kind": "Job", "uid": None, "controller": True}
+    w.k.pods[:] = [pod("no-uid", "2026-12-01T12:00:01Z", [ended("x")], owner=unowned)]
+    check(
+        "termination message: a Job without a uid controls no pod, not even one naming none",
+        w.provider.termination_message(lease_id) is None,
+    )
+    job["metadata"]["uid"] = uid
     w.k.pods[:] = [
         pod("both", "2026-12-01T12:00:01Z", [{**ended("now"), **ended("before", "lastState")}])
     ]

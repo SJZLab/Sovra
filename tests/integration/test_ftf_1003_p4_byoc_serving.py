@@ -661,6 +661,16 @@ def weights_drift(owner: Any, env: dict[str, str], image: str, allowed: str, den
     c = controller(
         env, settings(image, claim="sovra-weights-drift"), allowed, denied, events=events
     )
+    # what the real kubelet recorded as the container's termination message, as the controller
+    # read it: the pod's final answer itself, not the log fallback
+    messages: list[str | None] = []
+    read = c._provider.termination_message
+
+    def recording(lease_id: str) -> str | None:
+        messages.append(read(lease_id))
+        return messages[-1]
+
+    c._provider.termination_message = recording
     result = c.start(
         project_id=uuid.UUID(PROJECT),
         model_version_id=uuid.UUID(VERSION),
@@ -677,6 +687,16 @@ def weights_drift(owner: Any, env: dict[str, str], image: str, allowed: str, den
         and row.state in ("terminated", "failed"),
     )
     check("drift", "never ready", not any(e.get("event") == "ready" for e in events))
+    recorded = [json.loads(m) for m in messages if m]
+    check(
+        "drift",
+        f"the kubelet recorded the final answer as the termination message ({messages})",
+        any(
+            r.get("outcome") == "artifact_digest_mismatch" and r.get("status") == "REFUSED"
+            for r in recorded
+            if isinstance(r, dict)
+        ),
+    )
     if row is not None:
         check(
             "drift",
