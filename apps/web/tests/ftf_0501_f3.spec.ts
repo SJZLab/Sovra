@@ -391,7 +391,8 @@ test("F3-4 the progress announcement is throttled: the start and each further qu
   }
   await waitFor(() => expect(screen.getByTestId("upload-all-parts-uploaded")).toBeTruthy());
   observer.disconnect();
-  expect(screen.queryByTestId("upload-progress-announce")).toBeNull();
+  // FTF-UX07: the region stays mounted (shared announcer, at body level); it no longer says progress.
+  expect(screen.getByTestId("upload-progress-announce").textContent).toBe("");
   const done = seen.map((t) => Number(/Uploaded (\d+) of 10/.exec(t)?.[1]));
   expect(announcerRole).toBe("status");
   // Not inside the aria-busy section: assistive technology may hold back a busy subtree.

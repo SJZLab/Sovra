@@ -74,9 +74,9 @@
  * FTF-H029.
  */
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, Dialog } from "../ui";
+import { Button, Dialog, useRequestAnnouncer } from "../ui";
 import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
 import { rbacText } from "../ui/rbac";
 import { journeyHref } from "./journey_href";
@@ -786,16 +786,6 @@ type Phase =
   | "storage_unavailable"
   | "malformed";
 
-/** FTF-0501-F3: visually hidden, still read by assistive technology. */
-const SR_ONLY: CSSProperties = {
-  position: "absolute",
-  inlineSize: "1px",
-  blockSize: "1px",
-  overflow: "hidden",
-  clipPath: "inset(50%)",
-  whiteSpace: "nowrap",
-};
-
 /** FTF-0501-F3: after an action, focus goes to the new step's outcome (never <body>). */
 function stepFocusTarget(phase: Phase, hasError: boolean): string {
   switch (phase) {
@@ -955,6 +945,9 @@ function UploadInner({
   // FTF-0501-F3 (WCAG 4.1.3): the progress is announced politely and throttled -- at the start,
   // each time another quarter of the parts is done, and at the end -- never once per part.
   const [announcedDone, setAnnouncedDone] = useState<number | null>(null);
+  // FTF-UX07: the progress is said through the shared announcer -- one region, always mounted, at
+  // body level (never inside the aria-busy section or a subtree a modal hides).
+  const announcer = useRequestAnnouncer("upload-progress-announce");
 
   async function exclusive(run: () => Promise<void>) {
     if (busyRef.current) return;
@@ -1402,6 +1395,18 @@ function UploadInner({
         : prev,
     );
   }, [running, uploadedCount, partCount]);
+  useEffect(() => {
+    if (!running || announcedDone === null || !partCount) {
+      announcer.start();
+      return;
+    }
+    // Plain text for the live region, numbers in the page's language.
+    const n = (v: number) => (lang === "ar" ? arNumber(v) : String(v));
+    announcer.finish(
+      M0501.progress[lang].replace("{done}", n(announcedDone)).replace("{total}", n(partCount)),
+    );
+    // `announcer` only uses refs and a state setter.
+  }, [running, announcedDone, partCount, lang]);
 
   function startNewUpload() {
     focusArmed.current = true;
@@ -1542,14 +1547,13 @@ function UploadInner({
               onChange={(event) => setFile(event.target.files?.[0] ?? null)}
             />
           </label>
-          <button
-            type="button"
+          <Button
             data-testid="upload-start-button"
             disabled={!file}
             onClick={() => void exclusive(startUpload)}
           >
             {t("start")}
-          </button>
+          </Button>
         </section>
       )}
 
@@ -1575,13 +1579,7 @@ function UploadInner({
       )}
       {/* FTF-0501-F3: the progress announcer sits outside the aria-busy section, so assistive
           technology does not hold its updates back. */}
-      {(phase === "creating" || phase === "uploading") && (
-        <p role="status" data-testid="upload-progress-announce" style={SR_ONLY}>
-          {announcedDone !== null && partCount
-            ? t("progress", { done: announcedDone, total: partCount })
-            : ""}
-        </p>
-      )}
+      {announcer.region}
 
       {phase === "interrupted" && session && (
         <section data-testid="upload-interrupted">
@@ -1634,14 +1632,14 @@ function UploadInner({
               onChange={(event) => setDatasetName(event.target.value)}
             />
           </label>
-          <button
-            type="button"
+          <Button
             data-testid="upload-finalize-button"
-            disabled={!datasetName.trim() || isFinalizing}
+            busy={isFinalizing}
+            disabled={!datasetName.trim()}
             onClick={() => void exclusive(finalize)}
           >
             {t("finalize")}
-          </button>
+          </Button>
         </section>
       ) : null}
 
