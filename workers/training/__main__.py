@@ -1913,7 +1913,8 @@ def _cost_provider(
     """The provider whose `get_cost` the entry calls. No machine or cluster is touched to build
     it: a local one is built like the heartbeat command's, a BYOC one needs the namespace and
     kube context the deployment binds it to (and never contacts the cluster for a cost)."""
-    if args.provider == "local_nvidia":
+
+    def local() -> LocalNvidiaProvider:
         return LocalNvidiaProvider(
             approved_paths=ApprovedLocalPaths.from_environment(environ),
             work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
@@ -1923,16 +1924,24 @@ def _cost_provider(
             host=host,
             cost_reader=reader,
         )
-    if not args.namespace or not args.context:
-        raise ValueError("--namespace and --context are required for byoc_kubernetes")
-    return BYOCKubernetesProvider(
-        kubectl=KUBECTL_FACTORY(args.context),
-        organization_id=str(organization_id),
-        project_id=str(project_id),
-        namespace=args.namespace,
-        events=_event_to_stderr,
-        cost_reader=reader,
-    )
+
+    def byoc() -> BYOCKubernetesProvider:
+        if not args.namespace or not args.context:
+            raise ValueError("--namespace and --context are required for byoc_kubernetes")
+        return BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(args.context),
+            organization_id=str(organization_id),
+            project_id=str(project_id),
+            namespace=args.namespace,
+            events=_event_to_stderr,
+            cost_reader=reader,
+        )
+
+    builders: dict[str, Callable[[], LocalNvidiaProvider | BYOCKubernetesProvider]] = {
+        "local_nvidia": local,
+        "byoc_kubernetes": byoc,
+    }
+    return builders[args.provider]()
 
 
 def _compute_cost(

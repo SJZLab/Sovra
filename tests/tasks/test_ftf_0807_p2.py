@@ -1603,6 +1603,109 @@ def part_e2_live_wiring() -> None:
     check("W8", "the stored facts were asked for once per answered read", len(asked) == 2)
 
 
+def part_e3_provider_construction() -> None:
+    """How `compute-cost` builds each provider: no machine probe, the host and events passed
+    through, the namespace and context required for a BYOC cost, no reader means BLOCKED."""
+    built: list[tuple[str, dict[str, Any]]] = []
+
+    class LocalSpy(lp.LocalNvidiaProvider):
+        def __init__(self, **kw: Any) -> None:
+            built.append(("local", kw))
+            super().__init__(**kw)
+
+    class ByocSpy(bk.BYOCKubernetesProvider):
+        def __init__(self, **kw: Any) -> None:
+            built.append(("byoc", kw))
+            super().__init__(**kw)
+
+    saved = (entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider, entry.COST_READER)
+    saved_loader, saved_recorder = entry._cost_inputs_loader, entry._cost_recorder
+    entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider = LocalSpy, ByocSpy
+    entry._cost_inputs_loader = lambda environ: (
+        lambda org, **ids: binding.StoredCostInputs(life(1), rate(), False)
+    )
+    host = object()
+    recorded: list[Any] = []
+    entry._cost_recorder = lambda environ: lambda org, **kw: recorded.append(kw)
+
+    def run(provider: str, *extra: str, record: bool = False) -> tuple[int, Any, str]:
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            "compute-cost",
+            "--provider",
+            provider,
+            "--organization-id",
+            str(ORG1),
+            "--project-id",
+            str(PROJECT),
+            "--job-id",
+            "job-1",
+            "--lease-id",
+            str(LEASE),
+            "--cost-profile-id",
+            str(PROFILE),
+            *extra,
+            *(["--record"] if record else []),
+        ]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = entry.main(argv, env=ENV, host=host)
+        text_out = out.getvalue()
+        return code, json.loads(text_out) if text_out.strip() else None, err.getvalue()
+
+    try:
+        code, body, _ = run("local_nvidia")
+        kw = built[-1][1]
+        check(
+            "P1",
+            "the local provider is built like the heartbeat command's: no object store, no "
+            "development host, the host passed through, the cost reader",
+            built[-1][0] == "local"
+            and kw["host"] is host
+            and kw["allow_development_host"] is False
+            and kw["object_store"] is None
+            and kw["min_free_storage_bytes"] == 1
+            and isinstance(kw["cost_reader"], binding.SqlCostReader),
+        )
+        code, body, _ = run("byoc_kubernetes", "--context", "ctx", "--namespace", "ns-1")
+        kw = built[-1][1]
+        check(
+            "P2",
+            "the BYOC provider is bound to the organization, project, namespace and the cost "
+            "reader, with the telemetry events",
+            built[-1][0] == "byoc"
+            and kw["organization_id"] == str(ORG1)
+            and kw["project_id"] == str(PROJECT)
+            and kw["namespace"] == "ns-1"
+            and kw["events"] is entry._event_to_stderr
+            and isinstance(kw["cost_reader"], binding.SqlCostReader),
+        )
+        before = len(built)
+        for tag, extra in (
+            ("no namespace", ["--context", "ctx"]),
+            ("no context", ["--namespace", "ns-1"]),
+            ("neither", []),
+        ):
+            code, body, err = run("byoc_kubernetes", *extra)
+            check(
+                "P3",
+                f"a BYOC cost with {tag} is a usage error and builds no provider",
+                code == 2
+                and body is None
+                and "--namespace and --context" in err
+                and len(built) == before,
+            )
+        entry.COST_READER = lambda environ, org: None
+        code, body, _ = run("local_nvidia", record=True)
+        check(
+            "P4",
+            "--record with no cost store is BLOCKED cost_store_not_configured and records nothing",
+            code == 3 and body["code"] == "cost_store_not_configured" and recorded == [],
+        )
+    finally:
+        entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider, entry.COST_READER = saved
+        entry._cost_inputs_loader, entry._cost_recorder = saved_loader, saved_recorder
+
+
 def part_e_entry() -> None:
     saved = (entry._cost_inputs_loader, entry._cost_recorder)
     recorded: list[Any] = []
@@ -2030,6 +2133,7 @@ def main() -> None:
     part_d_binding()
     part_e_entry()
     part_e2_live_wiring()
+    part_e3_provider_construction()
     part_f_migration()
     part_g_contract()
     if FAILURES:
