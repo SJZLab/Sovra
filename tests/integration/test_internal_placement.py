@@ -189,17 +189,13 @@ SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTI
 NOT_A_SECRET = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
 # FTF-H027-P3b: where every Factory product service reads the boundary manifest.
 BOUNDARY_MANIFEST_PATH = "/etc/sovra/boundary.json"
-# The committed manifest and, for the live run only, a TEST-ONLY override with a stand-in that the
-# test's operator copy of the manifest declares on `identity` and `gateway` (it proves boundary
-# routing only, nothing about OIDC or LiteLLM; see the override's own header).
+# The committed manifest, and the address at which the test's operator copy declares the
+# organization's identity provider and LiteLLM gateway (FTF-H027-P3b). Nothing listens there and
+# nothing in this test calls it: the API's start check only classifies the configured URLs
+# against the manifest (no name resolution, no connection). The routed calls this test proves are
+# to the placement's own components (MLflow on `registry`, the object store on `training`).
 BOUNDARY_MANIFEST = ROOT / "infra" / "internal" / "boundary.json"
-BOUNDARY_OVERRIDE = ROOT / "tests" / "integration" / "placement_boundary" / "compose.boundary.yaml"
-BOUNDARY_STANDIN = "boundary-standin"
-BOUNDARY_STANDIN_ADDRESS = "10.231.1.250"
-# Compose files the live run adds after the shipped one (each test-only fixture its own file).
-LIVE_COMPOSE_OVERRIDES: tuple[Path, ...] = (BOUNDARY_OVERRIDE,)
-# Services that exist only in a test-only override: never part of the placement's enumerations.
-TEST_ONLY_SERVICES = frozenset({BOUNDARY_STANDIN})
+OPERATOR_SERVICES_ADDRESS = "10.231.1.250"
 # The typed start-up refusals' own messages (uvicorn logs the message of a failed app factory).
 IDP_REFUSAL_TEXT = "identity provider host is not permitted by the private boundary"
 GATEWAY_REFUSAL_TEXT = "the LiteLLM gateway host is not permitted by the private boundary"
@@ -1868,8 +1864,8 @@ SECRET_VARS = sorted(
 SETTINGS = {
     "SOVRA_ENVIRONMENT": "staging",
     "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/factory-db",
-    # FTF-H027-P3b: the boundary stand-in (test-only); declared on `gateway` in the test's manifest.
-    "SOVRA_LITELLM_GATEWAY_URL": "http://boundary-standin:4000",
+    # FTF-H027-P3b: declared on `gateway` in the test's operator manifest (never called here).
+    "SOVRA_LITELLM_GATEWAY_URL": "http://10.231.1.250:4000",
     "SOVRA_LITELLM_API_KEY_SECRET_REF": "openbao://sovra/litellm",
     "SOVRA_PRIVACY_POLICY": "standard",
     "SOVRA_TLS_VERIFY": "true",
@@ -1879,9 +1875,9 @@ SETTINGS = {
     "SOVRA_OIDC_CLIENT_SECRET_REF": "openbao://sovra/oidc-client",
     "SOVRA_OIDC_REDIRECT_URI": "http://127.0.0.1:8080/auth/oidc/callback",
     "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.invalid/authorize",
-    # FTF-H027-P3b: the server-side identity calls go to the stand-in, declared on `identity`.
-    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://boundary-standin:8080/token",
-    "SOVRA_OIDC_JWKS_URI": "http://boundary-standin:8080/jwks",
+    # FTF-H027-P3b: declared on `identity` in the test's operator manifest (never called here).
+    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://10.231.1.250:8080/token",
+    "SOVRA_OIDC_JWKS_URI": "http://10.231.1.250:8080/jwks",
     "SOVRA_PUBLIC_WEB_ORIGIN": "http://127.0.0.1:3000",
     "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
     "SOVRA_PUBLIC_API_URL": "http://127.0.0.1:8080",
@@ -1912,11 +1908,8 @@ def sh(
 def compose(
     env: dict[str, str], *args: str, timeout: int = 1800
 ) -> subprocess.CompletedProcess[str]:
-    overrides = [x for f in LIVE_COMPOSE_OVERRIDES for x in ("-f", str(f))]
     return sh(
-        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *overrides, *args],
-        env=env,
-        timeout=timeout,
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *args], env=env, timeout=timeout
     )
 
 
@@ -1951,7 +1944,7 @@ def running_containers(env: dict[str, str]) -> dict[str, str]:
         except ValueError:
             continue
         for r in row if isinstance(row, list) else [row]:
-            if r.get("State") == "running" and r.get("Service") not in TEST_ONLY_SERVICES:
+            if r.get("State") == "running":
                 found[r["Service"]] = r["ID"]
     return found
 
@@ -3341,15 +3334,15 @@ def print_failed_service_logs(env: dict[str, str]) -> None:
 
 def write_operator_manifest(directory: Path) -> Path:
     """The test's operator copy of the committed manifest (FTF-H027-P3b): the committed file plus
-    the two declarations an operator adds, here naming the test-only stand-in at its fixed
-    private address on `identity` and `gateway`. Nothing else changes."""
+    the two declarations an operator adds (the identity provider and the LiteLLM gateway, here at
+    one private address). Nothing else changes."""
     doc = json.loads(BOUNDARY_MANIFEST.read_text(encoding="utf-8"))
-    network = f"{BOUNDARY_STANDIN_ADDRESS}/32"
+    network = f"{OPERATOR_SERVICES_ADDRESS}/32"
     doc["surfaces"]["identity"] = [
         {
             "name": "idp",
             "scheme": "http",
-            "host": BOUNDARY_STANDIN,
+            "host": OPERATOR_SERVICES_ADDRESS,
             "port": 8080,
             "network": network,
         }
@@ -3358,7 +3351,7 @@ def write_operator_manifest(directory: Path) -> Path:
         {
             "name": "litellm",
             "scheme": "http",
-            "host": BOUNDARY_STANDIN,
+            "host": OPERATOR_SERVICES_ADDRESS,
             "port": 4000,
             "network": network,
         }
@@ -3509,12 +3502,11 @@ def boundary_live_checks(env: dict[str, str]) -> None:
 
 
 def run_live() -> int:
-    # FTF-H027-P3b: the operator's copy of the manifest and the stand-in's image, for every
-    # compose call of this run (live() builds its own environment from os.environ).
+    # FTF-H027-P3b: the operator's copy of the manifest, for every compose call of this run
+    # (live() builds its own environment from os.environ).
     manifest_dir = Path(tempfile.mkdtemp(prefix="sovra-boundary-"))
     manifest_dir.chmod(0o755)
     os.environ["SOVRA_BOUNDARY_MANIFEST"] = str(write_operator_manifest(manifest_dir))
-    os.environ["SOVRA_PLACEMENT_STANDIN_IMAGE"] = f"{PROJECT}-factory-api"
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
     # The evaluation artifacts' SSE-C key is base64 of 32 bytes (case_artifact_writer.py).
     secrets_env["SOVRA_EVALUATION_SSE_C_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()

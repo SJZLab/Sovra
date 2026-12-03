@@ -14,8 +14,9 @@ Control-plane ruling (A) and its conditions (2026-12-03):
                and the manifest mounted read-only from ${SOVRA_BOUNDARY_MANIFEST:-./boundary.json};
                every service built from the Factory image is either such a carrier or one of the
                two named setup jobs (a new Factory service in neither set is RED)
-  test-only    the live test's stand-in exists only in its override: not in the shipped compose,
-               not in the dependency inventory, not in FTF-0803's enumerations
+  test-only    the live test's operator declarations (identity provider and gateway at one private
+               address, by IP literal) live only in the test: not in the shipped compose, manifest
+               or inventory, nor in FTF-0803; the test adds no container or compose file
   gateway      an enforced boundary that does not declare the configured LiteLLM gateway on
                `gateway` stops the API at start with GatewayNotPermittedError (typed, content-free);
                create_app runs the check after the identity-provider and secret-backend checks
@@ -63,7 +64,7 @@ INTERNAL = ROOT / "infra" / "internal"
 COMPOSE = INTERNAL / "compose.yaml"
 MANIFEST = INTERNAL / "boundary.json"
 INVENTORY = INTERNAL / "dependency-inventory.yaml"
-OVERRIDE = ROOT / "tests" / "integration" / "placement_boundary" / "compose.boundary.yaml"
+PLACEMENT_TEST = ROOT / "tests" / "integration" / "test_internal_placement.py"
 PIN_0803 = ROOT / "tests" / "tasks" / "test_ftf_0803.py"
 MAIN = ROOT / "apps" / "api" / "app" / "main.py"
 GATEWAY = ROOT / "packages" / "litellm_client" / "gateway_transport.py"
@@ -271,29 +272,36 @@ def test_coverage() -> None:
 
 
 def test_test_only() -> None:
+    """The test's operator declarations (identity provider and gateway at one private address)
+    live only in the placement test: never in the shipped compose, manifest or inventory, and the
+    test adds no container or compose file of its own (Control-plane ruling, 06:08Z)."""
     cid = "FTF-H027-P3B-TESTONLY"
-    override = yaml.safe_load(OVERRIDE.read_text(encoding="utf-8"))
-    names = set(override["services"])
-    shipped = set(_compose()["services"])
-    check(
-        cid, f"the override adds only test-only services ({names})", names == {"boundary-standin"}
-    )
-    check(cid, "no test-only service is in the shipped compose", not names & shipped)
-    for path in (INVENTORY, PIN_0803, COMPOSE):
-        text = path.read_text(encoding="utf-8")
+    text = PLACEMENT_TEST.read_text(encoding="utf-8")
+    m = re.search(r'^OPERATOR_SERVICES_ADDRESS = "([0-9.]+)"$', text, re.M)
+    address = m.group(1) if m else ""
+    check(cid, "the placement test names its operator address", bool(address))
+    for key, port in (
+        ("SOVRA_OIDC_TOKEN_ENDPOINT", 8080),
+        ("SOVRA_OIDC_JWKS_URI", 8080),
+        ("SOVRA_LITELLM_GATEWAY_URL", 4000),
+    ):
         check(
-            cid, f"no test-only service is named in {path.name}", not any(n in text for n in names)
+            cid,
+            f"{key} points at the operator address by IP literal (no name to resolve)",
+            re.search(rf'"{key}": "http://{re.escape(address)}:{port}[/"]', text) is not None,
         )
-    address = ipaddress.ip_address(
-        override["services"]["boundary-standin"]["networks"]["control"]["ipv4_address"]
-    )
-    control = ipaddress.ip_network(_compose()["networks"]["control"]["ipam"]["config"][0]["subnet"])
-    check(cid, "the stand-in's fixed address is inside the control network", address in control)
+    for path in (COMPOSE, MANIFEST, INVENTORY, PIN_0803):
+        check(
+            cid,
+            f"{path.name} does not name the test's operator address",
+            address not in path.read_text(encoding="utf-8"),
+        )
     check(
         cid,
-        "the override says it is test-only and claims nothing about OIDC or LiteLLM",
-        "TEST-ONLY" in OVERRIDE.read_text(encoding="utf-8")
-        and "claims nothing about OIDC or LiteLLM" in OVERRIDE.read_text(encoding="utf-8"),
+        "the placement test starts no container of its own and loads no extra compose file",
+        '"docker", "run", "-d"' not in text
+        and "LIVE_COMPOSE_OVERRIDES" not in text
+        and not (ROOT / "tests" / "integration" / "placement_boundary").exists(),
     )
 
 
@@ -599,7 +607,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         '"identity": [{"name": "idp", "scheme": "http", "host": "idp", "port": 8080,'
         ' "network": "10.231.1.0/24"}]',
     ),
-    (INVENTORY, "the test-only stand-in in the inventory", r"\n", "\n# boundary-standin\n"),
+    (INVENTORY, "the test's operator address in the inventory", r"\n", "\n# 10.231.1.250\n"),
     (
         GATEWAY,
         "the gateway check inverted",
