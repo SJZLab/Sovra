@@ -98,7 +98,13 @@ def _admit(
         return effective, None
     if effective is not None and boundary is not None:
         endpoint = pb.classify_destination(boundary, ACQUISITION_SURFACE, url).endpoint
-        if endpoint is not None and _shape_admitted(url, explicit_policy):
+        # Only an HTTP(S) declaration can carry a read (a `tcp` endpoint on `source` is
+        # refused here, typed and recorded, never an uncoded boundary error later).
+        if (
+            endpoint is not None
+            and endpoint.scheme in pb.FETCH_SCHEMES
+            and _shape_admitted(url, explicit_policy)
+        ):
             return effective, endpoint
     refusal = refused()
     pb._record_refusal(ACQUISITION_SURFACE, refusal)

@@ -444,6 +444,50 @@ def test_helper() -> None:
             if reached_expected
             else (reached == 0 and type(gh) is OutboundPolicyError),
         )
+    # The live capture route passes no policy either; its sub-resolvers must default their own
+    # (reviewer RETURN on F1: a defaulted public policy passed down was taken as explicit).
+    for label, boundary, profile, captured in (
+        ("zero_egress, declared, no policy", _boundary(source=[EP]), "zero_egress", True),
+        ("standard, no boundary, no policy", None, "standard", False),
+    ):
+        before = SERVER.requests
+        with _ProcessBoundary(boundary):
+            cap = _outcome(
+                partial(
+                    snapshot.capture_github_source_snapshot,
+                    token="ghs_test",
+                    repository_identity="o/r",
+                    ref="main",
+                    base_url=BASE,
+                    security_profile=profile,
+                )
+            )
+        reached = SERVER.requests - before
+        check(
+            cid,
+            f"source capture, {label}: the declared private stand-in is "
+            f"{'captured' if captured else 'refused by H006'} ({cap!r}, {reached})",
+            (isinstance(cap, snapshot.GitHubSourceCapture) and reached == 3)
+            if captured
+            else (reached == 0 and type(cap) is OutboundPolicyError),
+        )
+    tcp = dict(EP, name="acq-tcp", scheme="tcp")
+    seen.clear()
+    with _ProcessBoundary(_boundary(source=[tcp])):
+        events_before = len(pb.refusal_events())
+        fetch = acquisition_egress.acquisition_fetch(
+            recording, "zero_egress", token_mod.GitHubDestinationRefusedError, None
+        )
+        out = _outcome(partial(fetch, f"tcp://127.0.0.1:{PORT}", POLICY))
+        events = pb.refusal_events()[events_before:]
+    check(
+        cid,
+        f"a tcp endpoint declared on source carries no read: the typed refusal, recorded "
+        f"({out!r}, {events})",
+        type(out) is token_mod.GitHubDestinationRefusedError
+        and seen == []
+        and events == (("source", "acquisition_destination_refused"),),
+    )
     for label, boundary, profile, expected in (
         ("standard", None, "standard", "standard"),
         ("zero_egress declared", _boundary(source=[EP]), "zero_egress", "zero_egress"),
@@ -1393,7 +1437,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "an undeclared host admitted under a strict profile",
-        r"if endpoint is not None and _shape_admitted\(url, explicit_policy\):\n"
+        r"(?s)if \(\n            endpoint is not None\n.*?\):\n"
         r"            return effective, endpoint",
         "return effective, endpoint",
     ),
@@ -1419,8 +1463,20 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "an explicit policy's shape left to the boundary, unrecorded",
-        r"if endpoint is not None and _shape_admitted\(url, explicit_policy\):",
-        "if endpoint is not None:",
+        r"            and _shape_admitted\(url, explicit_policy\)\n",
+        "",
+    ),
+    (
+        HELPER,
+        "a tcp declaration admitted as a read",
+        r"            and endpoint\.scheme in pb\.FETCH_SCHEMES\n",
+        "",
+    ),
+    (
+        SNAPSHOT,
+        "capture hands its defaulted public policy down as explicit",
+        r"ref=ref,\n        base_url=base_url,\n        policy=policy,",
+        "ref=ref,\n        base_url=base_url,\n        policy=active_policy,",
     ),
     (
         BOUNDARY,
