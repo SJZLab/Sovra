@@ -368,12 +368,16 @@ def main() -> None:
         )
 
     def trainer(n: int) -> TrainerIdentity:
-        return TrainerIdentity("ab" * 32, "0b0b0b0b-1c1c-4d2d-8e3e-4f4f4f4f4f4f", 4000 + n, 4000 + n, 77 + n)
+        return TrainerIdentity(
+            "ab" * 32, "0b0b0b0b-1c1c-4d2d-8e3e-4f4f4f4f4f4f", 4000 + n, 4000 + n, 77 + n
+        )
 
     def record(org: uuid.UUID, lease: Any, n: int = 1) -> TrainerIdentity:
         ident = trainer(n)
         facts_for(org).recorder(
-            uuid.UUID(lease.lease_id), holder_ref=lease.holder_ref, fencing_epoch=lease.fencing_epoch
+            uuid.UUID(lease.lease_id),
+            holder_ref=lease.holder_ref,
+            fencing_epoch=lease.fencing_epoch,
         )(ident)
         return ident
 
@@ -387,7 +391,9 @@ def main() -> None:
 
     def stop(p: lp.LocalNvidiaProvider, lease: Any) -> Any:
         return asyncio.run(
-            p.terminate(lease.lease_id, holder_ref=lease.holder_ref, fencing_epoch=lease.fencing_epoch)
+            p.terminate(
+                lease.lease_id, holder_ref=lease.holder_ref, fencing_epoch=lease.fencing_epoch
+            )
         )
 
     pa, pb = provider_for(org_a, "req-a"), provider_for(org_b, "req-b")
@@ -503,7 +509,9 @@ def main() -> None:
         )
 
     expect_blocked(
-        "no trainer store", stop(provider_for(org_a, "req-a", facts=None), first), "trainer_store_not_configured"
+        "no trainer store",
+        stop(provider_for(org_a, "req-a", facts=None), first),
+        "trainer_store_not_configured",
     )
     # a fresh lease with no recorded trainer is not past expiry + grace by the database clock
     expect_blocked("no trainer, fresh lease", stop(pa, first), "lease_not_expired")
@@ -517,7 +525,9 @@ def main() -> None:
             provider_for(
                 org_a,
                 "req-a",
-                facts=SqlTrainerFacts(broken_factory, org_a, settings=HeartbeatSettings(), request_id="x"),
+                facts=SqlTrainerFacts(
+                    broken_factory, org_a, settings=HeartbeatSettings(), request_id="x"
+                ),
             ),
             first,
         ),
@@ -534,7 +544,9 @@ def main() -> None:
     alive = FakeKill()
     alive.verdicts = {recorded.pgid: "alive"}
     expect_blocked(
-        "the trainer survives the kill", stop(provider_for(org_a, "req-a", kill=alive), first), "trainer_unverified"
+        "the trainer survives the kill",
+        stop(provider_for(org_a, "req-a", kill=alive), first),
+        "trainer_unverified",
     )
     check("the recorded identity was the one killed", alive.killed == [recorded])
     elsewhere = FakeKill()
@@ -554,7 +566,9 @@ def main() -> None:
     unreadable = TermHost(base=host_for(real_work))
     unreadable.gpus = t5.nv.CommandResult(None, "", "nvidia-smi not found")
     expect_blocked(
-        "nvidia-smi unreadable", stop(provider_for(org_a, "req-a", host=unreadable), first), "gpu_probe_unreadable"
+        "nvidia-smi unreadable",
+        stop(provider_for(org_a, "req-a", host=unreadable), first),
+        "gpu_probe_unreadable",
     )
     busy_host = TermHost(base=host_for(real_work))
     busy_host.apps = t5.nv.CommandResult(0, f"{a100}, 31337\n", "")
@@ -564,11 +578,17 @@ def main() -> None:
         stop(provider_for(org_a, "req-a", host=busy_host, kill=busy_kill), first),
         "device_still_in_use",
     )
-    check("the trainer was killed and verified before the device check", busy_kill.killed == [recorded])
+    check(
+        "the trainer was killed and verified before the device check",
+        busy_kill.killed == [recorded],
+    )
 
     verified_kill = FakeKill()
     done = stop(provider_for(org_a, "req-a", kill=verified_kill), first)
-    check("the release came after the recorded trainer was verified gone", verified_kill.killed == [recorded])
+    check(
+        "the release came after the recorded trainer was verified gone",
+        verified_kill.killed == [recorded],
+    )
     check(
         f"A terminates once (got {done})",
         isinstance(done, lp.TerminationResult)
@@ -640,7 +660,10 @@ def main() -> None:
         and env.active(a100) == 1,
     )
     record(org_b, second)
-    check("B stops its lease once its trainer is verified gone", isinstance(stop(pb, second), lp.TerminationResult))
+    check(
+        "B stops its lease once its trainer is verified gone",
+        isinstance(stop(pb, second), lp.TerminationResult),
+    )
 
     # a holder that released may lease again: a new lease, a new epoch
     third = asyncio.run(pa.provision(request))
@@ -785,7 +808,12 @@ def main() -> None:
     same_epoch = next(r[3] for r in same if isinstance(r, tuple))
     with tenant_scoped_session_for(factory, ctx_a) as session:
         store.release_device_lease(
-            session, ctx_a, ACTOR, next(iter(leases)), holder_ref="race-same", fencing_epoch=same_epoch
+            session,
+            ctx_a,
+            ACTOR,
+            next(iter(leases)),
+            holder_ref="race-same",
+            fencing_epoch=same_epoch,
         )
     stops: list[Any] = [None] * 6
     with tenant_scoped_session_for(factory, ctx_a) as session:
@@ -854,13 +882,25 @@ def main() -> None:
         before_audits = release_audits(str(bound_id))
         for what, ctx, holder, epoch, code in (
             ("another holder", ctx_a, "bind-2", bound_epoch, "lease_holder_mismatch"),
-            ("another holder at another epoch", ctx_a, "bind-2", bound_epoch + 1, "lease_holder_mismatch"),
+            (
+                "another holder at another epoch",
+                ctx_a,
+                "bind-2",
+                bound_epoch + 1,
+                "lease_holder_mismatch",
+            ),
             ("a stale epoch", ctx_a, "bind-1", bound_epoch - 1, "stale_epoch"),
             ("a newer epoch", ctx_a, "bind-1", bound_epoch + 1, "stale_epoch"),
             ("an empty holder", ctx_a, "", bound_epoch, "invalid_request"),
             ("a zero epoch", ctx_a, "bind-1", 0, "invalid_request"),
             ("a bool epoch", ctx_a, "bind-1", True, "invalid_request"),
-            ("another organization, right holder and epoch", ctx_b, "bind-1", bound_epoch, "lease_not_found"),
+            (
+                "another organization, right holder and epoch",
+                ctx_b,
+                "bind-1",
+                bound_epoch,
+                "lease_not_found",
+            ),
         ):
             got = release_code(ctx, holder, epoch)
             check(f"{label}: store release by {what} is {code} (got {got})", got == code)
@@ -1096,7 +1136,11 @@ def main() -> None:
         "entry status of A's lease under B exits 3 lease_not_found",
         code == 3 and body is not None and body["code"] == "lease_not_found",
     )
-    live_epoch = int(env.rows(f"SELECT fencing_epoch FROM {TABLE} WHERE id = :i", i=str(live))[0]["fencing_epoch"])
+    live_epoch = int(
+        env.rows(f"SELECT fencing_epoch FROM {TABLE} WHERE id = :i", i=str(live))[0][
+            "fencing_epoch"
+        ]
+    )
     code, body, _ = entry("status", "--organization-id", str(org_a), "--lease-id", str(live))
     check(
         "entry status shows the fencing epoch a terminate must name",
@@ -1104,8 +1148,16 @@ def main() -> None:
     )
     term = ("terminate", "--organization-id", str(org_a), "--lease-id", str(live))
     for label, extra, want in (
-        ("another holder", ("--holder-ref", "intruder", "--fencing-epoch", str(live_epoch)), "lease_holder_mismatch"),
-        ("a stale epoch", ("--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch + 1)), "stale_epoch"),
+        (
+            "another holder",
+            ("--holder-ref", "intruder", "--fencing-epoch", str(live_epoch)),
+            "lease_holder_mismatch",
+        ),
+        (
+            "a stale epoch",
+            ("--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch + 1)),
+            "stale_epoch",
+        ),
     ):
         code, body, _ = entry(*term, *extra)
         check(
@@ -1127,7 +1179,9 @@ def main() -> None:
     if not gpu_here:
         # The real entry, the real trainer store and the REAL nvidia-smi: with no GPU on this
         # machine nothing can be verified, so the lease is never released (no fake GPU).
-        code, body, err = entry(*term, "--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch))
+        code, body, err = entry(
+            *term, "--holder-ref", "tamper-live", "--fencing-epoch", str(live_epoch)
+        )
         check(
             f"entry terminate on this GPU-less machine exits 3 BLOCKED gpu_probe_unreadable ({code}, {body}, {err[-200:]})",
             code == 3

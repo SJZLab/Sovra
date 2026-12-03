@@ -694,7 +694,12 @@ def part_j_get_and_release() -> None:
                 f"release of {label} id is lease_not_found",
                 code_of(
                     lambda ctx=ctx, lease_id=lease_id: store.release_device_lease(
-                        w.session, ctx, ACTOR, lease_id, holder_ref="j1", fencing_epoch=got.fencing_epoch
+                        w.session,
+                        ctx,
+                        ACTOR,
+                        lease_id,
+                        holder_ref="j1",
+                        fencing_epoch=got.fencing_epoch,
                     )
                 )
                 == "lease_not_found",
@@ -837,10 +842,25 @@ def _release_refusals(w: World, lease: Any, holder: str, label: str) -> None:
     """A wrong holder is lease_holder_mismatch and a stale epoch is stale_epoch (FTF-0802-F1)."""
     for what, h, epoch, code in (
         ("another holder", holder + "-other", lease.fencing_epoch, "lease_holder_mismatch"),
-        ("a holder differing only in case", holder.upper(), lease.fencing_epoch, "lease_holder_mismatch"),
-        ("another holder at a stale epoch", holder + "-other", lease.fencing_epoch + 1, "lease_holder_mismatch"),
+        (
+            "a holder differing only in case",
+            holder.upper(),
+            lease.fencing_epoch,
+            "lease_holder_mismatch",
+        ),
+        (
+            "another holder at a stale epoch",
+            holder + "-other",
+            lease.fencing_epoch + 1,
+            "lease_holder_mismatch",
+        ),
         ("a newer epoch", holder, lease.fencing_epoch + 1, "stale_epoch"),
-        ("an older epoch", holder, max(lease.fencing_epoch - 1, 1) if lease.fencing_epoch > 1 else lease.fencing_epoch + 2, "stale_epoch"),
+        (
+            "an older epoch",
+            holder,
+            max(lease.fencing_epoch - 1, 1) if lease.fencing_epoch > 1 else lease.fencing_epoch + 2,
+            "stale_epoch",
+        ),
     ):
         check(
             "J8",
@@ -954,14 +974,18 @@ def part_k_binding() -> None:
                 (
                     "release by another holder",
                     lambda: sql.release(
-                        uuid.UUID(row.lease_id), holder_ref="k-other", fencing_epoch=row.fencing_epoch
+                        uuid.UUID(row.lease_id),
+                        holder_ref="k-other",
+                        fencing_epoch=row.fencing_epoch,
                     ),
                     "lease_holder_mismatch",
                 ),
                 (
                     "release at a stale epoch",
                     lambda: sql.release(
-                        uuid.UUID(row.lease_id), holder_ref="k1", fencing_epoch=row.fencing_epoch + 1
+                        uuid.UUID(row.lease_id),
+                        holder_ref="k1",
+                        fencing_epoch=row.fencing_epoch + 1,
                     ),
                     "stale_epoch",
                 ),

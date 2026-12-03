@@ -323,6 +323,7 @@ def main() -> None:
         "epochs strictly increase across both providers",
         local.fencing_epoch > b_lease.fencing_epoch > lease.fencing_epoch,
     )
+
     def release_job(holder: Any, epoch: Any) -> Any:
         return in_org(
             org_a,
