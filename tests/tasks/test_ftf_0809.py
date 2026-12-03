@@ -2785,7 +2785,8 @@ def section_m() -> None:
         seen == [org, org_b]
         and [o for o, _r in result.organizations] == [org, org_b]
         and set(result.to_dict())
-        == {"status", "provider", "organizations", "alerts", "alerts_undelivered"}
+        == {"status", "provider", "organizations", "alerts", "alerts_undelivered", "gpu_processes"}
+        and result.to_dict()["gpu_processes"] == {"check": "not_run", "unattributed_devices": 0}
         and result.to_dict()["organizations"][1]["organization_id"] == org_b,
     )
     result, *_ = local([], alerts=Alerts(fail=True))

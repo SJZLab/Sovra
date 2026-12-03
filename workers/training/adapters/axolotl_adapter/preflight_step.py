@@ -18,8 +18,10 @@ holds. It prints one JSON report:
 
 The supervisor compares those rows with the compiled dataset rows (the FTF-0707 renderer's
 tensors) and refuses the run (`preflight_failed`) unless the rows are identical, every row keeps
-a supervised token, the batch is made of those rows, the loss is finite, every LoRA parameter has
-a finite non-zero gradient and no frozen base parameter has one.
+a supervised token, the batch is made of those rows, the loss is finite, every LoRA parameter
+trains with a finite gradient (non-zero for every `lora_B`; `lora_A`'s is exactly zero on the
+first step because `lora_B` starts at zero), every module's `lora_A` has its `lora_B`, and no
+frozen base parameter trains or has a gradient.
 
 Standalone on purpose (`-I`): it imports only the pinned Axolotl and its libraries.
 """
