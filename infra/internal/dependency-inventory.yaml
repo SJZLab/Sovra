@@ -198,6 +198,22 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
+  - id: orphan-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [orphan-sweeper]
+    listens: {orphan-sweeper: []}
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (state is in Postgres)
+    license: proprietary
+    notes: >-
+      FTF-0809-P3: the orphan sweeper as an independent periodic process (`device-lease sweep` every
+      SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
+      sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
+      sweep are FTF-R008-P2.
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
   - id: postgres

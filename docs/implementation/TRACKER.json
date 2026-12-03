@@ -879,9 +879,11 @@
       "blockers": []
     },
     "FTF-0516": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "b46e6b3f5c256e7857d72e1a9e559cbbc20af52c"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -1415,9 +1417,11 @@
       "blockers": []
     },
     "FTF-1005": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "ef7ffd3a4d54a362cda7a9337d83e028f1d6954b"
+      ],
       "independent_review": null,
       "blockers": []
     },

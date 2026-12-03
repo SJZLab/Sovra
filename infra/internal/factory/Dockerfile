@@ -22,7 +22,8 @@ COPY packages packages
 # The evaluation worker's reference agent and tool environment (imported by production code).
 COPY evals evals
 COPY infra/internal/factory/run.sh infra/internal/factory/migrate.py infra/internal/factory/buckets.py \
-     infra/internal/factory/api.sh infra/internal/factory/worker.sh infra/internal/factory/
+     infra/internal/factory/api.sh infra/internal/factory/worker.sh \
+     infra/internal/factory/sweeper.sh infra/internal/factory/sweeper_health.py infra/internal/factory/
 RUN --mount=type=secret,id=build_ca,required=false \
     if [ -s /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi \
     && uv sync --frozen --no-dev --all-packages --no-cache \

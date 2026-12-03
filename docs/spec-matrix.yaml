@@ -8805,12 +8805,20 @@ FTF-0515:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0515.py
 FTF-0516:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset issue resolution UI
-  evidence_hash: ''
+  evidence_hash: b46e6b3f5c256e7857d72e1a9e559cbbc20af52c
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence b46e6b3f = merge of PR #1268, slice
+    FTF-0516-F2): the web certifier re-ran its reproduction on the real build at that commit, by
+    keyboard, in English and Arabic, with a delayed success, a sub-second success and a refusal
+    for each action: focus stays on the busy button and then moves to the new content, a
+    successful load is announced with its result at any speed, refusals focus the alert, and no
+    severity 3 or 4 finding remains on the issues screen (13 of 13 own faults RED on the shared
+    Button busy state, announcer and focus helper). Open at severity 2, follow-up in FTF-UX07:
+    a permission refusal reads as an unrecognised answer with no next step. History:
     DECERTIFIED 2026-12-03 (Law 2 and Law 15; earlier evidence 90698aa6): slice FTF-0516-F1
     (PR #1254, merge daf40cbb) changed this screen, and its review on the real build returned it
     with a severity 3 finding that predates the slice: Load quality report, Load more and Record
@@ -8853,7 +8861,7 @@ FTF-0516:
     CI job dataset-quality-ui-real-api-integration) running the component against
     build_dataset_quality_router on PostgreSQL 16 as sovra_app. Fault table:
     docs/certifications/submissions/2026-10-13T1420Z-FTF-0516-r5.md.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: DatasetIssueResolutionUI
   proving_test: apps/web/tests/ftf_0516.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0517:
@@ -10278,6 +10286,16 @@ FTF-0809:
     cluster's labels and UID among them, recorded as a deployment decision in C-GPU-04; a listed
     orphan whose record replays CLEARED is cleared under provision's open distinct-key record
     (tests/tasks/test_ftf_0808_f2.py).
+    FTF-0809-P3 (PROVISIONAL, Control-plane rulings 2026-12-02): the local sweep is deployed as the
+    `orphan-sweeper` service of the internal compact placement (role `sweeper`, every
+    SOVRA_SWEEP_EVERY_SECONDS, default 60, for SOVRA_SWEEP_ORGANIZATIONS, as sovra_app only); a
+    tmpfs liveness file (time and status) feeds its healthcheck; a pass that overruns five intervals
+    exits for the restart policy; each pass alerts `unattributed_gpu_process` for a device with a
+    GPU compute process and no lease in the swept organizations (alert only). Proven in
+    tests/tasks/test_ftf_0809_p3.py (18 mutants RED) and live with compose
+    (tests/integration/test_ftf_0809_p3_sweeper_service.py: a never-beaten lease released with
+    nobody invoking a CLI; unconfigured = unhealthy, lease untouched; frozen = unhealthy). Limits:
+    the BYOC sweep and GPU-host co-location are FTF-R008-P2. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py
@@ -11389,12 +11407,17 @@ FTF-1004A:
   proving_symbol: ''
   proving_test: ''
 FTF-1005:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Serving health checks
-  evidence_hash: ''
+  evidence_hash: ef7ffd3a4d54a362cda7a9337d83e028f1d6954b
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-03 (L2, certifier session_01TEaAUyKM91Js4Fk17U4Hqk; PR #1237, merge 75fcbd89;
+    evidence at main ef7ffd3a, where the controller slice it runs through, FTF-1003-P2 with F1 and
+    F2, was certified too; 10 of the certifier's own faults RED). The real engine's native /health
+    and inference answers are owed on real hardware before the release gate
+    (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
     kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003.
     workers/deploy/adapters/vllm_adapter/serving_health_checks.py: ServingHealthChecks, the default
     probe of ServingController (live caller). Liveness (the pinned release's own native /health,
@@ -11407,7 +11430,7 @@ FTF-1005:
     GPU are proven against a simulated engine and owed on real hardware (the Control plane records
     the gpu-owed row at certification). LoraEngineProbe (FTF-1004) keeps its own /health literal;
     it is not routed through NATIVE_HEALTH_PATHS in this slice.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:

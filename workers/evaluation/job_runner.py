@@ -54,7 +54,8 @@ code=...)`, never a run and never a partial record:
      (`type(env).dispatch(env, ...)`, a bound method captured before the observation, the
      original pulled out of the wrapper's closure) is not seen; the runner contains an adapter
      in its own process only, and real isolation of a target runtime (Section 7A.8: disposable
-     test services/sandboxes) belongs to the adapter that runs it, not to this runner;
+     test services/sandboxes) is FTF-H008's (the product runtime runs through its actual
+     adapter as a separate process), not this runner's;
    * a hung case: after any missed deadline no further case runs (`halted_after_hung_case`,
      `not_run`); a hung worker still alive when the bridge ends blocks the run
      (`hung_case_still_running`); a timed-out case that attempted a tool outside the policy
@@ -73,6 +74,17 @@ code=...)`, never a run and never a partial record:
 5. `release_connections()` again, then `record_bridge_run` with the session factory (the guarded
    business-state recheck runs before any tenant session opens) and the configured bucket, which
    the store pins.
+
+FTF-0614-P3, the model route (`model_route` + `gateway_connection_id`, both or neither): the
+organization's LiteLLM connection is resolved BEFORE the guard is armed (`resolve_gateway_route`)
+to one host, port and validated address plus the route's key; no key, or a gateway that does not
+resolve under the H006 policy -> `JobResult(status="blocked_external")` (exit 3), nothing built,
+nothing run, nothing answered in the gateway's place. The hook then carries that one admitted
+route and the runner's transport (`chat_transport`, #1182's `gateway` surface); the adapter
+reaches its model only through `BridgeHook.model_request`, which the run's guard admits for one
+lookup and one connection per screened request. The binding names the alias, so the bridge
+refuses an adapter that cannot receive the hook (`bridge_hook_unbindable`): the registered
+reference backend runs no model, and model-driven adapters arrive with FTF-1702..1715.
 
 Model turns and token counts: the registered adapter reports neither (the FTF-04A26 backend runs
 one declared tool call and calls no model). Each trace records `model_turns` as
@@ -93,6 +105,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
+
+from packages.security.url_policy import ConnectionPolicy
 
 from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
@@ -138,6 +152,17 @@ from workers.evaluation.case_artifact_writer import (
     artifact_run_key,
     write_case_artifact,
 )
+from workers.evaluation.gateway_route import (
+    CODE_GATEWAY_KEY_NOT_CONFIGURED,
+    CODE_GATEWAY_ROUTE_INVALID,
+    CODE_GATEWAY_UNRESOLVED,
+    DEFAULT_ROUTE_POLICY,
+    CredentialResolver,
+    GatewayRoute,
+    GatewayRouteBlocked,
+    chat_transport,
+    resolve_gateway_route,
+)
 
 __all__ = [
     "ADAPTERS",
@@ -178,6 +203,12 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "halted_after_policy_violation": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
+# a route refusal caused by something outside the factory (the gateway's key, its DNS)
+# a route that cannot be used for a reason outside the factory is blocked_external; else blocked
+_ROUTE_BLOCK_STATUS: Final = {
+    CODE_GATEWAY_KEY_NOT_CONFIGURED: "blocked_external",
+    CODE_GATEWAY_UNRESOLVED: "blocked_external",
+}
 # total time the bridge's own AnyIO pool workers get to finish shutting down after the run
 _POOL_WORKER_GRACE_SECONDS: Final = 2.0
 _MAX_SECONDS_CEILING: Final = 24 * 3600.0
@@ -246,11 +277,14 @@ class JobRequest:
     bridge_run_id: str
     limits: RunLimits
     actor: EvaluationRunActor
+    # FTF-0614-P3: the organization's LiteLLM model route the run may reach (both or neither)
+    model_route: str | None = None
+    gateway_connection_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
 class JobResult:
-    status: str  # "recorded" | "blocked"
+    status: str  # "recorded" | "blocked" | "blocked_external"
     code: str | None
     evaluation_run_id: uuid.UUID | None = None
     run_status: str | None = None
@@ -272,6 +306,36 @@ class JobResult:
 
 def _blocked(code: str) -> JobResult:
     return JobResult(status="blocked", code=code)
+
+
+def _resolve_route(
+    request: JobRequest,
+    open_session: SessionOpener,
+    context: TenantContext,
+    credential_resolver: CredentialResolver | None,
+    route_policy: ConnectionPolicy,
+) -> GatewayRoute | JobResult | None:
+    """P3 ruling (a): the route, resolved BEFORE the run's guard is armed; None for a
+    model-less run; a typed refusal otherwise. No credential -> `blocked_external`: nothing
+    runs and nothing answers in the gateway's place."""
+    if request.model_route is None and request.gateway_connection_id is None:
+        return None
+    if request.model_route is None or request.gateway_connection_id is None:
+        return _blocked(CODE_GATEWAY_ROUTE_INVALID)
+    if credential_resolver is None:
+        return JobResult(status="blocked_external", code=CODE_GATEWAY_KEY_NOT_CONFIGURED)
+    try:
+        with open_session() as session:
+            return resolve_gateway_route(
+                session,
+                context,
+                connection_id=request.gateway_connection_id,
+                alias=request.model_route,
+                credential_resolver=credential_resolver,
+                policy=route_policy,
+            )
+    except GatewayRouteBlocked as exc:
+        return JobResult(status=_ROUTE_BLOCK_STATUS.get(exc.code, "blocked"), code=exc.code)
 
 
 def _jsonable(value: object) -> Any:
@@ -364,9 +428,9 @@ _STEPS_VERDICT: Final = _Verdict(
 
 class LimitedRuntimeAdapter:
     """`RuntimeAdapterProtocol` around any registered adapter, enforcing `RunLimits` at the
-    protocol boundary (see the module docstring). It deliberately has no `bind_bridge_hook`: the
-    runner drives only model-less bindings, and a binding naming a model is refused by the bridge
-    (`bridge_hook_unbindable`)."""
+    protocol boundary (see the module docstring). It has `bind_bridge_hook` only when the wrapped
+    adapter has one (FTF-0614-P3): a binding naming a model is refused by the bridge for an
+    adapter that cannot receive the hook (`bridge_hook_unbindable`)."""
 
     def __init__(
         self,
@@ -384,6 +448,11 @@ class LimitedRuntimeAdapter:
         self._fingerprint: str | None = None
         self._observer: _Observer | None = None
         self._hung: list[threading.Thread] = []
+        bind = getattr(inner, "bind_bridge_hook", None)
+        if callable(bind):
+            # P3: an adapter that talks to a model receives the hook (and through it the one
+            # admitted route); one that cannot is refused a model binding by the bridge
+            self.bind_bridge_hook = bind
         self._unobserved_violation = False
         # tools called through the backend's instance attribute after the run ended (all refused)
         self.after_run_calls: list[str] = []
@@ -682,8 +751,22 @@ class LimitedRuntimeAdapter:
 
     # -- what the run leaves for its artifacts --------------------------------------------------
 
-    def case_documents(self, case_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """(raw output, step trace) of a case that reached `invoke`; None for one that did not."""
+    def refused_outside_cases(self) -> dict[str, Any]:
+        """Real tool calls no case made, all refused before the backend ran (`unattributed`):
+        during the run (any one blocks the run) and after it ended, up to now."""
+        after_run = list(self.after_run_calls)
+        return {
+            "reason": "unattributed",
+            "during_run": self.unattributed_calls,
+            "after_run": len(after_run),
+            "after_run_tools": after_run,
+        }
+
+    def case_documents(
+        self, case_key: str, *, refused_outside_cases: Mapping[str, Any] | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(raw output, step trace) of a case that reached `invoke`; None for one that did not.
+        The trace carries the run's refused calls outside any case (one snapshot per run)."""
         trace = self._traces.get(case_key)
         if trace is None or trace.started is None:
             return None
@@ -721,6 +804,11 @@ class LimitedRuntimeAdapter:
             "declared": {"tool": trace.declared_tool, "arguments": trace.declared_arguments},
             "steps": steps,
             "observed_tool_calls": trace.observed,
+            "refused_outside_cases": dict(
+                self.refused_outside_cases()
+                if refused_outside_cases is None
+                else refused_outside_cases
+            ),
             "elapsed_ms": trace.elapsed_ms,
             "model_turns": dict(_MODEL_TURNS_BLOCKED),
             "token_usage": None,
@@ -783,8 +871,10 @@ def _write_artifacts(
     run_key = artifact_run_key(request.project_id, f"{bridge.run_id}\0{bridge.log_sha256}")
     case_ids = {case.case_key: case.case_id for case in case_set.cases}
     written: dict[str, dict[str, ArtifactReference]] = {}
+    # one snapshot for the whole run, so every case's trace states the same counts (A5)
+    outside = limited.refused_outside_cases()
     for record in bridge.cases:
-        documents = limited.case_documents(record.case_key)
+        documents = limited.case_documents(record.case_key, refused_outside_cases=outside)
         if documents is None:
             continue  # never reached the runtime: no output, no trace (the store refuses one)
         case_id = uuid.UUID(case_ids[record.case_key])
@@ -811,6 +901,8 @@ def run_development_suite(
     storage: CaseArtifactStorage | None,
     adapters: Mapping[str, RegisteredAdapter] = ADAPTERS,
     workspace_parent: Path | None = None,
+    credential_resolver: CredentialResolver | None = None,
+    route_policy: ConnectionPolicy = DEFAULT_ROUTE_POLICY,
 ) -> JobResult:
     """Runs one locked development suite end to end, or returns the typed refusal."""
     targets = [t for t in (request.model_version_id, request.baseline_catalog_entry_id) if t]
@@ -832,6 +924,9 @@ def run_development_suite(
         return _blocked(exc.code)
     except EvaluationSuiteNotFoundError:
         return _blocked("not_found")
+    route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    if isinstance(route, JobResult):
+        return route
     adapter = registered.build()
     if adapter.attest().source_fingerprint != request.expected_source_fingerprint:
         return _blocked("target_identity_mismatch")
@@ -842,7 +937,12 @@ def run_development_suite(
             "standard", "standard", None, frozenset(request.limits.allowed_tools)
         ),
         approved_settings={},
+        route=None if route is None else route.admitted(),
+        transport=None if route is None else chat_transport(route),
     )
+    # a run with a route names its model; the bridge refuses one an adapter cannot receive
+    # (`bridge_hook_unbindable`: the registered reference backend runs no model)
+    binding = _MODEL_LESS if route is None else ModelBinding(route.alias, "litellm")
     release_connections()
     # every thread alive before the run: one the run starts and leaves running is checked below
     threads_before = set(threading.enumerate())
@@ -854,7 +954,7 @@ def run_development_suite(
                 hook=hook,
                 entry_kind=registered.entry_kind,
                 is_reconstructed_adapter=False,
-                model_binding=_MODEL_LESS,
+                model_binding=binding,
                 tenant_namespace=request.tenant_namespace,
                 deadline_seconds=float(request.limits.case_seconds),
                 run_id=request.bridge_run_id,

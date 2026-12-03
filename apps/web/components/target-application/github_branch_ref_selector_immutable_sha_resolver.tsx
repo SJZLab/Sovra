@@ -64,6 +64,8 @@ import {
   dirFor,
   resolveLocale,
   type Locale,
+  useFocusNext,
+  useRequestAnnouncer,
 } from "../ui";
 import {
   MALFORMED_FAILURE,
@@ -223,11 +225,21 @@ function BranchRefSelector({
   const latestResolve = useRef(0);
 
   const lang = resolveLocale(locale);
+  // FTF-UX07: buttons stay focusable while busy; focus moves to the new content (or the error)
+  // when a request settles; one polite announcer says start (after 1 s) and the result.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("github-branch-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
+  const errorBox = () => find('[data-testid="github-branch-ref-error"]');
 
   async function fetchBranchPage(requestedPage: number, append: boolean) {
     setLoadingBranches(true);
     setFailure(null);
     setFailureRoute("branches");
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
+    let settled: { count: number; firstNew: string | null } | null = null;
     try {
       const response = await fetch(githubBranchesUrl(apiBaseUrl, organizationId, projectId), {
         method: "POST",
@@ -259,10 +271,26 @@ function BranchRefSelector({
       setPage(body.page);
       setHasNextPage(body.has_next_page);
       setBranchesLoaded(true);
+      settled = { count: body.branches.length, firstNew: body.branches[0]?.name ?? null };
     } catch {
       setFailure(NETWORK_FAILURE);
     } finally {
       setLoadingBranches(false);
+      const done = settled;
+      announcer.finish(
+        done
+          ? t04a04(append ? "moreBranchesResult" : "branchesResult", locale, { count: done.count })
+          : null,
+      );
+      focusNext(() =>
+        done
+          ? append && done.firstNew
+            ? find(`[data-testid="github-branch-option-${done.firstNew}"]`)
+            : done.count === 0
+              ? find('[data-testid="github-branch-empty"]')
+              : find('[data-testid="github-branch-list"]')
+          : errorBox(),
+      );
     }
   }
 
@@ -290,6 +318,9 @@ function BranchRefSelector({
     setResolving(true);
     setFailure(null);
     setFailureRoute("resolve");
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
+    let resolved = false;
     // A reply only counts while it is still the newest request AND the input still holds the ref it
     // was sent for; otherwise the user has moved on and showing it would mix commits.
     const stale = () => requestId !== latestResolve.current || liveRef.current !== requestedRef;
@@ -324,10 +355,20 @@ function BranchRefSelector({
       }
       setResolvedRef(body);
       onResolve?.(body);
+      resolved = true;
     } catch {
       if (!stale()) setFailure(NETWORK_FAILURE);
     } finally {
-      if (requestId === latestResolve.current) setResolving(false);
+      if (requestId === latestResolve.current) {
+        setResolving(false);
+        announcer.finish(resolved ? t04a04("resolvedResult", locale) : null);
+        // A stale reply shows nothing new: focus stays where the user moved it.
+        if (!stale()) {
+          focusNext(() =>
+            resolved ? find('[data-testid="github-resolved-ref-notice"]') : errorBox(),
+          );
+        }
+      }
     }
   }
 
@@ -336,18 +377,19 @@ function BranchRefSelector({
   const refBlank = !selectedRef.trim();
 
   return (
-    <div data-testid="github-branch-ref-selector" lang={lang} dir={dirFor(locale)}>
+    <div ref={rootRef} data-testid="github-branch-ref-selector" lang={lang} dir={dirFor(locale)}>
+      {announcer.region}
       <Button
         variant="secondary"
         data-testid="github-load-branches-button"
-        disabled={loadingBranches}
+        busy={loadingBranches}
         onClick={handleLoadBranches}
       >
         {t04a04("loadBranches", locale)}
       </Button>
 
       {failure && (
-        <div data-testid="github-branch-ref-error">
+        <div data-testid="github-branch-ref-error" tabIndex={-1}>
           <Banner kind="error" locale={locale}>
             {selectorFailureMessage(failure, locale, failureRoute)}
           </Banner>
@@ -358,22 +400,28 @@ function BranchRefSelector({
         {loadingBranches && <Pending label={t04a04("loadingBranches", locale)} locale={locale} />}
 
         {showEmpty && (
-          <EmptyState
-            title={t04a04("noBranchesTitle", locale)}
-            why={t04a04("noBranchesWhy", locale)}
-            action={
-              <Button
-                variant="secondary"
-                data-testid="github-enter-ref-button"
-                onClick={() => document.getElementById("github-ref-input")?.focus()}
-              >
-                {t04a04("enterRefManually", locale)}
-              </Button>
-            }
-          />
+          <div data-testid="github-branch-empty" tabIndex={-1}>
+            <EmptyState
+              title={t04a04("noBranchesTitle", locale)}
+              why={t04a04("noBranchesWhy", locale)}
+              action={
+                <Button
+                  variant="secondary"
+                  data-testid="github-enter-ref-button"
+                  onClick={() => document.getElementById("github-ref-input")?.focus()}
+                >
+                  {t04a04("enterRefManually", locale)}
+                </Button>
+              }
+            />
+          </div>
         )}
 
-        <ul data-testid="github-branch-list" aria-label={t04a04("branchListLabel", locale)}>
+        <ul
+          data-testid="github-branch-list"
+          tabIndex={-1}
+          aria-label={t04a04("branchListLabel", locale)}
+        >
           {branches.map((branch, index) => {
             const selected = selectedRef === branch.name;
             return (
@@ -396,7 +444,7 @@ function BranchRefSelector({
         {hasNextPage && (
           <Button
             data-testid="github-branch-load-more-button"
-            disabled={loadingBranches}
+            busy={loadingBranches}
             onClick={handleLoadMore}
           >
             {t04a04("loadMore", locale)}
@@ -421,7 +469,7 @@ function BranchRefSelector({
           type="submit"
           variant="primary"
           data-testid="github-resolve-ref-button"
-          disabled={resolving}
+          busy={resolving}
           disabledReason={refBlank ? t04a04("refRequired", locale) : undefined}
         >
           {t04a04("resolve", locale)}
@@ -433,6 +481,7 @@ function BranchRefSelector({
         <div
           role="status"
           data-testid="github-resolved-ref-notice"
+          tabIndex={-1}
           style={{ overflowWrap: "anywhere" }}
         >
           <span aria-hidden="true">✓</span> {t04a04("resolvedPrefix", locale)}{" "}
