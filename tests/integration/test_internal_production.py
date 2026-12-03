@@ -1072,12 +1072,14 @@ def exec_py(target: str, code: str, timeout: float = 120) -> str:
 
 
 def probe_pod(name: str, code: str) -> str:
-    """Run `code` in a fresh pod outside the release (no release labels: no policy allows it)."""
-    out = kube(
+    """Run `code` in a fresh pod outside the release (no release labels: no policy selects it, so
+    it is an outside client: the front doors admit it, the stores do not). The output is read with
+    `kubectl logs` once the pod has finished: an attached `run -i` loses the output of a pod that
+    exits before the attach (a fast refusal)."""
+    kube("delete", "pod", name, "--ignore-not-found", "--wait=true", timeout=120)
+    kube(
         "run",
         name,
-        "--rm",
-        "-i",
         "--restart=Never",
         f"--image={PY}",
         "--command",
@@ -1085,9 +1087,22 @@ def probe_pod(name: str, code: str) -> str:
         "python3",
         "-c",
         code,
-        timeout=240,
+        timeout=120,
     )
-    return (out.stdout + out.stderr).strip()
+    phase = ""
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        phase = kube(
+            "get", "pod", name, "-o", "jsonpath={.status.phase}", timeout=60
+        ).stdout.strip()
+        if phase in ("Succeeded", "Failed"):
+            break
+        time.sleep(2)
+    logs = kube("logs", name, timeout=60)
+    kube("delete", "pod", name, "--ignore-not-found", "--wait=false", timeout=60)
+    return (logs.stdout + logs.stderr).strip() + (
+        "" if phase == "Succeeded" else f"\nphase={phase}"
+    )
 
 
 def create_cluster() -> None:
@@ -1226,7 +1241,7 @@ def live(creds: dict[str, dict[str, str]]) -> None:
         nodes,
     )
     ca = "/etc/sovra/provided-ca/ca.crt"
-    # L02 plaintext refused on every link (from the API pod, which the policies let through)
+    # L02 plaintext refused on every store link (from the API pod, which the policies let through)
     out = exec_py(
         "factory-api",
         f"""
@@ -1265,8 +1280,6 @@ def https(url):
 print('pg_plain=' + plain_pg()); print('pg_tls=' + tls_pg())
 print('s3_plain=' + http('http://seaweedfs-factory:8333/'))
 print('s3_tls=' + https('https://seaweedfs-factory:8333/'))
-print('api_plain=' + http('http://factory-api:8443/openapi.json'))
-print('api_tls=' + https('https://factory-api:8443/openapi.json'))
 """,
     )
     lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
@@ -1282,15 +1295,46 @@ print('api_tls=' + https('https://factory-api:8443/openapi.json'))
         lines.get("s3_plain") == "refused-400" and lines.get("s3_tls", "").startswith("answered:"),
         out,
     )
+    # The API is a front door: checked from a pod outside the release, as the organisation's
+    # ingress reaches it (the API pod's own egress admits only its store links, not itself).
+    ca_pem = exec_py("factory-api", f"print(open('{ca}').read())").strip()
+    api = probe_pod(
+        "api-door-probe",
+        f"""
+import ssl, urllib.request, urllib.error
+open('/tmp/ca.crt', 'w').write({ca_pem!r} + '\\n')
+def http(url):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return 'answered:' + str(r.status)
+    except urllib.error.HTTPError as e:
+        return 'http:' + str(e.code)
+    except Exception as e:
+        return 'refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120]
+def https(url):
+    ctx = ssl.create_default_context(cafile='/tmp/ca.crt')
+    try:
+        with urllib.request.urlopen(url, timeout=5, context=ctx) as r:
+            return 'answered:' + str(r.status)
+    except urllib.error.HTTPError as e:
+        return 'answered:' + str(e.code)
+    except Exception as e:
+        return 'error:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120]
+print('api_plain=' + http('http://factory-api:8443/openapi.json'))
+print('api_tls=' + https('https://factory-api:8443/openapi.json'))
+""",
+    )
+    api_lines = dict(ln.split("=", 1) for ln in api.splitlines() if "=" in ln)
     live_check(
         "L02",
         "the API over HTTP is refused; HTTPS is answered",
-        lines.get("api_plain", "").startswith("refused") and lines.get("api_tls") == "answered:200",
-        out,
+        api_lines.get("api_plain", "").startswith("refused")
+        and api_lines.get("api_tls") == "answered:200",
+        api,
     )
     web = probe_pod(
         "web-plain-probe",
-        "import urllib.request\ntry:\n    print('web_plain=answered:%d' % urllib.request.urlopen('http://factory-web:3443/', timeout=5).status)\nexcept Exception as e:\n    print('web_plain=refused:' + type(e).__name__)",
+        "import urllib.request\ntry:\n    print('web_plain=answered:%d' % urllib.request.urlopen('http://factory-web:3443/', timeout=5).status)\nexcept Exception as e:\n    print('web_plain=refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120])",
     )
     live_check("L02", "the web over HTTP is refused", "web_plain=refused" in web, web)
 
@@ -1378,7 +1422,7 @@ def kind(surface, url):
 print('declared=' + kind('data', 'https://seaweedfs-factory:8333/'))
 print('undeclared=' + kind('data', 'https://example.invalid/'))
 try:
-    pb.boundary_fetch(b, 'data', 'https://example.invalid/')
+    pb.boundary_fetch(b, 'data', 'https://example.invalid/', organization_profile='zero_egress', project_profile='zero_egress')
     print('fetch=answered')
 except pb.PrivacyBoundaryError as e:
     print('fetch=refused:' + e.code)
