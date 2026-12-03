@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import math
 import os
+import socket
 import socketserver
 import sys
 import threading
@@ -292,6 +293,84 @@ def part_n() -> None:
         f"whole ({type(paused).__name__})",
         paused == BODY,
     )
+    # The header phase (connect included, before any socket a watchdog could abort) waits no
+    # longer than the deadline.
+    seen_timeouts: list[float] = []
+    real_create = socket.create_connection
+
+    def spy_create(address: Any, timeout: Any = None, *args: Any, **kwargs: Any) -> Any:
+        seen_timeouts.append(timeout)
+        return real_create(address, timeout, *args, **kwargs)
+
+    socket.create_connection = spy_create
+    try:
+        outcome(lambda: drain(opener(None, "fast", timeout=5.0, deadline=0.7)))
+    finally:
+        socket.create_connection = real_create
+    check(
+        cid,
+        f"the connect waits at most the deadline, not the read timeout ({seen_timeouts})",
+        seen_timeouts == [0.7],
+    )
+
+    # A watchdog that fires as the answer arrives (before it is cancelled) still makes the
+    # call a deadline failure, never a success.
+    class _FiresOnCancel:
+        def __init__(self, _interval: float, fire: Callable[[], None]) -> None:
+            self._fire = fire
+            self.daemon = False
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            self._fire()
+
+    real_timer = pb.threading.Timer
+    pb.threading.Timer = _FiresOnCancel  # type: ignore[assignment,misc]
+    try:
+        raced = outcome(lambda: opener(None, "fast"))
+    finally:
+        pb.threading.Timer = real_timer  # type: ignore[misc]
+    check(
+        cid,
+        f"a watchdog that fired as the answer arrived is a deadline failure "
+        f"({type(raced).__name__})",
+        isinstance(raced, urllib.error.URLError) and isinstance(raced.reason, TimeoutError),
+    )
+
+    # A read broken after the watchdog fired is a TimeoutError; before it, the read's own error.
+    class _BrokenRead:
+        length = None
+
+        def read1(self, _size: int) -> bytes:
+            raise ConnectionResetError("reset")
+
+        def close(self) -> None:
+            pass
+
+    kinds = []
+    for expired in (True, False):
+        meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+        meter.expired = expired
+        wrapped = pb._PlainURLResponse(_BrokenRead(), meter)  # type: ignore[arg-type]
+        kinds.append(type(outcome(partial(wrapped.read, 10))).__name__)
+        meter.stop()
+    check(
+        cid,
+        f"a broken read is a TimeoutError after the watchdog, its own error before ({kinds})",
+        kinds == ["TimeoutError", "ConnectionResetError"],
+    )
+    # A body read to its end stops its meter even when the caller never closes it.
+    unclosed = opener(None, "fast", body_budget=og.BodyBudget(total_s=0.3))
+    unclosed_body = unclosed.read()
+    time.sleep(0.5)
+    check(
+        cid,
+        f"a body read to its end stops its meter without a close ({unclosed._meter.expired})",
+        unclosed_body == BODY and not unclosed._meter.expired,
+    )
+    unclosed.close()
     stopped: list[bool] = []
     with opener(None, "fast", body_budget=og.BodyBudget(total_s=0.3)) as quick:
         quick_body = quick.read()

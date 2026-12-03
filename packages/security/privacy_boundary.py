@@ -1511,8 +1511,6 @@ class _PlainURLResponse(AbstractContextManager["_PlainURLResponse"]):
         # As urllib's own `read`: a whole read of a sized body raises IncompleteRead when it is
         # cut short, a sized `read(n)` returns what arrived (its caller checks the length).
         whole = amt is None
-        if whole and self._response.length is not None:
-            amt = self._response.length
         parts: list[bytes] = []
         got = 0
         while amt is None or got < amt:
