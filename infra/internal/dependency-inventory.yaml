@@ -7,6 +7,12 @@
 # is accepted only on an internal network with no published port (Control-plane ruling 2026-12-02);
 # INTERNAL_PRODUCTION refuses any of them in plaintext (FTF-R008-P2).
 #
+# Host reachability (FTF-R008-P1-F1): every internal network is gateway-isolated, which needs
+# Docker Engine 28.0 or later (an older engine refuses or silently ignores the option; the live
+# placement test P09 then fails). `listens` is every TCP port each running service listens on
+# beyond its loopback; the live placement test reads them inside each container and the host must
+# reach none, except a front door's own port. Runbook: infra/internal/README.md.
+#
 # provision: deployed (compose runs it), provided (the organization's existing service, named by the
 # listed settings, never deployed here), deferred (built by the named task; never reported as
 # deployed until then).
@@ -41,6 +47,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [mlflow]
+    listens: {mlflow: [5000]}
     image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
     factory_reachable: true
@@ -52,12 +59,27 @@ entries:
       client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
       {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
       this flag equal to what the client supports.
+      MLflow 3.18 also refuses any Host header but `mlflow:5000` (--allowed-hosts): a binding's
+      approved endpoint must be exactly http://mlflow:5000, not another name or a port-less URL.
+      Served as `sovra-gate` (FTF-R008-P1-F2): the deployment's default-deny layer in front of every
+      route (infra/internal/mlflow/gate). sovra-factory reaches exactly the routes its client calls,
+      the admin the operator routes; the AI Gateway (switched off, its key passphrase from a
+      secret), scorers, GenAI evaluation, issue detection (it calls an LLM provider), prompt
+      optimisation, assistant, MCP/skill registries, jobs and webhooks are denied to everyone, so
+      no webhook exists for registry writes to deliver to; an unknown route or a non-upper-case
+      method is denied. On experiment and model-version create a non-admin body may hold only an
+      exact allowlist of proto field names (no artifact location, run link or logged-model id in
+      any spelling); a run id must be one the caller can read, and the source its readable run or
+      the Factory's own sovra-* buckets (MLflow's S3 identity cannot read those). sovra-factory has
+      no artifact route at all (its client never reads or writes artifacts), so its own run's
+      artifacts are 403 too, by design.
   - id: vllm
     kind: component_service
     owner: vllm
     provision: deployed
     placement: isolated
     compose_services: [vllm]
+    listens: {vllm: [8000]}
     image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
     auth: {method: api_key, principals: [sovra-vllm], tls: false}
     backup: none (serves verified artifacts from the read-only model volume)
@@ -72,12 +94,17 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [temporal]
+    listens: {temporal: [6933, 6934, 6935, 6939, 7233, 7234, 7235, 7243]}
     image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
     database: {databases: [temporal, temporal_visibility], roles: {temporal: 100}}
     backup: Postgres databases temporal and temporal_visibility
     license: MIT
-    notes: Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
+    notes: >-
+      Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
+      Stated, not yet closed (FTF-R008-F2, A1): the membership (ringpop) ports 6933-6939 answer
+      without authentication to any member of the data and control networks; only the frontend's
+      7233 requires the client certificate.
   - id: litellm
     kind: model_gateway
     owner: litellm
@@ -94,6 +121,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [argilla-server, argilla-worker]
+    listens: {argilla-server: [6900], argilla-worker: []}
     image: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
     auth: {method: api_key, principals: [sovra-owner], tls: false}
     database: {databases: [argilla], roles: {argilla: 20}}
@@ -107,6 +135,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [factory-api]
+    listens: {factory-api: [8080]}
     image: build:infra/internal/factory
     front_door:
       port: 8080
@@ -133,6 +162,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [factory-web]
+    listens: {factory-web: [3000]}
     image: build:infra/internal/web
     front_door:
       port: 3000
@@ -168,6 +198,22 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
+  - id: orphan-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [orphan-sweeper]
+    listens: {orphan-sweeper: []}
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (state is in Postgres)
+    license: proprietary
+    notes: >-
+      FTF-0809-P3: the orphan sweeper as an independent periodic process (`device-lease sweep` every
+      SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
+      sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
+      sweep are FTF-R008-P2.
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
   - id: postgres
@@ -176,6 +222,7 @@ entries:
     provision: deployed
     placement: shared
     compose_services: [postgres]
+    listens: {postgres: [5432]}
     image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
     auth: {method: scram_password, principals: [factory_migrate, factory_app, temporal, mlflow, argilla], tls: false}
     backup: scripts/postgres_backup.py (FTF-1601) per database
@@ -183,12 +230,17 @@ entries:
     notes: >-
       One cluster, one database and one least-privilege role per component, each database REVOKEd
       from PUBLIC, SCRAM only over TCP, default reject (infra/internal/postgres).
+      Stated, not yet closed (FTF-R008-F2): (A4) factory_migrate can create a LOGIN role with
+      CREATEROLE; dormant, because pg_hba admits no such role. (A6) every role sees the other
+      components' session metadata (user, database, client address, query text) in
+      pg_stat_activity.
   - id: seaweedfs-mlflow
     kind: object_store
     owner: mlflow
     provision: deployed
     placement: isolated
     compose_services: [seaweedfs-mlflow]
+    listens: {seaweedfs-mlflow: [8333, 18333]}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
     auth: {method: s3_signature, principals: [mlflow], tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) for the mlflow-artifacts bucket
@@ -204,11 +256,15 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [seaweedfs-factory]
+    listens: {seaweedfs-factory: [8333, 18333]}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
     auth: {method: s3_signature, principals: [factory], tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) per sovra-* bucket
     license: Apache-2.0
-    notes: The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
+    notes: >-
+      The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
+      Stated, not yet closed (FTF-R008-F2, A2): the factory identity is Admin on sovra-*, so a
+      PutObject to a sovra-* bucket that does not exist creates that bucket.
   - id: seaweedfs-tls
     kind: certificate_authority
     owner: platform
@@ -256,6 +312,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [opensearch]
+    listens: {opensearch: [9200, 9300, 9600]}
     image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
     auth: {method: http_basic, principals: [admin, argilla], tls: true}
     backup: none (Argilla rebuilds its indices from Postgres with `search-engine reindex`)
@@ -277,6 +334,7 @@ entries:
     provision: deployed
     placement: isolated
     compose_services: [redis]
+    listens: {redis: [6379]}
     image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
     auth: {method: acl_password, principals: [argilla], tls: false}
     backup: none (Argilla's transient job queue)
@@ -288,11 +346,16 @@ entries:
     provision: deployed
     placement: shared
     compose_services: [openbao]
+    listens: {openbao: [8200, 8201]}
     image: build:infra/internal/openbao
     auth: {method: vault_token, tls: false}
     backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
     license: MPL-2.0
-    notes: Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused.
+    notes: >-
+      Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused. Before it
+      is initialised, /v1/sys/init is reachable only from the `secrets` network, whose one member
+      is OpenBao itself (pinned by FTF-0803 D198); the host has no address on it (gateway
+      isolated), so the operator initialises it with `docker compose exec openbao`.
   - id: temporal-tls
     kind: certificate_authority
     owner: temporal

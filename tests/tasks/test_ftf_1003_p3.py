@@ -55,6 +55,11 @@ FAILURES: list[str] = []
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # the mutation gate's marker (set only for a mutant run, never a baseline): the
+            # first failed check already kills the mutant, so stop here instead of timing out
+            print(f"FAIL [{CID}] {description}", flush=True)
+            sys.exit(1)
         print(f"FAIL [{CID}] {description}")
 
 
@@ -187,11 +192,32 @@ def lifecycle_evidence() -> None:
         content_free("lifecycle", sink, fx, case)
 
 
+def start_bounded(
+    case: Any, key: str, serving: dict[str, object] | None = None, timeout: float = 20.0
+) -> Any:
+    """`start` for an outcome that must come back at once (a refusal or a block). One that
+    launches and supervises instead would block for good; it is stopped and reported HUNG after
+    `timeout`, so the proof fails in seconds, not at the mutation gate's per-mutant limit."""
+    import threading
+
+    box: dict[str, Any] = {}
+    thread = threading.Thread(
+        target=lambda: box.update(result=case.start(key, serving)), daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        case.controller.request_stop()
+        thread.join(30)
+        return vc.ServingOutcome("HUNG", "start_did_not_return")
+    return box["result"]
+
+
 def refusal_evidence() -> None:
     with world() as (fx, gate, factory):
         case = p2.Case(fx, gate, factory)
         sink = instrumented(case)
-        refused = case.start("flagged", {**p2.SERVING, "host": "0.0.0.0"})
+        refused = start_bounded(case, "flagged", {**p2.SERVING, "host": "0.0.0.0"})
         check(f"refusal: refused ({refused.to_dict()})", refused.status == "REFUSED")
         spans = sink.spans("vllm_serving_start")
         check(
@@ -221,7 +247,7 @@ def refusal_evidence() -> None:
 
         case = p2.Case(fx, gate, factory, secret=NoSecret())
         sink = instrumented(case)
-        blocked = case.start("blocked")
+        blocked = start_bounded(case, "blocked")
         logs = sink.logs("secret_unavailable")
         check(
             f"blocked: an error log secret_unavailable ({blocked.to_dict()} {logs})",
@@ -468,6 +494,13 @@ def front_allow_list_and_bounds() -> None:
         )
         status, payload = call(port, "POST", "/v1/chat/completions", chat(pad="x" * 70000))
         check(f"front: an oversized body -> 413 ({status})", status == 413)
+        # the bound is inclusive: a body of exactly the bound (65536 bytes) is relayed
+        exact = chat(pad="x" * (65536 - len(json.dumps(chat(pad="")))))
+        status, payload = call(port, "POST", "/v1/chat/completions", exact)
+        check(
+            f"front: a body of exactly the bound is relayed ({len(json.dumps(exact))} bytes, {status})",
+            len(json.dumps(exact)) == 65536 and status == 200,
+        )
         answer = raw(
             port,
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -548,7 +581,10 @@ def front_allow_list_and_bounds() -> None:
             )
             first = b""
             while b"data:" not in first:
-                first += conn.recv(65536)
+                piece = conn.recv(65536)
+                if not piece:  # closed before any data: the check below fails, never a spin
+                    break
+                first += piece
             first_at = time.monotonic() - began
             rest = b""
             while chunk := conn.recv(65536):
@@ -653,19 +689,37 @@ def front_deadline_and_capacity() -> None:
         )
         check("front: deadline events", len(sink.logs("response_deadline_exceeded")) == 2)
 
-        # one relay slot (max_num_queued_reqs = 1): a second request while one is held -> 503
+        # one relay slot (max_num_queued_reqs = 1): a second request while one is held -> 503.
+        # No fixed sleep: the held request is admitted with retries (the readiness probe can hold
+        # the slot for an instant) and the second is sent until it meets the held slot.
+        outcome: dict[str, Any] = {}
         held = __import__("threading").Thread(
-            target=lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 0.8})),
+            target=lambda: outcome.update(
+                held=admitted(
+                    lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 3}))
+                )
+            ),
             daemon=True,
         )
         held.start()
-        time.sleep(0.3)
-        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        status, payload = None, None
+        stop_at = time.monotonic() + 2.5
+        while time.monotonic() < stop_at:
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
+            if status == 503:
+                break
+            time.sleep(0.02)
         check(
             f"front: past the relay bound -> 503 front_queue_full ({status} {payload!r})",
             status == 503 and code(payload) == "front_queue_full",
         )
-        held.join(5)
+        held.join(10)
+        # admitted, held the slot past this fixture's 1 s deadline, then answered 504 (not 503)
+        held_status, held_payload, _took = outcome.get("held", (None, None, 0.0))
+        check(
+            f"front: the held request was admitted and held the slot ({held_status} {held_payload!r})",
+            held_status == 504 and code(held_payload) == "response_deadline_exceeded",
+        )
         status, _ = call(port, "POST", "/v1/chat/completions", chat())
         check(f"front: the slot is free again ({status})", status == 200)
 
@@ -742,6 +796,7 @@ class ScriptedUpstream:
     def __init__(self, parts: list[tuple[float, bytes]], hold_s: float) -> None:
         import threading
 
+        self.received = b""
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(4)
@@ -753,7 +808,7 @@ class ScriptedUpstream:
             except OSError:
                 return
             with conn:
-                conn.recv(65536)
+                self.received = conn.recv(65536)
                 for delay, data in parts:
                     time.sleep(delay)
                     conn.sendall(data)
@@ -763,6 +818,275 @@ class ScriptedUpstream:
 
     def close(self) -> None:
         self.listener.close()
+
+
+def health_checks_through_front() -> None:
+    """FTF-1005 on P3: the default probe sends the engine's native health route and the
+    discrimination request to the engine's loopback address, and the API, key check and
+    inference through the serving address (the bounded front, which never forwards /health)."""
+    from workers.deploy.adapters.vllm_adapter import serving_health_checks as shc
+
+    calls: list[tuple[str, str]] = []
+    completion = {
+        "model": "m",
+        "choices": [{"message": {"role": "assistant"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+    }
+
+    def http(method: str, url: str, headers: Any = None, body: Any = None) -> tuple[int, bytes]:
+        host, _, path = url.removeprefix("http://").partition("/")
+        calls.append((host, "/" + path))
+        if host.startswith("127.0.0.1:"):  # an engine (loopback)
+            return (200, b"") if path == "health" else (404, b"")
+        if path == "v1/models":
+            return (200, b'{"data": [{"id": "m"}]}') if headers else (401, b"")
+        if path == "v1/chat/completions":
+            return 200, json.dumps(completion).encode()
+        return 404, b""
+
+    result = shc.ServingHealthChecks(http=http).probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:2")
+    engine_paths = [path for host, path in calls if host == "127.0.0.1:2"]
+    front_paths = [path for host, path in calls if host == "10.0.0.9:1"]
+    check(
+        f"ready with native health and discrimination on the engine, the rest through the front ({result} {calls})",
+        result.ready
+        and len(engine_paths) == 2
+        and engine_paths[0] == "/health"
+        and engine_paths[1].startswith("/health-")
+        and front_paths == ["/v1/models", "/v1/models", "/v1/chat/completions"],
+    )
+    # discrimination is cached per engine address, not per serving address: a different engine
+    # behind the same front is discriminated again; the same engine is not
+    probe = shc.ServingHealthChecks(http=http)
+    for engine in ("127.0.0.1:2", "127.0.0.1:2", "127.0.0.1:3"):
+        probe.probe("10.0.0.9:1", "m", "k", engine=engine)
+    calls.clear()
+    probe.probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:4")
+    again = [path for _, path in calls if path.startswith("/health-")]
+    calls.clear()
+    probe.probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:2")
+    cached = [path for _, path in calls if path.startswith("/health-")]
+    check(
+        f"discrimination keyed by the engine address ({again} {cached})",
+        len(again) == 1 and cached == [],
+    )
+
+
+def deadline_edge() -> None:
+    """The relay ends AT its deadline, not only after it: with a clock that reads exactly the
+    deadline (and stays there), nothing relayed yet -> the typed 504 at once, never a spin."""
+    import threading
+
+    events: list[tuple[str, str]] = []
+    front = serving_front.ServingFront(
+        bind_host="127.0.0.1",
+        port=0,
+        engine_port=1,
+        limits=serving_front.FrontLimits(65536, 512, 1.0, 1),
+        health=lambda which: (200, b"{}"),
+        event=lambda level, c: events.append((level, c)),
+        clock=lambda: 100.0,
+    )
+    client, client_peer = socket.socketpair()
+    upstream, upstream_peer = socket.socketpair()
+    try:
+        pump = threading.Thread(target=front._pump, args=(client, upstream, 100.0), daemon=True)
+        pump.start()
+        pump.join(2.0)
+        client_peer.settimeout(1.0)
+        try:
+            answer = client_peer.recv(65536)
+        except OSError:
+            answer = b""
+        check(
+            f"relay at exactly its deadline: 504 at once, never a spin ({pump.is_alive()} {answer[:40]!r})",
+            not pump.is_alive()
+            and answer.startswith(b"HTTP/1.1 504")
+            and ("warning", "response_deadline_exceeded") in events,
+        )
+    finally:
+        for sock in (client, client_peer, upstream, upstream_peer):
+            sock.close()
+
+
+def health_answer_split() -> None:
+    """The front's /health/live and /health/ready are the controller's two separate answers: an
+    engine that is live but not ready is 200 live and 503 ready (never one for the other)."""
+    controller = vc.ServingController(
+        organization_id=p2.ORG,
+        settings=vc.ServingSettings(
+            "127.0.0.1", 1, 2, 3, p1.SECRET_REF, (Path("/srv"),), Path("/run"), 1
+        ),
+        store=None,  # type: ignore[arg-type]
+        secrets_source=p2.Secret(),
+        provider=None,  # type: ignore[arg-type]
+        clock=lambda: 10.0,
+    )
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    row = type("Row", (), {"id": "dep-live-not-ready"})()
+    controller._supervision = vc._Supervision(
+        row,
+        running,
+        1,
+        "l",
+        last_ready_at=10.0,
+        ready=False,
+    )
+    live, ready = controller._health_answer("live"), controller._health_answer("ready")
+    check(
+        f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
+        live[0] == 200 and ready[0] == 503 and b'"unavailable"' in ready[1],
+    )
+    controller._supervision.ready = True
+    both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
+    check(f"live and ready: both 200 ({both})", both == (200, 200))
+
+
+def relay_target_proof() -> None:
+    """Control plane's conditions for the H027 sweep exclusion of the front's relay: (1) its
+    destination is the controller's own engine, never taken from the request, a header or the
+    answer; (2) a target that is not a literal loopback address is refused before any socket;
+    (3) only what the engine needs is forwarded, and nothing in the engine's answer routes."""
+    from unittest import mock
+
+    real = socket.create_connection
+    targets: list[object] = []
+
+    fronts: set[int] = set()
+
+    def spy(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
+        # the test client also connects through socket.create_connection: only the front's own
+        # outbound connections (anything but a connection to the front) are its relay targets
+        if not (isinstance(address, tuple) and address[1] in fronts):
+            targets.append(address)
+        return real(address, *args, **kwargs)
+
+    held = ScriptedUpstream(
+        [(0.0, b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://10.0.0.5:80/x\r\n"
+               b"Content-Length: 0\r\n\r\n")],
+        hold_s=0.5,
+    )  # fmt: skip
+    front, events, port = standalone(held.port, max_response_s=3.0)
+    fronts.add(port)
+    try:
+        hostile = {
+            "X-Forwarded-Host": "10.0.0.5",
+            "Forwarded": "host=10.0.0.5",
+            "Cookie": "session=abc",
+            "Proxy-Authorization": "Basic eA==",
+            "X-Api-Key": "other",
+        }
+        with mock.patch.object(serving_front.socket, "create_connection", spy):
+            status, _payload = call(port, "POST", "/v1/chat/completions", chat(), headers=hostile)
+        time.sleep(0.2)
+        check(
+            f"(1) the relay connects only to the engine's loopback address, whatever the request says ({targets})",
+            targets == [("127.0.0.1", held.port)],
+        )
+        forwarded = held.received.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]
+        names = sorted(line.split(b":", 1)[0].lower() for line in forwarded)
+        check(
+            f"(3) only Host, Authorization, Content-Type, Content-Length and Connection reach the engine ({names})",
+            names == [b"authorization", b"connection", b"content-length", b"content-type", b"host"]
+            and f"Host: 127.0.0.1:{held.port}".encode() in forwarded,
+        )
+        check(
+            f"(3) an engine redirect is relayed as-is and never followed ({status}, {len(targets)} connect)",
+            status == 307 and len(targets) == 1,
+        )
+    finally:
+        front.close()
+        held.close()
+
+    # (2) the target is checked before any socket: at construction and again per request
+    for host in ("10.0.0.5", "localhost", "0.0.0.0", "::ffff:127.0.0.1", "127.0.0.1 "):
+        with mock.patch.object(serving_front, "ENGINE_HOST", host):
+            try:
+                standalone(1)
+                refused = False
+            except ValueError as exc:
+                refused = str(exc) == "engine_target_not_loopback"
+        check(f"(2) a front for engine host {host!r} is refused at construction", refused)
+    for engine_port in (True, 0, 65536, "8000"):
+        try:
+            serving_front.ServingFront(
+                bind_host="127.0.0.1",
+                port=0,
+                engine_port=engine_port,  # type: ignore[arg-type]
+                limits=serving_front.FrontLimits(65536, 512, 1.0, 1),
+                health=lambda which: (200, b"{}"),
+                event=lambda level, c: None,
+            )
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"(2) engine port {engine_port!r} is refused at construction", refused)
+    check(
+        "(2) literal loopback is accepted (127.0.0.0/8, ::1)",
+        serving_front.loopback_target("127.0.0.1", 8000)
+        and serving_front.loopback_target("127.1.2.3", 8000)
+        and serving_front.loopback_target("::1", 8000),
+    )
+    front, events, port = standalone(9)
+    fronts.add(port)
+    targets.clear()
+    try:
+        with (
+            mock.patch.object(serving_front, "ENGINE_HOST", "10.0.0.5"),
+            mock.patch.object(serving_front.socket, "create_connection", spy),
+        ):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"(2) a changed target on a running front: typed 500, no socket ({status} {code(payload)} {targets})",
+            status == 500 and code(payload) == "engine_target_not_loopback" and targets == [],
+        )
+    finally:
+        front.close()
+
+
+def answer_tracking() -> None:
+    """P3 review round 5: `_Answer` knows a Content-Length answer complete exactly at its last
+    byte -- not one byte early (a last byte arriving alone), never from body bytes that look like a
+    head, and never for a head longer than the bound it looks in (relayed to the close instead)."""
+    body = b'{"ok": true}'
+    head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    answer = serving_front._Answer()
+    early = answer.complete_after(head + body[:-1])
+    check(
+        f"one byte short of the declared length: not complete ({early})",
+        early is False and answer.complete_after(body[-1:]) is True,
+    )
+    # a body that contains a blank line (and a header-like line) does not reset the length
+    body2 = b"ab\r\n\r\nContent-Length: 0\r\n\r\nxyz-tail"
+    head2 = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body2)}\r\n\r\n".encode()
+    answer = serving_front._Answer()
+    parts = [head2, body2[:8], body2[8:-1], body2[-1:]]
+    seen = [answer.complete_after(part) for part in parts]
+    check(
+        f"body bytes that look like a head never re-read as one ({seen})",
+        seen == [False, False, False, True],
+    )
+    # a head longer than the bound is never parsed: relayed to the engine's close
+    answer = serving_front._Answer()
+    padding = b"X-Pad: " + b"p" * serving_front._CHUNK + b"\r\n"
+    seen = [
+        answer.complete_after(b"HTTP/1.1 200 OK\r\n" + padding),
+        answer.complete_after(b"Content-Length: 1\r\n\r\nz"),
+    ]
+    check(f"a head beyond the bound is never taken as complete ({seen})", seen == [False, False])
+
+    # end to end: the last body byte arrives alone 0.2 s later; the client gets every byte
+    held = ScriptedUpstream([(0.0, head + body[:-1]), (0.2, body[-1:])], hold_s=4.0)
+    front, events, port = standalone(held.port, max_response_s=6.0)
+    try:
+        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"a last byte arriving alone is relayed: the exact answer ({status} {len(payload)} bytes)",
+            status == 200 and payload == body,
+        )
+    finally:
+        front.close()
+        held.close()
 
 
 def answer_completion() -> None:
@@ -1282,6 +1606,11 @@ def main() -> None:
     front_fails_closed()
     front_review_findings()
     answer_completion()
+    answer_tracking()
+    relay_target_proof()
+    health_answer_split()
+    deadline_edge()
+    health_checks_through_front()
     escaped_fault()
     watchdogs_released()
     request_line_bound()

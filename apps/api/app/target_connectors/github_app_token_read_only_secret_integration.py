@@ -100,6 +100,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from packages.security.acquisition_egress import (
+    ACQUISITION_REFUSAL_MESSAGE,
+    AcquisitionDestinationRefusedError,
+    acquisition_fetch,
+)
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 
@@ -107,6 +112,7 @@ __all__ = [
     "DEFAULT_GITHUB_API_BASE_URL",
     "GitHubConnectionError",
     "GitHubCredentialRevokedError",
+    "GitHubDestinationRefusedError",
     "GitHubRateLimitExceededError",
     "GitHubRepositoryAccessDeniedError",
     "GitHubRepositoryValidation",
@@ -168,6 +174,15 @@ class GitHubRepositoryAccessDeniedError(GitHubConnectionError):
     repository) or a real HTTP 403 that is not itself a rate-limit
     exhaustion. This task's own "private repo outside installation ...
     deny access" negative_acceptance."""
+
+
+class GitHubDestinationRefusedError(GitHubConnectionError, AcquisitionDestinationRefusedError):
+    """FTF-H027-P4c-C: the project's security profile (or, under `zero_egress`, the private
+    boundary) does not permit this GitHub destination. Refused before any DNS lookup or
+    socket; a refusal, never an outage. Content-free: names no host, URL or repository."""
+
+    def __init__(self) -> None:
+        super().__init__(ACQUISITION_REFUSAL_MESSAGE)
 
 
 class GitHubRateLimitExceededError(GitHubConnectionError):
@@ -277,6 +292,7 @@ def validate_github_repository_access(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> GitHubRepositoryValidation:
     """Validates that `token` (a real, already-resolved GitHub App
@@ -285,6 +301,7 @@ def validate_github_repository_access(
     Raises one of this module's own error classes for every
     negative_acceptance case; never returns a partial or fabricated
     result."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     identity = _validate_repository_identity(repository_identity)
     _validate_access_mode(access_mode)
     credential = _validate_token(token)

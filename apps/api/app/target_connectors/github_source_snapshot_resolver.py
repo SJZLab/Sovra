@@ -83,7 +83,9 @@ import fnmatch
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
+from packages.security.acquisition_egress import acquisition_fetch
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 
@@ -91,6 +93,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     DEFAULT_GITHUB_API_BASE_URL,
     GitHubConnectionError,
     GitHubCredentialRevokedError,
+    GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
@@ -114,6 +117,7 @@ __all__ = [
     "capture_github_source_snapshot",
     "fetch_commit_tree_sha",
     "list_tree_recursive",
+    "TreeEntryType",
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -144,10 +148,20 @@ class UnsafeSourceTreeEntryError(GitHubConnectionError):
     negative_acceptance."""
 
 
+class TreeEntryType(StrEnum):
+    """The only tree-entry types `_parse_tree_entry` admits (GitHub's own `type` values; a
+    `commit` entry is a submodule gitlink). A str-valued enum, so it still serializes as the
+    GitHub string, while callers compare members by identity (FTF-H027-P4c-C)."""
+
+    BLOB = "blob"
+    TREE = "tree"
+    COMMIT = "commit"
+
+
 @dataclass(frozen=True)
 class GitHubTreeEntry:
     path: str
-    entry_type: str  # "blob" | "tree" | "commit" (a submodule gitlink)
+    entry_type: TreeEntryType
     mode: str
     sha: str
     size: int | None
@@ -232,11 +246,13 @@ def fetch_commit_tree_sha(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """Real `GET /repos/{owner}/{repo}/git/commits/{commit_sha}` ->
     `tree.sha`, GitHub's own canonical Git tree object id for that commit.
     """
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/commits/{commit_sha}"
     response = _get(
@@ -284,7 +300,9 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
     if size is not None and not isinstance(size, int):
         raise GitHubConnectionError("GitHub's own tree entry has a non-integer size")
     _validate_entry_path_safety(path)
-    return GitHubTreeEntry(path=path, entry_type=entry_type, mode=mode, sha=sha, size=size)
+    return GitHubTreeEntry(
+        path=path, entry_type=TreeEntryType(entry_type), mode=mode, sha=sha, size=size
+    )
 
 
 def _validate_entry_path_safety(path: str) -> None:
@@ -306,6 +324,7 @@ def list_tree_recursive(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> tuple[tuple[GitHubTreeEntry, ...], bool]:
     """Real `GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1`.
@@ -313,6 +332,7 @@ def list_tree_recursive(
     for safety before this function returns (see
     `UnsafeSourceTreeEntryError`) -- a caller never sees an unsafe entry
     at all."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/trees/{tree_sha}?recursive=1"
     response = _get(
@@ -407,6 +427,7 @@ def capture_github_source_snapshot(
     base_url: str = DEFAULT_GITHUB_API_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: GuardedFetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> GitHubSourceCapture:
     """Real end-to-end GitHub source capture: resolve `ref` to its real,
@@ -417,6 +438,7 @@ def capture_github_source_snapshot(
     truncated, or `UnsafeSourceTreeEntryError` if any entry's path is
     unsafe -- this function never returns a capture built from partial or
     unsafe tree data."""
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
 
     resolved = resolve_ref_to_commit(
@@ -424,8 +446,9 @@ def capture_github_source_snapshot(
         repository_identity=repository_identity,
         ref=ref,
         base_url=base_url,
-        policy=active_policy,
+        policy=policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
 
@@ -434,8 +457,9 @@ def capture_github_source_snapshot(
         repository_identity=repository_identity,
         commit_sha=resolved.resolved_commit_sha,
         base_url=base_url,
-        policy=active_policy,
+        policy=policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
 
@@ -444,8 +468,9 @@ def capture_github_source_snapshot(
         repository_identity=repository_identity,
         tree_sha=tree_sha,
         base_url=base_url,
-        policy=active_policy,
+        policy=policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
     if truncated:
@@ -455,11 +480,12 @@ def capture_github_source_snapshot(
             "partial tree"
         )
 
-    submodule_paths = tuple(e.path for e in entries if e.entry_type == "commit")
+    submodule_paths = tuple(e.path for e in entries if e.entry_type is TreeEntryType.COMMIT)
 
     lfs_tracked_paths: tuple[str, ...] = ()
     gitattributes_entry = next(
-        (e for e in entries if e.path == GITATTRIBUTES_PATH and e.entry_type == "blob"), None
+        (e for e in entries if e.path == GITATTRIBUTES_PATH and e.entry_type is TreeEntryType.BLOB),
+        None,
     )
     if gitattributes_entry is not None:
         gitattributes_text = _fetch_blob_text(
@@ -476,7 +502,7 @@ def capture_github_source_snapshot(
             lfs_tracked_paths = tuple(
                 e.path
                 for e in entries
-                if e.entry_type == "blob"
+                if e.entry_type is TreeEntryType.BLOB
                 and any(fnmatch.fnmatch(e.path, pattern) for pattern in patterns)
             )
 

@@ -44,6 +44,14 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       MLflow client supports (HTTP Basic, the only mode this MLflow accepts).
   S11 No hidden external control plane: each provided dependency names the settings that declare
       it, and the gateway and identity provider settings are ones the Factory code reads.
+  S16 (P1-F2) The MLflow gate's pinned policy: the factory routes are exactly the client's calls,
+      no denied family (AI Gateway, scorers, GenAI evaluation, ...) is admitted, no route twice;
+      MLflow runs as `sovra-gate` with its AI Gateway off and its key passphrase from a secret.
+  S17 (P1-F2) The Postgres health check probes over TCP, not the init server's socket.
+  S15 (P1-F1) The training worker's SOVRA_TRAINING_WORK_DIR is a directory the Factory image
+      creates and gives to the worker's uid (A7).
+  S08 also pins (P1-F1): every internal network is gateway-isolated (the host has no address on
+      it) and has no IPv6.
 
 Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
 separate container on each private network, every store refuses a client with no credential and
@@ -55,10 +63,17 @@ one with a wrong credential, and each component's identity is held to its own sc
       superuser or BYPASSRLS role or alter another component's role.
   P02 SeaweedFS: unsigned and wrong-secret requests refused; each identity only its own buckets.
   P03 OpenBao: starts sealed and uninitialized; once unsealed, no token and a wrong token refused.
-  P04 MLflow: no credential, a wrong password and a Bearer token refused; the admin answered; the
+  P04 MLflow (P1-F2 gate): every route the image serves equals the pinned policy and is called as
+      no one (401), sovra-factory (only its own routes pass) and the admin (the denied families
+      403); an attacker-owned model version pointing into another experiment's artifacts, a
+      foreign artifact_location and the AI Gateway's secret store are refused.
+      No credential, a wrong password and a Bearer token refused; the admin answered; the
       Factory's own client (client_from_binding, HTTP Basic, sovra-factory) creates and finds its
       experiment, and is refused, without echo, with a wrong password or the password as Bearer;
-      sovra-factory is no admin (the admin's experiment, user creation and promotion: 403).
+      sovra-factory is no admin (the admin's experiment, user creation and promotion: 403); every
+      artifact route the pinned MLflow serves (enumerated from the image) refuses sovra-factory on
+      another experiment's run, registered model, logged model and trace (403, no bytes) and no
+      credential (401), the admin reads each target (200), sovra-factory reads its own (200).
   P05 Redis: no credential and a wrong password refused; the Argilla user cannot run admin commands.
   P06 OpenSearch: no credential, a wrong password and plain HTTP refused; the Argilla user only on
       its own `rg.*` indices and not on the security API.
@@ -67,11 +82,17 @@ one with a wrong credential, and each component's identity is held to its own sc
       Factory's client certificate answered.
   P09 Only the two declared front doors publish: factory-api 8080 and factory-web 3000 on the host
       loopback; no store port answers on the host's loopback or its own address.
+      (P1-F1) Every running container's listening ports (read in its own network namespace) are
+      exactly the inventory's `listens`, and the host reaches none of them on any container
+      address but a front door's own port on `edge`; data, control, review and secrets are
+      internal, gateway-isolated and IPv6-free; a control pair of throwaway networks shows the
+      same probe reaching a listener on a plain internal network and not on an isolated one.
   P10 The front door answers from the host: the web UI at /, the API's routes, and a tenant route
       without a session refused (401); the running API's own credentials open the database as
       sovra_app (no privilege, RLS-bound); CORS is granted to the web origin only; "/" links
       sign-in to the API's configured URL, which sends the browser on to the identity provider.
-  P11 The workers run from the Factory image: the training worker reaches its object store and is
+  P11 The workers run from the Factory image: the training worker's work directory exists and is
+      its own to write (A7); the training worker reaches its object store and is
       BLOCKED without an NVIDIA GPU (exit 3); the evaluation worker reads through Postgres as
       sovra_app and an unknown suite is not_found (exit 3).
   vLLM (profile `gpu`) is not started on a CPU host: its live probe is owed on real hardware
@@ -119,8 +140,28 @@ SOURCES = {
     "factory_migrate": INTERNAL / "factory/migrate.py",
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
+    "factory_sweeper": INTERNAL / "factory/sweeper.sh",
     "vllm": INTERNAL / "vllm/start.sh",
+    "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
+    "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
 }
+# FTF-R008-P1-F2: route families the gate denies to every identity (the AI Gateway and its proxy,
+# scorers, GenAI evaluation, prompt optimisation, the assistant, MCP and skill registries, jobs,
+# webhooks, the demo, OTLP ingest and the unimplemented trace views).
+GATE_DENY_FAMILIES = re.compile(
+    r"/gateway|/skills|/mcp-servers|/scorers?(/|$)|/genai|/prompt-optimization|/assistant|/jobs"
+    r"|/webhooks|/demo|/ui-telemetry|^/v1/traces|/unified-traces|/get-online-trace-details"
+    r"|/issues/invoke|/issues/schedule"
+)
+
+
+def client_routes(client: str) -> set[tuple[str, str]]:
+    """(method, route) for every `self._call(METHOD, PATH, ...)` in the Factory's MLflow client."""
+    base = re.search(r'^_API = "([^"]+)"', client, re.M)
+    calls = re.findall(r'self\._call\(\s*"([A-Z]+)",\s*"(/[^"]+)"', client)
+    return {(m, (base.group(1) if base else "") + p) for m, p in calls}
+
+
 DOCKERFILES = sorted(INTERNAL.glob("*/Dockerfile"))
 CODE_DIRS = ("apps/api/app", "packages", "workers")
 COMPONENTS = {"axolotl", "inspect_ai", "mlflow", "vllm", "temporal", "litellm", "argilla"}
@@ -253,7 +294,8 @@ def check_static(t: Texts) -> list[str]:
     processes = {e["id"] for e in entries if e["kind"] == "factory_process"}
     check(
         "S03",
-        {"factory-api", "factory-web", "training-worker", "evaluation-worker"} <= processes,
+        {"factory-api", "factory-web", "training-worker", "evaluation-worker", "orphan-sweeper"}
+        <= processes,
         "a Factory process is missing",
     )
     check(
@@ -380,6 +422,18 @@ def check_static(t: Texts) -> list[str]:
         not (compose.get("networks") or {}).get("edge"),
         "the edge network sets options (it must be a plain bridge)",
     )
+    # FTF-R008-P1-F1: `internal` still gives the host an address on the bridge; every internal
+    # network is also gateway-isolated (no host address) and has no IPv6.
+    for name, net in (compose.get("networks") or {}).items():
+        if name == "edge":
+            continue
+        check(
+            "S08",
+            (net or {}).get("driver_opts")
+            == {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
+            and not (net or {}).get("enable_ipv6"),
+            f"network {name} is not gateway-isolated without IPv6 (the host could reach its members)",
+        )
     for name, svc in services.items():
         on_edge = "edge" in (svc.get("networks") or [])
         check(
@@ -616,10 +670,103 @@ def check_static(t: Texts) -> list[str]:
     )
     check(
         "S10",
-        "--app-name basic-auth" in t["mlflow"]
+        re.search(r"^\t--app-name sovra-gate \\$", t["mlflow"], re.M) is not None
+        and "--app-name basic-auth" not in t["mlflow"]
         and "default_permission = NO_PERMISSIONS" in t["mlflow"],
-        "MLflow authentication off",
+        "MLflow is not served through the gate (sovra-gate) with authentication on",
     )
+    check(
+        "S10",
+        "MLFLOW_ENABLE_AI_GATEWAY=false" in t["mlflow"]
+        and "MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)" in t["mlflow"],
+        "MLflow's AI Gateway is on, or its key passphrase is not from its own secret",
+    )
+    # S17 (FTF-R008-P1-F2, R2-A1): Postgres is healthy only when its real server answers on TCP
+    # (the first-start init server is socket-only and must not release the dependants).
+    pg_health = json.dumps(
+        ((compose.get("services") or {}).get("postgres") or {}).get("healthcheck")
+    )
+    check(
+        "S17",
+        "pg_isready -h 127.0.0.1 " in pg_health,
+        "the Postgres health check does not probe over TCP (it passes during init)",
+    )
+    # S16 (FTF-R008-P1-F2): the server can only start through the gate -- the image puts the gate
+    # and its entry-point metadata on the path, the metadata names exactly the gate's factory, and
+    # the entrypoint gives the gate every setting (a missing one stops it: fail closed).
+    mlflow_image = t.get("dockerfile:mlflow", "")
+    check(
+        "S16",
+        "COPY gate /opt/mlflow/gate" in mlflow_image
+        and re.search(r"^ENV .*\bPYTHONPATH=/opt/mlflow/gate\b", mlflow_image, re.M) is not None
+        and t["gate_entry_points"].strip()
+        == "[mlflow.app]\nsovra-gate = sovra_mlflow_gate:create_app"
+        and all(
+            f"{name}=" in t["mlflow"]
+            for name in (
+                "SOVRA_MLFLOW_ADMIN_USER",
+                "SOVRA_MLFLOW_FACTORY_USER",
+                "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES",
+                "SOVRA_MLFLOW_ARTIFACT_ROOT",
+            )
+        ),
+        "the MLflow image does not start through the gate (code, entry point or settings missing)",
+    )
+    # The root the gate refuses Factory prefixes against is the bucket MLflow really serves from.
+    root = re.findall(r"SOVRA_MLFLOW_ARTIFACT_ROOT=(\S+)", t["mlflow"])
+    dest = re.findall(r"--artifacts-destination (\S+)", t["mlflow"])
+    check(
+        "S16",
+        len(root) == 1 and root == dest,
+        "the gate's artifact root is not MLflow's --artifacts-destination",
+    )
+    # S16 (FTF-R008-P1-F2): the gate's pinned policy. The factory routes are exactly the calls
+    # the Factory's client makes; no denied family is admitted to anyone; no route twice.
+    try:
+        policy = json.loads(t["route_policy"])
+        table = {c: [tuple(x) for x in policy[c]] for c in ("factory", "admin", "deny")}
+    except (ValueError, KeyError, TypeError):
+        table = {"factory": [], "admin": [], "deny": []}
+        check("S16", False, "the MLflow route policy does not parse")
+    calls = client_routes(t["mlflow_client"])
+    factory = set(table["factory"])
+    check(
+        "S16",
+        bool(calls) and factory == calls,
+        f"factory routes differ from the client's calls: {sorted(factory ^ calls)[:4]}",
+    )
+    every = [r for c in table.values() for r in c]
+    check("S16", len(every) == len(set(every)), "a route is classified twice")
+    open_family = [
+        r for c in ("factory", "admin") for r in table[c] if GATE_DENY_FAMILIES.search(r[1])
+    ]
+    check("S16", not open_family, f"a denied family is admitted: {open_family[:3]}")
+    check(
+        "S10",
+        re.search(r"^\t--allowed-hosts mlflow:5000 \\$", t["mlflow"], re.M) is not None
+        and "--disable-security-middleware" not in t["mlflow"],
+        "MLflow's Host guard is not exactly mlflow:5000 (or the security middleware is off)",
+    )
+    mlflow_env = json.dumps(
+        ((compose.get("services") or {}).get("mlflow") or {}).get("environment")
+    )
+    check(
+        "S10",
+        "MLFLOW_SERVER_" not in mlflow_env and "MLFLOW_SERVER_" not in t["mlflow"],
+        "MLflow's server security settings are overridden from the environment",
+    )
+    # P1-F1: every network service of a deployed entry states the ports it listens on
+    for e in entries:
+        if (
+            e["provision"] == "deployed"
+            and e["kind"] != "one_shot_job"
+            and e["auth"]["method"] != "not_a_network_service"
+        ):
+            check(
+                "S08",
+                sorted(e.get("listens") or {}) == sorted(e["compose_services"]),
+                f"{e['id']}: `listens` does not name exactly its compose services",
+            )
     check(
         "S10",
         "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true" in t["temporal"],
@@ -676,7 +823,7 @@ def check_static(t: Texts) -> list[str]:
     runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
     check("S09", runtime is not None, "factory-api has no single runtime role")
     db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
-    for name in ("factory-api", "training-worker", "evaluation-worker"):
+    for name in ("factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"):
         svc = services.get(name) or {}
         url = str((svc.get("environment") or {}).get("SOVRA_DATABASE_URL", ""))
         own = {str(x) for x in svc.get("secrets") or []} & db_secrets
@@ -686,7 +833,7 @@ def check_static(t: Texts) -> list[str]:
             and own == {f"sovra_db_{runtime}"},
             f"{name} does not connect as {runtime} with only its secret (url {url!r}, {sorted(own)})",
         )
-    for key in ("factory_api", "factory_worker"):
+    for key in ("factory_api", "factory_worker", "factory_sweeper"):
         check(
             "S09",
             f"PGPASSWORD=$(secret sovra_db_{runtime})\n" in t[key]
@@ -756,10 +903,28 @@ def check_static(t: Texts) -> list[str]:
             if e["kind"] in ("model_gateway", "identity_provider"):
                 for s in e["declared_by"]:
                     check("S11", code_reads(s), f"{e['id']}: {s} is not read by the Factory code")
+
+    # S15 (FTF-R008-P1-F1, A7): the training worker's work directory is one the Factory image
+    # creates and gives to the worker's own user, not a path that does not exist in the image.
+    worker = (compose.get("services") or {}).get("training-worker") or {}
+    work_dir = str((worker.get("environment") or {}).get("SOVRA_TRAINING_WORK_DIR", ""))
+    uid = str(worker.get("user", "")).split(":")[0]
+    image = t.get("dockerfile:factory", "")
+    check(
+        "S15",
+        bool(work_dir)
+        and re.search(rf"mkdir -p {re.escape(work_dir)}(\s|$)", image) is not None
+        and re.search(rf"chown {re.escape(uid)}:\d+ {re.escape(work_dir)}(\s|$)", image)
+        is not None,
+        f"SOVRA_TRAINING_WORK_DIR {work_dir!r} is not created for uid {uid} in the Factory image",
+    )
     return errors
 
 
 # -- faults --------------------------------------------------------------------------------------
+
+
+REVIEW_NET = "  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}"
 
 
 def _sub(key: str, old: str, new: str, count: int = 1) -> Callable[[Texts], Texts]:
@@ -896,8 +1061,22 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S08",
     ),
     (
+        "an internal network the host has an address on (gateway isolation removed)",
+        _sub("compose", REVIEW_NET, "  review: {internal: true}"),
+        "S08",
+    ),
+    (
+        "an internal network with IPv6 (an IPv6 gateway on the host)",
+        _sub(
+            "compose",
+            REVIEW_NET,
+            REVIEW_NET[:-1] + ", enable_ipv6: true}",
+        ),
+        "S08",
+    ),
+    (
         "a network with a route out",
-        _sub("compose", "  review: {internal: true}", "  review: {}"),
+        _sub("compose", REVIEW_NET, "  review: {}"),
         "S08",
     ),
     (
@@ -990,7 +1169,102 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         _sub("redis", "user default off", "user default on nopass ~* +@all"),
         "S10",
     ),
-    ("MLflow without authentication", _sub("mlflow", "\t--app-name basic-auth \\\n", ""), "S10"),
+    ("MLflow without authentication", _sub("mlflow", "\t--app-name sovra-gate \\\n", ""), "S10"),
+    (
+        "the Postgres health check over the init server's socket",
+        _sub("compose", "pg_isready -h 127.0.0.1 -U postgres", "pg_isready -U postgres"),
+        "S17",
+    ),
+    (
+        "MLflow without the gate (basic-auth alone)",
+        _sub("mlflow", "\t--app-name sovra-gate \\\n", "\t--app-name basic-auth \\\n"),
+        "S10",
+    ),
+    ("MLflow's AI Gateway left on", _sub("mlflow", " MLFLOW_ENABLE_AI_GATEWAY=false", ""), "S10"),
+    (
+        "MLflow's key passphrase left at its default",
+        _sub("mlflow", "MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)\n", ""),
+        "S10",
+    ),
+    (
+        "the gate not on the MLflow image's path",
+        _sub("dockerfile:mlflow", " PYTHONPATH=/opt/mlflow/gate", ""),
+        "S16",
+    ),
+    (
+        "the sovra-gate entry point pointing elsewhere",
+        _sub("gate_entry_points", "sovra_mlflow_gate:create_app", "mlflow.server.auth:create_app"),
+        "S16",
+    ),
+    (
+        "a gate setting dropped from the entrypoint",
+        _sub("mlflow", " SOVRA_MLFLOW_ARTIFACT_ROOT=s3://mlflow-artifacts", ""),
+        "S16",
+    ),
+    (
+        "the gate's artifact root differing from MLflow's artifact destination",
+        _sub(
+            "mlflow",
+            "--artifacts-destination s3://mlflow-artifacts",
+            "--artifacts-destination s3://sovra-mlflow",
+        ),
+        "S16",
+    ),
+    (
+        "a factory route the client never calls",
+        _sub(
+            "route_policy",
+            '"factory": [',
+            '"factory": [\n  ["GET", "/api/2.0/mlflow/experiments/search"],',
+        ),
+        "S16",
+    ),
+    (
+        "a client call the policy does not allow the factory",
+        _sub(
+            "mlflow_client",
+            'self._call("GET", "/runs/get"',
+            'self._call("GET", "/runs/get"); self._call("GET", "/metrics/get-history"',
+        ),
+        "S16",
+    ),
+    (
+        "the AI Gateway admitted to the admin",
+        _sub(
+            "route_policy",
+            '"admin": [',
+            '"admin": [\n  ["POST", "/api/3.0/mlflow/gateway/secrets/create"],',
+        ),
+        "S16",
+    ),
+    (
+        "MLflow accepting any Host header",
+        _sub("mlflow", "\t--allowed-hosts mlflow:5000 \\\n", "\t--allowed-hosts '*' \\\n"),
+        "S10",
+    ),
+    (
+        "MLflow's security middleware disabled from the environment",
+        _sub(
+            "compose",
+            "  mlflow:\n",
+            "  mlflow:\n    environment: {MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE: 'true'}\n",
+        ),
+        "S10",
+    ),
+    (
+        "a network service without its listening ports in the inventory",
+        _sub("inventory", "    listens: {redis: [6379]}\n", ""),
+        "S08",
+    ),
+    (
+        "MLflow's security middleware disabled",
+        _sub(
+            "mlflow",
+            "\t--allowed-hosts mlflow:5000 \\\n",
+            "\t--allowed-hosts mlflow:5000 --disable-security-middleware \\\n",
+        ),
+        "S10",
+    ),
     (
         "Temporal without client certificates",
         _sub(
@@ -1020,7 +1294,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "a plaintext service on a network with a route out",
-        _sub("compose", "  review: {internal: true}", "  review: {}"),
+        _sub("compose", REVIEW_NET, "  review: {}"),
         "S12",
     ),
     (
@@ -1154,6 +1428,20 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the Factory image from a tagged base",
         _re("dockerfile:factory", r"^FROM python@sha256:[0-9a-f]+$", "FROM python:3.12-slim"),
         "S06",
+    ),
+    (
+        "the training work directory points where the image has no directory",
+        _sub(
+            "compose",
+            "SOVRA_TRAINING_WORK_DIR: /var/lib/sovra/training-work",
+            "SOVRA_TRAINING_WORK_DIR: /tmp/work",
+        ),
+        "S15",
+    ),
+    (
+        "the training work directory not given to the worker's user",
+        _sub("dockerfile:factory", "chown 10001:10001 /var/lib/sovra/training-work", "true"),
+        "S15",
     ),
     (
         "the Factory image resolves dependencies at build time",
@@ -1368,11 +1656,170 @@ def run_static() -> int:
     if check_static(texts):
         print("FAIL clean sources no longer pass after the faults")
         return 1
+    missed += gate_verdict_faults()
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
     print(f"ok   static: {len(FAULTS)} faults RED")
     return 0
+
+
+def gate_verdict_faults() -> int:
+    """FTF-R008-P1-F2: the live gate judgement is green on a gated server and RED on each way a
+    server or the probe can fail it."""
+    rows = [
+        {
+            "method": "GET",
+            "rule": "/health",
+            "class": "admin",
+            "none": [200, ""],
+            "factory": [200, ""],
+            "admin": [200, ""],
+        },
+        {
+            "method": "POST",
+            "rule": "/api/2.0/mlflow/runs/create",
+            "class": "factory",
+            "none": [401, "unauthenticated"],
+            "factory": [400, ""],
+            "admin": [400, ""],
+        },
+        {
+            "method": "GET",
+            "rule": "/get-artifact",
+            "class": "admin",
+            "none": [401, "unauthenticated"],
+            "factory": [403, "denied"],
+            "admin": [404, ""],
+        },
+        {
+            "method": "POST",
+            "rule": "/api/3.0/mlflow/gateway/secrets/create",
+            "class": "deny",
+            "none": [401, "unauthenticated"],
+            "factory": [403, "denied"],
+            "admin": [403, "denied"],
+        },
+    ]
+    routes = [[r["method"], r["rule"]] for r in rows]
+    clean: dict[str, Any] = {
+        "served": routes,
+        "classified": routes,
+        "rows": rows,
+        "attack": {
+            "s3": [400, "refused"],
+            "mlflow-artifacts": [400, "refused"],
+            "runs": [400, "refused"],
+            "s3-with-run": [400, "refused"],
+        },
+        "reads": {"get-artifact": [403, "denied", False]},
+        "artifact_location": [400, "refused"],
+        "gateway": {"factory": [403, "denied"], "admin": [403, "denied"]},
+        "legit": {
+            "own run": [200, ""],
+            "own bucket": [200, ""],
+            "own run, foreign run_id": [400, "refused"],
+        },
+        "factory_fields": {
+            **{f"GET /api/2.0/mlflow/r{i}": ["name"] for i in range(10)},
+            "POST /api/2.0/mlflow/experiments/create": [
+                "artifactLocation",
+                "artifact_location",
+                "name",
+                "tags",
+            ],
+            "POST /api/2.0/mlflow/model-versions/create": [
+                "modelId",
+                "model_id",
+                "name",
+                "runId",
+                "runLink",
+                "run_id",
+                "run_link",
+                "source",
+            ],
+        },
+        "variants": dict(GATE_VARIANTS),
+        "factory_bucket_served": [500, False],
+    }
+
+    def out(g: dict[str, Any]) -> str:
+        return "gate=" + json.dumps(g)
+
+    def alter(**kv: Any) -> dict[str, Any]:
+        changed = json.loads(json.dumps(clean))
+        for path, value in kv.items():
+            node = changed
+            *keys, last = path.split(".")
+            for k in keys:
+                node = node[int(k)] if k.isdigit() else node[k]
+            node[int(last) if last.isdigit() else last] = value
+        return changed
+
+    if not all(mlflow_gate_verdict(out(clean)).values()):
+        print("FAIL gate verdict: a gated server is not green")
+        return 1
+    faults = {
+        "a served route the policy does not classify": out(
+            alter(served=[*routes, ["GET", "/api/9.9/new"]])
+        ),
+        "a classified route the server no longer serves": out(
+            alter(classified=[*routes, ["GET", "/api/9.9/old"]])
+        ),
+        "no credential answered": out(alter(**{"rows.1.none": [400, ""]})),
+        "the factory let through on an admin route": out(alter(**{"rows.2.factory": [404, ""]})),
+        "the factory denied its own route": out(alter(**{"rows.1.factory": [403, "denied"]})),
+        "the admin let through on a denied route": out(alter(**{"rows.3.admin": [400, ""]})),
+        "the admin denied an admin route": out(alter(**{"rows.2.admin": [403, "denied"]})),
+        "a foreign s3:// source accepted": out(alter(**{"attack.s3": [200, ""]})),
+        "the foreign bytes read back": out(alter(**{"reads.get-artifact": [200, "", True]})),
+        "a foreign artifact_location accepted": out(alter(artifact_location=[200, ""])),
+        "the gateway secret store open to the admin": out(alter(**{"gateway.admin": [200, ""]})),
+        "the factory's own run refused": out(alter(**{"legit.own run": [400, "refused"]})),
+        "another run's id accepted for the own source": out(
+            alter(**{"legit.own run, foreign run_id": [200, ""]})
+        ),
+        "a factory route gaining a location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r0": ["name", "artifact_uri"],
+                }
+            )
+        ),
+        "the factory routes' request messages not read": out(alter(factory_fields={})),
+        "a factory route gaining a camelCase location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r1": ["name", "artifactUri"],
+                }
+            )
+        ),
+        "an artifactLocation alias accepted": out(
+            alter(variants={**GATE_VARIANTS, "artifactLocation": [200, ""]})
+        ),
+        "a runLink alias accepted": out(alter(variants={**GATE_VARIANTS, "runLink": [200, ""]})),
+        "a lower-case post let through": out(alter(variants={**GATE_VARIANTS, "post": [400, ""]})),
+        "a Factory-bucket source with a foreign run_id accepted": out(
+            alter(variants={**GATE_VARIANTS, "bucket with foreign run_id": [200, ""]})
+        ),
+        "the variants not probed": out(alter(variants={})),
+        "a Factory-bucket source served back by MLflow": out(
+            alter(factory_bucket_served=[200, True])
+        ),
+        "probe did not report": "Traceback: setup -> 403",
+    }
+    missed = 0
+    for name, text in faults.items():
+        red = not all(mlflow_gate_verdict(text).values())
+        print(
+            f"ok   gate-verdict fault '{name}' -> RED"
+            if red
+            else f"FAIL gate-verdict fault '{name}' not detected"
+        )
+        missed += 0 if red else 1
+    return missed
 
 
 # -- live ----------------------------------------------------------------------------------------
@@ -1409,6 +1856,10 @@ SETTINGS = {
     "SOVRA_PUBLIC_WEB_ORIGIN": "http://127.0.0.1:3000",
     "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
     "SOVRA_PUBLIC_API_URL": "http://127.0.0.1:8080",
+    # FTF-0809-P3: the orphan sweeper is configured (one organization), so it is healthy and
+    # `up --wait` waits for it like every other service; unconfigured it reports unhealthy
+    # (tests/integration/test_ftf_0809_p3_sweeper_service.py proves both).
+    "SOVRA_SWEEP_ORGANIZATIONS": "0b0c0d0e-1111-4111-8111-0809c3c3c3c3",
 }
 _live_failures: list[str] = []
 
@@ -1435,6 +1886,236 @@ def compose(
     return sh(
         ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *args], env=env, timeout=timeout
     )
+
+
+_LISTENERS = r"""
+import sys
+ports = set()
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(name).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        f = row.split()
+        addr, port = f[1].split(":")
+        if f[3] != "0A":
+            continue
+        v4 = addr[-8:] if len(addr) == 8 or addr[:24] == "0000000000000000FFFF0000" else ""
+        if (v4 and v4.endswith("7F")) or addr == "00000000000000000000000001000000":
+            continue  # 127.0.0.0/8 (Docker's DNS on 127.0.0.11 too) or ::1: not reachable from outside
+        ports.add(int(port, 16))
+print(" ".join(str(p) for p in sorted(ports)))
+"""
+
+
+def running_containers(env: dict[str, str]) -> dict[str, str]:
+    """{compose service: container id} for every running container of the placement."""
+    out = compose(env, "ps", "--format", "json")
+    found: dict[str, str] = {}
+    for line in out.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        for r in row if isinstance(row, list) else [row]:
+            if r.get("State") == "running":
+                found[r["Service"]] = r["ID"]
+    return found
+
+
+def container_listeners(cid: str) -> list[int]:
+    """TCP ports the container listens on, not loopback-only, read inside its network namespace."""
+    out = sh(
+        ["docker", "run", "--rm", "--network", f"container:{cid}", PY, "python3", "-c", _LISTENERS]
+    )
+    return [int(p) for p in out.stdout.split()]
+
+
+def container_addresses(cid: str) -> dict[str, str]:
+    out = sh(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", cid])
+    nets = json.loads(out.stdout or "{}")
+    found = {}
+    for name, n in nets.items():
+        for key in ("IPAddress", "GlobalIPv6Address"):
+            if n.get(key):
+                found[f"{name}{'' if key == 'IPAddress' else '/v6'}"] = n[key]
+    return found
+
+
+def network_options(env: dict[str, str]) -> dict[str, tuple[object, object, object]]:
+    found = {}
+    for n in ("edge", "data", "control", "review", "secrets"):
+        out = sh(["docker", "network", "inspect", f"{PROJECT}_{n}"])
+        info = (json.loads(out.stdout or "[]") or [{}])[0]
+        found[f"{PROJECT}_{n}"] = (
+            info.get("Internal"),
+            (info.get("Options") or {}).get("com.docker.network.bridge.gateway_mode_ipv4"),
+            info.get("EnableIPv6"),
+        )
+    return found
+
+
+def isolation_control() -> tuple[bool | None, bool | None]:
+    """Reach a listener from the host on an internal network, then on an isolated internal one."""
+    import socket
+
+    results: list[bool | None] = []
+    for name, opts in (
+        ("sovra-p09-plain", []),
+        ("sovra-p09-isolated", ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated"]),
+    ):
+        sh(["docker", "rm", "-f", name])
+        sh(["docker", "network", "rm", name])
+        try:
+            if sh(["docker", "network", "create", "--internal", *opts, name]).returncode != 0:
+                results.append(None)
+                continue
+            sh(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    name,
+                    "--network",
+                    name,
+                    PY,
+                    "python3",
+                    "-m",
+                    "http.server",
+                    "8765",
+                ]
+            )
+            ip = sh(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                    name,
+                ]
+            ).stdout.strip()
+            # wait until the listener is up inside the network before judging the host's view
+            ready = sh(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    name,
+                    PY,
+                    "python3",
+                    "-c",
+                    "import socket,time,sys\nfor _ in range(30):\n    try:\n        socket.create_connection((sys.argv[1], 8765), 2); sys.exit(0)\n    except OSError: time.sleep(1)\nsys.exit(1)",
+                    ip,
+                ]
+            )
+            if ready.returncode != 0 or not ip:
+                results.append(None)
+                continue
+            try:
+                with socket.create_connection((ip, 8765), timeout=2):
+                    results.append(True)
+            except OSError:
+                results.append(False)
+        finally:
+            sh(["docker", "rm", "-f", name])
+            sh(["docker", "network", "rm", name])
+    return results[0], results[1]
+
+
+GATE_PROBE = ROOT / "tests/integration/placement_mlflow_gate_probe.py"
+# The factory routes' request fields that carry a source or location, read from MLflow 3.18.0's own
+# request messages under both spellings MLflow parses (proto name and camelCase json_name): exactly
+# the ones the gate checks. A release adding one turns P04 red.
+LOCATION_FIELD = re.compile(r"source|location|link|uri|path|model_?id|artifact", re.IGNORECASE)
+GATE_CHECKED_FIELDS = {
+    "POST /api/2.0/mlflow/experiments/create": ["artifactLocation", "artifact_location"],
+    "POST /api/2.0/mlflow/model-versions/create": [
+        "modelId",
+        "model_id",
+        "runLink",
+        "run_link",
+        "source",
+    ],
+}
+# Each variant of the attack and the status the gate must give it.
+GATE_VARIANTS = {
+    "artifactLocation": [400, "refused"],
+    "modelId": [400, "refused"],
+    "runLink": [400, "refused"],
+    "runId alias": [400, "refused"],
+    "post": [403, "denied"],
+    "Post": [403, "denied"],
+    "bucket with foreign run_id": [400, "refused"],
+}
+FACTORY_ROUTE_COUNT = 12
+
+
+def mlflow_gate_verdict(out: str) -> dict[str, bool]:
+    """FTF-R008-P1-F2: judge the gate probe's output (pure, so a fault can be shown on it)."""
+    g = None
+    for line in out.splitlines():
+        if line.startswith("gate="):
+            g = json.loads(line[len("gate=") :])
+    if g is None:
+        return {"the probe ran and reported": False}
+    served = {tuple(r) for r in g["served"]}
+    classified = {tuple(r) for r in g["classified"]}
+    rows = g["rows"]
+
+    def denied(cell: list[Any]) -> bool:
+        return cell[1] == "denied" and cell[0] == 403
+
+    fields = g.get("factory_fields") or {}
+    located = {
+        route: sorted(f for f in names if LOCATION_FIELD.search(f))
+        for route, names in fields.items()
+    }
+    located = {route: names for route, names in located.items() if names}
+    bucket = g.get("factory_bucket_served") or [0, True]
+    return {
+        "MLflow answers through the gate (its header on unauthenticated replies)": any(
+            r["none"][1] == "unauthenticated" for r in rows
+        ),
+        "every factory route's MLflow request message is read; only the gate-checked ones carry "
+        "a source or location": len(fields) == FACTORY_ROUTE_COUNT
+        and located == GATE_CHECKED_FIELDS,
+        "a Factory-bucket source is never served back by MLflow": bucket[1] is False,
+        "the image serves exactly the routes the policy classifies": bool(served)
+        and served == classified,
+        "every classified route is probed": {(r["method"], r["rule"]) for r in rows} == classified,
+        "no credential: 401 from the gate on every route but /health": all(
+            (r["rule"] == "/health") or (r["none"][0] == 401 and r["none"][1] == "unauthenticated")
+            for r in rows
+        ),
+        "sovra-factory: its own routes pass, every other route 403 from the gate": all(
+            denied(r["factory"]) == (r["class"] != "factory")
+            for r in rows
+            if r["rule"] != "/health"
+        ),
+        "the admin: operator routes pass, the denied families 403 from the gate": all(
+            denied(r["admin"]) == (r["class"] == "deny") for r in rows if r["rule"] != "/health"
+        ),
+        "an attacker-owned model version with a foreign source is refused (400)": bool(g["attack"])
+        and all(v == [400, "refused"] for v in g["attack"].values()),
+        "every spelling, method-case and foreign-run variant of the attack is refused": g.get(
+            "variants"
+        )
+        == GATE_VARIANTS,
+        "the foreign artifact is never read back": bool(g["reads"])
+        and all(v[0] in (401, 403, 404) and not v[2] for v in g["reads"].values()),
+        "a foreign artifact_location is refused (400)": g["artifact_location"] == [400, "refused"],
+        "the AI Gateway's secret store is refused to the factory and the admin": g["gateway"]
+        == {"factory": [403, "denied"], "admin": [403, "denied"]},
+        "the factory's own run and own bucket are accepted; another run's id is not": g["legit"]
+        == {
+            "own run": [200, ""],
+            "own bucket": [200, ""],
+            "own run, foreign run_id": [400, "refused"],
+        },
+    }
 
 
 def run_in(
@@ -1953,6 +2634,26 @@ print('f_get_admin_user=%s' % call('GET', '/api/2.0/mlflow/users/get?username=so
         out,
     )
 
+    # P04 (FTF-R008-P1-F2): the deployment's gate in front of every MLflow route. The image's
+    # own routes are enumerated and must equal the pinned policy; every route is called as no one,
+    # as sovra-factory and as the admin; the round-2 attack (an attacker-owned model version whose
+    # source points into another experiment's artifacts), a foreign artifact_location and the AI
+    # Gateway's secret store are refused; the Factory's legitimate sources are accepted.
+    out = run_in(
+        "control",
+        f"{PROJECT}-mlflow",
+        {
+            "ADMIN_PW": secrets_env["SOVRA_MLFLOW_ADMIN_PASSWORD"],
+            "FACTORY_PW": secrets_env["SOVRA_MLFLOW_FACTORY_PASSWORD"],
+            "MLFLOW_DISABLE_AGENT_HINT": "1",
+        },
+        ["/probe/placement_mlflow_gate_probe.py"],
+        volumes=(f"{GATE_PROBE}:/probe/placement_mlflow_gate_probe.py:ro",),
+        entrypoint="python3",
+    )
+    for name, passed in mlflow_gate_verdict(out).items():
+        live_check("P04", f"MLflow gate: {name}", passed, out[-1500:])
+
     # P05 Redis
     out = run_in(
         "review",
@@ -2167,6 +2868,82 @@ EOF""",
         (host_ip, open_on_host),
     )
 
+    # P09 (FTF-R008-P1-F1, P1a-1): the host reaches no container directly. Every running
+    # container's every address, and every TCP port it listens on (read from its own network
+    # namespace, so nothing is guessed), must equal the inventory's `listens` for that service,
+    # and none answers from the host -- except a front door's own port on `edge`.
+    inv = yaml.safe_load((INTERNAL / "dependency-inventory.yaml").read_text(encoding="utf-8"))
+    declared = {
+        svc: sorted(ports)
+        for e in inv["entries"]
+        for svc, ports in (e.get("listens") or {}).items()
+    }
+    door_port = {
+        svc: e["front_door"]["port"]
+        for e in inv["entries"]
+        if e.get("front_door")
+        for svc in e["compose_services"]
+    }
+    listened, reached, probed, door_reached = {}, [], 0, []
+    running = running_containers(env)
+    for svc, cid in running.items():
+        ports = container_listeners(cid)
+        listened[svc] = ports
+        for net, ip in container_addresses(cid).items():
+            for port in ports:
+                probed += 1
+                answered = host_open(ip, port)
+                if net == f"{PROJECT}_edge" and door_port.get(svc) == port:
+                    if answered:
+                        door_reached.append(svc)
+                elif answered:
+                    reached.append(f"{svc} {net} {ip}:{port}")
+    compose_doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    unprofiled = {s for s in declared if not (compose_doc["services"].get(s) or {}).get("profiles")}
+    live_check(
+        "P09",
+        "every declared long-running service outside a profile is running",
+        unprofiled <= set(running),
+        sorted(unprofiled - set(running)),
+    )
+    live_check(
+        "P09",
+        "the same host probe does reach each front door on its own edge address and port",
+        sorted(door_reached) == sorted(door_port),
+        (door_reached, door_port),
+    )
+    live_check(
+        "P09",
+        "every running container's listening ports are exactly the inventory's `listens`",
+        bool(listened) and listened == {s: declared.get(s) for s in listened},
+        {s: (p, declared.get(s)) for s, p in listened.items() if p != declared.get(s)},
+    )
+    live_check(
+        "P09",
+        f"the host reaches no container address and port ({probed} probed) but a front door's own",
+        probed > 0 and not reached,
+        reached,
+    )
+    nets = network_options(env)
+    live_check(
+        "P09",
+        "data, control, review and secrets: internal, gateway isolated, no IPv6",
+        all(
+            nets.get(f"{PROJECT}_{n}") == (True, "isolated", False)
+            for n in ("data", "control", "review", "secrets")
+        ),
+        nets,
+    )
+    # The probe can fail, and the option is what closes it: the same host probe reaches a listener
+    # on a plain internal network and not on an isolated one.
+    plain, isolated = isolation_control()
+    live_check(
+        "P09",
+        "control: the host reaches a listener on an internal network, not on an isolated one",
+        plain is True and isolated is False,
+        (plain, isolated),
+    )
+
     # P10 (FTF-R008-P1b) the front door answers from the host: the web UI at / and the API, whose
     # tenant routes refuse a request without a session.
     import urllib.error
@@ -2324,6 +3101,26 @@ EOF""",
         and probes.get("object_store") == "passed",
         (run.returncode, run.stdout[-600:], run.stderr[-600:]),
     )
+    # A7: the work directory the worker is given exists in the image and is the worker's to write.
+    run = compose(
+        env,
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "python",
+        "training-worker",
+        "-c",
+        "import os, tempfile; d = os.environ['SOVRA_TRAINING_WORK_DIR']; "
+        "tempfile.NamedTemporaryFile(dir=d).close(); print('workdir=' + d)",
+        timeout=300,
+    )
+    live_check(
+        "P11",
+        "training worker: SOVRA_TRAINING_WORK_DIR exists in the image and the worker can write it",
+        run.returncode == 0 and "workdir=/var/lib/sovra/training-work" in run.stdout,
+        (run.returncode, run.stdout[-300:], run.stderr[-300:]),
+    )
     ids = ["00000000-0000-4000-8000-0000000000%02d" % i for i in range(1, 5)]
     run = compose(
         env,
@@ -2366,6 +3163,145 @@ EOF""",
         and '"status": "blocked"' in run.stdout,
         (run.returncode, run.stdout[-600:], run.stderr[-600:]),
     )
+
+    # P12 the bucket one-shots wait, bounded, for an authenticated storage answer (the storage
+    # health check proves only that the S3 gateway listens) and print why on every failed attempt.
+    bucket_wait_probes(env, secrets_env)
+
+
+def bucket_wait_probes(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    import time
+
+    factory_keys = {
+        "K": secrets_env["SOVRA_S3_FACTORY_ACCESS_KEY"],
+        "S": secrets_env["SOVRA_S3_FACTORY_SECRET_KEY"],
+    }
+    s3_script = (
+        "import os, boto3\n"
+        "s3 = boto3.client('s3', endpoint_url='http://seaweedfs-factory:8333', region_name='us-east-1',"
+        " aws_access_key_id=os.environ['K'], aws_secret_access_key=os.environ['S'])\n"
+        "import sys\n"
+        "if sys.argv[1] == 'drop':\n"
+        "    s3.delete_bucket(Bucket='sovra-evaluation')\n"
+        "print('buckets=' + ','.join(sorted(b['Name'] for b in s3.list_buckets()['Buckets'])))\n"
+    )
+
+    def factory_s3(action: str) -> str:
+        out = run_in(
+            "data",
+            f"{PROJECT}-mlflow",
+            factory_keys,
+            ["-c", s3_script, action],
+            entrypoint="python3",
+        )
+        return next((x for x in out.splitlines() if x.startswith("buckets=")), out)
+
+    def run_job(service: str, wait_seconds: int) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [
+                "docker",
+                "compose",
+                "-p",
+                PROJECT,
+                "-f",
+                str(COMPOSE),
+                "run",
+                "--rm",
+                "--no-deps",
+                "-e",
+                f"SOVRA_BUCKET_WAIT_SECONDS={wait_seconds}",
+                service,
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    # Storage not usable yet, ready 15 s later: the job still ends with the bucket created.
+    factory_s3("drop")
+    compose(env, "stop", "seaweedfs-factory", timeout=120)
+    job = run_job("factory-buckets", 120)
+    time.sleep(15)
+    compose(env, "start", "seaweedfs-factory", timeout=120)
+    out, _ = job.communicate(timeout=300)
+    after = factory_s3("list")
+    live_check(
+        "P12",
+        "factory-buckets started before its storage is usable still ends with the bucket created",
+        job.returncode == 0
+        and "factory-buckets: attempt 1:" in out
+        and "present" in out
+        and "sovra-evaluation" in after,
+        (job.returncode, out[-800:], after),
+    )
+    compose(env, "stop", "seaweedfs-mlflow", timeout=120)
+    job = run_job("mlflow-bucket", 120)
+    time.sleep(15)
+    compose(env, "start", "seaweedfs-mlflow", timeout=120)
+    out, _ = job.communicate(timeout=300)
+    live_check(
+        "P12",
+        "mlflow-bucket started before its storage is usable waits and ends with its bucket present",
+        job.returncode == 0 and "mlflow-bucket: attempt 1:" in out and "present" in out,
+        (job.returncode, out[-800:]),
+    )
+
+    # Storage never usable: each job fails within its bound and prints the reason.
+    for service, store in (
+        ("factory-buckets", "seaweedfs-factory"),
+        ("mlflow-bucket", "seaweedfs-mlflow"),
+    ):
+        compose(env, "stop", store, timeout=120)
+        started = time.monotonic()
+        job = run_job(service, 20)
+        out, _ = job.communicate(timeout=300)
+        elapsed = time.monotonic() - started
+        compose(env, "start", store, timeout=120)
+        live_check(
+            "P12",
+            f"{service} against storage that never becomes usable fails within its bound, with the reason",
+            job.returncode == 1
+            and f"{service}: storage not usable within 20s:" in out
+            and elapsed < 20 + 45,
+            (job.returncode, round(elapsed, 1), out[-800:]),
+        )
+    compose(
+        env,
+        "up",
+        "-d",
+        "--no-build",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "seaweedfs-factory",
+        "seaweedfs-mlflow",
+    )
+
+
+def failed_services(env: dict[str, str]) -> list[str]:
+    """Services that exited non-zero or are unhealthy, from `docker compose ps -a`."""
+    ps = compose(env, "ps", "-a", "--format", "json")
+    bad: list[str] = []
+    for line in ps.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        for r in row if isinstance(row, list) else [row]:
+            exited_badly = r.get("State") == "exited" and r.get("ExitCode") not in (0, None)
+            if exited_badly or r.get("Health") == "unhealthy":
+                bad.append(str(r.get("Service")))
+    return sorted(set(bad))
+
+
+def print_failed_service_logs(env: dict[str, str]) -> None:
+    """Each failed service's own log, in full, before the tail of the rest: a one-shot's error is
+    never crowded out by the long-running services' output."""
+    for name in failed_services(env):
+        log = compose(env, "logs", "--no-color", name)
+        print(f"----- {name} (failed) -----")
+        print((log.stdout + log.stderr)[-20000:])
 
 
 def run_live() -> int:
@@ -2425,12 +3361,19 @@ def run_live() -> int:
             if b.returncode != 0:
                 print(b.stdout[-2000:], b.stderr[-2000:])
                 return 1
-        for name in ("factory-migrate", "factory-buckets", "training-worker", "evaluation-worker"):
+        for name in (
+            "factory-migrate",
+            "factory-buckets",
+            "training-worker",
+            "evaluation-worker",
+            "orphan-sweeper",
+        ):
             sh(["docker", "tag", f"{PROJECT}-factory-api", f"{PROJECT}-{name}"])
         print("+ docker compose up --wait", flush=True)
         up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "900")
         if up.returncode != 0:
             print(up.stdout[-3000:], up.stderr[-3000:])
+            print_failed_service_logs(env)
             print(compose(env, "logs", "--tail", "40").stdout[-6000:])
             return 1
         live(secrets_env)

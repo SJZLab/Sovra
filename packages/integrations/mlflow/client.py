@@ -129,6 +129,10 @@ class MlflowAlreadyExistsError(TrackingRejectedError):
     """MLflow RESOURCE_ALREADY_EXISTS."""
 
 
+class MlflowPermissionDeniedError(TrackingRejectedError):
+    """HTTP 403: MLflow's auth app, or the placement's gate in front of it, refused the caller."""
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
@@ -285,6 +289,12 @@ class MlflowClient:
                 raise MlflowNotFoundError(f"HTTP {status} {code}")
             if code == "RESOURCE_ALREADY_EXISTS":
                 raise MlflowAlreadyExistsError(f"HTTP {status} {code}")
+            if status == 403:
+                # MLflow's auth app answers 403 with a plain-text body (no error code); the
+                # placement's gate answers 403 PERMISSION_DENIED.
+                raise MlflowPermissionDeniedError(
+                    f"MLflow returned HTTP {status}" + (f" {code}" if code else "")
+                )
             raise TrackingRejectedError(
                 f"MLflow returned HTTP {status}" + (f" {code}" if code else "")
             )
@@ -419,18 +429,23 @@ class MlflowClient:
     # -- registry ----------------------------------------------------------
 
     def ensure_registered_model(self, name: str, tags: Mapping[str, str]) -> None:
+        """The registered model exists and this client can read it. MLflow's auth app answers a
+        model that does not exist with PERMISSION_DENIED (no permission row) exactly as it answers
+        one the caller may not read, so either answer leads to a create; when the create finds the
+        model already there, it is adopted only if this client can now read it (a concurrent
+        create of its own), and refused when it belongs to someone else."""
         _safe_key(name, name="model name")
         try:
             self._call("GET", "/registered-models/get", query={"name": name})
             return
-        except MlflowNotFoundError:
+        except (MlflowNotFoundError, MlflowPermissionDeniedError):
             pass
         try:
             self._call(
                 "POST", "/registered-models/create", body={"name": name, "tags": _tag_list(tags)}
             )
         except MlflowAlreadyExistsError:
-            return
+            self._call("GET", "/registered-models/get", query={"name": name})
 
     def create_model_version(
         self,

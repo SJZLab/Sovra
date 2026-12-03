@@ -3370,12 +3370,22 @@ FTF-04A02:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_04a02.py
 FTF-04A03:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: GitHub accessible-repository selector UI
-  evidence_hash: f8e744c840e6dd8f18d7800c84cf9363cf39d48c
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence f8e744c8): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load repositories disables the
+    focused button while the request runs, keyboard focus drops to the page body and stays there
+    afterwards, and a successful result is not announced to a screen reader (WCAG 2.4.3 and 4.1.3;
+    apps/web/components/target-application/github_accessible_repository_selector_ui.tsx).
+    docs/design/UX_STANDARD.md makes severity 3 blocking. The cause is shared with FTF-0501 and
+    FTF-0516; fix: the shared Button busy state, announcer and focus move built in FTF-0516-F2,
+    applied to this screen and pinned by the all-journey sweep in FTF-UX07. Nothing else on this
+    task was returned.
     kind=retained_feature; requirements=CAP-05; scenarios=Q03, Q04, Q05, Q06; deps=FTF-04A01,
     FTF-04A02 (both CERTIFIED, confirmed before relying on them). Frontend:
     `apps/web/components/target-application/github_accessible_repository_selector_ui.tsx` (the task
@@ -3463,17 +3473,27 @@ FTF-04A03:
     here rather than silently worked around; no tracker field was falsely elevated as a result
     (this entry's own `certification_state` stayed accurate at `PROVISIONAL` until this
     independent review, just now, made it true).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: GitHubAccessibleRepositorySelector
   proving_test: tests/tasks/test_ftf_04a03_connector.py, tests/tasks/test_ftf_04a03_routes.py,
     tests/integration/test_ftf_04a03_github_repository_listing.py, apps/web/tests/ftf_04a03.spec.ts
 FTF-04A04:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: GitHub branch/ref selector + immutable SHA resolver
-  evidence_hash: 89c0b0ad5aefedf3bfb16ed89bfb3392871af828
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 89c0b0ad): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load branches disables the
+    focused button while the request runs, keyboard focus drops to the page body and stays there
+    afterwards, and a successful result is not announced to a screen reader (WCAG 2.4.3 and 4.1.3;
+    apps/web/components/target-application/github_branch_ref_selector_immutable_sha_resolver.tsx).
+    docs/design/UX_STANDARD.md makes severity 3 blocking. The cause is shared with FTF-0501 and
+    FTF-0516; fix: the shared Button busy state, announcer and focus move built in FTF-0516-F2,
+    applied to this screen and pinned by the all-journey sweep in FTF-UX07. Nothing else on this
+    task was returned.
     kind=retained_feature; requirements=CAP-05; scenarios=Q03, Q04, Q05, Q06;
     deps=FTF-04A01, FTF-04A03 (both CERTIFIED, confirmed before relying on
     them). Path refined to
@@ -3582,7 +3602,7 @@ FTF-04A04:
     cross-org/revoked connection denied 404/409 before any persistence).
     No open review threads/comments on PR #353 (already merged). No
     blocking defect found.
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: GitHubBranchRefSelector
   proving_test: >-
     tests/tasks/test_ftf_04a04_connector.py,
@@ -5548,12 +5568,22 @@ FTF-04A17:
   proving_symbol: build_discovered_agent_candidate_router
   proving_test: tests/tasks/test_ftf_04a17.py
 FTF-04A18:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: "Candidate-selection UI \u2014 no auto-selection"
-  evidence_hash: 6d5ff9501da3d86d335e398c978dc91ae4ec7f0d
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 6d5ff950): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load (the candidate list)
+    disables the focused button while the request runs, keyboard focus drops to the page body and
+    stays there afterwards, and a successful result is not announced to a screen reader (WCAG 2.4.3
+    and 4.1.3; apps/web/components/target-application/candidate_selection_ui_no_auto_selection.tsx).
+    docs/design/UX_STANDARD.md makes severity 3 blocking. The cause is shared with FTF-0501 and
+    FTF-0516; fix: the shared Button busy state, announcer and focus move built in FTF-0516-F2,
+    applied to this screen and pinned by the all-journey sweep in FTF-UX07. Nothing else on this
+    task was returned.
     kind=retained_feature; requirements=CAP-05; scenarios=Q03, Q04, Q05, Q06; deps=FTF-04A01,
     FTF-04A12, FTF-04A13, FTF-04A14, FTF-04A15, FTF-04A16, FTF-04A17 (all CERTIFIED, confirmed
     directly in this file before relying on them).
@@ -5671,7 +5701,7 @@ FTF-04A18:
     errors on both load and select. proving_test now lists the integration and Vitest tests that
     catch the stale/audit/UI faults. See docs/certifications/submissions/ for the fault -> RED
     table. certification_state unchanged (PROVISIONAL; Law 2/4).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: build_discovered_agent_candidate_selection_router
   proving_test: tests/tasks/test_ftf_04a18.py, tests/integration/test_ftf_04a18_candidate_selection.py, apps/web/tests/ftf_04a18.spec.ts
 FTF-04A19:
@@ -5798,12 +5828,22 @@ FTF-04A20:
   proving_symbol: build_manifest_evidence_router
   proving_test: tests/tasks/test_ftf_04a20.py
 FTF-04A21:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Manifest review/edit UI with per-field evidence
-  evidence_hash: 8e02372950d2f6fbd5d99f6af0cb898fdc2b1d2a
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 8e023729): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load and Retry (the manifest)
+    disables the focused button while the request runs, keyboard focus drops to the page body and
+    stays there afterwards, and a successful result is not announced to a screen reader (WCAG 2.4.3
+    and 4.1.3; apps/web/components/target-
+    application/manifest_review_edit_ui_with_per_field_evidence.tsx). docs/design/UX_STANDARD.md
+    makes severity 3 blocking. The cause is shared with FTF-0501 and FTF-0516; fix: the shared
+    Button busy state, announcer and focus move built in FTF-0516-F2, applied to this screen and
+    pinned by the all-journey sweep in FTF-UX07. Nothing else on this task was returned.
     kind=retained_feature; requirements=CAP-05; scenarios=Q03, Q04, Q05, Q06; deps=FTF-04A01,
     FTF-04A18, FTF-04A19, FTF-04A20 (all CERTIFIED). Real component
     apps/web/components/target-application/manifest_review_edit_ui_with_per_field_evidence.tsx,
@@ -5827,7 +5867,7 @@ FTF-04A21:
     browser E2E -- Law 6 (reachability from /) is now proven by apps/web/tests/ftf_wire_pages.spec.ts (pages/manifest-review.tsx mounts it; proving_symbol ManifestReviewEditUI). The mutation
     gate only mutates Python files, so it has no target here; the fault -> RED table in the
     submission file is the substitute evidence. Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: ManifestReviewEditUI
   proving_test: apps/web/tests/ftf_04a21.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-04A22:
@@ -7351,9 +7391,25 @@ FTF-0501:
   certification_state: CERTIFIED
   criticality: MUST
   description: Direct object-storage upload
-  evidence_hash: 05545cfc57be03fab2dfc7ee1d48c96d96c30301
+  evidence_hash: e760a3f314f9d447ab6005871b267d4b1339351f
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence e760a3f3 = merge of PR #1263, slice
+    FTF-0501-F3): the web certifier re-ran its reproduction on the real build at that commit, by
+    keyboard, in English and Arabic: focus never lands on the page body in 34 flows, progress is
+    announced at most five times per upload and completion once, every final state offers a way
+    on, and no severity 3 or 4 finding remains on the upload screen (8 of 11 own faults RED, the
+    other three advisory). Open at severity 2, recorded as follow-up FTF-0501-F4: a permission
+    refusal at start is worded as retryable; the next-step sentence of an unknown rejection has
+    no pin. History:
+    DECERTIFIED 2026-12-02 (Law 2 and Law 15; earlier evidence 05545cfc): the task's acceptance
+    includes the resumable upload screen. Slice FTF-0501-F1 (PR #1252, merge 7144052e) changed that
+    screen, and its review on the real build returned it with a severity 3 finding that predates
+    the slice: after Start, Resume, Finalize, Retry, Back, Check status and choosing the resume
+    file, keyboard focus drops to the page body, and upload progress, "All parts uploaded" and
+    "Finalizing" are not announced to a screen reader (WCAG 2.4.3 and 4.1.3). docs/design/
+    UX_STANDARD.md makes severity 3 blocking. Fix in slice FTF-0501-F3 (live regions, focus moved
+    to each new step, real-build pins). The API clauses below are unchanged and their proofs pass.
     kind=retained_feature; requirements=AF-02, AF-15; scenarios=Q08, Q09, Q31; deps=FTF-0500,
     FTF-0500D, FTF-0501-P1, FTF-0501-P2 (certified). Built on those slices: SigV4 query
     presigning (the AWS published vector, 5-minute ceiling), the part plan, UploadStorageSettings
@@ -8752,9 +8808,26 @@ FTF-0516:
   certification_state: CERTIFIED
   criticality: MUST
   description: Dataset issue resolution UI
-  evidence_hash: 90698aa6371626f6d2f8f156624798c9673ef044
+  evidence_hash: b46e6b3f5c256e7857d72e1a9e559cbbc20af52c
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence b46e6b3f = merge of PR #1268, slice
+    FTF-0516-F2): the web certifier re-ran its reproduction on the real build at that commit, by
+    keyboard, in English and Arabic, with a delayed success, a sub-second success and a refusal
+    for each action: focus stays on the busy button and then moves to the new content, a
+    successful load is announced with its result at any speed, refusals focus the alert, and no
+    severity 3 or 4 finding remains on the issues screen (13 of 13 own faults RED on the shared
+    Button busy state, announcer and focus helper). Open at severity 2, follow-up in FTF-UX07:
+    a permission refusal reads as an unrecognised answer with no next step. History:
+    DECERTIFIED 2026-12-03 (Law 2 and Law 15; earlier evidence 90698aa6): slice FTF-0516-F1
+    (PR #1254, merge daf40cbb) changed this screen, and its review on the real build returned it
+    with a severity 3 finding that predates the slice: Load quality report, Load more and Record
+    decision disable the focused button during the request, so keyboard focus drops to the page
+    body and stays there, and the loaded report, the loading state and appended issues are not
+    announced to a screen reader (WCAG 2.4.3 and 4.1.3). docs/design/UX_STANDARD.md makes
+    severity 3 blocking. Fix in slice FTF-0516-F2 (a busy state on the shared Button that keeps
+    focus, a shared announcer, focus moved to new content, real-build pins). The sideways scroll
+    at 320 px recorded on 2026-12-02 is closed by FTF-0516-F1.
     kind=retained_feature; requirements=AF-15; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515.
     PROVISIONAL / L1-PROVEN, not certified (Law 4). UI scope:
     apps/web/components/dataset-factory/dataset_issue_resolution_ui.tsx consumes only the frozen
@@ -8927,25 +9000,28 @@ FTF-0519:
     tests/integration/test_ftf_0519_p1_split_manifests.py,
     tests/integration/test_ftf_0519_routes_postgres.py
 FTF-0520:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset report and integrated Argilla review/export UI
-  evidence_hash: ''
+  evidence_hash: 3ccd556bb67e9432b5508767f019d29a97a7056b
   implementation_state: IMPLEMENTED
   notes: >-
     kind=retained_feature; requirements=AF-30; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515,
     FTF-0519, FTF-R006. Five slices: P1 dataset report (DatasetReport, PR #1218, merge bab7e471),
     P2a the caller's own role read route (PR #1221, merge ce241a18), P2 review queue (DatasetReview,
     PR #1224, merge 83d30c97), P3 export of approved records (ExportSection, PR #1227, merge
-    e8e20353), P4 the certifier's findings (PR #1234, merge da9ac8cc). NOT COUNTED YET. An
-    independent L2 whole-task review at main da9ac8cc returned CERTIFY, and the same certifier
-    corrected it an hour later while reviewing FTF-H029-P0: the live application never loads
-    apps/web/styles/tokens.css (there is no pages/_app.tsx), so the contrast, dark-mode, focus-ring
-    and target-size evidence was measured only in the test harness, and on the live path the
-    screens are unstyled (severity 3: a destructive confirm looks like its Cancel). Under Law 8 and
-    the UI standard that blocks certification. The task is counted when slice FTF-H029-P0-F1 has
-    put the stylesheet on the live path and the certifier has repeated the visual checks on the
-    real build. Everything else in the verdict stands: every packet clause mapped to a proof
+    e8e20353), P4 the certifier's findings (PR #1234, merge da9ac8cc). CERTIFIED 2026-12-02 as a
+    whole task by an independent L2 review. History of the verdict: CERTIFY at main da9ac8cc;
+    withdrawn the same evening by the same certifier, who found that the live application loaded
+    no stylesheet (no pages/_app.tsx), so the visual evidence had been measured in the test
+    harness only; after slice FTF-H029-P0-F1 (PR #1243, merge 3ccd556b) put the design tokens on
+    the live path, the certifier repeated the visual checks on the real build (`next build` and
+    `next start`, real Chromium, English and Arabic, light and dark): 0 accessibility violations,
+    text contrast at least 5.33, a 2 px focus ring at 6.7 or better, no overflow from 320 to 1280
+    px and at 200 % zoom, and the destructive Sync confirm visibly distinct from Keep and from the
+    primary action, with focus opening on Keep. In-app links now keep the language (N1 closed).
+    Open, severity 2, recorded as FTF-0520-F3: layout shift while the report and review sections
+    load (0.32 to 0.52 and 0.07 to 0.34). The rest of the verdict: every packet clause mapped to a proof
     and the live journey from "/" (report: real counts, hashes, lineage, quality findings, purpose
     grants and split statistics; review, provenance and export through the FTF-R006 routes on a
     real Argilla server; no hardcoded ready, count or leakage badge, a capped scan reads Partial;
@@ -8957,11 +9033,11 @@ FTF-0520:
     a held-out purpose is never offered (Law 12). Heuristic evaluation with no severity 3 or 4
     finding; 168 accessibility runs with 0 violations; English and Arabic from the front door
     (through FTF-H029-P0). FTF-0103, FTF-0103A, FTF-1504, FTF-R006, FTF-1803 and FTF-1804
-    requalified. Open and not blocking: in-app links drop the language parameter (N1, to
-    FTF-H029); focus after Discard by Enter can land on the empty outcome region (severity 1); the
+    requalified. Open and not blocking: focus after Discard by Enter can land on the empty outcome
+    region (severity 1); three block links on the report are 17 px tall (severity 1); the
     real screen-reader run belongs to FTF-H029; scenarios Q08, Q09 and Q31 belong to the release
     gate. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: DatasetReview
   proving_test: apps/web/tests/ftf_0520.spec.ts, apps/web/tests/ftf_0520_p2.spec.ts, apps/web/tests/ftf_0520_p3.spec.ts,
     apps/web/tests/ftf_wire_pages.spec.ts, tests/tasks/test_ftf_0520_p1.py, tests/tasks/test_ftf_0520_p2.py,
@@ -9088,12 +9164,22 @@ FTF-0601:
   proving_symbol: build_evaluation_suite_router
   proving_test: tests/tasks/test_ftf_0601.py
 FTF-0602:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Evaluation case editor/import
-  evidence_hash: 5cd3c5c1131bcdec92a5c70a38e010318d0ab708
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 5cd3c5c1): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load cases disables the focused
+    button while the request runs, keyboard focus drops to the page body and stays there afterwards,
+    and a successful result is not announced to a screen reader (WCAG 2.4.3 and 4.1.3;
+    apps/web/components/evaluation-factory/evaluation_case_editor_import.tsx).
+    docs/design/UX_STANDARD.md makes severity 3 blocking. The cause is shared with FTF-0501 and
+    FTF-0516; fix: the shared Button busy state, announcer and focus move built in FTF-0516-F2,
+    applied to this screen and pinned by the all-journey sweep in FTF-UX07. Nothing else on this
+    task was returned.
     kind=retained_feature; requirements=CAP-11; scenarios=Q16, Q17, Q18; deps=FTF-0601 (CERTIFIED)
     and FTF-0602-P1 (CERTIFIED). apps/web/components/evaluation-factory/evaluation_case_editor_import.tsx
     consumes only the frozen FTF-0602-P1 routes in 06-interface.yaml (GET/POST cases, PATCH case).
@@ -9103,16 +9189,25 @@ FTF-0602:
     critical_oracle_not_independent 400 is shown (row, field, code, never the value); a 403
     final_suite_content_restricted clears all case content from the screen. Wired (Law 6/7): pages/evaluation-cases.tsx mounts it from the "/" front door; proving_symbol is EvaluationCaseEditorImport, and the page mount and exact requests are proven by apps/web/tests/ftf_wire_pages.spec.ts. The component spec is a DOM-level Vitest spec with mocked fetch (30 tests). Fault -> RED table:
     docs/certifications/submissions/2026-10-08T0030Z-FTF-0602.md. Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: EvaluationCaseEditorImport
   proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: 8d1555229719969d3240fd25af421302c0d6a9ea
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 8d155522): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Load suite disables the focused
+    button while the request runs, keyboard focus drops to the page body and stays there afterwards,
+    and a successful result is not announced to a screen reader (WCAG 2.4.3 and 4.1.3;
+    apps/web/components/evaluation-factory/suite_validation_locking.tsx). docs/design/UX_STANDARD.md
+    makes severity 3 blocking. The cause is shared with FTF-0501 and FTF-0516; fix: the shared
+    Button busy state, announcer and focus move built in FTF-0516-F2, applied to this screen and
+    pinned by the all-journey sweep in FTF-UX07. Nothing else on this task was returned.
     kind=retained_feature; requirements=AF-23; scenarios=Q16, Q17, Q18; deps=FTF-0519, FTF-0601,
     FTF-0602 (all CERTIFIED), FTF-0603-F1 (server enforcement, merged).
     apps/web/components/evaluation-factory/suite_validation_locking.tsx consumes the frozen routes
@@ -9130,7 +9225,7 @@ FTF-0603:
     (journey suite-validation) mounts it. Real-Chromium UX evidence:
     apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
     docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: SuiteValidationLocking
   proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
@@ -10128,6 +10223,16 @@ FTF-0808:
     Fix in slice FTF-0802-F1 (kill and verify the holder's process group, check the device for
     compute processes before release, unverifiable -> RECONCILIATION_REQUIRED, on terminate, reap
     and reconcile); requalification by the same certifier after it merges.
+    FTF-0808-F2 (PROVISIONAL, FTF-0808-F1 certification ruling (b)): a BYOC provision whose own
+    cleanup of the Job it created cannot be verified (read-back unreadable, template drift, lease
+    released during the create) leaves the lease's record (org/<lease>/<lease>, the lease's scope)
+    RECONCILIATION_REQUIRED with the charge open and one reconciliation_alert, or says
+    record_unwritten with an alert (no store, a store fault, a running event loop); a CLEARED record
+    is never rewritten, so the charge goes under one distinct key org/<Job name>/<lease>, reused
+    while open, never a third key; the sweeper clears it under its authority guard. Proven in
+    tests/tasks/test_ftf_0808_f2.py (each pin RED on its mutant), on Postgres as sovra_app
+    (tests/integration/test_ftf_0808_f2_records.py: the trigger, the CHECK, row-level security) and
+    on kind (a finalizer-held Job). Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
@@ -10175,7 +10280,22 @@ FTF-0809:
     the host that sweeps an organization claims its never-beaten leases on any host). Proven by the task proof and on
     Postgres (test_ftf_0809_p2_unbeaten.py, worker-heartbeat-integration) with both race
     interleavings forced; simulated GPU inventory (owner rule 2026-12-02). Not self-certified
-    (Law 4).
+    (Law 4). FTF-0808-F2 (P2a certification advisories): the lease_scope_unknown scan runs for every
+    organization whose bound contexts were all read, even when another context is blocked or
+    unbound (the pass stays BLOCKED, exit 3); a context bound to several organizations trusts that
+    cluster's labels and UID among them, recorded as a deployment decision in C-GPU-04; a listed
+    orphan whose record replays CLEARED is cleared under provision's open distinct-key record
+    (tests/tasks/test_ftf_0808_f2.py).
+    FTF-0809-P3 (PROVISIONAL, Control-plane rulings 2026-12-02): the local sweep is deployed as the
+    `orphan-sweeper` service of the internal compact placement (role `sweeper`, every
+    SOVRA_SWEEP_EVERY_SECONDS, default 60, for SOVRA_SWEEP_ORGANIZATIONS, as sovra_app only); a
+    tmpfs liveness file (time and status) feeds its healthcheck; a pass that overruns five intervals
+    exits for the restart policy; each pass alerts `unattributed_gpu_process` for a device with a
+    GPU compute process and no lease in the swept organizations (alert only). Proven in
+    tests/tasks/test_ftf_0809_p3.py (18 mutants RED) and live with compose
+    (tests/integration/test_ftf_0809_p3_sweeper_service.py: a never-beaten lease released with
+    nobody invoking a CLI; unconfigured = unhealthy, lease untouched; frozen = unhealthy). Limits:
+    the BYOC sweep and GPU-host co-location are FTF-R008-P2. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py
@@ -11287,15 +11407,27 @@ FTF-1004A:
   proving_symbol: ''
   proving_test: ''
 FTF-1005:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Serving health checks
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003.
+    workers/deploy/adapters/vllm_adapter/serving_health_checks.py: ServingHealthChecks, the default
+    probe of ServingController (live caller). Liveness (the pinned release's own native /health,
+    taken from NATIVE_HEALTH_PATHS keyed by the exact pinned version; an unrecorded version is
+    refused at construction; a front that answers 200 for an absent route is not live) is separate
+    from readiness (unauthenticated /v1/models refused, exactly the served model listed, one bounded
+    uncached chat completion whose answer names the served model with an assistant choice, a finish
+    reason and non-zero prompt and completion token usage, no cached prompt tokens). Reports are
+    content-free with per-step timings. The real pinned engine's /health and inference answers on a
+    GPU are proven against a simulated engine and owed on real hardware (the Control plane records
+    the gpu-owed row at certification). LoraEngineProbe (FTF-1004) keeps its own /health literal;
+    it is not routed through NATIVE_HEALTH_PATHS in this slice.
+  proof_state: L1-PROVEN
+  proving_symbol: ServingHealthChecks
+  proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
   certification_state: NONE
   criticality: MUST
@@ -14339,12 +14471,21 @@ FTF-H010:
   proving_symbol: ModelVersionPanel
   proving_test: tests/tasks/test_ftf_h010_p1.py, tests/tasks/test_ftf_h010_p2.py, tests/tasks/test_ftf_h010_p3a.py, tests/tasks/test_ftf_h010_p3.py, tests/tasks/test_ftf_h010_p4.py, tests/tasks/test_ftf_h010_p5.py, tests/tasks/test_ftf_h010_p6.py, tests/integration/test_ftf_h010_p1_model_import.py, tests/integration/test_ftf_h010_p2_import_validation.py, tests/integration/test_ftf_h010_p3_weights_import.py, tests/integration/test_ftf_h010_p4_model_roles.py, tests/integration/test_ftf_h010_p5_ui_real_api.py, tests/integration/test_ftf_h010_p6_ui_real_api.py, apps/web/tests/ftf_h010_p5.spec.ts, apps/web/tests/ftf_h010_p5_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p5_ui_real_api.realapi.ts, apps/web/tests/ftf_h010_p6.spec.ts, apps/web/tests/ftf_h010_p6_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p6_ui_real_api.realapi.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-H011:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Dataset preview, field mapping and purpose approval UI
-  evidence_hash: 60a8bf2ae7940f3ee83f8ce1baf83b62dd69a875
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2; earlier evidence 60a8bf2a): the focus and announcement pass on
+    the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
+    sub-second success) found a severity 3 finding on this screen: Read file and Preview disables
+    the focused button while the request runs, keyboard focus drops to the page body and stays there
+    afterwards, and a successful result is not announced to a screen reader (WCAG 2.4.3 and 4.1.3;
+    apps/web/components/dataset-factory/dataset_mapping_wizard_ui.tsx). docs/design/UX_STANDARD.md
+    makes severity 3 blocking. The cause is shared with FTF-0501 and FTF-0516; fix: the shared
+    Button busy state, announcer and focus move built in FTF-0516-F2, applied to this screen and
+    pinned by the all-journey sweep in FTF-UX07. Nothing else on this task was returned.
     kind=audit_hardening; requirements=AF-15; scenarios=Q08; deps=FTF-0500, FTF-0500A, FTF-0506,
     FTF-0507, FTF-0516, FTF-H003. Built in slices P1 to P7 (each certified; P7a PR #1124, P7b PR
     #1132). CERTIFIED 2026-12-01 by an independent L2 reviewer: every acceptance and negative
@@ -14353,20 +14494,33 @@ FTF-H011:
     the real API in tests/integration/test_ftf_h011_ui_real_api.py and in
     apps/web/tests/ftf_wire_pages.spec.ts. Scenario Q08 and the exact-revision release evidence
     belong to the release gate, as for FTF-0603. Not self-certified (Law 4).
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: DatasetMappingWizard
   proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Concrete S3, PostgreSQL and REST/trace source ingestion
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C, FTF-0501,
-    FTF-H006, FTF-H011
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C,
+    FTF-0501, FTF-H006, FTF-H011. Built in three slices on one shared contract
+    (apps/api/app/datasets/source_ingestion.py: resumable watermark of position plus byte skip,
+    fixed multipart parts, a commit after every part): P1 S3-compatible (PR #1165, merged; pinned
+    versionId/ETag manifest, range reads pinned by versionId with Content-Range and
+    ETag/version checks; no If-Match since P1-F1), P2 PostgreSQL (PR #1194; read-only, generated
+    parameterized keyset SELECT, a source-computed fingerprint checked against the stored extract),
+    P3 REST JSON and agent traces (bounded cursor pages, 429 backoff, the source's declared
+    snapshot id pinned on every page, approved fields only for traces). Each ingestion becomes a
+    Dataset version through the FTF-0501 path; the routes are build_dataset_source_ingestion_router
+    in apps/api/app/main.py. Interrupt/resume without omission or duplication and drift refusal are
+    proven per connector on real services (SeaweedFS, PostgreSQL 16, a real HTTP API). Scenario Q09
+    and the exact-revision release evidence belong to the release gate. Not self-certified (Law 4):
+    PROVISIONAL / L1-PROVEN until the Control plane's L2 certification.
+  proof_state: L1-PROVEN
+  proving_symbol: build_dataset_source_ingestion_router
+  proving_test: tests/tasks/test_ftf_h012_p1.py, tests/tasks/test_ftf_h012_p2.py, tests/tasks/test_ftf_h012_p3.py, tests/integration/test_ftf_h012_p1_s3_ingestion.py, tests/integration/test_ftf_h012_p2_postgres_ingestion.py, tests/integration/test_ftf_h012_p3_rest_ingestion.py
 FTF-H013:
   certification_state: NONE
   criticality: MUST

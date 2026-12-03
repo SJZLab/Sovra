@@ -42,7 +42,7 @@ still be in use.
 The controller's own `/health/live` and `/health/ready` (Section 36) are served on the declared
 bind address and health port while it supervises: live = the engine process is running, ready = the
 latest full probe succeeded and no more than one full probe round has passed since
-(`readiness_window_s`: the probe interval plus the probe's own bound, 4 x 10 s): a slow but healthy
+(`readiness_window_s`: the probe interval plus the probe's own bound, 5 x 10 s): a slow but healthy
 probe never lapses readiness, a failing probe ends it at once, a hung one within that bound.
 Content-free JSON bodies.
 
@@ -89,7 +89,13 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     compile_serving_inputs,
     validate_with_pinned_vllm,
 )
-from workers.deploy.adapters.vllm_adapter.serving_front import FrontLimits, ServingFront
+
+# ENGINE_HOST: the one loopback literal the engine is launched on and the front connects to
+from workers.deploy.adapters.vllm_adapter.serving_front import (
+    ENGINE_HOST,
+    FrontLimits,
+    ServingFront,
+)
 from workers.training.local_nvidia_provider import (
     ComputeLease,
     ComputeRequest,
@@ -122,23 +128,23 @@ LAUNCH_VARIABLES: Final = frozenset(
 )
 FIXED_PATH: Final = "/usr/bin:/bin"
 _KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-ENGINE_HOST: Final = "127.0.0.1"
 _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
 _PROBE_TIMEOUT_S: Final = 10.0
-# one probe round makes this many requests (engine /health, /v1/models without and with the key,
-# one bounded completion), each bounded by _PROBE_TIMEOUT_S
-_PROBE_CALLS: Final = 4
 
 
 def readiness_window_s(probe_interval_s: float) -> float:
     """How long one successful probe keeps the controller ready: a full probe round -- the wait
-    between probes plus the probe's own bound (`_PROBE_CALLS` requests of at most
-    `_PROBE_TIMEOUT_S` each). A healthy engine whose probe is slower than the interval therefore
-    stays ready; a probe that fails ends readiness at once, and one that hangs ends it within this
-    bound (interval + 40 s; 45 s at the default 5 s interval)."""
-    return probe_interval_s + _PROBE_CALLS * _PROBE_TIMEOUT_S
+    between probes plus the probe's own bound: every request of the default probe (FTF-1005's
+    `serving_health_checks.PROBE_STEPS`, counted from there, never restated here), each at most
+    `_PROBE_TIMEOUT_S`. A healthy engine whose probe is slower than the interval therefore stays
+    ready; a probe that fails ends readiness at once, and one that hangs ends it within this bound
+    (interval + 5 x 10 s; 55 s at the default 5 s interval)."""
+    # imported here: serving_health_checks imports this module
+    from workers.deploy.adapters.vllm_adapter.serving_health_checks import PROBE_STEPS
+
+    return probe_interval_s + len(PROBE_STEPS) * _PROBE_TIMEOUT_S
 
 
 _MAX_PROBE_BODY: Final = 1 << 20
@@ -697,7 +703,14 @@ class ServingController:
         self._store = store
         self._secrets = secrets_source
         self._provider = provider
-        self._probe = probe or HttpEngineProbe()
+        if probe is None:
+            # FTF-1005's liveness/readiness adapter (imported here: it imports this module)
+            from workers.deploy.adapters.vllm_adapter.serving_health_checks import (
+                ServingHealthChecks,
+            )
+
+            probe = ServingHealthChecks()
+        self._probe = probe
         self._engine_command = tuple(engine_command or (str(ENGINE_PYTHON), *ENGINE_MODULE))
         self._validate = validate
         self._clock = clock

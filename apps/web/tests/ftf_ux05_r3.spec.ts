@@ -1030,10 +1030,10 @@ describe("named faults now pinned", () => {
   test("R3-N14 0308: the alertdialog's accessible name comes from aria-labelledby and is the visible confirm text", async () => {
     await loadMappingAndArtifacts();
     const dialog = screen.getByTestId("confirm-change");
+    // FTF-0308-F1: the shared Dialog labels itself by its visible title (a generated id).
     const labelledBy = dialog.getAttribute("aria-labelledby");
-    expect(labelledBy).toBe("confirm-change-text");
     const target = document.getElementById(labelledBy as string);
-    expect(target?.textContent).toContain("Changing this mapping");
+    expect(target?.textContent).toBe("Changing this mapping");
     expect(screen.getByRole("alertdialog", { name: /Changing this mapping/ })).toBeTruthy();
   });
 
@@ -1051,7 +1051,10 @@ describe("named faults now pinned", () => {
     const dialog = screen.getByTestId(`confirm-probe-${MODEL_A}`);
     expect(dialog.getAttribute("lang")).toBe("ar");
     expect(dialog.getAttribute("dir")).toBe("rtl");
-    expect(dialog.getAttribute("aria-labelledby")).toBe(`confirm-probe-title-${MODEL_A}`);
+    // FTF-0214-F1: labelled by the shared Dialog's visible title (a generated id).
+    expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toBe(
+      "تشغيل فحص حقيقي؟",
+    );
   });
 
   test("R3-F31 phrase(): a variable only inherited through the prototype is NOT substituted", () => {
@@ -1362,9 +1365,15 @@ describe("faults the independent reviewer found GREEN", () => {
     fireEvent.click(screen.getByTestId(`probe-button-${MODEL_A}`));
     await waitFor(() => expect(screen.getByTestId(`confirm-probe-${MODEL_A}`)).toBeTruthy());
     const dialog = screen.getByTestId(`confirm-probe-${MODEL_A}`);
-    const describedBy = dialog.getAttribute("aria-describedby");
-    expect(describedBy).toBe(`confirm-probe-text-${MODEL_A}`);
-    expect(document.getElementById(describedBy as string)?.textContent).toMatch(/real request/i);
+    // FTF-0214-F1: described by the shared Dialog's description, which holds this text.
+    const described = (dialog.getAttribute("aria-describedby") ?? "")
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+    expect(described).toMatch(/real request/i);
+    expect(described).toContain(
+      screen.getByTestId(`confirm-probe-text-${MODEL_A}`).textContent as string,
+    );
   });
 
   test("R3-F62 a rejected paid probe is announced, never an unhandled rejection", async () => {

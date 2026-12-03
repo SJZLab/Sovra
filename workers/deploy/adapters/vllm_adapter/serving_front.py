@@ -34,6 +34,7 @@ closes the port and the serving address refuses connections.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import select
@@ -49,6 +50,20 @@ from typing import Any, Final
 # A plain literal: the FTF-1804 data-flow map proves the front's loopback destination from it.
 ENGINE_HOST = "127.0.0.1"
 HEALTH_SLOTS: Final = 4
+
+
+def loopback_target(host: str, port: object) -> bool:
+    """The relay's only destination: a literal loopback address (127.0.0.0/8, or exactly ::1 -- not
+    an IPv4-mapped form) and a plain port number. Nothing is resolved: a hostname (even
+    "localhost") or any other address is refused before a socket exists."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    exact = (address.version == 4 and address.is_loopback) or address == ipaddress.ip_address("::1")
+    return exact and type(port) is int and 0 < port < 65536
+
+
 HEADER_TIMEOUT_S: Final = 10.0
 _POLL_S: Final = 0.05
 _CHUNK: Final = 65536
@@ -146,6 +161,8 @@ class ServingFront:
         event: Callable[[str, str], None],
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not loopback_target(ENGINE_HOST, engine_port):
+            raise ValueError("engine_target_not_loopback")
         self._engine_port = engine_port
         self._limits = limits
         self._health = health
@@ -246,6 +263,10 @@ class ServingFront:
             head += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
         head += ["Connection: close", "", ""]
         request = "\r\n".join(head).encode("latin-1") + body
+        # the destination is the controller's own engine and nothing a request, a header, an
+        # answer or tenant configuration can set; checked again here, before any socket
+        if not loopback_target(ENGINE_HOST, self._engine_port):
+            return self.refuse(connection, 500, "engine_target_not_loopback")
         try:
             upstream = socket.create_connection(
                 (ENGINE_HOST, self._engine_port), timeout=self._remaining(deadline)

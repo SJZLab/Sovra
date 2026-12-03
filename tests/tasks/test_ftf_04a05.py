@@ -359,6 +359,7 @@ def test_capture_returns_real_commit_tree_and_file_hashes() -> None:
         ref="main",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A05",
@@ -412,6 +413,7 @@ def test_capture_resolving_a_sha_directly_has_no_branch() -> None:
         ref=_MAIN_COMMIT_SHA,
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A05",
@@ -430,6 +432,7 @@ def test_truncated_tree_listing_is_blocked() -> None:
             ref="truncated-ref",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except capture_module.IncompleteSourceTreeError:
@@ -452,6 +455,7 @@ def test_unsafe_tree_entry_path_is_blocked() -> None:
             ref="unsafe-ref",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except capture_module.UnsafeSourceTreeEntryError:
@@ -474,6 +478,7 @@ def test_missing_commit_tree_is_blocked() -> None:
             ref="no-tree-ref",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except capture_module.MissingCommitTreeError:
@@ -496,6 +501,7 @@ def test_revoked_token_is_denied() -> None:
             ref="main",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
         raised = False
     except capture_module.GitHubCredentialRevokedError:
@@ -531,6 +537,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             still_succeeds = True
         except capture_module.GitHubConnectionError:
@@ -558,6 +565,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 ref="main",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             restored_succeeds = True
         except capture_module.GitHubConnectionError:

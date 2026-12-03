@@ -73,6 +73,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from packages.security.acquisition_egress import (
+    ACQUISITION_REFUSAL_MESSAGE,
+    AcquisitionDestinationRefusedError,
+    acquisition_fetch,
+)
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
 from packages.security.url_policy import ConnectionPolicy
 
@@ -88,6 +93,7 @@ __all__ = [
     "DEFAULT_HUGGINGFACE_HOST",
     "AcquisitionBudgetExceededError",
     "FloatingRevisionError",
+    "HuggingFaceDestinationRefusedError",
     "GatedRepositoryUnavailableError",
     "HuggingFaceResolutionError",
     "HuggingFaceResolutionResult",
@@ -135,6 +141,17 @@ class HuggingFaceResolutionError(ValueError):
     """Base class for every real defect this module raises resolving or
     acquiring a `huggingface` artifact -- never caught and silently
     converted to a fabricated success anywhere in this module."""
+
+
+class HuggingFaceDestinationRefusedError(
+    HuggingFaceResolutionError, AcquisitionDestinationRefusedError
+):
+    """FTF-H027-P4c-C: the project's security profile (or, under `zero_egress`, the private
+    boundary) does not permit this Hugging Face destination. Refused before any DNS lookup or
+    socket; a refusal, never an outage. Content-free: names no host, URL or repository."""
+
+    def __init__(self) -> None:
+        super().__init__(ACQUISITION_REFUSAL_MESSAGE)
 
 
 class FloatingRevisionError(HuggingFaceResolutionError):
@@ -243,6 +260,7 @@ def resolve_huggingface_snapshot(
     base_url: str = _DEFAULT_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: FetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> HuggingFaceResolutionResult:
     """Resolves `repo_id`@`revision` against a real Hugging Face Hub-shaped
@@ -252,6 +270,7 @@ def resolve_huggingface_snapshot(
     file. Raises one of this module's own error classes for every
     negative_acceptance case; never returns a partial or fabricated
     result."""
+    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError, policy)
     try:
         validate_source_uri("huggingface", repo_id)
     except TrainableArtifactValidationError as exc:
@@ -391,6 +410,7 @@ def resolve_and_verify_huggingface_artifact(
     base_url: str = _DEFAULT_BASE_URL,
     policy: ConnectionPolicy | None = None,
     fetch: FetchFn = guarded_fetch,
+    security_profile: str | None = None,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> HuggingFaceResolutionResult:
     """The approved-artifact entry point: refuses (via `FTF-0305`'s own
@@ -401,6 +421,7 @@ def resolve_and_verify_huggingface_artifact(
     `trust_remote_code_allowed`. Never writes `weights_digest` or any
     other field back to `artifact` or the database -- see this module's
     own docstring for why that composition belongs to `FTF-0306`."""
+    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError, policy)
     if artifact.source_type != "huggingface":
         raise HuggingFaceResolutionError(
             f"artifact {artifact.id} has source_type {artifact.source_type!r}, not 'huggingface'"
@@ -413,5 +434,6 @@ def resolve_and_verify_huggingface_artifact(
         base_url=base_url,
         policy=policy,
         fetch=fetch,
+        security_profile=security_profile,
         timeout=timeout,
     )
