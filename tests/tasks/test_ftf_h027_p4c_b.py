@@ -1553,7 +1553,9 @@ def _front_relay_problems(source: str) -> list[str]:
     if len(port_stores) != 1 or len(in_init) != 1:
         problems.append(f"_engine_port is stored {len(port_stores)} times, not once from __init__")
     if any(
-        isinstance(node, ast.Constant) and node.value == "_engine_port" for node in ast.walk(tree)
+        (isinstance(node, ast.Constant) and node.value == "_engine_port")
+        or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
+        for node in ast.walk(tree)
     ) or any(
         isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "_engine_port"
         for node in ast.walk(tree)
@@ -1562,8 +1564,37 @@ def _front_relay_problems(source: str) -> list[str]:
     return problems
 
 
+FRONT_CONSTRUCTOR = "workers/deploy/adapters/vllm_adapter/vllm_serving_controller.py"
+
+
+def _outside_port_writes(source: str) -> list[str]:
+    """The module that builds the front never writes its engine port afterwards (by attribute,
+    by name or by keyword): the port reaches the front only as its constructor argument."""
+    tree = ast.parse(source)
+    return [
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "_engine_port"
+            and isinstance(node.ctx, ast.Store | ast.Del)
+        )
+        or (isinstance(node, ast.Constant) and node.value == "_engine_port")
+        or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
+    ]
+
+
 def test_front_relay_pinned() -> None:
     cid = "FTF-H027-P4C-B-FRONT-RELAY"
+    constructor = (ROOT / FRONT_CONSTRUCTOR).read_text(encoding="utf-8")
+    writes = _outside_port_writes(constructor)
+    check(
+        cid,
+        f"the controller never writes the front's engine port ({writes})",
+        writes == []
+        and _outside_port_writes(constructor + "\nfront._engine_port = 8001\n") != []
+        and _outside_port_writes(constructor + "\nsetattr(front, '_engine_port', 1)\n") != [],
+    )
     source = (ROOT / FRONT_RELAY).read_text(encoding="utf-8")
     problems = _front_relay_problems(source)
     check(
@@ -1601,6 +1632,11 @@ def test_front_relay_pinned() -> None:
         "port through __dict__": (
             "        if not loopback_target(ENGINE_HOST, self._engine_port):",
             "        self.__dict__['_engine_port'] = 1\n"
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+        ),
+        "port through __dict__.update": (
+            "        if not loopback_target(ENGINE_HOST, self._engine_port):",
+            "        self.__dict__.update(_engine_port=1)\n"
             "        if not loopback_target(ENGINE_HOST, self._engine_port):",
         ),
         "port as a property": (
