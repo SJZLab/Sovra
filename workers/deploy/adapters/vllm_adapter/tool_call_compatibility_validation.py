@@ -274,8 +274,8 @@ class ToolCallCompatibility:
             or parts.fragment
         ):
             raise _Refused("target_url_invalid")
-        base = base.rstrip("/")
-        nonce = secrets.token_hex(8)
+        base = base.removesuffix("/")
+        nonce = secrets.token_urlsafe(12)
         question = {
             "role": "user",
             "content": f"What is the status of order {nonce}? Include its history.",

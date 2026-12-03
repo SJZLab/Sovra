@@ -122,14 +122,15 @@ def run(
     serving: Callable[[dict[str, Any]], Answer] = GOOD,
     litellm: Callable[[dict[str, Any]], Answer] = GOOD,
     slash: str = "",
+    served: str = SERVED,
     **overrides: Any,
 ) -> tuple[tcv.ToolCallReport, list[Any], list[Any]]:
-    s_server, s_endpoint, s_seen = serve(SERVED, KEY, serving)
+    s_server, s_endpoint, s_seen = serve(served, KEY, serving)
     l_server, l_endpoint, l_seen = serve(ALIAS, LKEY, litellm)
     try:
         arguments: dict[str, Any] = {
             "serving_endpoint": s_endpoint,
-            "served_model_name": SERVED,
+            "served_model_name": served,
             "serving_api_key": KEY,
             "litellm_base_url": f"http://{l_endpoint}{slash}",
             "litellm_alias": ALIAS,
@@ -600,6 +601,17 @@ def main() -> int:
         },
     )
 
+    for spelled in ("STOP", " stop", "Stop"):
+        verdict(
+            f"second-turn finish {spelled!r} is not stop",
+            "serving:tool_result_not_consumed",
+            serving=chat(
+                good_first,
+                lambda b, f=spelled: answer(b, {"role": "assistant", "content": "ok"}, f),
+            ),
+        )
+    capitals, _, _ = run(served="Support-Agent-V7")
+    check("a served name with capitals is matched as spelled", capitals.capable)
     # --- the schema the check enforces is the one it advertises ---------------------------------
     schema: Any = tcv.TOOL_ARGUMENTS_SCHEMA
     check(
