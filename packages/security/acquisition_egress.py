@@ -28,7 +28,11 @@ from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
 from packages.security import privacy_boundary as pb
-from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+from packages.security.url_policy import (
+    ConnectionPolicy,
+    OutboundPolicyError,
+    validate_url_shape,
+)
 
 __all__ = [
     "ACQUISITION_SURFACE",
@@ -97,7 +101,10 @@ def require_acquisition_destination(
 
 
 def acquisition_fetch(
-    fetch: Callable[..., R], security_profile: object, refused: Callable[[], Exception]
+    fetch: Callable[..., R],
+    security_profile: object,
+    refused: Callable[[], Exception],
+    explicit_policy: ConnectionPolicy | None,
 ) -> Callable[..., R]:
     """`fetch` with the profile check in front of every request it makes.
 
@@ -105,19 +112,36 @@ def acquisition_fetch(
     boundary on `source` (`guarded_fetch_in_boundary`; FTF-H027-P4c-C-F1): every address the
     declared name resolves to must lie in the endpoint's declared network (a public or a
     mixed answer is refused before any socket), the one validated address is pinned, no
-    redirect is followed, and the endpoint's own H006 policy -- its exact scheme and port and
-    its network -- is the caller policy the pinned address must also pass. A boundary
-    refusal is the caller module's own typed refusal (the boundary records its event). A
-    `standard` effective profile reads through `fetch` as before."""
+    redirect is followed. Control-plane ruling (b), 2026-12-02: the manifest declaration is
+    the authority, so the resolver's own public default policy is not applied to a declared
+    endpoint; the endpoint's own H006 policy (its exact scheme and port, its network, no
+    redirect) is the caller policy instead. A policy the caller passed EXPLICITLY
+    (`explicit_policy`, the resolver's own `policy` argument) still intersects: it is the
+    caller policy the pinned address must also pass, so a caller can tighten a read and never
+    widen it -- containment in the declared network is the boundary's own check, whatever
+    either policy admits. A boundary refusal is the caller module's own typed refusal (the
+    boundary records its event), never an outage. A `standard` effective profile reads
+    through `fetch` as before."""
 
     def checked(url: str, policy: ConnectionPolicy, **kwargs: Any) -> R:
         _effective, endpoint = _admit(url, security_profile, refused)
         if endpoint is None:
             return fetch(url, policy, **kwargs)
+        if explicit_policy is not None:
+            # The explicit policy's own URL shape (scheme, port) is checked here, so a refusal
+            # it causes is recorded like the boundary's own; the boundary checks it again.
+            try:
+                validate_url_shape(url, explicit_policy)
+            except OutboundPolicyError:
+                refusal = refused()
+                pb._record_refusal(ACQUISITION_SURFACE, refusal)
+                raise refusal from None
         try:
             answer = pb.guarded_fetch_in_boundary(
                 url,
-                pb.endpoint_connection_policy(endpoint),
+                pb.endpoint_connection_policy(endpoint)
+                if explicit_policy is None
+                else explicit_policy,
                 surface=ACQUISITION_SURFACE,
                 **kwargs,
             )

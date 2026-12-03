@@ -388,7 +388,7 @@ def test_helper() -> None:
         before = SERVER.requests
         with _ProcessBoundary(boundary):
             fetch = acquisition_egress.acquisition_fetch(
-                recording, profile, token_mod.GitHubDestinationRefusedError
+                recording, profile, token_mod.GitHubDestinationRefusedError, None
             )
             out = _outcome(partial(fetch, f"{BASE}/x", POLICY, timeout=1.0))
         if follows:
@@ -766,6 +766,90 @@ def test_declared_containment() -> None:
                 and all(a == ("127.0.0.1", PORT) for a in dialled)
                 and SERVER.requests > before,
             )
+        # Control-plane ruling (b): a policy the caller passes EXPLICITLY still intersects --
+        # it can tighten a declared read, never widen it past the declared network.
+        # The GitHub default (https on 443 only): refused on its URL shape.
+        github_default = token_mod.default_github_connector_policy()
+        # http on the mirror's port, no private range: refused on the pinned address.
+        public_only = ConnectionPolicy(
+            name="p4cc-public-only",
+            allowed_schemes=frozenset({"http"}),
+            allowed_ports=frozenset({PORT}),
+        )
+        permissive = ConnectionPolicy(
+            name="p4cc-permissive",
+            allowed_schemes=frozenset({"http"}),
+            allowed_ports=frozenset({PORT}),
+            explicit_private_allowlist=(
+                ipaddress.ip_network("127.0.0.0/8"),
+                ipaddress.ip_network("10.0.0.0/8"),
+            ),
+        )
+        explicit: list[tuple[str, Callable[[ConnectionPolicy], Any], type[Exception]]] = [
+            (
+                "GitHub listing",
+                lambda p: listing.list_accessible_repositories(
+                    token="ghs_test", base_url=base, policy=p, security_profile="zero_egress"
+                ),
+                token_mod.GitHubDestinationRefusedError,
+            ),
+            (
+                "Hugging Face snapshot",
+                lambda p: hf.resolve_huggingface_snapshot(
+                    "org/model",
+                    SHA,
+                    trust_remote_code_allowed=False,
+                    base_url=base,
+                    policy=p,
+                    security_profile="zero_egress",
+                ),
+                hf.HuggingFaceDestinationRefusedError,
+            ),
+            (
+                "base-model digest",
+                lambda p: digest.verify_or_compute_weights_digest(
+                    _hf_artifact(),
+                    digest.HuggingFaceResolutionInputs(
+                        base_url=base, policy=p, security_profile="zero_egress"
+                    ),
+                ),
+                hf.HuggingFaceDestinationRefusedError,
+            ),
+        ]
+        for label, call_with, refusal in explicit:
+            for case, policy, ips in (
+                (
+                    "an explicit https-only policy, an in-network answer",
+                    github_default,
+                    ["127.0.0.1"],
+                ),
+                (
+                    "an explicit public-only policy, an in-network answer",
+                    public_only,
+                    ["127.0.0.1"],
+                ),
+                (
+                    "an explicit policy admitting 10/8, an answer outside the declared network",
+                    permissive,
+                    ["10.1.2.3"],
+                ),
+            ):
+                answers["value"] = ips
+                dialled.clear()
+                before = SERVER.requests
+                events_before = len(pb.refusal_events())
+                out = _outcome(partial(call_with, policy))
+                events = pb.refusal_events()[events_before:]
+                check(
+                    cid,
+                    f"{label}, {case}: the module's typed refusal, no socket opened "
+                    f"({out!r}, {dialled}, {events})",
+                    type(out) is refusal
+                    and dialled == []
+                    and SERVER.requests == before
+                    and len(events) == 1
+                    and events[0][0] == "source",
+                )
         answers["value"] = ["127.0.0.1"]
         before = SERVER.requests
         out = _outcome(partial(callers[0][1], f"{base}/redir"))
@@ -1294,7 +1378,7 @@ LISTING_CRUD = (
     ROOT / "apps" / "api" / "app" / "target_connectors" / "github_repository_listing_crud.py"
 )
 BRANCH_ROUTES = ROOT / "apps" / "api" / "app" / "target_connectors" / "github_branch_ref_routes.py"
-WRAP = r"fetch = acquisition_fetch\(fetch, security_profile, {}\)"
+WRAP = r"fetch = acquisition_fetch\(fetch, security_profile, {}, policy\)"
 
 # (file, description, pattern, replacement)
 FAULTS: list[tuple[Path, str, str, str]] = [
@@ -1324,6 +1408,20 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"(?s)        try:\n            answer = pb\.guarded_fetch_in_boundary\("
         r".*?return cast\(R, answer\)",
         "        return fetch(url, pb.endpoint_connection_policy(endpoint), **kwargs)",
+    ),
+    (
+        HELPER,
+        "an explicit caller policy ignored for a declared endpoint",
+        r"if explicit_policy is None",
+        "if True",
+    ),
+    (
+        HELPER,
+        "an explicit policy's shape refusal left unrecorded",
+        r"                refusal = refused\(\)\n"
+        r"                pb\._record_refusal\(ACQUISITION_SURFACE, refusal\)\n"
+        r"                raise refusal from None",
+        "                raise refused() from None",
     ),
     (
         BOUNDARY,

@@ -252,7 +252,7 @@ def fetch_commit_tree_sha(
     """Real `GET /repos/{owner}/{repo}/git/commits/{commit_sha}` ->
     `tree.sha`, GitHub's own canonical Git tree object id for that commit.
     """
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/commits/{commit_sha}"
     response = _get(
@@ -332,7 +332,7 @@ def list_tree_recursive(
     for safety before this function returns (see
     `UnsafeSourceTreeEntryError`) -- a caller never sees an unsafe entry
     at all."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
     url = f"{base_url}/repos/{repository_identity}/git/trees/{tree_sha}?recursive=1"
     response = _get(
@@ -438,7 +438,7 @@ def capture_github_source_snapshot(
     truncated, or `UnsafeSourceTreeEntryError` if any entry's path is
     unsafe -- this function never returns a capture built from partial or
     unsafe tree data."""
-    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)
     active_policy = policy or default_github_connector_policy()
 
     resolved = resolve_ref_to_commit(
