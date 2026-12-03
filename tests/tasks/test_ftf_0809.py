@@ -1465,8 +1465,8 @@ def section_f() -> None:
     )
     # 9. Unknown scope by digest only (round 2, B2): J2's rebound namespace is missed.
     m = _mutant(
-        "                if digest is not None and (org, digest) not in live_scopes:",
-        "                if digest is not None and digest not in {d for _o, d in live_scopes}:",
+        "            if digest is not None and (org, digest) not in live_scopes:",
+        "            if digest is not None and digest not in {d for _o, d in live_scopes}:",
     )
     w = cluster_world()
     w.k.extra_namespaces = [namespace("ns2", org=t4.OTHER_ORG, project=t4.PROJ)]

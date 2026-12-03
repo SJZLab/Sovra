@@ -10131,6 +10131,16 @@ FTF-0808:
     Fix in slice FTF-0802-F1 (kill and verify the holder's process group, check the device for
     compute processes before release, unverifiable -> RECONCILIATION_REQUIRED, on terminate, reap
     and reconcile); requalification by the same certifier after it merges.
+    FTF-0808-F2 (PROVISIONAL, FTF-0808-F1 certification ruling (b)): a BYOC provision whose own
+    cleanup of the Job it created cannot be verified (read-back unreadable, template drift, lease
+    released during the create) leaves the lease's record (org/<lease>/<lease>, the lease's scope)
+    RECONCILIATION_REQUIRED with the charge open and one reconciliation_alert, or says
+    record_unwritten with an alert (no store, a store fault, a running event loop); a CLEARED record
+    is never rewritten, so the charge goes under one distinct key org/<Job name>/<lease>, reused
+    while open, never a third key; the sweeper clears it under its authority guard. Proven in
+    tests/tasks/test_ftf_0808_f2.py (each pin RED on its mutant), on Postgres as sovra_app
+    (tests/integration/test_ftf_0808_f2_records.py: the trigger, the CHECK, row-level security) and
+    on kind (a finalizer-held Job). Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
@@ -10178,7 +10188,12 @@ FTF-0809:
     the host that sweeps an organization claims its never-beaten leases on any host). Proven by the task proof and on
     Postgres (test_ftf_0809_p2_unbeaten.py, worker-heartbeat-integration) with both race
     interleavings forced; simulated GPU inventory (owner rule 2026-12-02). Not self-certified
-    (Law 4).
+    (Law 4). FTF-0808-F2 (P2a certification advisories): the lease_scope_unknown scan runs for every
+    organization whose bound contexts were all read, even when another context is blocked or
+    unbound (the pass stays BLOCKED, exit 3); a context bound to several organizations trusts that
+    cluster's labels and UID among them, recorded as a deployment decision in C-GPU-04; a listed
+    orphan whose record replays CLEARED is cleared under provision's open distinct-key record
+    (tests/tasks/test_ftf_0808_f2.py).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py
