@@ -30,6 +30,19 @@ provided:
     factory:
       host: seaweedfs-factory
       port: 8333
+  # The organisation's identity provider (its token and JWKS endpoints, called by the API) and
+  # LiteLLM gateway, declared on the boundary's `identity` and `gateway` surfaces. They must be
+  # inside the boundary: settings.oidc.tokenEndpoint / jwksUri and settings.litellm.gatewayUrl
+  # must name exactly these, port written out (https://idp.example:443/token), or the chart refuses
+  # to render (the API would refuse to start).
+  identityProvider:
+    scheme: https
+    host: ""
+    port: 443
+  modelGateway:
+    scheme: https
+    host: ""
+    port: 4000
   # The network the provided endpoints resolve in (the private boundary admits nothing else).
   network: 10.96.0.0/12
   # A Secret (key ca.crt) holding the CA that signed the provided services' certificates. Empty:

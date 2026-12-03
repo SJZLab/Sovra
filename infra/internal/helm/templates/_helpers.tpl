@@ -100,3 +100,17 @@ capabilities:
           items: [{key: {{ .key }}, path: {{ .file }}}]
 {{- end }}
 {{- end -}}
+
+{{- /*
+sovra.declaredUrl: fail unless `url` is on exactly the declared endpoint: same scheme and exactly
+`host:port`, the port written out (the boundary classifies only explicit ports). Renders nothing.
+*/ -}}
+{{- define "sovra.declaredUrl" -}}
+{{- $e := .endpoint -}}
+{{- if not $e.host }}{{ fail (printf "%s.host is required (it is declared on the private boundary)" .on) }}{{ end -}}
+{{- $u := urlParse (required .what .url) -}}
+{{- $hostport := printf "%s:%d" $e.host (int $e.port) -}}
+{{- if not (and (eq $u.scheme $e.scheme) (eq $u.host $hostport)) -}}
+{{- fail (printf "%s is not on %s (the private boundary declares only that endpoint)" .what .on) -}}
+{{- end -}}
+{{- end -}}

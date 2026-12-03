@@ -2,13 +2,21 @@
 FTF-R008-P2a -- the declared private boundary (packages/security/privacy_boundary.py) the API and
 the workers run under (SOVRA_PRIVATE_BOUNDARY names this file). Every surface is listed; an empty
 list means nothing on that surface may leave the process. The provided stores are declared by
-their in-cluster names on the network they resolve in; nothing else is internal.
+their in-cluster names on the network they resolve in; so are the organisation's identity provider
+(`identity`) and LiteLLM gateway (`gateway`), which must be inside the boundary: the URLs the API
+is given must name exactly those endpoints or the chart refuses to render. Nothing else is internal.
 */ -}}
 {{- $ns := .Release.Namespace }}
 {{- $net := .Values.provided.network }}
 {{- $pg := .Values.provided.postgres }}
 {{- $s3 := .Values.provided.objectStore.factory }}
 {{- $api := printf "factory-api.%s.svc.%s" $ns .Values.clusterDomain }}
+{{- $idp := .Values.provided.identityProvider }}
+{{- $gw := .Values.provided.modelGateway }}
+{{- $oidc := .Values.settings.oidc }}
+{{- include "sovra.declaredUrl" (dict "url" $oidc.tokenEndpoint "endpoint" $idp "what" "settings.oidc.tokenEndpoint" "on" "provided.identityProvider") }}
+{{- include "sovra.declaredUrl" (dict "url" $oidc.jwksUri "endpoint" $idp "what" "settings.oidc.jwksUri" "on" "provided.identityProvider") }}
+{{- include "sovra.declaredUrl" (dict "url" .Values.settings.litellm.gatewayUrl "endpoint" $gw "what" "settings.litellm.gatewayUrl" "on" "provided.modelGateway") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -49,7 +57,9 @@ data:
       browser:
         - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $net }}}
       telemetry: []
-      identity: []
-      gateway: []
+      identity:
+        - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ $net }}}
+      gateway:
+        - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ $net }}}
       secrets: []
       review: []

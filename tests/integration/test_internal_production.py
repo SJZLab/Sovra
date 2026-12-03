@@ -524,9 +524,23 @@ def check_boundary(docs: Docs) -> list[str]:
         path = Path(tmp) / "b.yaml"
         path.write_text(text, encoding="utf-8")
         try:
-            pb.load_private_boundary(path)
+            boundary = pb.load_private_boundary(path)
         except pb.PrivacyBoundaryError as exc:
             errors.append(f"R09: the rendered boundary does not load ({type(exc).__name__})")
+            boundary = None
+    # The API refuses to start unless its identity provider's server-side endpoints are declared
+    # on `identity` (FTF-H027-P4c); the model gateway it is given must be declared on `gateway`.
+    api = next((t for n, t in workloads(docs) if n == "factory-api"), None)
+    if boundary is not None and api is not None:
+        e = env_of(api["spec"]["containers"][0])
+        for surface, var in (
+            ("identity", "SOVRA_OIDC_TOKEN_ENDPOINT"),
+            ("identity", "SOVRA_OIDC_JWKS_URI"),
+            ("gateway", "SOVRA_LITELLM_GATEWAY_URL"),
+        ):
+            url = e.get(var, "")
+            if not url or pb.classify_destination(boundary, surface, url).endpoint is None:
+                errors.append(f"R09: the API's {var} is not declared on the `{surface}` surface")
     for name, tmpl in workloads(docs):
         e = env_of(tmpl["spec"]["containers"][0])
         if name in BOUNDARY_PROCESSES:
@@ -724,6 +738,15 @@ def _no_deny(docs: Docs) -> None:
     ]
 
 
+def _idp_undeclared(docs: Docs) -> None:
+    cm = next(
+        d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith("-private-boundary")
+    )
+    cm["data"]["private_data_plane.yaml"] = cm["data"]["private_data_plane.yaml"].replace(
+        "host: idp.invalid", "host: idp-other.invalid", 1
+    )
+
+
 def _boundary_public(docs: Docs) -> None:
     cm = next(
         d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith("-private-boundary")
@@ -895,6 +918,18 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R08", "a link open to anywhere", _open_policy),
     ("R08", "a link not enumerated", _extra_link),
     ("R09", "the boundary admitting every network", _boundary_public),
+    ("R09", "the identity provider not declared on the boundary", _idp_undeclared),
+    (
+        "R09",
+        "the model gateway not on its declared endpoint",
+        lambda d: _set_env(
+            d,
+            "Deployment",
+            "factory-api",
+            "SOVRA_LITELLM_GATEWAY_URL",
+            "https://litellm.invalid:4443",
+        ),
+    ),
     (
         "R09",
         "the API outside the boundary",
