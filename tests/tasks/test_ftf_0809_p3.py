@@ -971,7 +971,7 @@ def section_m() -> None:
         ),
         (
             "M13 no liveness written",
-            '                _write_liveness(liveness, result.health, time.time())\n',
+            "                _write_liveness(liveness, result.health, time.time())\n",
             "                pass\n",
         ),
         (
