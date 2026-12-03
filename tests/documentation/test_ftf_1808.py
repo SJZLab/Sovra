@@ -253,18 +253,40 @@ HARDWARE_CLAIM = re.compile(
     re.I,
 )
 OWED = "docs/certifications/gpu-owed.md"
-# FTF-1808-F2: citing the owed list excuses only a sentence that says the thing is NOT proven (or is
-# owed or blocked), read with its code spans removed (so the file name's "owed" never counts).
-# The negation must govern the claim: "not", "never", "nothing", "none" or "no" within a few words
-# before the claim verb ("Nothing on this page is proven ...", "is not yet proven ..."), or the
-# claim's own predicate is "unproven" or "owed". A negation elsewhere in the sentence ("with no
-# fallback", "it is not slow") or a bare "blocked" excuses nothing.
-NOT_PROVEN = re.compile(
-    r"\b(?:not|never|nothing|none|no)\b(?:\s+[\w'-]+){0,4}?\s+"
-    r"(?:proven|tested|verified|validated|qualified|certified)\b"
-    r"|\b(?:unproven|owed)\b",
+# FTF-1808-F2: citing the owed list excuses a sentence only when EVERY hardware claim in it is itself
+# negated, read with its code spans removed (so the file name's "owed" never counts). A claim is a
+# claim verb followed, before the next claim verb, by its `on|against|with|in ... hardware/cloud`
+# part. It is negated when "not", "never", "nothing", "none" or "no" stands within four words before
+# its own verb with no punctuation between ("Nothing on this page is proven ...", "is not yet proven
+# ...", "has never been tested ..."), or when its verb is "unproven" or "owed" ("is owed a proof on
+# ..."). A negation or "owed" anywhere else in the sentence ("with no fallback", "what else is owed
+# is listed", "Not every branch is tested here, but ...") excuses nothing.
+CLAIM_VERB = re.compile(
+    r"\b(?:proven|tested|verified|validated|qualified|certified|unproven|owed)\b", re.I
+)
+CLAIM_TARGET = re.compile(
+    r"\b(?:on|against|with|in)\b(?:(?!\.\s).)*?"
+    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b",
     re.I,
 )
+NEGATED_BEFORE = re.compile(r"\b(?:not|never|nothing|none|no)\b(?:\s+[\w'-]+){0,4}?\s*$", re.I)
+
+
+def _all_claims_negated(words: str) -> bool:
+    verbs = list(CLAIM_VERB.finditer(words))
+    claims = 0
+    for k, verb in enumerate(verbs):
+        end = verbs[k + 1].start() if k + 1 < len(verbs) else len(words)
+        if not CLAIM_TARGET.search(words[verb.end() : end]):
+            continue
+        claims += 1
+        if verb.group(0).lower() in {"unproven", "owed"}:
+            continue
+        if not NEGATED_BEFORE.search(words[: verb.start()]):
+            return False
+    return claims > 0
+
+
 AT_ONCE = re.compile(r"\b(?:immediate\w*|instant\w*|at once|right away|straight away)\b", re.I)
 # The sweeper's unhealthy reasons and the decision-table rows the page must hold for them.
 SWEEPER_WORD = re.compile(r"`sweeper ([a-z_]+)`")
@@ -710,7 +732,7 @@ def _claims(prose: str) -> list[str]:
     found: list[str] = []
     for text in sentences(prose):
         words = SPAN.sub(" ", text)  # a command such as `terminate-verified` is not a claim
-        if HARDWARE_CLAIM.search(words) and not (OWED in text and NOT_PROVEN.search(words)):
+        if HARDWARE_CLAIM.search(words) and not (OWED in text and _all_claims_negated(words)):
             found.append(f"a hardware or cloud claim that cites no owed evidence: {text!r}")
         if AT_ONCE.search(words):
             found.append(f"a promise that something happens at once: {text!r}")
@@ -1580,6 +1602,27 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         "a positive claim citing the owed list with an unrelated 'blocked'",
         _append(
             "A blocked lease is proven on real NVIDIA hardware (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with 'owed' elsewhere",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware; what else is owed is listed"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with 'unproven' elsewhere",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware, while the BYOC path stays unproven"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list after a negated claim on no hardware",
+        _append(
+            "Not every branch is tested here, but the sweeper is proven on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
         ),
     ),
     (
