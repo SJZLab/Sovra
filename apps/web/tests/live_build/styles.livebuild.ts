@@ -25,6 +25,7 @@ import {
   CANDIDATE,
   CASE_UX,
   CONNECTION_UX,
+  DATASET_MAP,
   MANIFEST_UX,
   ORG_UX,
   PROJECT_UX,
@@ -42,6 +43,7 @@ import { t04a18 } from "../../components/target-application/strings_04a18";
 import { t04a21 } from "../../components/target-application/strings_04a21";
 import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
+import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -1091,6 +1093,72 @@ test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (
         start: said("locking"),
         result: said("lockedResult"),
         focusOk: "suite-lock-notice",
+      });
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy (Preview hands it to step 3's own busy Preview), land on the next step or the result, and announce it (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `H011 ${locale}`;
+      const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+        STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+      // Field labels end with "(required)" / "(optional)": match their start.
+      const label = (text: string) =>
+        page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      ux07.mode = "fast";
+      await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+        waitUntil: "networkidle",
+      });
+      await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+      const common = { mode, status: "mapping-request-status" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Read file`,
+        trigger: page.getByTestId("probe-button"),
+        start: m("reading"),
+        result: m("readResult"),
+        focusOk: "mapping-step-map-heading",
+        focusRefused: "probe-error",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("probe-button").click();
+      }
+      await page.waitForSelector('[data-testid="mapping-step-map"]');
+      await page.getByRole("radio", { name: m("shapeMessages") }).check();
+      await label(m("messagesPointerLabel")).fill("/conversation");
+      await label(m("roleKeyLabel")).fill("role");
+      await label(m("contentKeyLabel")).fill("content");
+      await label(m("rawRoleLabel", 1)).fill("human");
+      await label(m("roleTargetLabel", 1)).selectOption("user");
+      await page.getByTestId("add-role").click();
+      await label(m("rawRoleLabel", 2)).fill("bot");
+      await label(m("roleTargetLabel", 2)).selectOption("assistant");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Preview`,
+        trigger: page.getByTestId("preview-button"),
+        busyOn: "preview-again",
+        start: m("previewing"),
+        result: m("previewResult"),
+        focusOk: "preview-result",
+        focusRefused: "preview-error",
+      });
+      // Preview again, from step 3.
+      await walkAction(page, {
+        ...common,
+        where: `${where} Preview again`,
+        trigger: page.getByTestId("preview-again"),
+        start: m("previewing"),
+        result: m("previewResult"),
+        focusOk: "preview-result",
+        focusRefused: "preview-error",
       });
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();

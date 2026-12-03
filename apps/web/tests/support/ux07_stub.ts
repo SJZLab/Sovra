@@ -53,6 +53,47 @@ function suite(status: "draft" | "locked") {
     locked_at: status === "locked" ? "2026-12-01T10:00:00+00:00" : null,
   };
 }
+export const DATASET_MAP = "70000000-0000-4000-8000-000000000011";
+const RAW = (i: number) => ({
+  conversation: [
+    { role: "human", content: `hello ${i}` },
+    { role: "bot", content: `hi ${i}` },
+  ],
+});
+const PROBE = {
+  state: "completed",
+  failure_code: null,
+  complete: true,
+  masked: false,
+  headers: null,
+  rows: [RAW(1), RAW(2)],
+};
+const PREVIEW = {
+  state: "completed",
+  failure_code: null,
+  complete: true,
+  masked: false,
+  counts: { seen: 2, accepted: 2, rejected: 0 },
+  source_schema_sha256: null,
+  tool_definitions_sha256: "c".repeat(64),
+  preview_sha256: "d".repeat(64),
+  observed_role_values: ["human", "bot"],
+  rows: [1, 2].map((i) => ({
+    locator: `line:${i}`,
+    outcome: "accepted",
+    code: null,
+    slot: null,
+    raw_row: RAW(i),
+    not_mapped: [],
+    candidate: {
+      messages: [
+        { role: "user", content: `hello ${i}` },
+        { role: "assistant", content: `hi ${i}` },
+      ],
+    },
+    comparison: [{ slot: "content", raw_type: "str", canonical_type: "str", identical: true }],
+  })),
+};
 const SNAPSHOT_SOURCE = "70000000-0000-4000-8000-000000000008";
 const MANIFEST_FIELDS = [
   "agent_entrypoint_json",
@@ -229,6 +270,25 @@ const routes: Route[] = [
     path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/lock$`),
     ok: () => [200, manifest("locked")],
     refuse: [409, { detail: "manifest_missing_required_fields" }],
+  },
+  // FTF-H011: the mapping wizard reads a sample of the file, then previews the mapping.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/datasets/${DATASET_MAP}/mappings$`),
+    ok: () => [200, { items: [], next_after: null }],
+    refuse: [200, { items: [], next_after: null }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/datasets/${DATASET_MAP}/mapping-probe$`),
+    ok: () => [200, PROBE],
+    refuse: [404, { detail: "dataset_not_found" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/datasets/${DATASET_MAP}/mapping-preview$`),
+    ok: () => [200, PREVIEW],
+    refuse: [404, { detail: "dataset_not_found" }],
   },
   // FTF-0603: a draft suite with one case, then locked.
   {

@@ -40,6 +40,8 @@ import {
   kindForStatus,
   networkError,
   uiError,
+  useFocusNext,
+  useRequestAnnouncer,
   useSingleFlight,
   type ErrorSummaryItem,
   type StatusState,
@@ -548,6 +550,9 @@ const M = {
   chooseField: { en: "Choose {field}.", ar: "اختر {field}." },
   previewButton: { en: "Preview the mapping", ar: "معاينة التعيين" },
   previewing: { en: "Building the preview…", ar: "جارٍ إنشاء المعاينة…" },
+  // FTF-UX07: results announced at any speed.
+  readResult: { en: "File read.", ar: "تمت قراءة الملف." },
+  previewResult: { en: "Preview ready.", ar: "المعاينة جاهزة." },
   previewHeading: { en: "Preview", ar: "المعاينة" },
   previewStale: {
     en: "The mapping changed after this preview. Preview it again.",
@@ -1669,6 +1674,12 @@ function Inner({
   };
   const seq = useRef(0);
   const sheetSeq = useRef(0);
+  // FTF-UX07: Read file and Preview stay focusable while busy; focus moves to the next step, the
+  // result or the error when they settle; one polite announcer says start (after 1 s) and result.
+  const rootRef = useRef<HTMLElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("mapping-request-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
   const loadVersions = useCallback(async () => {
     const mine = ++seq.current;
@@ -1746,6 +1757,8 @@ function Inner({
     setBlocker(null);
     const body = formatBlock(draft) ?? {};
     setProbe({ state: "loading" });
+    announcer.start(tr("reading", locale));
+    let outcome: "next" | "here" | "error" = "error";
     try {
       const r = await call(`${base}/mapping-probe`, {
         method: "POST",
@@ -1756,6 +1769,7 @@ function Inner({
       const parsed = r.ok && !r.unreadable ? parseProbe(r.body) : null;
       if (parsed) {
         setProbe({ state: "ok", data: parsed });
+        outcome = parsed.state === "completed" ? "next" : "here";
         if (parsed.state === "completed") setStep(2);
         return;
       }
@@ -1767,6 +1781,19 @@ function Inner({
         setProbe({ state: "error", error: networkError(caught, locale), code: null });
     } finally {
       flight.end();
+      if (alive.current) {
+        const done = outcome;
+        announcer.finish(done === "error" ? null : tr("readResult", locale));
+        focusNext(() =>
+          find(
+            done === "next"
+              ? '[data-testid="mapping-step-map-heading"]'
+              : done === "here"
+                ? '[data-testid="probe-result"]'
+                : '[data-testid="probe-error"]',
+          ),
+        );
+      }
     }
   }
 
@@ -1815,6 +1842,8 @@ function Inner({
     setBlocker(null);
     const text = canonicalJson(doc);
     setPreview({ state: "loading" });
+    announcer.start(tr("previewing", locale));
+    let ready = false;
     try {
       const r = await call(`${base}/mapping-preview`, {
         method: "POST",
@@ -1827,6 +1856,7 @@ function Inner({
         setPreview({ state: "ok", data: parsed });
         setPreviewDoc(text);
         setAcked([]);
+        ready = true;
         return;
       }
       const { error, code } = replyError(r, locale, false);
@@ -1837,6 +1867,13 @@ function Inner({
         setPreview({ state: "error", error: networkError(caught, locale), code: null });
     } finally {
       flight.end();
+      if (alive.current) {
+        const ok = ready;
+        announcer.finish(ok ? tr("previewResult", locale) : null);
+        focusNext(() =>
+          find(ok ? '[data-testid="preview-result"]' : '[data-testid="preview-error"]'),
+        );
+      }
     }
   }
 
@@ -2436,7 +2473,7 @@ function Inner({
             variant="primary"
             data-testid="probe-button"
             onClick={() => void runProbe()}
-            disabled={probe.state === "loading"}
+            busy={probe.state === "loading"}
           >
             {tr(probe.state === "loading" ? "reading" : "readFile", locale)}
           </Button>
@@ -2452,7 +2489,7 @@ function Inner({
           </p>
         ) : null}
         {probe.state === "error" ? (
-          <div data-testid="probe-error">
+          <div data-testid="probe-error" tabIndex={-1}>
             <AlertMessage error={probe.error} locale={locale} testId="probe-alert" />
           </div>
         ) : null}
@@ -2568,7 +2605,7 @@ function Inner({
     );
     const isArrayRows = p.rows.some((r) => Array.isArray(r)) || p.headers !== null;
     return (
-      <div data-testid="probe-result">
+      <div data-testid="probe-result" tabIndex={-1}>
         <h4>{tr("probeHeading", locale)}</h4>
         {p.masked ? <p data-testid="masked-notice">{tr("maskedNotice", locale)}</p> : null}
         {p.state !== "completed" ? (
@@ -2837,7 +2874,9 @@ function Inner({
     );
     return (
       <section aria-labelledby={`${uid}-h-map`} data-testid="mapping-step-map">
-        <h3 id={`${uid}-h-map`}>{tr("stepMap", locale)}</h3>
+        <h3 id={`${uid}-h-map`} data-testid="mapping-step-map-heading" tabIndex={-1}>
+          {tr("stepMap", locale)}
+        </h3>
         {probe.state === "ok" ? probeView(probe.data) : null}
         {!tabular && keys.length > 0 ? (
           <p data-testid="keys-seen">
@@ -3133,7 +3172,11 @@ function Inner({
             variant="primary"
             data-testid="preview-button"
             onClick={() => {
-              if (document_) setStep(3);
+              if (document_) {
+                setStep(3);
+                // Step 3 replaces this button: its own Preview button (busy while it runs) takes focus.
+                focusNext(() => find('[data-testid="preview-again"]'));
+              }
               void runPreview();
             }}
           >
@@ -3150,7 +3193,7 @@ function Inner({
       ([k]) => !["seen", "accepted", "rejected"].includes(k),
     );
     return (
-      <div data-testid="preview-result">
+      <div data-testid="preview-result" tabIndex={-1}>
         {p.masked ? <p data-testid="preview-masked-notice">{tr("maskedNotice", locale)}</p> : null}
         {p.state !== "completed" ? (
           <AlertMessage
@@ -3374,7 +3417,7 @@ function Inner({
           </p>
         ) : null}
         {preview.state === "error" ? (
-          <div data-testid="preview-error">
+          <div data-testid="preview-error" tabIndex={-1}>
             <AlertMessage error={preview.error} locale={locale} testId="preview-alert" />
           </div>
         ) : null}
@@ -3396,7 +3439,7 @@ function Inner({
           <Button
             onClick={() => void runPreview()}
             data-testid="preview-again"
-            disabled={preview.state === "loading"}
+            busy={preview.state === "loading"}
           >
             {tr("previewButton", locale)}
           </Button>
@@ -3720,6 +3763,7 @@ function Inner({
   const headingId = `${uid}-title`;
   return (
     <section
+      ref={rootRef}
       aria-labelledby={headingId}
       data-testid="dataset-mapping-wizard"
       lang={lang}
@@ -3733,6 +3777,7 @@ function Inner({
       }}
     >
       <h2 id={headingId}>{tr("title", locale)}</h2>
+      {announcer.region}
       <p data-testid="mapping-state" aria-label={tr("stateLabel", locale)}>
         <StatusBadge state={status.state} detail={status.detail} locale={locale} />
       </p>
@@ -3835,3 +3880,6 @@ function formatTime(iso: string, lang: Locale): string {
     }) + " UTC"
   );
 }
+
+/** The wizard's catalogue (en/ar), for the real-build proofs. */
+export { M as STRINGS_H011 };
