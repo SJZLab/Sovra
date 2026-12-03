@@ -526,7 +526,8 @@ function replyError(lead: string, reply: Reply, locale: Locale): UiError {
   const code = detailOf(reply.body);
   // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
   const access = accessError(code, locale);
-  if (access) return { ...access, message: `${lead} ${access.message} (${code})` };
+  // The shared text names the refusal; the raw code is not repeated to the user.
+  if (access) return { ...access, message: `${lead} ${access.message}` };
   const message = code ? `${lead} ${reasonText(code, locale)} (${code})` : lead;
   return uiError(message, kindForStatus(reply.status));
 }

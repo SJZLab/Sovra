@@ -34,6 +34,7 @@ import {
   Dialog,
   EmptyState,
   StatusBadge,
+  isRbacCode,
   kindForStatus,
   networkError,
   uiError,
@@ -632,7 +633,9 @@ function ReviewInner({
             [
               tr("failedRespond"),
               text
-                ? `${text.reason} (${code})`
+                ? isRbacCode(code)
+                  ? text.reason
+                  : `${text.reason} (${code})`
                 : code
                   ? tr("unexpectedAnswer")
                   : `(HTTP ${reply.status})`,
@@ -682,13 +685,16 @@ function ReviewInner({
   ) => {
     const text = r.code ? reviewError(r.code, locale) : null;
     const reason = text?.reason ?? (r.code ? tr("unexpectedAnswer") : `HTTP ${r.status}`);
+    // FTF-UX07: a known review code stays visible as a reference; an access refusal's shared text
+    // is the whole message (the raw code is not repeated to the user).
+    const showCode = !!r.code && !!text && !isRbacCode(r.code);
     const kind = kindForStatus(r.status);
     return (
       <div data-testid={testId} data-kind={r.blocking ? "blocked" : "error"}>
         {r.blocking ? (
           <p role="alert">
             <StatusBadge state="blocked" detail={reason} locale={locale} />
-            {r.code && text ? (
+            {showCode ? (
               <>
                 {" "}
                 (<bdi>{r.code}</bdi>)
@@ -698,7 +704,7 @@ function ReviewInner({
         ) : (
           <AlertMessage
             error={uiError(
-              `${tr(lead)} ${reason}${r.code && text ? ` (${r.code})` : ""}`,
+              `${tr(lead)} ${reason}${showCode ? ` (${r.code})` : ""}`,
               !text && kind === "retry" ? "verify-state" : kind,
             )}
             locale={locale}

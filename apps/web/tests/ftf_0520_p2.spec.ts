@@ -582,7 +582,9 @@ test("CP3 forced: an admin control the API still refuses shows the 403 with its 
   await waitFor(() => expect(screen.getByTestId("admin-refused")).toBeTruthy());
   const box = screen.getByTestId("admin-refused");
   expect(box.getAttribute("data-kind")).toBe("blocked");
-  expect(box.textContent).toContain("(role_not_authorized)");
+  // FTF-UX07 B1 (Control plane 11:18Z): the shared access text is the whole message; the raw code is not repeated.
+  expect(box.textContent).toContain("You do not have permission for this action.");
+  expect(box.textContent).not.toContain("role_not_authorized");
   // FTF-UX07 (N1): the shared access text's next step (was this screen's own wording).
   expect(text("admin-refused-next")).toContain("Ask an administrator for access.");
 });

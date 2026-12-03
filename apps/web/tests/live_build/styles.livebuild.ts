@@ -1558,7 +1558,7 @@ test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy 
   expect(red, red.join("\n")).toEqual([]);
 }, 900_000);
 
-test("FTF-UX07 sweep: an access refusal shows the shared access text on every journey (role_not_authorized, not_authenticated, csrf_token_mismatch; en and ar)", async () => {
+test("FTF-UX07 sweep: an access refusal shows the shared access text on every journey, never the raw code or retry wording (role_not_authorized, not_authenticated, csrf_token_mismatch; en and ar)", async () => {
   const red: string[] = [];
   for (const code of ["role_not_authorized", "not_authenticated", "csrf_token_mismatch"]) {
     for (const locale of ["en", "ar"] as const) {
@@ -1586,7 +1586,45 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
               await page.waitForTimeout(800);
             }
           }
-          if (!(await shows())) red.push(`${code} ${locale} ${slug}`);
+          if (!(await shows())) {
+            red.push(`${code} ${locale} ${slug}: no shared access text`);
+            continue;
+          }
+          // Control plane 11:18Z (pre-review A1): for every swept code, the map's text is there AND
+          // the screen says neither the raw code nor any "retry" wording. A screen that falls back
+          // to status-only wording for a 403/401 is RED here even where that wording happens to
+          // match the map's (role_not_authorized, not_authenticated).
+          const leak = await page.evaluate(
+            ({ raw, retryEn, retryAr, own }) => {
+              const body = document.body.innerText;
+              // The alerts' own words; a Retry button's label is not part of the message.
+              const said = Array.from(document.querySelectorAll('[role="alert"]'))
+                .map((el) => {
+                  const copy = el.cloneNode(true) as HTMLElement;
+                  copy.querySelectorAll("button").forEach((b) => b.remove());
+                  return copy.textContent ?? "";
+                })
+                .join(" ")
+                // The map's own sentences may name a step that ends "then try again" (reload,
+                // then try again): only words the screen adds around them are judged.
+                .split(own.reason)
+                .join(" ")
+                .split(own.next)
+                .join(" ");
+              const out: string[] = [];
+              if (body.includes(raw)) out.push(`raw code "${raw}" shown`);
+              if (new RegExp(retryEn, "i").test(said) || new RegExp(retryAr).test(said))
+                out.push(`retry wording in the alert: ${said.slice(0, 160)}`);
+              return out;
+            },
+            {
+              raw: code,
+              retryEn: "retry|retried|try again",
+              retryAr: "المحاولة|حاول مرة أخرى",
+              own: want,
+            },
+          );
+          for (const l of leak) red.push(`${code} ${locale} ${slug}: ${l}`);
         } finally {
           await context.close();
         }
@@ -1594,7 +1632,7 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
     }
   }
   ux07.rbacCode = "role_not_authorized";
-  expect(red, `no shared access text on: ${red.join(", ")}`).toEqual([]);
+  expect(red, red.join("\n")).toEqual([]);
 }, 1_200_000);
 
 test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale and none duplicated", async () => {

@@ -584,7 +584,10 @@ test("a 403 role_not_authorized on import is an error: no success notice, list u
   typeImport(JSON.stringify([importRow("c1")]));
   clickImport();
   await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
-  expect(screen.getByTestId("import-error").textContent).toContain("role");
+  // FTF-UX07 B1: the shared access text, with its own next step (was "... change your role").
+  expect(screen.getByTestId("import-error").textContent).toBe(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("notice")).toBeNull();
   expect(screen.queryByTestId("restricted-notice")).toBeNull();
   expect(calls("POST", LIST_URL).length).toBe(1);
@@ -603,7 +606,10 @@ test("a 403 role_not_authorized on save is an error: no 'Saved', row unchanged",
   setField("field-severity", "low");
   clickSave();
   await waitFor(() => expect(screen.getByTestId("edit-error")).toBeTruthy());
-  expect(screen.getByTestId("edit-error").textContent).toContain("role");
+  // FTF-UX07 B1: the shared access text, with its own next step (was "... change your role").
+  expect(screen.getByTestId("edit-error").textContent).toBe(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("notice")).toBeNull();
   expect(screen.queryByTestId("restricted-notice")).toBeNull();
   expect(screen.queryByText(/Saved/)).toBeNull();
