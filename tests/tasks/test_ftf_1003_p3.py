@@ -47,6 +47,7 @@ from workers.deploy.adapters.vllm_adapter import serving_front  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
 p1 = p2.p1
+mutant_exit = p2.mutant_exit
 assert cli is p2.cli and vc is p2.vc and serving_front.ServingFront is vc.ServingFront
 CID = "FTF-1003-P3"
 FAILURES: list[str] = []
@@ -55,11 +56,11 @@ FAILURES: list[str] = []
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
-        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+        if mutant_exit.mutant_run():
             # the mutation gate's marker (set only for a mutant run, never a baseline): the
-            # first failed check already kills the mutant, so stop here instead of timing out
-            print(f"FAIL [{CID}] {description}", flush=True)
-            sys.exit(1)
+            # first failed check already kills the mutant; stop here, ending every process this
+            # proof started so none keeps the gate's output pipe open
+            mutant_exit.end_mutant_run(f"FAIL [{CID}] {description}")
         print(f"FAIL [{CID}] {description}")
 
 
@@ -1650,11 +1651,13 @@ def front_fails_closed() -> None:
         text=True,
     )
     assert process.stdout is not None
-    check("fail closed: the front listens", process.stdout.readline().strip() == "listening")
-    status, _ = call(port, "GET", "/health/live", auth=False)
-    check(f"fail closed: answering while its process lives ({status})", status == 200)
-    os.kill(process.pid, signal.SIGKILL)
-    process.wait(10)
+    try:
+        check("fail closed: the front listens", process.stdout.readline().strip() == "listening")
+        status, _ = call(port, "GET", "/health/live", auth=False)
+        check(f"fail closed: answering while its process lives ({status})", status == 200)
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        process.wait(10)
     try:
         socket.create_connection(("127.0.0.1", port), timeout=2).close()
         refused = False

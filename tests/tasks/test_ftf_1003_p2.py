@@ -43,6 +43,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
 
+import ftf_1003_mutant_exit as mutant_exit  # noqa: E402
 import ftf_1003_serving_harness as harness  # noqa: E402
 import test_ftf_0705 as t5  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
@@ -86,11 +87,11 @@ CONFIG_SHA = "b" * 64
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
-        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+        if mutant_exit.mutant_run():
             # the mutation gate's marker (set only for a mutant run, never a baseline): the
-            # first failed check already kills the mutant, so stop here instead of timing out
-            print(f"FAIL [{CID}] {description}", flush=True)
-            sys.exit(1)
+            # first failed check already kills the mutant; stop here, ending every process this
+            # proof started so none keeps the gate's output pipe open
+            mutant_exit.end_mutant_run(f"FAIL [{CID}] {description}")
 
 
 def code_of(action: Callable[[], object]) -> str | None:
