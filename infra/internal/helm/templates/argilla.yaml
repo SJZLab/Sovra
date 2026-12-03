@@ -63,6 +63,8 @@ spec:
       annotations:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" $ "service" "argilla") }}
         checksum/start: {{ $.Files.Get "files/argilla/start.sh" | sha256sum }}
+        # A rotated OpenSearch password (FTF-R008-P2b) restarts Argilla with it.
+        sovra.dev/opensearch-users-checksum: {{ include "sovra.secretChecksum" (dict "root" $ "secret" "opensearch") }}
     spec:
       automountServiceAccountToken: false
       securityContext:

@@ -14,6 +14,7 @@ Links (the compact placement's networks, as pod-to-pod rules):
   factory-api      -> argilla:6900 (the review client), temporal:7233 (mTLS, its own client certificate)
   argilla, argilla-worker -> postgres:5432, redis:6379, opensearch:9200 (their own role and users)
   temporal, temporal-schema -> postgres:5432 (its own role and databases)
+  temporal         -> openbao:8200 (the signing keys of OpenBao's identity token issuer, FTF-R008-P2b)
   factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
                       declared network, its port only (provided.identityProvider / modelGateway)
   factory-migrate  -> postgres:5432
@@ -102,7 +103,8 @@ the matching ingress rule on the component). */ -}}
       (dict "from" "argilla-worker" "to" "redis" "port" 6379 "component" true)
       (dict "from" "argilla-worker" "to" "opensearch" "port" 9200 "component" true)
       (dict "from" "temporal" "to" "postgres" "port" $pgPort)
-      (dict "from" "temporal-schema" "to" "postgres" "port" $pgPort) }}
+      (dict "from" "temporal-schema" "to" "postgres" "port" $pgPort)
+      (dict "from" "temporal" "to" "openbao" "port" 8200 "component" true) }}
 {{- range $l := $links }}
 ---
 apiVersion: networking.k8s.io/v1

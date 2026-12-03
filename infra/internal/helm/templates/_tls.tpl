@@ -15,10 +15,14 @@ every render (README.md, "Limits").
 With tls.existingSecrets.enabled the chart generates nothing: it references the operator's Secrets
 and fails the render if any name is missing.
 
-Temporal (FTF-R008-P2a2b) has its own CA, in the same all-or-nothing set: it issues Temporal's server
-certificate and the Factory API's client certificate, and nothing else. Temporal's frontend accepts a
-client certificate from that CA only, so no other workload's certificate (all issued by the placement
-CA) is ever accepted there.
+Temporal (FTF-R008-P2a2b, P2b) has two CAs of its own, in the same all-or-nothing set: Temporal's CA
+issues only Temporal's server certificate (its frontend, its internal frontend and its own services),
+and Temporal's client CA issues only the Factory API's client certificate. The frontend accepts a
+client certificate from the client CA only, so no other certificate is ever accepted there.
+
+OpenSearch's admin certificate (FTF-R008-P2b): one client certificate under the placement CA with
+the subject CN=sovra-opensearch-admin and no name, the only admin DN OpenSearch accepts; it is
+mounted only in OpenSearch's security-admin container.
 */}}
 
 {{/* Every service that terminates TLS: tls.services, plus the provided stand-ins when enabled. */}}
@@ -58,20 +62,24 @@ CA) is ever accepted there.
 {{- range $svc := $services -}}
 {{- $_ := required (printf "tls.existingSecrets.services.%s must name that service's TLS Secret" $svc) (index $root.Values.tls.existingSecrets.services $svc) -}}
 {{- end -}}
-{{- range $part := list "server" "client" -}}
-{{- $_ := required (printf "tls.existingSecrets.temporal.%s must name a TLS Secret issued by Temporal's own CA (keys tls.crt, tls.key, ca.crt)" $part) (index $root.Values.tls.existingSecrets.temporal $part) -}}
-{{- end -}}
+{{- $_ := required "tls.existingSecrets.temporal.server must name Temporal's TLS Secret (keys tls.crt, tls.key, ca.crt: Temporal's CA, client-ca.crt: the CA of the API's client certificate)" .Values.tls.existingSecrets.temporal.server -}}
+{{- $_ := required "tls.existingSecrets.temporal.client must name the API's Temporal client TLS Secret (keys tls.crt, tls.key, ca.crt: Temporal's CA)" .Values.tls.existingSecrets.temporal.client -}}
+{{- $_ := required "tls.existingSecrets.opensearchAdmin must name the OpenSearch admin TLS Secret (subject CN=sovra-opensearch-admin, issued by the CA in caBundle)" .Values.tls.existingSecrets.opensearchAdmin -}}
 {{- else -}}
 {{- $caSecret := lookup "v1" "Secret" $ns (include "sovra.tls.caSecretName" .) -}}
 {{- $complete := and $caSecret (not .Values.tls.rotate) -}}
 {{- $temporalKept := dict -}}
 {{- range $part := list "server" "client" -}}
 {{- $s := lookup "v1" "Secret" $ns (include "sovra.temporalTls.secretName" (dict "root" $root "part" $part)) -}}
-{{- if and $s $s.data (index $s.data "tls.crt") (index $s.data "tls.key") (index $s.data "ca.crt") -}}
-{{- $_ := set $temporalKept $part (dict "crt" (index $s.data "tls.crt" | b64dec) "key" (index $s.data "tls.key" | b64dec) "ca" (index $s.data "ca.crt" | b64dec)) -}}
+{{- if and $s $s.data (index $s.data "tls.crt") (index $s.data "tls.key") (index $s.data "ca.crt") (or (eq $part "client") (index $s.data "client-ca.crt")) -}}
+{{- $_ := set $temporalKept $part (dict "crt" (index $s.data "tls.crt" | b64dec) "key" (index $s.data "tls.key" | b64dec) "ca" (index $s.data "ca.crt" | b64dec) "clientCa" (index $s.data "client-ca.crt" | default "" | b64dec)) -}}
 {{- else -}}
 {{- $complete = false -}}
 {{- end -}}
+{{- end -}}
+{{- $adminSecret := lookup "v1" "Secret" $ns (include "sovra.opensearchAdmin.secretName" .) -}}
+{{- if not (and $adminSecret $adminSecret.data (index $adminSecret.data "tls.crt") (index $adminSecret.data "tls.key")) -}}
+{{- $complete = false -}}
 {{- end -}}
 {{- $existing := dict -}}
 {{- $services := include "sovra.tls.serviceList" . | fromJsonArray -}}
@@ -87,7 +95,8 @@ CA) is ever accepted there.
 {{- $_ := set $material "mode" "kept" -}}
 {{- $_ := set $material "ca" (index $caSecret.data "ca.crt" | b64dec) -}}
 {{- $_ := set $material "services" $existing -}}
-{{- $_ := set $material "temporal" (dict "ca" $temporalKept.server.ca "server" (dict "crt" $temporalKept.server.crt "key" $temporalKept.server.key) "client" (dict "crt" $temporalKept.client.crt "key" $temporalKept.client.key)) -}}
+{{- $_ := set $material "temporal" (dict "ca" $temporalKept.server.ca "clientCa" $temporalKept.server.clientCa "server" (dict "crt" $temporalKept.server.crt "key" $temporalKept.server.key) "client" (dict "crt" $temporalKept.client.crt "key" $temporalKept.client.key)) -}}
+{{- $_ := set $material "opensearchAdmin" (dict "crt" (index $adminSecret.data "tls.crt" | b64dec) "key" (index $adminSecret.data "tls.key" | b64dec)) -}}
 {{- else -}}
 {{- $ca := genCA (printf "%s-placement-ca" .Release.Name) (int .Values.tls.days) -}}
 {{- $_ := set $material "ca" $ca.Cert -}}
@@ -108,8 +117,11 @@ CA) is ever accepted there.
 {{- $tca := genCA (printf "%s-temporal-ca" .Release.Name) (int .Values.tls.days) -}}
 {{- $tnames := include "sovra.tls.dnsNames" (dict "root" $root "service" "temporal") | fromJsonArray -}}
 {{- $tserver := genSignedCert "temporal" nil $tnames (int .Values.tls.days) $tca -}}
-{{- $tclient := genSignedCert "factory-api" nil nil (int .Values.tls.days) $tca -}}
-{{- $_ := set $material "temporal" (dict "ca" $tca.Cert "server" (dict "crt" $tserver.Cert "key" $tserver.Key) "client" (dict "crt" $tclient.Cert "key" $tclient.Key)) -}}
+{{- $tclientCa := genCA (printf "%s-temporal-client-ca" .Release.Name) (int .Values.tls.days) -}}
+{{- $tclient := genSignedCert "factory-api" nil nil (int .Values.tls.days) $tclientCa -}}
+{{- $_ := set $material "temporal" (dict "ca" $tca.Cert "clientCa" $tclientCa.Cert "server" (dict "crt" $tserver.Cert "key" $tserver.Key) "client" (dict "crt" $tclient.Cert "key" $tclient.Key)) -}}
+{{- $admin := genSignedCert "sovra-opensearch-admin" nil nil (int .Values.tls.days) $ca -}}
+{{- $_ := set $material "opensearchAdmin" (dict "crt" $admin.Cert "key" $admin.Key) -}}
 {{- end -}}
 {{- end -}}
 {{- $_ := set .Values "_sovraTlsMaterial" $material -}}
@@ -172,15 +184,43 @@ tls.key and ca.crt (Temporal's CA), and is mounted only by its one workload.
 {{- printf "existing:%s" (index .root.Values.tls.existingSecrets.temporal .part) | sha256sum -}}
 {{- else -}}
 {{- $s := index $m.temporal .part -}}
-{{- printf "%s%s%s" $m.temporal.ca $s.crt $s.key | sha256sum -}}
+{{- printf "%s%s%s%s" $m.temporal.ca $m.temporal.clientCa $s.crt $s.key | sha256sum -}}
 {{- end -}}
 {{- end -}}
 
-{{/* Temporal's TLS Secret, mounted read-only with its CA. */}}
+{{/* Temporal's TLS Secret, mounted read-only with its CA (and, for the server, the client CA). */}}
 {{- define "sovra.temporalTls.volume" -}}
 - name: temporal-tls
   secret:
     secretName: {{ include "sovra.temporalTls.mountSecret" . }}
     defaultMode: 0440
-    items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}, {key: ca.crt, path: ca.crt}]
+    items:
+      - {key: tls.crt, path: tls.crt}
+      - {key: tls.key, path: tls.key}
+      - {key: ca.crt, path: ca.crt}
+      {{- if eq .part "server" }}
+      - {key: client-ca.crt, path: client-ca.crt}
+      {{- end }}
+{{- end -}}
+
+{{/* OpenSearch's admin certificate (CN=sovra-opensearch-admin): its security-admin container only. */}}
+{{- define "sovra.opensearchAdmin.secretName" -}}
+{{- printf "%s-tls-opensearch-admin" .Release.Name -}}
+{{- end -}}
+
+{{- define "sovra.opensearchAdmin.volume" -}}
+- name: opensearch-admin
+  secret:
+    secretName: {{ .Values.tls.existingSecrets.enabled | ternary .Values.tls.existingSecrets.opensearchAdmin (include "sovra.opensearchAdmin.secretName" .) }}
+    defaultMode: 0440
+    items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+{{- end -}}
+
+{{- define "sovra.opensearchAdmin.checksum" -}}
+{{- $m := include "sovra.tls.material" . | fromYaml -}}
+{{- if eq $m.mode "existing" -}}
+{{- printf "existing:%s" .Values.tls.existingSecrets.opensearchAdmin | sha256sum -}}
+{{- else -}}
+{{- printf "%s%s" $m.opensearchAdmin.crt $m.opensearchAdmin.key | sha256sum -}}
+{{- end -}}
 {{- end -}}

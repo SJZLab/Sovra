@@ -197,3 +197,13 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+sovra.secretChecksum (FTF-R008-P2b): a checksum of an operator Secret's current data (`lookup`), so a
+changed Secret rolls the pods that read it at start. Empty data (render-only tools, or the Secret
+not created yet) gives the checksum of nothing; never the data itself.
+*/ -}}
+{{- define "sovra.secretChecksum" -}}
+{{- $s := lookup "v1" "Secret" .root.Release.Namespace (index .root.Values.secrets .secret) -}}
+{{- (($s | default dict).data | default dict) | toJson | sha256sum -}}
+{{- end -}}

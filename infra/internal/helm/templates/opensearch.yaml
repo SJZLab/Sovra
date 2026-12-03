@@ -3,7 +3,10 @@ FTF-R008-P2a2b -- OpenSearch, Argilla's search engine only (Section 79.1), from 
 the compact placement: one node, its security plugin on, no demo configuration
 (DISABLE_INSTALL_DEMO_CONFIG), TLS on its HTTP and transport layers from the chart's certificate for
 `opensearch`, basic authentication only (no anonymous access), and two internal users from Secret
-files: `admin` (the operator's) and `argilla` (its own rg.* indices only). Its data is on its own
+files: `admin` (the operator's) and `argilla` (its own rg.* indices only). FTF-R008-P2b: the
+`security-admin` container applies those users and roles with the chart's admin certificate every
+time the pod starts, and a changed `secrets.opensearch` rolls the pod (its checksum below), so a
+rotated password replaces the old one; the node never seeds them from files. Its data is on its own
 volume. The root filesystem is read-only: an init container copies the image's config directory
 into a writable volume, and the start script writes the node and security configuration there.
 Only the Argilla server and worker reach it (NetworkPolicy).
@@ -49,7 +52,13 @@ spec:
       annotations:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "opensearch") }}
         checksum/start: {{ .Files.Get "files/opensearch/start.sh" | sha256sum }}
+        sovra.dev/opensearch-admin-checksum: {{ include "sovra.opensearchAdmin.checksum" . }}
+        sovra.dev/opensearch-users-checksum: {{ include "sovra.secretChecksum" (dict "root" . "secret" "opensearch") }}
     spec:
+      # The node's certificate names `opensearch`: inside the pod that name is its own loopback, so
+      # the readiness probe and the security admin verify it before the Service has an endpoint.
+      hostAliases:
+        - {ip: 127.0.0.1, hostnames: [opensearch]}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -95,7 +104,22 @@ spec:
             - {name: tmp, mountPath: /tmp}
             - {name: start, mountPath: /etc/sovra/start, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+        - name: security-admin
+          image: {{ .Values.images.opensearch }}
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, /etc/sovra/start/start.sh, admin]
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /usr/share/opensearch/config, readOnly: true}
+            - {name: placement-ca, mountPath: /usr/share/opensearch/config/sovra-ca, readOnly: true}
+            - {name: opensearch-admin, mountPath: /etc/sovra/opensearch-admin, readOnly: true}
+            - {name: admin-tmp, mountPath: /tmp}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
+        - {name: admin-tmp, emptyDir: {medium: Memory}}
+        {{- include "sovra.opensearchAdmin.volume" . | nindent 8 }}
         - {name: config, emptyDir: {}}
         - {name: logs, emptyDir: {}}
         - {name: tmp, emptyDir: {}}

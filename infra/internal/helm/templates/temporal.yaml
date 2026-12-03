@@ -8,7 +8,10 @@ pinned images of the compact placement:
   mutual TLS on its frontend under Temporal's own CA (it issued this server's certificate and the
   Factory API's client certificate and nothing else), and the history shard count from
   temporal.numHistoryShards, fixed when the cluster first starts (README.md, "Limits").
-Only the Factory API reaches the frontend (NetworkPolicy).
+Only the Factory API reaches the frontend (NetworkPolicy). FTF-R008-P2b (Control-plane ruling D2(a)):
+the frontend authorizes every call with Temporal's built-in authorizer and JWT claim mapper, the keys
+from OpenBao's identity token issuer (verified against the placement CA); its own system worker uses
+the internal frontend under Temporal's CA, with no user token.
 */ -}}
 {{- $env := list
       (dict "name" "SOVRA_DB_HOST" "value" .Values.provided.postgres.host)
@@ -130,6 +133,8 @@ spec:
             - {name: {{ .name }}, value: {{ .value | quote }}}
             {{- end }}
             - {name: NUM_HISTORY_SHARDS, value: {{ .Values.temporal.numHistoryShards | int | toString | quote }}}
+            - {name: SOVRA_TEMPORAL_JWKS_URL, value: "https://openbao:8200/v1/identity/oidc/.well-known/keys"}
+            - {name: SSL_CERT_FILE, value: /etc/sovra/placement-ca/ca.crt}
           ports:
             - {name: grpc-mtls, containerPort: 7233}
           readinessProbe:
@@ -145,10 +150,12 @@ spec:
             - {name: start, mountPath: /etc/sovra/start, readOnly: true}
             - {name: temporal-tls, mountPath: /etc/sovra/temporal-tls, readOnly: true}
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
         - {name: tmp, emptyDir: {}}
         - {name: config, emptyDir: {}}
+        {{- include "sovra.caVolume" . | nindent 8 }}
         - name: start
           configMap:
             name: {{ .Release.Name }}-temporal-start

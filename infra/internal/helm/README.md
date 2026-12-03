@@ -23,7 +23,8 @@ Each workload's pod template carries a checksum of its service's material, so a 
 **Your own PKI.** Set `tls.existingSecrets.enabled: true`, together with:
 - `tls.existingSecrets.caBundle`, a Secret with key `ca.crt`;
 - one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`;
-- `tls.existingSecrets.temporal.server` and `.client`: Temporal's certificate and the Factory API's client certificate, each with `ca.crt`, both issued by a CA that issues nothing else (see "Temporal").
+- `tls.existingSecrets.temporal.server`: Temporal's certificate with `ca.crt` (Temporal's CA) and `client-ca.crt` (the CA of the API's client certificate); `tls.existingSecrets.temporal.client`: the API's client certificate with `ca.crt` (Temporal's CA). Each CA issues nothing else (see "Temporal");
+- `tls.existingSecrets.opensearchAdmin`: OpenSearch's admin client certificate, subject `CN=sovra-opensearch-admin`, issued by the CA in `caBundle`.
 
 The chart then generates nothing, and the render fails if any name is missing.
 
@@ -141,7 +142,9 @@ The Factory's Argilla binding uses the endpoint `https://argilla:6900` with the 
 
 **Passwords.** The start scripts pass some credentials to a tool on its command line inside the pod (the Temporal schema tool, Argilla's owner creation, OpenSearch's password hashing), and write the Redis password into its configuration. Use passwords of letters, digits and `-_.~` only: no whitespace, quotes, `/` or other shell or regular-expression characters.
 
-**Rotating the OpenSearch passwords.** OpenSearch seeds its security index from the chart's files once, on its first start, and keeps it on its volume. Changing `secrets.opensearch` later has no effect on the users, so OpenSearch's readiness and Argilla then fail. The security admin tool cannot be used (no admin certificate is ever issued), so to rotate: change the Secret, delete the `opensearch-0` pod's volume (`data-opensearch-0`) and the pod, and let Argilla's indices be rebuilt from PostgreSQL.
+**OpenSearch's users and roles** (FTF-R008-P2b) are applied by the `security-admin` container of the OpenSearch pod every time the pod starts, with the chart's admin certificate (`CN=sovra-opensearch-admin`, the only admin DN, mounted nowhere else). The node never seeds them from files, so until that container has applied them the node is NotReady.
+
+**Rotating the OpenSearch passwords.** Change `secrets.opensearch`, then `helm upgrade`. The chart records a checksum of that Secret on the OpenSearch and Argilla pods, so both roll: the security admin applies the new passwords (the old ones are refused from then on) and Argilla starts with its new one. A render-only tool cannot see the Secret, so with one, restart those pods yourself.
 
 **Sizing.** OpenSearch holds the search indices of Argilla's review datasets (records and their vectors) and nothing else. `opensearch.heap` (512m) and `opensearch.storage` (5Gi) are sized for a small deployment: one Argilla server and small review datasets. Raise both for larger datasets; give the pod about twice the heap in memory. The indices can be rebuilt from Argilla's PostgreSQL database, so the volume holds no data that exists nowhere else.
 
@@ -149,13 +152,23 @@ The Factory's Argilla binding uses the endpoint `https://argilla:6900` with the 
 
 Temporal (FTF-R008-P2a2b) is the compact placement's pinned server image (1.24.2), one server, never the development-only auto-setup image. Before it starts, the `temporal-schema` Job (the pinned admin-tools image) creates or upgrades its two schemas. It uses its own PostgreSQL role `temporal` with the databases `temporal` and `temporal_visibility`, over TLS with the server's certificate and name verified.
 
-Its frontend (`temporal:7233`) requires mutual TLS under **Temporal's own CA**. That CA issued two certificates and nothing else: Temporal's own, and the Factory API's client certificate, mounted only in the API pods (`/etc/sovra/temporal-client`). No other workload's certificate is accepted there, because every other certificate comes from the placement CA. Only the Factory API may reach the frontend.
+Its frontend (`temporal:7233`) requires mutual TLS with a client certificate from **Temporal's client CA**, which issued one certificate: the Factory API's, mounted only in the API pods (`/etc/sovra/temporal-client`). Temporal's own certificate comes from **Temporal's CA**, which issued nothing else; its own services and its system worker reach each other, and its internal frontend, under that CA and never through the authorizer. No other certificate is accepted at the frontend. Only the Factory API may reach it.
+
+**Authorization (FTF-R008-P2b, Control-plane ruling D2(a)).** The frontend authorizes every call with Temporal's built-in authorizer and its default JWT claim mapper. A call must carry `authorization: Bearer <token>`, a JWT signed by OpenBao's identity token issuer (Temporal fetches the keys from `https://openbao:8200/v1/identity/oidc/.well-known/keys`, verified against the placement CA) whose `permissions` claim names the namespace and role, such as `sovra:write`. A call with no token, an expired token, a token for another namespace, or a read token attempting a write is refused. Until the keys are first fetched (OpenBao initialised and unsealed, and the key below created) every call is refused; Temporal then caches them and refreshes them every minute, so a later seal does not revoke a token already issued before it expires.
+
+After OpenBao's first install (see "OpenBao"), the operator, with a token that may write `identity/`:
+
+1. `bao write identity/oidc/key/temporal allowed_client_ids='*' rotation_period=24h verification_ttl=24h`
+2. one role per caller and role, each with a short `ttl` and a fixed claim, for example `bao write identity/oidc/role/temporal-sovra-write key=temporal ttl=10m template='{"permissions": ["sovra:write"]}'`, and an admin role (`["temporal-system:admin"]`) readable only under an operator policy, never by a Factory process;
+3. registers the namespace with an admin token: `temporal operator namespace create sovra --grpc-meta "authorization=Bearer <admin token>"` (plus the API's client certificate flags).
+
+A token is read from `identity/oidc/token/<role>` by an OpenBao identity (an entity), never by the root token.
 
 Its Secret: the `temporal` key of `secrets.database`.
 
-Only the frontend (`7233`) is a Service port. The server's other listeners (its internal gRPC ports, membership ports 6933–6939 and the frontend's HTTP API on 7243) are on the pod's address too; the default-deny NetworkPolicy admits only the API to 7233, so nothing reaches them from outside the pod.
+Only the frontend (`7233`) is a Service port. The server's other listeners (its internal frontend on 7236, its internal gRPC ports, membership ports 6933–6939 and the frontend's HTTP API on 7243) are on the pod's address too; the default-deny NetworkPolicy admits only the API to 7233, so nothing reaches them from outside the pod.
 
-With `tls.existingSecrets.temporal`, the chart cannot check your certificates: make sure the CA that issued them is not the one that issued the other services' certificates, and that the server and client Secrets name the same CA.
+With `tls.existingSecrets.temporal`, the chart cannot check your certificates: make sure Temporal's CA and its client CA are not the CA that issued the other services' certificates, and that each issued nothing else.
 
 `temporal-schema` is a Job: its pod template cannot change in place, so to upgrade the Temporal image, delete the completed Job before `helm upgrade` (it then runs again and upgrades the schema).
 
@@ -170,7 +183,7 @@ Temporal is deployed and reachable only with the API's client certificate, but n
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
 - **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).
 - **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-production-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
-- **Upgrading a release from before FTF-R008-P2a2b regenerates the TLS set.** Temporal's certificates do not exist yet, so the set is incomplete: the upgrade issues every certificate under new CAs, every TLS workload rolls, and OpenBao's change waits for the operator (see "OpenBao", "Upgrade").
+- **Upgrading a release from before FTF-R008-P2a2b, or from P2a2b to P2b, regenerates the TLS set.** Temporal's client CA and OpenSearch's admin certificate do not exist yet, so the set is incomplete: the upgrade issues every certificate under new CAs, every TLS workload rolls, and OpenBao's change waits for the operator (see "OpenBao", "Upgrade").
 - **Temporal's history shard count is fixed at first install.** `temporal.numHistoryShards` decides how Temporal partitions its history in PostgreSQL. Temporal cannot change it after the cluster's first start, and the chart does not guard an upgrade that changes it. Choose it before the first install (512 by default); changing it later means a new Temporal cluster with new databases.
 - **Single replicas, no availability claim, for the in-cluster components.** MLflow, OpenBao, Argilla (server and worker), Redis, OpenSearch and Temporal each run one replica. What their loss stops:
   - MLflow: model registration and tracking.
