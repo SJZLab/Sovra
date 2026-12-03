@@ -1,0 +1,112 @@
+{{- /*
+FTF-R008-P2a2b -- Argilla, the review and annotation service (REFERENCE_REPOSITORIES.md: self-hosted),
+from the pinned image of the compact placement: the server and its background worker. Every link is
+TLS: the server answers HTTPS only at the pod (argilla:6900), reaches its own role and database on
+the provided PostgreSQL with verify-full, Redis over TLS and OpenSearch over HTTPS, each verified.
+Every credential is a Secret file; the owner user is created at start without its key in any log.
+Only the Factory API reaches the server (NetworkPolicy).
+*/ -}}
+{{- $env := list
+      (dict "name" "SOVRA_DB_HOST" "value" .Values.provided.postgres.host)
+      (dict "name" "SOVRA_DB_PORT" "value" (toString (int .Values.provided.postgres.port)))
+      (dict "name" "PGSSLMODE" "value" "verify-full")
+      (dict "name" "PGSSLROOTCERT" "value" "/etc/sovra/provided-ca/ca.crt") }}
+{{- $secrets := list
+      (dict "secret" "database" "key" "argilla" "file" "sovra_db_argilla")
+      (dict "secret" "redis" "key" "argilla_password" "file" "sovra_redis_argilla")
+      (dict "secret" "opensearch" "key" "argilla_password" "file" "sovra_opensearch_argilla")
+      (dict "secret" "argilla" "key" "auth_secret_key" "file" "sovra_argilla_auth_secret_key")
+      (dict "secret" "argilla" "key" "owner_password" "file" "sovra_argilla_owner_password")
+      (dict "secret" "argilla" "key" "owner_api_key" "file" "sovra_argilla_owner_api_key") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-argilla-start
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "argilla") | nindent 4 }}
+data:
+  start.sh: |-
+{{ .Files.Get "files/argilla/start.sh" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argilla
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "argilla") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "argilla") | nindent 4 }}
+  ports:
+    - {name: https, port: 6900, targetPort: 6900}
+{{- range $role := list "server" "worker" }}
+{{- $name := eq $role "server" | ternary "argilla" "argilla-worker" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $ "name" $name) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $ "name" $name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" $ "name" $name) | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" $ "service" "argilla") }}
+        checksum/start: {{ $.Files.Get "files/argilla/start.sh" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: {{ $role }}
+          image: {{ $.Values.images.argilla }}
+          imagePullPolicy: {{ $.Values.images.pullPolicy }}
+          command: [/bin/bash, /etc/sovra/start/start.sh, {{ $role }}]
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+          {{- if eq $role "server" }}
+          ports:
+            - {name: https, containerPort: 6900}
+          readinessProbe:
+            httpGet:
+              path: /api/v1/version
+              port: 6900
+              scheme: HTTPS
+            periodSeconds: 5
+          {{- end }}
+          securityContext:
+            {{- include "sovra.containerSecurity" $ | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            {{- if eq $role "server" }}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            {{- end }}
+            - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: start
+          configMap:
+            name: {{ $.Release.Name }}-argilla-start
+        {{- if eq $role "server" }}
+        {{- include "sovra.tlsVolume" (dict "root" $ "service" "argilla") | nindent 8 }}
+        {{- end }}
+        {{- include "sovra.caVolume" $ | nindent 8 }}
+        {{- include "sovra.providedCaVolume" $ | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" $ "items" $secrets) | nindent 8 }}
+{{- end }}

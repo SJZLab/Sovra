@@ -11,7 +11,7 @@
 #
 # MLflow and OpenBao are FTF-R008-P2a2a; Argilla with its Redis and OpenSearch, and Temporal, are
 # FTF-R008-P2a2b; the GPU workers and serving are FTF-R008-P2c. The placement CA is the chart's
-# own render-time material (templates/_tls.tpl), not a workload.
+# own render-time material (templates/_tls.tpl), not a workload; so is Temporal's own CA.
 schema_version: 1
 placement_profile: INTERNAL_PRODUCTION
 host_count: 3
@@ -161,21 +161,35 @@ entries:
   - id: argilla
     kind: component_service
     owner: argilla
-    provision: deferred
-    deferred_to: FTF-R008-P2a2b
+    provision: deployed
     placement: isolated
+    workloads: [argilla, argilla-worker]
+    image: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
     auth: {method: api_key, principals: [sovra-owner], tls: true}
-    backup: deferred
+    backup: organisation (its PostgreSQL database is provided; its search indices are rebuilt from it)
     license: Apache-2.0
+    notes: >-
+      FTF-R008-P2a2b. The server and its background worker, one replica each, no availability
+      claim: while it is down the review queue is unavailable. HTTPS at the pod (argilla:6900), reached only by the Factory API;
+      its own PostgreSQL role and database (verify-full), its own Redis user over TLS and its own
+      OpenSearch user over HTTPS. The owner user is created at start without its key in any log.
   - id: temporal
     kind: component_service
     owner: temporal
-    provision: deferred
-    deferred_to: FTF-R008-P2a2b
+    provision: deployed
     placement: isolated
+    workloads: [temporal, temporal-schema]
+    image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
-    backup: deferred
+    backup: organisation (its PostgreSQL databases temporal and temporal_visibility are provided)
     license: MIT
+    notes: >-
+      FTF-R008-P2a2b. One server, no availability claim: while it is down no workflow starts or
+      progresses (no Factory workflow runs on it yet). The schema is created and upgraded by the
+      explicit temporal-schema Job (admin-tools), never auto-setup. Mutual TLS on the frontend
+      (temporal:7233) under Temporal's own CA, which issued its certificate and the Factory API's
+      client certificate and nothing else; its own PostgreSQL role and databases over verified
+      TLS. The history shard count (temporal.numHistoryShards, 512) is fixed at first start.
   - id: openbao
     kind: secret_store
     owner: platform
@@ -223,21 +237,30 @@ entries:
   - id: opensearch
     kind: search_engine
     owner: argilla
-    provision: deferred
-    deferred_to: FTF-R008-P2a2b
+    provision: deployed
     placement: isolated
+    workloads: [opensearch]
+    image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
     auth: {method: http_basic, principals: [admin, argilla], tls: true}
-    backup: deferred (Argilla rebuilds its indices from PostgreSQL)
+    backup: none (Argilla rebuilds its indices from PostgreSQL)
     license: Apache-2.0
+    notes: >-
+      FTF-R008-P2a2b. One node on its own volume (opensearch.storage, 5Gi; heap opensearch.heap,
+      512m), no availability claim. Security plugin on, no demo configuration, TLS on HTTP and
+      transport, no anonymous access; reached only by the Argilla server and worker.
   - id: redis
     kind: job_queue
     owner: argilla
-    provision: deferred
-    deferred_to: FTF-R008-P2a2b
+    provision: deployed
     placement: isolated
+    workloads: [redis]
+    image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
     auth: {method: acl_password, principals: [argilla], tls: true}
-    backup: deferred (Argilla's transient job queue)
+    backup: none (Argilla's transient job queue; no persistence, a restart loses queued jobs only)
     license: BSD-3-Clause
+    notes: >-
+      FTF-R008-P2a2b. TLS only (the plaintext port is 0), the default user off, one argilla user;
+      reached only by the Argilla server and worker.
 
   # -- Supporting platform dependencies --------------------------------------------------------------
   - id: organization-ca

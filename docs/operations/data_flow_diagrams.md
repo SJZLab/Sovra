@@ -112,7 +112,9 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
     manifest, which declares those stores, the identity provider (`identity`), the gateway
     (`gateway`), the in-cluster MLflow (`registry`, behind its default-deny gate) and OpenBao
-    (`secrets`, FTF-R008-P2a2a) and the API itself on their surfaces;
+    (`secrets`, FTF-R008-P2a2a), Argilla (`review`) and Temporal (`history`, mutual TLS under its
+    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Argilla's Redis and OpenSearch
+    serve Argilla only and no Factory process reaches them;
   - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
     for that manifest with the same function as this page (`strict_privacy_blockers`). It is
     blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed

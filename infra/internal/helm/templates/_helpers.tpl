@@ -163,6 +163,7 @@ sovra.network.
 sovra.productionGuards: what the static proof checks on the CI values, enforced for any values.
 - the API and the web run at least two replicas (Section 71.1);
 - every third-party image is pinned by digest;
+- Temporal's history shard count is a whole number of at least 1 (it is fixed at first start);
 - without the stand-ins, none of the provided networks (stores, identity provider, gateway)
   overlaps the cluster's Service or pod network (an ipBlock egress there would reach in-cluster
   pods).
@@ -171,10 +172,14 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 {{- if or (lt (int .Values.replicas.api) 2) (lt (int .Values.replicas.web) 2) -}}
 {{- fail "replicas.api and replicas.web must each be at least 2" -}}
 {{- end -}}
-{{- range $name := list "postgres" "seaweedfs" -}}
+{{- range $name := list "postgres" "seaweedfs" "argilla" "redis" "opensearch" "temporal" "temporalAdminTools" -}}
 {{- if not (regexMatch "^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$" (index $.Values.images $name)) -}}
 {{- fail (printf "images.%s must be pinned by digest (name@sha256:...)" $name) -}}
 {{- end -}}
+{{- end -}}
+{{- $shards := .Values.temporal.numHistoryShards -}}
+{{- if not (and (regexMatch "^[0-9]+$" (toString $shards)) (ge (int $shards) 1)) -}}
+{{- fail "temporal.numHistoryShards must be a whole number of at least 1 (it is fixed when the cluster first starts)" -}}
 {{- end -}}
 {{- if not .Values.providedStandIn.enabled -}}
 {{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") -}}

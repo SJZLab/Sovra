@@ -131,6 +131,10 @@ TLS_PODS = {
     "seaweedfs-mlflow",
     "mlflow",
     "openbao",
+    "argilla",
+    "redis",
+    "opensearch",
+    "temporal",
 }
 # The links the chart allows, (from, to, port): nothing else.
 LINKS = {
@@ -146,6 +150,16 @@ LINKS = {
     # Component links: always by pod label, both ways (the component is this chart's own).
     ("factory-api", "mlflow", 5443),
     ("factory-api", "openbao", 8200),
+    ("factory-api", "argilla", 6900),
+    ("factory-api", "temporal", 7233),
+    ("argilla", "postgres", 5432),
+    ("argilla", "redis", 6379),
+    ("argilla", "opensearch", 9200),
+    ("argilla-worker", "postgres", 5432),
+    ("argilla-worker", "redis", 6379),
+    ("argilla-worker", "opensearch", 9200),
+    ("temporal", "postgres", 5432),
+    ("temporal-schema", "postgres", 5432),
 }
 # The API's links to the organisation's identity provider and LiteLLM gateway: an ipBlock of each
 # one's declared network, its port only. In CI both are one stub outside the release.
@@ -162,11 +176,27 @@ PROVIDED_ML_S3_PORT = int(_P["objectStore"]["mlflow"]["port"])
 PROVIDED_LINKS = {
     *(
         (src, "cidr:" + _P["network"], PROVIDED_PG_PORT)
-        for src in ("factory-api", "factory-migrate", "training-worker", "mlflow")
+        for src in (
+            "factory-api",
+            "factory-migrate",
+            "training-worker",
+            "mlflow",
+            "argilla",
+            "argilla-worker",
+            "temporal",
+            "temporal-schema",
+        )
     ),
     *((src, "cidr:" + _P["network"], PROVIDED_ML_S3_PORT) for src in ("mlflow", "mlflow-bucket")),
     ("factory-api", "mlflow", 5443),
     ("factory-api", "openbao", 8200),
+    ("factory-api", "argilla", 6900),
+    ("factory-api", "temporal", 7233),
+    *(
+        (src, "redis" if port == 6379 else "opensearch", port)
+        for src in ("argilla", "argilla-worker")
+        for port in (6379, 9200)
+    ),
     *(
         (src, "cidr:" + _P["network"], PROVIDED_S3_PORT)
         for src in ("factory-api", "factory-buckets", "training-worker")
@@ -478,6 +508,93 @@ def check_rendered(docs: Docs) -> list[str]:
         and "tls_disable" not in bao_config,
         "OpenBao does not serve only its chart's TLS listener",
     )
+
+    # FTF-R008-P2a2b: Redis serves TLS only (its plaintext port 0, the default user off); OpenSearch
+    # has its security plugin on, TLS on HTTP and transport, no anonymous access and no demo
+    # configuration; Argilla serves HTTPS and reaches Redis and OpenSearch over verified TLS;
+    # Temporal requires a client certificate on its frontend, reaches PostgreSQL over verified TLS,
+    # is never the auto-setup image, and its schema is the explicit Job's (over verified TLS).
+    def script(suffix: str, key: str = "start.sh") -> str:
+        return next(
+            (
+                d["data"].get(key, "")
+                for d in by_kind(docs, "ConfigMap")
+                if d["metadata"]["name"].endswith(suffix)
+            ),
+            "",
+        )
+
+    redis_start = script("-redis-start")
+    redis_conf = redis_start.split("cat > /tmp/redis.conf <<CONF", 1)[-1].split("CONF\n", 1)[0]
+    check(
+        "R04",
+        all(
+            ln in redis_conf.splitlines()
+            for ln in ("port 0", "tls-port 6379", "tls-cert-file $T/tls.crt", "user default off")
+        )
+        and (containers.get("redis") or {}).get("command")
+        == ["/bin/sh", "/etc/sovra/start/start.sh"],
+        "Redis does not serve TLS only, with the default user off",
+    )
+    os_start = script("-opensearch-start")
+    os_env = env_of(containers.get("opensearch") or {})
+    check(
+        "R04",
+        "plugins.security.ssl.http.enabled: true" in os_start
+        and "plugins.security.ssl.transport.pemcert_filepath: sovra-tls/tls.crt" in os_start
+        and "anonymous_auth_enabled: false" in os_start
+        and "plugins.security.disabled" not in os_start
+        and os_env.get("DISABLE_INSTALL_DEMO_CONFIG") == "true",
+        "OpenSearch without its security plugin's TLS and authentication, or with its demo configuration",
+    )
+    ag_start = script("-argilla-start")
+    argilla = containers.get("argilla") or {}
+    check(
+        "R04",
+        "UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt" in ag_start
+        and "UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key" in ag_start
+        and (argilla.get("readinessProbe") or {}).get("httpGet", {}).get("scheme") == "HTTPS",
+        "Argilla does not serve HTTPS with its certificate",
+    )
+    check(
+        "R04",
+        'ARGILLA_REDIS_URL="rediss://' in ag_start
+        and "ssl_cert_reqs=required&ssl_check_hostname=true" in ag_start
+        and 'ARGILLA_ELASTICSEARCH="https://' in ag_start
+        and "ARGILLA_ELASTICSEARCH_SSL_VERIFY=true" in ag_start,
+        "Argilla does not reach Redis and OpenSearch over verified TLS",
+    )
+    t_start = script("-temporal-start")
+    t_schema = script("-temporal-start", "schema.sh")
+    t_env = env_of(containers.get("temporal") or {})
+    check(
+        "R04",
+        "export TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true" in t_start
+        and "TEMPORAL_TLS_FRONTEND_CERT=$T/tls.crt" in t_start
+        and "export SQL_TLS_ENABLED=true SQL_CA=/etc/sovra/provided-ca/ca.crt SQL_HOST_VERIFICATION=true"
+        in t_start,
+        "Temporal does not require a client certificate, or reaches PostgreSQL without verified TLS",
+    )
+    check(
+        "R04",
+        "--tls --tls-ca-file /etc/sovra/provided-ca/ca.crt" in t_schema
+        and "--tls-disable-host-verification" not in t_schema,
+        "the Temporal schema Job reaches PostgreSQL without verified TLS",
+    )
+    images = [c["image"] for _, tmpl in pods for c in tmpl["spec"]["containers"]]
+    check(
+        "R04",
+        not any("auto-setup" in i for i in images)
+        and (containers.get("temporal-schema") or {}).get("command")
+        == ["/bin/sh", "/etc/sovra/start/schema.sh"],
+        "Temporal's schema is not the explicit Job's (or an auto-setup image is deployed)",
+    )
+    check(
+        "R04",
+        t_env.get("NUM_HISTORY_SHARDS") == "512",
+        "Temporal's history shard count is not the chart value (512)",
+    )
+
     # Control-plane condition (2026-12-03): every PostgreSQL client is verify-full with a root
     # certificate, wherever an sslmode could be set (PGSSLMODE, or a URL / argument naming one),
     # and every S3 client uses HTTPS with a CA bundle. Anything weaker is RED.
@@ -503,7 +620,7 @@ def check_rendered(docs: Docs) -> list[str]:
         for port in svc["spec"]["ports"]:
             check(
                 "R04",
-                port.get("name") in ("https", "s3-https", "postgres"),
+                port.get("name") in ("https", "s3-https", "postgres", "redis-tls", "grpc-mtls"),
                 f"service {svc['metadata']['name']}: port {port.get('name')} is not a TLS port",
             )
 
@@ -554,6 +671,8 @@ def certificates(docs: Docs) -> tuple[Any, dict[str, Any]]:
     certs = {}
     for d in by_kind(docs, "Secret"):
         data = d.get("data") or {}
+        if "sovra.dev/temporal-tls" in d["metadata"].get("labels", {}):
+            continue  # Temporal's own CA set (check_temporal_certificates)
         if d.get("type") == "kubernetes.io/tls":
             certs[d["metadata"]["labels"]["app.kubernetes.io/name"]] = (
                 x509.load_pem_x509_certificate(base64.b64decode(data["tls.crt"]))
@@ -578,8 +697,10 @@ def check_certificates(docs: Docs) -> list[str]:
         return ["R06: not exactly one CA Secret"]
     if set(ca_secrets[0]["data"]) != {"ca.crt"}:
         errors.append("R06: the CA Secret holds more than its certificate")
-    if set(certs) != TLS_PODS:
-        errors.append(f"R06: certificates for {sorted(certs)}, not {sorted(TLS_PODS)}")
+    if set(certs) != TLS_PODS - {"temporal"}:
+        errors.append(
+            f"R06: certificates for {sorted(certs)}, not {sorted(TLS_PODS - {'temporal'})}"
+        )
     for svc, cert in certs.items():
         try:
             ca.public_key().verify(
@@ -604,6 +725,88 @@ def check_certificates(docs: Docs) -> list[str]:
         want_ips = {"127.0.0.1"} if loopback else set()
         if names != want_names or ips != want_ips:
             errors.append(f"R06: {svc} names {sorted(names | ips)}, not its own in-cluster names")
+    errors.extend(check_temporal_certificates(docs, ca))
+    return errors
+
+
+def _issued_by(cert: Any, ca: Any) -> bool:
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    try:
+        ca.public_key().verify(
+            cert.signature,
+            cert.tbs_certificate_bytes,
+            padding.PKCS1v15(),
+            cert.signature_hash_algorithm,
+        )
+    except Exception:  # noqa: BLE001 - any verification failure means "not issued by"
+        return False
+    return True
+
+
+def check_temporal_certificates(docs: Docs, placement_ca: Any) -> list[str]:
+    """R06 (FTF-R008-P2a2b): Temporal's own CA issued exactly Temporal's server certificate (its own
+    in-cluster names) and the Factory API's client certificate, and is not the placement CA; each
+    Secret is mounted by its one workload only, so no other certificate reaches the frontend."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    errors = []
+    parts = {
+        d["metadata"]["labels"]["sovra.dev/temporal-tls"]: d
+        for d in by_kind(docs, "Secret")
+        if "sovra.dev/temporal-tls" in d["metadata"].get("labels", {})
+    }
+    if set(parts) != {"server", "client"}:
+        return [f"R06: Temporal's TLS Secrets are {sorted(parts)}, not server and client"]
+    load = x509.load_pem_x509_certificate
+    cas = {base64.b64decode(d["data"]["ca.crt"]) for d in parts.values()}
+    if len(cas) != 1:
+        return ["R06: Temporal's server and client certificates name different CAs"]
+    tca = load(next(iter(cas)))
+    if tca.public_bytes(serialization.Encoding.DER) == placement_ca.public_bytes(
+        serialization.Encoding.DER
+    ):
+        errors.append(
+            "R06: Temporal's CA is the placement CA (any workload's certificate would be accepted)"
+        )
+    server = load(base64.b64decode(parts["server"]["data"]["tls.crt"]))
+    client = load(base64.b64decode(parts["client"]["data"]["tls.crt"]))
+    for what, cert in (("server", server), ("client", client)):
+        if not _issued_by(cert, tca):
+            errors.append(f"R06: Temporal's {what} certificate is not issued by Temporal's CA")
+        if _issued_by(cert, placement_ca):
+            errors.append(f"R06: Temporal's {what} certificate is issued by the placement CA")
+    names = set(
+        server.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value.get_values_for_type(x509.DNSName)
+    )
+    own = {
+        "temporal",
+        f"temporal.{NAMESPACE}",
+        f"temporal.{NAMESPACE}.svc",
+        f"temporal.{NAMESPACE}.svc.cluster.local",
+    }
+    if names != own:
+        errors.append(
+            f"R06: Temporal's certificate names {sorted(names)}, not its own in-cluster names"
+        )
+    cn = client.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+    if [a.value for a in cn] != ["factory-api"]:
+        errors.append("R06: Temporal's client certificate is not the Factory API's")
+    # Each Secret is mounted by its one workload only.
+    mounted: dict[str, set[str]] = {"server": set(), "client": set()}
+    names_of = {d["metadata"]["name"]: part for part, d in parts.items()}
+    for name, tmpl in workloads(docs):
+        for v in tmpl["spec"].get("volumes") or []:
+            part = names_of.get((v.get("secret") or {}).get("secretName", ""))
+            if part:
+                mounted[part].add(name)
+    if mounted != {"server": {"temporal"}, "client": {"factory-api"}}:
+        errors.append(
+            f"R06: Temporal's TLS Secrets are mounted by {mounted}, not temporal and factory-api only"
+        )
     return errors
 
 
@@ -731,6 +934,14 @@ def check_boundary(docs: Docs) -> list[str]:
             url = e.get(var, "")
             if not url or pb.classify_destination(boundary, surface, url).endpoint is None:
                 errors.append(f"R09: the API's {var} is not declared on the `{surface}` surface")
+        # FTF-R008-P2a2b: Argilla on `review`, Temporal on `history` (the certified component-health
+        # mapping's surfaces; no surface is added).
+        for surface, url in (
+            ("review", "https://argilla:6900/api/v1/version"),
+            ("history", "tcp://temporal:7233"),
+        ):
+            if pb.classify_destination(boundary, surface, url).endpoint is None:
+                errors.append(f"R09: {url} is not declared on the `{surface}` surface")
     for name, tmpl in workloads(docs):
         e = env_of(tmpl["spec"]["containers"][0])
         if name in BOUNDARY_PROCESSES:
@@ -922,6 +1133,26 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         ["--set", "providedStandIn.enabled=true"],
         "providedStandIn.enabled is refused",
     ),
+    (
+        "no Temporal history shards",
+        ["--set", "temporal.numHistoryShards=0"],
+        "temporal.numHistoryShards must be a whole number of at least 1",
+    ),
+    (
+        "a fractional Temporal history shard count",
+        ["--set", "temporal.numHistoryShards=2.5"],
+        "temporal.numHistoryShards must be a whole number of at least 1",
+    ),
+    (
+        "an Argilla image by tag",
+        ["--set", "images.argilla=argilla/argilla-server:v2.8.0"],
+        "images.argilla must be pinned by digest",
+    ),
+    (
+        "a Temporal admin-tools image by tag",
+        ["--set", "images.temporalAdminTools=temporalio/admin-tools:1.24.2"],
+        "images.temporalAdminTools must be pinned by digest",
+    ),
 ]
 
 
@@ -1089,6 +1320,63 @@ def _bao_plaintext(docs: Docs) -> None:
     cm["data"]["config.hcl"] = cm["data"]["config.hcl"].replace(
         "  tls_min_version", "  tls_disable     = true\n  tls_min_version", 1
     )
+
+
+def _script(docs: Docs, suffix: str, old: str, new: str, key: str = "start.sh") -> None:
+    cm = next(d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith(suffix))
+    assert old in cm["data"][key], old
+    cm["data"][key] = cm["data"][key].replace(old, new)
+
+
+def _temporal_client_from_placement(docs: Docs) -> None:
+    """The API's Temporal client certificate swapped for one the placement CA issued."""
+    placement = next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d.get("type") == "kubernetes.io/tls"
+        and d["metadata"]["labels"].get("app.kubernetes.io/name") == "mlflow"
+        and "sovra.dev/temporal-tls" not in d["metadata"]["labels"]
+    )
+    client = next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d["metadata"].get("labels", {}).get("sovra.dev/temporal-tls") == "client"
+    )
+    client["data"]["tls.crt"] = placement["data"]["tls.crt"]
+
+
+def _temporal_ca_is_placement(docs: Docs) -> None:
+    """Temporal's server and client Secrets name the placement CA."""
+    placement_ca = next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d.get("type") != "kubernetes.io/tls" and "ca.crt" in (d.get("data") or {})
+    )
+    for d in by_kind(docs, "Secret"):
+        if "sovra.dev/temporal-tls" in d["metadata"].get("labels", {}):
+            d["data"]["ca.crt"] = placement_ca["data"]["ca.crt"]
+
+
+def _temporal_client_elsewhere(docs: Docs) -> None:
+    """MLflow also mounts the API's Temporal client certificate."""
+    client = next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d["metadata"].get("labels", {}).get("sovra.dev/temporal-tls") == "client"
+    )
+    dep = _first(docs, "Deployment", "mlflow")
+    dep["spec"]["template"]["spec"]["volumes"].append(
+        {"name": "temporal-tls", "secret": {"secretName": client["metadata"]["name"]}}
+    )
+
+
+def _boundary_line(docs: Docs, old: str, new: str) -> None:
+    cm = next(
+        d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith("-private-boundary")
+    )
+    text = cm["data"]["private_data_plane.yaml"]
+    assert old in text, old
+    cm["data"]["private_data_plane.yaml"] = text.replace(old, new)
 
 
 def _no_deny(docs: Docs) -> None:
@@ -1292,6 +1580,121 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R04", "OpenBao with a plaintext listener", _bao_plaintext),
     (
         "R04",
+        "Redis with its plaintext port open",
+        lambda d: _script(d, "-redis-start", "\nport 0\n", "\nport 6380\n"),
+    ),
+    (
+        "R04",
+        "Redis with its default user on",
+        lambda d: _script(d, "-redis-start", "user default off", "user default on nopass ~* +@all"),
+    ),
+    (
+        "R04",
+        "OpenSearch with its security plugin disabled",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            "discovery.type: single-node",
+            "discovery.type: single-node\nplugins.security.disabled: true",
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch with anonymous access",
+        lambda d: _script(
+            d, "-opensearch-start", "anonymous_auth_enabled: false", "anonymous_auth_enabled: true"
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch with its demo configuration",
+        lambda d: _set_env(d, "StatefulSet", "opensearch", "DISABLE_INSTALL_DEMO_CONFIG", "false"),
+    ),
+    (
+        "R04",
+        "Argilla serving plain HTTP",
+        lambda d: _script(
+            d,
+            "-argilla-start",
+            "export UVICORN_PORT=6900 UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key",
+            "export UVICORN_PORT=6900",
+        ),
+    ),
+    (
+        "R04",
+        "Argilla reaching Redis without TLS",
+        lambda d: _script(
+            d, "-argilla-start", 'ARGILLA_REDIS_URL="rediss://', 'ARGILLA_REDIS_URL="redis://'
+        ),
+    ),
+    (
+        "R04",
+        "Argilla not verifying OpenSearch",
+        lambda d: _script(
+            d,
+            "-argilla-start",
+            "ARGILLA_ELASTICSEARCH_SSL_VERIFY=true",
+            "ARGILLA_ELASTICSEARCH_SSL_VERIFY=false",
+        ),
+    ),
+    (
+        "R04",
+        "Argilla's database not verify-full",
+        lambda d: _set_env(d, "Deployment", "argilla", "PGSSLMODE", "require"),
+    ),
+    (
+        "R04",
+        "Temporal not requiring a client certificate",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "export TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true",
+            "export TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=false",
+        ),
+    ),
+    (
+        "R04",
+        "Temporal reaching PostgreSQL without host verification",
+        lambda d: _script(
+            d, "-temporal-start", "SQL_HOST_VERIFICATION=true", "SQL_HOST_VERIFICATION=false"
+        ),
+    ),
+    (
+        "R04",
+        "the Temporal schema Job without TLS",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            " --tls --tls-ca-file /etc/sovra/provided-ca/ca.crt",
+            "",
+            key="schema.sh",
+        ),
+    ),
+    (
+        "R04",
+        "Temporal from the auto-setup image",
+        lambda d: _container(d, "Deployment", "temporal").update(
+            image="temporalio/auto-setup@sha256:" + "0" * 64
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's history shards not the chart value",
+        lambda d: _set_env(d, "Deployment", "temporal", "NUM_HISTORY_SHARDS", "4"),
+    ),
+    (
+        "R06",
+        "the API's Temporal client certificate from the placement CA",
+        _temporal_client_from_placement,
+    ),
+    ("R06", "Temporal's CA being the placement CA", _temporal_ca_is_placement),
+    (
+        "R06",
+        "another workload mounting the API's Temporal client certificate",
+        _temporal_client_elsewhere,
+    ),
+    (
+        "R04",
         "OpenBao's Service publishing a pod that is not Ready",
         lambda d: _first(d, "Service", "openbao")["spec"].update(publishNotReadyAddresses=True),
     ),
@@ -1328,6 +1731,24 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R08", "the DNS peer in every namespace", _dns_any_namespace),
     ("R09", "the boundary admitting every network", _boundary_public),
     ("R09", "the identity provider not declared on the boundary", _idp_undeclared),
+    (
+        "R09",
+        "Argilla not declared on the review surface",
+        lambda d: _boundary_line(
+            d,
+            "{name: argilla, scheme: https, host: argilla, port: 6900",
+            "{name: argilla, scheme: https, host: argilla, port: 6901",
+        ),
+    ),
+    (
+        "R09",
+        "Temporal not declared on the history surface",
+        lambda d: _boundary_line(
+            d,
+            "{name: temporal, scheme: tcp, host: temporal, port: 7233",
+            "{name: temporal, scheme: tcp, host: temporal, port: 7234",
+        ),
+    ),
     (
         "R09",
         "the model gateway not on its declared endpoint",
@@ -1685,6 +2106,13 @@ def create_secrets() -> dict[str, dict[str, str]]:
             "flask_secret_key": secrets.token_hex(32),
             "kek_passphrase": secrets.token_hex(32),
         },
+        "sovra-argilla": {
+            "auth_secret_key": secrets.token_hex(32),
+            "owner_password": pw(),
+            "owner_api_key": "argilla." + secrets.token_hex(24),
+        },
+        "sovra-redis": {"argilla_password": pw()},
+        "sovra-opensearch": {"admin_password": pw(), "argilla_password": pw()},
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
     }
@@ -1805,7 +2233,7 @@ def wait_release() -> subprocess.CompletedProcess[str]:
         ["wait", "--for=condition=Available", "deployment", "--all", "--timeout=900s"],
         *(
             ["rollout", "status", f"statefulset/{name}", "--timeout=900s"]
-            for name in ("postgres", "seaweedfs-factory", "seaweedfs-mlflow")
+            for name in ("postgres", "seaweedfs-factory", "seaweedfs-mlflow", "opensearch")
         ),
         [
             "wait",
@@ -1813,6 +2241,7 @@ def wait_release() -> subprocess.CompletedProcess[str]:
             "job/factory-migrate",
             "job/factory-buckets",
             "job/mlflow-bucket",
+            "job/temporal-schema",
             "--timeout=900s",
         ],
     ]
@@ -1845,7 +2274,7 @@ def tls_state() -> tuple[dict[str, str], dict[str, str]]:
             json.dumps(x.get("data") or {}, sort_keys=True).encode()
         ).hexdigest()
         for x in secrets
-        if x["metadata"]["name"].startswith(f"{RELEASE}-tls-")
+        if x["metadata"]["name"].startswith((f"{RELEASE}-tls-", f"{RELEASE}-temporal-tls-"))
     }
     kinds = json.loads(kube("get", "deployments,statefulsets", "-o", "json").stdout or "{}")
     sums = {}
@@ -2483,6 +2912,233 @@ except urllib.error.HTTPError as e:
     )
 
 
+def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[str, str]) -> str:
+    """Run `command` in a fresh pod carrying the Factory API's pod labels (so the release's
+    NetworkPolicies treat it as the API: default deny, DNS, and the API's links only) with each
+    Secret in `mounts` (Secret name -> path) mounted read-only, and return its logs. It has no
+    port and ends within seconds; it is deleted when it ends."""
+    spec = {
+        "metadata": {
+            "labels": {
+                "app.kubernetes.io/instance": RELEASE,
+                "app.kubernetes.io/name": "factory-api",
+                "sovra.dev/probe": "temporal",
+            }
+        },
+        "spec": {
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "fsGroup": 1000,
+            },
+            "containers": [
+                {
+                    "name": name,
+                    "image": image,
+                    "command": command,
+                    "volumeMounts": [
+                        {"name": f"s{i}", "mountPath": path, "readOnly": True}
+                        for i, path in enumerate(mounts.values())
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": f"s{i}", "secret": {"secretName": secret}}
+                for i, secret in enumerate(mounts)
+            ],
+        },
+    }
+    phase, logs = run_to_end(name, [f"--image={image}", f"--overrides={json.dumps(spec)}"])
+    return logs + ("" if phase == "Succeeded" else f"\nphase={phase}")
+
+
+def argilla_live(creds: dict[str, dict[str, str]]) -> None:
+    """L13: the Factory API reaches Argilla over verified TLS through the product's own Argilla
+    client (packages/integrations/argilla) with the owner key; Argilla refuses a call without a
+    key; Redis refuses plaintext and an unauthenticated client; OpenSearch refuses plaintext and
+    anonymous access; Argilla's server and worker are up on their TLS links; nothing outside the
+    release, and not the API, reaches Redis or OpenSearch."""
+    key = creds["sovra-argilla"]["owner_api_key"]
+    tag = secrets.token_hex(4)
+    out = exec_py(
+        "factory-api",
+        f"""
+import ipaddress, ssl, urllib.error, urllib.request
+from packages.integrations.argilla.client import ArgillaClient
+from packages.security.url_policy import ConnectionPolicy
+policy = ConnectionPolicy(name="argilla-binding", allowed_schemes=frozenset({{"https"}}), allowed_ports=frozenset({{6900}}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
+c = ArgillaClient("https://argilla:6900", policy, api_key={key!r})
+try:
+    version = c.get_version().get("version", "")
+    ws = c.ensure_workspace("chart-proof-{tag}")
+    names = [w.name for w in c.list_workspaces_me()]
+    print("client=ok:" + version + ":" + str("chart-proof-{tag}" in names))
+except Exception as e:
+    print("client=error:" + type(e).__name__ + ":" + str(e)[:200])
+try:
+    urllib.request.urlopen("https://argilla:6900/api/v1/me", timeout=10)
+    print("anonymous=200")
+except urllib.error.HTTPError as e:
+    print("anonymous=" + str(e.code))
+except Exception as e:
+    print("anonymous=error:" + type(e).__name__)
+""",
+    )
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L13",
+        "the Factory API's Argilla client reaches Argilla over verified TLS with the owner key (version, workspace created and listed)",
+        lines.get("client", "").startswith("ok:2.8.0:True"),
+        out,
+    )
+    live_check(
+        "L13", "Argilla refuses a call without a key (401)", lines.get("anonymous") == "401", out
+    )
+    rp = creds["sovra-redis"]["argilla_password"]
+    stores = exec_py(
+        "argilla",
+        f"""
+import base64, socket, ssl, urllib.error, urllib.request
+ca = ssl.create_default_context(cafile="/etc/sovra/placement-ca/ca.crt")
+def plain(host, port, data):
+    try:
+        s = socket.create_connection((host, port), timeout=5); s.sendall(data); r = s.recv(64); s.close()
+        return "read:" + r[:16].decode("latin-1")
+    except Exception as e:
+        return "error:" + type(e).__name__
+def tls_redis(cmds):
+    s = ca.wrap_socket(socket.create_connection(("redis", 6379), timeout=5), server_hostname="redis")
+    s.sendall(cmds); r = s.recv(256).decode("latin-1"); s.close(); return r.replace("\\r\\n", "|")
+print("redis_plain=" + plain("redis", 6379, b"PING\\r\\n"))
+print("redis_noauth=" + tls_redis(b"PING\\r\\n"))
+print("redis_auth=" + tls_redis(("AUTH argilla " + {rp!r} + "\\r\\nPING\\r\\n").encode()).replace({rp!r}, "x"))
+print("os_plain=" + plain("opensearch", 9200, b"GET / HTTP/1.0\\r\\n\\r\\n"))
+try:
+    urllib.request.urlopen("https://opensearch:9200/", timeout=10, context=ca); print("os_anonymous=200")
+except urllib.error.HTTPError as e:
+    print("os_anonymous=" + str(e.code))
+""",
+    )
+    sl = dict(ln.split("=", 1) for ln in stores.splitlines() if "=" in ln)
+    live_check(
+        "L13",
+        "Redis: plaintext is not answered, an unauthenticated TLS client is refused (NOAUTH), the argilla user is (PONG)",
+        "+PONG" not in sl.get("redis_plain", "")
+        and sl.get("redis_noauth", "").startswith("-NOAUTH")
+        and "+PONG" in sl.get("redis_auth", ""),
+        stores,
+    )
+    live_check(
+        "L13",
+        "OpenSearch: plaintext is not answered as HTTP, anonymous HTTPS is refused (401)",
+        not sl.get("os_plain", "").startswith("read:HTTP/1.") and sl.get("os_anonymous") == "401",
+        stores,
+    )
+    worker = kube("get", "deploy/argilla-worker", "-o", "jsonpath={.status.availableReplicas}")
+    live_check(
+        "L13",
+        "Argilla's worker is up on its TLS links (PostgreSQL, Redis, OpenSearch)",
+        worker.stdout.strip() == "1",
+        worker.stdout + worker.stderr,
+    )
+    probe = "import socket\nfor h, p in (('argilla', 6900), ('redis', 6379), ('opensearch', 9200)):\n    try:\n        socket.create_connection((h, p), timeout=5).close()\n        print(h + '=reached')\n    except OSError as e:\n        print(h + '=blocked:' + type(e).__name__)"
+    outside = probe_pod("argilla-outside-probe", probe)
+    live_check(
+        "L13",
+        "a pod outside the release reaches none of Argilla, Redis or OpenSearch (policy timeout)",
+        all(f"{h}=blocked:TimeoutError" in outside for h in ("argilla", "redis", "opensearch")),
+        outside,
+    )
+    api = exec_py(
+        "factory-api",
+        "import socket\nfor h, p in (('redis', 6379), ('opensearch', 9200)):\n    try:\n        socket.create_connection((h, p), timeout=5).close()\n        print(h + '=reached')\n    except OSError as e:\n        print(h + '=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L13",
+        "the API reaches neither Redis nor OpenSearch (they serve Argilla only)",
+        all(f"{h}=blocked:TimeoutError" in api for h in ("redis", "opensearch")),
+        api,
+    )
+
+
+TEMPORAL_HANDSHAKE = """
+import socket, ssl
+def hello(cert):
+    ctx = ssl.create_default_context(cafile="/etc/sovra/temporal-client/ca.crt")
+    ctx.set_alpn_protocols(["h2"])
+    if cert:
+        ctx.load_cert_chain("/etc/sovra/temporal-client/tls.crt", "/etc/sovra/temporal-client/tls.key")
+    try:
+        s = ctx.wrap_socket(socket.create_connection(("temporal", 7233), timeout=5), server_hostname="temporal")
+        s.sendall(b"PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\x00\\x00")
+        r = s.recv(64)
+        s.close()
+        return "read:%d:%s" % (len(r), r[3:4].hex())
+    except Exception as e:
+        return "error:" + type(e).__name__
+print("with_cert=" + hello(True))
+print("without_cert=" + hello(False))
+"""
+
+
+def temporal_live() -> None:
+    """L14: Temporal's frontend answers the Factory API's client certificate (from inside the API
+    pod, the certificate mounted there) and the cluster is SERVING to it; no certificate,
+    plaintext and a certificate from the placement CA are refused; nothing outside the release
+    reaches the frontend. No Factory workflow runs on Temporal yet (temporal_history_policy.py:
+    no product service builds Temporal requests), so no product client is exercised here."""
+    api = exec_py("factory-api", TEMPORAL_HANDSHAKE)
+    al = dict(ln.split("=", 1) for ln in api.splitlines() if "=" in ln)
+    live_check(
+        "L14",
+        "from the API pod: mTLS with its own client certificate is answered (an HTTP/2 SETTINGS frame); without it the handshake fails",
+        al.get("with_cert", "").startswith("read:")
+        and al["with_cert"].endswith(":04")
+        and not al.get("without_cert", "").endswith(":04"),
+        api,
+    )
+    client = f"{RELEASE}-temporal-tls-factory-api"
+    other = f"{RELEASE}-tls-mlflow"
+    health = (
+        'H="temporal operator cluster health --address temporal:7233 --tls-server-name temporal'
+        ' --tls-ca-path /f/ca.crt"; '
+        'echo "cert=$($H --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key 2>&1 | tail -n 1)"; '
+        'echo "nocert=$($H 2>&1 | tail -n 1)"; '
+        'echo "placement=$($H --tls-cert-path /o/tls.crt --tls-key-path /o/tls.key 2>&1 | tail -n 1)"; '
+        'echo "plain=$(temporal operator cluster health --address temporal:7233 2>&1 | tail -n 1)"'
+    )
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    # Temporal admits only the API's pods, so the CLI probe runs with the API's labels and only the
+    # Secrets it names: the API's client certificate (/f) and MLflow's placement-CA one (/o).
+    out = secret_probe_as_api(
+        "temporal-mtls-probe",
+        values["images"]["temporalAdminTools"],
+        ["sh", "-c", health],
+        {client: "/f", other: "/o"},
+    )
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L14",
+        "with the API's client certificate the cluster is SERVING; no certificate, a placement-CA certificate and plaintext are refused",
+        lines.get("cert", "").strip() == "SERVING"
+        and "failed reaching server" in lines.get("nocert", "")
+        and "failed reaching server" in lines.get("placement", "")
+        and "failed reaching server" in lines.get("plain", ""),
+        out,
+    )
+    outside = probe_pod(
+        "temporal-outside-probe",
+        "import socket\ntry:\n    socket.create_connection(('temporal', 7233), timeout=5).close()\n    print('temporal=reached')\nexcept OSError as e:\n    print('temporal=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L14",
+        "a pod outside the release cannot reach Temporal's frontend (policy timeout)",
+        "temporal=blocked:TimeoutError" in outside,
+        outside,
+    )
+
+
 _RESOLVE_CODE = """
 from datetime import datetime, timezone
 from app.litellm.connection_routes import _default_secret_manager_config
@@ -2533,6 +3189,8 @@ def run_live() -> int:
         live(creds)
         provided_links()
         mlflow_live(creds)
+        argilla_live(creds)
+        temporal_live()
         openbao_live()
         tls_upgrade(tag, extra)
     finally:

@@ -1,0 +1,158 @@
+{{- /*
+FTF-R008-P2a2b -- Temporal, the workflow service (REFERENCE_REPOSITORIES.md: self-hosted), from the
+pinned images of the compact placement:
+- temporal-schema: a one-shot Job (admin-tools) that creates or upgrades the default and visibility
+  schemas before the server starts (Control-plane ruling GAP B: never the development-only
+  auto-setup image);
+- temporal: one server, its own role and databases on the provided PostgreSQL over verified TLS,
+  mutual TLS on its frontend under Temporal's own CA (it issued this server's certificate and the
+  Factory API's client certificate and nothing else), and the history shard count from
+  temporal.numHistoryShards, fixed when the cluster first starts (README.md, "Limits").
+Only the Factory API reaches the frontend (NetworkPolicy).
+*/ -}}
+{{- $env := list
+      (dict "name" "SOVRA_DB_HOST" "value" .Values.provided.postgres.host)
+      (dict "name" "SOVRA_DB_PORT" "value" (toString (int .Values.provided.postgres.port))) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-temporal-start
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "temporal") | nindent 4 }}
+data:
+  start.sh: |-
+{{ .Files.Get "files/temporal/start.sh" | indent 4 }}
+  schema.sh: |-
+{{ .Files.Get "files/temporal/schema.sh" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: temporal-schema
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "temporal-schema") | nindent 4 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "temporal-schema") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: schema
+          image: {{ .Values.images.temporalAdminTools }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [/bin/sh, /etc/sovra/start/schema.sh]
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: start
+          configMap:
+            name: {{ .Release.Name }}-temporal-start
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "temporal" "file" "sovra_db_temporal"))) | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "temporal") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "temporal") | nindent 4 }}
+  ports:
+    - {name: grpc-mtls, port: 7233, targetPort: 7233}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "temporal") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "temporal") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "temporal") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.temporalTls.checksum" (dict "root" . "part" "server") }}
+        checksum/start: {{ .Files.Get "files/temporal/start.sh" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: config
+          image: {{ .Values.images.temporal }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [/bin/sh, /etc/sovra/start/start.sh, config]
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /sovra-config}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+      containers:
+        - name: temporal
+          image: {{ .Values.images.temporal }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [/bin/sh, /etc/sovra/start/start.sh]
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+            - {name: NUM_HISTORY_SHARDS, value: {{ .Values.temporal.numHistoryShards | int | toString | quote }}}
+          ports:
+            - {name: grpc-mtls, containerPort: 7233}
+          readinessProbe:
+            exec:
+              command: [/bin/sh, /etc/sovra/start/start.sh, health]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: config, mountPath: /etc/temporal/config}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: temporal-tls, mountPath: /etc/sovra/temporal-tls, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: config, emptyDir: {}}
+        - name: start
+          configMap:
+            name: {{ .Release.Name }}-temporal-start
+        {{- include "sovra.temporalTls.volume" (dict "root" . "part" "server") | nindent 8 }}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "temporal" "file" "sovra_db_temporal"))) | nindent 8 }}

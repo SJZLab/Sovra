@@ -1,0 +1,115 @@
+{{- /*
+FTF-R008-P2a2b -- OpenSearch, Argilla's search engine only (Section 79.1), from the pinned image of
+the compact placement: one node, its security plugin on, no demo configuration
+(DISABLE_INSTALL_DEMO_CONFIG), TLS on its HTTP and transport layers from the chart's certificate for
+`opensearch`, basic authentication only (no anonymous access), and two internal users from Secret
+files: `admin` (the operator's) and `argilla` (its own rg.* indices only). Its data is on its own
+volume. The root filesystem is read-only: an init container copies the image's config directory
+into a writable volume, and the start script writes the node and security configuration there.
+Only the Argilla server and worker reach it (NetworkPolicy).
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-opensearch-start
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "opensearch") | nindent 4 }}
+data:
+  start.sh: |-
+{{ .Files.Get "files/opensearch/start.sh" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "opensearch") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "opensearch") | nindent 4 }}
+  ports:
+    - {name: https, port: 9200, targetPort: 9200}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "opensearch") | nindent 4 }}
+spec:
+  serviceName: opensearch
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "opensearch") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "opensearch") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "opensearch") }}
+        checksum/start: {{ .Files.Get "files/opensearch/start.sh" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: config
+          image: {{ .Values.images.opensearch }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [/bin/sh, /etc/sovra/start/start.sh, config]
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /sovra-config}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+      containers:
+        - name: opensearch
+          image: {{ .Values.images.opensearch }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [/bin/sh, /etc/sovra/start/start.sh]
+          env:
+            - {name: DISABLE_INSTALL_DEMO_CONFIG, value: "true"}
+            - {name: OPENSEARCH_JAVA_OPTS, value: {{ printf "-Xms%s -Xmx%s" .Values.opensearch.heap .Values.opensearch.heap | quote }}}
+          ports:
+            - {name: https, containerPort: 9200}
+          readinessProbe:
+            exec:
+              command: [/bin/sh, /etc/sovra/start/start.sh, health]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /usr/share/opensearch/config}
+            - {name: tls, mountPath: /usr/share/opensearch/config/sovra-tls, readOnly: true}
+            - {name: placement-ca, mountPath: /usr/share/opensearch/config/sovra-ca, readOnly: true}
+            - {name: data, mountPath: /usr/share/opensearch/data}
+            - {name: logs, mountPath: /usr/share/opensearch/logs}
+            - {name: tmp, mountPath: /tmp}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: config, emptyDir: {}}
+        - {name: logs, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - name: start
+          configMap:
+            name: {{ .Release.Name }}-opensearch-start
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "opensearch") | nindent 8 }}
+        {{- include "sovra.caVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "opensearch" "key" "admin_password" "file" "sovra_opensearch_admin")
+              (dict "secret" "opensearch" "key" "argilla_password" "file" "sovra_opensearch_argilla"))) | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.opensearch.storage }}

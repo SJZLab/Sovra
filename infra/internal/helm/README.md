@@ -22,7 +22,8 @@ Each workload's pod template carries a checksum of its service's material, so a 
 
 **Your own PKI.** Set `tls.existingSecrets.enabled: true`, together with:
 - `tls.existingSecrets.caBundle`, a Secret with key `ca.crt`;
-- one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`.
+- one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`;
+- `tls.existingSecrets.temporal.server` and `.client`: Temporal's certificate and the Factory API's client certificate, each with `ca.crt`, both issued by a CA that issues nothing else (see "Temporal").
 
 The chart then generates nothing, and the render fails if any name is missing.
 
@@ -37,7 +38,7 @@ NetworkPolicies allow exactly those links:
 | `provided.postgres`, `provided.objectStore.factory`, `provided.network` | `data`, `training`, `registry` | without the stand-ins, an ipBlock of `provided.network` on each store's port |
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
-| `clusterServiceNetwork` | `preview`, `browser` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`) | the API only, to MLflow and OpenBao by pod label |
+| `clusterServiceNetwork` | `preview`, `browser` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`); `review` (Argilla, `argilla:6900`); `history` (Temporal, `temporal:7233`) | the API only, to MLflow, OpenBao, Argilla and Temporal by pod label |
 | `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
@@ -47,7 +48,8 @@ in-cluster ClusterIP Service needs its endpoints' network, not the Service netwo
 The chart refuses to render when a network is missing or `/0`, when `settings.oidc.tokenEndpoint`,
 `settings.oidc.jwksUri` or `settings.litellm.gatewayUrl` is not exactly `https://<host>:<port>/...`
 of its declared endpoint (port written out, no user info), when the gateway is not https, when
-fewer than two API or web replicas are set, when a third-party image is not pinned by digest, or when
+fewer than two API or web replicas are set, when a third-party image is not pinned by digest, when
+`temporal.numHistoryShards` is not a whole number of at least 1, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
 
 ## MLflow
@@ -120,6 +122,37 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 
 **After any other restart** (a node drain, an eviction), OpenBao is sealed again. The raft data survives on the PVC. Unseal it with the threshold number of keys; until then it is NotReady and secret-needing calls are refused.
 
+## Argilla, Redis and OpenSearch
+
+Argilla (FTF-R008-P2a2b) is the compact placement's pinned image (v2.8.0): the server and its background worker. The server answers HTTPS only, at the pod, on `argilla:6900`, and only the Factory API may reach it. Every link it has is TLS:
+- its own PostgreSQL role `argilla` and database `argilla` on the provided PostgreSQL, verify-full;
+- Redis (`redis:6379`), TLS only: the plaintext port is off, the default user is off, and its one user `argilla` has no administrative command;
+- OpenSearch (`opensearch:9200`), one node with its security plugin on and no demo configuration: TLS on HTTP and transport, basic authentication only, an `admin` user for the operator and an `argilla` user limited to Argilla's own `rg.*` indices.
+
+Redis and OpenSearch serve Argilla only: nothing else may reach them, the API included.
+
+Its Secrets:
+- `secrets.argilla`, with `auth_secret_key`, `owner_password` and `owner_api_key` (the owner user is created at start; its key is never written to a log);
+- `secrets.redis`, with `argilla_password`;
+- `secrets.opensearch`, with `admin_password` and `argilla_password`;
+- the `argilla` key of `secrets.database`.
+
+The Factory's Argilla binding uses the endpoint `https://argilla:6900` with the owner API key.
+
+**Sizing.** OpenSearch holds the search indices of Argilla's review datasets (records and their vectors) and nothing else. `opensearch.heap` (512m) and `opensearch.storage` (5Gi) are sized for a small deployment: one Argilla server and small review datasets. Raise both for larger datasets; give the pod about twice the heap in memory. The indices can be rebuilt from Argilla's PostgreSQL database, so the volume holds no data that exists nowhere else.
+
+## Temporal
+
+Temporal (FTF-R008-P2a2b) is the compact placement's pinned server image (1.24.2), one server, never the development-only auto-setup image. Before it starts, the `temporal-schema` Job (the pinned admin-tools image) creates or upgrades its two schemas. It uses its own PostgreSQL role `temporal` with the databases `temporal` and `temporal_visibility`, over TLS with the server's certificate and name verified.
+
+Its frontend (`temporal:7233`) requires mutual TLS under **Temporal's own CA**. That CA issued two certificates and nothing else: Temporal's own, and the Factory API's client certificate, mounted only in the API pods (`/etc/sovra/temporal-client`). No other workload's certificate is accepted there, because every other certificate comes from the placement CA. Only the Factory API may reach the frontend.
+
+Its Secret: the `temporal` key of `secrets.database`.
+
+**History shards.** `temporal.numHistoryShards` (512 by default) is fixed when the cluster first starts. It cannot be changed afterwards (see "Limits").
+
+No Factory workflow runs on Temporal yet: the Factory has no Temporal client in this release.
+
 ## Limits
 
 - **Generated private keys are stored by Helm.** With the chart's own CA, every certificate's private key is part of the rendered manifests (the `kubernetes.io/tls` Secrets), so it is also in Helm's release record (a Secret in the release namespace) and in the output of `helm template` or `helm get manifest`. Anyone who can read those can read the keys. To keep private keys out of Helm entirely, issue them with your own PKI and set `tls.existingSecrets`.
@@ -127,4 +160,10 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
 - **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).
 - **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-production-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
+- **Temporal's history shard count is fixed at first install.** `temporal.numHistoryShards` decides how Temporal partitions its history in PostgreSQL. Temporal cannot change it after the cluster's first start, and the chart does not guard an upgrade that changes it. Choose it before the first install (512 by default); changing it later means a new Temporal cluster with new databases.
+- **Single replicas, no availability claim, for the in-cluster components.** MLflow, OpenBao, Argilla (server and worker), Redis, OpenSearch and Temporal each run one replica. What their loss stops:
+  - MLflow: model registration and tracking.
+  - OpenBao: every route that needs a secret (it answers its typed refusal), and again after any restart until the operator unseals it.
+  - Argilla, Redis or OpenSearch: the review queue (reviews, annotation, the review export). Redis holds only Argilla's background job queue, with no persistence: a restart loses queued jobs, never review data.
+  - Temporal: workflows. No Factory workflow runs on it in this release.
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.
