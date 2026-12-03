@@ -151,7 +151,7 @@ Its Secret: the `temporal` key of `secrets.database`.
 
 **History shards.** `temporal.numHistoryShards` (512 by default) is fixed when the cluster first starts. It cannot be changed afterwards (see "Limits").
 
-No Factory workflow runs on Temporal yet: the Factory has no Temporal client in this release.
+Temporal is deployed and reachable only with the API's client certificate, but no Factory workflow runs on it yet: the Factory has no Temporal client in this release. The in-cluster workflow check is owed by FTF-0801, which adds the Temporal SDK and the first workflow.
 
 ## Limits
 
@@ -166,4 +166,6 @@ No Factory workflow runs on Temporal yet: the Factory has no Temporal client in 
   - OpenBao: every route that needs a secret (it answers its typed refusal), and again after any restart until the operator unseals it.
   - Argilla, Redis or OpenSearch: the review queue (reviews, annotation, the review export). Redis holds only Argilla's background job queue, with no persistence: a restart loses queued jobs, never review data.
   - Temporal: workflows. No Factory workflow runs on it in this release.
+- **L12 exercises the product's secret resolution in the API pod, not its HTTP route.** The live check imports the function the LiteLLM connection routes call (`_resolve_inference_key` with `_default_secret_manager_config`) inside an API pod, with that pod's environment, network and boundary. The HTTP route is not called in the cluster because the CI identity provider is a TCP stand-in that cannot issue a login; the route itself is proven by the connection-validation proofs.
+- **The API's trust bundle includes the placement CA for every HTTPS call.** The API's single trust bundle is the image's system CAs, the provided stores' CA and the chart's placement CA. So the placement CA is also trusted for the organisation's own endpoints (identity provider, gateway); a certificate it issued for any name would be accepted there. Its key exists only while Helm renders and is never stored (or use `tls.existingSecrets`).
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.

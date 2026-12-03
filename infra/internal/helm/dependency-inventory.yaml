@@ -184,8 +184,10 @@ entries:
     backup: organisation (its PostgreSQL databases temporal and temporal_visibility are provided)
     license: MIT
     notes: >-
-      FTF-R008-P2a2b. One server, no availability claim: while it is down no workflow starts or
-      progresses (no Factory workflow runs on it yet). The schema is created and upgraded by the
+      FTF-R008-P2a2b. Deployed and reachable only with the Factory API's client certificate, but no
+      Factory workflow runs on it yet (the Factory has no Temporal client in this release); the
+      in-cluster workflow check is owed by FTF-0801 (the Temporal SDK and the first workflow). One
+      server, no availability claim: while it is down no workflow starts or progresses. The schema is created and upgraded by the
       explicit temporal-schema Job (admin-tools), never auto-setup. Mutual TLS on the frontend
       (temporal:7233) under Temporal's own CA, which issued its certificate and the Factory API's
       client certificate and nothing else; its own PostgreSQL role and databases over verified

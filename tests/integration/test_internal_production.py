@@ -641,6 +641,31 @@ def check_rendered(docs: Docs) -> list[str]:
             f"{d.get('kind')} {d.get('metadata', {}).get('name')}: holds a private key",
         )
 
+    # R05 (P2a2a certification advisory A2): the chart never initialises or unseals OpenBao, so no
+    # Job and no Secret names an operator init, an unseal, a root token or unseal keys.
+    for d in docs:
+        if d.get("kind") not in ("Job", "Secret"):
+            continue
+        text = json.dumps(d).lower()
+        if d.get("kind") == "Secret":
+            text += " ".join(
+                base64.b64decode(v).decode("utf-8", "replace").lower()
+                for v in (d.get("data") or {}).values()
+            )
+        for word in (
+            "operator init",
+            "operator unseal",
+            "sys/init",
+            "sys/unseal",
+            "root_token",
+            "unseal_keys",
+        ):
+            check(
+                "R05",
+                word not in text,
+                f"{d.get('kind')} {d.get('metadata', {}).get('name')}: mentions {word} (the chart never initialises or unseals OpenBao)",
+            )
+
     # R06 certificates: own in-cluster names only, one CA
     errors.extend(check_certificates(docs))
 
@@ -1713,6 +1738,20 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         ),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
+    (
+        "R05",
+        "a Job that initialises OpenBao",
+        lambda d: _container(d, "Job", "mlflow-bucket").update(
+            args=["sh", "-c", "bao operator init -key-shares=1 -key-threshold=1"]
+        ),
+    ),
+    (
+        "R05",
+        "a Secret holding OpenBao's root token",
+        lambda d: next(x for x in by_kind(d, "Secret") if x.get("type") != "kubernetes.io/tls")[
+            "data"
+        ].update({"root_token": base64.b64encode(b"x").decode()}),
+    ),
     ("R06", "a certificate from another CA", _foreign_cert),
     ("R06", "a certificate naming another service", _wild_san),
     (
