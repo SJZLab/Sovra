@@ -988,6 +988,14 @@ components:
         (evaluator, ml_engineer, workspace_admin, organization_admin): the
         s3 reference of the encrypted raw model output / tool trace under the
         organization's prefix and the sha256 of its plaintext, never content.
+        The four termination fields (FTF-0615) say why the case ended and how:
+        termination_reason is the only source of truth for why (a loop, a
+        step-limit end, a policy refusal and the model's own refusal all score
+        model_fail, so no refusal rate may be computed from status alone);
+        tool_loop_detection is state_unobservable when the tool backend could
+        not report its state; steps_used counts the real tool calls and
+        retries those that repeated a call that had raised. All four are null
+        for a run recorded before they were stored.
       properties:
         case_id:
           type: string
@@ -1024,6 +1032,36 @@ components:
         tool_trace_sha256:
           type: [string, 'null']
           pattern: '^[0-9a-f]{64}$'
+        termination_reason:
+          type: [string, 'null']
+          enum:
+            - completed
+            - error
+            - preflight_refused
+            - tool_policy_denied
+            - tool_policy_violation
+            - max_steps_exceeded
+            - unreported_tool_call
+            - reported_call_not_observed
+            - case_deadline_exceeded
+            - run_deadline_exceeded
+            - cancelled
+            - adapter_exception
+            - adapter_contract_violation
+            - halted_after_hung_case
+            - halted_after_policy_violation
+            - model_request_failed
+            - loop_detected
+            - null
+        tool_loop_detection:
+          type: [string, 'null']
+          enum: [active, state_unobservable, null]
+        steps_used:
+          type: [integer, 'null']
+          minimum: 0
+        retries:
+          type: [integer, 'null']
+          minimum: 0
       required:
         - case_id
         - status
@@ -1033,6 +1071,10 @@ components:
         - input_tokens
         - output_tokens
         - inference_cost
+        - termination_reason
+        - tool_loop_detection
+        - steps_used
+        - retries
       additionalProperties: false
     EvaluationEngineEvidenceRestricted:
       type: object

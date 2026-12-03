@@ -45,6 +45,7 @@ from app.db.tenant_context import TenantContext
 from app.evaluation.evaluation_run_store import (
     ArtifactReference,
     CaseResultInput,
+    CaseTermination,
     EvaluationRunActor,
     EvaluationRunInput,
     RecordedRun,
@@ -112,6 +113,7 @@ def run_input(
     baseline_catalog_entry_id: uuid.UUID | None,
     case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
     model_evidence: Mapping[str, str | None] | None = None,
+    case_terminations: Mapping[str, CaseTermination] | None = None,
 ) -> EvaluationRunInput:
     artifacts = case_artifacts or {}
     return EvaluationRunInput(
@@ -129,6 +131,7 @@ def run_input(
                 case_id=uuid.UUID(case.case_id),
                 category=case.category,
                 **dict(artifacts.get(case.case_id, {})),
+                termination=(case_terminations or {}).get(case.case_id),
             )
             for case in normalized.cases
         ),
@@ -151,6 +154,7 @@ def record_bridge_run(
     case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
     artifact_bucket: str | None = None,
     model_evidence: Mapping[str, str | None] | None = None,
+    case_terminations: Mapping[str, CaseTermination] | None = None,
 ) -> RecordedRun:
     """Normalizes one P3 run (P4 refusals propagate as `ResultReaderError`; a connection open
     while it runs, as `BridgeError` `outbound_call_blocked`), then opens the session through
@@ -168,6 +172,7 @@ def record_bridge_run(
         baseline_catalog_entry_id=baseline_catalog_entry_id,
         case_artifacts=case_artifacts,
         model_evidence=model_evidence,
+        case_terminations=case_terminations,
     )
     # FTF-0614-P2: case artifact references are recorded only against the configured bucket
     extra = {"artifact_bucket": artifact_bucket} if case_artifacts else {}

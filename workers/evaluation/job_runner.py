@@ -126,6 +126,7 @@ from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
 from app.evaluation.evaluation_run_store import (
     ArtifactReference,
+    CaseTermination,
     EvaluationRunActor,
     EvaluationRunError,
 )
@@ -417,6 +418,18 @@ def _model_evidence(route: GatewayRoute | None, hook: BridgeHook) -> dict[str, s
         "model_requests_failed": str(counts["failed"]),
         "model_requests_refused": str(counts["refused"]),
     }
+
+
+def _case_terminations(
+    case_set: SuiteCaseSet, limited: LimitedRuntimeAdapter
+) -> dict[str, CaseTermination]:
+    """FTF-0615 S3: each case's termination, by its case id (what the recorder stores)."""
+    out: dict[str, CaseTermination] = {}
+    for case in case_set.cases:
+        termination = limited.case_termination(case.case_key)
+        if termination is not None:
+            out[case.case_id] = termination
+    return out
 
 
 def _jsonable(value: object) -> Any:
@@ -979,6 +992,21 @@ class LimitedRuntimeAdapter:
         }
         return raw, step_trace
 
+    def case_termination(self, case_key: str) -> CaseTermination | None:
+        """FTF-0615 S3: why the case ended, as stored with its result; None for a case the
+        runner never saw."""
+        trace = self._traces.get(case_key)
+        if trace is None:
+            return None
+        return CaseTermination(
+            reason=trace.outcome,
+            tool_loop_detection=trace.loops.detection
+            if trace.observed is not None
+            else TOOL_DETECTION_STATE_UNOBSERVABLE,
+            steps_used=trace.dispatched,
+            retries=trace.loops.retries,
+        )
+
     def outcomes(self) -> dict[str, str]:
         return {key: trace.outcome for key, trace in self._traces.items()}
 
@@ -1187,6 +1215,7 @@ def run_development_suite(
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
             model_evidence=_model_evidence(route, hook),
+            case_terminations=_case_terminations(case_set, limited),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
