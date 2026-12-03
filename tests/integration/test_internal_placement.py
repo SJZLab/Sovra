@@ -1537,6 +1537,9 @@ def artifact_verdict_faults() -> int:
         "a filtering route answered with the foreign content": out(
             alter(0, filters=True, factory=200, admin_sees=True, factory_leak=True)
         ),
+        "a non-filtering route marked as filtering to excuse a 200": out(
+            alter(0, filters=True, factory=200, admin_sees=True)
+        ),
         "a filtering route whose admin answer lacks the content (vacuous)": out(
             alter(0, filters=True, factory=200, admin_sees=False)
         ),
@@ -1779,7 +1782,14 @@ def mlflow_artifact_verdict(out: str) -> dict[str, bool]:
         "no credential: 401 on every route": all(row["none"] == 401 for row in rows),
         "sovra-factory on another experiment: 403 on every route (200 only where MLflow filters"
         " the answer, and then without the content the admin sees), no bytes": all(
-            (row["factory"] == 403 or (row.get("filters") and row["factory"] == 200))
+            (
+                row["factory"] == 403
+                or (
+                    row.get("filters")
+                    and row["rule"].endswith("/traces/batchGet")
+                    and row["factory"] == 200
+                )
+            )
             and not row.get("factory_leak")
             and not row.get("none_leak")
             and (not row.get("filters") or row.get("admin_sees") is True)
