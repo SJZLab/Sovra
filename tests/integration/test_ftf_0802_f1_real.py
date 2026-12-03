@@ -336,7 +336,7 @@ def main() -> None:
         len(heads) == 2 and heads[1] == "(head)" and revision_on_single_head_chain(REVISION),
     )
     _ancestors = {"B": {"B", "A"}, "C": {"C", "B", "A"}, "X": {"X", "A"}}
-    for tag, found, expected in (
+    for m2_case, m2_heads, m2_expected in (
         ("equal to the head", ["B"], True),
         ("an ancestor of a later head", ["C"], True),
         ("two heads", ["B", "X"], False),
@@ -344,9 +344,9 @@ def main() -> None:
         ("no head at all", [], False),
     ):
         check(
-            f"M2-{tag}",
-            f"the M2 rule says {expected} for 0058 {tag}",
-            chain_has_one_head_with(found, _ancestors.get, "B") is expected,
+            f"M2-{m2_case}",
+            f"the M2 rule says {m2_expected} for 0058 {m2_case}",
+            chain_has_one_head_with(m2_heads, _ancestors.get, "B") is m2_expected,
         )
     chain = p2._alembic(["history", "-r", f"{GRANDPARENT}:{REVISION}"], migration_url).stdout
     check(
