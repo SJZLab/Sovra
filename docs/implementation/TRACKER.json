@@ -885,11 +885,9 @@
       "blockers": []
     },
     "FTF-0516": {
-      "status": "CERTIFIED",
+      "status": "NOT_STARTED",
       "commits": [],
-      "evidence": [
-        "90698aa6371626f6d2f8f156624798c9673ef044"
-      ],
+      "evidence": [],
       "independent_review": null,
       "blockers": []
     },
