@@ -54,8 +54,9 @@ Slice P2 adds `validate()` and the GPU qualification path, all from live cluster
   This applies to CPU jobs too: a CPU job must not get a GPU through the runtime.
 
 The isolated GPU job on a real GPU node pool remains BLOCKED_EXTERNAL until such a cluster
-exists. Not built here: `estimate` / `get_cost` (FTF-0806 / FTF-0807) and durable lease,
-heartbeat and reconciliation records (FTF-0802 / FTF-0808).
+exists. `get_cost(query)` (FTF-0807) reconciles the Job lease's actual cost from the stores behind
+the `CostReader` port, or is a typed BLOCKED. Not built here: durable lease, heartbeat and
+reconciliation records (FTF-0802 / FTF-0808).
 """
 
 from __future__ import annotations
@@ -82,6 +83,13 @@ from packages.component_contracts.job_identity import (
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from packages.security.log_redaction import LogRedactionError, redact_text
 
+from workers.training.actual_compute_cost import (
+    ActualCost,
+    BlockedCost,
+    CostQuery,
+    CostReader,
+    read_cost,
+)
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
@@ -1305,6 +1313,7 @@ class BYOCKubernetesProvider:
         timer: Callable[[], float] = time.monotonic,
         job_leases: JobLeaseStore | None = None,
         identity_key: bytes | None = None,
+        cost_reader: CostReader | None = None,
         reconciliation_store_for: Callable[[str], ReconciliationStore | None] | None = None,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
@@ -1331,6 +1340,7 @@ class BYOCKubernetesProvider:
         self._events = events
         self._timer = timer
         self._job_leases = job_leases
+        self._cost_reader = cost_reader
         if identity_key is not None and (type(identity_key) is not bytes or len(identity_key) < 32):
             raise ValueError("the job identity key must be at least 32 bytes")
         self._identity_key = identity_key
@@ -2367,6 +2377,13 @@ class BYOCKubernetesProvider:
             detail = f"{code}; the job lease could not be released: {type(exc).__name__}"
             return _blocked("provision", "lease_store_unavailable", detail)
         return result
+
+    async def get_cost(self, query: CostQuery) -> ActualCost | BlockedCost:
+        """Section 18 `get_cost` (FTF-0807): the Job lease's reconciled actual cost."""
+        return await asyncio.to_thread(self.get_cost_now, query)
+
+    def get_cost_now(self, query: CostQuery) -> ActualCost | BlockedCost:
+        return read_cost(self._cost_reader, "byoc_kubernetes", query)
 
     async def get_status(self, lease_id: str) -> StatusResult:
         """Section 18 `get_status`: the Job's real state, read from the API server."""

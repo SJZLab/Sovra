@@ -95,7 +95,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from workers.training.adapters.axolotl_adapter.component_lock import (
     ComponentLockError,
@@ -124,6 +124,7 @@ __all__ = [
     "QualifiedGpu",
     "check_checkpoint_facts",
     "check_preflight_report",
+    "check_quantization_facts",
     "child_environment",
     "resume_axolotl_run",
     "supervise_axolotl_run",
@@ -181,6 +182,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "partial_checkpoint",
     "preflight_failed",
     "prepared_cache_present",
+    "qlora_not_quantized",
     "resume_incompatible",
     "time_limit_exceeded",
     "trainer_guard_unavailable",
@@ -836,6 +838,62 @@ def check_preflight_report(
     return loss, gradients
 
 
+# What a LoRA base layer is when nothing quantized it, and what the pinned bitsandbytes makes of it
+# when Axolotl loads the model 4-bit (`BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type=
+# "nf4", bnb_4bit_compute_dtype=<torch_dtype>)`, axolotl 0.21.1 `loaders/model.py`).
+FULL_PRECISION_LAYER: Final = "torch.nn.modules.linear.Linear"
+FOUR_BIT_LAYER: Final = "bitsandbytes.nn.modules.Linear4bit"
+FOUR_BIT_QUANT_TYPE: Final = "nf4"
+_TORCH_DTYPE: Final = MappingProxyType({"bf16": "torch.bfloat16", "fp16": "torch.float16"})
+
+
+def _not_quantized(reason: str) -> AxolotlRunError:
+    return _fail("qlora_not_quantized", reason)
+
+
+def check_quantization_facts(
+    report: Mapping[str, Any], gradients: Mapping[str, float], config: Mapping[str, Any]
+) -> None:
+    """Judges the preflight child's `quantization` facts (FTF-0709-P1) against the compiled config:
+    they name exactly the modules the adapter trains (the modules of the `lora_A` gradients
+    `check_preflight_report` returned). For a 4-bit config (`load_in_4bit`, QLoRA) every one of
+    them must adapt a bitsandbytes `Linear4bit` whose weight holds NF4 on the GPU and which
+    computed in the configured dtype -- anything else (a plain `Linear`, another quantization, a
+    weight on the CPU, a full-precision compute dtype) is the silent full-precision fallback and is
+    `qlora_not_quantized`. For a full-precision config (LoRA) every one must adapt a plain `Linear`
+    with no quantization (`preflight_failed`)."""
+    facts = report.get("quantization")
+    modules = {name.split(".lora_A.")[0] for name in gradients if ".lora_A." in name}
+    if type(facts) is not dict or set(facts) != modules:
+        raise _preflight_refused("quantization_facts_missing")
+    four_bit = config.get("load_in_4bit") is True
+    # the one dtype a 4-bit layer may compute in (none when the config names neither 16-bit dtype)
+    expected: tuple[str, ...] = ()
+    if config.get("bf16") is True:
+        expected = (_TORCH_DTYPE["bf16"],)
+    elif config.get("fp16") is True:
+        expected = (_TORCH_DTYPE["fp16"],)
+    for name in sorted(modules):
+        layer = facts[name]
+        if type(layer) is not dict:
+            raise _preflight_refused("quantization_facts_missing")
+        if not four_bit:
+            if (
+                layer.get("base_class") != FULL_PRECISION_LAYER
+                or layer.get("quant_type") is not None
+            ):
+                raise _preflight_refused("lora_base_layer_not_full_precision")
+            continue
+        if layer.get("base_class") != FOUR_BIT_LAYER:
+            raise _not_quantized("base_layer_is_not_4bit")
+        if layer.get("quant_type") != FOUR_BIT_QUANT_TYPE:
+            raise _not_quantized("weight_not_nf4_quantized")
+        if layer.get("weight_device") != "cuda":
+            raise _not_quantized("quantized_weight_not_on_gpu")
+        if layer.get("compute_dtype") not in expected:
+            raise _not_quantized("compute_dtype_differs_from_config")
+
+
 def _preflight(
     *,
     interpreter: str,
@@ -874,7 +932,10 @@ def _preflight(
             except ValueError:
                 report = None
             break
-    return check_preflight_report(report, _rows(compiled.datasets[0].path))
+    loss, gradients = check_preflight_report(report, _rows(compiled.datasets[0].path))
+    # `check_preflight_report` refused anything but an object
+    check_quantization_facts(cast(dict[str, Any], report), gradients, compiled.config)
+    return loss, gradients
 
 
 # -- checkpoint contents (FTF-R003-P3) -----------------------------------------------------------
