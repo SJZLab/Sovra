@@ -7348,12 +7348,20 @@ FTF-0500D:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0500d.py
 FTF-0501:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Direct object-storage upload
-  evidence_hash: 05545cfc57be03fab2dfc7ee1d48c96d96c30301
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-02 (Law 2 and Law 15; earlier evidence 05545cfc): the task's acceptance
+    includes the resumable upload screen. Slice FTF-0501-F1 (PR #1252, merge 7144052e) changed that
+    screen, and its review on the real build returned it with a severity 3 finding that predates
+    the slice: after Start, Resume, Finalize, Retry, Back, Check status and choosing the resume
+    file, keyboard focus drops to the page body, and upload progress, "All parts uploaded" and
+    "Finalizing" are not announced to a screen reader (WCAG 2.4.3 and 4.1.3). docs/design/
+    UX_STANDARD.md makes severity 3 blocking. Fix in slice FTF-0501-F3 (live regions, focus moved
+    to each new step, real-build pins). The API clauses below are unchanged and their proofs pass.
     kind=retained_feature; requirements=AF-02, AF-15; scenarios=Q08, Q09, Q31; deps=FTF-0500,
     FTF-0500D, FTF-0501-P1, FTF-0501-P2 (certified). Built on those slices: SigV4 query
     presigning (the AWS published vector, 5-minute ceiling), the part plan, UploadStorageSettings
@@ -7378,7 +7386,7 @@ FTF-0501:
     (10,000 entries, 10 GiB, 1 MiB) are tested at their exact edges without overriding the constants.
     Not self-certified (Law 4): independent Control-plane L2 re-review
     and a green ci-verdict on the PR are required; `certification_state` stays PROVISIONAL.
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: build_direct_upload_router
   proving_test: tests/tasks/test_ftf_0501.py
 FTF-0502:
@@ -8749,12 +8757,21 @@ FTF-0515:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0515.py
 FTF-0516:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Dataset issue resolution UI
-  evidence_hash: 90698aa6371626f6d2f8f156624798c9673ef044
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
+    DECERTIFIED 2026-12-03 (Law 2 and Law 15; earlier evidence 90698aa6): slice FTF-0516-F1
+    (PR #1254, merge daf40cbb) changed this screen, and its review on the real build returned it
+    with a severity 3 finding that predates the slice: Load quality report, Load more and Record
+    decision disable the focused button during the request, so keyboard focus drops to the page
+    body and stays there, and the loaded report, the loading state and appended issues are not
+    announced to a screen reader (WCAG 2.4.3 and 4.1.3). docs/design/UX_STANDARD.md makes
+    severity 3 blocking. Fix in slice FTF-0516-F2 (a busy state on the shared Button that keeps
+    focus, a shared announcer, focus moved to new content, real-build pins). The sideways scroll
+    at 320 px recorded on 2026-12-02 is closed by FTF-0516-F1.
     kind=retained_feature; requirements=AF-15; scenarios=Q08, Q09, Q31; deps=FTF-0500, FTF-0515.
     PROVISIONAL / L1-PROVEN, not certified (Law 4). UI scope:
     apps/web/components/dataset-factory/dataset_issue_resolution_ui.tsx consumes only the frozen
@@ -8788,7 +8805,7 @@ FTF-0516:
     CI job dataset-quality-ui-real-api-integration) running the component against
     build_dataset_quality_router on PostgreSQL 16 as sovra_app. Fault table:
     docs/certifications/submissions/2026-10-13T1420Z-FTF-0516-r5.md.
-  proof_state: L2-CERTIFIED
+  proof_state: L1-PROVEN
   proving_symbol: DatasetIssueResolutionUI
   proving_test: apps/web/tests/ftf_0516.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0517:
@@ -14387,16 +14404,29 @@ FTF-H011:
   proving_symbol: DatasetMappingWizard
   proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Concrete S3, PostgreSQL and REST/trace source ingestion
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C, FTF-0501,
-    FTF-H006, FTF-H011
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C,
+    FTF-0501, FTF-H006, FTF-H011. Built in three slices on one shared contract
+    (apps/api/app/datasets/source_ingestion.py: resumable watermark of position plus byte skip,
+    fixed multipart parts, a commit after every part): P1 S3-compatible (PR #1165, merged; pinned
+    versionId/ETag manifest, range reads pinned by versionId with Content-Range and
+    ETag/version checks; no If-Match since P1-F1), P2 PostgreSQL (PR #1194; read-only, generated
+    parameterized keyset SELECT, a source-computed fingerprint checked against the stored extract),
+    P3 REST JSON and agent traces (bounded cursor pages, 429 backoff, the source's declared
+    snapshot id pinned on every page, approved fields only for traces). Each ingestion becomes a
+    Dataset version through the FTF-0501 path; the routes are build_dataset_source_ingestion_router
+    in apps/api/app/main.py. Interrupt/resume without omission or duplication and drift refusal are
+    proven per connector on real services (SeaweedFS, PostgreSQL 16, a real HTTP API). Scenario Q09
+    and the exact-revision release evidence belong to the release gate. Not self-certified (Law 4):
+    PROVISIONAL / L1-PROVEN until the Control plane's L2 certification.
+  proof_state: L1-PROVEN
+  proving_symbol: build_dataset_source_ingestion_router
+  proving_test: tests/tasks/test_ftf_h012_p1.py, tests/tasks/test_ftf_h012_p2.py, tests/tasks/test_ftf_h012_p3.py, tests/integration/test_ftf_h012_p1_s3_ingestion.py, tests/integration/test_ftf_h012_p2_postgres_ingestion.py, tests/integration/test_ftf_h012_p3_rest_ingestion.py
 FTF-H013:
   certification_state: NONE
   criticality: MUST
