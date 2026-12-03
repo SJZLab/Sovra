@@ -98,6 +98,7 @@ from packages.security.outbound_guard import (
     StreamCutError,
     _abort_connection,
     _build_connection,
+    _keep_socket,
     check_max_bytes,
     guarded_fetch,
     guarded_stream_fetch,
@@ -871,6 +872,7 @@ def _open(
     watchdog = None if remaining is None else _Watchdog(conn, remaining)
     try:
         conn.request(method, path, body=body, headers=request_headers)
+        _keep_socket(conn)
         response = conn.getresponse()
     except (OSError, HTTPException, UnicodeError, ValueError):
         fired = watchdog is not None and watchdog.finish()
@@ -884,8 +886,9 @@ def _open(
         conn.close()
         raise BoundaryDeadlineError("in-boundary call exceeded its deadline")
     # The body's per-read timeout is the caller's `timeout` again, not the header remainder.
-    if conn.sock is not None:
-        conn.sock.settimeout(timeout)
+    kept = getattr(conn, "_sovra_sock", None)
+    if kept is not None:
+        kept.settimeout(timeout)
     return conn, response
 
 

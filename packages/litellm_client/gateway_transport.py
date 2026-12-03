@@ -28,6 +28,7 @@ import sys
 from typing import Any
 
 from packages.security.outbound_guard import (
+    BodyBudget,
     GuardedResponse,
     guarded_fetch,
     guarded_stream_fetch,
@@ -39,6 +40,12 @@ __all__ = ["GATEWAY_SURFACE", "gateway_fetch", "gateway_stream_fetch"]
 GATEWAY_SURFACE = "gateway"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
 _BOUNDARY_MODULE = "packages.security.privacy_boundary"
+# FTF-H012-P3-F1: a streamed completion may run long and pause between tokens, so it has no
+# rate floor; its total is 600 s (no module setting exists to derive it from), and the idle
+# bound -- no byte for the caller's own per-operation `timeout` -- is the socket timeout the
+# guard keeps on every read. A buffered call keeps the guard's defaults: its server must
+# answer within the caller's `timeout` already, so the 60 s header deadline cuts only a drip.
+GATEWAY_STREAM_BODY = BodyBudget(total_s=600.0)
 
 
 def _boundary_may_apply() -> bool:
@@ -57,6 +64,7 @@ def gateway_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedR
 def gateway_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> Any:
     """One streamed gateway call: `guarded_stream_fetch`'s signature and stream interface
     (`status`, `headers`, `read_chunk`, `close`, context manager)."""
+    kwargs.setdefault("body_budget", GATEWAY_STREAM_BODY)
     if not _boundary_may_apply():
         return guarded_stream_fetch(url, policy, **kwargs)
     from packages.security.privacy_boundary import guarded_stream_fetch_in_boundary

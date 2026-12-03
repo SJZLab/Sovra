@@ -368,11 +368,19 @@ class _DeadlineWatchdog:
         return expired
 
 
+def _keep_socket(conn: HTTPConnection) -> None:
+    """Keeps a reference to the connection's socket once the request is sent, so a body
+    watchdog can still shut it down after http.client hands the socket to the response."""
+    conn._sovra_sock = conn.sock  # type: ignore[attr-defined]
+
+
 def _abort_connection(conn: HTTPConnection) -> None:
     """Unblocks a thread that is reading from `conn` right now: `shutdown`
     wakes a blocked `recv` (a bare `close` from another thread does not),
-    then the descriptors are released. Never raises."""
-    sock = getattr(conn, "sock", None)
+    then the descriptors are released. Never raises. After the response arrives
+    http.client drops `conn.sock` (the response owns the socket from then on), so the
+    socket kept at request time (`_keep_socket`) is used then (FTF-H012-P3-F1)."""
+    sock = getattr(conn, "sock", None) or getattr(conn, "_sovra_sock", None)
     if sock is None:
         return
     try:
@@ -554,6 +562,7 @@ def guarded_stream_fetch(
     watchdog = _DeadlineWatchdog(conn, remaining)
     try:
         conn.request(method, path, body=body, headers=request_headers)
+        _keep_socket(conn)
         response: HTTPResponse = conn.getresponse()
     except BaseException as exc:
         fired = watchdog.finish()
@@ -570,8 +579,9 @@ def guarded_stream_fetch(
         conn.close()
         raise GuardDeadlineError(f"connection to {hostname!r} exceeded the call deadline")
     # The body's per-read timeout is the caller's own `timeout` again, not the remainder.
-    if conn.sock is not None:
-        conn.sock.settimeout(timeout)
+    kept = getattr(conn, "_sovra_sock", None)
+    if kept is not None:
+        kept.settimeout(timeout)
 
     return GuardedStreamResponse(
         status=response.status,
@@ -630,17 +640,21 @@ def guarded_fetch(
         watchdog = _DeadlineWatchdog(conn, remaining)
         try:
             conn.request(method, path, body=body, headers=request_headers)
+            _keep_socket(conn)
             response: HTTPResponse = conn.getresponse()
-        except OSError as exc:
+        except (OSError, HTTPException) as exc:
             if watchdog.finish():
                 raise GuardDeadlineError(
                     f"connection to {hostname!r} exceeded the call deadline"
                 ) from None
+            if isinstance(exc, HTTPException):
+                raise
             raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
         if watchdog.finish():
             raise GuardDeadlineError(f"connection to {hostname!r} exceeded the call deadline")
-        if conn.sock is not None:
-            conn.sock.settimeout(timeout)
+        kept = getattr(conn, "_sovra_sock", None)
+        if kept is not None:
+            kept.settimeout(timeout)
         status = response.status
         response_headers = dict(response.getheaders())
         location = response.getheader("Location")

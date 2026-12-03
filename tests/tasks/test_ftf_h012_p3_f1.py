@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""FTF-H012-P3-F1 -- no source read, and no guarded call, is unbounded in time.
+
+The certifier's finding (FTF-H012-P3, BLOCKING 1): `timeout` bounds one socket operation only, so
+a server that drips one byte per interval held a source read -- and the API thread running it --
+open without limit. This proof runs every bound against a REAL local server that drips:
+
+  G  the guard (packages/security/outbound_guard.py): a header phase dripped past `deadline` is
+     `GuardDeadlineError`, for the buffered and the streamed fetch; a body past its total, and a
+     streamed body under its rate floor, are `BodyTooSlowError`; an honest fast body with a floor
+     is read whole; `None`, NaN, 0, a negative or a bool deadline and a malformed `BodyBudget` are
+     refused before any socket; a non-stream fetch refuses a rate floor.
+  B  the same through the private boundary (packages/security/privacy_boundary.py):
+     `guarded_fetch_in_boundary`, `guarded_stream_fetch_in_boundary`, `open_boundary_stream`,
+     `boundary_fetch` and `urlopen_in_boundary`.
+  S  the dataset source transport (FTF-H012 P1's S3 windows and P3's REST pages): a dripped
+     header or body, a body under SOURCE_MIN_RATE_BPS, and a spent step budget are the
+     transient `source_too_slow` -- the last with no socket at all.
+  R  a REST page (P3) dripped through the real guard is `source_too_slow`.
+  E  the step itself: past half its budget a step ends after the part it stored; a blocked step
+     that stored nothing adds to `stalled_steps`, one that stored something resets it.
+  P  PostgreSQL (P2): every connection carries the keepalive and tcp_user_timeout settings; the
+     watchdog shuts a blocked socket down and turns the driver error into `source_too_slow`; a
+     spent step budget stops before the next page. (A real blocked query is in the P2
+     integration proof, against PostgreSQL itself.)
+
+Run directly: python3 tests/tasks/test_ftf_h012_p3_f1.py
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import ipaddress
+import math
+import os
+import socket
+import socketserver
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+for _p in (ROOT, ROOT / "apps/api"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import psycopg  # noqa: E402
+from packages.security import outbound_guard as og  # noqa: E402
+from packages.security import privacy_boundary as pb  # noqa: E402
+from packages.security.url_policy import ConnectionPolicy  # noqa: E402
+
+from app.datasets import dataset_source_ingestion_store as store  # noqa: E402
+from app.datasets import source_ingestion as si  # noqa: E402
+from app.datasets import source_postgres as pg  # noqa: E402
+from app.datasets import source_rest as rest  # noqa: E402
+from app.datasets import source_s3 as s3  # noqa: E402
+
+FAILURES: list[str] = []
+# scripts/mutation_gate.py sets this only while a mutant runs: stop at the first failed check.
+FAIL_FAST = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+
+
+def check(cid: str, label: str, ok: object) -> None:
+    print(f"{'ok  ' if ok else 'FAIL'} [{cid}] {label}")
+    if not ok:
+        FAILURES.append(f"{cid}: {label}")
+        if FAIL_FAST:
+            sys.exit(1)
+
+
+def outcome(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except BaseException as exc:  # noqa: BLE001 -- the outcome under test
+        return exc
+
+
+# -- a real server that drips ------------------------------------------------------------------
+
+BODY = b"x" * 200_000
+PAGE = b'{"items": [{"id": 1}, {"id": 2}], "next": null}'
+
+
+class _Drip(socketserver.BaseRequestHandler):
+    """Answers by path. /hdrip: the status line and headers one byte per 50 ms. /bdrip: headers
+    at once, then the body one byte per 100 ms. /slow: 10 bytes per 100 ms (100 B/s). /fast: a
+    200 kB body at once. /rest/*: the same, as a REST page with its version header."""
+
+    def handle(self) -> None:
+        SERVER_STATS["connections"] += 1
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = self.request.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        path = data.split(b" ", 2)[1].decode().split("?")[0]
+        page = path.startswith("/rest/")
+        body = PAGE if page else BODY
+        extra = b"X-Snapshot-Id: v1\r\nContent-Type: application/json\r\n" if page else b""
+        head = (
+            b"HTTP/1.1 200 OK\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n"
+            + extra
+            + b"Connection: close\r\n\r\n"
+        )
+        mode = path.rsplit("/", 1)[-1]
+        try:
+            if mode == "hdrip":
+                for byte in head:
+                    self.request.sendall(bytes([byte]))
+                    time.sleep(0.05)
+                self.request.sendall(body)
+            elif mode == "bdrip":
+                self.request.sendall(head)
+                for byte in body:
+                    self.request.sendall(bytes([byte]))
+                    time.sleep(0.1)
+            elif mode == "slow":
+                self.request.sendall(head)
+                for at in range(0, len(body), 10):
+                    self.request.sendall(body[at : at + 10])
+                    time.sleep(0.1)
+            else:
+                self.request.sendall(head + body)
+        except OSError:
+            return
+
+
+class _Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+SERVER_STATS = {"connections": 0}
+SERVER = _Server(("127.0.0.1", 0), _Drip)
+PORT = SERVER.server_address[1]
+threading.Thread(target=SERVER.serve_forever, daemon=True).start()
+BASE = f"http://127.0.0.1:{PORT}"
+POLICY = ConnectionPolicy(
+    name="p3f1",
+    allowed_schemes=frozenset({"http"}),
+    allowed_ports=frozenset({PORT}),
+    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.1/32"),),
+)
+
+
+def timed(call: Callable[[], Any]) -> tuple[Any, float]:
+    started = time.monotonic()
+    got = outcome(call)
+    return got, time.monotonic() - started
+
+
+def drain(stream: Any) -> bytes:
+    read = getattr(stream, "read_chunk", None) or stream.read
+    out = b""
+    with stream:
+        while True:
+            data = read(4096)
+            if not data:
+                return out
+            out += data
+
+
+# -- G: the guard ------------------------------------------------------------------------------
+
+
+def part_g() -> None:
+    cid = "FTF-H012-P3-F1 G"
+    got, took = timed(
+        lambda: og.guarded_stream_fetch(f"{BASE}/hdrip", POLICY, method="GET", deadline=0.5)
+    )
+    check(
+        cid,
+        f"a streamed fetch whose headers drip is GuardDeadlineError near its deadline "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.GuardDeadlineError) and took < 2.0,
+    )
+    got, took = timed(lambda: og.guarded_fetch(f"{BASE}/hdrip", POLICY, deadline=0.5))
+    check(
+        cid,
+        f"a buffered fetch whose headers drip is GuardDeadlineError near its deadline "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.GuardDeadlineError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: drain(
+            og.guarded_stream_fetch(
+                f"{BASE}/bdrip", POLICY, method="GET", body_budget=og.BodyBudget(total_s=0.5)
+            )
+        )
+    )
+    check(
+        cid,
+        f"a streamed body past its total is BodyTooSlowError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.BodyTooSlowError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: og.guarded_fetch(f"{BASE}/bdrip", POLICY, body_budget=og.BodyBudget(total_s=0.5))
+    )
+    check(
+        cid,
+        f"a buffered body past its total is BodyTooSlowError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.BodyTooSlowError) and took < 2.0,
+    )
+    floor = og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5)
+    got, took = timed(
+        lambda: drain(
+            og.guarded_stream_fetch(f"{BASE}/slow", POLICY, method="GET", body_budget=floor)
+        )
+    )
+    check(
+        cid,
+        f"a streamed body under its rate floor is BodyTooSlowError long before its total "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, og.BodyTooSlowError) and took < 3.0,
+    )
+    got = outcome(
+        lambda: drain(
+            og.guarded_stream_fetch(f"{BASE}/fast", POLICY, method="GET", body_budget=floor)
+        )
+    )
+    check(cid, "an honest fast body with a floor is read whole", got == BODY)
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/fast", POLICY))
+    check(
+        cid,
+        "a buffered fetch within its defaults is read whole",
+        getattr(got, "body", None) == BODY,
+    )
+    before = SERVER_STATS["connections"]
+    for bad in (None, math.nan, math.inf, 0, -1.0, True, "5"):
+        for name, call in (
+            ("guarded_fetch", lambda b=bad: og.guarded_fetch(f"{BASE}/fast", POLICY, deadline=b)),
+            (
+                "guarded_stream_fetch",
+                lambda b=bad: og.guarded_stream_fetch(f"{BASE}/fast", POLICY, deadline=b),
+            ),
+        ):
+            got = outcome(call)
+            check(
+                cid,
+                f"{name} refuses deadline={bad!r} before any socket ({type(got).__name__})",
+                type(got) is og.OutboundGuardError,
+            )
+    for label, make in (
+        ("total_s=None", lambda: og.BodyBudget(total_s=None)),  # type: ignore[arg-type]
+        ("total_s=inf", lambda: og.BodyBudget(total_s=math.inf)),
+        ("total_s=0", lambda: og.BodyBudget(total_s=0)),
+        ("window_s=0", lambda: og.BodyBudget(window_s=0)),
+        ("min_rate_bps=0", lambda: og.BodyBudget(min_rate_bps=0)),
+        ("min_rate_bps=1.5", lambda: og.BodyBudget(min_rate_bps=1.5)),  # type: ignore[arg-type]
+        ("min_rate_bps=True", lambda: og.BodyBudget(min_rate_bps=True)),
+    ):
+        check(cid, f"BodyBudget refuses {label}", isinstance(outcome(make), og.OutboundGuardError))
+    got = outcome(
+        lambda: og.guarded_fetch(
+            f"{BASE}/fast", POLICY, body_budget=og.BodyBudget(total_s=5.0, min_rate_bps=10)
+        )
+    )
+    check(
+        cid,
+        "a buffered fetch refuses a rate floor (its body is one read)",
+        type(got) is og.OutboundGuardError,
+    )
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/fast", POLICY, body_budget=5.0))  # type: ignore[arg-type]
+    check(
+        cid, "a body budget that is not a BodyBudget is refused", type(got) is og.OutboundGuardError
+    )
+    check(
+        cid,
+        f"no refused call opened a connection ({SERVER_STATS['connections'] - before})",
+        SERVER_STATS["connections"] == before,
+    )
+    check(
+        cid,
+        "the defaults are finite: 60 s headers, 60 s buffered body, 300 s streamed body",
+        (og.HEADER_DEADLINE_S, og.FETCH_BODY.total_s, og.STREAM_BODY.total_s) == (60.0, 60.0, 300.0)
+        and og.STREAM_BODY.min_rate_bps is None,
+    )
+
+
+# -- B: the private boundary -------------------------------------------------------------------
+
+EP = {
+    "name": "drip",
+    "scheme": "http",
+    "host": "127.0.0.1",
+    "port": PORT,
+    "network": "127.0.0.1/32",
+}
+
+
+def _boundary() -> Any:
+    surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
+    surfaces["source"] = [EP]
+    return pb.parse_private_boundary(
+        {
+            "schema_version": 1,
+            "boundary_id": "p3-f1",
+            "profile": "zero_egress",
+            "deployment": {
+                "account": "a",
+                "cluster": "none",
+                "network": "lo",
+                "storage": "s",
+                "region": "r",
+                "operator_identities": ["op"],
+            },
+            "threat_model_exclusions": [
+                "authorized_operator_access",
+                "model_memorization",
+                "privileged_host_compromise",
+                "ciphertext_only_capture",
+            ],
+            "surfaces": surfaces,
+        }
+    )
+
+
+class _Installed:
+    def __init__(self, boundary: Any) -> None:
+        self.boundary = boundary
+
+    def __enter__(self) -> None:
+        os.environ["SOVRA_PRIVATE_BOUNDARY"] = "installed-by-test"
+        pb._RUNTIME["boundary"] = self.boundary
+
+    def __exit__(self, *_a: object) -> None:
+        os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
+        pb._RUNTIME.clear()
+
+
+PROFILES = {"organization_profile": "zero_egress", "project_profile": "zero_egress"}
+
+
+def part_b() -> None:
+    cid = "FTF-H012-P3-F1 B"
+    declared = _boundary()
+    with _Installed(declared):
+        got, took = timed(
+            lambda: pb.guarded_stream_fetch_in_boundary(
+                f"{BASE}/hdrip", POLICY, surface="source", method="GET", deadline=0.5
+            )
+        )
+        check(
+            cid,
+            f"in-boundary stream: dripped headers are GuardDeadlineError ({type(got).__name__}, {took:.2f} s)",
+            isinstance(got, og.GuardDeadlineError) and took < 2.0,
+        )
+        got, took = timed(
+            lambda: pb.guarded_fetch_in_boundary(
+                f"{BASE}/bdrip", POLICY, surface="source", body_budget=og.BodyBudget(total_s=0.5)
+            )
+        )
+        check(
+            cid,
+            f"in-boundary buffered: a body past its total is BodyTooSlowError ({type(got).__name__}, {took:.2f} s)",
+            isinstance(got, og.BodyTooSlowError) and took < 2.0,
+        )
+        floor = og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5)
+        got, took = timed(
+            lambda: drain(
+                pb.guarded_stream_fetch_in_boundary(
+                    f"{BASE}/slow", POLICY, surface="source", method="GET", body_budget=floor
+                )
+            )
+        )
+        check(
+            cid,
+            f"in-boundary stream: a body under its floor is BodyTooSlowError ({type(got).__name__}, {took:.2f} s)",
+            isinstance(got, og.BodyTooSlowError) and took < 3.0,
+        )
+        got = outcome(
+            lambda: drain(
+                pb.guarded_stream_fetch_in_boundary(
+                    f"{BASE}/fast", POLICY, surface="source", method="GET", body_budget=floor
+                )
+            )
+        )
+        check(
+            cid, "in-boundary stream: an honest fast body with a floor is read whole", got == BODY
+        )
+    got, took = timed(
+        lambda: drain(
+            pb.open_boundary_stream(
+                declared,
+                "source",
+                f"{BASE}/bdrip",
+                body_budget=og.BodyBudget(total_s=0.5),
+                **PROFILES,
+            )
+        )
+    )
+    check(
+        cid,
+        f"open_boundary_stream: a body past its total is BoundaryDeadlineError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: pb.boundary_fetch(declared, "source", f"{BASE}/hdrip", deadline=0.5, **PROFILES)
+    )
+    check(
+        cid,
+        f"boundary_fetch: dripped headers are BoundaryDeadlineError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: pb.boundary_fetch(
+            declared, "source", f"{BASE}/bdrip", body_budget=og.BodyBudget(total_s=0.5), **PROFILES
+        )
+    )
+    check(
+        cid,
+        f"boundary_fetch: a body past its total is BoundaryDeadlineError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+    got, took = timed(
+        lambda: pb.urlopen_in_boundary(
+            urllib.request.Request(f"{BASE}/hdrip"),
+            boundary=declared,
+            surface="source",
+            timeout=5.0,
+            deadline=0.5,
+        )
+    )
+    check(
+        cid,
+        f"urlopen_in_boundary: dripped headers are a URLError over a TimeoutError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, urllib.error.URLError)
+        and isinstance(got.reason, TimeoutError)
+        and took < 2.0,
+    )
+    stream = pb.urlopen_in_boundary(
+        urllib.request.Request(f"{BASE}/bdrip"),
+        boundary=declared,
+        surface="source",
+        timeout=5.0,
+        body_budget=og.BodyBudget(total_s=0.5),
+    )
+    got, took = timed(lambda: drain(stream))
+    check(
+        cid,
+        f"urlopen_in_boundary: a body past its total is a TimeoutError ({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, TimeoutError) and took < 2.0,
+    )
+    before = SERVER_STATS["connections"]
+    for bad in (None, math.nan, 0, True):
+        got = outcome(
+            lambda b=bad: pb.open_boundary_stream(
+                declared, "source", f"{BASE}/fast", deadline=b, **PROFILES
+            )
+        )
+        check(
+            cid,
+            f"open_boundary_stream refuses deadline={bad!r} before any socket ({type(got).__name__})",
+            isinstance(got, pb.InvalidBoundaryRequestError),
+        )
+    check(
+        cid, "no refused boundary call opened a connection", SERVER_STATS["connections"] == before
+    )
+
+
+# -- S / R: the dataset source transport and a REST page ---------------------------------------
+
+
+def part_s() -> None:
+    cid = "FTF-H012-P3-F1 S"
+    for path, label in (("hdrip", "a header phase"), ("bdrip", "a body")):
+        transport = s3.SourceTransport(POLICY, None, si.StepClock(0.6))
+
+        def read(path: str = path, transport: Any = transport) -> bytes:
+            stream = transport.open(f"{BASE}/{path}", {})
+            try:
+                out = b""
+                while True:
+                    data = stream.read(4096)
+                    if not data:
+                        return out
+                    out += data
+            finally:
+                stream.close()
+
+        got, took = timed(read)
+        check(
+            cid,
+            f"{label} dripped past the step budget is source_too_slow ({getattr(got, 'code', got)!r}, {took:.2f} s)",
+            isinstance(got, si.SourceIngestionError)
+            and got.code == "source_too_slow"
+            and got.transient
+            and took < 2.0,
+        )
+    saved = (s3.SOURCE_MIN_RATE_BPS, s3.SOURCE_RATE_WINDOW_S)
+    s3.SOURCE_MIN_RATE_BPS, s3.SOURCE_RATE_WINDOW_S = 1000, 0.5
+    try:
+        transport = s3.SourceTransport(POLICY, None, si.StepClock(30.0))
+        stream = transport.open(f"{BASE}/slow", {})
+        got, took = timed(lambda: [stream.read(4096) for _ in range(10_000)])
+        stream.close()
+    finally:
+        s3.SOURCE_MIN_RATE_BPS, s3.SOURCE_RATE_WINDOW_S = saved
+    check(
+        cid,
+        f"a body under the rate floor is source_too_slow well inside the step ({getattr(got, 'code', got)!r}, {took:.2f} s)",
+        isinstance(got, si.SourceIngestionError) and got.code == "source_too_slow" and took < 3.0,
+    )
+    before = SERVER_STATS["connections"]
+    spent = s3.SourceTransport(POLICY, None, si.StepClock(0.0))
+    got = outcome(lambda: spent.open(f"{BASE}/fast", {}))
+    got2 = outcome(lambda: spent.fetch(f"{BASE}/fast", POLICY))
+    check(
+        cid,
+        "a spent step budget is source_too_slow before any socket (stream and listing)",
+        getattr(got, "code", None) == "source_too_slow"
+        and getattr(got2, "code", None) == "source_too_slow"
+        and SERVER_STATS["connections"] == before,
+    )
+    transport = s3.SourceTransport(POLICY, None, si.StepClock(0.6))
+    got, took = timed(lambda: transport.fetch(f"{BASE}/hdrip", POLICY))
+    check(
+        cid,
+        f"a listing page whose headers drip is source_too_slow ({getattr(got, 'code', got)!r}, {took:.2f} s)",
+        getattr(got, "code", None) == "source_too_slow" and took < 2.0,
+    )
+    check(
+        cid,
+        "the floor and the budget are the named constants, in one place",
+        (si.STEP_BUDGET_S, si.SOURCE_MIN_RATE_BPS, si.SOURCE_RATE_WINDOW_S)
+        == (240.0, 32 * 1024, 20.0)
+        and s3.SOURCE_MIN_RATE_BPS is si.SOURCE_MIN_RATE_BPS,
+    )
+
+
+def _rest_grant(path: str) -> rest.RestSourceGrant:
+    grant = rest.parse_rest_source_grant(
+        {
+            "endpoint": "https://api.example/v1/items",
+            "params": {},
+            "records_field": "items",
+            "cursor_field": "next",
+            "cursor_param": "after",
+            "page_size_param": "limit",
+            "page_size": 2,
+            "version_header": "X-Snapshot-Id",
+            "auth_header": "Authorization",
+            "fields": None,
+        },
+        '{"value": "Bearer t"}',
+        source_type="api",
+    )
+    # The real guard against the local server: only the address changes.
+    return dataclasses.replace(
+        grant, scheme="http", host="127.0.0.1", port=PORT, endpoint=f"{BASE}/rest/{path}"
+    )
+
+
+def part_r() -> None:
+    cid = "FTF-H012-P3-F1 R"
+    for path, label in (("hdrip", "headers"), ("bdrip", "body")):
+        grant = _rest_grant(path)
+        transport = s3.SourceTransport(POLICY, None, si.StepClock(0.6))
+        got, took = timed(
+            lambda g=grant, t=transport: rest.snapshot_rest_source(g, t, sleep=lambda s: None)
+        )
+        check(
+            cid,
+            f"a REST page whose {label} drip is source_too_slow ({getattr(got, 'code', got)!r}, {took:.2f} s)",
+            getattr(got, "code", None) == "source_too_slow" and took < 2.0,
+        )
+    grant = _rest_grant("fast")
+    transport = s3.SourceTransport(POLICY, None, si.StepClock(30.0))
+    pinned = rest.snapshot_rest_source(grant, transport, sleep=lambda s: None)
+    lines = b"".join(c.data for c in rest.rest_extract_chunks(grant, pinned, transport, None))
+    check(cid, "an honest REST page is read through the real guard", lines.count(b"\n") == 2)
+
+
+# -- E: the step -------------------------------------------------------------------------------
+
+
+def part_e() -> None:
+    cid = "FTF-H012-P3-F1 E"
+    part = si.MIN_PART_BYTES
+
+    def chunks(_position: object) -> Any:
+        for n in range(4):
+            yield si.ExtractChunk(b"a" * part, n)
+
+    stored: list[int] = []
+    progress = si.advance_extract(
+        chunks,
+        si.ExtractProgress(position=None),
+        part_bytes=part,
+        max_parts=4,
+        upload_part=lambda n, d: stored.append(n) or f"e{n}",
+        commit=lambda p: None,
+        should_stop=lambda: True,
+    )
+    check(
+        cid,
+        f"past its soft stop a step ends after the part it stored ({stored})",
+        stored == [1] and not progress.done,
+    )
+    clock_now = [0.0]
+    clock = si.StepClock(10.0, now=lambda: clock_now[0])
+    clock_now[0] = 4.9
+    soft_before = clock.past_soft_stop()
+    clock_now[0] = 5.0
+    check(cid, "the soft stop is half the budget", not soft_before and clock.past_soft_stop())
+    clock_now[0] = 10.0
+    got = outcome(clock.require)
+    check(
+        cid,
+        "a spent clock is source_too_slow",
+        getattr(got, "code", None) == "source_too_slow" and got.transient,
+    )
+    base = si.ExtractProgress(position=[0, 0]).to_json()
+    once = store._stalled(dict(base), base)
+    twice = store._stalled(once, base)
+    moved = dict(once, bytes_written=5, parts=[[1, 5, "e"]])
+    reset = store._stalled(moved, base)
+    check(
+        cid,
+        f"a blocked step that stored nothing counts ({once.get('stalled_steps')}, {twice.get('stalled_steps')}); one that stored something resets ({reset.get('stalled_steps', 0)})",
+        once.get("stalled_steps") == 1
+        and twice.get("stalled_steps") == 2
+        and "stalled_steps" not in reset,
+    )
+    check(
+        cid,
+        "a watermark with its stall count round-trips, and a stored part resets it",
+        si.ExtractProgress.from_json(twice).stalled_steps == 2
+        and si.ExtractProgress.from_json(twice).to_json() == twice
+        and isinstance(
+            outcome(lambda: si.ExtractProgress.from_json({**base, "stalled_steps": 0})),
+            si.SourceIngestionError,
+        )
+        and isinstance(
+            outcome(lambda: si.ExtractProgress.from_json({**base, "stalled_steps": -1})),
+            si.SourceIngestionError,
+        ),
+    )
+    stalled = si.ExtractProgress.from_json(twice)
+    after = si.advance_extract(
+        chunks,
+        stalled,
+        part_bytes=part,
+        max_parts=1,
+        upload_part=lambda n, d: f"e{n}",
+        commit=lambda p: None,
+    )
+    check(
+        cid,
+        "a step that stores a part drops the stall count",
+        after.stalled_steps == 0 and "stalled_steps" not in after.to_json(),
+    )
+
+
+# -- P: PostgreSQL -----------------------------------------------------------------------------
+
+
+class _FakeConn:
+    def __init__(self, sock: socket.socket) -> None:
+        self.pgconn = type("P", (), {"socket": sock.fileno()})()
+
+
+def part_p() -> None:
+    cid = "FTF-H012-P3-F1 P"
+    seen: dict[str, Any] = {}
+
+    def connect(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise psycopg.OperationalError("stop here")
+
+    grant = pg.parse_postgres_source_grant(
+        {
+            "host": "10.20.0.5",
+            "port": 5432,
+            "database": "crm",
+            "schema": "app",
+            "table": "tickets",
+            "columns": ["id", "subject"],
+            "key_column": "id",
+            "filters": [],
+            "sslmode": "verify-full",
+        },
+        '{"username": "reader", "password": "pw"}',
+    )
+    outcome(lambda: pg.connect_source(grant, "10.0.0.1", timeout_ms=1000, connect=connect))
+    check(
+        cid,
+        f"every source connection carries the keepalive and tcp_user_timeout bounds ({ {k: seen.get(k) for k in pg.SOURCE_KEEPALIVES} })",
+        all(seen.get(k) == v for k, v in pg.SOURCE_KEEPALIVES.items())
+        and pg.SOURCE_KEEPALIVES["tcp_user_timeout"] > 0
+        and pg.SOURCE_KEEPALIVES["keepalives"] == 1,
+    )
+    left, right = socket.socketpair()
+    watchdog = pg._SocketWatchdog(si.StepClock(0.3))
+    watchdog.start(_FakeConn(right))
+    got, took = timed(lambda: right.recv(1))
+    watchdog.stop()
+    verdict = watchdog.verdict(
+        psycopg.OperationalError("server closed the connection unexpectedly")
+    )
+    check(
+        cid,
+        f"the watchdog wakes a blocked read at the step budget ({got!r}, {took:.2f} s) and it is source_too_slow",
+        got == b""
+        and took < 1.5
+        and watchdog.expired
+        and verdict.code == "source_too_slow"
+        and verdict.transient,
+    )
+    left.close()
+    right.close()
+    quiet = pg._SocketWatchdog(si.StepClock(30.0))
+    check(
+        cid,
+        "a driver error before the budget is the driver's own verdict, not source_too_slow",
+        quiet.verdict(psycopg.OperationalError("x")).code != "source_too_slow",
+    )
+    pages: list[str] = []
+
+    class _Conn:
+        pgconn = type("P", (), {"socket": -1})()
+        read_only = False
+        isolation_level = None
+
+        def transaction(self) -> Any:
+            return _Null()
+
+        def cursor(self) -> Any:
+            return _Cursor()
+
+        def close(self) -> None:
+            pass
+
+    class _Null:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _Cursor(_Null):
+        def __enter__(self) -> Any:
+            return self
+
+        def execute(self, query: Any, params: Any = None) -> None:
+            pages.append(str(query)[:20])
+
+        def fetchone(self) -> Any:
+            return ("on",)
+
+        def fetchall(self) -> Any:
+            return [(1, '{"v":1}')]
+
+    snapshot = pg.PostgresSnapshot(
+        key_type="int", row_count=10, extract_bytes=80, fingerprint="1", captured_at="x"
+    )
+    clock_now = [0.0]
+    clock = si.StepClock(5.0, now=lambda: clock_now[0])
+
+    def run() -> Any:
+        rows = pg.postgres_extract_chunks(
+            grant, snapshot, "10.0.0.1", None, connect=lambda **k: _Conn(), page_rows=1, step=clock
+        )
+        out = [next(rows)]
+        clock_now[0] = 5.0
+        out.append(next(rows))
+        return out
+
+    got = outcome(run)
+    check(
+        cid,
+        f"a spent step budget stops before the next page ({getattr(got, 'code', got)!r})",
+        getattr(got, "code", None) == "source_too_slow",
+    )
+
+
+def main() -> int:
+    part_g()
+    part_b()
+    part_s()
+    part_r()
+    part_e()
+    part_p()
+    if FAILURES:
+        print(f"FTF-H012-P3-F1: {len(FAILURES)} failure(s)")
+        return 1
+    print("FTF-H012-P3-F1 task proof: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
