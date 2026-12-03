@@ -1005,6 +1005,8 @@ class LimitedRuntimeAdapter:
             if trace.observed is not None
             else TOOL_DETECTION_STATE_UNOBSERVABLE,
             steps_used=trace.dispatched,
+            # FTF-0615 S4 starts charging model turns; until then every case counts dispatches
+            step_unit="tool_dispatch",
             retries=trace.loops.retries,
         )
 

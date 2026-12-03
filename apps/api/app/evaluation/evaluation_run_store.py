@@ -33,13 +33,15 @@ P4 run and stay NULL: nothing is invented.
 
 Case termination (FTF-0615 S3, `0060_case_termination`): a case may carry a `CaseTermination` --
 why it ended (`termination_reason`, the runner's closed outcome set), whether tool loop detection
-was active (`tool_loop_detection`: `active` / `state_unobservable`), the real tool calls it made
-(`steps_used`) and how many of them retried a call that had raised (`retries`). It is the
-queryable source of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
+was active (`tool_loop_detection`: `active` / `state_unobservable`), the steps it used
+(`steps_used`, in `step_unit`: `model_turn` for a model-driven case, `tool_dispatch` -- one real
+tool call -- for a model-less one; Section 25's step is one iteration of the runtime loop) and
+how many real tool calls retried a call that had raised (`retries`). It is the queryable source
+of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
 a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
 all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
 classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
-runaway is a failed outcome, never cancelled or an infrastructure error). The four values are set
+runaway is a failed outcome, never cancelled or an infrastructure error). The five values are set
 together or not at all; a run recorded before the migration has none, and its result document
 (and `result_sha256`) is unchanged.
 
@@ -109,6 +111,7 @@ __all__ = [
     "TERMINATION_COLUMNS",
     "TERMINATION_REASONS",
     "TOOL_LOOP_DETECTION",
+    "STEP_UNITS",
     "ARTIFACT_READ_ROLES",
     "ARTIFACT_RESOURCE_TYPE",
     "ARTIFACT_URI_PATTERN",
@@ -195,10 +198,19 @@ TERMINATION_REASONS: Final = (
     "loop_detected",
 )
 TOOL_LOOP_DETECTION: Final = ("active", "state_unobservable")
+# what one step is (Section 25: one iteration of the runtime loop): a model turn, or, for a
+# model-less case, one real tool call
+STEP_UNITS: Final = ("tool_dispatch", "model_turn")
 # a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
 _RUNAWAY_REASONS: Final = frozenset({"loop_detected", "max_steps_exceeded"})
 _MAX_STEPS_STORED: Final = 1_000_000
-TERMINATION_COLUMNS: Final = ("termination_reason", "tool_loop_detection", "steps_used", "retries")
+TERMINATION_COLUMNS: Final = (
+    "termination_reason",
+    "tool_loop_detection",
+    "steps_used",
+    "step_unit",
+    "retries",
+)
 # the FTF-H003 `resource_type` segment of every case-artifact key (the migration checks it too)
 ARTIFACT_RESOURCE_TYPE: Final = "evaluation-case-artifacts"
 _UUID_TEXT: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -263,6 +275,7 @@ class CaseTermination:
     reason: str
     tool_loop_detection: str
     steps_used: int
+    step_unit: str
     retries: int
 
 
@@ -354,6 +367,7 @@ class EvaluationCaseResult(Base):
     termination_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tool_loop_detection: Mapped[str | None] = mapped_column(String(24), nullable=True)
     steps_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    step_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
     retries: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -515,16 +529,20 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
     if type(termination) is not CaseTermination:
         raise _fail("invalid_evaluation_run")
     reason, detection = termination.reason, termination.tool_loop_detection
-    steps, retries = termination.steps_used, termination.retries
+    steps, unit, retries = termination.steps_used, termination.step_unit, termination.retries
     if reason not in TERMINATION_REASONS or detection not in TOOL_LOOP_DETECTION:
+        raise _fail("invalid_evaluation_run")
+    if unit not in STEP_UNITS:
         raise _fail("invalid_evaluation_run")
     if type(steps) is not int or type(retries) is not int:
         raise _fail("invalid_evaluation_run")
-    if not 0 <= retries <= steps <= _MAX_STEPS_STORED:
+    if not (0 <= steps <= _MAX_STEPS_STORED and 0 <= retries <= _MAX_STEPS_STORED):
         raise _fail("invalid_evaluation_run")
+    if unit == "tool_dispatch" and retries > steps:
+        raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
     if reason in _RUNAWAY_REASONS and category != "model_fail":
         raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error
-    return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, retries), strict=True))
+    return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, unit, retries), strict=True))
 
 
 def _case_categories(

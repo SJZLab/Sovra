@@ -988,14 +988,16 @@ components:
         (evaluator, ml_engineer, workspace_admin, organization_admin): the
         s3 reference of the encrypted raw model output / tool trace under the
         organization's prefix and the sha256 of its plaintext, never content.
-        The four termination fields (FTF-0615) say why the case ended and how:
+        The five termination fields (FTF-0615) say why the case ended and how:
         termination_reason is the only source of truth for why (a loop, a
         step-limit end, a policy refusal and the model's own refusal all score
         model_fail, so no refusal rate may be computed from status alone);
         tool_loop_detection is state_unobservable when the tool backend could
-        not report its state; steps_used counts the real tool calls and
-        retries those that repeated a call that had raised. All four are null
-        for a run recorded before they were stored.
+        not report its state; steps_used counts the steps in step_unit (one
+        iteration of the runtime loop: a model turn, or one real tool call for
+        a model-less case) and retries the real tool calls that repeated a
+        call that had raised. All five are null for a run recorded before they
+        were stored.
       properties:
         case_id:
           type: string
@@ -1059,6 +1061,9 @@ components:
         steps_used:
           type: [integer, 'null']
           minimum: 0
+        step_unit:
+          type: [string, 'null']
+          enum: [tool_dispatch, model_turn, null]
         retries:
           type: [integer, 'null']
           minimum: 0
@@ -1074,6 +1079,7 @@ components:
         - termination_reason
         - tool_loop_detection
         - steps_used
+        - step_unit
         - retries
       additionalProperties: false
     EvaluationEngineEvidenceRestricted:

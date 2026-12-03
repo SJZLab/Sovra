@@ -8,7 +8,7 @@ security). Proves:
 
   - alembic upgrade / downgrade to 0059 by name (the four columns are gone) / upgrade; exactly
     one head, with 0060 on its chain (never pinned as the head itself);
-  - the four nullable columns and the five CHECK constraints exist; row-level security is still
+  - the five nullable columns and the six CHECK constraints exist; row-level security is still
     ENABLE + FORCE; `sovra_app` still holds SELECT and INSERT only on `evaluation_case_results`;
   - the store, as `sovra_app` under the tenant context, records a run with each case's
     termination; the row holds it, `result_sha256` covers it, the engine-evidence view serves it;
@@ -57,6 +57,7 @@ CONSTRAINTS = {
     "ck_evaluation_case_results_termination_complete",
     "ck_evaluation_case_results_termination_reason",
     "ck_evaluation_case_results_tool_loop_detection",
+    "ck_evaluation_case_results_step_unit",
     "ck_evaluation_case_results_termination_counts",
     "ck_evaluation_case_results_runaway_is_failure",
 }
@@ -100,10 +101,10 @@ def main() -> None:
     with create_engine(migration_url).connect() as conn:
         gone = conn.execute(
             text(
-                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'evaluation_case_results' AND column_name IN ('termination_reason', 'tool_loop_detection', 'steps_used', 'retries')"
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'evaluation_case_results' AND column_name IN ('termination_reason', 'tool_loop_detection', 'steps_used', 'step_unit', 'retries')"
             )
         ).scalar_one()
-    check("the downgrade drops the four termination columns", gone == 0)
+    check("the downgrade drops the five termination columns", gone == 0)
     done = p1._alembic(["upgrade", "head"], migration_url)
     check(f"alembic upgrade head runs cleanly again\n{done.stderr}", done.returncode == 0)
     heads = p1._alembic(["heads"], migration_url)
@@ -139,6 +140,7 @@ def main() -> None:
         ("termination_reason", "character varying", 32),
         ("tool_loop_detection", "character varying", 24),
         ("steps_used", "integer", None),
+        ("step_unit", "character varying", 16),
         ("retries", "integer", None),
     ):
         c = cols.get(name, {})
@@ -154,7 +156,7 @@ def main() -> None:
             "SELECT conname FROM pg_constraint WHERE conrelid = 'evaluation_case_results'::regclass AND contype = 'c'"
         )
     }
-    check("the five termination checks exist", CONSTRAINTS <= constraints)
+    check("the six termination checks exist", CONSTRAINTS <= constraints)
     rls = rows(
         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'evaluation_case_results'"
     )[0]
@@ -179,9 +181,9 @@ def main() -> None:
     c1, c2, c3 = cases["c-01"], cases["c-02"], cases["c-03"]
     ctx1, ctx2 = TenantContext(org1), TenantContext(org2)
     terms = {
-        c1: Term("loop_detected", "active", 3, 0),
-        c2: Term("completed", "state_unobservable", 2, 1),
-        c3: Term("max_steps_exceeded", "active", 5, 3),
+        c1: Term("loop_detected", "active", 3, "tool_dispatch", 0),
+        c2: Term("completed", "state_unobservable", 2, "tool_dispatch", 1),
+        c3: Term("max_steps_exceeded", "active", 5, "tool_dispatch", 3),
     }
     cats = {c1: "model_fail", c2: "pass", c3: "model_fail"}
 
@@ -220,7 +222,11 @@ def main() -> None:
         "each row stores its case's termination, as recorded",
         {
             c: Term(
-                r["termination_reason"], r["tool_loop_detection"], r["steps_used"], r["retries"]
+                r["termination_reason"],
+                r["tool_loop_detection"],
+                r["steps_used"],
+                r["step_unit"],
+                r["retries"],
             )
             for c, r in stored.items()
         }
@@ -249,7 +255,11 @@ def main() -> None:
         "the engine-evidence view serves each case's termination",
         {
             uuid.UUID(c["case_id"]): Term(
-                c["termination_reason"], c["tool_loop_detection"], c["steps_used"], c["retries"]
+                c["termination_reason"],
+                c["tool_loop_detection"],
+                c["steps_used"],
+                c["step_unit"],
+                c["retries"],
             )
             for c in view["cases"]
         }
@@ -257,7 +267,7 @@ def main() -> None:
     )
     bare = record(run_input(f"s3-bare-{uuid.uuid4().hex[:8]}", with_terms=False))
     nulls = rows(
-        "SELECT termination_reason, tool_loop_detection, steps_used, retries FROM evaluation_case_results WHERE evaluation_run_id = :r",
+        "SELECT termination_reason, tool_loop_detection, steps_used, step_unit, retries FROM evaluation_case_results WHERE evaluation_run_id = :r",
         r=bare.run.id,
     )
     check(
@@ -335,7 +345,9 @@ def main() -> None:
         return go
 
     for label, assignments, target in (
-        ("three of the four values", "retries = NULL", row),
+        ("four of the five values", "retries = NULL", row),
+        ("a NULL step unit", "step_unit = NULL", row),
+        ("an unknown step unit", "step_unit = 'turn'", row),
         ("an unknown reason", "termination_reason = 'looped'", row),
         ("an upper-case reason", "termination_reason = 'COMPLETED'", row),
         ("an unknown detection", "tool_loop_detection = 'unknown'", row),
@@ -357,6 +369,10 @@ def main() -> None:
     check(
         "the database accepts a complete, consistent termination",
         p1.code_of(owner_set("steps_used = 4, retries = 4")) is None,
+    )
+    check(
+        "... and more retries than steps when a step is a model turn (one turn, several calls)",
+        p1.code_of(owner_set("step_unit = 'model_turn', steps_used = 1, retries = 3")) is None,
     )
 
     def app_update() -> None:

@@ -984,6 +984,7 @@ def main() -> None:
                     "termination_reason": c["termination_reason"],
                     "tool_loop_detection": c["tool_loop_detection"],
                     "steps_used": c["steps_used"],
+                    "step_unit": c["step_unit"],
                     "retries": c["retries"],
                 }
                 for c in case_rows
