@@ -132,6 +132,10 @@ def _run_and_kill(compiled: Any, job: Path, interpreter: str) -> rp.Snapshot:
     rp.run(compiled, job, device="cpu", gpus=(), interpreter=interpreter)
     finished = rp.snapshot(job / "output")
     rp.kill_after_checkpoint_4(job / "output")
+    check(
+        "after the kill nothing written after checkpoint 4 is left (no checkpoint-8, no adapter)",
+        rp.killed(job / "output"),
+    )
     return finished
 
 
@@ -141,7 +145,34 @@ def _resumed(compiled: Any, job: Path, interpreter: str) -> rp.Snapshot:
         "a resume completed from step 4 to step 8",
         receipt.resumed_from_step == rp.RESUME_STEP and receipt.global_step == rp.FINAL_STEP,
     )
+    check(
+        "the judged final adapter and checkpoint-8 are the ones the resume published",
+        rp.written_by(receipt, job / "output"),
+    )
     return rp.snapshot(job / "output")
+
+
+def entry_point_suite() -> None:
+    """G: the owed real-GPU command, run exactly as its row quotes it, on this GPU-less host:
+    it must report BLOCKED_EXTERNAL and exit 2 -- never print nothing and exit 0 (FTF-0709-P1-F3:
+    the F2 version lost its `__main__` entry point and did exactly that)."""
+    import subprocess
+
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "integration" / "test_ftf_0709_real_gpu.py")],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        cwd=ROOT,
+    )
+    check(
+        f"G1 the owed GPU command exits 2 on a GPU-less host (got {done.returncode})",
+        done.returncode == 2,
+    )
+    check(
+        "G2 and says BLOCKED_EXTERNAL on stdout",
+        "BLOCKED_EXTERNAL" in done.stdout,
+    )
 
 
 def real_suite() -> None:
@@ -186,6 +217,7 @@ def real_suite() -> None:
 def main() -> None:
     logging.disable(logging.CRITICAL)
     judge_suite()
+    entry_point_suite()
     real_suite()
     if FAILURES:
         print("\n".join(FAILURES))

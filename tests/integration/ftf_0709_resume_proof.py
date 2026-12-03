@@ -139,6 +139,38 @@ def kill_after_checkpoint_4(output: Path) -> None:
             path.unlink()
 
 
+def killed(output: Path) -> bool:
+    """After `kill_after_checkpoint_4`: nothing written after checkpoint 4 is left (no
+    checkpoint-8, no final adapter), so whatever the resume is judged on, the resume wrote."""
+    return (output / f"checkpoint-{RESUME_STEP}").is_dir() and not (
+        (output / f"checkpoint-{FINAL_STEP}").exists()
+        or (output / "adapter_model.safetensors").exists()
+    )
+
+
+def written_by(receipt: Any, output: Path) -> bool:
+    """The final adapter and checkpoint-8 on disk are the ones the resume's receipt published
+    (same names and sha256), so the comparison judges the resume's own output."""
+    import hashlib
+
+    def digests(directory: Path) -> dict[str, str]:
+        return {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in directory.iterdir()
+            if p.is_file()
+        }
+
+    final = {name: sha for name, _size, sha in receipt.artifact.files}
+    last = receipt.checkpoints[-1]
+    checkpoint = {name: sha for name, _size, sha in last.files}
+    return (
+        "adapter_model.safetensors" in final
+        and digests(output) == final
+        and last.step == FINAL_STEP
+        and digests(output / f"checkpoint-{FINAL_STEP}") == checkpoint
+    )
+
+
 def republish(job: Path, step: int) -> None:
     """Re-records one checkpoint's hashes in the publication, as if it had been published so."""
     from workers.training.adapters.axolotl_adapter import supervisor as sv

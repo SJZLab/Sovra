@@ -140,6 +140,7 @@ def resume_on_gpu(probed: SupportedNvidiaProfile, dtype: str) -> None:
         check("uninterrupted GPU run reached step 8", receipt.global_step == rp.FINAL_STEP)
         finished.append(rp.snapshot(job / "output"))
         rp.kill_after_checkpoint_4(job / "output")
+        check("after the kill no checkpoint-8 or final adapter is left", rp.killed(job / "output"))
     reference, second = finished
     bound = rp.weight_bound(reference)
     noise = rp.max_abs_difference(second.w8, reference.w8)
@@ -151,12 +152,26 @@ def resume_on_gpu(probed: SupportedNvidiaProfile, dtype: str) -> None:
         and receipt.resumed_from_step == rp.RESUME_STEP
         and receipt.global_step == rp.FINAL_STEP,
     )
+    check(
+        "the judged files are the ones the GPU resume published",
+        rp.written_by(receipt, job1 / "output"),
+    )
     correct = rp.judge_resume(reference, rp.snapshot(job1 / "output"))
     check(f"GPU resume within the declared bounds ({correct})", correct.passed)
 
     rp.zero_adam_moments(job2)
-    rp.resume(compiled2, job2, device="cuda", gpus=gpus, interpreter=sys.executable)
+    control_receipt = rp.resume(
+        compiled2, job2, device="cuda", gpus=gpus, interpreter=sys.executable
+    )
+    check(
+        "the control's judged files are the ones its resume published",
+        rp.written_by(control_receipt, job2 / "output"),
+    )
     control = rp.judge_resume(reference, rp.snapshot(job2 / "output"))
     check(f"the zeroed-Adam-moments control fails the judge ({control})", not control.passed)
     ok, why = rp.falsifiable(noise, bound, control.weight_deviation)
     check(f"noise {noise} < bound {bound} < control {control.weight_deviation} ({why})", ok)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
