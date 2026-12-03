@@ -298,8 +298,9 @@ def client_from_binding(
 
     The deployment chooses the mode through the secret it stores (FTF-R008-P1b): a JSON object
     with exactly `auth: "basic"`, `username` and `password` selects HTTP Basic (MLflow's
-    built-in auth app); any other value is a Bearer token. A value that starts as a JSON object
-    but is not exactly that shape is refused, never guessed at."""
+    built-in auth app); any other value is a Bearer token. A value shaped as JSON (an object,
+    array or string, after any whitespace or byte-order mark) that is not exactly that object is
+    refused, never guessed at and never sent as a Bearer token."""
     if binding.component_key != "mlflow":
         raise TrackingRejectedError("binding is not the MLflow component")
     if binding.deployment_mode != "internal_service" or not binding.approved_endpoint:
@@ -310,7 +311,7 @@ def client_from_binding(
         if resolve_secret is None:
             raise TrackingRejectedError("binding has a secret reference but no resolver was given")
         value = resolve_secret(binding.secret_reference)
-        if isinstance(value, str) and _JSON_OBJECT_START.match(value):
+        if isinstance(value, str) and _JSON_SHAPED.match(value):
             basic = _basic_credentials(value)
         else:
             token = value
@@ -322,10 +323,12 @@ def client_from_binding(
         raise TrackingRejectedError(f"binding endpoint is not usable: {exc}") from None
 
 
-# A secret that starts as a JSON object (after any leading whitespace or a byte-order mark) is a
-# structured credential, never a Bearer token: a stray space or BOM must not send the password
-# inside a Bearer header (a BOM then fails to parse, so it is refused).
-_JSON_OBJECT_START = re.compile(r"[\s\ufeff]*\{")
+# A secret that starts as a JSON object, array or string (after any leading whitespace, a
+# byte-order mark, a zero-width space or a word joiner) is a structured credential, never a
+# Bearer token: such a prefix or a `["user", "pass"]` pair must not send the password inside a
+# Bearer header. Only the exact basic object is accepted; every other such value is refused
+# (FTF-R008-P1-F1, A5).
+_JSON_SHAPED = re.compile(r'[\s\ufeff\u200b\u2060]*[{\["]')
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
