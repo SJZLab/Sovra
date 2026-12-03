@@ -515,3 +515,25 @@ test("F2-12 switching dataset while a load waits cancels its pending start phras
   expect(screen.getByTestId("issues-status").textContent).toBe("");
   held.release();
 });
+
+// FTF-0516-F2 r2: Enter in a field submits its form; while that submit is busy the field counts as
+// "at the trigger", so a refusal still takes focus to the alert (UX_STANDARD: a failed submit
+// focuses its error).
+test("F2-13 a refused decision submitted with Enter from the successor field moves focus to the alert", async () => {
+  await loaded();
+  review(ISSUE_OPEN);
+  fireEvent.change(screen.getByLabelText(M0516.action.ar), { target: { value: "correct" } });
+  type(reasonBox(), "fixed upstream");
+  const successor = screen.getByLabelText(M0516.successorId.ar) as HTMLInputElement;
+  type(successor, "77777777-7777-4777-8777-777777777777");
+  const held = gated({ ok: false, status: 409, body: { detail: "stale_resolution_version" } });
+  replies["POST resolve-issue"] = held.reply;
+  successor.focus();
+  await act(async () => {
+    fireEvent.submit(successor.form!);
+  });
+  await waitFor(() => expect(submitButton().getAttribute("aria-busy")).toBe("true"));
+  expect(document.activeElement).toBe(successor);
+  held.release();
+  await waitFor(() => expect(active()).toBe("issues-error"));
+});
