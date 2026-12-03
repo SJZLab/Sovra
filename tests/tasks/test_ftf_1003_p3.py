@@ -989,7 +989,7 @@ def relay_target_proof() -> None:
 
     real = socket.create_connection
     targets: list[object] = []
-
+    connect_timeouts: list[object] = []
     fronts: set[int] = set()
 
     def spy(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
@@ -997,6 +997,7 @@ def relay_target_proof() -> None:
         # outbound connections (anything but a connection to the front) are its relay targets
         if not (isinstance(address, tuple) and address[1] in fronts):
             targets.append(address)
+            connect_timeouts.append(kwargs.get("timeout", args[0] if args else None))
         return real(address, *args, **kwargs)
 
     held = ScriptedUpstream(
@@ -1031,6 +1032,13 @@ def relay_target_proof() -> None:
         check(
             f"(3) an engine redirect is relayed as-is and never followed ({status}, {len(targets)} connect)",
             status == 307 and len(targets) == 1,
+        )
+        # the engine connect is bounded by what is left of the request's deadline (3 s here)
+        check(
+            f"the engine connect is bounded by the remaining deadline ({connect_timeouts})",
+            len(connect_timeouts) == 1
+            and isinstance(connect_timeouts[0], float)
+            and 0 < connect_timeouts[0] <= 3.0,
         )
     finally:
         front.close()
