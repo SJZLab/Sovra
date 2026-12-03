@@ -122,6 +122,8 @@ PLACEHOLDERS = {
     "<HOST:PORT>": "10.0.0.1:8080",
     "<KEY=VALUE>": "app=sovra-training-job",
     "<HOLDER>": "holder-1",
+    # FTF-0802-F1: every cleanup names the lease's fencing epoch (a positive integer).
+    "<EPOCH>": "7",
     "<JSON_ARRAY>": '["true"]',
     "<PROVIDER>": "local_nvidia",
     "<RECORD_KEY>": "a/b/c",

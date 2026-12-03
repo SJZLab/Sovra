@@ -23,7 +23,32 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 BUCKETS = ("sovra-training", "sovra-evaluation")
-ENDPOINT = "http://seaweedfs-factory:8333"
+# The Factory's object store: the compact placement's own SeaweedFS over HTTP on its internal
+# network, or (INTERNAL_PRODUCTION) the endpoint the workers use, over HTTPS verified against
+# AWS_CA_BUNDLE. Read from the same settings the training worker reads.
+_ENDPOINT_PARTS = {
+    "SOVRA_STORAGE_S3_SCHEME": "http",
+    "SOVRA_STORAGE_S3_HOST": "seaweedfs-factory",
+    "SOVRA_STORAGE_S3_PORT": "8333",
+}
+
+
+def _endpoint(environ: dict[str, str]) -> str:
+    """The object store URL. Unset parts keep the compact values; a part that is set but empty,
+    a scheme other than http/https or a non-numeric port is refused (fail closed)."""
+    parts = {}
+    for name, default in _ENDPOINT_PARTS.items():
+        value = environ.get(name, default)
+        if not value:
+            raise SystemExit(f"{name} is set but empty")
+        parts[name] = value
+    scheme = parts["SOVRA_STORAGE_S3_SCHEME"]
+    port = parts["SOVRA_STORAGE_S3_PORT"]
+    if scheme not in ("http", "https") or not port.isdigit():
+        raise SystemExit("SOVRA_STORAGE_S3_SCHEME must be http or https and the port a number")
+    return f"{scheme}://{parts['SOVRA_STORAGE_S3_HOST']}:{port}"
+
+
 # The storage is up but not yet usable: these are worth waiting for. Anything else is final.
 RETRY_CODES = frozenset(
     {"InvalidAccessKeyId", "ServiceUnavailable", "SlowDown", "InternalError", "RequestTimeout"}
@@ -50,7 +75,7 @@ def main() -> int:
     bound = float(os.environ.get("SOVRA_BUCKET_WAIT_SECONDS", "120"))
     s3 = boto3.client(
         "s3",
-        endpoint_url=ENDPOINT,
+        endpoint_url=_endpoint(dict(os.environ)),
         region_name="us-east-1",
         aws_access_key_id=_secret("sovra_s3_factory_access_key"),
         aws_secret_access_key=_secret("sovra_s3_factory_secret_key"),

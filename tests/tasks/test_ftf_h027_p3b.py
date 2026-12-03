@@ -731,7 +731,7 @@ def test_preflight_and_start() -> None:
     try:
         import app.main as main_module
 
-        for label, boundary, expected in (
+        refusals: tuple[tuple[str, Any, type[Exception]], ...] = (
             (
                 "identity declared, no gateway",
                 _boundary(identity=[idp]),
@@ -743,10 +743,11 @@ def test_preflight_and_start() -> None:
                 _boundary(identity=[idp], gateway=[gw]),
                 PlatformDatabaseNotPermittedError,
             ),
-        ):
+        )
+        for label, boundary, refusal in refusals:
             with _ProcessBoundary(boundary):
                 out = _outcome(main_module.create_app)
-            check(cid, f"create_app, {label}: {expected.__name__} ({out!r})", type(out) is expected)
+            check(cid, f"create_app, {label}: {refusal.__name__} ({out!r})", type(out) is refusal)
     finally:
         for k, v in old.items():
             if v is None:

@@ -122,6 +122,8 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "create_platform_engine": "packages.security.boundary_database",
     # FTF-H027-P4c-C: the acquisition-stage profile check in front of the FTF-H006 guard.
     "acquisition_fetch": "packages.security.acquisition_egress",
+    # FTF-H027-P4c-B2: the H006 guard only where no boundary is enforced; refused otherwise.
+    "unless_boundary_enforced": "packages.security.boundary_refusal",
 }
 BOUNDARY_TRANSPORTS = frozenset(
     {
@@ -146,6 +148,7 @@ TRANSPORT_MODULES = frozenset(
         "packages.security.privacy_boundary",
         "packages.security.boundary_database",
         "packages.security.acquisition_egress",
+        "packages.security.boundary_refusal",
     }
 )
 UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
@@ -157,11 +160,14 @@ ROUTES = frozenset(
         "boundary_or_guard",
         "guard",
         "profile_checked",
+        "refused_when_enforced",
         "raw",
         "database",
         "transport",
     }
 )
+# FTF-H027-P4c-B2 (Control-plane ruling): a site whose sole transport is the refusing helper.
+REFUSED_SECTION = "### Refused under an enforced boundary"
 CATEGORIES = ("source", "browser", "control", "data", "history", "model", "telemetry")
 CROSSES = frozenset(
     {
@@ -489,6 +495,10 @@ def derive_route(module: str, transports: set[str]) -> str:
         return "transport"
     if transports <= {"create_engine", "create_platform_engine"}:
         return "database"
+    if transports == {"unless_boundary_enforced"}:
+        # The helper is the only path to a transport in this definition (structural): under
+        # an enforced boundary it refuses before any transport exists.
+        return "refused_when_enforced"
     bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
     if bounded:
         unbounded = transports & (GUARD_TRANSPORTS | RAW_TRANSPORTS)
@@ -1138,6 +1148,22 @@ def check_document(
 
     # M12 -- no absolute claim.
     check("M12", not _ABSOLUTE.search(text), "an absolute no-leak claim")
+
+    # M14 -- the sites refused under an enforced boundary are printed as their own class.
+    refused_sites = sorted(
+        f"{k[0]}::{k[1]}"
+        for k, v in d.call_sites.items()
+        if derive_route(k[0], v.transports) == "refused_when_enforced"
+    )
+    section = ""
+    if REFUSED_SECTION in text:
+        section = text.split(REFUSED_SECTION, 1)[1].split("\n#", 1)[0]
+    listed = sorted(re.findall(r"`([\w.]+::\w+)`", section))
+    check(
+        "M14",
+        listed == refused_sites,
+        f"'{REFUSED_SECTION}' must list exactly {refused_sites}, lists {listed}",
+    )
     return errors
 
 
@@ -1459,8 +1485,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: compute_health, transports: [guarded_fetch], route: guard",
-            "symbol: compute_health, transports: [guarded_fetch], route: boundary",
+            "symbol: _no_proxy_opener, transports: [build_opener], route: raw",
+            "symbol: _no_proxy_opener, transports: [build_opener], route: boundary",
         ),
         None,
         None,
@@ -1495,6 +1521,40 @@ FAULTS: list[Fault] = [
         "M11",
     ),
     (
+        "a refused-under-boundary site that also reaches the guard",
+        None,
+        _code(
+            "apps/api/app/component_bindings/component_binding_crud.py",
+            lambda s: _mutate(
+                _mutate(
+                    s,
+                    "from packages.security.boundary_refusal import unless_boundary_enforced\n",
+                    "from packages.security.boundary_refusal import unless_boundary_enforced\n"
+                    "from packages.security.outbound_guard import guarded_fetch\n",
+                ),
+                "    return unless_boundary_enforced(ComponentBindingNotPermittedError)(url, policy, **kwargs)",
+                "    unless_boundary_enforced(ComponentBindingNotPermittedError)\n"
+                "    return guarded_fetch(url, policy, **kwargs)",
+            ),
+        ),
+        None,
+        None,
+        "M11",
+    ),
+    (
+        "a refused-under-boundary site missing from its section",
+        lambda t: re.sub(
+            r"`app\.component_bindings\.component_binding_crud::_unmapped_health_fetch`",
+            "the vLLM probe",
+            t,
+            count=1,
+        ),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
         "the judge routed off the boundary in code",
         None,
         _code(
@@ -1521,7 +1581,11 @@ FAULTS: list[Fault] = [
     ),
     (
         "an unbounded site with no follow-up",
-        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B2 (component bindings)", "follow_up: ''"),
+        lambda t: _mutate(
+            t,
+            'follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"',
+            "follow_up: ''",
+        ),
         None,
         None,
         None,
@@ -1554,7 +1618,8 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::compute_health\n",
+            r"    - outside_boundary:workers\.deploy\.adapters\.vllm_adapter\.vllm_serving_controller"
+            r"::_no_proxy_opener\n",
             "",
             t,
         ),

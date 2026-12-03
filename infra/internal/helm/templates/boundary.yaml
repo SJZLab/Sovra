@@ -1,0 +1,67 @@
+{{- /*
+FTF-R008-P2a -- the declared private boundary (packages/security/privacy_boundary.py) the API and
+the workers run under (SOVRA_PRIVATE_BOUNDARY names this file). Every surface is listed; an empty
+list means nothing on that surface may leave the process. The provided stores are declared by
+their in-cluster names on the network they resolve in; so are the organisation's identity provider
+(`identity`) and LiteLLM gateway (`gateway`), which must be inside the boundary: the URLs the API
+is given must name exactly those endpoints or the chart refuses to render. Nothing else is internal.
+*/ -}}
+{{- include "sovra.standInGuard" . }}
+{{- $ns := .Release.Namespace }}
+{{- $net := include "sovra.network" (dict "cidr" .Values.provided.network "what" "provided.network") }}
+{{- $pg := .Values.provided.postgres }}
+{{- $s3 := .Values.provided.objectStore.factory }}
+{{- $api := printf "factory-api.%s.svc.%s" $ns .Values.clusterDomain }}
+{{- $svcnet := include "sovra.network" (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") }}
+{{- $idp := .Values.provided.identityProvider }}
+{{- $gw := .Values.provided.modelGateway }}
+{{- $oidc := .Values.settings.oidc }}
+{{- include "sovra.declaredUrl" (dict "url" $oidc.tokenEndpoint "endpoint" $idp "what" "settings.oidc.tokenEndpoint" "on" "provided.identityProvider") }}
+{{- include "sovra.declaredUrl" (dict "url" $oidc.jwksUri "endpoint" $idp "what" "settings.oidc.jwksUri" "on" "provided.identityProvider") }}
+{{- include "sovra.declaredUrl" (dict "url" .Values.settings.litellm.gatewayUrl "endpoint" $gw "what" "settings.litellm.gatewayUrl" "on" "provided.modelGateway") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-private-boundary
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "private-boundary") | nindent 4 }}
+data:
+  private_data_plane.yaml: |
+    schema_version: 1
+    boundary_id: {{ .Values.boundary.id }}
+    profile: {{ .Values.boundary.profile }}
+    deployment:
+      account: {{ required "boundary.account" .Values.boundary.account | quote }}
+      cluster: {{ required "boundary.cluster" .Values.boundary.cluster | quote }}
+      network: {{ $net | quote }}
+      storage: {{ $s3.host | quote }}
+      region: {{ required "boundary.region" .Values.boundary.region | quote }}
+      operator_identities: {{ required "boundary.operatorIdentities" .Values.boundary.operatorIdentities | toJson }}
+    threat_model_exclusions:
+      - authorized_operator_access
+      - model_memorization
+      - privileged_host_compromise
+      - ciphertext_only_capture
+    surfaces:
+      source: []
+      preview:
+        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
+      data:
+        - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
+        - {name: postgres, scheme: tcp, host: {{ $pg.host }}, port: {{ $pg.port }}, network: {{ $net }}}
+      embedding: []
+      training:
+        - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
+      judge: []
+      registry:
+        - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
+      history: []
+      browser:
+        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
+      telemetry: []
+      identity:
+        - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ include "sovra.network" (dict "cidr" $idp.network "what" "provided.identityProvider.network") }}}
+      gateway:
+        - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ include "sovra.network" (dict "cidr" $gw.network "what" "provided.modelGateway.network") }}}
+      secrets: []
+      review: []

@@ -31,8 +31,14 @@ F  (FTF-0803-P2) the durable lease through the provider's `LeaseStore` port: no 
    operation is `lease_store_not_configured` (no fabricated lease); a malformed request or lease id
    never reaches the store; a BLOCKED machine (no GPU, unapproved path) gets its `ProviderBlocked`
    and never a lease; only QUALIFIED devices are offered to the store; the store's row, replay flag
-   and every refusal code come back unchanged; `get_status` / `terminate` never probe the GPU and
-   work with a dead driver; a store that claims success without a released lease is not believed;
+   and every refusal code come back unchanged; `get_status` never probes the GPU and works with a
+   dead driver; `terminate` (FTF-0802-F1) is kill-and-verify-then-release: it refuses a wrong holder
+   (`lease_holder_mismatch`) or epoch (`stale_epoch`) before touching anything, is BLOCKED with its
+   own code for every step it cannot verify (no trainer store, unreadable nvidia-smi, device not on
+   this host, trainer not verified gone, no trainer and not past expiry, device still in use) and
+   never releases then, and releases last, bound to the holder and epoch, only once the device is
+   verified free (nvidia-smi is a scripted HostAccess here, per CLAUDE.md "GPU evidence until
+   release"); a store that claims success without a released lease is not believed;
    every real lease result validates against 08-domain and a tampered one does not; the worker
    entry `device-lease` maps results to exit codes 0 / 3 / 2. The database half (exclusivity, RLS,
    one-way lifecycle) is `tests/integration/test_ftf_0803_p2_device_leases.py` on real Postgres.
@@ -2827,7 +2833,8 @@ class FakeLeaseStore:
     """Records every call; returns / raises what the test configures. Not a model of the
     database: exclusivity, RLS and the lifecycle are proven on real Postgres."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.acquire_result: Any = (lease_row(), False)
         self.get_result: Any = lease_row()
@@ -2847,11 +2854,126 @@ class FakeLeaseStore:
 
     def get(self, lease_id: Any) -> Any:
         self.calls.append(("get", (lease_id,)))
+        if self.log is not None:
+            self.log.append("get")
         return self._out(self.get_result)
 
-    def release(self, lease_id: Any) -> Any:
-        self.calls.append(("release", (lease_id,)))
+    def release(self, lease_id: Any, *, holder_ref: Any, fencing_epoch: Any) -> Any:
+        self.calls.append(("release", (lease_id, holder_ref, fencing_epoch)))
+        if self.log is not None:
+            self.log.append("release")
         return self._out(self.release_result)
+
+
+OTHER_UUID = "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab"
+GPU_QUERY = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+APPS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class TermHost:
+    """A scripted HostAccess for a local terminate (CLAUDE.md "GPU evidence until release": the
+    proof simulates nvidia-smi; production always reads the real one). The two termination
+    queries answer from `gpus` / `apps`; anything else goes to `base` (FTF-0705's recorded host),
+    or is "not found" without one."""
+
+    def __init__(self, base: Any = None, log: list[str] | None = None) -> None:
+        self.base = base
+        self.log = log
+        self.calls: list[tuple[str, ...]] = []
+        self.gpus = nv.CommandResult(0, f"{REAL_UUID}\n{OTHER_UUID}\n", "")
+        self.apps = nv.CommandResult(0, f"{OTHER_UUID}, 4242\n", "")
+
+    def run(self, argv: Any, timeout: float) -> nv.CommandResult:
+        argv = tuple(argv)
+        if argv == GPU_QUERY:
+            self.calls.append(argv)
+            if self.log is not None:
+                self.log.append("gpu_query")
+            return self.gpus
+        if argv == APPS_QUERY:
+            self.calls.append(argv)
+            if self.log is not None:
+                self.log.append("apps_query")
+            return self.apps
+        if self.base is not None:
+            return self.base.run(argv, timeout)
+        self.calls.append(argv)
+        return nv.CommandResult(None, "", "not found")
+
+    def __getattr__(self, name: str) -> Any:
+        if self.base is None:
+            raise AttributeError(name)
+        return getattr(self.base, name)
+
+
+def identity(n: int) -> Any:
+    from workers.training.process_identity import TrainerIdentity
+
+    return TrainerIdentity("a" * 64, "boot-1", 1000 + n, 1000 + n, 5000 + n)
+
+
+class FakeFacts:
+    """The trainer store a local terminate reads (FTF-0802-F1): recorded trainers and reap-due."""
+
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
+        self.trainer_list: Any = [identity(1)]
+        self.due: Any = False
+        self.calls: list[tuple[str, Any]] = []
+
+    def _note(self, what: str, lease_id: Any) -> None:
+        self.calls.append((what, lease_id))
+        if self.log is not None:
+            self.log.append(what)
+
+    def trainers(self, lease_id: Any) -> Any:
+        self._note("trainers", lease_id)
+        if isinstance(self.trainer_list, Exception):
+            raise self.trainer_list
+        return list(self.trainer_list)
+
+    def reap_due(self, lease_id: Any) -> Any:
+        self._note("reap_due", lease_id)
+        if isinstance(self.due, Exception):
+            raise self.due
+        return self.due
+
+
+class FakeKill:
+    """`kill_and_verify`: records each identity; answers from `verdicts` (default "gone")."""
+
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
+        self.verdicts: dict[int, str] = {}
+        self.killed: list[Any] = []
+
+    def __call__(self, ident: Any) -> str:
+        self.killed.append(ident)
+        if self.log is not None:
+            self.log.append(f"kill:{ident.pgid}")
+        return self.verdicts.get(ident.pgid, "gone")
+
+
+def expect_termination_blocked(tag: str, result: Any, code: str) -> None:
+    check(
+        tag,
+        f"BLOCKED {code} (got {type(result).__name__} {getattr(result, 'code', '')})",
+        isinstance(result, lp.TerminationBlocked),
+    )
+    if isinstance(result, lp.TerminationBlocked):
+        check(tag, f"code {code}", result.code == code)
+        check(tag, "a declared blocked code", result.code in lp.TERMINATION_BLOCKED_CODES)
+        check(
+            tag,
+            "status/provider/operation",
+            result.status == "BLOCKED"
+            and result.provider == "local_nvidia"
+            and result.operation == "terminate",
+        )
+        check(tag, "detail is non-empty", bool(result.detail))
+        check(
+            tag, "to_dict round-trips", json.loads(json.dumps(result.to_dict())) == result.to_dict()
+        )
 
 
 def expect_lease_refused(tag: str, result: Any, operation: str, code: str) -> None:
@@ -2914,7 +3036,10 @@ def part_f_lease(tmp: Path) -> None:
         "F1", asyncio.run(bare.get_status(LEASE_A)), "get_status", "lease_store_not_configured"
     )
     expect_lease_refused(
-        "F1", asyncio.run(bare.terminate(LEASE_A)), "terminate", "lease_store_not_configured"
+        "F1",
+        asyncio.run(bare.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7)),
+        "terminate",
+        "lease_store_not_configured",
     )
     check("F1", "no probe ran without a store", host.calls == [])
 
@@ -3042,7 +3167,8 @@ def part_f_lease(tmp: Path) -> None:
     )
     check("F7", "and the store is not asked for an empty device list", store.calls == [])
 
-    # F8 get_status / terminate: id validation, store only, no GPU probe even with a dead driver
+    # F8 get_status: id validation, store only, no GPU probe even with a dead driver. terminate
+    # validates its id, holder and epoch before the store; with no trainer store it is BLOCKED.
     dead = host_for(real_work)
     del dead.commands["nvidia-smi"]
     store2 = FakeLeaseStore()
@@ -3061,8 +3187,32 @@ def part_f_lease(tmp: Path) -> None:
         ]
     ):
         expect_lease_refused(f"F8.s{i}", q.get_status_now(bad), "get_status", "invalid_request")
-        expect_lease_refused(f"F8.t{i}", q.terminate_now(bad), "terminate", "invalid_request")
-    check("F8", "no bad id reached the store", store2.calls == [])
+        expect_lease_refused(
+            f"F8.t{i}",
+            q.terminate_now(bad, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            "invalid_request",
+        )
+    for i, (holder, epoch) in enumerate(
+        [
+            ("", 7),
+            (None, 7),
+            (5, 7),
+            ("job-1", 0),
+            ("job-1", -1),
+            ("job-1", True),
+            ("job-1", "7"),
+            ("job-1", 7.0),
+            ("job-1", None),
+        ]
+    ):
+        expect_lease_refused(
+            f"F8.a{i}",
+            q.terminate_now(LEASE_A, holder_ref=holder, fencing_epoch=epoch),
+            "terminate",
+            "invalid_request",
+        )
+    check("F8", "no bad id, holder or epoch reached the store", store2.calls == [])
     status = asyncio.run(q.get_status(LEASE_A))
     check(
         "F8",
@@ -3076,35 +3226,329 @@ def part_f_lease(tmp: Path) -> None:
             status.lease_id == LEASE_A
             and status.state == "active"
             and status.released_at is None
-            and status.fencing_epoch == 7,
+            and status.fencing_epoch == 7
+            and status.holder_ref == "job-1",
         )
-    done = asyncio.run(q.terminate(LEASE_A))
+    check("F8", "no GPU or storage probe ran for status", dead.calls == [])
+    # FTF-0802-F1: with no trainer store the device cannot be verified free -> BLOCKED, no release
+    store2.calls.clear()
+    unverifiable = asyncio.run(q.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7))
+    expect_termination_blocked("F8.b", unverifiable, "trainer_store_not_configured")
     check(
-        "F8",
-        f"terminate works with a dead driver (got {type(done).__name__})",
-        isinstance(done, lp.TerminationResult),
+        "F8.b",
+        "no trainer store: the lease was read and never released",
+        [c[0] for c in store2.calls] == ["get"],
     )
-    if isinstance(done, lp.TerminationResult):
-        check(
-            "F8",
-            "terminated, first time",
-            done.state == "released"
-            and done.already_released is False
-            and done.status == "TERMINATED",
+
+    # F16 kill and verify, then release (FTF-0802-F1), over a simulated nvidia-smi
+    def term_world() -> (
+        tuple[lp.LocalNvidiaProvider, FakeLeaseStore, TermHost, FakeFacts, FakeKill, list[str]]
+    ):
+        log: list[str] = []
+        st = FakeLeaseStore(log)
+        th = TermHost(log=log)
+        facts = FakeFacts(log)
+        kill = FakeKill(log)
+        prov = provider(
+            str(work),
+            (str(root),),
+            th,
+            lease_store=st,
+            termination_facts=facts,
+            kill_and_verify=kill,
         )
-    check("F8", "no GPU or storage probe ran for status/terminate", dead.calls == [])
-    store2.release_result = (
+        return prov, st, th, facts, kill, log
+
+    def released_nothing(tag: str, st: FakeLeaseStore) -> None:
+        check(tag, "the lease was never released", all(c[0] != "release" for c in st.calls))
+
+    # the happy path: every step runs, in order, and the release is last and bound
+    tp, tst, th, facts, kill, log = term_world()
+    facts.trainer_list = [identity(1), identity(2)]
+    ok_done = asyncio.run(tp.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7))
+    check(
+        "F16.ok",
+        f"a verified-free device is TERMINATED (got {type(ok_done).__name__} {getattr(ok_done, 'code', '')})",
+        isinstance(ok_done, lp.TerminationResult)
+        and ok_done.status == "TERMINATED"
+        and ok_done.state == "released"
+        and ok_done.already_released is False,
+    )
+    check(
+        "F16.ok",
+        f"read, GPU listed, trainers killed and verified, device idle, THEN release ({log})",
+        log == ["get", "gpu_query", "trainers", "kill:1001", "kill:1002", "apps_query", "release"],
+    )
+    check(
+        "F16.ok",
+        "the release is bound to the caller's holder and epoch",
+        [c for c in tst.calls if c[0] == "release"]
+        == [("release", (__import__("uuid").UUID(LEASE_A), "job-1", 7))],
+    )
+    check(
+        "F16.ok",
+        "each recorded trainer identity was killed and verified",
+        kill.killed == [identity(1), identity(2)],
+    )
+    check(
+        "F16.ok",
+        "a lease with trainers never asks reap_due",
+        [c[0] for c in facts.calls] == ["trainers"],
+    )
+    # a second terminate after the store replays: flagged as one
+    tst.release_result = (
         lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
         True,
     )
-    again = q.terminate_now(LEASE_A)
+    again = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
     check(
-        "F8",
-        "a second terminate is a flagged replay",
+        "F16.ok",
+        "a store replay is a flagged replay",
         isinstance(again, lp.TerminationResult) and again.already_released is True,
     )
+
+    # no trainer recorded: only a lease past its expiry and grace is reaped
+    tp, tst, th, facts, kill, log = term_world()
+    facts.trainer_list = []
+    facts.due = True
+    th.apps = nv.CommandResult(0, "", "")
+    no_trainer = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+    check(
+        "F16.reap",
+        f"no trainer and reap due: TERMINATED after the device is verified idle ({log})",
+        isinstance(no_trainer, lp.TerminationResult)
+        and log == ["get", "gpu_query", "trainers", "reap_due", "apps_query", "release"]
+        and kill.killed == [],
+    )
+    for label, due in (("False", False), ("None", None), ("1", 1), ("'yes'", "yes")):
+        tp, tst, th, facts, kill, log = term_world()
+        facts.trainer_list = []
+        facts.due = due
+        got = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+        expect_termination_blocked(f"F16.due{label}", got, "lease_not_expired")
+        released_nothing(f"F16.due{label}", tst)
+        check(
+            f"F16.due{label}", "the device was not even queried for apps", "apps_query" not in log
+        )
+
+    # holder / epoch mismatch: refused before the machine or the trainers are touched
+    for tag, holder, epoch, code in (
+        ("F16.holder", "job-2", 7, "lease_holder_mismatch"),
+        ("F16.holdercase", "JOB-1", 7, "lease_holder_mismatch"),
+        ("F16.stale", "job-1", 6, "stale_epoch"),
+        ("F16.newer", "job-1", 8, "stale_epoch"),
+        ("F16.both", "job-2", 8, "lease_holder_mismatch"),
+    ):
+        for state in ("active", "released"):
+            tp, tst, th, facts, kill, log = term_world()
+            if state == "released":
+                tst.get_result = lease_row(
+                    state="released", released_at="2026-12-01T11:00:00+00:00"
+                )
+            got = tp.terminate_now(LEASE_A, holder_ref=holder, fencing_epoch=epoch)
+            expect_lease_refused(f"{tag}.{state}", got, "terminate", code)
+            check(
+                f"{tag}.{state}",
+                f"nothing beyond the read ran ({log})",
+                log == ["get"] and th.calls == [] and facts.calls == [] and kill.killed == [],
+            )
+
+    # a released lease (replay) at the right holder and epoch touches no machine and no trainer
+    tp, tst, th, facts, kill, log = term_world()
+    tst.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    tst.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        True,
+    )
+    replay = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+    check(
+        "F16.replay",
+        f"a released lease is a replay with no probe or kill ({log})",
+        isinstance(replay, lp.TerminationResult)
+        and replay.already_released is True
+        and log == ["get", "release"]
+        and kill.killed == [],
+    )
+
+    # every unverifiable step is its own BLOCKED code and never releases
+    def blocked_case(
+        tag: str, code: str, arrange: Any, expect_log: list[str] | None = None
+    ) -> None:
+        tp, tst, th, facts, kill, log = term_world()
+        arrange(th, facts, kill)
+        got = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+        expect_termination_blocked(tag, got, code)
+        released_nothing(tag, tst)
+        if expect_log is not None:
+            check(tag, f"stopped at the failing step ({log})", log == expect_log)
+
+    def arr(**kw: Any) -> Any:
+        def go(th: TermHost, facts: FakeFacts, kill: FakeKill) -> None:
+            for k, v in kw.items():
+                if k in ("gpus", "apps"):
+                    setattr(th, k, v)
+                elif k == "verdicts":
+                    kill.verdicts = v
+                else:
+                    setattr(facts, k, v)
+
+        return go
+
+    blocked_case(
+        "F16.gpu_exit",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(9, "", "NVML error")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.gpu_missing",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(None, "", "not found")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.gpu_timeout",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(None, "", "", timed_out=True)),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.elsewhere",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, f"{OTHER_UUID}\n", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.nogpu",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, "", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.prefix",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, REAL_UUID[:-1] + "\n", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.trainers_down",
+        "trainer_store_unavailable",
+        arr(trainer_list=RuntimeError("database down")),
+        ["get", "gpu_query", "trainers"],
+    )
+    blocked_case(
+        "F16.reap_down",
+        "trainer_store_unavailable",
+        arr(trainer_list=[], due=RuntimeError("database down")),
+        ["get", "gpu_query", "trainers", "reap_due"],
+    )
+    blocked_case(
+        "F16.another_host",
+        "lease_on_another_host",
+        arr(verdicts={1001: "another_host"}),
+        ["get", "gpu_query", "trainers", "kill:1001"],
+    )
+    for verdict in ("alive", "unverified", "unknown", "GONE", "", "another-host"):
+        blocked_case(
+            f"F16.verdict{verdict!r}",
+            "trainer_unverified",
+            arr(verdicts={1001: verdict}),
+            ["get", "gpu_query", "trainers", "kill:1001"],
+        )
+    blocked_case(
+        "F16.second_trainer",
+        "trainer_unverified",
+        arr(trainer_list=[identity(1), identity(2)], verdicts={1002: "alive"}),
+        ["get", "gpu_query", "trainers", "kill:1001", "kill:1002"],
+    )
+    full = ["get", "gpu_query", "trainers", "kill:1001", "apps_query"]
+    blocked_case(
+        "F16.in_use",
+        "device_still_in_use",
+        arr(apps=nv.CommandResult(0, f"{REAL_UUID}, 31337\n", "")),
+        full,
+    )
+    blocked_case(
+        "F16.in_use_among",
+        "device_still_in_use",
+        arr(apps=nv.CommandResult(0, f"{OTHER_UUID}, 1\n  {REAL_UUID} , 2\n", "")),
+        full,
+    )
+    blocked_case(
+        "F16.apps_exit", "gpu_probe_unreadable", arr(apps=nv.CommandResult(1, "", "err")), full
+    )
+    blocked_case(
+        "F16.apps_missing",
+        "gpu_probe_unreadable",
+        arr(apps=nv.CommandResult(None, "", "not found")),
+        full,
+    )
+    for i, bad in enumerate(
+        [f"{REAL_UUID}\n", f"{OTHER_UUID}, 1, extra\n", f"{OTHER_UUID}; 1\n", "[N/A]\n"]
+    ):
+        blocked_case(
+            f"F16.apps_malformed{i}",
+            "gpu_probe_unreadable",
+            arr(apps=nv.CommandResult(0, bad, "")),
+            full,
+        )
+    check(
+        "F16",
+        "every TERMINATION_BLOCKED_CODES entry was produced above",
+        set(lp.TERMINATION_BLOCKED_CODES)
+        == {
+            "trainer_store_not_configured",
+            "trainer_store_unavailable",
+            "gpu_probe_unreadable",
+            "lease_on_another_host",
+            "trainer_unverified",
+            "lease_not_expired",
+            "device_still_in_use",
+        },
+    )
+    check(
+        "F16",
+        "the new lease refusal codes are declared",
+        {"lease_holder_mismatch", "stale_epoch"} <= set(lp.LEASE_REFUSAL_CODES),
+    )
+
+    # F9 store refusals: from the read, and from a release lost to a newer holder or epoch
+    tp, store2, th, facts, kill, log = term_world()
+    for code in ("lease_not_found", "invalid_request"):
+        store2.get_result = lp.LeaseStoreRefused(code)
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F9.s.{code}", tp.get_status_now(LEASE_B), "get_status", code)
+        expect_lease_refused(
+            f"F9.t.{code}",
+            tp.terminate_now(LEASE_B, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            code,
+        )
+    store2.get_result = lease_row()
+    for code in ("lease_holder_mismatch", "stale_epoch", "lease_not_found"):
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(
+            f"F9.r.{code}",
+            tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            code,
+        )
+    store2.release_result = (lease_row(state="active"), False)
+    expect_lease_refused(
+        "F9",
+        tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+        "terminate",
+        "lease_not_found",
+    )
+    store2.release_result = (lease_row(state="released", released_at=None), False)
+    expect_lease_refused(
+        "F9",
+        tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+        "terminate",
+        "lease_not_found",
+    )
     store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
-    rel = q.get_status_now(LEASE_A)
+    rel = tp.get_status_now(LEASE_A)
     check(
         "F8",
         "a released lease reads as released with its time",
@@ -3112,15 +3556,6 @@ def part_f_lease(tmp: Path) -> None:
         and rel.state == "released"
         and rel.released_at == "2026-12-01T11:00:00+00:00",
     )
-    for code in ("lease_not_found", "invalid_request"):
-        store2.get_result = lp.LeaseStoreRefused(code)
-        store2.release_result = lp.LeaseStoreRefused(code)
-        expect_lease_refused(f"F9.s.{code}", q.get_status_now(LEASE_B), "get_status", code)
-        expect_lease_refused(f"F9.t.{code}", q.terminate_now(LEASE_B), "terminate", code)
-    store2.release_result = (lease_row(state="active"), False)
-    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
-    store2.release_result = (lease_row(state="released", released_at=None), False)
-    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
 
     # F10 contract: enums equal the module, real results validate, tampered ones do not
     schema = json.loads(SCHEMA_PATH.read_text())
@@ -3145,11 +3580,11 @@ def part_f_lease(tmp: Path) -> None:
         lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
         False,
     )
-    status_active = q.get_status_now(LEASE_A)
-    terminated = q.terminate_now(LEASE_A)
+    status_active = tp.get_status_now(LEASE_A)
+    terminated = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
     store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
-    status_released = q.get_status_now(LEASE_A)
-    refused = q.get_status_now("nope")
+    status_released = tp.get_status_now(LEASE_A)
+    refused = tp.get_status_now("nope")
     for tag, obj, shape, union in (
         ("F11a", leased, "ComputeLease", "ProvisionResult"),
         ("F11b", blocked, "ProviderBlocked", "ProvisionResult"),
@@ -3159,7 +3594,11 @@ def part_f_lease(tmp: Path) -> None:
         ("F11f", refused, "LeaseRefused", "StatusResult"),
         ("F11g", terminated, "TerminationResult", "TerminateResult"),
         ("F11h", refused, "LeaseRefused", "TerminateResult"),
+        ("F11i", unverifiable, "TerminationBlocked", "TerminateResult"),
     ):
+        if shape not in defs:
+            check(tag, f"08-domain declares {shape}, a result terminate really returns", False)
+            continue
         d = obj.to_dict()
         check(
             tag, f"real {type(obj).__name__} validates as {shape}", validate(defs[shape], defs, d)
@@ -3302,12 +3741,21 @@ def part_f_lease(tmp: Path) -> None:
         "",
         "paused",
     ):
-        store3.release_result = (
+        tp5, st5, _h5, _f5, _k5, log5 = term_world()
+        st5.release_result = (
             lease_row(state=bad_state, released_at="2026-12-01T11:00:00+00:00"),
             False,
         )
         expect_lease_refused(
-            f"F15.t{bad_state!r}", p3.terminate_now(LEASE_A), "terminate", "lease_not_found"
+            f"F15.t{bad_state!r}",
+            tp5.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            "lease_not_found",
+        )
+        check(
+            f"F15.t{bad_state!r}",
+            "the release was reached only after verification",
+            log5[-1] == "release" and "apps_query" in log5,
         )
         store3.get_result = lease_row(state=bad_state)
         try:
@@ -3380,12 +3828,101 @@ def part_f_lease(tmp: Path) -> None:
         "device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, s=estore
     )
     check("F14", "status exits 0", code == 0 and json.loads(out)["status"] == "STATUS")
-    code, out = run(
-        "device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    term = ("device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A)
+    bound = ("--holder-ref", "job-1", "--fencing-epoch", "7")
+    # no database: TRAINER_FACTS is None -> BLOCKED, exit 3, the lease is never released
+    estore.calls.clear()
+    code, out = run(*term, *bound, h=TermHost(base=host_for(real_work)), s=estore)
+    check(
+        "F14",
+        f"terminate with no trainer store exits 3 BLOCKED trainer_store_not_configured (exit {code})",
+        code == 3
+        and json.loads(out)["status"] == "BLOCKED"
+        and json.loads(out)["code"] == "trainer_store_not_configured",
     )
-    check("F14", "terminate exits 0", code == 0 and json.loads(out)["status"] == "TERMINATED")
+    check("F14", "and released nothing", all(c[0] != "release" for c in estore.calls))
+    saved_facts = entry.TRAINER_FACTS
+    cli_facts = FakeFacts()
+    entry.TRAINER_FACTS = lambda _env, _org: cli_facts
+    saved_kill = lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"]
+    cli_kill = FakeKill()
+    lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"] = cli_kill
+    try:
+        estore.calls.clear()
+        cli_host = TermHost(base=host_for(real_work))
+        code, out = run(*term, *bound, h=cli_host, s=estore)
+        check(
+            "F14",
+            f"terminate with the device verified free exits 0 TERMINATED (exit {code})",
+            code == 0 and json.loads(out)["status"] == "TERMINATED",
+        )
+        check(
+            "F14",
+            "the entry passed the holder and epoch through to the release",
+            [c for c in estore.calls if c[0] == "release"]
+            == [("release", (__import__("uuid").UUID(LEASE_A), "job-1", 7))],
+        )
+        check(
+            "F14",
+            "the entry's provider used the scripted host and the trainer facts",
+            GPU_QUERY in cli_host.calls
+            and APPS_QUERY in cli_host.calls
+            and cli_kill.killed == [identity(1)],
+        )
+        cli_host = TermHost(base=host_for(real_work))
+        cli_host.apps = nv.CommandResult(0, f"{REAL_UUID}, 99\n", "")
+        estore.calls.clear()
+        code, out = run(*term, *bound, h=cli_host, s=estore)
+        check(
+            "F14",
+            "a device still in use exits 3 BLOCKED device_still_in_use, nothing released",
+            code == 3
+            and json.loads(out)["code"] == "device_still_in_use"
+            and all(c[0] != "release" for c in estore.calls),
+        )
+        for label, extra, want in (
+            (
+                "another holder",
+                ("--holder-ref", "job-2", "--fencing-epoch", "7"),
+                "lease_holder_mismatch",
+            ),
+            ("a stale epoch", ("--holder-ref", "job-1", "--fencing-epoch", "6"), "stale_epoch"),
+        ):
+            estore.calls.clear()
+            code, out = run(*term, *extra, h=TermHost(base=host_for(real_work)), s=estore)
+            check(
+                "F14",
+                f"terminate by {label} exits 3 {want}, nothing released (exit {code})",
+                code == 3
+                and json.loads(out)["code"] == want
+                and all(c[0] != "release" for c in estore.calls),
+            )
+        for label, extra in (
+            ("no --holder-ref", ("--fencing-epoch", "7")),
+            ("no --fencing-epoch", ("--holder-ref", "job-1")),
+            ("a zero epoch", ("--holder-ref", "job-1", "--fencing-epoch", "0")),
+            ("a negative epoch", ("--holder-ref", "job-1", "--fencing-epoch", "-1")),
+            ("a non-numeric epoch", ("--holder-ref", "job-1", "--fencing-epoch", "seven")),
+        ):
+            estore.calls.clear()
+            code, _ = run(*term, *extra, h=TermHost(base=host_for(real_work)), s=estore)
+            check(
+                "F14",
+                f"terminate with {label} is a usage error (2) and touches no store",
+                code == 2 and estore.calls == [],
+            )
+    finally:
+        entry.TRAINER_FACTS = saved_facts
+        lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"] = saved_kill
     code, out = run(
-        "device-lease", "terminate", "--organization-id", org, "--lease-id", "nope", s=estore
+        "device-lease",
+        "terminate",
+        "--organization-id",
+        org,
+        "--lease-id",
+        "nope",
+        *bound,
+        s=estore,
     )
     check(
         "F14",

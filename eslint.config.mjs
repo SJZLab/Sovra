@@ -20,6 +20,15 @@ export default tseslint.config(
     },
   },
   {
+    // FTF-R008-P2a: apps/web/server/*.mjs are Node.js ES-module scripts (the production web front
+    // door, run by `node`), never part of apps/web's browser build.
+    files: ["apps/web/server/**/*.mjs"],
+    languageOptions: {
+      sourceType: "module",
+      globals: { process: "readonly", console: "readonly" },
+    },
+  },
+  {
     // `.cjs`: a real Node.js CommonJS script by construction (the
     // extension itself fixes `sourceType`/module system, e.g. FTF-04A10's
     // own `_typescript_javascript_ast_helper.cjs`, a subprocess helper
