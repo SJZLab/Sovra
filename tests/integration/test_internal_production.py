@@ -17,15 +17,27 @@ fail by a fault applied to the rendered documents:
   R07 every TLS pod carries the checksum of its material; a second render regenerates the whole
       set (no lookup outside a cluster) and every checksum changes together.
   R08 NetworkPolicy: a default deny for every pod of the release (ingress and egress), DNS to the
-      cluster resolver only, and exactly the enumerated links.
+      cluster resolver only, and exactly the enumerated links: the stores by pod label (stand-ins)
+      and the API's links to the identity provider and gateway as an ipBlock of each one's network.
   R09 the private boundary rendered for the API and workers loads through the product's loader,
-      and SOVRA_PRIVATE_BOUNDARY is set on every Factory process that reaches a store.
+      SOVRA_PRIVATE_BOUNDARY is set on every Factory process that reaches a store, and the API's
+      OIDC token/JWKS URLs and LiteLLM URL are declared on `identity` / `gateway` (the API refuses
+      to start otherwise).
   R10 the stand-in init script is the compact placement's, byte for byte.
   R11 the production inventory (infra/internal/helm/dependency-inventory.yaml): schema-valid,
       INTERNAL_PRODUCTION on at least two hosts, no plaintext link, its deployed workloads exactly
       the rendered ones, every stand-in standing in for a provided store whose HA owner is the
-      organisation.
-  The FTF-1804 strict-privacy verdict is computed for the rendered boundary and printed.
+      organisation, every supporting kind listed (search, queue, stores, secrets, identity,
+      gateway, CA, DNS, time, observability, mirrors) and every provided one declared by a value
+      the chart has.
+  R12 the production shape (internal_production_values_provided.yaml: no stand-ins) renders no
+      stand-in, every link is an ipBlock of its declared network, and its boundary and inventory
+      hold; the chart refuses to render with a store or identity network missing or 0.0.0.0/0, an
+      identity or gateway URL off its declared endpoint (user info, case, no port), a plaintext
+      gateway, or the stand-ins in a production install.
+  The FTF-1804 strict-privacy verdict is computed for the rendered boundary and printed for
+  information: it is blocked, because docs/operations/data_flow_diagrams.md documents the local
+  stack's manifest, not this one; no strict-privacy claim is made for the chart.
 
 Live part (Docker, kind, Calico): a three-node cluster; the Factory images built from this tree
 and loaded; the chart installed with the stand-ins (internal_production_values.yaml):
@@ -42,6 +54,11 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
   L07 the training worker, under the boundary, reaches the object store over HTTPS and is BLOCKED
       without an NVIDIA GPU (exit 3).
   L08 the API with a certificate but no key, and the web with no certificate, refuse to start.
+  L09 the API reaches the identity provider and the gateway (one stub outside the release, the
+      chart installed with its /32), both declared on the boundary; another port of that address
+      is dropped.
+  L10 `helm upgrade` with every TLS Secret present keeps every certificate and checksum; with one
+      deleted, the whole set is regenerated under a new CA and every TLS pod rolls.
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -80,6 +97,8 @@ SCHEMA = ROOT / "infra/internal/dependency-inventory.schema.json"
 # A stand-in workload and the provided entry it stands in for.
 STAND_INS = {"postgres": "postgres", "seaweedfs-factory": "object-store-factory"}
 VALUES = Path(__file__).with_name("internal_production_values.yaml")
+# The production shape (no stand-ins), rendered by R12 only.
+VALUES_PROVIDED = Path(__file__).with_name("internal_production_values_provided.yaml")
 RELEASE = "sovra"
 NAMESPACE = "sovra"
 CLUSTER = "sovra-production-proof"
@@ -101,6 +120,39 @@ LINKS = {
     ("training-worker", "postgres", 5432),
     ("training-worker", "seaweedfs-factory", 8333),
 }
+# The API's links to the organisation's identity provider and LiteLLM gateway: an ipBlock of each
+# one's declared network, its port only. In CI both are one stub outside the release.
+CI_PROVIDED_LINKS = {
+    ("factory-api", "cidr:10.244.0.0/16", 9443),
+    ("factory-api", "cidr:10.244.0.0/16", 4000),
+}
+# R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
+PROVIDED_LINKS = {
+    ("factory-api", "cidr:10.20.0.0/16", 5432),
+    ("factory-api", "cidr:10.20.0.0/16", 8333),
+    ("factory-migrate", "cidr:10.20.0.0/16", 5432),
+    ("factory-buckets", "cidr:10.20.0.0/16", 8333),
+    ("training-worker", "cidr:10.20.0.0/16", 5432),
+    ("training-worker", "cidr:10.20.0.0/16", 8333),
+    ("factory-api", "cidr:10.30.1.0/24", 443),
+    ("factory-api", "cidr:10.30.2.0/24", 4000),
+}
+# Section 79.1 / 79.2: every supporting kind the inventory must list (as provided, deployed or
+# deferred): a seven-container inventory is incomplete.
+REQUIRED_KINDS = {
+    "relational_store",
+    "object_store",
+    "search_engine",
+    "job_queue",
+    "secret_store",
+    "identity_provider",
+    "model_gateway",
+    "certificate_authority",
+    "dns",
+    "time",
+    "observability",
+    "mirror",
+}
 FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
 BOUNDARY_PROCESSES = {"factory-api", "training-worker"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
@@ -119,24 +171,34 @@ def run(
 # -- rendering ------------------------------------------------------------------------------------
 
 
-def render(extra: list[str] | None = None, tag: str = "render-check") -> Docs:
-    out = run(
-        [
-            "helm",
-            "template",
-            RELEASE,
-            str(CHART),
-            "--namespace",
-            NAMESPACE,
-            "-f",
-            str(VALUES),
-            "--set",
-            f"images.factory.tag={tag}",
-            "--set",
-            f"images.web.tag={tag}",
-            *(extra or []),
-        ]
-    )
+def render_cmd(extra: list[str] | None, tag: str, values: Path) -> list[str]:
+    return [
+        "helm",
+        "template",
+        RELEASE,
+        str(CHART),
+        "--namespace",
+        NAMESPACE,
+        "-f",
+        str(values),
+        "--set",
+        f"images.factory.tag={tag}",
+        "--set",
+        f"images.web.tag={tag}",
+        *(extra or []),
+    ]
+
+
+def try_render(extra: list[str], values: Path = VALUES) -> tuple[int, str]:
+    """(exit code, error text) of a render that is expected to be refused."""
+    out = run(render_cmd(extra, "render-check", values))
+    return out.returncode, out.stderr
+
+
+def render(
+    extra: list[str] | None = None, tag: str = "render-check", values: Path = VALUES
+) -> Docs:
+    out = run(render_cmd(extra, tag, values))
     if out.returncode != 0:
         raise SystemExit(f"helm template failed: {out.stderr.strip()[:2000]}")
     return [d for d in yaml.safe_load_all(out.stdout) if d]
@@ -446,7 +508,12 @@ def check_certificates(docs: Docs) -> list[str]:
     return errors
 
 
-def check_network_policies(docs: Docs) -> list[str]:
+def check_network_policies(
+    docs: Docs, expected: set[tuple[str, str, int]] | None = None
+) -> list[str]:
+    """R08: `expected` is every egress link (from, to, port); `to` is a pod name, or `cidr:<net>`
+    for an ipBlock. Default: the stand-in render's store links plus the CI identity/gateway links."""
+    expected = (LINKS | CI_PROVIDED_LINKS) if expected is None else expected
     errors = []
     policies = by_kind(docs, "NetworkPolicy")
     deny = [
@@ -477,6 +544,14 @@ def check_network_policies(docs: Docs) -> list[str]:
                     .get("matchLabels", {})
                     .get("app.kubernetes.io/name")
                 )
+                if "ipBlock" in peer:
+                    block = peer["ipBlock"]
+                    cidr = str(block.get("cidr", ""))
+                    if cidr.endswith("/0") or block.get("except") or set(peer) != {"ipBlock"}:
+                        errors.append(
+                            f"R08: {p['metadata']['name']} ipBlock {cidr} is not one network"
+                        )
+                    target = "cidr:" + cidr
                 if (peer.get("podSelector") or {}).get("matchLabels") == {"k8s-app": "kube-dns"}:
                     if ports != {53} or name is not None:
                         errors.append("R08: DNS rule is wider than the cluster resolver")
@@ -497,8 +572,8 @@ def check_network_policies(docs: Docs) -> list[str]:
                     for port in ports:
                         if (src, name, port) not in LINKS:
                             errors.append(f"R08: ingress {src} -> {name}:{port} is not a link")
-    if links != LINKS:
-        errors.append(f"R08: egress links differ: {sorted(map(str, links ^ LINKS))[:4]}")
+    if links != expected:
+        errors.append(f"R08: egress links differ: {sorted(map(str, links ^ expected))[:4]}")
     if doors != {k: {v} for k, v in FRONT_DOORS.items()}:
         errors.append(f"R08: open ingress on {doors}, not exactly the two front doors")
     return errors
@@ -588,7 +663,80 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
         if e["kind"] in ("relational_store", "object_store") and e["provision"] == "provided":
             if e.get("ha_owner") != "organisation":
                 errors.append(f"R11: {e['id']} is provided but claims another HA owner")
+    kinds = {e["kind"] for e in entries.values()}
+    if not REQUIRED_KINDS <= kinds:
+        errors.append(f"R11: supporting kinds missing: {sorted(REQUIRED_KINDS - kinds)}")
+    for eid in ("identity-provider", "litellm"):
+        if entries.get(eid, {}).get("provision") != "provided":
+            errors.append(f"R11: {eid} is not listed as a provided dependency")
+    # A provided dependency is named by the chart's own values (a path that exists in values.yaml),
+    # never a setting the chart does not set: otherwise it is a hidden external control plane.
+    chart_values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    for e in entries.values():
+        if e["provision"] != "provided":
+            continue
+        declared = e.get("declared_by") or []
+        if not declared:
+            errors.append(f"R11: {e['id']} is provided but nothing in the chart declares it")
+        for path in declared:
+            node: Any = chart_values
+            for key in path.split("."):
+                node = node.get(key, KeyError) if isinstance(node, dict) else KeyError
+            if node is KeyError:
+                errors.append(f"R11: {e['id']}: {path} is not a value of the chart")
     return errors
+
+
+def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
+    """R12: the chart's production shape (stand-ins off) renders no stand-in; every store link is
+    an ipBlock of the stores' declared network and the identity provider and gateway links are
+    their own networks; its boundary and inventory hold."""
+    errors = []
+    for d in docs:
+        labels = (d.get("metadata") or {}).get("labels") or {}
+        if labels.get("sovra.dev/provision") == "provided-stand-in":
+            errors.append(f"R12: {d['metadata']['name']} is a stand-in in the production render")
+    inner = check_network_policies(docs, PROVIDED_LINKS) + check_boundary(docs)
+    inner += check_inventory(docs, inv)
+    errors.extend("R12: " + e for e in inner)
+    return errors
+
+
+# R12: values the chart must refuse to render (a substring of the refusal it must give).
+RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    ("no store network", ["--set", "provided.network="], "provided.network is required"),
+    ("the store network 0.0.0.0/0", ["--set", "provided.network=0.0.0.0/0"], "narrower than /0"),
+    (
+        "no identity-provider network",
+        ["--set", "provided.identityProvider.network="],
+        "provided.identityProvider.network is required",
+    ),
+    (
+        "a token endpoint with user info",
+        ["--set", "settings.oidc.tokenEndpoint=https://u@idp.sovra.invalid:443/token"],
+        "settings.oidc.tokenEndpoint is not on provided.identityProvider",
+    ),
+    (
+        "a JWKS URL in another case",
+        ["--set", "settings.oidc.jwksUri=https://IDP.sovra.invalid:443/jwks"],
+        "settings.oidc.jwksUri is not on provided.identityProvider",
+    ),
+    (
+        "a gateway URL without its port",
+        ["--set", "settings.litellm.gatewayUrl=https://litellm.sovra.invalid/"],
+        "settings.litellm.gatewayUrl is not on provided.modelGateway",
+    ),
+    (
+        "a plaintext gateway",
+        ["--set", "provided.modelGateway.scheme=http"],
+        "provided.modelGateway.scheme must be https",
+    ),
+    (
+        "the stand-ins in a production install",
+        ["--set", "providedStandIn.enabled=true"],
+        "providedStandIn.enabled is refused",
+    ),
+]
 
 
 def check_files() -> list[str]:
@@ -738,12 +886,15 @@ def _no_deny(docs: Docs) -> None:
     ]
 
 
-def _idp_undeclared(docs: Docs) -> None:
+def _idp_undeclared(docs: Docs, host: str = "sovra-idp-stub") -> None:
     cm = next(
         d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith("-private-boundary")
     )
-    cm["data"]["private_data_plane.yaml"] = cm["data"]["private_data_plane.yaml"].replace(
-        "host: idp.invalid", "host: idp-other.invalid", 1
+    text = cm["data"]["private_data_plane.yaml"]
+    if f"host: {host}," not in text:
+        raise ValueError(f"no boundary endpoint for {host}")
+    cm["data"]["private_data_plane.yaml"] = text.replace(
+        f"host: {host},", "host: idp-other.invalid,", 1
     )
 
 
@@ -927,13 +1078,35 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
             "Deployment",
             "factory-api",
             "SOVRA_LITELLM_GATEWAY_URL",
-            "https://litellm.invalid:4443",
+            "https://sovra-litellm-stub:4443",
         ),
     ),
     (
         "R09",
         "the API outside the boundary",
         lambda d: _drop_env(d, "Deployment", "factory-api", "SOVRA_PRIVATE_BOUNDARY"),
+    ),
+]
+
+
+def _widen_idp(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", "factory-api-to-identity-provider")
+    p["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"] = "10.0.0.0/8"
+
+
+def _store_by_label(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", "factory-api-to-postgres")
+    p["spec"]["egress"][0]["to"] = [
+        {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "postgres"}}}
+    ]
+
+
+PRODUCTION_FAULTS: list[tuple[str, Callable[[Docs], None]]] = [
+    ("the identity-provider link widened to 10.0.0.0/8", _widen_idp),
+    ("a store reached by pod label (a stand-in) in production", _store_by_label),
+    (
+        "the identity provider not declared on the boundary",
+        lambda d: _idp_undeclared(d, "idp.sovra.invalid"),
     ),
 ]
 
@@ -959,6 +1132,22 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
     (
         "a provided store claiming placement HA",
         lambda i: _entry(i, "postgres").update(ha_owner="placement"),
+    ),
+    (
+        "the identity provider left out",
+        lambda i: i.update(entries=[e for e in i["entries"] if e["id"] != "identity-provider"]),
+    ),
+    (
+        "the search engine left out (a seven-container inventory)",
+        lambda i: i.update(entries=[e for e in i["entries"] if e["kind"] != "search_engine"]),
+    ),
+    (
+        "a provided dependency named by a setting the chart does not have",
+        lambda i: _entry(i, "litellm").update(declared_by=["settings.litellm.controlPlaneUrl"]),
+    ),
+    (
+        "a provided dependency nothing declares",
+        lambda i: _entry(i, "time-source").update(declared_by=[]),
     ),
     (
         "the stand-in's store marked deployed",
@@ -1030,16 +1219,41 @@ def run_static() -> int:
         f"{'ok  ' if hit else 'FAIL'} values fault 'replicas.api=1' -> {'RED' if hit else 'not detected'}"
     )
     missed += 0 if hit else 1
+    # R12 the production shape: renders, holds, and refuses what it must
+    production = render(values=VALUES_PROVIDED)
+    perrors = check_production(production, inventory)
+    print(
+        "ok   R12 the production shape (no stand-ins) renders and holds"
+        if not perrors
+        else f"FAIL R12 the production shape: {perrors[:6]}"
+    )
+    missed += 1 if perrors else 0
+    for label, mutate in PRODUCTION_FAULTS:
+        faulty = copy.deepcopy(production)
+        mutate(faulty)
+        hit = bool(check_production(faulty, inventory))
+        print(f"ok   fault '{label}' -> RED (R12)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    for label, extra, refusal in RENDER_REFUSALS:
+        rc, err = try_render(extra, VALUES_PROVIDED)
+        refused = rc != 0 and refusal in err
+        print(
+            f"ok   R12 render refused: {label}"
+            if refused
+            else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
+        )
+        missed += 0 if refused else 1
     # R10
     blockers = strict_privacy(docs)
     print(
-        f"ok   FTF-1804 strict-privacy verdict for the rendered boundary: "
+        f"info FTF-1804 strict-privacy verdict for the rendered boundary (no claim made): "
         f"{'holds' if not blockers else 'blocked'} {blockers}"
     )
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
-    print(f"ok   static: {len(FAULTS) + len(INVENTORY_FAULTS) + 2} faults RED")
+    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 2
+    print(f"ok   static: {total} faults RED")
     return 0
 
 
@@ -1195,13 +1409,71 @@ def create_secrets() -> dict[str, dict[str, str]]:
     return values
 
 
-def install(tag: str) -> None:
+STUB = "sovra-provided-stub"
+# One TCP listener outside the release standing in for the organisation's identity provider (9443)
+# and LiteLLM gateway (4000); 9444 is a port the API's egress must NOT reach. Headless Services, so
+# the names resolve to the pod's own address (the network the chart is installed with).
+STUB_MANIFEST = f"""
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {STUB}
+  labels: {{app: {STUB}}}
+spec:
+  containers:
+    - name: listen
+      image: {PY}
+      command:
+        - python3
+        - -c
+        - |
+          import socket, threading
+          def serve(port):
+              s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("0.0.0.0", port)); s.listen(16)
+              while True:
+                  c, _ = s.accept(); c.close()
+          for port in (4000, 9444):
+              threading.Thread(target=serve, args=(port,), daemon=True).start()
+          serve(9443)
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: sovra-idp-stub}}
+spec:
+  clusterIP: None
+  selector: {{app: {STUB}}}
+  ports: [{{name: idp, port: 9443}}, {{name: other, port: 9444}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: sovra-litellm-stub}}
+spec:
+  clusterIP: None
+  selector: {{app: {STUB}}}
+  ports: [{{name: gateway, port: 4000}}]
+"""
+
+
+def start_stub() -> str:
+    """Start the identity-provider / gateway stub; return the /32 the chart is installed with."""
+    out = kube("apply", "-f", "-", inp=STUB_MANIFEST, timeout=120)
+    if out.returncode != 0:
+        raise SystemExit(f"stub apply failed: {out.stderr[-1000:]}")
+    kube("wait", "--for=condition=Ready", f"pod/{STUB}", "--timeout=300s", timeout=330)
+    ip = kube("get", "pod", STUB, "-o", "jsonpath={.status.podIP}", timeout=60).stdout.strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+        raise SystemExit(f"stub has no IPv4 address: {ip!r}")
+    return f"{ip}/32"
+
+
+def helm(action: str, tag: str, extra: list[str]) -> None:
     out = run(
         [
             "helm",
             "--kube-context",
             f"kind-{CLUSTER}",
-            "install",
+            action,
             RELEASE,
             str(CHART),
             "--namespace",
@@ -1212,6 +1484,7 @@ def install(tag: str) -> None:
             f"images.factory.tag={tag}",
             "--set",
             f"images.web.tag={tag}",
+            *extra,
             "--wait",
             "--timeout",
             "15m",
@@ -1224,7 +1497,42 @@ def install(tag: str) -> None:
         for pod in kube("get", "pods", "-o", "name").stdout.split():
             logs = kube("logs", pod, "--all-containers", "--tail", "60").stdout
             print(f"--- {pod}\n{logs[-3000:]}")
-        raise SystemExit("helm install failed")
+        raise SystemExit(f"helm {action} failed")
+
+
+def stub_values(net: str) -> list[str]:
+    return [
+        "--set",
+        f"provided.identityProvider.network={net}",
+        "--set",
+        f"provided.modelGateway.network={net}",
+    ]
+
+
+def install(tag: str, extra: list[str]) -> None:
+    helm("install", tag, extra)
+
+
+def tls_state() -> tuple[dict[str, str], dict[str, str]]:
+    """(TLS Secret name -> digest of its data, TLS workload -> its checksum annotation)."""
+    secrets = json.loads(kube("get", "secrets", "-o", "json").stdout or "{}").get("items", [])
+    digests = {
+        x["metadata"]["name"]: hashlib.sha256(
+            json.dumps(x.get("data") or {}, sort_keys=True).encode()
+        ).hexdigest()
+        for x in secrets
+        if x["metadata"]["name"].startswith(f"{RELEASE}-tls-")
+    }
+    kinds = json.loads(kube("get", "deployments,statefulsets", "-o", "json").stdout or "{}")
+    sums = {}
+    for w in kinds.get("items", []):
+        name = w["metadata"]["labels"].get("app.kubernetes.io/name", "")
+        ann = (w["spec"]["template"]["metadata"].get("annotations") or {}).get(
+            "sovra.dev/tls-checksum"
+        )
+        if name in TLS_PODS and ann:
+            sums[name] = ann
+    return digests, sums
 
 
 def live(creds: dict[str, dict[str, str]]) -> None:
@@ -1334,9 +1642,29 @@ print('api_tls=' + https('https://factory-api:8443/openapi.json'))
     )
     web = probe_pod(
         "web-plain-probe",
-        "import urllib.request\ntry:\n    print('web_plain=answered:%d' % urllib.request.urlopen('http://factory-web:3443/', timeout=5).status)\nexcept Exception as e:\n    print('web_plain=refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120])",
+        f"""
+import ssl, urllib.request, urllib.error
+open('/tmp/ca.crt', 'w').write({ca_pem!r} + '\\n')
+def get(url, ctx=None):
+    try:
+        with urllib.request.urlopen(url, timeout=5, context=ctx) as r:
+            return 'answered:' + str(r.status)
+    except urllib.error.HTTPError as e:
+        return 'answered:' + str(e.code)
+    except Exception as e:
+        return 'refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120]
+print('web_plain=' + get('http://factory-web:3443/'))
+print('web_tls=' + get('https://factory-web:3443/', ssl.create_default_context(cafile='/tmp/ca.crt')))
+""",
     )
-    live_check("L02", "the web over HTTP is refused", "web_plain=refused" in web, web)
+    web_lines = dict(ln.split("=", 1) for ln in web.splitlines() if "=" in ln)
+    live_check(
+        "L02",
+        "the web over HTTP is refused; HTTPS with the placement CA is answered",
+        web_lines.get("web_plain", "").startswith("refused")
+        and web_lines.get("web_tls", "").startswith("answered:"),
+        web,
+    )
 
     # L03 PostgreSQL contract
     out = exec_py(
@@ -1449,7 +1777,8 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     live_check(
         "L06",
         "a pod outside the release reaches neither store (the API does, L02)",
-        "seaweedfs-factory=blocked" in out and "postgres=blocked" in out,
+        # a policy drop is a timeout: a DNS failure or a refusal would not show the policy
+        "seaweedfs-factory=blocked:TimeoutError" in out and "postgres=blocked:TimeoutError" in out,
         out,
     )
 
@@ -1559,6 +1888,71 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     )
 
 
+def provided_links() -> None:
+    """L09: the API reaches the identity provider and the gateway on their declared ports only."""
+    out = exec_py(
+        "factory-api",
+        """
+import socket
+from packages.security import privacy_boundary as pb
+def tcp(host, port):
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        return 'reached'
+    except OSError as e:
+        return 'blocked:' + type(e).__name__
+b = pb.runtime_private_boundary()
+print('idp=' + tcp('sovra-idp-stub', 9443))
+print('gateway=' + tcp('sovra-litellm-stub', 4000))
+print('idp_other_port=' + tcp('sovra-idp-stub', 9444))
+print('idp_declared=' + str(pb.classify_destination(b, 'identity', 'https://sovra-idp-stub:9443/token').endpoint is not None))
+print('gateway_declared=' + str(pb.classify_destination(b, 'gateway', 'https://sovra-litellm-stub:4000/v1').endpoint is not None))
+""",
+    )
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L09",
+        "the API reaches the identity provider and the gateway, both declared on the boundary",
+        lines.get("idp") == "reached"
+        and lines.get("gateway") == "reached"
+        and lines.get("idp_declared") == "True"
+        and lines.get("gateway_declared") == "True",
+        out,
+    )
+    live_check(
+        "L09",
+        "the API's egress to that network is its declared port only (another port is dropped)",
+        lines.get("idp_other_port") == "blocked:TimeoutError",
+        out,
+    )
+
+
+def tls_upgrade(tag: str, extra: list[str]) -> None:
+    """L10: an upgrade with every TLS Secret present keeps the set; with one deleted, the whole
+    set is regenerated under a new CA and every TLS pod rolls (templates/_tls.tpl)."""
+    before = tls_state()
+    helm("upgrade", tag, extra)
+    kept = tls_state()
+    live_check(
+        "L10",
+        "an upgrade with every TLS Secret present keeps every certificate and checksum",
+        bool(before[0]) and bool(before[1]) and kept == before,
+        {"before": before, "after": kept},
+    )
+    kube("delete", "secret", f"{RELEASE}-tls-factory-web", timeout=60)
+    helm("upgrade", tag, extra)
+    after = tls_state()
+    live_check(
+        "L10",
+        "with one TLS Secret deleted, the upgrade regenerates every Secret (new CA) and every TLS pod rolls",
+        set(after[0]) == set(kept[0])
+        and all(after[0][n] != kept[0][n] for n in kept[0])
+        and set(after[1]) == set(kept[1])
+        and all(after[1][n] != kept[1][n] for n in kept[1]),
+        {"kept": kept, "after": after},
+    )
+
+
 def run_live() -> int:
     tag = os.environ.setdefault(
         "SOVRA_TAG", "proof-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:12]
@@ -1567,8 +1961,11 @@ def run_live() -> int:
         create_cluster()
         build_and_load(tag)
         creds = create_secrets()
-        install(tag)
+        extra = stub_values(start_stub())
+        install(tag, extra)
         live(creds)
+        provided_links()
+        tls_upgrade(tag, extra)
     finally:
         if "--keep" not in sys.argv:
             run(["kind", "delete", "cluster", "--name", CLUSTER], timeout=300)

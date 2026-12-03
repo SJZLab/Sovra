@@ -6,11 +6,13 @@ TLS port; the organisation's ingress or load balancer sits in front.
 
 Links (the compact placement's networks, as pod-to-pod rules):
   factory-api      -> postgres:5432, seaweedfs-factory:8333 (none today; declared for the API's routed calls)
+  factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
+                      declared network, its port only (provided.identityProvider / modelGateway)
   factory-migrate  -> postgres:5432
   factory-buckets  -> seaweedfs-factory:8333
   training-worker  -> postgres:5432, seaweedfs-factory:8333
-With the provided stores outside the cluster, the egress rules to them are the operator's own
-(provided.egress); the stand-ins are reached by pod label.
+Without the stand-ins, a store link's egress is an ipBlock of exactly provided.network; with them,
+the stand-ins are reached by pod label.
 */ -}}
 {{- $root := . }}
 apiVersion: networking.k8s.io/v1
@@ -92,7 +94,7 @@ spec:
               {{- include "sovra.selector" (dict "root" $root "name" $l.to) | nindent 14 }}
         {{- else }}
         - ipBlock:
-            cidr: {{ index $root.Values.provided.egress $l.to | required (printf "provided.egress.%s must name the provided store's network" $l.to) }}
+            cidr: {{ include "sovra.network" (dict "cidr" $root.Values.provided.network "what" "provided.network") }}
         {{- end }}
       ports:
         - {protocol: TCP, port: {{ $l.port }}}
@@ -117,4 +119,24 @@ spec:
       ports:
         - {protocol: TCP, port: {{ $l.port }}}
 {{- end }}
+{{- end }}
+{{- range $p := list (dict "to" "identity-provider" "e" $root.Values.provided.identityProvider "what" "provided.identityProvider.network") (dict "to" "model-gateway" "e" $root.Values.provided.modelGateway "what" "provided.modelGateway.network") }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "factory-api-to-%s" $p.to }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $root "name" "factory-api") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ include "sovra.network" (dict "cidr" $p.e.network "what" $p.what) }}
+      ports:
+        - {protocol: TCP, port: {{ int $p.e.port }}}
 {{- end }}

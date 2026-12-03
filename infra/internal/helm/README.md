@@ -18,15 +18,35 @@ with Helm's `genCA` and `genSignedCert`:
 
 Each workload's pod template carries a checksum of its service's material, so a regenerated set rolls every pod.
 
+**Expiry.** A kept set is never renewed: certificates expire after `tls.days` (365 by default) and stay in place until `tls.rotate: true` (or a deleted Secret) regenerates the set. Rotate before expiry.
+
 **Your own PKI.** Set `tls.existingSecrets.enabled: true`, together with:
 - `tls.existingSecrets.caBundle`, a Secret with key `ca.crt`;
 - one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`.
 
 The chart then generates nothing, and the render fails if any name is missing.
 
+## The provided dependencies and the private boundary
+
+The API and the workers run under the declared private boundary (`zero_egress`). Every endpoint
+they may reach is declared in values, with its own network (CIDR), and the default-deny
+NetworkPolicies allow exactly those links:
+
+| Value | Boundary surface | Egress |
+|---|---|---|
+| `provided.postgres`, `provided.objectStore.factory`, `provided.network` | `data`, `training`, `registry` | without the stand-ins, an ipBlock of `provided.network` on each store's port |
+| `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
+| `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
+| `clusterServiceNetwork` | `preview`, `browser` (the API itself) | none |
+
+The chart refuses to render when a network is missing or `/0`, when `settings.oidc.tokenEndpoint`,
+`settings.oidc.jwksUri` or `settings.litellm.gatewayUrl` is not exactly `https://<host>:<port>/...`
+of its declared endpoint (port written out, no user info), when the gateway is not https, or when
+`providedStandIn.enabled` is set with `settings.environment: production`.
+
 ## Limits
 
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
-- **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. Keeping the set across an upgrade, and regenerating it after one Secret is deleted, are proven by the install on kind.
-- **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-helm-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
+- **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).
+- **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-production-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.

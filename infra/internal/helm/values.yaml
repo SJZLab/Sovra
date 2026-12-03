@@ -35,16 +35,21 @@ provided:
   # inside the boundary: settings.oidc.tokenEndpoint / jwksUri and settings.litellm.gatewayUrl
   # must name exactly these, port written out (https://idp.example:443/token), or the chart refuses
   # to render (the API would refuse to start).
+  # Each has its own `network` (CIDR): the boundary's endpoint network and the API's egress ipBlock.
   identityProvider:
     scheme: https
     host: ""
     port: 443
+    network: ""
   modelGateway:
     scheme: https
     host: ""
     port: 4000
-  # The network the provided endpoints resolve in (the private boundary admits nothing else).
-  network: 10.96.0.0/12
+    network: ""
+  # The network (CIDR) the provided PostgreSQL and object store resolve in: the private boundary
+  # admits nothing else on their surfaces, and without the stand-ins every store link's egress
+  # NetworkPolicy is an ipBlock of exactly this network. Required; never 0.0.0.0/0.
+  network: ""
   # A Secret (key ca.crt) holding the CA that signed the provided services' certificates. Empty:
   # they are verified against the placement CA (the stand-ins are issued by it).
   caSecret: ""
@@ -129,3 +134,6 @@ tls:
 
 # The cluster domain used in certificate names.
 clusterDomain: cluster.local
+# The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
+# `preview` and `browser` endpoints (the API itself) are declared on it. Required.
+clusterServiceNetwork: ""

@@ -83,7 +83,7 @@ entries:
     kind: relational_store
     owner: platform
     provision: provided
-    declared_by: [provided.postgres.host, provided.postgres.port, provided.caSecret]
+    declared_by: [provided.postgres.host, provided.postgres.port, provided.network, provided.caSecret]
     placement: shared
     ha_owner: organisation
     auth: {method: scram_password, principals: [factory_migrate, sovra_app], tls: true}
@@ -96,7 +96,7 @@ entries:
     kind: object_store
     owner: factory
     provision: provided
-    declared_by: [provided.objectStore.factory.host, provided.objectStore.factory.port, provided.caSecret]
+    declared_by: [provided.objectStore.factory.host, provided.objectStore.factory.port, provided.network, provided.caSecret]
     placement: isolated
     ha_owner: organisation
     auth: {method: s3_signature, principals: [factory], tls: true}
@@ -109,20 +109,26 @@ entries:
     kind: identity_provider
     owner: platform
     provision: provided
-    declared_by: [SOVRA_OIDC_ISSUER, SOVRA_OIDC_TOKEN_ENDPOINT, SOVRA_OIDC_JWKS_URI]
+    declared_by: [provided.identityProvider, settings.oidc.issuer, settings.oidc.tokenEndpoint, settings.oidc.jwksUri]
     placement: shared
     auth: {method: organization_managed}
     backup: organisation
     license: proprietary
+    notes: >-
+      Declared on the boundary's identity surface (its own network); the API's only egress to it is
+      an ipBlock of that network on its port. A provider outside the boundary stops the API at start.
   - id: litellm
     kind: model_gateway
     owner: litellm
     provision: provided
-    declared_by: [SOVRA_LITELLM_GATEWAY_URL, SOVRA_LITELLM_API_KEY_SECRET_REF]
+    declared_by: [provided.modelGateway, settings.litellm.gatewayUrl, settings.litellm.apiKeyRef]
     placement: shared
     auth: {method: organization_managed}
     backup: organisation (the existing gateway is not deployed or replaced here)
     license: MIT
+    notes: >-
+      Declared on the boundary's gateway surface (its own network); the API's only egress to it is
+      an ipBlock of that network on its port.
   # -- In-cluster components: FTF-R008-P2a2 ---------------------------------------------------------
   - id: mlflow
     kind: component_service
@@ -187,3 +193,103 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (a pinned package inside the evaluation-worker image)
     license: MIT
+  # -- Argilla's search and background-job dependencies: FTF-R008-P2a2, serving Argilla only --------
+  - id: opensearch
+    kind: search_engine
+    owner: argilla
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: http_basic, principals: [admin, argilla], tls: true}
+    backup: deferred (Argilla rebuilds its indices from PostgreSQL)
+    license: Apache-2.0
+  - id: redis
+    kind: job_queue
+    owner: argilla
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: acl_password, principals: [argilla], tls: true}
+    backup: deferred (Argilla's transient job queue)
+    license: BSD-3-Clause
+
+  # -- Supporting platform dependencies --------------------------------------------------------------
+  - id: organization-ca
+    kind: certificate_authority
+    owner: platform
+    provision: provided
+    declared_by: [provided.caSecret, tls.existingSecrets.caBundle]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      Trust for the provided stores (provided.caSecret) and, with tls.existingSecrets, the
+      operator's own PKI. Without it the chart's placement CA is render-time material
+      (templates/_tls.tpl, not a workload): kept across upgrades, regenerated whole otherwise (L10).
+  - id: cluster-dns
+    kind: dns
+    owner: platform
+    provision: provided
+    declared_by: [boundary.cluster]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      The cluster's resolver (kube-system/kube-dns, the only DNS egress the NetworkPolicies allow);
+      the stores, identity provider and gateway are named, and resolved, inside the boundary.
+  - id: time-source
+    kind: time
+    owner: platform
+    provision: provided
+    declared_by: [boundary.cluster]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: The cluster nodes' synchronised clock; every pod reads its node's time. The chart sets no time source.
+  - id: observability
+    kind: observability
+    owner: platform
+    provision: provided
+    declared_by: [boundary.cluster]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      The cluster's own log collection of the pods' content-free stdout. The boundary's telemetry
+      surface is empty, so no process sends telemetry to a collector.
+  - id: image-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [images.factory.repository, images.web.repository, images.postgres, images.seaweedfs]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: Third-party images by digest (the static check refuses a tag), so a mirror serves the same bytes.
+  - id: package-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [images.factory.repository, images.web.repository]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      Serves the build of the Factory images from hash-locked requirements before the install;
+      nothing installs a package at run time.
+  - id: model-mirror
+    kind: mirror
+    owner: platform
+    provision: deferred
+    deferred_to: FTF-R008-P2c
+    placement: shared
+    auth: {method: organization_managed}
+    backup: deferred
+    license: organization
+    notes: Model weights for training and serving arrive with the GPU workers and vLLM (P2c).

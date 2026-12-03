@@ -1,30 +1,38 @@
 # FTF-R008-P2a -- the values the placement proof installs the chart with (kind in CI). The stores
-# are the `provided-stand-in` instances; every URL below is an in-cluster name or a reserved
-# `.invalid` name (nothing here reaches outside the cluster). The image tags are set on the command
-# line to the commit under test.
+# are the `provided-stand-in` instances; every URL below is an in-cluster name (nothing here reaches
+# outside the cluster). The image tags are set on the command line to the commit under test.
 images:
   pullPolicy: Never
 providedStandIn:
   enabled: true
+clusterServiceNetwork: 10.96.0.0/12
 provided:
+  # The stand-ins are Services, so they resolve in the cluster's Service network.
   network: 10.96.0.0/12
+  # The organisation's IdP and LiteLLM gateway are stood in by one TCP listener outside the release
+  # (headless Services, so the names resolve to its pod address): the live proof installs with
+  # `network` narrowed to that pod's /32 and shows the API's egress reaches exactly these ports.
   identityProvider:
-    host: idp.invalid
+    host: sovra-idp-stub
+    port: 9443
+    network: 10.244.0.0/16
   modelGateway:
-    host: litellm.invalid
+    host: sovra-litellm-stub
+    port: 4000
+    network: 10.244.0.0/16
 settings:
   environment: staging
   publicApiUrl: https://factory-api.sovra.svc.cluster.local:8443
   publicWebOrigin: https://factory-web.sovra.svc.cluster.local:3443
   oidc:
-    issuer: https://idp.invalid:443
+    issuer: https://sovra-idp-stub:9443
     clientId: sovra-factory
     redirectUri: https://factory-api.sovra.svc.cluster.local:8443/auth/oidc/callback
-    authorizationEndpoint: https://idp.invalid:443/authorize
-    tokenEndpoint: https://idp.invalid:443/token
-    jwksUri: https://idp.invalid:443/jwks
+    authorizationEndpoint: https://sovra-idp-stub:9443/authorize
+    tokenEndpoint: https://sovra-idp-stub:9443/token
+    jwksUri: https://sovra-idp-stub:9443/jwks
   litellm:
-    gatewayUrl: https://litellm.invalid:4000
+    gatewayUrl: https://sovra-litellm-stub:4000
 boundary:
   account: kind-ci
   cluster: sovra-production-proof

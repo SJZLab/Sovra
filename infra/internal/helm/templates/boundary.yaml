@@ -6,11 +6,13 @@ their in-cluster names on the network they resolve in; so are the organisation's
 (`identity`) and LiteLLM gateway (`gateway`), which must be inside the boundary: the URLs the API
 is given must name exactly those endpoints or the chart refuses to render. Nothing else is internal.
 */ -}}
+{{- include "sovra.standInGuard" . }}
 {{- $ns := .Release.Namespace }}
-{{- $net := .Values.provided.network }}
+{{- $net := include "sovra.network" (dict "cidr" .Values.provided.network "what" "provided.network") }}
 {{- $pg := .Values.provided.postgres }}
 {{- $s3 := .Values.provided.objectStore.factory }}
 {{- $api := printf "factory-api.%s.svc.%s" $ns .Values.clusterDomain }}
+{{- $svcnet := include "sovra.network" (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") }}
 {{- $idp := .Values.provided.identityProvider }}
 {{- $gw := .Values.provided.modelGateway }}
 {{- $oidc := .Values.settings.oidc }}
@@ -43,7 +45,7 @@ data:
     surfaces:
       source: []
       preview:
-        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $net }}}
+        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
       data:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
         - {name: postgres, scheme: tcp, host: {{ $pg.host }}, port: {{ $pg.port }}, network: {{ $net }}}
@@ -55,11 +57,11 @@ data:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
       history: []
       browser:
-        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $net }}}
+        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
       telemetry: []
       identity:
-        - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ $net }}}
+        - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ include "sovra.network" (dict "cidr" $idp.network "what" "provided.identityProvider.network") }}}
       gateway:
-        - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ $net }}}
+        - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ include "sovra.network" (dict "cidr" $gw.network "what" "provided.modelGateway.network") }}}
       secrets: []
       review: []
