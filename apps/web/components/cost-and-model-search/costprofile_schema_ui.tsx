@@ -89,9 +89,11 @@ import {
   kindForStatus,
   networkError,
   uiError,
+  useFocusNext,
   useRefocusAfter,
   useSingleFlight,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -200,6 +202,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       return uiError(body.detail, kind);
     }
   } catch {
@@ -315,8 +320,10 @@ export function CostProfileSearchPanel({
 
   // Submit and the search triggers disable themselves while busy (or unmount, like Verify on
   // success) and would drop keyboard focus to <body>: give it back afterwards.
-  const armSaveFocus = useRefocusAfter(saving);
+  // FTF-UX07: Submit stays focusable while busy (focus is kept on it); a Retry that the loading
+  // state replaces hands focus to the results region it is reloading.
   const armSearchFocus = useRefocusAfter(loading);
+  const focusNext = useFocusNext();
   const panelRef = useRef<HTMLDivElement>(null);
   function inPanel(testId: string): HTMLElement | null {
     return panelRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`) ?? null;
@@ -385,7 +392,6 @@ export function CostProfileSearchPanel({
     const clickedIdentity = identity;
     const stillCurrent = () => identityKey(identityRef.current) === clickedIdentity;
     setNotice(null);
-    armSaveFocus(() => inPanel("cost-profile-submit-button"));
     armSearchFocus(() => inPanel("cost-per-success-search-results"));
     setSaving(true);
     setError(null);
@@ -435,7 +441,7 @@ export function CostProfileSearchPanel({
 
   function retrySearch() {
     if (!retryFlight.begin()) return;
-    armSearchFocus(() => inPanel("cost-per-success-search-results"));
+    focusNext(() => inPanel("cost-per-success-search-results"));
     void refresh().finally(retryFlight.end);
   }
 
@@ -570,17 +576,16 @@ export function CostProfileSearchPanel({
         )}
         {error && <AlertMessage error={error} locale={locale} testId="cost-profile-form-error" />}
 
-        <Button
-          type="submit"
-          data-testid="cost-profile-submit-button"
-          disabled={saving}
-          aria-busy={saving}
-        >
+        <Button type="submit" data-testid="cost-profile-submit-button" busy={saving}>
           {phrase("costProfileRecordRate", locale)}
         </Button>
       </form>
 
-      <section data-testid="cost-per-success-search-results" tabIndex={-1}>
+      <section
+        data-testid="cost-per-success-search-results"
+        tabIndex={-1}
+        aria-busy={loading ? true : undefined}
+      >
         <h2>{phrase("costPerSuccessSearchHeading", locale)}</h2>
         {loading && (
           <p role="status" aria-live="polite" data-testid="cost-profile-loading">

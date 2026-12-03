@@ -178,6 +178,10 @@ export const PHRASES = {
     ar: "يتم تحميل الربط الحالي والمصنفات المتاحة وسجل التغييرات كل على حدة. استخدم الأزرار الثلاثة أدناه لتحميل كل منها.",
   },
   checkCompatibility: { en: "Check compatibility", ar: "فحص التوافق" },
+  // FTF-0309-F1: the section's accessible name, in the page's language.
+  capabilityCompatibilityLabel: { en: "Capability compatibility", ar: "توافق القدرات" },
+  // FTF-UX07: the check's result, announced at any speed.
+  compatCheckedResult: { en: "Compatibility checked.", ar: "تم فحص التوافق." },
   // "..." (three literal periods), byte-for-byte unchanged from the pre-UX05 English text, so the
   // certified FTF-0309 tests' exact-text queries (`getByText("Checking...")`) keep matching.
   checkingCompatibility: { en: "Checking...", ar: "جارٍ الفحص..." },
@@ -292,6 +296,24 @@ export const PHRASES = {
 
   // FTF-0308 (model-to-artifact mapping).
   mappingLoadMapping: { en: "Load mapping", ar: "تحميل الربط" },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  mappingLoadedResult: { en: "Mapping loaded.", ar: "تم تحميل الربط." },
+  catalogProjectsResult: {
+    en: "Projects loaded: {n}.",
+    ar: "تم تحميل المشاريع، عددها: {n}.",
+  },
+  catalogEntriesResult: {
+    en: "Catalog loaded. Models: {n}.",
+    ar: "تم تحميل الفهرس. عدد النماذج: {n}.",
+  },
+  mappingArtifactsResult: {
+    en: "Artifacts loaded: {n}.",
+    ar: "تم تحميل المصنفات، عددها: {n}.",
+  },
+  mappingChangesResult: {
+    en: "Changes loaded: {n}.",
+    ar: "تم تحميل التغييرات، عددها: {n}.",
+  },
   mappingStateMapped: {
     en: "Mapped to a trainable artifact",
     ar: "مرتبط بمصنف قابل للتدريب",
@@ -502,6 +524,16 @@ export const PHRASES = {
   mappingNoChangesWhy: {
     en: "This model alias has not been mapped, changed or removed yet. Reload the history after the first change.",
     ar: "لم يتم ربط اسم هذا النموذج أو تغييره أو إزالته بعد. أعد تحميل السجل بعد أول تغيير.",
+  },
+  // FTF-UX07: the platform's security check (CSRF) refused the request: reloading fetches a fresh token.
+  recoverySecurityCheck: {
+    en: "The page's security check failed. Reload the page, then try again.",
+    ar: "فشل فحص الأمان في الصفحة. أعد تحميل الصفحة ثم حاول مرة أخرى.",
+  },
+  // FTF-UX07: an account whose membership is not active cannot act until an administrator restores it.
+  recoveryMembership: {
+    en: "Your membership in this organization is not active. Ask an administrator to restore it.",
+    ar: "عضويتك في هذه المؤسسة غير نشطة. اطلب من المسؤول استعادتها.",
   },
   recoverySignIn: {
     en: "Your session may have expired. Sign in again, or ask an administrator for access.",

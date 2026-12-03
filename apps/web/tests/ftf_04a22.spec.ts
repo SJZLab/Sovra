@@ -898,9 +898,13 @@ test("while a save is in flight, Save and Refresh are disabled", async () => {
     }),
   );
   fireEvent.click(screen.getByTestId("mandate-save-button"));
+  // FTF-UX07 PR B1: the pressed Save is busy in place (aria-busy + aria-disabled), never natively
+  // disabled, so keyboard focus stays on it; activation is suppressed.
   await waitFor(() =>
-    expect((screen.getByTestId("mandate-save-button") as HTMLButtonElement).disabled).toBe(true),
+    expect(screen.getByTestId("mandate-save-button").getAttribute("aria-busy")).toBe("true"),
   );
+  expect(screen.getByTestId("mandate-save-button").getAttribute("aria-disabled")).toBe("true");
+  expect((screen.getByTestId("mandate-save-button") as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByTestId("refresh-enforcement-button") as HTMLButtonElement).disabled).toBe(
     true,
   );
