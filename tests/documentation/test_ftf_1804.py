@@ -404,6 +404,7 @@ NON_NETWORK: Mapping[str, str] = {
     "socket.AF_UNIX": "an address-family constant",
     "socket.IPPROTO_TCP": "a protocol constant",
     "socket.SHUT_RDWR": "a shutdown-mode constant",
+    "socket.SOCK_STREAM": "a socket-type constant",
     "socket.SOL_SOCKET": "a socket-option level constant",
     "socket.SO_ACCEPTCONN": "a socket-option constant",
     "ssl.SSLError": "an exception type",
@@ -2179,7 +2180,7 @@ FAULTS: list[Fault] = [
             "apps/api/app/target_connectors/github_branch_ref_resolver.py",
             lambda s: _mutate(
                 s,
-                "fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)",
+                "fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError, policy)",
                 "pass",
             ),
         ),

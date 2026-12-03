@@ -73,7 +73,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -127,6 +127,7 @@ from workers.evaluation.adapters.inspect_adapter.provider_boundary import (
 
 __all__ = [
     "NATIVE_SOLVER_NAME",
+    "AdmittedRoute",
     "BridgeError",
     "BridgeHook",
     "BridgeRunResult",
@@ -153,6 +154,7 @@ CODE_INVALID_REQUEST = "bridge_invalid_request"
 CODE_ADAPTER_MISMATCH = "adapter_case_mismatch"
 CODE_HOOK_UNBINDABLE = "bridge_hook_unbindable"
 CODE_ADAPTER_CONTRACT = "adapter_contract_violation"
+CODE_ROUTE_NOT_ADMITTED = "model_route_not_admitted"
 CODE_COMPONENT_LOCK_MISMATCH = component_lock.CODE_COMPONENT_LOCK_MISMATCH
 STATUS_DEADLINE_EXCEEDED = "deadline_exceeded"
 STATUS_OUTCOME_MISMATCH = "outcome_mismatch"
@@ -212,6 +214,53 @@ def observe_inspect_generation_forwarding(
     return capture_effective_generation_settings(observed)
 
 
+@dataclass(frozen=True)
+class AdmittedRoute:
+    """FTF-0614-P3: the one model route a run may reach -- the gateway host, its port and the
+    address it resolved to BEFORE the guard was armed (`workers.evaluation.gateway_route`)."""
+
+    host: str
+    port: int
+    address: str
+
+    def __post_init__(self) -> None:
+        if type(self.host) is not str or not self.host or self.host != self.host.strip():
+            raise BridgeError(CODE_INVALID_REQUEST, "route host")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise BridgeError(CODE_INVALID_REQUEST, "route port")
+        if _as_ip(self.address) is None:
+            raise BridgeError(CODE_INVALID_REQUEST, "route address")
+
+    @property
+    def ip(self) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        parsed = _as_ip(self.address)
+        assert parsed is not None  # validated at construction
+        return parsed
+
+
+def _as_ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """`value` as an IP address, or None for anything else (a name, bytes, None)."""
+    if type(value) is not str:
+        return None
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+@dataclass
+class _InFlight:
+    """One hook-screened model request in progress on this thread."""
+
+    route: AdmittedRoute
+    lookups: int = 0
+    connects: int = 0
+
+
+# the screened request in flight on each thread (None outside `BridgeHook.model_request`)
+_IN_FLIGHT = threading.local()
+
+
 @dataclass
 class BridgeHook:
     """Applies FTF-R004-P2 and FTF-R004-P1 to the model traffic of a bridged route. It is a
@@ -221,6 +270,12 @@ class BridgeHook:
     policy: ScreeningPolicy
     approved_settings: Mapping[str, object]
     declared_change: DeclaredGenerationChange | None = None
+    # FTF-0614-P3: the one model route this run may reach; None = model-less (nothing admitted)
+    route: AdmittedRoute | None = None
+    # ... and the one transport that reaches it, chosen by the runner, never by the adapter
+    transport: Callable[[AdmittedRoute, dict[str, object]], object] | None = field(
+        default=None, repr=False
+    )
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
@@ -290,6 +345,27 @@ class BridgeHook:
         with self._lock:
             return tuple(self._evidence)
 
+    def model_request(self, body: Mapping[str, object]) -> FilterOutcome:
+        """FTF-0614-P3: the only way a bridged adapter reaches its model. The request is screened
+        (P2) first; only then, and only for the duration of `transport`, does the run's guard
+        admit one DNS lookup of the route's host and one connection to the address resolved
+        before the run. The response's attempted calls are captured and filtered (P2)."""
+        route, transport = self.route, self.transport
+        if route is None or transport is None:
+            raise BridgeError(CODE_ROUTE_NOT_ADMITTED)
+        if not isinstance(body, Mapping):
+            raise BridgeError(CODE_INVALID_REQUEST, "model request body")
+        if getattr(_IN_FLIGHT, "request", None) is not None:
+            raise BridgeError(CODE_ROUTE_NOT_ADMITTED, "nested model request")
+        request = dict(body)
+        self.screen_request(request)
+        _IN_FLIGHT.request = _InFlight(route)
+        try:
+            response = transport(route, request)
+        finally:
+            _IN_FLIGHT.request = None
+        return self.capture_and_filter_response(response)
+
 
 # --------------------------------------------------------------------------- network denial
 
@@ -299,10 +375,13 @@ class BridgeHook:
 # `os`, `ctypes`), so a call that bypasses the `socket` module's Python methods -- the raw
 # `_socket` type, a socket's `sendto`/`sendmsg` on a datagram path, `os.system`, `ctypes` -- is
 # still seen.
-_AUDIT_SOCKET_ADDRESS_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
-# `socket.__new__` is handled on its own (by the family it is created with).
-_AUDIT_NAME_LOOKUP_EVENTS = frozenset(
-    {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
+# the socket type without the SOCK_NONBLOCK / SOCK_CLOEXEC flags Linux folds into it
+_SOCK_TYPE_MASK = 0xF
+# `socket.connect` and `socket.getaddrinfo` are matched on their own (the only events a screened
+# request can be admitted for); `socket.__new__` too (by the family it is created with).
+_AUDIT_SOCKET_SEND_EVENTS = frozenset({"socket.sendto", "socket.sendmsg"})
+_AUDIT_OTHER_NAME_LOOKUP_EVENTS = frozenset(
+    {"socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
 )
 _AUDIT_PROCESS_EVENTS = frozenset(
     {
@@ -507,9 +586,53 @@ def _connected_non_local_sockets() -> int:
     return found
 
 
+def _admitted_request() -> _InFlight | None:
+    """The screened request in flight on this thread, if every active guard admits its route."""
+    request = getattr(_IN_FLIGHT, "request", None)
+    if request is None:
+        return None
+    if not all(guard.admitted == request.route for guard in _ACTIVE_GUARDS):
+        return None
+    return request
+
+
+def _admit_lookup(request: _InFlight, args: tuple[object, ...]) -> bool:
+    """`socket.getaddrinfo` (host, port, family, type, proto, flags): exactly one lookup of the
+    admitted host and port per request; a lookup of the pinned numeric address itself (made by
+    `create_connection` when it dials the pinned address) asks no DNS server and is admitted."""
+    host, port = args[0], args[1]
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    try:
+        port_number = int(port)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return False
+    if port_number != request.route.port:
+        return False
+    if _as_ip(host) == request.route.ip:
+        return True  # the pinned address itself: no DNS server is asked
+    if host == request.route.host and request.lookups == 0:
+        request.lookups += 1
+        return True
+    return False
+
+
+def _admit_connect(request: _InFlight, address: object) -> bool:
+    """One connection per request, to exactly the address and port resolved before the run."""
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False
+    if _as_ip(address[0]) != request.route.ip or address[1] != request.route.port:
+        return False
+    if request.connects:
+        return False
+    request.connects += 1
+    return True
+
+
 def _audit(event: str, args: tuple[object, ...]) -> None:
     if not _ACTIVE_GUARDS:
         return
+    request = _admitted_request()
     if event == "socket.__new__":
         if args[1] == -1 and getattr(_SCAN_STATE, "active", False) and _is_scan_wrap():
             return  # the pre-run scan's own `fileno=` wrap of a duplicate it made (see above)
@@ -517,11 +640,29 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         # socket wrapping an existing descriptor (`fileno=`, family -1) is refused too
         if args[1] == getattr(socket, "AF_UNIX", None):
             return
-    elif event in _AUDIT_SOCKET_ADDRESS_EVENTS:
+        if (
+            request is not None
+            and args[1] in (socket.AF_INET, socket.AF_INET6)
+            and isinstance(args[2], int)
+            and args[2] & _SOCK_TYPE_MASK == socket.SOCK_STREAM
+            and args[3] in (0, socket.IPPROTO_TCP)
+        ):
+            # a TCP socket object for the screened request (connecting is checked below); a
+            # datagram or raw socket is refused even in the window
+            return
+    elif event == "socket.connect":
         if _is_unix_socket(args[0]):
             return
-    elif event in _AUDIT_NAME_LOOKUP_EVENTS:
-        pass
+        if request is not None and _admit_connect(request, args[1]):
+            return
+    elif event in _AUDIT_SOCKET_SEND_EVENTS:
+        if _is_unix_socket(args[0]):
+            return
+    elif event == "socket.getaddrinfo":
+        if request is not None and _admit_lookup(request, args):
+            return
+    elif event in _AUDIT_OTHER_NAME_LOOKUP_EVENTS:
+        pass  # never admitted: a screened request resolves its host through getaddrinfo only
     elif event in _AUDIT_PROCESS_EVENTS:
         if _allowed_process(event, args):
             return
@@ -573,10 +714,12 @@ class _NetworkGuard:
     thread started during the run that connects after it ends, are below or outside the
     interpreter guard: the worker's OS network boundary covers them."""
 
-    def __init__(self) -> None:
+    def __init__(self, admitted: AdmittedRoute | None = None) -> None:
         self.attempts = 0
         self.events: list[str] = []
         self.workspace: Path | None = None  # set once the run's private workspace exists
+        # FTF-0614-P3: the one model route this run may reach, only inside a screened request
+        self.admitted = admitted
         self._lock = threading.Lock()
 
     def record(self, event: str) -> None:
@@ -998,7 +1141,7 @@ def run_suite_through_runtime(
         component_lock.build_inspect_lock_entry(verified_lock)
     )
 
-    with _NetworkGuard() as guard:
+    with _NetworkGuard(hook.route) as guard:
         try:
             return _guarded_run(
                 adapter,
