@@ -121,6 +121,12 @@ from scripts.product_truth_check import SOURCE_ROOTS  # noqa: E402
 # scripts/ are production code too. A narrower root set made the gate pass vacuously
 # ("targets=[]") on PRs that only touched them (FTF-0902 round 4, 2026-10-06).
 # The gate never mutates itself.
+# Set to "1" in the environment of a test command only while it runs against a mutant (never
+# for a baseline run). A slow proof may read it to exit non-zero at its first failed check: a
+# mutant is killed by any failure, so the rest of the run adds nothing. It must never change a
+# passing run or turn a failure into success.
+MUTANT_ENV = "MUTATION_GATE_MUTANT"
+
 MUTATION_ROOTS = sorted(set(SOURCE_ROOTS) | {"packages", "scripts"})
 _SELF = "scripts/mutation_gate.py"
 
@@ -1108,6 +1114,8 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
 
     with tempfile.TemporaryDirectory(prefix="mutation-gate-pyc-") as pyc_dir:
         env = dict(os.environ, PYTHONPYCACHEPREFIX=pyc_dir)
+        env.pop(MUTANT_ENV, None)  # a baseline is always a complete run
+        mutant_env = dict(env, **{MUTANT_ENV: "1"})
         stems = {Path(rel).stem for rel in targets}
         baseline = []
         for cmd in args.test:
@@ -1198,7 +1206,7 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 m.status = "SURVIVED"
                 for cmd in per_file[m.file]:
                     _clear_pyc(Path(pyc_dir), stems)
-                    verdict, _, tail = run_command(cmd, root, env, args.timeout)
+                    verdict, _, tail = run_command(cmd, root, mutant_env, args.timeout)
                     if verdict != "PASS":
                         m.status = "KILLED" if verdict == "FAIL" else "TIMEOUT"
                         m.killed_by, m.output_tail = cmd, tail
