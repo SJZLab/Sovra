@@ -247,20 +247,27 @@ def red_case(base: dict[str, str]) -> None:
         (lease_state(env, lease), record_state(env, lease)),
     )
     # The new read as the application role, inside the deployed container (row-level security):
-    # this organization sees its active lease's device; another organization sees nothing.
+    # each organization sees only its own active lease's device (another organization's lease
+    # exists and is never returned).
     probe = (
         "import os, sys, uuid; os.environ['PGPASSWORD'] = open('/run/secrets/sovra_db_sovra_app')"
         ".read(); from workers.training.device_lease_binding import SqlLeaseStore as S; "
         "print(sorted(S.from_environment(os.environ, uuid.UUID(sys.argv[1]), request_id='p3')"
         ".active_device_uuids()))"
     )
+    other_org = str(uuid.uuid4())
+    seed(env, other_org)  # another organization with its own active lease (row-level security)
     mine_run = sh(["docker", "exec", cid, "python", "-c", probe, org])
     mine = mine_run.stdout.strip()
-    other = sh(["docker", "exec", cid, "python", "-c", probe, str(uuid.uuid4())]).stdout.strip()
+    other = sh(["docker", "exec", cid, "python", "-c", probe, other_org]).stdout.strip()
+    nobody = sh(["docker", "exec", cid, "python", "-c", probe, str(uuid.uuid4())]).stdout.strip()
     check(
         "R4",
-        "as sovra_app: the organization reads its active lease's device; another reads nothing",
-        mine == f"['GPU-00000000-0809-4003-8000-{org[-12:]}']" and other == "[]",
+        "as sovra_app: each organization reads only its own active lease's device; an unknown "
+        "one reads nothing",
+        mine == f"['GPU-00000000-0809-4003-8000-{org[-12:]}']"
+        and other == f"['GPU-00000000-0809-4003-8000-{other_org[-12:]}']"
+        and nobody == "[]",
         (mine, other, mine_run.stderr[-600:]),
     )
 

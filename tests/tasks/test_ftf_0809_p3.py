@@ -452,7 +452,12 @@ class Stores:
         def lease_store(environ: Any, org: Any) -> Any:
             self.built.append(str(org))
             store = types.SimpleNamespace(
-                acquire=None, get=None, release=None, active_device_uuids=lambda: self.active
+                acquire=None,
+                get=None,
+                release=None,
+                active_device_uuids=lambda: (
+                    self.active[str(org)] if isinstance(self.active, dict) else self.active
+                ),
             )
             return store
 
@@ -575,6 +580,70 @@ def section_w(module: Any = worker) -> list[bool]:
                 and ORG in stores.built
                 and rc == 3,
             )
+        # Two organizations, each holding its own device: each is read with its own store, so
+        # only the truly unleased device is alerted (never the second organization's).
+        with Stores(module, active={ORG: frozenset({GPU_A}), ORG_B: frozenset({GPU_B})}) as stores:
+            gpu = Host(CommandResult(0, f"{GPU_A}\n{GPU_B}\n{GPU_C}\n", ""))
+            real_host = module.RealHostAccess
+            module.RealHostAccess = lambda: gpu
+            try:
+                rc, out, err = run_sweep(
+                    {},
+                    "--organization-id",
+                    ORG,
+                    "--organization-id",
+                    ORG_B,
+                    "--passes",
+                    "1",
+                    "--every",
+                    "10",
+                    module=module,
+                )
+            finally:
+                module.RealHostAccess = real_host
+            events = [json.loads(x) for x in err.splitlines() if x.startswith("{")]
+            alerts_seen = [e for e in events if e.get("event") == "sweeper_alert"]
+            pin(
+                "B1b",
+                f"two organizations: each organization's devices read with its own store, only the "
+                f"device leased by neither is alerted ({alerts_seen})",
+                [(a.get("code"), a.get("device_uuid")) for a in alerts_seen]
+                == [("unattributed_gpu_process", GPU_C)]
+                and {ORG, ORG_B} <= set(stores.built),
+            )
+        # The liveness file is replaced atomically: written to a temporary name beside it, then
+        # renamed over it (a reader never sees half a file).
+        replaced: list[tuple[str, str]] = []
+        real_replace = module.os.replace
+
+        def record_replace(src: Any, dst: Any) -> None:
+            replaced.append((str(src), str(dst)))
+            real_replace(src, dst)
+
+        module.os.replace = record_replace
+        try:
+            with tempfile.TemporaryDirectory() as tmp, Stores(module):
+                path = os.path.join(tmp, "liveness.json")
+                run_sweep(
+                    {"SOVRA_SWEEP_LIVENESS_FILE": path, "PATH": ""},
+                    "--organization-id",
+                    ORG,
+                    "--passes",
+                    "1",
+                    "--every",
+                    "10",
+                    module=module,
+                )
+        finally:
+            module.os.replace = real_replace
+        pin(
+            "W1b",
+            f"the liveness file is renamed into place from a temporary sibling ({replaced})",
+            len(replaced) == 1
+            and replaced[0][1] == path
+            and os.path.dirname(replaced[0][0]) == os.path.dirname(path)
+            and replaced[0][0] != path,
+        )
     finally:
         module.signal.alarm = real_alarm
     for every, ok in (("9.99", False), ("10", True), ("3600", True), ("3600.01", False)):
@@ -720,7 +789,7 @@ def section_s() -> None:
     engine = create_engine(
         "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
     )
-    ddl = str(CreateTable(dls.ComputeDeviceLease.__table__).compile(engine))
+    ddl = str(CreateTable(cast(Any, dls.ComputeDeviceLease.__table__)).compile(engine))
     with engine.begin() as conn:
         conn.execute(text(ddl.replace(" UUID", " TEXT")))
     org_a, org_b = uuidlib.UUID(ORG), uuidlib.UUID(ORG_B)
@@ -754,7 +823,7 @@ def section_s() -> None:
         seen.append((org, statement))
         return session.execute(statement)
 
-    dls.execute_tenant_scoped = exec_scoped
+    setattr(dls, "execute_tenant_scoped", exec_scoped)  # noqa: B010
     try:
         with Session(engine) as session:
             got = dls.list_active_device_leases(session, TenantContext(organization_id=org_a))
@@ -781,7 +850,7 @@ def section_s() -> None:
         def scoped(factory: Any, context: Any) -> Any:
             yield object()
 
-        dlb.tenant_scoped_session_for = scoped
+        setattr(dlb, "tenant_scoped_session_for", scoped)  # noqa: B010
         dlb.list_active_device_leases = lambda session, context: listed
         try:
             return dlb.SqlLeaseStore(
@@ -922,6 +991,16 @@ def section_m() -> None:
             "M17 the probe not wired",
             "                gpu_devices=lambda: _gpu_compute_devices(probe_host),\n",
             "",
+        ),
+        (
+            "M19 every organization's devices read from the first organization's store",
+            "        store = LEASE_STORE(environ, _canonical_uuid(org))\n        return cast(Any, store)",
+            "        store = LEASE_STORE(environ, _canonical_uuid(organizations[0]))\n        return cast(Any, store)",
+        ),
+        (
+            "M20 the liveness file written in place",
+            "    tmp.write_text(",
+            "    tmp = target\n    tmp.write_text(",
         ),
         (
             "M18 an unwritable liveness file ignored",
