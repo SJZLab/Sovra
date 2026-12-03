@@ -38,8 +38,11 @@ acquisition and release, the FTF-0808 reconciliation record of the same key (ter
 verified only when it is `CLEARED`) and the dated cost profile from the database
 (`actual_cost_binding`, app-role `SOVRA_DATABASE_URL`), takes the provider's meter, invoice and
 committed minimum from `--facts` (an optional JSON file of decimal strings), and prints the typed
-`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. Nothing is written:
-persisting to the cost ledger is a later slice. Exit 0 for a cost, 3 for BLOCKED, 2 for usage.
+`ActualCost` (always `kind: actual`, `SETTLED` or `PENDING`) or `BlockedCost`. It is the live caller
+of the provider's `get_cost` (FTF-0807-P2: both providers are built with the `CostReader` of the
+same database configuration as the lease store); `--record` appends that reconciliation to the
+actual-cost ledger and nothing else writes. A BYOC cost also needs `--context` and `--namespace`.
+Exit 0 for a cost, 3 for BLOCKED (a refusal of the store included, with its code), 2 for usage.
 
 FTF-0702-P2 records the AUTO inputs the API reads (through the same app-role, tenant-scoped
 database path as the device lease; `apps/api` is put on the path for these commands only):
@@ -124,7 +127,13 @@ from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from workers.training import orphan_resource_sweeper as sweeper
 from workers.training import verified_termination as vt
 from workers.training import worker_heartbeat as wh
-from workers.training.actual_compute_cost import BlockedCost, CostRequest, reconcile_actual_cost
+from workers.training.actual_compute_cost import (
+    INVOICE_REQUIRED,
+    BlockedCost,
+    CostQuery,
+    CostReader,
+    CostReaderRefused,
+)
 from workers.training.auto_config_rule_engine import ModelFacts
 from workers.training.byoc_kubernetes_provider import (
     AdmissionPolicy,
@@ -325,17 +334,22 @@ def _parser() -> argparse.ArgumentParser:
         "compute-cost", help="the actual cost of one lease (reconciled, never an estimate)"
     )
     cost.add_argument("--provider", required=True, choices=("local_nvidia", "byoc_kubernetes"))
-    for flag in (
-        "--organization-id",
-        "--project-id",
-        "--job-id",
-        "--lease-id",
-        "--cost-profile-id",
-    ):
+    for flag in ("--organization-id", "--project-id", "--job-id", "--lease-id"):
         cost.add_argument(flag, required=True)
-    cost.add_argument("--gpu-count", type=int, default=1)
+    # The lease's own cost binding (FTF-0807-P2) supplies both once it exists; the first record
+    # of a lease must name them, and a later call that names different ones is refused.
+    # A BYOC provider is bound to a cluster context and namespace (no cluster is contacted).
+    cost.add_argument("--context", default=None)
+    cost.add_argument("--namespace", default=None)
+    cost.add_argument("--cost-profile-id", default=None)
+    cost.add_argument("--gpu-count", type=int, default=None)
     cost.add_argument("--cancelled", action="store_true")
     cost.add_argument("--facts", default=None)
+    cost.add_argument(
+        "--record",
+        action="store_true",
+        help="append the reconciled cost to the ledger (a BLOCKED cost writes nothing)",
+    )
     cost.set_defaults(handler=_compute_cost)
 
     security = commands.add_parser(
@@ -715,6 +729,7 @@ def _byoc_kubernetes(
                 if args.byoc_run in (_byoc_validate, _byoc_estimate)
                 else BYOC_IDENTITY_KEY(environ)
             ),
+            cost_reader=COST_READER(environ, uuid.UUID(args.organization_id)),
             # FTF-0808-F2: a submission whose own cleanup is unverified records it (open charge).
             reconciliation_store_for=(
                 _provision_records(environ, args.organization_id)
@@ -742,6 +757,25 @@ def _sql_lease_store(environ: Mapping[str, str], organization_id: uuid.UUID) -> 
     return SqlLeaseStore.from_environment(
         environ, organization_id, request_id=f"device-lease-{uuid.uuid4()}"
     )
+
+
+def _sql_cost_reader(environ: Mapping[str, str], organization_id: uuid.UUID) -> CostReader | None:
+    """The `get_cost` store of both providers (FTF-0807-P2): the same database configuration the
+    lease store uses (`SOVRA_DATABASE_URL`, app role). With none configured there is no cost store
+    and `get_cost` is BLOCKED `cost_store_not_configured`, never a guessed cost. Built lazily: the
+    database is touched only when `get_cost` is called, never when a provider is constructed."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.actual_cost_binding import SqlCostReader
+
+    return SqlCostReader(
+        lambda org, **ids: _cost_inputs_loader(environ)(org, **ids), organization_id
+    )
+
+
+# The cost reader both providers are built with; the task test swaps it for a double.
+COST_READER: Callable[[Mapping[str, str], uuid.UUID], CostReader | None] = _sql_cost_reader
 
 
 def _api_on_path() -> None:
@@ -980,6 +1014,7 @@ def _device_lease(
             allow_development_host=probes_machine and args.allow_development_host,
             host=host,
             lease_store=store,
+            cost_reader=COST_READER(environ, organization_id),
             termination_facts=cast(Any, TRAINER_FACTS(environ, organization_id)),
         )
     except ValueError as exc:
@@ -2013,11 +2048,8 @@ def _stored_inputs_loader(environ: Mapping[str, str]) -> EstimateInputsLoader:
     return lambda organization_id, **ids: load_estimate_inputs(factory, organization_id, **ids)
 
 
-_COST_INVOICED = {"local_nvidia": False, "byoc_kubernetes": True}
-
-
 def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
-    """The database reader, built only for `compute-cost`: it needs `apps/api` importable."""
+    """The database reader, built only for the cost commands: it needs `apps/api` importable."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
     from workers.training.actual_cost_binding import load_cost_inputs
     from workers.training.compute_estimate_binding import session_factory_from_environment
@@ -2026,56 +2058,136 @@ def _cost_inputs_loader(environ: Mapping[str, str]) -> Callable[..., Any]:
     return lambda organization_id, **ids: load_cost_inputs(factory, organization_id, **ids)
 
 
+def _cost_recorder(environ: Mapping[str, str]) -> Callable[..., Any]:
+    """The ledger writer, built only for `compute-cost --record` (same database, same role)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+    from workers.training.actual_cost_binding import record_actual_cost
+    from workers.training.compute_estimate_binding import session_factory_from_environment
+
+    factory = session_factory_from_environment(environ)
+    return lambda organization_id, **kwargs: record_actual_cost(factory, organization_id, **kwargs)
+
+
+def _cost_provider(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    host: HostAccess | None,
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    reader: CostReader | None,
+) -> LocalNvidiaProvider | BYOCKubernetesProvider:
+    """The provider whose `get_cost` the entry calls. No machine or cluster is touched to build
+    it: a local one is built like the heartbeat command's, a BYOC one needs the namespace and
+    kube context the deployment binds it to (and never contacts the cluster for a cost)."""
+
+    def local() -> LocalNvidiaProvider:
+        return LocalNvidiaProvider(
+            approved_paths=ApprovedLocalPaths.from_environment(environ),
+            work_dir=environ.get("SOVRA_TRAINING_WORK_DIR", ""),
+            min_free_storage_bytes=1,
+            object_store=None,
+            allow_development_host=False,
+            host=host,
+            cost_reader=reader,
+        )
+
+    def byoc() -> BYOCKubernetesProvider:
+        if not args.namespace or not args.context:
+            raise ValueError("--namespace and --context are required for byoc_kubernetes")
+        return BYOCKubernetesProvider(
+            kubectl=KUBECTL_FACTORY(args.context),
+            organization_id=str(organization_id),
+            project_id=str(project_id),
+            namespace=args.namespace,
+            events=_event_to_stderr,
+            cost_reader=reader,
+        )
+
+    builders: dict[str, Callable[[], LocalNvidiaProvider | BYOCKubernetesProvider]] = {
+        "local_nvidia": local,
+        "byoc_kubernetes": byoc,
+    }
+    return builders[args.provider]()
+
+
 def _compute_cost(
     args: argparse.Namespace,
     environ: Mapping[str, str],
     host: HostAccess | None,
 ) -> int:
-    del host
+    """`compute-cost`: the live caller of both providers' Section 18 `get_cost` (FTF-0807). The
+    provider answers from the stores behind its `CostReader`; `--record` appends that same
+    reconciliation to the ledger; a BLOCKED cost is printed with its code and written nowhere."""
     try:
-        # Only a provider that bills through an invoice settles on a final one.
-        invoice_required = _COST_INVOICED.get(args.provider)
-        if invoice_required is None:
+        if args.provider not in INVOICE_REQUIRED:
             raise ValueError("provider is not a shipped compute provider")
         organization_id = _canonical_uuid(args.organization_id)
-        ids = {
-            "provider": args.provider,
-            "job_id": args.job_id,
-            "lease_id": _canonical_uuid(args.lease_id),
-            "cost_profile_id": _canonical_uuid(args.cost_profile_id),
-        }
-        _canonical_uuid(args.project_id)
+        project_id = _canonical_uuid(args.project_id)
+        lease_id = _canonical_uuid(args.lease_id)
+        profile_id = None if args.cost_profile_id is None else _canonical_uuid(args.cost_profile_id)
         facts_text = None if args.facts is None else Path(args.facts).read_text(encoding="utf-8")
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
+        _api_on_path()
         from workers.training.actual_cost_binding import parse_declared_facts
 
         facts = parse_declared_facts(facts_text)
-        stored = _cost_inputs_loader(environ)(organization_id, **ids)
-    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
-        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
-        return EXIT_USAGE
-    result = reconcile_actual_cost(
-        CostRequest(
-            organization_id=str(organization_id),
-            project_id=args.project_id,
+        query = CostQuery(
+            lease_id=str(lease_id),
+            project_id=str(project_id),
             job_id=args.job_id,
-            lease_id=str(ids["lease_id"]),
-            provider=args.provider,
-            invoice_required=invoice_required,
-            lifetime=stored.lifetime,
-            as_of=datetime.now(UTC),
+            cost_profile_id=None if profile_id is None else str(profile_id),
             gpu_count=args.gpu_count,
-            rate_profile=stored.rate_profile,
+            cancelled=args.cancelled,
             meter=facts.meter,
             invoice=facts.invoice,
             committed_minimum=facts.committed_minimum,
-            pending_charges_open=stored.pending_charges_open,
-            cancelled=args.cancelled,
             estimate=facts.estimate,
         )
-    )
-    print(json.dumps(result.to_dict(), sort_keys=True))
-    return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
+        reader = COST_READER(environ, organization_id)
+        provider = _cost_provider(args, environ, host, organization_id, project_id, reader)
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    if not args.record:
+        result = asyncio.run(provider.get_cost(query))
+        print(json.dumps(result.to_dict(), sort_keys=True))
+        return EXIT_BLOCKED if isinstance(result, BlockedCost) else EXIT_SUPPORTED
+    if reader is None:
+        none = BlockedCost("cost_store_not_configured", "no cost store is configured")
+        print(json.dumps(none.to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
+    try:
+        prepared = cast(Any, reader).prepare(args.provider, query)
+    except CostReaderRefused as refused:
+        # A refusal of the store keeps its code and is visible like any BLOCKED cost.
+        text = f"the cost store refused: {refused.code}"
+        print(json.dumps(BlockedCost(refused.code, text).to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
+    except Exception as exc:  # noqa: BLE001 - a store fault stays visible as blocked (Law 17)
+        fault = BlockedCost(
+            "cost_store_unavailable", f"the cost store failed: {type(exc).__name__}"
+        )
+        print(json.dumps(fault.to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
+    document = prepared.result.to_dict()
+    if isinstance(prepared.result, BlockedCost):
+        # Visible with its code, written nowhere (Law 17).
+        print(json.dumps(document, sort_keys=True))
+        return EXIT_BLOCKED
+    try:
+        recorded = _cost_recorder(environ)(
+            organization_id,
+            lease_id=lease_id,
+            project_id=project_id,
+            stored=prepared.stored,
+            request=prepared.request,
+            result=prepared.result,
+        )
+    except (ValueError, TypeError, OSError, ArithmeticError) as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    document["recorded"] = {"seq": recorded.seq, "appended": recorded.appended}
+    print(json.dumps(document, sort_keys=True))
+    return EXIT_SUPPORTED
 
 
 def _compute_estimate(

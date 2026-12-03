@@ -49,7 +49,9 @@ configured every lease operation is `lease_store_not_configured`, never a fabric
 FTF-0806 adds `estimate(request)`: the machine is probed again (`validate_now`), and the pure
 `compute_estimation.estimate_compute` estimates the job on the selected real device with the dated
 rate profile; a BLOCKED machine gives a typed `BlockedEstimate`, never a guessed one.
-`get_cost` is FTF-0807 and is not declared here because it is not built (no placeholder).
+FTF-0807 adds `get_cost(query)`: the lease's actual cost reconciled from the stores behind the
+`CostReader` port (`actual_compute_cost.read_cost`), or a typed BLOCKED; with no reader it is
+`cost_store_not_configured`, never a guessed cost.
 """
 
 from __future__ import annotations
@@ -62,6 +64,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
+from workers.training.actual_compute_cost import (
+    ActualCost,
+    BlockedCost,
+    CostQuery,
+    CostReader,
+    read_cost,
+)
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
@@ -657,6 +666,7 @@ class LocalNvidiaProvider:
         allow_development_host: bool = False,
         host: HostAccess | None = None,
         lease_store: LeaseStore | None = None,
+        cost_reader: CostReader | None = None,
         termination_facts: TerminationFacts | None = None,
         kill_and_verify: Callable[[TrainerIdentity], str] = kill_group_and_verify,
     ) -> None:
@@ -669,8 +679,16 @@ class LocalNvidiaProvider:
         self._allow_development_host = allow_development_host
         self._host = host
         self._lease_store = lease_store
+        self._cost_reader = cost_reader
         self._facts = termination_facts
         self._kill_and_verify = kill_and_verify
+
+    async def get_cost(self, query: CostQuery) -> ActualCost | BlockedCost:
+        """Section 18 `get_cost` (FTF-0807): the lease's reconciled actual cost, not an estimate."""
+        return await asyncio.to_thread(self.get_cost_now, query)
+
+    def get_cost_now(self, query: CostQuery) -> ActualCost | BlockedCost:
+        return read_cost(self._cost_reader, PROVIDER_KIND, query)
 
     async def validate(self) -> ProviderValidation:
         """Section 18 `validate`: the machine's real inventory, or BLOCKED. The probes block on

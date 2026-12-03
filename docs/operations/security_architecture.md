@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-PROV-01, C-STO-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats, the actual-cost ledger and cost bindings | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
