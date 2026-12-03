@@ -35,6 +35,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 import time
 import uuid
@@ -81,6 +82,12 @@ def check(area: str, description: str, condition: bool) -> None:
     CHECKS[0] += 1
     if not condition:
         FAILURES.append(f"FAIL [{CID} {area}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # scripts/mutation_gate.py sets this only while a mutant is under test, never for the
+            # baseline: the first failed check already kills the mutant, so stop here. The failure
+            # is recorded first, so a caller that swallowed this exit could not make it a pass.
+            print(FAILURES[-1])
+            sys.exit(1)
 
 
 # ------------------------------------------------------------------------------------ fixtures
@@ -1499,8 +1506,17 @@ def part_e() -> None:
     seen: dict[str, Any] = {}
     saved = jr.run_development_suite
 
-    def fake(req: Any, *, open_session: Any, release_connections: Any, storage: Any) -> Any:
-        seen.update(req=req, storage=storage, release=release_connections)
+    def fake(
+        req: Any,
+        *,
+        open_session: Any,
+        release_connections: Any,
+        storage: Any,
+        credential_resolver: Any = None,
+    ) -> Any:
+        seen.update(
+            req=req, storage=storage, release=release_connections, resolver=credential_resolver
+        )
         return jr.JobResult(status=seen.get("status", "recorded"), code=None)
 
     jr.run_development_suite = fake
