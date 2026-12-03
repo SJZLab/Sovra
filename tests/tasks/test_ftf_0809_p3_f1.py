@@ -85,16 +85,22 @@ class Store:
 
     def __init__(self) -> None:
         self.rows: dict[str, vt.ReconciliationRecord] = {}
+        self.seen: set[str] = set()
         self.kill_on: str | None = None
         self.fail_list = False
 
     async def read(self, key: str) -> vt.ReconciliationRecord | None:
+        self.seen.add(key)
         return self.rows.get(key)
 
     async def write(self, record: vt.ReconciliationRecord) -> None:
         if self.kill_on is not None and record.state == self.kill_on:
             self.kill_on = None
             raise Killed()
+        # As SqlReconciliationStore: a stored key is updated only by a store that read it first
+        # (the generation fence); a blind write of an existing record is refused.
+        if record.key in self.rows and record.key not in self.seen:
+            raise RuntimeError("stale record: written without a read")
         self.rows[record.key] = record
 
     async def list_open(self, provider: str) -> list[vt.ReconciliationRecord]:
@@ -209,6 +215,7 @@ def run_pass(
     leases_for: Any = "default",
 ) -> tuple[Any, Alerts, Alerts]:
     alerts, term_alerts = Alerts(), Alerts()
+    store.seen.clear()  # each pass builds its own store: no generation seen yet
     kw: dict[str, Any] = {}
     if leases_for == "default":
         kw["leases_for"] = lambda org: leases
@@ -406,6 +413,55 @@ def section_kr(module: Any = sw) -> list[bool]:
         "a lease store that cannot be built: the same",
         findings(result).get(lease) == ("orphan_unresolved", "lease_store_unavailable")
         and result.needs_attention,
+    )
+    for why, holder, epoch in (
+        ("no holder", None, 46),
+        ("an epoch that is not an int", "holder-6", "46"),
+        ("a bool epoch", "holder-6", True),
+    ):
+        store, leases = Store(), Leases()
+        leases.add(lease, "holder-6", 46, state="released")
+        leases.rows[lease].holder_ref, leases.rows[lease].fencing_epoch = holder, epoch
+        store.rows[f"{ORG}/{lease}/{lease}"] = record(lease)
+        port = Port(leases)
+        result, alerts, _ = run_pass(module, store, leases, Claims(leases), port)
+        pin(
+            f"R3d {why}",
+            f"a lease row with {why}: lease_store_unavailable, refused, nothing terminated",
+            findings(result).get(lease) == ("orphan_unresolved", "lease_store_unavailable")
+            and [a.code for a in alerts.raised] == ["orphan_termination_refused"]
+            and port.terminated == []
+            and store.rows[f"{ORG}/{lease}/{lease}"].state == vt.TERMINATING,
+        )
+    # No reconciliation store: BLOCKED before anything is claimed or terminated.
+    lease = lease_id(15)
+    store, leases = Store(), Leases()
+    leases.add(lease, "holder-15", 55)
+    claims = Claims(leases, unbeaten=(lease,))
+    port = Port(leases)
+    alerts, term_alerts = Alerts(), Alerts()
+    result = asyncio.run(
+        module.sweep_local(
+            (ORG,),
+            request_id="sweep-f1",
+            claims_for=lambda org: claims,
+            port_for=lambda org: port,
+            store_for=lambda org: None,
+            alerts=alerts,
+            termination_alerts=term_alerts,
+            sleep=_no_sleep,
+            max_attempts=1,
+            leases_for=lambda org: leases,
+        )
+    )
+    pin(
+        "R3e",
+        "no reconciliation store: BLOCKED reconciliation_store_unavailable, one alert, nothing "
+        "claimed or terminated",
+        result.organizations[0][1].status == "BLOCKED"
+        and [a.code for a in alerts.raised] == ["reconciliation_store_unavailable"]
+        and claims.claimed == []
+        and port.terminated == [],
     )
     # An attempt that cannot verify writes nothing: the earlier record keeps its request id, code
     # and attempt count (TERMINATING and RECONCILIATION_REQUIRED alike).
@@ -818,6 +874,24 @@ def section_g(module: Any = worker) -> list[bool]:
     return flags
 
 
+def section_p() -> None:
+    """The one compute-process parser (FTF-0802-F1's, shared): device UUIDs only."""
+    from workers.training.local_nvidia_provider import compute_app_devices
+
+    check(
+        "P1",
+        "each `<device>, <pid>` row gives its device, trimmed on both sides, the pid dropped",
+        compute_app_devices(f"  {GPU_X} , {PID}\n\t{GPU_X}\t,7 \n\n") == (GPU_X, GPU_X),
+    )
+    check("P2", "no process: no device", compute_app_devices("") == ())
+    check(
+        "P3",
+        "a row that is not exactly two fields: unreadable (None)",
+        compute_app_devices(f"{GPU_X}\n") is None
+        and compute_app_devices(f"{GPU_X}, 1, python\n") is None,
+    )
+
+
 # --- H: unresolved work makes the deployed sweeper unhealthy; an unattributed process does not ---
 
 
@@ -847,6 +921,15 @@ def section_h(sweeper: Any = sw, cli: Any = worker) -> list[bool]:
         "H1 stale",
         "an old SWEPT reads `stale`",
         sweeper.liveness_reason(json.dumps({"at": now - 31, "status": "SWEPT"}), now, 10)
+        == "stale",
+    )
+    pin(
+        "H1 bounds",
+        "written this instant or exactly three intervals ago: healthy; in the future: stale",
+        sweeper.liveness_reason(json.dumps({"at": now, "status": "SWEPT"}), now, 10) == "healthy"
+        and sweeper.liveness_reason(json.dumps({"at": now - 30, "status": "SWEPT"}), now, 10)
+        == "healthy"
+        and sweeper.liveness_reason(json.dumps({"at": now + 1, "status": "SWEPT"}), now, 10)
         == "stale",
     )
 
@@ -1165,6 +1248,7 @@ def main() -> None:
         section_a()
         section_w()
         section_g()
+        section_p()
         section_h()
         section_hc()
         section_m()

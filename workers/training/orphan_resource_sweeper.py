@@ -1191,10 +1191,9 @@ class _KeepOpenEvidence:
 
 async def _local_lease_row(leases: LocalLeases | None, lease_id: str) -> tuple[str, int] | str:
     """FTF-0809-P3-F1: the holder and fencing epoch a re-driven local record is terminated under
-    (FTF-0802-F1: a local terminate names both). No store or a store fault is
-    `lease_store_unavailable`; a lease the store does not hold is `lease_record_missing`."""
-    if leases is None:
-        return "lease_store_unavailable"
+    (FTF-0802-F1: a local terminate names both). No store (None has no `get`), a store fault or
+    a malformed row is `lease_store_unavailable`; a lease the store does not hold is
+    `lease_record_missing`."""
     try:
         row = await asyncio.to_thread(leases.get, uuid.UUID(lease_id))
     except LeaseStoreRefused:

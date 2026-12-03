@@ -26,7 +26,7 @@ def main() -> int:
     else:
         reason = liveness_reason(text, time.time(), every)
     print(f"sweeper {reason}")
-    return 0 if reason == "healthy" else 1
+    return 0 if (reason,) == ("healthy",) else 1
 
 
 if __name__ == "__main__":
