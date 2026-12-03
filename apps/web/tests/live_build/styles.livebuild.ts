@@ -1596,25 +1596,38 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
           // match the map's (role_not_authorized, not_authenticated).
           const leak = await page.evaluate(
             ({ raw, retryEn, retryAr, own }) => {
-              const body = document.body.innerText;
-              // The alerts' own words; a Retry button's label is not part of the message.
-              const said = Array.from(document.querySelectorAll('[role="alert"]'))
-                .map((el) => {
-                  const copy = el.cloneNode(true) as HTMLElement;
-                  copy.querySelectorAll("button").forEach((b) => b.remove());
-                  return copy.textContent ?? "";
-                })
-                .join(" ")
+              const out: string[] = [];
+              if (document.body.innerText.includes(raw)) out.push(`raw code "${raw}" shown`);
+              // Every non-empty alert is judged with the lines it points to (aria-describedby: a
+              // shared AlertMessage keeps its recovery step in a sibling <p>). A Retry button's
+              // label is not part of the message.
+              const textOf = (el: Element) => {
+                const copy = el.cloneNode(true) as HTMLElement;
+                copy.querySelectorAll("button").forEach((b) => b.remove());
+                return (copy.textContent ?? "").replace(/\s+/g, " ").trim();
+              };
+              for (const alert of Array.from(document.querySelectorAll('[role="alert"]'))) {
+                const parts = [textOf(alert)];
+                for (const el of [
+                  alert,
+                  ...Array.from(alert.querySelectorAll("[aria-describedby]")),
+                ])
+                  for (const id of (el.getAttribute("aria-describedby") ?? "").split(/\s+/)) {
+                    const target = id ? document.getElementById(id) : null;
+                    if (target && !alert.contains(target)) parts.push(textOf(target));
+                  }
+                const scope = parts.join(" ").trim();
+                if (scope === "") continue;
+                // In this mode every request is refused for access: each alert says the map's
+                // reason, not a status-only line that happens to sit next to another alert's.
+                if (!scope.includes(own.reason))
+                  out.push(`an alert without the map's reason: ${scope.slice(0, 160)}`);
                 // The map's own sentences may name a step that ends "then try again" (reload,
                 // then try again): only words the screen adds around them are judged.
-                .split(own.reason)
-                .join(" ")
-                .split(own.next)
-                .join(" ");
-              const out: string[] = [];
-              if (body.includes(raw)) out.push(`raw code "${raw}" shown`);
-              if (new RegExp(retryEn, "i").test(said) || new RegExp(retryAr).test(said))
-                out.push(`retry wording in the alert: ${said.slice(0, 160)}`);
+                const added = scope.split(own.reason).join(" ").split(own.next).join(" ");
+                if (new RegExp(retryEn, "i").test(added) || new RegExp(retryAr).test(added))
+                  out.push(`retry wording with the alert: ${scope.slice(0, 160)}`);
+              }
               return out;
             },
             {
