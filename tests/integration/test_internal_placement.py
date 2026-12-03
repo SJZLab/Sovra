@@ -110,6 +110,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -188,6 +189,20 @@ SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTI
 NOT_A_SECRET = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
 # FTF-H027-P3b: where every Factory product service reads the boundary manifest.
 BOUNDARY_MANIFEST_PATH = "/etc/sovra/boundary.json"
+# The committed manifest and, for the live run only, a TEST-ONLY override with a stand-in that the
+# test's operator copy of the manifest declares on `identity` and `gateway` (it proves boundary
+# routing only, nothing about OIDC or LiteLLM; see the override's own header).
+BOUNDARY_MANIFEST = ROOT / "infra" / "internal" / "boundary.json"
+BOUNDARY_OVERRIDE = ROOT / "tests" / "integration" / "placement_boundary" / "compose.boundary.yaml"
+BOUNDARY_STANDIN = "boundary-standin"
+BOUNDARY_STANDIN_ADDRESS = "10.231.1.250"
+# Compose files the live run adds after the shipped one (each test-only fixture its own file).
+LIVE_COMPOSE_OVERRIDES: tuple[Path, ...] = (BOUNDARY_OVERRIDE,)
+# Services that exist only in a test-only override: never part of the placement's enumerations.
+TEST_ONLY_SERVICES = frozenset({BOUNDARY_STANDIN})
+# The typed start-up refusals' own messages (uvicorn logs the message of a failed app factory).
+IDP_REFUSAL_TEXT = "identity provider host is not permitted by the private boundary"
+GATEWAY_REFUSAL_TEXT = "the LiteLLM gateway host is not permitted by the private boundary"
 
 Texts = dict[str, str]
 
@@ -1853,7 +1868,8 @@ SECRET_VARS = sorted(
 SETTINGS = {
     "SOVRA_ENVIRONMENT": "staging",
     "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/factory-db",
-    "SOVRA_LITELLM_GATEWAY_URL": "http://litellm.invalid:4000",
+    # FTF-H027-P3b: the boundary stand-in (test-only); declared on `gateway` in the test's manifest.
+    "SOVRA_LITELLM_GATEWAY_URL": "http://boundary-standin:4000",
     "SOVRA_LITELLM_API_KEY_SECRET_REF": "openbao://sovra/litellm",
     "SOVRA_PRIVACY_POLICY": "standard",
     "SOVRA_TLS_VERIFY": "true",
@@ -1863,8 +1879,9 @@ SETTINGS = {
     "SOVRA_OIDC_CLIENT_SECRET_REF": "openbao://sovra/oidc-client",
     "SOVRA_OIDC_REDIRECT_URI": "http://127.0.0.1:8080/auth/oidc/callback",
     "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.invalid/authorize",
-    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.invalid/token",
-    "SOVRA_OIDC_JWKS_URI": "http://idp.invalid/jwks",
+    # FTF-H027-P3b: the server-side identity calls go to the stand-in, declared on `identity`.
+    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://boundary-standin:8080/token",
+    "SOVRA_OIDC_JWKS_URI": "http://boundary-standin:8080/jwks",
     "SOVRA_PUBLIC_WEB_ORIGIN": "http://127.0.0.1:3000",
     "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
     "SOVRA_PUBLIC_API_URL": "http://127.0.0.1:8080",
@@ -1895,8 +1912,11 @@ def sh(
 def compose(
     env: dict[str, str], *args: str, timeout: int = 1800
 ) -> subprocess.CompletedProcess[str]:
+    overrides = [x for f in LIVE_COMPOSE_OVERRIDES for x in ("-f", str(f))]
     return sh(
-        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *args], env=env, timeout=timeout
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *overrides, *args],
+        env=env,
+        timeout=timeout,
     )
 
 
@@ -1931,7 +1951,7 @@ def running_containers(env: dict[str, str]) -> dict[str, str]:
         except ValueError:
             continue
         for r in row if isinstance(row, list) else [row]:
-            if r.get("State") == "running":
+            if r.get("State") == "running" and r.get("Service") not in TEST_ONLY_SERVICES:
                 found[r["Service"]] = r["ID"]
     return found
 
@@ -3180,6 +3200,9 @@ EOF""",
     # health check proves only that the S3 gateway listens) and print why on every failed attempt.
     bucket_wait_probes(env, secrets_env)
 
+    # PB1-PB5 (FTF-H027-P3b) the placement runs with its private boundary enforced.
+    boundary_live_checks(env)
+
 
 def bucket_wait_probes(env: dict[str, str], secrets_env: dict[str, str]) -> None:
     import time
@@ -3316,7 +3339,182 @@ def print_failed_service_logs(env: dict[str, str]) -> None:
         print((log.stdout + log.stderr)[-20000:])
 
 
+def write_operator_manifest(directory: Path) -> Path:
+    """The test's operator copy of the committed manifest (FTF-H027-P3b): the committed file plus
+    the two declarations an operator adds, here naming the test-only stand-in at its fixed
+    private address on `identity` and `gateway`. Nothing else changes."""
+    doc = json.loads(BOUNDARY_MANIFEST.read_text(encoding="utf-8"))
+    network = f"{BOUNDARY_STANDIN_ADDRESS}/32"
+    doc["surfaces"]["identity"] = [
+        {
+            "name": "idp",
+            "scheme": "http",
+            "host": BOUNDARY_STANDIN,
+            "port": 8080,
+            "network": network,
+        }
+    ]
+    doc["surfaces"]["gateway"] = [
+        {
+            "name": "litellm",
+            "scheme": "http",
+            "host": BOUNDARY_STANDIN,
+            "port": 4000,
+            "network": network,
+        }
+    ]
+    path = directory / "boundary.json"
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o644)
+    return path
+
+
+def run_api_start(env: dict[str, str], manifest: Path) -> tuple[int | None, str]:
+    """Starts the real API entry point once, with `manifest` mounted, and returns its exit code
+    and output; None when it was still running after two minutes (it started)."""
+    try:
+        run = compose(
+            {**env, "SOVRA_BOUNDARY_MANIFEST": str(manifest)},
+            "run",
+            "--rm",
+            "--no-deps",
+            "factory-api",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return None, ""
+    return run.returncode, run.stdout + run.stderr
+
+
+_API_BOUNDARY_PROBE = r"""
+import json, os
+import packages.security.privacy_boundary as pb
+from app.component_bindings import component_binding_crud as crud
+out = {"manifest": os.environ.get("SOVRA_PRIVATE_BOUNDARY")}
+boundary = pb.runtime_private_boundary()
+out["boundary"] = boundary.boundary_id if boundary else None
+for label, url in (
+    ("declared", "http://mlflow:5000/health"),
+    ("undeclared_in_placement", "http://opensearch:9200/"),
+    ("outside", "https://example.com/"),
+):
+    before = len(pb.refusal_events())
+    try:
+        result = list(crud.compute_health(
+            deployment_mode="internal_service",
+            approved_endpoint=url,
+            policy=crud.default_component_health_policy(),
+            component_key="mlflow",
+        ))
+    except crud.ComponentBindingNotPermittedError as exc:
+        result = ["refused", exc.code]
+    out[label] = {"result": result, "events": [list(e) for e in pb.refusal_events()[before:]]}
+print(json.dumps(out))
+"""
+
+
+def boundary_live_checks(env: dict[str, str]) -> None:
+    """FTF-H027-P3b: the placement runs with its private boundary enforced."""
+    # PB1 the API process runs with the mounted manifest, and the boundary is loaded.
+    out = compose(env, "exec", "-T", "factory-api", "python", "-c", _API_BOUNDARY_PROBE)
+    try:
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        got = {}
+    live_check(
+        "PB1",
+        "factory-api: SOVRA_PRIVATE_BOUNDARY names the mounted manifest and the boundary loads",
+        got.get("manifest") == BOUNDARY_MANIFEST_PATH
+        and got.get("boundary") == "sovra-internal-compact",
+        (out.returncode, out.stdout[-400:], out.stderr[-600:]),
+    )
+    # PB2 routed: a component health check of MLflow (a real product path) reaches it on
+    # `registry` -- an HTTP answer, never a refusal and never a denied destination.
+    declared = got.get("declared") or {}
+    result = declared.get("result") or []
+    live_check(
+        "PB2",
+        "factory-api: a declared component (MLflow on registry) is reached through the boundary",
+        len(result) == 2
+        and result[0] in ("healthy", "unhealthy")
+        and str(result[1]).startswith("http_")
+        and declared.get("events") == [],
+        declared,
+    )
+    # PB3 refused: an undeclared in-placement name and an outside name, typed, one event each.
+    for label in ("undeclared_in_placement", "outside"):
+        entry = got.get(label) or {}
+        live_check(
+            "PB3",
+            f"factory-api: {label.replace('_', ' ')} is refused by the boundary, typed",
+            entry.get("result") == ["refused", "component_not_permitted_by_private_boundary"]
+            and len(entry.get("events") or []) == 1
+            and (entry.get("events") or [[None]])[0][0] == "registry",
+            entry,
+        )
+    # PB4 the training worker's real entry point: its object store probe through the boundary is
+    # refused for an undeclared in-placement store and for an outside host (P11 shows the
+    # declared one passing).
+    for label, host in (
+        ("an undeclared in-placement store", "seaweedfs-mlflow"),
+        ("an outside host", "s3.amazonaws.com"),
+    ):
+        run = compose(
+            env,
+            "run",
+            "--rm",
+            "--no-deps",
+            "-e",
+            f"SOVRA_STORAGE_S3_HOST={host}",
+            "training-worker",
+            "validate-environment",
+            "--min-gpu-vram-gb",
+            "16",
+            "--precision",
+            "bf16",
+            "--min-free-storage-gb",
+            "1",
+            timeout=600,
+        )
+        live_check(
+            "PB4",
+            f"training worker: {label} is refused by the boundary (object_store_outside_boundary)",
+            run.returncode == 3 and "object_store_outside_boundary" in run.stdout,
+            (run.returncode, run.stdout[-600:], run.stderr[-400:]),
+        )
+    # PB5 start: the committed manifest alone (no identity provider declared) stops the API at
+    # start with the typed reason; with the identity provider declared but no gateway, the
+    # gateway's typed reason. Neither ever serves.
+    with tempfile.TemporaryDirectory() as tmp:
+        no_gateway = json.loads(write_operator_manifest(Path(tmp)).read_text(encoding="utf-8"))
+        no_gateway["surfaces"]["gateway"] = []
+        no_gateway_path = Path(tmp) / "no-gateway.json"
+        no_gateway_path.write_text(json.dumps(no_gateway), encoding="utf-8")
+        no_gateway_path.chmod(0o644)
+        for label, manifest, reason in (
+            (
+                "the committed manifest alone",
+                BOUNDARY_MANIFEST,
+                IDP_REFUSAL_TEXT,
+            ),
+            ("no gateway declared", no_gateway_path, GATEWAY_REFUSAL_TEXT),
+        ):
+            code, text = run_api_start(env, manifest)
+            live_check(
+                "PB5",
+                f"factory-api start with {label}: refused with the typed reason, never serving",
+                code not in (None, 0) and reason in text,
+                (code, text[-800:]),
+            )
+
+
 def run_live() -> int:
+    # FTF-H027-P3b: the operator's copy of the manifest and the stand-in's image, for every
+    # compose call of this run (live() builds its own environment from os.environ).
+    manifest_dir = Path(tempfile.mkdtemp(prefix="sovra-boundary-"))
+    manifest_dir.chmod(0o755)
+    os.environ["SOVRA_BOUNDARY_MANIFEST"] = str(write_operator_manifest(manifest_dir))
+    os.environ["SOVRA_PLACEMENT_STANDIN_IMAGE"] = f"{PROJECT}-factory-api"
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
     # The evaluation artifacts' SSE-C key is base64 of 32 bytes (case_artifact_writer.py).
     secrets_env["SOVRA_EVALUATION_SSE_C_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
