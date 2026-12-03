@@ -49,7 +49,9 @@ R2-D9  205 versions of one registered model (more than one 200-row page) are
 R2-D10 `client_from_binding` builds the adapter from the tenant's real
        MLflow ComponentBinding row.
 
-Requires `mlflow` (CI: pip install mlflow==3.18.0 'sqlalchemy>=2.0,<2.1'; locally
+Requires `mlflow` with its auth extra, served behind the placement's gate
+(test_mlflow_projection.Server; CI: pip install 'mlflow[auth]==3.18.0'
+'sqlalchemy>=2.0,<2.1'; locally
 MLFLOW_BIN), SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
     python3 tests/integration/test_mlflow_durable_outbox.py
 """
@@ -332,7 +334,7 @@ def main() -> int:
     )
 
     def new_client() -> MlflowClient:
-        return MlflowClient(f"http://127.0.0.1:{port}", loop_policy, timeout=5)
+        return MlflowClient(f"http://127.0.0.1:{port}", loop_policy, timeout=5, basic=proj.FACTORY)
 
     pol = RetryPolicy(max_attempts=3, base_delay_ms=1000, max_delay_ms=4000)
     envs: list[Env] = []
@@ -872,7 +874,9 @@ def main() -> int:
         run_t = make_run(a_id, job_t)
         results.save(run_t)
         env_a.outbox.add(run_t)
-        tamperer = TamperingClient(f"http://127.0.0.1:{port}", loop_policy, timeout=5)
+        tamperer = TamperingClient(
+            f"http://127.0.0.1:{port}", loop_policy, timeout=5, basic=proj.FACTORY
+        )
         swept_t = sync_pending(tamperer, env_a.outbox, now_ms=now_ms())
         entry_t = next((e for e in swept_t if e.run.job_id == job_t), None)
         row_t = outbox_row(owner_url, a_id, job_t)

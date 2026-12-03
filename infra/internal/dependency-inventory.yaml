@@ -61,6 +61,18 @@ entries:
       this flag equal to what the client supports.
       MLflow 3.18 also refuses any Host header but `mlflow:5000` (--allowed-hosts): a binding's
       approved endpoint must be exactly http://mlflow:5000, not another name or a port-less URL.
+      Served as `sovra-gate` (FTF-R008-P1-F2): the deployment's default-deny layer in front of every
+      route (infra/internal/mlflow/gate). sovra-factory reaches exactly the routes its client calls,
+      the admin the operator routes; the AI Gateway (switched off, its key passphrase from a
+      secret), scorers, GenAI evaluation, issue detection (it calls an LLM provider), prompt
+      optimisation, assistant, MCP/skill registries, jobs and webhooks are denied to everyone, so
+      no webhook exists for registry writes to deliver to; an unknown route or a non-upper-case
+      method is denied. On experiment and model-version create a non-admin body may hold only an
+      exact allowlist of proto field names (no artifact location, run link or logged-model id in
+      any spelling); a run id must be one the caller can read, and the source its readable run or
+      the Factory's own sovra-* buckets (MLflow's S3 identity cannot read those). sovra-factory has
+      no artifact route at all (its client never reads or writes artifacts), so its own run's
+      artifacts are 403 too, by design.
   - id: vllm
     kind: component_service
     owner: vllm

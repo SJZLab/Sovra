@@ -44,6 +44,10 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       MLflow client supports (HTTP Basic, the only mode this MLflow accepts).
   S11 No hidden external control plane: each provided dependency names the settings that declare
       it, and the gateway and identity provider settings are ones the Factory code reads.
+  S16 (P1-F2) The MLflow gate's pinned policy: the factory routes are exactly the client's calls,
+      no denied family (AI Gateway, scorers, GenAI evaluation, ...) is admitted, no route twice;
+      MLflow runs as `sovra-gate` with its AI Gateway off and its key passphrase from a secret.
+  S17 (P1-F2) The Postgres health check probes over TCP, not the init server's socket.
   S15 (P1-F1) The training worker's SOVRA_TRAINING_WORK_DIR is a directory the Factory image
       creates and gives to the worker's uid (A7).
   S08 also pins (P1-F1): every internal network is gateway-isolated (the host has no address on
@@ -59,7 +63,11 @@ one with a wrong credential, and each component's identity is held to its own sc
       superuser or BYPASSRLS role or alter another component's role.
   P02 SeaweedFS: unsigned and wrong-secret requests refused; each identity only its own buckets.
   P03 OpenBao: starts sealed and uninitialized; once unsealed, no token and a wrong token refused.
-  P04 MLflow: no credential, a wrong password and a Bearer token refused; the admin answered; the
+  P04 MLflow (P1-F2 gate): every route the image serves equals the pinned policy and is called as
+      no one (401), sovra-factory (only its own routes pass) and the admin (the denied families
+      403); an attacker-owned model version pointing into another experiment's artifacts, a
+      foreign artifact_location and the AI Gateway's secret store are refused.
+      No credential, a wrong password and a Bearer token refused; the admin answered; the
       Factory's own client (client_from_binding, HTTP Basic, sovra-factory) creates and finds its
       experiment, and is refused, without echo, with a wrong password or the password as Bearer;
       sovra-factory is no admin (the admin's experiment, user creation and promotion: 403); every
@@ -133,7 +141,26 @@ SOURCES = {
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
     "vllm": INTERNAL / "vllm/start.sh",
+    "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
+    "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
 }
+# FTF-R008-P1-F2: route families the gate denies to every identity (the AI Gateway and its proxy,
+# scorers, GenAI evaluation, prompt optimisation, the assistant, MCP and skill registries, jobs,
+# webhooks, the demo, OTLP ingest and the unimplemented trace views).
+GATE_DENY_FAMILIES = re.compile(
+    r"/gateway|/skills|/mcp-servers|/scorers?(/|$)|/genai|/prompt-optimization|/assistant|/jobs"
+    r"|/webhooks|/demo|/ui-telemetry|^/v1/traces|/unified-traces|/get-online-trace-details"
+    r"|/issues/invoke|/issues/schedule"
+)
+
+
+def client_routes(client: str) -> set[tuple[str, str]]:
+    """(method, route) for every `self._call(METHOD, PATH, ...)` in the Factory's MLflow client."""
+    base = re.search(r'^_API = "([^"]+)"', client, re.M)
+    calls = re.findall(r'self\._call\(\s*"([A-Z]+)",\s*"(/[^"]+)"', client)
+    return {(m, (base.group(1) if base else "") + p) for m, p in calls}
+
+
 DOCKERFILES = sorted(INTERNAL.glob("*/Dockerfile"))
 CODE_DIRS = ("apps/api/app", "packages", "workers")
 COMPONENTS = {"axolotl", "inspect_ai", "mlflow", "vllm", "temporal", "litellm", "argilla"}
@@ -641,10 +668,77 @@ def check_static(t: Texts) -> list[str]:
     )
     check(
         "S10",
-        "--app-name basic-auth" in t["mlflow"]
+        re.search(r"^\t--app-name sovra-gate \\$", t["mlflow"], re.M) is not None
+        and "--app-name basic-auth" not in t["mlflow"]
         and "default_permission = NO_PERMISSIONS" in t["mlflow"],
-        "MLflow authentication off",
+        "MLflow is not served through the gate (sovra-gate) with authentication on",
     )
+    check(
+        "S10",
+        "MLFLOW_ENABLE_AI_GATEWAY=false" in t["mlflow"]
+        and "MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)" in t["mlflow"],
+        "MLflow's AI Gateway is on, or its key passphrase is not from its own secret",
+    )
+    # S17 (FTF-R008-P1-F2, R2-A1): Postgres is healthy only when its real server answers on TCP
+    # (the first-start init server is socket-only and must not release the dependants).
+    pg_health = json.dumps(
+        ((compose.get("services") or {}).get("postgres") or {}).get("healthcheck")
+    )
+    check(
+        "S17",
+        "pg_isready -h 127.0.0.1 " in pg_health,
+        "the Postgres health check does not probe over TCP (it passes during init)",
+    )
+    # S16 (FTF-R008-P1-F2): the server can only start through the gate -- the image puts the gate
+    # and its entry-point metadata on the path, the metadata names exactly the gate's factory, and
+    # the entrypoint gives the gate every setting (a missing one stops it: fail closed).
+    mlflow_image = t.get("dockerfile:mlflow", "")
+    check(
+        "S16",
+        "COPY gate /opt/mlflow/gate" in mlflow_image
+        and re.search(r"^ENV .*\bPYTHONPATH=/opt/mlflow/gate\b", mlflow_image, re.M) is not None
+        and t["gate_entry_points"].strip()
+        == "[mlflow.app]\nsovra-gate = sovra_mlflow_gate:create_app"
+        and all(
+            f"{name}=" in t["mlflow"]
+            for name in (
+                "SOVRA_MLFLOW_ADMIN_USER",
+                "SOVRA_MLFLOW_FACTORY_USER",
+                "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES",
+                "SOVRA_MLFLOW_ARTIFACT_ROOT",
+            )
+        ),
+        "the MLflow image does not start through the gate (code, entry point or settings missing)",
+    )
+    # The root the gate refuses Factory prefixes against is the bucket MLflow really serves from.
+    root = re.findall(r"SOVRA_MLFLOW_ARTIFACT_ROOT=(\S+)", t["mlflow"])
+    dest = re.findall(r"--artifacts-destination (\S+)", t["mlflow"])
+    check(
+        "S16",
+        len(root) == 1 and root == dest,
+        "the gate's artifact root is not MLflow's --artifacts-destination",
+    )
+    # S16 (FTF-R008-P1-F2): the gate's pinned policy. The factory routes are exactly the calls
+    # the Factory's client makes; no denied family is admitted to anyone; no route twice.
+    try:
+        policy = json.loads(t["route_policy"])
+        table = {c: [tuple(x) for x in policy[c]] for c in ("factory", "admin", "deny")}
+    except (ValueError, KeyError, TypeError):
+        table = {"factory": [], "admin": [], "deny": []}
+        check("S16", False, "the MLflow route policy does not parse")
+    calls = client_routes(t["mlflow_client"])
+    factory = set(table["factory"])
+    check(
+        "S16",
+        bool(calls) and factory == calls,
+        f"factory routes differ from the client's calls: {sorted(factory ^ calls)[:4]}",
+    )
+    every = [r for c in table.values() for r in c]
+    check("S16", len(every) == len(set(every)), "a route is classified twice")
+    open_family = [
+        r for c in ("factory", "admin") for r in table[c] if GATE_DENY_FAMILIES.search(r[1])
+    ]
+    check("S16", not open_family, f"a denied family is admitted: {open_family[:3]}")
     check(
         "S10",
         re.search(r"^\t--allowed-hosts mlflow:5000 \\$", t["mlflow"], re.M) is not None
@@ -1073,7 +1167,74 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         _sub("redis", "user default off", "user default on nopass ~* +@all"),
         "S10",
     ),
-    ("MLflow without authentication", _sub("mlflow", "\t--app-name basic-auth \\\n", ""), "S10"),
+    ("MLflow without authentication", _sub("mlflow", "\t--app-name sovra-gate \\\n", ""), "S10"),
+    (
+        "the Postgres health check over the init server's socket",
+        _sub("compose", "pg_isready -h 127.0.0.1 -U postgres", "pg_isready -U postgres"),
+        "S17",
+    ),
+    (
+        "MLflow without the gate (basic-auth alone)",
+        _sub("mlflow", "\t--app-name sovra-gate \\\n", "\t--app-name basic-auth \\\n"),
+        "S10",
+    ),
+    ("MLflow's AI Gateway left on", _sub("mlflow", " MLFLOW_ENABLE_AI_GATEWAY=false", ""), "S10"),
+    (
+        "MLflow's key passphrase left at its default",
+        _sub("mlflow", "MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)\n", ""),
+        "S10",
+    ),
+    (
+        "the gate not on the MLflow image's path",
+        _sub("dockerfile:mlflow", " PYTHONPATH=/opt/mlflow/gate", ""),
+        "S16",
+    ),
+    (
+        "the sovra-gate entry point pointing elsewhere",
+        _sub("gate_entry_points", "sovra_mlflow_gate:create_app", "mlflow.server.auth:create_app"),
+        "S16",
+    ),
+    (
+        "a gate setting dropped from the entrypoint",
+        _sub("mlflow", " SOVRA_MLFLOW_ARTIFACT_ROOT=s3://mlflow-artifacts", ""),
+        "S16",
+    ),
+    (
+        "the gate's artifact root differing from MLflow's artifact destination",
+        _sub(
+            "mlflow",
+            "--artifacts-destination s3://mlflow-artifacts",
+            "--artifacts-destination s3://sovra-mlflow",
+        ),
+        "S16",
+    ),
+    (
+        "a factory route the client never calls",
+        _sub(
+            "route_policy",
+            '"factory": [',
+            '"factory": [\n  ["GET", "/api/2.0/mlflow/experiments/search"],',
+        ),
+        "S16",
+    ),
+    (
+        "a client call the policy does not allow the factory",
+        _sub(
+            "mlflow_client",
+            'self._call("GET", "/runs/get"',
+            'self._call("GET", "/runs/get"); self._call("GET", "/metrics/get-history"',
+        ),
+        "S16",
+    ),
+    (
+        "the AI Gateway admitted to the admin",
+        _sub(
+            "route_policy",
+            '"admin": [',
+            '"admin": [\n  ["POST", "/api/3.0/mlflow/gateway/secrets/create"],',
+        ),
+        "S16",
+    ),
     (
         "MLflow accepting any Host header",
         _sub("mlflow", "\t--allowed-hosts mlflow:5000 \\\n", "\t--allowed-hosts '*' \\\n"),
@@ -1493,7 +1654,7 @@ def run_static() -> int:
     if check_static(texts):
         print("FAIL clean sources no longer pass after the faults")
         return 1
-    missed += artifact_verdict_faults()
+    missed += gate_verdict_faults()
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
@@ -1501,62 +1662,159 @@ def run_static() -> int:
     return 0
 
 
-def artifact_verdict_faults() -> int:
-    """FTF-R008-P1-F1: the live artifact-route judgement is green on a refusing server and RED on
-    each way a server or the probe can fail it (a route left unprobed, a foreign read answered,
-    bytes returned, a write reaching the artifact, the targets not real, the own run refused)."""
+def gate_verdict_faults() -> int:
+    """FTF-R008-P1-F2: the live gate judgement is green on a gated server and RED on each way a
+    server or the probe can fail it."""
     rows = [
         {
-            "rule": "/get-artifact",
             "method": "GET",
-            "read": True,
-            "none": 401,
-            "factory": 403,
-            "admin": 200,
+            "rule": "/health",
+            "class": "admin",
+            "none": [200, ""],
+            "factory": [200, ""],
+            "admin": [200, ""],
         },
-        {"rule": "/x/<path:p>", "method": "PUT", "read": False, "none": 401, "factory": 403},
+        {
+            "method": "POST",
+            "rule": "/api/2.0/mlflow/runs/create",
+            "class": "factory",
+            "none": [401, "unauthenticated"],
+            "factory": [400, ""],
+            "admin": [400, ""],
+        },
+        {
+            "method": "GET",
+            "rule": "/get-artifact",
+            "class": "admin",
+            "none": [401, "unauthenticated"],
+            "factory": [403, "denied"],
+            "admin": [404, ""],
+        },
+        {
+            "method": "POST",
+            "rule": "/api/3.0/mlflow/gateway/secrets/create",
+            "class": "deny",
+            "none": [401, "unauthenticated"],
+            "factory": [403, "denied"],
+            "admin": [403, "denied"],
+        },
     ]
-    clean = {"rows": rows, "own": {"get-artifact": 200}, "secret_intact": True}
-    rules = [["/get-artifact", "GET"], ["/x/<path:p>", "PUT"]]
+    routes = [[r["method"], r["rule"]] for r in rows]
+    clean: dict[str, Any] = {
+        "served": routes,
+        "classified": routes,
+        "rows": rows,
+        "attack": {
+            "s3": [400, "refused"],
+            "mlflow-artifacts": [400, "refused"],
+            "runs": [400, "refused"],
+            "s3-with-run": [400, "refused"],
+        },
+        "reads": {"get-artifact": [403, "denied", False]},
+        "artifact_location": [400, "refused"],
+        "gateway": {"factory": [403, "denied"], "admin": [403, "denied"]},
+        "legit": {
+            "own run": [200, ""],
+            "own bucket": [200, ""],
+            "own run, foreign run_id": [400, "refused"],
+        },
+        "factory_fields": {
+            **{f"GET /api/2.0/mlflow/r{i}": ["name"] for i in range(10)},
+            "POST /api/2.0/mlflow/experiments/create": [
+                "artifactLocation",
+                "artifact_location",
+                "name",
+                "tags",
+            ],
+            "POST /api/2.0/mlflow/model-versions/create": [
+                "modelId",
+                "model_id",
+                "name",
+                "runId",
+                "runLink",
+                "run_id",
+                "run_link",
+                "source",
+            ],
+        },
+        "variants": dict(GATE_VARIANTS),
+        "factory_bucket_served": [500, False],
+    }
 
-    def out(probe: dict[str, Any], served: list[list[str]] = rules) -> str:
-        return f"rules={json.dumps(served)}\nprobe={json.dumps(probe)}"
+    def out(g: dict[str, Any]) -> str:
+        return "gate=" + json.dumps(g)
 
-    def alter(i: int, **kv: object) -> dict[str, Any]:
+    def alter(**kv: Any) -> dict[str, Any]:
         changed = json.loads(json.dumps(clean))
-        changed["rows"][i].update(kv)
+        for path, value in kv.items():
+            node = changed
+            *keys, last = path.split(".")
+            for k in keys:
+                node = node[int(k)] if k.isdigit() else node[k]
+            node[int(last) if last.isdigit() else last] = value
         return changed
 
-    if not all(mlflow_artifact_verdict(out(clean)).values()):
-        print("FAIL artifact verdict: a refusing server is not green")
+    if not all(mlflow_gate_verdict(out(clean)).values()):
+        print("FAIL gate verdict: a gated server is not green")
         return 1
     faults = {
-        "a served route the probe does not call": out(clean, [*rules, ["/new-artifact", "GET"]]),
-        "foreign read answered to sovra-factory": out(alter(0, factory=200)),
-        "foreign bytes returned with a refusal": out(alter(0, factory_leak=True)),
-        "a filtering route answered with the foreign content": out(
-            alter(0, filters=True, factory=200, admin_sees=True, factory_leak=True)
+        "a served route the policy does not classify": out(
+            alter(served=[*routes, ["GET", "/api/9.9/new"]])
         ),
-        "a non-filtering route marked as filtering to excuse a 200": out(
-            alter(0, filters=True, factory=200, admin_sees=True)
+        "a classified route the server no longer serves": out(
+            alter(classified=[*routes, ["GET", "/api/9.9/old"]])
         ),
-        "a filtering route whose admin answer lacks the content (vacuous)": out(
-            alter(0, filters=True, factory=200, admin_sees=False)
+        "no credential answered": out(alter(**{"rows.1.none": [400, ""]})),
+        "the factory let through on an admin route": out(alter(**{"rows.2.factory": [404, ""]})),
+        "the factory denied its own route": out(alter(**{"rows.1.factory": [403, "denied"]})),
+        "the admin let through on a denied route": out(alter(**{"rows.3.admin": [400, ""]})),
+        "the admin denied an admin route": out(alter(**{"rows.2.admin": [403, "denied"]})),
+        "a foreign s3:// source accepted": out(alter(**{"attack.s3": [200, ""]})),
+        "the foreign bytes read back": out(alter(**{"reads.get-artifact": [200, "", True]})),
+        "a foreign artifact_location accepted": out(alter(artifact_location=[200, ""])),
+        "the gateway secret store open to the admin": out(alter(**{"gateway.admin": [200, ""]})),
+        "the factory's own run refused": out(alter(**{"legit.own run": [400, "refused"]})),
+        "another run's id accepted for the own source": out(
+            alter(**{"legit.own run, foreign run_id": [200, ""]})
         ),
-        "no credential answered": out(alter(1, none=200)),
-        "foreign write accepted": out(alter(1, factory=200)),
-        "the admin cannot read the target": out(alter(0, admin=404)),
-        "own run refused": out({**clean, "own": {"get-artifact": 403}}),
-        "foreign artifact changed": out({**clean, "secret_intact": False}),
-        "probe did not report": "Traceback: setup trace -> none",
+        "a factory route gaining a location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r0": ["name", "artifact_uri"],
+                }
+            )
+        ),
+        "the factory routes' request messages not read": out(alter(factory_fields={})),
+        "a factory route gaining a camelCase location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r1": ["name", "artifactUri"],
+                }
+            )
+        ),
+        "an artifactLocation alias accepted": out(
+            alter(variants={**GATE_VARIANTS, "artifactLocation": [200, ""]})
+        ),
+        "a runLink alias accepted": out(alter(variants={**GATE_VARIANTS, "runLink": [200, ""]})),
+        "a lower-case post let through": out(alter(variants={**GATE_VARIANTS, "post": [400, ""]})),
+        "a Factory-bucket source with a foreign run_id accepted": out(
+            alter(variants={**GATE_VARIANTS, "bucket with foreign run_id": [200, ""]})
+        ),
+        "the variants not probed": out(alter(variants={})),
+        "a Factory-bucket source served back by MLflow": out(
+            alter(factory_bucket_served=[200, True])
+        ),
+        "probe did not report": "Traceback: setup -> 403",
     }
     missed = 0
     for name, text in faults.items():
-        red = not all(mlflow_artifact_verdict(text).values())
+        red = not all(mlflow_gate_verdict(text).values())
         print(
-            f"ok   artifact-verdict fault '{name}' -> RED"
+            f"ok   gate-verdict fault '{name}' -> RED"
             if red
-            else f"FAIL artifact-verdict fault '{name}' not detected"
+            else f"FAIL gate-verdict fault '{name}' not detected"
         )
         missed += 0 if red else 1
     return missed
@@ -1761,46 +2019,96 @@ def isolation_control() -> tuple[bool | None, bool | None]:
     return results[0], results[1]
 
 
-ARTIFACT_PROBE = ROOT / "tests/integration/placement_mlflow_artifact_probe.py"
+GATE_PROBE = ROOT / "tests/integration/placement_mlflow_gate_probe.py"
+# The factory routes' request fields that carry a source or location, read from MLflow 3.18.0's own
+# request messages under both spellings MLflow parses (proto name and camelCase json_name): exactly
+# the ones the gate checks. A release adding one turns P04 red.
+LOCATION_FIELD = re.compile(r"source|location|link|uri|path|model_?id|artifact", re.IGNORECASE)
+GATE_CHECKED_FIELDS = {
+    "POST /api/2.0/mlflow/experiments/create": ["artifactLocation", "artifact_location"],
+    "POST /api/2.0/mlflow/model-versions/create": [
+        "modelId",
+        "model_id",
+        "runLink",
+        "run_link",
+        "source",
+    ],
+}
+# Each variant of the attack and the status the gate must give it.
+GATE_VARIANTS = {
+    "artifactLocation": [400, "refused"],
+    "modelId": [400, "refused"],
+    "runLink": [400, "refused"],
+    "runId alias": [400, "refused"],
+    "post": [403, "denied"],
+    "Post": [403, "denied"],
+    "bucket with foreign run_id": [400, "refused"],
+}
+FACTORY_ROUTE_COUNT = 12
 
 
-def mlflow_artifact_verdict(out: str) -> dict[str, bool]:
-    """FTF-R008-P1-F1: judge the artifact probe's output (pure, so a fault can be shown on it)."""
-    rules = probe = None
+def mlflow_gate_verdict(out: str) -> dict[str, bool]:
+    """FTF-R008-P1-F2: judge the gate probe's output (pure, so a fault can be shown on it)."""
+    g = None
     for line in out.splitlines():
-        if line.startswith("rules="):
-            rules = json.loads(line[len("rules=") :])
-        elif line.startswith("probe="):
-            probe = json.loads(line[len("probe=") :])
-    if rules is None or probe is None:
+        if line.startswith("gate="):
+            g = json.loads(line[len("gate=") :])
+    if g is None:
         return {"the probe ran and reported": False}
-    rows = probe["rows"]
-    served = {(r, m) for r, m in rules}
-    probed = {(row["rule"], row["method"]) for row in rows}
+    served = {tuple(r) for r in g["served"]}
+    classified = {tuple(r) for r in g["classified"]}
+    rows = g["rows"]
+
+    def denied(cell: list[Any]) -> bool:
+        return cell[1] == "denied" and cell[0] == 403
+
+    fields = g.get("factory_fields") or {}
+    located = {
+        route: sorted(f for f in names if LOCATION_FIELD.search(f))
+        for route, names in fields.items()
+    }
+    located = {route: names for route, names in located.items() if names}
+    bucket = g.get("factory_bucket_served") or [0, True]
     return {
-        "every served artifact route is probed, and only those": bool(served) and served == probed,
-        "no credential: 401 on every route": all(row["none"] == 401 for row in rows),
-        "sovra-factory on another experiment: 403 on every route (200 only where MLflow filters"
-        " the answer, and then without the content the admin sees), no bytes": all(
-            (
-                row["factory"] == 403
-                or (
-                    row.get("filters")
-                    and row["rule"].endswith("/traces/batchGet")
-                    and row["factory"] == 200
-                )
-            )
-            and not row.get("factory_leak")
-            and not row.get("none_leak")
-            and (not row.get("filters") or row.get("admin_sees") is True)
-            for row in rows
+        "MLflow answers through the gate (its header on unauthenticated replies)": any(
+            r["none"][1] == "unauthenticated" for r in rows
         ),
-        "the admin reads every foreign target (the targets are real)": all(
-            row.get("admin") == 200 for row in rows if row["read"]
+        "every factory route's MLflow request message is read; only the gate-checked ones carry "
+        "a source or location": len(fields) == FACTORY_ROUTE_COUNT
+        and located == GATE_CHECKED_FIELDS,
+        "a Factory-bucket source is never served back by MLflow": bucket[1] is False,
+        "the image serves exactly the routes the policy classifies": bool(served)
+        and served == classified,
+        "every classified route is probed": {(r["method"], r["rule"]) for r in rows} == classified,
+        "no credential: 401 from the gate on every route but /health": all(
+            (r["rule"] == "/health") or (r["none"][0] == 401 and r["none"][1] == "unauthenticated")
+            for r in rows
         ),
-        "sovra-factory reads its own run": bool(probe["own"])
-        and all(v == 200 for v in probe["own"].values()),
-        "the foreign artifact is unchanged after every write route": probe["secret_intact"] is True,
+        "sovra-factory: its own routes pass, every other route 403 from the gate": all(
+            denied(r["factory"]) == (r["class"] != "factory")
+            for r in rows
+            if r["rule"] != "/health"
+        ),
+        "the admin: operator routes pass, the denied families 403 from the gate": all(
+            denied(r["admin"]) == (r["class"] == "deny") for r in rows if r["rule"] != "/health"
+        ),
+        "an attacker-owned model version with a foreign source is refused (400)": bool(g["attack"])
+        and all(v == [400, "refused"] for v in g["attack"].values()),
+        "every spelling, method-case and foreign-run variant of the attack is refused": g.get(
+            "variants"
+        )
+        == GATE_VARIANTS,
+        "the foreign artifact is never read back": bool(g["reads"])
+        and all(v[0] in (401, 403, 404) and not v[2] for v in g["reads"].values()),
+        "a foreign artifact_location is refused (400)": g["artifact_location"] == [400, "refused"],
+        "the AI Gateway's secret store is refused to the factory and the admin": g["gateway"]
+        == {"factory": [403, "denied"], "admin": [403, "denied"]},
+        "the factory's own run and own bucket are accepted; another run's id is not": g["legit"]
+        == {
+            "own run": [200, ""],
+            "own bucket": [200, ""],
+            "own run, foreign run_id": [400, "refused"],
+        },
     }
 
 
@@ -2320,11 +2628,11 @@ print('f_get_admin_user=%s' % call('GET', '/api/2.0/mlflow/users/get?username=so
         out,
     )
 
-    # P04 (FTF-R008-P1-F1, P1b-1): every artifact route the pinned MLflow serves, against an
-    # admin-private experiment (run artifact, registered model version, logged model, trace):
-    # no credential 401, sovra-factory 403 and never the bytes, the admin 200 on every read (so the
-    # targets are real); sovra-factory's own run 200. The route list is read from the MLflow in the
-    # image itself, and a (rule, method) the probe table does not exercise fails the check.
+    # P04 (FTF-R008-P1-F2): the deployment's gate in front of every MLflow route. The image's
+    # own routes are enumerated and must equal the pinned policy; every route is called as no one,
+    # as sovra-factory and as the admin; the round-2 attack (an attacker-owned model version whose
+    # source points into another experiment's artifacts), a foreign artifact_location and the AI
+    # Gateway's secret store are refused; the Factory's legitimate sources are accepted.
     out = run_in(
         "control",
         f"{PROJECT}-mlflow",
@@ -2333,13 +2641,12 @@ print('f_get_admin_user=%s' % call('GET', '/api/2.0/mlflow/users/get?username=so
             "FACTORY_PW": secrets_env["SOVRA_MLFLOW_FACTORY_PASSWORD"],
             "MLFLOW_DISABLE_AGENT_HINT": "1",
         },
-        ["-I", "/probe/placement_mlflow_artifact_probe.py"],
-        volumes=(f"{ARTIFACT_PROBE}:/probe/placement_mlflow_artifact_probe.py:ro",),
+        ["/probe/placement_mlflow_gate_probe.py"],
+        volumes=(f"{GATE_PROBE}:/probe/placement_mlflow_gate_probe.py:ro",),
         entrypoint="python3",
     )
-    verdict = mlflow_artifact_verdict(out)
-    for name, passed in verdict.items():
-        live_check("P04", f"MLflow artifact routes: {name}", passed, out[-1500:])
+    for name, passed in mlflow_gate_verdict(out).items():
+        live_check("P04", f"MLflow gate: {name}", passed, out[-1500:])
 
     # P05 Redis
     out = run_in(

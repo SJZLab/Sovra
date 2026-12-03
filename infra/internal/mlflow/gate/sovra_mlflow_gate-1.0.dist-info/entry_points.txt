@@ -1,0 +1,2 @@
+[mlflow.app]
+sovra-gate = sovra_mlflow_gate:create_app
