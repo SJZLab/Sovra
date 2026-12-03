@@ -111,6 +111,7 @@ def _function_body(sql: str) -> str:
 # due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
 GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
 GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+GPU_PROCESSES_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
 
 
 class ScriptedHost:
@@ -125,6 +126,13 @@ class ScriptedHost:
 
         argv = tuple(argv)
         self.calls.append(argv)
+        if argv == GPU_PROCESSES_ARGV:
+            # FTF-0809-P3's GPU check: the devices of the scripted compute apps (UUIDs only).
+            apps = self.answers.get(GPU_APPS_ARGV) or ""
+            devices = sorted(
+                {row.split(",")[0].strip() for row in apps.splitlines() if row.strip()}
+            )
+            return CommandResult(returncode=0, stdout="".join(f"{d}\n" for d in devices), stderr="")
         out = self.answers.get(argv)
         if out is None:
             return CommandResult(returncode=9, stdout="", stderr="simulated failure")
