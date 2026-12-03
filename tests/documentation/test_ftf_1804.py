@@ -55,7 +55,7 @@ every call site is bounded the same function returns no blocker (shown both ways
 The rows the code decides (route groups, entry points, call sites, cluster and Temporal clients,
 the strict-privacy statement) form one generated block on the page (FTF-1804-F3), written by
 `--write` one row per line in a sorted order, so two changes adding rows do not collide; the test
-regenerates it and compares (M14). Only a row's hand fields are kept from the page, and a new
+regenerates it and compares (M16). Only a row's hand fields are kept from the page, and a new
 row's are UNSET until a person fills them in.
 
 Run directly: python3 tests/documentation/test_ftf_1804.py
@@ -149,6 +149,8 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "start_server": "asyncio",
     "open_unix_connection": "asyncio",
     "start_unix_server": "asyncio",
+    # FTF-H027-P4c-B2: the H006 guard only where no boundary is enforced; refused otherwise.
+    "unless_boundary_enforced": "packages.security.boundary_refusal",
 }
 # Transports whose qualified name is not `<module>.<label>`: a method, or a second spelling of
 # a factory the library also exports elsewhere. Label -> qualified names.
@@ -455,14 +457,26 @@ TRANSPORT_MODULES = frozenset(
         "packages.security.privacy_boundary",
         "packages.security.boundary_database",
         "packages.security.acquisition_egress",
+        "packages.security.boundary_refusal",
     }
 )
 UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
 # Routes whose destination can be outside the deployment under a non-strict profile.
 LEAVING_ROUTES = UNBOUNDED_ROUTES | {"profile_checked"}
 ROUTES = frozenset(
-    {"boundary", "boundary_or_guard", "guard", "profile_checked", "raw", "database", "transport"}
+    {
+        "boundary",
+        "boundary_or_guard",
+        "guard",
+        "profile_checked",
+        "refused_when_enforced",
+        "raw",
+        "database",
+        "transport",
+    }
 )
+# FTF-H027-P4c-B2 (Control-plane ruling): a site whose sole transport is the refusing helper.
+REFUSED_SECTION = "### Refused under an enforced boundary"
 CATEGORIES = ("source", "browser", "control", "data", "history", "model", "telemetry")
 CROSSES = frozenset(
     {
@@ -815,6 +829,10 @@ def derive_route(module: str, transports: set[str]) -> str:
         return "transport"
     if transports <= DATABASE_TRANSPORTS:
         return "database"
+    if transports == {"unless_boundary_enforced"}:
+        # The helper is the only path to a transport in this definition (structural): under
+        # an enforced boundary it refuses before any transport exists.
+        return "refused_when_enforced"
     bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
     if bounded:
         unbounded = transports & (GUARD_TRANSPORTS | RAW_TRANSPORTS)
@@ -1288,7 +1306,7 @@ def check_document(
         if not condition:
             errors.append(f"{tag}: {detail}")
 
-    # A merge conflict: inside the generated block --write resolves it, so say so (M14);
+    # A merge conflict: inside the generated block --write resolves it, so say so (M16);
     # anywhere else a person resolves it (M01).
     markers = [m.start() for m in CONFLICT_MARKER.finditer(text)]
     if markers:
@@ -1297,7 +1315,7 @@ def check_document(
         span = generated_span(text)
         inside = span is not None and all(span[0] <= at < span[1] for at in markers)
         if inside:
-            return [f"M14: merge conflict markers in the generated block; {WRITE_FIX}"]
+            return [f"M16: merge conflict markers in the generated block; {WRITE_FIX}"]
         return [
             "M01: merge conflict markers outside the generated block; resolve them by hand, "
             f"then {WRITE_FIX}"
@@ -1579,12 +1597,12 @@ def check_document(
         f"the page must state 'Strict privacy claim: **{verdict.upper()}**' once",
     )
 
-    # M14 -- the generated block is exactly what --write writes, and no hand field is UNSET
+    # M16 -- the generated block is exactly what --write writes, and no hand field is UNSET
     # (FTF-1804-F3).
     span = generated_span(text)
     fix = WRITE_FIX
     if span is None:
-        check("M14", False, f"the generated block markers are missing or repeated; {fix}")
+        check("M16", False, f"the generated block markers are missing or repeated; {fix}")
     else:
         try:
             rendered: str | None = render_generated(text, d, manifest_text, env)
@@ -1600,12 +1618,12 @@ def check_document(
             )
             why = f" (first difference at block line {first + 1})"
         check(
-            "M14",
+            "M16",
             rendered is not None and block == rendered,
             f"the generated block is not what the code gives{why}; {fix}",
         )
         unset = [ln.strip()[:90] for ln in block.splitlines() if UNSET in ln]
-        check("M14", not unset, f"hand fields still {UNSET}; fill them in: {unset[:3]}")
+        check("M16", not unset, f"hand fields still {UNSET}; fill them in: {unset[:3]}")
 
     # M15 -- the scan fails closed on network-capable libraries (FTF-1804-F2).
     check(
@@ -1632,6 +1650,22 @@ def check_document(
 
     # M12 -- no absolute claim.
     check("M12", not _ABSOLUTE.search(text), "an absolute no-leak claim")
+
+    # M14 -- the sites refused under an enforced boundary are printed as their own class.
+    refused_sites = sorted(
+        f"{k[0]}::{k[1]}"
+        for k, v in d.call_sites.items()
+        if derive_route(k[0], v.transports) == "refused_when_enforced"
+    )
+    section = ""
+    if REFUSED_SECTION in text:
+        section = text.split(REFUSED_SECTION, 1)[1].split("\n#", 1)[0]
+    listed = sorted(re.findall(r"`([\w.]+::\w+)`", section))
+    check(
+        "M14",
+        listed == refused_sites,
+        f"'{REFUSED_SECTION}' must list exactly {refused_sites}, lists {listed}",
+    )
     return errors
 
 
@@ -1642,7 +1676,7 @@ def check_document(
 # `python3 tests/documentation/test_ftf_1804.py --write` between these two lines of the map, one
 # row per line in a stable sorted order, so two changes that each add a row touch different
 # lines. A row's hand-written fields (HAND_FIELDS) are kept from the page; a new row gets UNSET,
-# which stays RED (M14) until a person fills it in. A merge conflict inside the block is resolved
+# which stays RED (M16) until a person fills it in. A merge conflict inside the block is resolved
 # by re-running --write: it drops the conflict markers and keeps both sides' rows.
 
 GEN_BEGIN = (
@@ -2155,8 +2189,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: compute_health, transports: [guarded_fetch], route: guard",
-            "symbol: compute_health, transports: [guarded_fetch], route: boundary",
+            "symbol: check_tcp_reachable, transports: [create_connection], route: raw",
+            "symbol: check_tcp_reachable, transports: [create_connection], route: boundary",
         ),
         None,
         None,
@@ -2191,6 +2225,40 @@ FAULTS: list[Fault] = [
         "M11",
     ),
     (
+        "a refused-under-boundary site that also reaches the guard",
+        None,
+        _code(
+            "apps/api/app/component_bindings/component_binding_crud.py",
+            lambda s: _mutate(
+                _mutate(
+                    s,
+                    "from packages.security.boundary_refusal import unless_boundary_enforced\n",
+                    "from packages.security.boundary_refusal import unless_boundary_enforced\n"
+                    "from packages.security.outbound_guard import guarded_fetch\n",
+                ),
+                "    return unless_boundary_enforced(ComponentBindingNotPermittedError)(url, policy, **kwargs)",
+                "    unless_boundary_enforced(ComponentBindingNotPermittedError)\n"
+                "    return guarded_fetch(url, policy, **kwargs)",
+            ),
+        ),
+        None,
+        None,
+        "M11",
+    ),
+    (
+        "a refused-under-boundary site missing from its section",
+        lambda t: re.sub(
+            r"`app\.component_bindings\.component_binding_crud::_unmapped_health_fetch`",
+            "the vLLM probe",
+            t,
+            count=1,
+        ),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
         "the judge routed off the boundary in code",
         None,
         _code(
@@ -2217,7 +2285,11 @@ FAULTS: list[Fault] = [
     ),
     (
         "an unbounded site with no follow-up",
-        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B2 (component bindings)", "follow_up: ''"),
+        lambda t: _mutate(
+            t,
+            'follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"',
+            "follow_up: ''",
+        ),
         None,
         None,
         None,
@@ -2250,7 +2322,7 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::compute_health\n",
+            r"    - outside_boundary:app\.config\.docker_local_stack::check_tcp_reachable\n",
             "",
             t,
         ),
@@ -2525,7 +2597,7 @@ FAULTS: list[Fault] = [
         None,
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "generated rows out of order",
@@ -2537,7 +2609,7 @@ FAULTS: list[Fault] = [
         None,
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "a generated row deleted",
@@ -2545,7 +2617,7 @@ FAULTS: list[Fault] = [
         None,
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "a hand field left UNSET",
@@ -2557,7 +2629,7 @@ FAULTS: list[Fault] = [
         None,
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "the generated block stale against the code (a new sub-command)",
@@ -2572,7 +2644,7 @@ FAULTS: list[Fault] = [
         ),
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "the generated block's end marker removed",
@@ -2580,7 +2652,7 @@ FAULTS: list[Fault] = [
         None,
         None,
         None,
-        "M14",
+        "M16",
     ),
     (
         "the blocker count edited",
@@ -2794,11 +2866,11 @@ def generated_block_shown_both_ways(text: str, d: Derived, manifest: str) -> lis
     )
     if not ok:
         out.append("--write did not resolve a conflict inside the block")
-    # The conflicted page itself is RED with the --write instruction (M14), and a conflict
+    # The conflicted page itself is RED with the --write instruction (M16), and a conflict
     # outside the block is RED with the resolve-by-hand instruction (M01).
     told = check_document(conflicted, d, manifest)
-    said = told == [f"M14: merge conflict markers in the generated block; {WRITE_FIX}"]
-    print(f"{'ok  ' if said else 'FAIL'} a conflict inside the block is RED (M14) naming --write")
+    said = told == [f"M16: merge conflict markers in the generated block; {WRITE_FIX}"]
+    print(f"{'ok  ' if said else 'FAIL'} a conflict inside the block is RED (M16) naming --write")
     if not said:
         out.append(f"a conflict inside the block did not name --write: {told[:2]}")
     j = next(n for n, line in enumerate(lines) if line.startswith("| `identity_only`"))
