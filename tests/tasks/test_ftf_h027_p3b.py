@@ -936,6 +936,8 @@ def main() -> int:
     test_test_only()
     test_gateway()
     test_readiness()
+    test_preflight_and_start()
+    test_connect_inputs()
     if os.environ.get("FTFH027P3B_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:
