@@ -556,6 +556,7 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
 # keys of a training step's `log_history` record (the pinned Axolotl logs every step: logging_steps
 # is 1) and the cumulative supervised-token count its callback adds to it
 _STEP_KEYS: Final = ("epoch", "loss", "grad_norm", "learning_rate")
+_STEP_KEY_SET: Final = frozenset(_STEP_KEYS)
 _TRAINABLE_TOKENS: Final = "tokens/trainable"
 
 
@@ -599,7 +600,7 @@ def training_metrics(
             evals.append(EvalPoint(step=step, eval_loss=eval_loss))
             continue
         values = [_finite_number(record.get(key)) for key in _STEP_KEYS]
-        if any(key not in record for key in _STEP_KEYS):
+        if not _STEP_KEY_SET.issubset(record):
             raise _metrics_invalid("step_metric_missing")
         epoch, loss, grad_norm, learning_rate = values
         if epoch is None or loss is None or grad_norm is None or learning_rate is None:
@@ -1201,7 +1202,7 @@ def _launch_and_publish(
             environment=environment,
             run_directory=run_directory,
         )
-        if base_manifest_sha256(base_directory) != base_before:
+        if not hmac.compare_digest(base_manifest_sha256(base_directory), base_before):
             raise _fail("base_modified", "base_files_changed_during_the_run")
     except BaseException as exc:
         _quarantine(job_directory, output_directory)
