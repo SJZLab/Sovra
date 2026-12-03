@@ -546,3 +546,14 @@ test("F4-3 the accepted status region holds only the outcome: the report link an
   expect(screen.getByTestId("upload-accepted").closest('[role="status"]')).toBeNull();
   expect(screen.getByTestId("upload-accepted-text").closest('[role="status"]')).not.toBeNull();
 });
+
+test("F4-4 after a finalize 5xx, 'All parts uploaded' is not said again beside the retry alert", async () => {
+  await uploadToReadyToFinalize();
+  expect(screen.getByTestId("upload-all-parts-uploaded").getAttribute("role")).toBe("status");
+  await finalizeWith("my-dataset", fail(500, null));
+  await waitFor(() => expect(screen.getByTestId("upload-finalize-retry-text")).toBeTruthy());
+  const allParts = screen.queryByTestId("upload-all-parts-uploaded");
+  if (allParts) {
+    expect(allParts.closest('[role="status"],[aria-live]:not([aria-live="off"])')).toBeNull();
+  }
+});

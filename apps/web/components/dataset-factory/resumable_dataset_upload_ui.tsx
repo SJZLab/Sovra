@@ -1610,7 +1610,13 @@ function UploadInner({
       {FINALIZE_PHASES.includes(phase) ? (
         <section data-testid="upload-finalize">
           {allPartsUploaded && phase !== "incomplete" && (
-            <p role="status" data-testid="upload-all-parts-uploaded" tabIndex={-1}>
+            // FTF-0501-F4: announced once, when the parts finish; after a finalize failure it is
+            // plain text beside the retry alert, not said again.
+            <p
+              role={phase === "ready_to_finalize" ? "status" : undefined}
+              data-testid="upload-all-parts-uploaded"
+              tabIndex={-1}
+            >
               {t("allUploaded")}
             </p>
           )}
