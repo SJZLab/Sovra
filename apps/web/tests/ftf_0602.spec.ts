@@ -609,3 +609,21 @@ test("a 403 role_not_authorized on save is an error: no 'Saved', row unchanged",
   expect(screen.queryByText(/Saved/)).toBeNull();
   expect(screen.getByTestId(`case-row-${CASE_A}`).textContent).toContain("high");
 });
+
+// FTF-UX07 PR B1 r2 (pre-review FA2): the user stays inside the import area -- the alert takes
+// focus from the Import button that raised it (no request: a validation error).
+test("FTF-UX07 B1: an import validation error raised from the focused Import button takes focus", async () => {
+  renderUI();
+  typeImport("[{");
+  const button = screen.getByTestId("import-button");
+  button.focus();
+  clickImport();
+  await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
+  await waitFor(() =>
+    expect(
+      document.activeElement === screen.getByTestId("import-error") ||
+        screen.getByTestId("import-error").contains(document.activeElement),
+    ).toBe(true),
+  );
+  expect(totalCalls()).toBe(0);
+});

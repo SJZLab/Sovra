@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { chromium, type Browser, type Page } from "@playwright/test";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { M0516 } from "../../components/dataset-factory/strings_0516";
@@ -1488,6 +1488,13 @@ test("FTF-UX07 sweep registry: exactly the journeys, at least one action each (f
   }
 });
 
+// Stub state a test sets for itself never reaches the next test, even after a failure.
+afterEach(() => {
+  ux07.mode = "fast";
+  ux07.requirements = false;
+  resetUx07Mappings();
+});
+
 const sweepUrl = (slug: string, locale: "en" | "ar") => {
   const journey = JOURNEYS.find((j) => j.slug === slug)!;
   return `${base}/${slug}?${sweepParams(journey.params.map((p) => p.name))}&lang=${locale}`;
@@ -1789,6 +1796,18 @@ test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Appr
         timeout: 5000,
       })
       .toBe(true);
+    // Pre-review r2 (FA6): Confirm reject fails on the network: the dialog closes onto the alert.
+    ux07.mode = "fast";
+    await page.route("**/reject", (route) => route.abort("connectionreset"));
+    await page.getByTestId("reject-button").click();
+    await page.getByTestId("confirm-reject").click();
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("confirm reject network failure: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    await page.unroute("**/reject");
     // Approve succeeds after the user moved to a control outside the wizard step: the notice is
     // shown and announced (role=status) but focus stays where the user went.
     await page.evaluate(() => {
@@ -1899,6 +1918,14 @@ test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user mov
       where: `H011 ${locale} Save mapping`,
       trigger: page.getByTestId("save-mapping"),
       alert: "save-error",
+    });
+    // Pre-review r2 (FA3): the user moved to a control inside the wizard but outside the current
+    // step (the step-1 navigation button).
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping, moved to the step-1 navigation`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+      elsewhere: page.getByTestId("step-1"),
     });
     // Blocker 4: the user moved to a button outside the wizard step.
     await page.evaluate(() => {
