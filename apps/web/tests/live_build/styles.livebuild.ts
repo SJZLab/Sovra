@@ -1217,6 +1217,17 @@ test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (
       await page.getByTestId("plan-categories").fill("refunds");
       await page.getByTestId("suite-lock-lock-button").click();
       await page.waitForSelector('[data-testid="suite-lock-confirm-button"]');
+      // With the confirm open, the screen behind it is hidden from assistive technology while the
+      // announcer region (at body level) stays exposed.
+      expect(
+        await page.evaluate(() => [
+          document.querySelector("main")?.closest('[aria-hidden="true"]') !== null,
+          document
+            .querySelector('[data-testid="suite-lock-status"]')
+            ?.closest('[aria-hidden="true"]') === null,
+        ]),
+        `${where} ${mode}: modal hides the screen, not the announcer`,
+      ).toEqual([true, true]);
       await walkAction(page, {
         ...common,
         where: `${where} Lock`,
