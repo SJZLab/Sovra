@@ -56,6 +56,7 @@ data:
       judge: []
       registry:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
+        - {name: mlflow, scheme: https, host: mlflow, port: 5443, network: {{ $svcnet }}}
       history: []
       browser:
         - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
@@ -64,5 +65,6 @@ data:
         - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ include "sovra.network" (dict "cidr" $idp.network "what" "provided.identityProvider.network") }}}
       gateway:
         - {name: litellm, scheme: {{ $gw.scheme }}, host: {{ $gw.host }}, port: {{ $gw.port }}, network: {{ include "sovra.network" (dict "cidr" $gw.network "what" "provided.modelGateway.network") }}}
-      secrets: []
+      secrets:
+        - {name: openbao, scheme: https, host: openbao, port: 8200, network: {{ $svcnet }}}
       review: []

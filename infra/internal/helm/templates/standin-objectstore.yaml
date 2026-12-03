@@ -1,32 +1,35 @@
 {{- /*
-FTF-R008-P2a -- the Factory's object store as a single-instance stand-in labelled
-`provided-stand-in` (Control-plane ruling D3): one SeaweedFS instance holding only the factory
-identity, S3 over TLS only. It stands in for the organisation's replicated object store and makes
-no replication or failover claim.
+FTF-R008-P2a -- the provided object stores as single-instance stand-ins labelled
+`provided-stand-in` (Control-plane ruling D3): one SeaweedFS instance per storage owner (the
+Factory; MLflow, FTF-R008-P2a2a), each holding only that owner's identity, S3 over TLS only. They
+stand in for the organisation's replicated object store and make no replication or failover claim.
 */ -}}
 {{- if .Values.providedStandIn.enabled }}
-{{- $name := "seaweedfs-factory" }}
+{{- $root := . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-seaweedfs-start
   labels:
-    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    {{- include "sovra.labels" (dict "root" . "name" "seaweedfs") | nindent 4 }}
     sovra.dev/provision: provided-stand-in
 data:
   start.sh: |-
 {{ .Files.Get "files/seaweedfs/start.sh" | indent 4 }}
+{{- range $owner := list "factory" "mlflow" }}
+{{- $name := printf "seaweedfs-%s" $owner }}
+{{- $secret := printf "objectStore%s" (title $owner) }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}
   labels:
-    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    {{- include "sovra.labels" (dict "root" $root "name" $name) | nindent 4 }}
     sovra.dev/provision: provided-stand-in
 spec:
   selector:
-    {{- include "sovra.selector" (dict "root" . "name" $name) | nindent 4 }}
+    {{- include "sovra.selector" (dict "root" $root "name" $name) | nindent 4 }}
   ports:
     - {name: s3-https, port: 8333, targetPort: 8333}
 ---
@@ -35,21 +38,21 @@ kind: StatefulSet
 metadata:
   name: {{ $name }}
   labels:
-    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    {{- include "sovra.labels" (dict "root" $root "name" $name) | nindent 4 }}
     sovra.dev/provision: provided-stand-in
 spec:
   serviceName: {{ $name }}
   replicas: 1
   selector:
     matchLabels:
-      {{- include "sovra.selector" (dict "root" . "name" $name) | nindent 6 }}
+      {{- include "sovra.selector" (dict "root" $root "name" $name) | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 8 }}
+        {{- include "sovra.labels" (dict "root" $root "name" $name) | nindent 8 }}
         sovra.dev/provision: provided-stand-in
       annotations:
-        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" $name) }}
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" $root "service" $name) }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -60,16 +63,16 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: seaweedfs
-          image: {{ .Values.images.seaweedfs }}
+          image: {{ $root.Values.images.seaweedfs }}
           imagePullPolicy: IfNotPresent
-          command: [/bin/sh, /etc/sovra/seaweedfs/start.sh, factory]
+          command: [/bin/sh, /etc/sovra/seaweedfs/start.sh, {{ $owner }}]
           ports:
             - {name: s3-https, containerPort: 8333}
           readinessProbe:
             tcpSocket: {port: 8333}
             periodSeconds: 5
           securityContext:
-            {{- include "sovra.containerSecurity" . | nindent 12 }}
+            {{- include "sovra.containerSecurity" $root | nindent 12 }}
           volumeMounts:
             - {name: data, mountPath: /data}
             - {name: tmp, mountPath: /tmp}
@@ -81,12 +84,12 @@ spec:
         - {name: tmp, emptyDir: {}}
         - name: start
           configMap:
-            name: {{ .Release.Name }}-seaweedfs-start
-        {{- include "sovra.tlsVolume" (dict "root" . "service" $name) | nindent 8 }}
-        {{- include "sovra.caVolume" . | nindent 8 }}
-        {{- include "sovra.secretFiles" (dict "root" . "items" (list
-              (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
-              (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key"))) | nindent 8 }}
+            name: {{ $root.Release.Name }}-seaweedfs-start
+        {{- include "sovra.tlsVolume" (dict "root" $root "service" $name) | nindent 8 }}
+        {{- include "sovra.caVolume" $root | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" $root "items" (list
+              (dict "secret" $secret "key" "access_key" "file" (printf "sovra_s3_%s_access_key" $owner))
+              (dict "secret" $secret "key" "secret_key" "file" (printf "sovra_s3_%s_secret_key" $owner)))) | nindent 8 }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -95,4 +98,5 @@ spec:
         resources:
           requests:
             storage: 2Gi
+{{- end }}
 {{- end }}
