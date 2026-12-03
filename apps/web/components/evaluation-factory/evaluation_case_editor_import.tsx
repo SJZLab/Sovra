@@ -115,6 +115,7 @@ import {
   useFocusNext,
   useRequestAnnouncer,
   rbacText,
+  userIsTyping,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -556,7 +557,10 @@ function rowOrRequest(index: number | null, locale: Locale | string): string {
 function FocusableAlert({ message, testId }: { message: string; testId: string }) {
   const ref = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
-    ref.current?.focus();
+    // FTF-UX07 PR B (F1): never pull focus out of a field the user moved into while a slow request
+    // ran -- the alert is still announced (role=alert). From a button (the trigger, or a
+    // synchronous validation) or from <body> it takes focus as before.
+    if (!userIsTyping()) ref.current?.focus();
   }, []);
   return (
     <p

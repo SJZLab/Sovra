@@ -9,10 +9,17 @@ import { JSON_FIELDS } from "../../components/target-application/manifest_review
 // "rbac" (FTF-UX07 PR B sweep): every route under the organization refuses with 403
 // role_not_authorized. Under the other modes a route this stub does not script answers 404
 // not_found after the mode's delay (the sweep's "slow, then refused" case).
-export type Ux07Mode = "fast" | "slow" | "refuse" | "rbac";
+export type Ux07Mode = "fast" | "slow" | "refuse" | "rbac" | "slowrefuse";
 export const UX07_MODES: readonly Ux07Mode[] = ["fast", "slow", "refuse"];
 export const ux07 = { mode: "fast" as Ux07Mode };
-const DELAY: Record<Ux07Mode, number> = { fast: 300, slow: 1500, refuse: 300, rbac: 300 };
+const DELAY: Record<Ux07Mode, number> = {
+  fast: 300,
+  slow: 1500,
+  refuse: 300,
+  rbac: 300,
+  // FTF-UX07 PR B: a refusal slow enough for the user to move elsewhere first.
+  slowrefuse: 1500,
+};
 const ORG_PATH_PREFIX = () => `/api/v1/organizations/${ORG_UX}`;
 
 export const ORG_UX = "70000000-0000-4000-8000-000000000001";
@@ -369,7 +376,7 @@ export async function handleUx07(req: IncomingMessage, res: ServerResponse): Pro
       ? [403, { detail: "role_not_authorized" }]
       : !route
         ? [404, { detail: "not_found" }]
-        : mode === "refuse"
+        : mode === "refuse" || mode === "slowrefuse"
           ? route.refuse
           : route.ok(url, body);
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(reply));

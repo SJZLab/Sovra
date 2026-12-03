@@ -46,7 +46,7 @@ import { t04a21 } from "../../components/target-application/strings_04a21";
 import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
 import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
-import { walkAction, walkMovedOn } from "./ux07_walk";
+import { walkAction, walkMovedOn, walkMovedOnRefused } from "./ux07_walk";
 import { UX07_REGISTRY, sweepParams } from "./ux07_registry";
 import { rbacParts } from "../../components/ui/rbac";
 import {
@@ -1494,7 +1494,7 @@ test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy 
     for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
       for (const action of actions) {
         const where = `${locale} ${slug} :: ${action.name}`;
-        const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+        const context = await newContext({ viewport: { width: 1280, height: 900 } });
         const page = await context.newPage();
         try {
           ux07.mode = "slow";
@@ -1541,7 +1541,7 @@ test("FTF-UX07 sweep: a 403 role_not_authorized shows the shared access text on 
     // between them, as the review screen does).
     const want = rbacParts("role_not_authorized", locale)!;
     for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       try {
         ux07.mode = "rbac";
@@ -1571,7 +1571,7 @@ test("FTF-UX07 sweep: a 403 role_not_authorized shows the shared access text on 
 }, 600_000);
 
 test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale", async () => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   ux07.mode = "fast";
   const regions = () =>
@@ -1604,3 +1604,72 @@ test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the 
   }
   await context.close();
 }, 300_000);
+
+test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
+  const row = {
+    case_key: "imported-1",
+    category: "refunds",
+    severity: "high",
+    language: "en",
+    group_key: "group-imported",
+    input_json: { prompt: "p" },
+    expected_json: { state: "refunded" },
+    grader_type: "exact_match",
+  };
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    // 0602: Save and Import, refused while the user is in a field of the same section.
+    ux07.mode = "fast";
+    await page.goto(`${base}/evaluation-cases?${uxQuery(locale)}&suiteId=${SUITE_UX}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByTestId("load-cases-button").click();
+    await page.getByTestId(`edit-case-${CASE_UX(1)}`).click();
+    await page.getByTestId("field-language").fill("fr");
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Save`,
+      trigger: page.getByTestId("save-case-button"),
+      alert: "edit-error",
+      elsewhere: page.getByTestId("field-language"),
+    });
+    await page.getByTestId("import-text").fill(JSON.stringify([row]));
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Import`,
+      trigger: page.getByTestId("import-button"),
+      alert: "import-error",
+      elsewhere: page.getByTestId("import-text"),
+    });
+    // H011: Save mapping (step 4), refused while the user is typing in a field.
+    const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+      STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+    const label = (text: string) =>
+      page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    ux07.mode = "fast";
+    await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+    await page.getByTestId("probe-button").click();
+    await page.waitForSelector('[data-testid="mapping-step-map"]');
+    await page.getByRole("radio", { name: m("shapeMessages") }).check();
+    await label(m("messagesPointerLabel")).fill("/conversation");
+    await label(m("roleKeyLabel")).fill("role");
+    await label(m("contentKeyLabel")).fill("content");
+    await label(m("rawRoleLabel", 1)).fill("human");
+    await label(m("roleTargetLabel", 1)).selectOption("user");
+    await page.getByTestId("add-role").click();
+    await label(m("rawRoleLabel", 2)).fill("bot");
+    await label(m("roleTargetLabel", 2)).selectOption("assistant");
+    await page.getByTestId("preview-button").click();
+    await page.waitForSelector('[data-testid="preview-result"]');
+    await page.getByTestId("to-propose").click();
+    await page.waitForSelector('[data-testid="save-mapping"]');
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+    });
+    await context.close();
+  }
+}, 240_000);

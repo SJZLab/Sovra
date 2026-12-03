@@ -43,6 +43,7 @@ import {
   useFocusNext,
   useRequestAnnouncer,
   useSingleFlight,
+  userIsTyping,
   type ErrorSummaryItem,
   type StatusState,
   type UiError,
@@ -1758,7 +1759,8 @@ function Inner({
 
   // Focus the notice after a successful step so a keyboard / screen-reader user hears it.
   useEffect(() => {
-    if (notice) noticeRef.current?.focus();
+    // FTF-UX07 PR B (F2): never out of a field the user moved into (the notice is a status region).
+    if (notice && !userIsTyping()) noticeRef.current?.focus();
   }, [notice]);
 
   const tabular = isTabular(draft.format);
@@ -2069,7 +2071,8 @@ function Inner({
 
   useEffect(() => {
     if (decisionError || saveError)
-      errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
+      // FTF-UX07 PR B (F2): never out of a field the user moved into (the error is still announced).
+      if (!userIsTyping()) errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
   }, [decisionError, saveError]);
 
   /** Resume a saved version from the server (Section 72.2: the server holds the draft). */

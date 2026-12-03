@@ -96,3 +96,19 @@ function stillAtTrigger(el: Element | null): boolean {
   // Enter in a field submits its form: that field is where the request started.
   return requestStartedFrom.has(el);
 }
+
+/**
+ * FTF-UX07 PR B: true when focus is in a field the user types or chooses in. An outcome that
+ * mounts later (an error, a notice) must not pull focus out of it; it is announced instead.
+ */
+export function userIsTyping(active: Element | null = document.activeElement): boolean {
+  return (
+    active instanceof HTMLElement &&
+    active.isConnected &&
+    (active.isContentEditable ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement ||
+      (active instanceof HTMLInputElement &&
+        !["button", "submit", "reset", "checkbox", "radio", "file"].includes(active.type)))
+  );
+}
