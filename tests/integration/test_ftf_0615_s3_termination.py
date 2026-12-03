@@ -365,6 +365,16 @@ def main() -> None:
             "tool_loop_detection = 'calls_unobserved', step_unit = 'tool_dispatch', retries = NULL",
             row,
         ),
+        (
+            "a reported count where calls are seen, even with known retries",
+            "step_unit = 'reported_tool_call', retries = 0",
+            row,
+        ),
+        (
+            "a negative reported count where no call is seen",
+            "tool_loop_detection = 'calls_unobserved', step_unit = 'reported_tool_call', steps_used = -1, retries = NULL",
+            row,
+        ),
         ("an unknown step unit", "step_unit = 'turn'", row),
         ("an unknown reason", "termination_reason = 'looped'", row),
         ("an upper-case reason", "termination_reason = 'COMPLETED'", row),

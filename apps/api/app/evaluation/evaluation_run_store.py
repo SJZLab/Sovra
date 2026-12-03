@@ -373,7 +373,7 @@ class EvaluationCaseResult(Base):
     termination_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tool_loop_detection: Mapped[str | None] = mapped_column(String(24), nullable=True)
     steps_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    step_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    step_unit: Mapped[str | None] = mapped_column(String(24), nullable=True)
     retries: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
