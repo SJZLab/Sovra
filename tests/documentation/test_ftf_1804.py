@@ -26,6 +26,12 @@ What is derived from the repository (never from the page):
     any entry point reaches it through imports (`live`) or none does (`library-only`);
   * the cluster clients (modules that name the `kubectl` binary) and the Temporal clients
     (modules that import `temporalio`);
+  * (FTF-1804-F2) every name the code uses from a network-capable library (NETWORK_LIBRARIES):
+    each must be a transport above, or be excluded with the reason it opens nothing (a closed
+    list for asyncio and SQLAlchemy, name by name for the rest, some scoped to one module); an
+    unknown name, or an exclusion no use needs, is RED (M15). The transports include
+    `psycopg.connect`, name resolution, the SQLAlchemy engine factories and asyncio's
+    connections, and a transport counts when it is only referenced (a default argument);
   * the trust boundaries (the TB table of `docs/operations/security_architecture.md`).
 
 What the page must then say, exactly: the same surfaces, endpoints, groups, entry points,
@@ -46,12 +52,20 @@ that does not load. So an undocumented content path, or an external judge / prov
 the configuration, turns the statement RED (negative acceptance), and on a configuration where
 every call site is bounded the same function returns no blocker (shown both ways below).
 
+The rows the code decides (route groups, entry points, call sites, cluster and Temporal clients,
+the strict-privacy statement) form one generated block on the page (FTF-1804-F3), written by
+`--write` one row per line in a sorted order, so two changes adding rows do not collide; the test
+regenerates it and compares (M14). Only a row's hand fields are kept from the page, and a new
+row's are UNSET until a person fills them in.
+
 Run directly: python3 tests/documentation/test_ftf_1804.py
+Rewrite the generated block: python3 tests/documentation/test_ftf_1804.py --write
 """
 
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import sys
@@ -120,7 +134,50 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "create_platform_engine": "packages.security.boundary_database",
     # FTF-H027-P4c-C: the acquisition-stage profile check in front of the FTF-H006 guard.
     "acquisition_fetch": "packages.security.acquisition_egress",
+    # FTF-1804-F2: name resolution leaves the host too.
+    "getaddrinfo": "socket",
+    "gethostbyname": "socket",
+    "gethostbyname_ex": "socket",
+    "gethostbyaddr": "socket",
+    "getnameinfo": "socket",
+    # The other SQLAlchemy engine factories (see CLOSED_NETWORK_NAMES).
+    "engine_from_config": "sqlalchemy",
+    "create_async_engine": "sqlalchemy.ext.asyncio",
+    "async_engine_from_config": "sqlalchemy.ext.asyncio",
+    # asyncio's own stream connections and servers (see CLOSED_NETWORK_NAMES).
+    "open_connection": "asyncio",
+    "start_server": "asyncio",
+    "open_unix_connection": "asyncio",
+    "start_unix_server": "asyncio",
 }
+# Transports whose qualified name is not `<module>.<label>`: a method, or a second spelling of
+# a factory the library also exports elsewhere. Label -> qualified names.
+TRANSPORT_ALIASES: Mapping[str, tuple[str, ...]] = {
+    # FTF-1804-F2: the PostgreSQL driver's own connection (the FTF-H012 database source).
+    "psycopg.connect": ("psycopg.connect",),
+    "psycopg.Connection.connect": ("psycopg.Connection.connect",),
+    "psycopg.AsyncConnection.connect": ("psycopg.AsyncConnection.connect",),
+    "create_engine": ("sqlalchemy.engine.create_engine",),
+    "engine_from_config": ("sqlalchemy.engine.engine_from_config",),
+}
+# asyncio's event-loop connection methods. A loop is a value, not an import, so these are
+# matched by attribute name in any module that imports asyncio (FTF-1804-F2).
+LOOP_METHODS = frozenset(
+    {
+        "create_connection",
+        "create_server",
+        "create_datagram_endpoint",
+        "create_unix_connection",
+        "create_unix_server",
+        "sock_connect",
+        "sock_accept",
+        "sock_sendall",
+        "sock_recv",
+        "sock_recv_into",
+        "sock_recvfrom",
+        "sock_sendto",
+    }
+)
 BOUNDARY_TRANSPORTS = frozenset(
     {
         "boundary_fetch",
@@ -134,9 +191,138 @@ BOUNDARY_TRANSPORTS = frozenset(
 GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
 GUARD_TRANSPORTS = frozenset({"guarded_fetch", "guarded_stream_fetch"})
 PROFILE_TRANSPORTS = frozenset({"acquisition_fetch"})
+DATABASE_TRANSPORTS = frozenset(
+    {
+        "create_engine",
+        "create_platform_engine",
+        "engine_from_config",
+        "create_async_engine",
+        "async_engine_from_config",
+    }
+)
+# Every other transport is raw: it reaches whatever destination its caller gives it.
 RAW_TRANSPORTS = frozenset(
+    {*TRANSPORT_SOURCES, *TRANSPORT_ALIASES, *(f"loop.{m}" for m in LOOP_METHODS)}
+    - BOUNDARY_TRANSPORTS
+    - GATEWAY_TRANSPORTS
+    - GUARD_TRANSPORTS
+    - PROFILE_TRANSPORTS
+    - DATABASE_TRANSPORTS
+)
+# Raw transports whose destination, proxy and redirects loopback_gaps() can read from the call.
+# Any other raw transport is never proven loopback.
+ANALYSED_RAW = frozenset(
     {"urlopen", "build_opener", "HTTPConnection", "HTTPSConnection", "create_connection"}
 )
+
+# FTF-1804-F2 -- the scan fails closed on network-capable libraries. A name used from one of
+# these libraries in the scanned code must be a transport above, or excluded below with the
+# reason it opens nothing; any other name is RED (M15). temporalio is not listed: its own rule
+# (temporal_clients) already fails on any import. subprocess is not listed: the network client
+# binary it can run (kubectl) has its own rule (cluster_clients).
+NETWORK_LIBRARIES = (
+    "socket",
+    "ssl",
+    "http.client",
+    "http.server",
+    "socketserver",
+    "urllib.request",
+    "psycopg",
+    "psycopg_pool",
+    "sqlalchemy",
+    "asyncio",
+    "httpx",
+    "requests",
+    "aiohttp",
+    "urllib3",
+    "boto3",
+    "botocore",
+    "grpc",
+    "redis",
+    "asyncpg",
+    "websockets",
+    "smtplib",
+    "ftplib",
+    "imaplib",
+    "poplib",
+    "xmlrpc.client",
+    "paramiko",
+    "kubernetes",
+)
+# Libraries judged by a closed list instead of name by name: only these names open a
+# connection, so everything else they export is not a network use.
+CLOSED_NETWORK_NAMES: Mapping[str, tuple[frozenset[str], str]] = {
+    "asyncio": (
+        frozenset({"open_connection", "start_server", "open_unix_connection", "start_unix_server"}),
+        "asyncio opens a connection or a listener only through these functions and the event "
+        "loop's create_*/sock_* methods (LOOP_METHODS); run, sleep, gather, to_thread and the "
+        "rest schedule work and open nothing",
+    ),
+    "sqlalchemy": (
+        frozenset(
+            {
+                "create_engine",
+                "engine_from_config",
+                "create_async_engine",
+                "async_engine_from_config",
+            }
+        ),
+        "SQLAlchemy connects only through an engine, and an engine comes only from these "
+        "factories; a .connect()/.begin() on an engine cannot be followed back to its factory "
+        "in general, so the factories are the transports and the rest (types, constructs, "
+        "sessions over an engine, errors) opens nothing",
+    ),
+}
+# Names in a name-by-name library that open nothing, anywhere: name (or dotted prefix) -> why.
+NON_NETWORK: Mapping[str, str] = {
+    "socket.gaierror": "an exception type",
+    "socket.AF_INET": "an address-family constant",
+    "socket.AF_INET6": "an address-family constant",
+    "socket.AF_UNIX": "an address-family constant",
+    "socket.IPPROTO_TCP": "a protocol constant",
+    "socket.SHUT_RDWR": "a shutdown-mode constant",
+    "socket.SOL_SOCKET": "a socket-option level constant",
+    "socket.SO_ACCEPTCONN": "a socket-option constant",
+    "ssl.SSLError": "an exception type",
+    "ssl.SSLCertVerificationError": "an exception type",
+    "ssl.SSLContext": "TLS settings; it wraps a socket a transport opened and opens none",
+    "ssl.create_default_context": "builds TLS settings; opens nothing",
+    "http.client.HTTPException": "an exception type",
+    "http.client.IncompleteRead": "an exception type",
+    "http.client.HTTPMessage": "the header type of a response a transport received",
+    "http.client.HTTPResponse": "the type of a response a transport received",
+    "http.server.BaseHTTPRequestHandler": "the base class of a request handler; it serves "
+    "requests a listener accepted and opens nothing itself",
+    "urllib.request.Request": "a request object; opens nothing until a transport sends it",
+    "urllib.request.ProxyHandler": "opener configuration; opens nothing",
+    "urllib.request.HTTPRedirectHandler": "opener configuration; opens nothing",
+    "urllib.request.OpenerDirector": "the type an opener (build_opener, a transport) returns",
+    "psycopg.Error": "an exception type",
+    "psycopg.errors": "exception types",
+    "psycopg.sql": "query composition; it renders SQL text and opens nothing",
+    "psycopg.IsolationLevel": "an enumeration",
+    "psycopg.conninfo": "parses and builds connection strings; opens nothing",
+    "psycopg.Connection": "the connection class as a type; psycopg.Connection.connect is the "
+    "transport",
+}
+# Uses in one module only (module, name) -> why: names that can open a socket in general but
+# provably do not here. A new module using the same name is RED again.
+SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
+    ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket"): "reads the "
+    "AF_UNIX constant off the module (getattr); opens nothing",
+    ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket.socket"): "wraps an "
+    "already-open descriptor (socket(fileno=dup)) to read its family and listening state, and "
+    "annotates such a socket; it neither connects nor listens",
+    ("app.config.docker_local_stack", "http.server.ThreadingHTTPServer"): "an inbound "
+    "health listener for the local stack (--serve); this map documents outbound paths, and "
+    "ingress is governed by the network policy (FTF-0902)",
+    (
+        "workers.deploy.adapters.vllm_adapter.vllm_serving_controller",
+        "http.server.ThreadingHTTPServer",
+    ): "the "
+    "controller's inbound health listener; this map documents outbound paths, and ingress is "
+    "governed by the network policy (FTF-0902)",
+}
 TRANSPORT_MODULES = frozenset(
     {
         "packages.security.outbound_guard",
@@ -368,6 +554,12 @@ def loopback_gaps(
                 gaps.add(GAP_REDIRECT)
             # An opener carries no destination: the URL comes from its callers.
             gaps.add(GAP_HOST)
+    # Any other raw transport, called or only referenced (a default argument, a stored
+    # factory), has a destination this definition does not show (FTF-1804-F2).
+    for node in ast.walk(top):
+        kind = transport_of(node)
+        if kind in RAW_TRANSPORTS and kind not in ANALYSED_RAW:
+            gaps.add(GAP_HOST)
     return sorted(gaps)
 
 
@@ -386,7 +578,8 @@ def _surface_literal(call: ast.Call, constants: Mapping[str, object]) -> str | N
 
 
 TRANSPORT_FULL: Mapping[str, str] = {
-    f"{src}.{name}": name for name, src in TRANSPORT_SOURCES.items()
+    **{f"{src}.{name}": name for name, src in TRANSPORT_SOURCES.items()},
+    **{q: label for label, qs in TRANSPORT_ALIASES.items() for q in qs},
 }
 
 
@@ -410,6 +603,14 @@ def _resolver(files: Files) -> Callable[[str | None], str | None]:
     return resolve
 
 
+def _in_library(qualified: str, library: str) -> bool:
+    return qualified == library or qualified.startswith(library + ".")
+
+
+def _imports_library(names: Mapping[str, str], modules: Mapping[str, str], library: str) -> bool:
+    return any(_in_library(v, library) for v in (*names.values(), *modules.values()))
+
+
 def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
     """Every top-level definition that references a transport, by any spelling the imports
     allow: a plain, aliased, lazy or dotted import, or a name another module re-exports."""
@@ -429,12 +630,15 @@ def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
             ):
                 constants[n.targets[0].id] = n.value.value
 
+        uses_asyncio = _imports_library(names, modules, "asyncio")
+
         def transport_of(
             node: ast.AST,
             names: Mapping[str, str] = names,
             modules: Mapping[str, str] = modules,
             own: set[str] = own,
             me: str = me,
+            uses_asyncio: bool = uses_asyncio,
         ) -> str | None:
             if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
                 return None
@@ -443,13 +647,20 @@ def derive_call_sites(files: Files) -> dict[tuple[str, str], CallSite]:
             qualified = _qualified(node, names, modules)
             if qualified is None and isinstance(node, ast.Name) and node.id in own:
                 qualified = f"{me}.{node.id}"
+            if (
+                qualified is None
+                and uses_asyncio
+                and isinstance(node, ast.Attribute)
+                and node.attr in LOOP_METHODS
+            ):
+                return f"loop.{node.attr}"
             return resolve(qualified)
 
         for top in tree.body:
             symbol = getattr(top, "name", None) or "<module>"
             for node in ast.walk(top):
                 name = transport_of(node)
-                if name is None or (name == symbol and me == TRANSPORT_SOURCES[name]):
+                if name is None or TRANSPORT_FULL.get(f"{me}.{symbol}") == name:
                     continue
                 sites.setdefault((me, symbol), CallSite()).transports.add(name)
             if (me, symbol) not in sites:
@@ -476,7 +687,7 @@ def loopback_statement(gaps: list[str]) -> str:
 def derive_route(module: str, transports: set[str]) -> str:
     if module in TRANSPORT_MODULES:
         return "transport"
-    if transports <= {"create_engine", "create_platform_engine"}:
+    if transports <= DATABASE_TRANSPORTS:
         return "database"
     bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
     if bounded:
@@ -781,6 +992,10 @@ class Derived:
     cluster_clients: set[str]
     temporal_clients: set[str]
     public_sites: set[tuple[str, str]]
+    # FTF-1804-F2: "module: name (library)" for each network-library name with no rule, and
+    # each scoped exclusion that no longer matches a use.
+    unruled_network_uses: list[str] = field(default_factory=list)
+    stale_exclusions: list[str] = field(default_factory=list)
 
 
 PUBLIC_DEFAULT = re.compile(r"^(?:https://)?(?:[a-z0-9-]+\.)+(?:com|co|io|org|ai|net)/?$")
@@ -826,8 +1041,50 @@ def derive_public_sites(
     return out
 
 
+def _library_of(qualified: str) -> str | None:
+    for library in sorted(NETWORK_LIBRARIES, key=len, reverse=True):
+        if _in_library(qualified, library):
+            return library
+    return None
+
+
+def derive_network_uses(files: Files) -> tuple[list[str], list[str]]:
+    """FTF-1804-F2: every name the scanned code uses from a network-capable library, by any
+    import spelling, that no rule covers -- not a transport, not in its library's closed list's
+    complement, not excluded with a reason -- and every scoped exclusion no use still needs."""
+    resolve = _resolver(files)
+    unruled: set[str] = set()
+    used_scoped: set[tuple[str, str]] = set()
+    for rel, tree in _trees(files).items():
+        me = module_name(rel)
+        names, modules = _import_maps(tree)
+        parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+        for node in ast.walk(tree):
+            # Only the whole dotted chain counts: `psycopg.sql.SQL`, not its `psycopg` part.
+            if not isinstance(node, ast.Name | ast.Attribute) or isinstance(
+                parents.get(node), ast.Attribute
+            ):
+                continue
+            qualified = _qualified(node, names, modules)
+            library = _library_of(qualified) if qualified else None
+            if qualified is None or library is None or resolve(qualified) is not None:
+                continue
+            if library in CLOSED_NETWORK_NAMES:
+                if qualified.rsplit(".", 1)[-1] not in CLOSED_NETWORK_NAMES[library][0]:
+                    continue
+            elif any(_in_library(qualified, n) for n in NON_NETWORK):
+                continue
+            elif (me, qualified) in SCOPED_NON_NETWORK:
+                used_scoped.add((me, qualified))
+                continue
+            unruled.add(f"{me}: {qualified} ({library})")
+    stale = sorted(f"{m}: {n}" for m, n in set(SCOPED_NON_NETWORK) - used_scoped)
+    return sorted(unruled), stale
+
+
 def derive(files: Files) -> Derived:
     sites = derive_call_sites(files)
+    unruled, stale = derive_network_uses(files)
     return Derived(
         files=files,
         call_sites=sites,
@@ -837,6 +1094,8 @@ def derive(files: Files) -> Derived:
         cluster_clients=derive_cluster_clients(files),
         temporal_clients=derive_temporal_clients(files),
         public_sites=derive_public_sites(files, sites),
+        unruled_network_uses=unruled,
+        stale_exclusions=stale,
     )
 
 
@@ -1118,6 +1377,7 @@ def check_document(
     )
     verdict = "holds" if not computed else "blocked"
     check("M11", sp.get("verdict") == verdict, f"verdict is {verdict}")
+    check("M11", sp.get("count") == len(computed), f"count is {len(computed)}")
     stated = re.findall(r"^Strict privacy claim: \*\*(HOLDS|BLOCKED)\*\*", text, re.M)
     check(
         "M11",
@@ -1125,9 +1385,227 @@ def check_document(
         f"the page must state 'Strict privacy claim: **{verdict.upper()}**' once",
     )
 
+    # M14 -- the generated block is exactly what --write writes, and no hand field is UNSET
+    # (FTF-1804-F3).
+    span = generated_span(text)
+    fix = "run `python3 tests/documentation/test_ftf_1804.py --write` (it also resolves a merge conflict in the block)"
+    if span is None:
+        check("M14", False, f"the generated block markers are missing or repeated; {fix}")
+    else:
+        try:
+            rendered: str | None = render_generated(text, d, manifest_text, env)
+            why = ""
+        except (ValueError, yaml.YAMLError) as exc:
+            rendered, why = None, f" ({exc})"
+        block = text[span[0] : span[1]]
+        if rendered is not None and block != rendered:
+            have_lines, want_lines = block.splitlines(), rendered.splitlines()
+            first = next(
+                (i for i, (a, b) in enumerate(zip(have_lines, want_lines, strict=False)) if a != b),
+                min(len(have_lines), len(want_lines)),
+            )
+            why = f" (first difference at block line {first + 1})"
+        check(
+            "M14",
+            rendered is not None and block == rendered,
+            f"the generated block is not what the code gives{why}; {fix}",
+        )
+        unset = [ln.strip()[:90] for ln in block.splitlines() if UNSET in ln]
+        check("M14", not unset, f"hand fields still {UNSET}; fill them in: {unset[:3]}")
+
+    # M15 -- the scan fails closed on network-capable libraries (FTF-1804-F2).
+    check(
+        "M15",
+        not d.unruled_network_uses,
+        "network-library names with no rule (add a transport, or an exclusion that says why "
+        f"it opens nothing): {d.unruled_network_uses[:4]}",
+    )
+    check(
+        "M15", not d.stale_exclusions, f"exclusions no use needs any more: {d.stale_exclusions[:4]}"
+    )
+    reasons = [*NON_NETWORK.values(), *SCOPED_NON_NETWORK.values()]
+    reasons += [r for _, r in CLOSED_NETWORK_NAMES.values()]
+    check(
+        "M15", all(isinstance(r, str) and r.strip() for r in reasons), "an exclusion with no reason"
+    )
+
     # M12 -- no absolute claim.
     check("M12", not _ABSOLUTE.search(text), "an absolute no-leak claim")
     return errors
+
+
+# -- the generated block (FTF-1804-F3) ----------------------------------------------------------
+#
+# The rows the code decides (route groups, entry points and their sub-commands, call sites,
+# cluster and Temporal clients, the strict-privacy statement) are written by
+# `python3 tests/documentation/test_ftf_1804.py --write` between these two lines of the map, one
+# row per line in a stable sorted order, so two changes that each add a row touch different
+# lines. A row's hand-written fields (HAND_FIELDS) are kept from the page; a new row gets UNSET,
+# which stays RED (M14) until a person fills it in. A merge conflict inside the block is resolved
+# by re-running --write: it drops the conflict markers and keeps both sides' rows.
+
+GEN_BEGIN = (
+    "# BEGIN GENERATED ftf-1804 -- rows are written by "
+    "`python3 tests/documentation/test_ftf_1804.py --write` (re-run it to resolve a merge conflict "
+    "here); edit only the hand fields: category, flows, local, flow, surface, follow_up, note"
+)
+GEN_END = "# END GENERATED ftf-1804"
+UNSET = "UNSET"
+GEN_SECTIONS = ("route_groups", "entry_points", "call_sites", "cluster_clients")
+HAND_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "route_groups": ("category", "flows"),
+    "entry_points": ("flows", "local"),
+    "call_sites": ("surface", "flow", "follow_up"),
+    "cluster_clients": ("flow", "note"),
+}
+_PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:\-/()]*(?: [A-Za-z0-9_.\-/()]+)*")
+
+
+def _row_key(section: str, row: Mapping[str, Any]) -> object:
+    if section == "route_groups":
+        return str(row.get("builder"))
+    if section == "call_sites":
+        return (str(row.get("module")), str(row.get("symbol")))
+    return str(row.get("module"))
+
+
+def _yaml_value(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, list):
+        return "[" + ", ".join(_yaml_value(v) for v in value) + "]"
+    text = str(value)
+    if _PLAIN.fullmatch(text) and ": " not in text and yaml.safe_load(text) == text:
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _row_line(row: Mapping[str, Any]) -> str:
+    return "  - {" + ", ".join(f"{k}: {_yaml_value(v)}" for k, v in row.items()) + "}"
+
+
+def generated_span(text: str) -> tuple[int, int] | None:
+    """(start, end) offsets of the generated block, markers included, or None."""
+    start = text.find(GEN_BEGIN)
+    end = text.find(GEN_END)
+    if start < 0 or end < start or text.count(GEN_BEGIN) != 1 or text.count(GEN_END) != 1:
+        return None
+    return start, end + len(GEN_END)
+
+
+def page_rows(text: str) -> dict[str, dict[object, dict[str, Any]]]:
+    """The block's rows by section and key, read line by line: only section headers and rows
+    are read, so a merge conflict's marker lines fall away and both sides' rows are kept (only
+    their hand fields are used; which rows exist comes from the code). A key whose rows
+    disagree is an error to resolve by hand."""
+    span = generated_span(text)
+    if span is None:
+        raise ValueError("the generated block markers are missing or repeated")
+    rows: dict[str, dict[object, dict[str, Any]]] = {s: {} for s in GEN_SECTIONS}
+    section = ""
+    for line in text[span[0] : span[1]].splitlines():
+        header = re.match(r"^(\w+):", line)
+        if header:
+            section = header.group(1)
+            continue
+        if section in rows and line.startswith("  - {"):
+            row = yaml.safe_load(line[4:])
+            key = _row_key(section, row)
+            if key in rows[section] and rows[section][key] != row:
+                raise ValueError(f"{section} {key}: two different rows; keep one by hand")
+            rows[section][key] = row
+    return rows
+
+
+def render_generated(
+    text: str, d: Derived, manifest_text: str, env: Mapping[str, str] | None = None
+) -> str:
+    page = page_rows(text)
+
+    def hand(section: str, key: object, name: str, default: object = UNSET) -> object:
+        row = page[section].get(key)
+        return row[name] if row is not None and name in row else default
+
+    lines = [GEN_BEGIN, "route_groups:"]
+    for builder in sorted(d.route_groups):
+        lines.append(
+            _row_line(
+                {
+                    "builder": builder,
+                    "module": d.route_groups[builder],
+                    "category": hand("route_groups", builder, "category"),
+                    "flows": hand("route_groups", builder, "flows", [UNSET]),
+                }
+            )
+        )
+    lines.append("entry_points:")
+    for module in sorted(d.entry_points):
+        row: dict[str, Any] = {"module": module, "commands": d.entry_points[module]}
+        local = hand("entry_points", module, "local", None)
+        if local is not None:
+            row["local"] = local
+        else:
+            row["flows"] = hand("entry_points", module, "flows", [UNSET])
+        lines.append(_row_line(row))
+    lines.append("call_sites:")
+    for module, symbol in sorted(d.call_sites):
+        real = d.call_sites[(module, symbol)]
+        route = derive_route(module, real.transports)
+        key = (module, symbol)
+        surface: object
+        if route not in ("boundary", "boundary_or_guard"):
+            surface = None
+        elif len(real.surfaces) == 1:
+            surface = next(iter(real.surfaces))
+        else:
+            surface = hand("call_sites", key, "surface")
+        row = {
+            "module": module,
+            "symbol": symbol,
+            "transports": sorted(real.transports),
+            "route": route,
+            "surface": surface,
+            "flow": None if route == "transport" else hand("call_sites", key, "flow"),
+            "wiring": "live" if module in d.reached else "library-only",
+        }
+        if route == "raw":
+            row["loopback_proof"] = loopback_statement(real.loopback_gaps)
+        follow_up = hand("call_sites", key, "follow_up", None)
+        needs = route in UNBOUNDED_ROUTES and (route != "raw" or bool(real.loopback_gaps))
+        if needs or follow_up is not None:
+            row["follow_up"] = follow_up if follow_up is not None else UNSET
+        lines.append(_row_line(row))
+    lines.append("cluster_clients:")
+    for module in sorted(d.cluster_clients):
+        row = {"module": module, "flow": hand("cluster_clients", module, "flow")}
+        note = hand("cluster_clients", module, "note", None)
+        if note is not None:
+            row["note"] = note
+        lines.append(_row_line(row))
+    lines.append(f"temporal_clients: {_yaml_value(sorted(d.temporal_clients))}")
+    draft = "\n".join(lines) + "\n" + GEN_END
+    span = generated_span(text)
+    assert span is not None
+    doc = map_block(text[: span[0]] + draft + "\nstrict_privacy: {}\n" + text[span[1] :])
+    blockers = strict_privacy_blockers(
+        doc, manifest_text, Inventory(d.call_sites), env if env is not None else DEPLOYED_ENV
+    )
+    lines += [
+        "strict_privacy:",
+        f"  verdict: {'blocked' if blockers else 'holds'}",
+        f"  count: {len(blockers)}",
+        "  blockers:" if blockers else "  blockers: []",
+        *(f"    - {_yaml_value(b)}" for b in blockers),
+        GEN_END,
+    ]
+    return "\n".join(lines)
+
+
+def write_generated(text: str, d: Derived, manifest_text: str) -> str:
+    span = generated_span(text)
+    if span is None:
+        raise ValueError("the generated block markers are missing or repeated")
+    return text[: span[0]] + render_generated(text, d, manifest_text) + text[span[1] :]
 
 
 def unnamed_inputs(named: tuple[str, ...]) -> list[str]:
@@ -1158,6 +1636,26 @@ def _code(rel: str, edit: Callable[[str], str]) -> Callable[[Files], Files]:
         return out
 
     return apply
+
+
+def _row_index(lines: list[str], marker: str) -> int:
+    found = [i for i, line in enumerate(lines) if marker in line and line.startswith("  - {")]
+    if len(found) != 1:
+        raise AssertionError(f"fault anchor not found once: {marker!r}")
+    return found[0]
+
+
+def _swap_rows(text: str, first: str, second: str) -> str:
+    lines = text.split("\n")
+    a, b = _row_index(lines, first), _row_index(lines, second)
+    lines[a], lines[b] = lines[b], lines[a]
+    return "\n".join(lines)
+
+
+def _drop_row(text: str, marker: str) -> str:
+    lines = text.split("\n")
+    del lines[_row_index(lines, marker)]
+    return "\n".join(lines)
 
 
 def _add_file(rel: str, text: str) -> Callable[[Files], Files]:
@@ -1602,6 +2100,175 @@ FAULTS: list[Fault] = [
         None,
         "M12",
     ),
+    # FTF-1804-F2 -- the scan fails closed on network-capable libraries.
+    (
+        "a network library with no rule (httpx)",
+        None,
+        _add_file(
+            "workers/data/http_pull.py",
+            "import httpx\n\n\ndef pull(url):\n    return httpx.get(url)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a raw socket in a module its scoped exclusion does not name",
+        None,
+        _add_file(
+            "workers/data/raw_socket.py",
+            "import socket\n\n\ndef dial(host):\n    return socket.socket().connect((host, 80))\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a scoped exclusion no use needs any more",
+        None,
+        _code(
+            "apps/api/app/config/docker_local_stack.py",
+            lambda x: _mutate(
+                x,
+                'ThreadingHTTPServer(("0.0.0.0", port), _make_handler(config))',
+                "_make_handler(config)",
+            ),
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "psycopg.connect used by a new module",
+        None,
+        _add_file(
+            "workers/data/pg_pull.py",
+            "import psycopg\n\n\ndef pull(dsn):\n    return psycopg.connect(dsn)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a stored psycopg.connect default in a new module (a reference, not a call)",
+        None,
+        _add_file(
+            "workers/data/pg_default.py",
+            "from psycopg import connect as _c\n\n\ndef pull(dsn, connect=_c):\n    return connect(dsn)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "an asyncio event-loop connection in a new module",
+        None,
+        _add_file(
+            "workers/data/loop_pull.py",
+            "import asyncio\n\n\nasync def pull(host):\n    loop = asyncio.get_running_loop()\n    return await loop.create_connection(asyncio.Protocol, host, 80)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "an asyncio stream connection in a new module",
+        None,
+        _add_file(
+            "workers/data/stream_pull.py",
+            "import asyncio\n\n\nasync def pull(host):\n    return await asyncio.open_connection(host, 80)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    (
+        "a SQLAlchemy async engine in a new module",
+        None,
+        _add_file(
+            "workers/data/async_db.py",
+            "from sqlalchemy.ext.asyncio import create_async_engine\n\n\ndef engine(url):\n    return create_async_engine(url)\n",
+        ),
+        None,
+        None,
+        "M08",
+    ),
+    # FTF-1804-F3 -- the generated block is what --write writes.
+    (
+        "a derived field of a generated row edited by hand",
+        lambda t: _mutate(
+            t,
+            "symbol: resolve_and_validate, transports: [getaddrinfo]",
+            "symbol: resolve_and_validate, transports: [getaddrinfo, urlopen]",
+        ),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "generated rows out of order",
+        lambda t: _swap_rows(
+            t,
+            "symbol: resolve_and_verify_huggingface_artifact,",
+            "symbol: resolve_huggingface_snapshot,",
+        ),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "a generated row deleted",
+        lambda t: _drop_row(t, "symbol: resolve_and_validate, transports: [getaddrinfo]"),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "a hand field left UNSET",
+        lambda t: _mutate(
+            t,
+            "symbol: connect_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05",
+            "symbol: connect_source, transports: [psycopg.connect], route: raw, surface: null, flow: UNSET",
+        ),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "the generated block stale against the code (a new sub-command)",
+        None,
+        _code(
+            "apps/api/app/auth/membership_admin_cli.py",
+            lambda x: _mutate(
+                x,
+                'grant = sub.add_parser("grant")',
+                'sub.add_parser("audit")\n    grant = sub.add_parser("grant")',
+            ),
+        ),
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "the generated block's end marker removed",
+        lambda t: _mutate(t, GEN_END, "# end"),
+        None,
+        None,
+        None,
+        "M14",
+    ),
+    (
+        "the blocker count edited",
+        lambda t: re.sub(r"^  count: \d+$", "  count: 0", t, count=1, flags=re.M),
+        None,
+        None,
+        None,
+        "M11",
+    ),
 ]
 
 
@@ -1785,11 +2452,74 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
     return out
 
 
+def generated_block_shown_both_ways(text: str, d: Derived, manifest: str) -> list[str]:
+    """FTF-1804-F2/F3 cases the fault table cannot express: --write resolves a merge conflict
+    inside the block, refuses one whose two sides disagree on a row, an edit outside the block
+    leaves the block GREEN, and an exclusion with no reason is RED."""
+    out: list[str] = []
+    lines = text.split("\n")
+    i = _row_index(lines, "symbol: resolve_and_validate, transports: [getaddrinfo]")
+    row = lines[i]
+    conflicted = "\n".join(
+        [*lines[:i], "<<<<<<< ours", row, "=======", row, ">>>>>>> theirs", *lines[i + 1 :]]
+    )
+    try:
+        healed = write_generated(conflicted, d, manifest)
+    except ValueError as exc:
+        healed = f"refused: {exc}"
+    ok = healed == text
+    print(
+        f"{'ok  ' if ok else 'FAIL'} --write resolves a merge conflict inside the generated block"
+    )
+    if not ok:
+        out.append("--write did not resolve a conflict inside the block")
+    other = row.replace("flow: null", "flow: F05")
+    disagreeing = "\n".join(
+        [*lines[:i], "<<<<<<< ours", row, "=======", other, ">>>>>>> theirs", *lines[i + 1 :]]
+    )
+    try:
+        write_generated(disagreeing, d, manifest)
+        refused = False
+    except ValueError:
+        refused = True
+    print(
+        f"{'ok  ' if refused else 'FAIL'} --write refuses a conflict whose sides disagree on a row"
+    )
+    if not refused:
+        out.append("--write merged two disagreeing rows")
+    outside = _mutate(
+        text, "OIDC token, refresh and key-set calls", "OIDC token, refresh and JWKS calls"
+    )
+    green = not check_document(outside, d, manifest)
+    print(f"{'ok  ' if green else 'FAIL'} an edit outside the generated block leaves it GREEN")
+    if not green:
+        out.append("an edit outside the block turned it RED")
+    global NON_NETWORK
+    saved = NON_NETWORK
+    NON_NETWORK = {**saved, "ssl.SSLError": " "}
+    try:
+        red = any(
+            e.startswith("M15:") and "no reason" in e for e in check_document(text, d, manifest)
+        )
+    finally:
+        NON_NETWORK = saved
+    print(
+        f"{'ok  ' if red else 'FAIL'} fault 'an exclusion with no reason' -> {'RED (M15)' if red else 'not detected'}"
+    )
+    if not red:
+        out.append("an exclusion with no reason was not detected")
+    return out
+
+
 def main() -> int:
     text = DOC.read_text(encoding="utf-8")
     manifest = MANIFEST.read_text(encoding="utf-8")
     files = repository_files()
     d = derive(files)
+    if "--write" in sys.argv[1:]:
+        text = write_generated(text, d, manifest)
+        DOC.write_text(text, encoding="utf-8")
+        print(f"wrote the generated block of {DOC.relative_to(ROOT)}")
 
     unnamed = unnamed_inputs(SOURCE_DIRS)
     print(f"{'ok  ' if not unnamed else 'FAIL'} every source directory is named ({unnamed[:3]})")
@@ -1840,6 +2570,7 @@ def main() -> int:
         return 1
 
     missed = len(strict_rule_shown_both_ways(doc, manifest, d))
+    missed += len(generated_block_shown_both_ways(text, d, manifest))
     for name, page, code, man, env, expected in FAULTS:
         try:
             t = page(text) if page else text
