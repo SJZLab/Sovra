@@ -3370,12 +3370,20 @@ FTF-04A02:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_04a02.py
 FTF-04A03:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: GitHub accessible-repository selector UI
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence f8e744c8): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load repositories disables the
@@ -3473,17 +3481,25 @@ FTF-04A03:
     here rather than silently worked around; no tracker field was falsely elevated as a result
     (this entry's own `certification_state` stayed accurate at `PROVISIONAL` until this
     independent review, just now, made it true).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: GitHubAccessibleRepositorySelector
   proving_test: tests/tasks/test_ftf_04a03_connector.py, tests/tasks/test_ftf_04a03_routes.py,
     tests/integration/test_ftf_04a03_github_repository_listing.py, apps/web/tests/ftf_04a03.spec.ts
 FTF-04A04:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: GitHub branch/ref selector + immutable SHA resolver
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 89c0b0ad): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load branches disables the
@@ -3602,7 +3618,7 @@ FTF-04A04:
     cross-org/revoked connection denied 404/409 before any persistence).
     No open review threads/comments on PR #353 (already merged). No
     blocking defect found.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: GitHubBranchRefSelector
   proving_test: >-
     tests/tasks/test_ftf_04a04_connector.py,
@@ -5568,12 +5584,20 @@ FTF-04A17:
   proving_symbol: build_discovered_agent_candidate_router
   proving_test: tests/tasks/test_ftf_04a17.py
 FTF-04A18:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: "Candidate-selection UI \u2014 no auto-selection"
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 6d5ff950): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load (the candidate list)
@@ -5701,7 +5725,7 @@ FTF-04A18:
     errors on both load and select. proving_test now lists the integration and Vitest tests that
     catch the stale/audit/UI faults. See docs/certifications/submissions/ for the fault -> RED
     table. certification_state unchanged (PROVISIONAL; Law 2/4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: build_discovered_agent_candidate_selection_router
   proving_test: tests/tasks/test_ftf_04a18.py, tests/integration/test_ftf_04a18_candidate_selection.py, apps/web/tests/ftf_04a18.spec.ts
 FTF-04A19:
@@ -5828,12 +5852,20 @@ FTF-04A20:
   proving_symbol: build_manifest_evidence_router
   proving_test: tests/tasks/test_ftf_04a20.py
 FTF-04A21:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Manifest review/edit UI with per-field evidence
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 8e023729): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load and Retry (the manifest)
@@ -5867,7 +5899,7 @@ FTF-04A21:
     browser E2E -- Law 6 (reachability from /) is now proven by apps/web/tests/ftf_wire_pages.spec.ts (pages/manifest-review.tsx mounts it; proving_symbol ManifestReviewEditUI). The mutation
     gate only mutates Python files, so it has no target here; the fault -> RED table in the
     submission file is the substitute evidence. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: ManifestReviewEditUI
   proving_test: apps/web/tests/ftf_04a21.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-04A22:
@@ -9164,12 +9196,22 @@ FTF-0601:
   proving_symbol: build_evaluation_suite_router
   proving_test: tests/tasks/test_ftf_0601.py
 FTF-0602:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Evaluation case editor/import
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). Open at severity 2, follow-up in the second FTF-UX07 pull request: the alert for a
+    failed import, save or load-more takes focus when it appears even after the user has moved to
+    another field. History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 5cd3c5c1): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load cases disables the focused
@@ -9189,16 +9231,24 @@ FTF-0602:
     critical_oracle_not_independent 400 is shown (row, field, code, never the value); a 403
     final_suite_content_restricted clears all case content from the screen. Wired (Law 6/7): pages/evaluation-cases.tsx mounts it from the "/" front door; proving_symbol is EvaluationCaseEditorImport, and the page mount and exact requests are proven by apps/web/tests/ftf_wire_pages.spec.ts. The component spec is a DOM-level Vitest spec with mocked fetch (30 tests). Fault -> RED table:
     docs/certifications/submissions/2026-10-08T0030Z-FTF-0602.md. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: EvaluationCaseEditorImport
   proving_test: apps/web/tests/ftf_0602.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0603:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Suite validation/locking
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 8d155522): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Load suite disables the focused
@@ -9225,7 +9275,7 @@ FTF-0603:
     (journey suite-validation) mounts it. Real-Chromium UX evidence:
     apps/web/tests/ftf_0603_browser.spec.ts. Submission and fault -> RED table:
     docs/certifications/submissions/2026-11-28T0045Z-FTF-0603-r6.md. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: SuiteValidationLocking
   proving_test: apps/web/tests/ftf_0603.spec.ts
 FTF-0604:
@@ -10049,12 +10099,22 @@ FTF-0801:
   proving_symbol: ''
   proving_test: ''
 FTF-0802:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Worker heartbeat
-  evidence_hash: ''
+  evidence_hash: 22d934a3f2605feef4d248039e86357e0a9c35e2
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-03 as a whole task (L2, round 2; certifier session_01TEaAUyrT9KwtwjMjVASuDr;
+    PRs #1217 and #1271; evidence 22d934a3, migration 0058): on PostgreSQL 16 with the real
+    supervisor, trainer guard and CLI, a local lease is released only after its trainer group is
+    killed and verified gone and the device shows no compute process; a reused pid is never
+    signalled; the fencing epoch comes only from the sequence; a release is bound to holder and
+    epoch; a hung database cannot hold a trainer past its deadline; one first-beat window per lease;
+    the trainer never runs unguarded or unrecorded; the new trainer table denies another
+    organisation. 35 own faults, each RED in at least one proof. The proofs ran against a simulated
+    GPU (owner rule 2026-12-02); the real-GPU run is owed before the release gate
+    (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803,
     FTF-0804. The signed heartbeat (packages/component_contracts/lease_heartbeat.py: per-lease key
     derived from the job identity key, canonical HMAC) of a lease at its fencing epoch, recorded by
@@ -10084,7 +10144,7 @@ FTF-0802:
     a hung beat cannot hold the trainer past the deadline; the fencing epoch comes only from the
     sequence and a release is bound to holder and epoch. Proven by tests/tasks/test_ftf_0802_f1.py
     and tests/integration/test_ftf_0802_f1_real.py.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: record_heartbeat
   proving_test: tests/tasks/test_ftf_0802.py
 FTF-0803:
@@ -10197,12 +10257,23 @@ FTF-0807:
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Verified termination compensation and reconciliation
-  evidence_hash: ''
+  evidence_hash: 22d934a3f2605feef4d248039e86357e0a9c35e2
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 22d934a3 = merge of PR #1271, slice
+    FTF-0802-F1): this task's certifier re-ran its reproduction of the decertifying defect on
+    PostgreSQL 16 as the application role, through the real CLI, with real process groups: a live
+    recorded trainer is killed and verified gone before CLEARED; an unrecorded process on the device
+    keeps the record RECONCILIATION_REQUIRED with the charge open until it is gone; a stale epoch is
+    refused; a fresh lease with no recorded trainer and a live process is no longer cleared; a
+    device that is not on this host is not cleared. 14 of 14 own faults on the termination path RED.
+    Law 15 holds with migration 0058 in place (the reconciliation store, tenant scope, the BYOC
+    path, F1 and F2; the kind finalizer case rests on CI). A fresh local lease cannot be cleared
+    before its first-beat window plus one interval has passed, so the real-GPU run owed in
+    docs/certifications/gpu-owed.md waits for it and includes the negative case. History:
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     workers/training/verified_termination.py (the activity, over injected provider,
     reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
@@ -10248,7 +10319,7 @@ FTF-0808:
     tests/tasks/test_ftf_0808_f2.py (each pin RED on its mutant), on Postgres as sovra_app
     (tests/integration/test_ftf_0808_f2_records.py: the trigger, the CHECK, row-level security) and
     on kind (a finalizer-held Job). Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:
@@ -14491,12 +14562,23 @@ FTF-H010:
   proving_symbol: ModelVersionPanel
   proving_test: tests/tasks/test_ftf_h010_p1.py, tests/tasks/test_ftf_h010_p2.py, tests/tasks/test_ftf_h010_p3a.py, tests/tasks/test_ftf_h010_p3.py, tests/tasks/test_ftf_h010_p4.py, tests/tasks/test_ftf_h010_p5.py, tests/tasks/test_ftf_h010_p6.py, tests/integration/test_ftf_h010_p1_model_import.py, tests/integration/test_ftf_h010_p2_import_validation.py, tests/integration/test_ftf_h010_p3_weights_import.py, tests/integration/test_ftf_h010_p4_model_roles.py, tests/integration/test_ftf_h010_p5_ui_real_api.py, tests/integration/test_ftf_h010_p6_ui_real_api.py, apps/web/tests/ftf_h010_p5.spec.ts, apps/web/tests/ftf_h010_p5_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p5_ui_real_api.realapi.ts, apps/web/tests/ftf_h010_p6.spec.ts, apps/web/tests/ftf_h010_p6_browser.spec.ts, apps/web/tests/real_api/ftf_h010_p6_ui_real_api.realapi.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-H011:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset preview, field mapping and purpose approval UI
-  evidence_hash: ''
+  evidence_hash: 0feb1c2e4526d7ba5571991647d52badafb25172
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 0feb1c2e = merge of PR #1276, slice FTF-UX07-A):
+    the web certifier re-ran its reproduction on the real build at that commit, by keyboard, in
+    English and Arabic, with a 2 s success, a 300 ms success and an immediate refusal for each
+    in-scope action: focus stays on the busy button and then lands on the outcome, the outcome is
+    announced, a user who moved on keeps focus, a double activation sends one request, and no
+    severity 3 or 4 finding remains on this screen (12 of 13 own faults RED on the shared pieces and
+    on each screen's focus helper; the one GREEN fault is a gap in the suite, not a defect in the
+    screen). In scope: Read file, Preview and Reload versions. Open at severity 2 and below,
+    follow-up in the second FTF-UX07 pull request: Save mapping and Approve are still natively
+    disabled while busy (focus drops to the page body; the outcome is announced), and Continue
+    removes its own button. History:
     DECERTIFIED 2026-12-03 (Law 2; earlier evidence 60a8bf2a): the focus and announcement pass on
     the real build (main fe1ca3f7; 47 actions by keyboard against a delayed success, a refusal and a
     sub-second success) found a severity 3 finding on this screen: Read file and Preview disables
@@ -14514,7 +14596,7 @@ FTF-H011:
     the real API in tests/integration/test_ftf_h011_ui_real_api.py and in
     apps/web/tests/ftf_wire_pages.spec.ts. Scenario Q08 and the exact-revision release evidence
     belong to the release gate, as for FTF-0603. Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: DatasetMappingWizard
   proving_test: apps/web/tests/ftf_h011.spec.ts
 FTF-H012:

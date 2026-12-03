@@ -38,6 +38,7 @@ NetworkPolicies allow exactly those links:
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
 | `clusterServiceNetwork` | `preview`, `browser` (the API itself) | none |
+| `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
 matches the address a pod connects to after any Service translation, so a store fronted by an
@@ -45,10 +46,13 @@ in-cluster ClusterIP Service needs its endpoints' network, not the Service netwo
 
 The chart refuses to render when a network is missing or `/0`, when `settings.oidc.tokenEndpoint`,
 `settings.oidc.jwksUri` or `settings.litellm.gatewayUrl` is not exactly `https://<host>:<port>/...`
-of its declared endpoint (port written out, no user info), when the gateway is not https, or when
+of its declared endpoint (port written out, no user info), when the gateway is not https, when
+fewer than two API or web replicas are set, when a third-party image is not pinned by digest, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
 
 ## Limits
+
+- **Generated private keys are stored by Helm.** With the chart's own CA, every certificate's private key is part of the rendered manifests (the `kubernetes.io/tls` Secrets), so it is also in Helm's release record (a Secret in the release namespace) and in the output of `helm template` or `helm get manifest`. Anyone who can read those can read the keys. To keep private keys out of Helm entirely, issue them with your own PKI and set `tls.existingSecrets`.
 
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
 - **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).

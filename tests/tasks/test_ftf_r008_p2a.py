@@ -12,6 +12,9 @@ C2 infra/internal/factory/migrate.py: SOVRA_DB_HOST / SOVRA_DB_PORT unset keep `
    job before any connection.
 C5 apps/web/tests/live_build/styles.livebuild.ts: every browser context comes from its
    newContext helper (the suite also runs against the HTTPS front door).
+C6 the HTTPS real-build run cannot silently become HTTP: .github/workflows/ci.yml's
+   web-live-build job runs the suite with LIVE_BUILD_SERVER exactly "https" (and once unset), the
+   suite refuses any other set value and asserts its base URL is https://.
 C4 migrate.main with alembic and the connection faked: both use the configured host and port.
 C3 buckets.main with a fake S3 client and clock: only a missing bucket is created (names compared
    exactly); a not-ready store is retried; a final refusal stops at once; the wait is bounded, to
@@ -376,6 +379,105 @@ def c5_live_build_contexts() -> None:
     )
 
 
+CI = ROOT / ".github/workflows/ci.yml"
+LIVE_CONFIG = "vitest.live-build.config.ts"
+
+
+# The suite's own guards, pinned by their exact text (a substring elsewhere in the file is not one).
+MODE_GUARD = 'if (SERVER_MODE !== undefined && SERVER_MODE !== "https") {\n' "  throw new Error(\n"
+MODE_FLAG = "const SERVER_MODE = process.env.LIVE_BUILD_SERVER;"
+HTTPS_FLAG = 'const HTTPS = SERVER_MODE === "https";'
+BASE_GUARD = (
+    'if (process.env.LIVE_BUILD_SERVER === "https" && !base.startsWith("https://")) {\n'
+    '    throw new Error("the HTTPS run is not on https://");\n'
+)
+
+
+def https_step_errors(ci_text: str, suite_text: str) -> list[str]:
+    """The HTTPS real-build run cannot silently become HTTP: the CI job runs the live-build
+    config with LIVE_BUILD_SERVER exactly "https", and the suite refuses any other set value."""
+    import yaml
+
+    errors = []
+    job = (yaml.safe_load(ci_text).get("jobs") or {}).get("web-live-build-integration") or {}
+    runs = [
+        st
+        for st in job.get("steps") or []
+        if LIVE_CONFIG in str(st.get("run", "")) and "vitest run" in str(st.get("run", ""))
+    ]
+    if not any((st.get("env") or {}).get("LIVE_BUILD_SERVER") == "https" for st in runs):
+        errors.append("no web-live-build step runs the suite with LIVE_BUILD_SERVER=https")
+    if not any("LIVE_BUILD_SERVER" not in (st.get("env") or {}) for st in runs):
+        errors.append("no web-live-build step runs the suite as the compact placement (unset)")
+    for snippet, what in (
+        (MODE_GUARD, "the suite does not refuse a LIVE_BUILD_SERVER other than https"),
+        (MODE_FLAG, "the suite's HTTPS mode is not read from LIVE_BUILD_SERVER"),
+        (HTTPS_FLAG, "the suite's HTTPS switch is not LIVE_BUILD_SERVER == https"),
+        (BASE_GUARD, "the suite does not assert, from the environment, that its base is https://"),
+    ):
+        if snippet not in suite_text:
+            errors.append(what)
+    return errors
+
+
+def _without_https_step(ci_text: str) -> str:
+    import yaml
+
+    data = yaml.safe_load(ci_text)
+    job = data["jobs"]["web-live-build-integration"]
+    job["steps"] = [
+        st for st in job["steps"] if (st.get("env") or {}).get("LIVE_BUILD_SERVER") != "https"
+    ]
+    return str(yaml.safe_dump(data))
+
+
+def c6_https_run_pinned() -> None:
+    ci_text = CI.read_text(encoding="utf-8")
+    suite = LIVE_BUILD.read_text(encoding="utf-8")
+    errors = https_step_errors(ci_text, suite)
+    check(
+        "C6",
+        "the HTTPS real-build run is pinned (CI step and suite mode check)",
+        not errors,
+        errors,
+    )
+    for label, ci_f, suite_f in (
+        ("the CI step removed", _without_https_step(ci_text), suite),
+        (
+            "the CI step set to http",
+            ci_text.replace("LIVE_BUILD_SERVER: https", "LIVE_BUILD_SERVER: http", 1),
+            suite,
+        ),
+        (
+            "the CI step's env dropped",
+            ci_text.replace("LIVE_BUILD_SERVER: https", "LIVE_BUILD_SERVER_X: https", 1),
+            suite,
+        ),
+        (
+            "the suite's mode refusal removed",
+            ci_text,
+            suite.replace(
+                'SERVER_MODE !== "https") {\n  throw new Error(',
+                'SERVER_MODE !== "https") {\n  console.warn(',
+                1,
+            ),
+        ),
+        (
+            "the suite's https base assertion removed",
+            ci_text,
+            suite.replace(
+                'if (process.env.LIVE_BUILD_SERVER === "https" && !base', "if (HTTPS && !base", 1
+            ),
+        ),
+        (
+            "the suite's HTTPS switch forced off",
+            ci_text,
+            suite.replace(HTTPS_FLAG, "const HTTPS = false;", 1),
+        ),
+    ):
+        check("C6", f"fault: {label} is caught", bool(https_step_errors(ci_f, suite_f)))
+
+
 def main() -> int:
     sys.path.insert(0, str(ROOT))
     c1_buckets()
@@ -383,6 +485,7 @@ def main() -> int:
     c3_buckets_main()
     c4_migrate_main()
     c5_live_build_contexts()
+    c6_https_run_pinned()
     if FAILURES:
         print(f"\nFTF-R008-P2a jobs: {len(FAILURES)} FAILED")
         return 1
