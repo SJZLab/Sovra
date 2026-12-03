@@ -472,7 +472,10 @@ test("AR-8 rejected: a known reason is its Arabic text; an unknown one says reje
   window.localStorage.clear();
   await resumeArWith(ok(session({ status: "rejected", rejection_reason: null })));
   await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
-  expect(screen.getByTestId("upload-rejected-text").textContent).toBe(M0501.rejected.ar);
+  // FTF-0501-F4: no reason still names the next step (was the bare "rejected", the defect).
+  expect(screen.getByTestId("upload-rejected-text").textContent).toBe(
+    "رُفض الرفع. ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فاطلب المساعدة من مسؤول النظام.",
+  );
 });
 
 test("AR-9 already verified, and a resume read that fails, read in Arabic", async () => {

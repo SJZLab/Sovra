@@ -109,9 +109,11 @@ import {
   kindForStatus,
   networkError,
   uiError,
-  useRefocusAfter,
+  useFocusNext,
+  useRequestAnnouncer,
   useSingleFlight,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, PHRASES, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -216,6 +218,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       const key = ERROR_PHRASE_KEYS[body.detail as keyof typeof ERROR_PHRASE_KEYS];
       // An unrecognized code is raw backend data (its language is the backend's choice, not this
       // component's) and is returned verbatim, never mistranslated.
@@ -316,10 +321,12 @@ export function ModelToArtifactMappingUI({
   const [changesError, setChangesError] = useState<UiError | null>(null);
   const [loadingChanges, setLoadingChanges] = useState(false);
 
-  // Load triggers disable themselves while busy and would drop keyboard focus to <body>.
-  const armMappingFocus = useRefocusAfter(loadingMapping);
-  const armArtifactsFocus = useRefocusAfter(loadingArtifacts);
-  const armChangesFocus = useRefocusAfter(loadingChanges);
+  // FTF-UX07: load triggers stay focusable while busy and keep focus when the load settles (the
+  // certified FTF-UX05 contract for this screen); an empty state's Reload hands focus to the busy
+  // Load above it. Pending says the start phrase, the announcer says the result.
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("mapping-request-status");
+  const at = (testId: string) => () => triggerOf(testId);
 
   const mappingFlight = useSingleFlight();
   const artifactsFlight = useSingleFlight();
@@ -327,9 +334,10 @@ export function ModelToArtifactMappingUI({
 
   async function handleLoadMapping() {
     if (!mappingFlight.begin()) return;
-    armMappingFocus(() => triggerOf("load-mapping-button"));
     setLoadingMapping(true);
     setMappingError(null);
+    announcer.start();
+    let ok = false;
     try {
       const response = await fetch(
         mappingUrl(apiBaseUrl, organizationId, connectionId, modelName),
@@ -351,12 +359,14 @@ export function ModelToArtifactMappingUI({
       }
       setMapping(body);
       setPending(null);
+      ok = true;
     } catch (caught) {
       setMapping(null);
       setMappingError(networkError(caught, locale));
     } finally {
       mappingFlight.end();
       setLoadingMapping(false);
+      announcer.finish(ok ? phrase("mappingLoadedResult", locale) : null);
     }
   }
 
@@ -368,8 +378,9 @@ export function ModelToArtifactMappingUI({
 
   async function handleLoadArtifacts() {
     if (!artifactsFlight.begin()) return;
-    armArtifactsFocus(() => triggerOf("load-artifacts-button"));
     setArtifactsError(null);
+    announcer.start();
+    let count: number | null = null;
     setArtifactsLoaded(false);
     setLoadingArtifacts(true);
     try {
@@ -390,18 +401,22 @@ export function ModelToArtifactMappingUI({
       }
       setArtifacts(body);
       setArtifactsLoaded(true);
+      count = body.length;
     } catch (caught) {
       clearArtifacts();
       setArtifactsError(networkError(caught, locale));
     } finally {
       artifactsFlight.end();
       setLoadingArtifacts(false);
+      const n = count;
+      announcer.finish(n === null ? null : phrase("mappingArtifactsResult", locale, { n }));
     }
   }
 
   async function handleLoadChanges() {
     if (!changesFlight.begin()) return;
-    armChangesFocus(() => triggerOf("load-changes-button"));
+    announcer.start();
+    let changeCount: number | null = null;
     // Cleared up front: the previous history (or its "no changes" empty state) is not the answer to
     // this request, and must not sit beside a failure or a spinner.
     setChanges(null);
@@ -426,11 +441,14 @@ export function ModelToArtifactMappingUI({
         return;
       }
       setChanges(body.changes);
+      changeCount = body.changes.length;
     } catch (caught) {
       setChangesError(networkError(caught, locale));
     } finally {
       changesFlight.end();
       setLoadingChanges(false);
+      const n = changeCount;
+      announcer.finish(n === null ? null : phrase("mappingChangesResult", locale, { n }));
     }
   }
 
@@ -439,12 +457,14 @@ export function ModelToArtifactMappingUI({
   // retry (the same recovery as a successful write, which moves focus to the changed state).
   const focusWriteError = useRef(false);
   function failWrite(error: UiError) {
-    focusWriteError.current = true;
     // FTF-0308-F1: a refused or failed write closes the (modal) confirm, so its error -- rendered
-    // behind it -- can take focus.
+    // behind it -- can take focus. FTF-UX07: one path each -- with the confirm open its close hands
+    // focus to the error (closeFocus); with no confirm open (a first mapping) the effect below does.
     if (pending) {
       closeFocus.current = "write-error";
       setPending(null);
+    } else {
+      focusWriteError.current = true;
     }
     setWriteError(error);
   }
@@ -559,20 +579,16 @@ export function ModelToArtifactMappingUI({
       <h2 data-testid="mapping-model-name" style={{ overflowWrap: "anywhere" }}>
         <bdi>{modelName}</bdi>
       </h2>
+      {announcer.region}
       <p data-testid="mapping-three-steps-notice">{phrase("mappingThreeStepsNotice", locale)}</p>
 
       <section data-testid="mapping-current">
-        <Button
-          data-testid="load-mapping-button"
-          disabled={loadingMapping}
-          aria-busy={loadingMapping}
-          onClick={handleLoadMapping}
-        >
+        <Button data-testid="load-mapping-button" busy={loadingMapping} onClick={handleLoadMapping}>
           {phrase("mappingLoadMapping", locale)}
         </Button>
         {loadingMapping && <Pending label={phrase("mappingLoadMapping", locale)} locale={locale} />}
         {mappingError && (
-          <AlertMessage error={mappingError} locale={locale} testId="mapping-error" />
+          <AlertMessage error={mappingError} locale={locale} testId="mapping-error" focusable />
         )}
         {mapping && (
           <div data-testid="mapping-state" tabIndex={-1}>
@@ -602,8 +618,7 @@ export function ModelToArtifactMappingUI({
       <section data-testid="mapping-picker">
         <Button
           data-testid="load-artifacts-button"
-          disabled={loadingArtifacts}
-          aria-busy={loadingArtifacts}
+          busy={loadingArtifacts}
           onClick={handleLoadArtifacts}
         >
           {phrase("mappingLoadArtifacts", locale)}
@@ -612,20 +627,29 @@ export function ModelToArtifactMappingUI({
           <Pending label={phrase("mappingLoadArtifacts", locale)} locale={locale} />
         )}
         {artifactsError && (
-          <AlertMessage error={artifactsError} locale={locale} testId="artifacts-error" />
+          <AlertMessage error={artifactsError} locale={locale} testId="artifacts-error" focusable />
         )}
         {artifactsLoaded && artifacts.length === 0 && (
-          <EmptyState
-            title={phrase("mappingNoArtifactsTitle", locale)}
-            why={phrase("mappingNoArtifactsWhy", locale)}
-            action={
-              <Button data-testid="artifacts-reload-button" onClick={handleLoadArtifacts}>
-                {phrase("mappingLoadArtifacts", locale)}
-              </Button>
-            }
-          />
+          <div data-testid="artifacts-empty" tabIndex={-1}>
+            <EmptyState
+              title={phrase("mappingNoArtifactsTitle", locale)}
+              why={phrase("mappingNoArtifactsWhy", locale)}
+              action={
+                <Button
+                  data-testid="artifacts-reload-button"
+                  onClick={() => {
+                    // The empty state gives way to the loading state: the busy Load above takes focus.
+                    focusNext(at("load-artifacts-button"));
+                    void handleLoadArtifacts();
+                  }}
+                >
+                  {phrase("mappingLoadArtifacts", locale)}
+                </Button>
+              }
+            />
+          </div>
         )}
-        <ul data-testid="artifact-list">
+        <ul data-testid="artifact-list" tabIndex={-1}>
           {artifacts.map((artifact) => (
             <li key={artifact.id} data-testid={`artifact-row-${artifact.id}`}>
               <span>
@@ -724,27 +748,28 @@ export function ModelToArtifactMappingUI({
       </section>
 
       <section data-testid="mapping-history">
-        <Button
-          data-testid="load-changes-button"
-          disabled={loadingChanges}
-          aria-busy={loadingChanges}
-          onClick={handleLoadChanges}
-        >
+        <Button data-testid="load-changes-button" busy={loadingChanges} onClick={handleLoadChanges}>
           {phrase("mappingLoadChangeHistory", locale)}
         </Button>
         {loadingChanges && (
           <Pending label={phrase("mappingLoadChangeHistory", locale)} locale={locale} />
         )}
         {changesError && (
-          <AlertMessage error={changesError} locale={locale} testId="changes-error" />
+          <AlertMessage error={changesError} locale={locale} testId="changes-error" focusable />
         )}
         {changes && changes.length === 0 && (
-          <div data-testid="changes-empty">
+          <div data-testid="changes-empty" tabIndex={-1}>
             <EmptyState
               title={phrase("mappingNoChangesTitle", locale)}
               why={phrase("mappingNoChangesWhy", locale)}
               action={
-                <Button data-testid="changes-reload-button" onClick={handleLoadChanges}>
+                <Button
+                  data-testid="changes-reload-button"
+                  onClick={() => {
+                    focusNext(at("load-changes-button"));
+                    void handleLoadChanges();
+                  }}
+                >
                   {phrase("mappingLoadChangeHistory", locale)}
                 </Button>
               }
@@ -752,7 +777,7 @@ export function ModelToArtifactMappingUI({
           </div>
         )}
         {changes && changes.length > 0 && (
-          <ul data-testid="changes-list">
+          <ul data-testid="changes-list" tabIndex={-1}>
             {changes.map((change) => (
               <li key={change.id} data-testid={`change-row-${change.id}`}>
                 v{change.previous_catalog_version} -&gt; v{change.new_catalog_version}:{" "}

@@ -74,10 +74,11 @@
  * FTF-H029.
  */
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, Dialog } from "../ui";
+import { Button, Dialog, useRequestAnnouncer } from "../ui";
 import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
+import { rbacText } from "../ui/rbac";
 import { journeyHref } from "./journey_href";
 import { ERRORS_0501, M0501, purposeLabel0501, type M0501Key } from "./strings_0501";
 
@@ -672,8 +673,16 @@ function txtData(key: M0501Key, vars: Record<string, string>): Txt {
   return { en: fill(M0501[key].en), ar: fill(M0501[key].ar) };
 }
 
+// FTF-0501-F4 (N1) / FTF-UX07: an access refusal (signed out, another tenant, no permission, a
+// failed security check) names its recovery from the shared map in components/ui, never "retry".
+function accessRecovery(detail: string | null): Txt | null {
+  const en = rbacText(detail, "en");
+  const ar = rbacText(detail, "ar");
+  return en === null || ar === null ? null : { en, ar };
+}
+
 function describeText(status: number, detail: string | null): Txt {
-  const known = detail === null ? null : codeText(detail);
+  const known = detail === null ? null : (codeText(detail) ?? accessRecovery(detail));
   if (known) return known;
   const base = txt("requestFailed", { status });
   return detail === null
@@ -700,9 +709,9 @@ async function readDetail(response: Response): Promise<string | null> {
 }
 
 function describeFailure(status: number, detail: string | null): string {
-  return detail !== null && ERROR_MESSAGES[detail] !== undefined
-    ? ERROR_MESSAGES[detail]
-    : `request failed (${status}); this can be retried`;
+  if (detail !== null && ERROR_MESSAGES[detail] !== undefined) return ERROR_MESSAGES[detail];
+  const access = accessRecovery(detail);
+  return access ? (access.en as string) : `request failed (${status}); this can be retried`;
 }
 
 /** Only the server's own known (status, code) pairs are terminal or typed.
@@ -776,16 +785,6 @@ type Phase =
   | "rejected"
   | "storage_unavailable"
   | "malformed";
-
-/** FTF-0501-F3: visually hidden, still read by assistive technology. */
-const SR_ONLY: CSSProperties = {
-  position: "absolute",
-  inlineSize: "1px",
-  blockSize: "1px",
-  overflow: "hidden",
-  clipPath: "inset(50%)",
-  whiteSpace: "nowrap",
-};
 
 /** FTF-0501-F3: after an action, focus goes to the new step's outcome (never <body>). */
 function stepFocusTarget(phase: Phase, hasError: boolean): string {
@@ -946,6 +945,9 @@ function UploadInner({
   // FTF-0501-F3 (WCAG 4.1.3): the progress is announced politely and throttled -- at the start,
   // each time another quarter of the parts is done, and at the end -- never once per part.
   const [announcedDone, setAnnouncedDone] = useState<number | null>(null);
+  // FTF-UX07: the progress is said through the shared announcer -- one region, always mounted, at
+  // body level (never inside the aria-busy section or a subtree a modal hides).
+  const announcer = useRequestAnnouncer("upload-progress-announce");
 
   async function exclusive(run: () => Promise<void>) {
     if (busyRef.current) return;
@@ -1224,7 +1226,7 @@ function UploadInner({
       const reason = current.rejection_reason;
       setErrorMessage(
         reason === null
-          ? txt("rejected")
+          ? txt("rejectedNoReason")
           : (codeText(reason) ?? txtData("rejectedUnknown", { code: reason })),
       );
       setPhase("rejected");
@@ -1393,6 +1395,18 @@ function UploadInner({
         : prev,
     );
   }, [running, uploadedCount, partCount]);
+  useEffect(() => {
+    if (!running || announcedDone === null || !partCount) {
+      announcer.start();
+      return;
+    }
+    // Plain text for the live region, numbers in the page's language.
+    const n = (v: number) => (lang === "ar" ? arNumber(v) : String(v));
+    announcer.finish(
+      M0501.progress[lang].replace("{done}", n(announcedDone)).replace("{total}", n(partCount)),
+    );
+    // `announcer` only uses refs and a state setter.
+  }, [running, announcedDone, partCount, lang]);
 
   function startNewUpload() {
     focusArmed.current = true;
@@ -1533,14 +1547,13 @@ function UploadInner({
               onChange={(event) => setFile(event.target.files?.[0] ?? null)}
             />
           </label>
-          <button
-            type="button"
+          <Button
             data-testid="upload-start-button"
             disabled={!file}
             onClick={() => void exclusive(startUpload)}
           >
             {t("start")}
-          </button>
+          </Button>
         </section>
       )}
 
@@ -1566,13 +1579,7 @@ function UploadInner({
       )}
       {/* FTF-0501-F3: the progress announcer sits outside the aria-busy section, so assistive
           technology does not hold its updates back. */}
-      {(phase === "creating" || phase === "uploading") && (
-        <p role="status" data-testid="upload-progress-announce" style={SR_ONLY}>
-          {announcedDone !== null && partCount
-            ? t("progress", { done: announcedDone, total: partCount })
-            : ""}
-        </p>
-      )}
+      {announcer.region}
 
       {phase === "interrupted" && session && (
         <section data-testid="upload-interrupted">
@@ -1597,7 +1604,13 @@ function UploadInner({
       {FINALIZE_PHASES.includes(phase) ? (
         <section data-testid="upload-finalize">
           {allPartsUploaded && phase !== "incomplete" && (
-            <p role="status" data-testid="upload-all-parts-uploaded" tabIndex={-1}>
+            // FTF-0501-F4: announced once, when the parts finish; after a finalize failure it is
+            // plain text beside the retry alert, not said again.
+            <p
+              role={phase === "ready_to_finalize" ? "status" : undefined}
+              data-testid="upload-all-parts-uploaded"
+              tabIndex={-1}
+            >
               {t("allUploaded")}
             </p>
           )}
@@ -1619,14 +1632,14 @@ function UploadInner({
               onChange={(event) => setDatasetName(event.target.value)}
             />
           </label>
-          <button
-            type="button"
+          <Button
             data-testid="upload-finalize-button"
-            disabled={!datasetName.trim() || isFinalizing}
+            busy={isFinalizing}
+            disabled={!datasetName.trim()}
             onClick={() => void exclusive(finalize)}
           >
             {t("finalize")}
-          </button>
+          </Button>
         </section>
       ) : null}
 
@@ -1637,13 +1650,17 @@ function UploadInner({
       )}
 
       {phase === "accepted" && dataset && (
-        <section data-testid="upload-accepted" role="status">
-          <p data-testid="upload-accepted-text" tabIndex={-1}>
-            {t("created")}
-          </p>
-          <p data-testid="upload-accepted-dataset-id">
-            <bdi>{dataset.id}</bdi>
-          </p>
+        <section data-testid="upload-accepted">
+          {/* FTF-0501-F4: only the outcome is the status; the link and button after it are not
+              read as part of the announcement. */}
+          <div role="status" data-testid="upload-accepted-status">
+            <p data-testid="upload-accepted-text" tabIndex={-1}>
+              {t("created")}
+            </p>
+            <p data-testid="upload-accepted-dataset-id">
+              <bdi>{dataset.id}</bdi>
+            </p>
+          </div>
           <p>
             <a
               data-testid="upload-open-report"

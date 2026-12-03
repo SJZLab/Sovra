@@ -160,6 +160,11 @@ Each shift, in this order:
 1. Returned work first. Fix every open or returned `[relay]` item before new work: red CI, a
    merge conflict, a `needs-fix` label, or an item listed NOT CERTIFIED in
    docs/certifications/queue.md. A PROVISIONAL item that Control plane returned is relay work.
+   Returned work is yours only on a PR your own shift opened, or one Control plane assigned to the
+   relay by name. A `[relay]` PR whose head commit carries another session's `Claude-Session`
+   trailer is that session's work in progress: never push to it, merge it, close it or mark it
+   ready; skip it and take the next item (2026-12-03: a shift pushed a weaker fix to a worker's
+   branch and merged it without pre-review, while the worker's stricter fix was ready).
 2. Then the top QUEUE.md "## Active" item, then "## Backlog" in order.
 3. Claim before implementing: push `relay/<item-id>` or open a draft `[relay]` PR first. Skip
    any item that already has a claim branch or open PR.

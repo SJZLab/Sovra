@@ -147,14 +147,29 @@ def synthetic_output(target: Path, steps: tuple[int, ...] = (4, 8)) -> Path:
     tests: every required checkpoint file, a trainer state per checkpoint, the final adapter."""
     target.mkdir(parents=True)
     history: list[dict[str, Any]] = []
-    for step in range(1, max(steps) + 1):
-        history.append({"step": step, "loss": 4.2 - step / 100, "grad_norm": 0.4})
+    total = max(steps)
+    for step in range(1, total + 1):
+        # FTF-0708-P1: every field a real step record carries that the supervisor reads (epoch,
+        # learning rate and the callback's cumulative supervised-token count included)
+        history.append(
+            {
+                "step": step,
+                "epoch": step / total,
+                "loss": 4.2 - step / 100,
+                "grad_norm": 0.4,
+                "learning_rate": 0.001,
+                "tokens/trainable": 6 * step,
+            }
+        )
     for step in steps:
         checkpoint = target / f"checkpoint-{step}"
         checkpoint.mkdir()
         for name in sv.REQUIRED_CHECKPOINT_FILES:
             (checkpoint / name).write_bytes(f"{name}:{step}".encode())
-        state = {"global_step": step, "log_history": history[:step] + [{"eval_loss": 4.1}]}
+        state = {
+            "global_step": step,
+            "log_history": history[:step] + [{"step": step, "eval_loss": 4.1}],
+        }
         (checkpoint / "trainer_state.json").write_text(json.dumps(state))
     for name in ("adapter_config.json", "adapter_model.safetensors", "README.md"):
         (target / name).write_bytes(f"final:{name}".encode())
