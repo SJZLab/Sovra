@@ -692,7 +692,10 @@ def test_platform_database() -> None:
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
         "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
-        "workers/training/heartbeat_binding.py": "create_platform_engine(url)",
+        # FTF-0802-F1 (A4): the heartbeat stores also bound connect and statement time.
+        "workers/training/heartbeat_binding.py": (
+            "create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)"
+        ),
         "workers/deploy/serving_store_binding.py": "create_platform_engine(url)",
         "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
