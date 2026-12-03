@@ -115,7 +115,7 @@ import {
   useFocusNext,
   useRequestAnnouncer,
   rbacText,
-  userIsTyping,
+  mayTakeFocus,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -560,7 +560,9 @@ function FocusableAlert({ message, testId }: { message: string; testId: string }
     // FTF-UX07 PR B (F1): never pull focus out of a field the user moved into while a slow request
     // ran -- the alert is still announced (role=alert). From a button (the trigger, or a
     // synchronous validation) or from <body> it takes focus as before.
-    if (!userIsTyping()) ref.current?.focus();
+    // The action's own area: the list, import or edit region the alert belongs to.
+    const scope = ref.current?.parentElement?.closest("[aria-busy], form") ?? null;
+    if (mayTakeFocus(scope)) ref.current?.focus();
   }, []);
   return (
     <p

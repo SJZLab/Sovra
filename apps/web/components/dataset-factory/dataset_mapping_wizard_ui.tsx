@@ -43,7 +43,7 @@ import {
   useFocusNext,
   useRequestAnnouncer,
   useSingleFlight,
-  userIsTyping,
+  mayTakeFocus,
   type ErrorSummaryItem,
   type StatusState,
   type UiError,
@@ -1689,6 +1689,8 @@ function Inner({
   const focusNext = useFocusNext();
   const announcer = useRequestAnnouncer("mapping-request-status");
   const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
+  // The step the user is acting in: an outcome may take focus from a control inside it only.
+  const currentStep = () => rootRef.current?.querySelector('section[data-testid^="mapping-step-"]');
 
   // FTF-UX07: a retry keeps the error and its Reload button on screen (busy) until it settles,
   // then focus goes to the versions heading or back to the error, and the result is announced.
@@ -1764,7 +1766,7 @@ function Inner({
   // Focus the notice after a successful step so a keyboard / screen-reader user hears it.
   useEffect(() => {
     // FTF-UX07 PR B (F2): never out of a field the user moved into (the notice is a status region).
-    if (notice && !userIsTyping()) noticeRef.current?.focus();
+    if (notice && mayTakeFocus(currentStep())) noticeRef.current?.focus();
   }, [notice]);
 
   const tabular = isTabular(draft.format);
@@ -2076,7 +2078,8 @@ function Inner({
   useEffect(() => {
     if (decisionError || saveError)
       // FTF-UX07 PR B (F2): never out of a field the user moved into (the error is still announced).
-      if (!userIsTyping()) errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
+      if (mayTakeFocus(currentStep()))
+        errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
   }, [decisionError, saveError]);
 
   /** Resume a saved version from the server (Section 72.2: the server holds the draft). */

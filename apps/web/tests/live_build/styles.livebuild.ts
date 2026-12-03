@@ -1608,7 +1608,7 @@ test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the 
   await context.close();
 }, 300_000);
 
-test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
+test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field or to another control is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
   const row = {
     case_key: "imported-1",
     category: "refunds",
@@ -1643,6 +1643,13 @@ test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user mov
       alert: "import-error",
       elsewhere: page.getByTestId("import-text"),
     });
+    // Blocker 4: the user moved to a control outside the import area (a button, not a field).
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Import, moved to Load cases`,
+      trigger: page.getByTestId("import-button"),
+      alert: "import-error",
+      elsewhere: page.getByTestId("load-cases-button"),
+    });
     // H011: Save mapping (step 4), refused while the user is typing in a field.
     const m = (key: keyof typeof STRINGS_H011, n?: number) =>
       STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
@@ -1672,6 +1679,19 @@ test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user mov
       where: `H011 ${locale} Save mapping`,
       trigger: page.getByTestId("save-mapping"),
       alert: "save-error",
+    });
+    // Blocker 4: the user moved to a button outside the wizard step.
+    await page.evaluate(() => {
+      const b = document.createElement("button");
+      b.textContent = "elsewhere";
+      b.setAttribute("data-testid", "ux07-elsewhere-button");
+      document.body.appendChild(b);
+    });
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping, moved to a button`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+      elsewhere: page.getByTestId("ux07-elsewhere-button"),
     });
     await context.close();
   }
