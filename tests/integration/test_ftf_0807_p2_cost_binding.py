@@ -13,7 +13,7 @@
   no context at all) sees none of the three rows, while the owner sees them;
 - the REAL CLI (`python -m workers.training compute-cost`, app-role URL): a settled local cost, a
   BYOC cost that stays PENDING without an invoice, another organisation's lease / profile reading as
-  missing (usage error `lease_not_found`, BLOCKED `rate_profile_unavailable`), a lease whose record is
+  missing (BLOCKED `lease_not_found`, BLOCKED `rate_profile_unavailable`), a lease whose record is
   RECONCILIATION_REQUIRED is PENDING `termination_unverified` + `pending_charges_open`, never SETTLED;
 - the CLI writes nothing (row counts of all three tables are unchanged).
 

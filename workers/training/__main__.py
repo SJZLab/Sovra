@@ -1996,6 +1996,12 @@ def _compute_cost(
         text = f"the cost store refused: {refused.code}"
         print(json.dumps(BlockedCost(refused.code, text).to_dict(), sort_keys=True))
         return EXIT_BLOCKED
+    except Exception as exc:  # noqa: BLE001 - a store fault stays visible as blocked (Law 17)
+        fault = BlockedCost(
+            "cost_store_unavailable", f"the cost store failed: {type(exc).__name__}"
+        )
+        print(json.dumps(fault.to_dict(), sort_keys=True))
+        return EXIT_BLOCKED
     document = prepared.result.to_dict()
     if isinstance(prepared.result, BlockedCost):
         # Visible with its code, written nowhere (Law 17).

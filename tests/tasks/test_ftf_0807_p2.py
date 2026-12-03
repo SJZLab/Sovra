@@ -1548,6 +1548,19 @@ def part_e2_live_wiring() -> None:
         isinstance(reader, binding.SqlCostReader),
     )
     # compute-cost: the provider's own get_cost answers, from the reader
+    gets: list[str] = []
+
+    class LocalCount(lp.LocalNvidiaProvider):
+        async def get_cost(self, query: Any) -> Any:
+            gets.append("local_nvidia")
+            return await super().get_cost(query)
+
+    class ByocCount(bk.BYOCKubernetesProvider):
+        async def get_cost(self, query: Any) -> Any:
+            gets.append("byoc_kubernetes")
+            return await super().get_cost(query)
+
+    entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider = LocalCount, ByocCount
     saved_loader = entry._cost_inputs_loader
     asked: list[Any] = []
     entry._cost_inputs_loader = lambda environ: (
@@ -1560,6 +1573,7 @@ def part_e2_live_wiring() -> None:
         ):
             for with_reader in (True, False):
                 out = io.StringIO()
+                calls_before = len(gets)
                 entry.COST_READER = entry._sql_cost_reader if with_reader else (lambda e, o: None)
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     code = entry.main(
@@ -1583,6 +1597,11 @@ def part_e2_live_wiring() -> None:
                         host=None,
                     )
                 body = json.loads(out.getvalue())
+                check(
+                    f"W6b-{provider}",
+                    f"{provider}: compute-cost read mode CALLS the provider's get_cost (Law 7)",
+                    gets[calls_before:] == [provider],
+                )
                 if with_reader:
                     check(
                         f"W6-{provider}",
@@ -1694,6 +1713,23 @@ def part_e3_provider_construction() -> None:
                 and "--namespace and --context" in err
                 and len(built) == before,
             )
+
+        class Faulty:
+            def prepare(self, provider: str, query: Any) -> Any:
+                raise RuntimeError("password=hunter2")
+
+        entry.COST_READER = lambda environ, org: Faulty()
+        code, body, _ = run("local_nvidia", record=True)
+        check(
+            "P5",
+            "--record with a failing store is BLOCKED cost_store_unavailable (content-free), not a "
+            "traceback, and records nothing",
+            code == 3
+            and body["code"] == "cost_store_unavailable"
+            and "hunter2" not in json.dumps(body)
+            and "RuntimeError" in body["detail"]
+            and recorded == [],
+        )
         entry.COST_READER = lambda environ, org: None
         code, body, _ = run("local_nvidia", record=True)
         check(
