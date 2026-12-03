@@ -49,6 +49,7 @@ __all__ = [
     "BodyTooSlowError",
     "FETCH_BODY",
     "GuardDeadlineError",
+    "header_deadline_error",
     "HEADER_DEADLINE_S",
     "STREAM_BODY",
     "OutboundGuardError",
@@ -68,7 +69,15 @@ class OutboundGuardError(Exception):
     """A connection-level failure (DNS/socket/TLS), distinct from a policy
     denial. `OutboundPolicyError` (from `url_policy`) is let propagate
     unwrapped for policy denials, so callers can tell "not authorized"
-    apart from "authorized but unreachable" without string matching."""
+    apart from "authorized but unreachable" without string matching.
+
+    `deadline_expired` is True when the call ran past its time budget (FTF-H012-P3-F1). The
+    connect / TLS / status-line / headers phase past its `deadline` raises this exact type
+    with the mark set, so callers pinned to the exact type keep their behaviour; a body past
+    its `BodyBudget` raises the `BodyTooSlowError` subclass. A caller that owes its own user a
+    "too slow" outcome tests the mark."""
+
+    deadline_expired: bool = False
 
 
 class StreamCutError(OutboundGuardError, ConnectionError):
@@ -79,10 +88,19 @@ class StreamCutError(OutboundGuardError, ConnectionError):
 
 
 class GuardDeadlineError(OutboundGuardError):
-    """A call that ran past its time budget (FTF-H012-P3-F1): the connect / TLS / status line
-    / headers phase past its `deadline`, or a body past its `BodyBudget`. A subclass of
-    `OutboundGuardError`, so existing handlers still see a failed fetch; a caller that owes
-    its own user a "too slow" outcome catches it first."""
+    """A body that ran past its time budget (FTF-H012-P3-F1); the base of
+    `BodyTooSlowError`. A subclass of `OutboundGuardError`, so existing handlers still see a
+    failed fetch. The header phase's expiry is a plain `OutboundGuardError` with
+    `deadline_expired` set (see there): test `deadline_expired`, not this type."""
+
+    deadline_expired = True
+
+
+def header_deadline_error(hostname: str) -> OutboundGuardError:
+    """The header phase past its `deadline`: the exact `OutboundGuardError` type, marked."""
+    exc = OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
+    exc.deadline_expired = True
+    return exc
 
 
 class BodyTooSlowError(GuardDeadlineError):
@@ -568,16 +586,14 @@ def guarded_stream_fetch(
         fired = watchdog.finish()
         if fired:
             conn.close()
-            raise GuardDeadlineError(
-                f"connection to {hostname!r} exceeded the call deadline"
-            ) from None
+            raise header_deadline_error(hostname) from None
         if isinstance(exc, OSError):
             conn.close()
             raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
         raise
     if watchdog.finish():
         conn.close()
-        raise GuardDeadlineError(f"connection to {hostname!r} exceeded the call deadline")
+        raise header_deadline_error(hostname)
     # The body's per-read timeout is the caller's own `timeout` again, not the remainder.
     kept = getattr(conn, "_sovra_sock", None)
     if kept is not None:
@@ -644,14 +660,12 @@ def guarded_fetch(
             response: HTTPResponse = conn.getresponse()
         except (OSError, HTTPException) as exc:
             if watchdog.finish():
-                raise GuardDeadlineError(
-                    f"connection to {hostname!r} exceeded the call deadline"
-                ) from None
+                raise header_deadline_error(hostname) from None
             if isinstance(exc, HTTPException):
                 raise
             raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
         if watchdog.finish():
-            raise GuardDeadlineError(f"connection to {hostname!r} exceeded the call deadline")
+            raise header_deadline_error(hostname)
         kept = getattr(conn, "_sovra_sock", None)
         if kept is not None:
             kept.settimeout(timeout)

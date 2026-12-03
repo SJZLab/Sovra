@@ -7,7 +7,8 @@ a server that drips one byte per interval held a source read -- and the API thre
 open without limit. This proof runs every bound against a REAL local server that drips:
 
   G  the guard (packages/security/outbound_guard.py): a header phase dripped past `deadline` is
-     `GuardDeadlineError`, for the buffered and the streamed fetch; a body past its total, and a
+     an `OutboundGuardError` of that exact type marked `deadline_expired`, for the buffered and
+     the streamed fetch; a body past its total, and a
      streamed body under its rate floor, are `BodyTooSlowError`; an honest fast body with a floor
      is read whole; `None`, NaN, 0, a negative or a bool deadline and a malformed `BodyBudget` are
      refused before any socket; a non-stream fetch refuses a rate floor.
@@ -95,7 +96,7 @@ PAGE = b'{"items": [{"id": 1}, {"id": 2}], "next": null}'
 class _Drip(socketserver.BaseRequestHandler):
     """Answers by path. /hdrip: the status line and headers one byte per 50 ms. /bdrip: headers
     at once, then the body one byte per 100 ms. /cdrip: the same with no Content-Length (the body
-    ends when the connection closes, so a cut body reads as a clean end). /short: 100 bytes of the
+    ends when the connection closes, so a cut body reads as a clean end). /reset: a reset with no answer. /short: 100 bytes of the
     declared body, then a close. /slow: 10 bytes per 100 ms (100 B/s). /fast: a
     200 kB body at once. /rest/*: the same, as a REST page with its version header."""
 
@@ -133,6 +134,11 @@ class _Drip(socketserver.BaseRequestHandler):
                 for byte in body:
                     self.request.sendall(bytes([byte]))
                     time.sleep(0.1)
+            elif mode == "reset":
+                self.request.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, (1).to_bytes(4, "little") * 2
+                )
+                return
             elif mode == "short":
                 self.request.sendall(head + body[:100])
             elif mode == "slow":
@@ -164,6 +170,12 @@ POLICY = ConnectionPolicy(
 )
 
 
+def _header_deadline(got: object) -> bool:
+    """The header phase past its deadline: the exact OutboundGuardError type (FTF-R006-P1a-11
+    pins it), marked deadline_expired."""
+    return type(got) is og.OutboundGuardError and got.deadline_expired is True
+
+
 def timed(call: Callable[[], Any]) -> tuple[Any, float]:
     started = time.monotonic()
     got = outcome(call)
@@ -191,16 +203,16 @@ def part_g() -> None:
     )
     check(
         cid,
-        f"a streamed fetch whose headers drip is GuardDeadlineError near its deadline "
+        f"a streamed fetch whose headers drip is a marked OutboundGuardError near its deadline "
         f"({type(got).__name__}, {took:.2f} s)",
-        isinstance(got, og.GuardDeadlineError) and took < 2.0,
+        _header_deadline(got) and took < 2.0,
     )
     got, took = timed(lambda: og.guarded_fetch(f"{BASE}/hdrip", POLICY, deadline=0.5))
     check(
         cid,
-        f"a buffered fetch whose headers drip is GuardDeadlineError near its deadline "
+        f"a buffered fetch whose headers drip is a marked OutboundGuardError near its deadline "
         f"({type(got).__name__}, {took:.2f} s)",
-        isinstance(got, og.GuardDeadlineError) and took < 2.0,
+        _header_deadline(got) and took < 2.0,
     )
     got, took = timed(
         lambda: drain(
@@ -391,8 +403,8 @@ def part_b() -> None:
         )
         check(
             cid,
-            f"in-boundary stream: dripped headers are GuardDeadlineError ({type(got).__name__}, {took:.2f} s)",
-            isinstance(got, og.GuardDeadlineError) and took < 2.0,
+            f"in-boundary stream: dripped headers are a marked OutboundGuardError ({type(got).__name__}, {took:.2f} s)",
+            _header_deadline(got) and took < 2.0,
         )
         got, took = timed(
             lambda: pb.guarded_fetch_in_boundary(
@@ -598,6 +610,37 @@ def part_s() -> None:
         cid,
         f"a body under the rate floor is source_too_slow well inside the step ({getattr(got, 'code', got)!r}, {took:.2f} s)",
         isinstance(got, si.SourceIngestionError) and got.code == "source_too_slow" and took < 3.0,
+    )
+    # A failure that is not a deadline stays a failure, never "too slow": a refused connection
+    # (nothing listens on the port) and an in-boundary reset.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    closed = probe.getsockname()[1]
+    probe.close()
+    refused_policy = dataclasses.replace(POLICY, allowed_ports=frozenset({closed}))
+    plain = s3.SourceTransport(refused_policy, None, si.StepClock(30.0))
+    got = outcome(lambda: plain.fetch(f"http://127.0.0.1:{closed}/x", refused_policy))
+    check(
+        cid,
+        f"a refused listing connection is a plain transport failure, not source_too_slow "
+        f"({type(got).__name__}: {got})",
+        type(got) is og.OutboundGuardError and not got.deadline_expired,
+    )
+    bounded = s3.SourceTransport(POLICY, _boundary(), si.StepClock(30.0))
+    got = outcome(lambda: bounded.fetch(f"{BASE}/reset", POLICY))
+    check(
+        cid,
+        f"an in-boundary listing the server resets is a plain transport failure, not "
+        f"source_too_slow ({type(got).__name__}: {got})",
+        type(got) is og.OutboundGuardError and not got.deadline_expired,
+    )
+    bounded = s3.SourceTransport(POLICY, _boundary(), si.StepClock(0.6))
+    got = outcome(lambda: bounded.fetch(f"{BASE}/hdrip", POLICY))
+    check(
+        cid,
+        f"an in-boundary listing whose headers drip past the step is source_too_slow "
+        f"({getattr(got, 'code', got)!r})",
+        isinstance(got, si.SourceIngestionError) and got.code == "source_too_slow",
     )
     before = SERVER_STATS["connections"]
     spent = s3.SourceTransport(POLICY, None, si.StepClock(0.0))

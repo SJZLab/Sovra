@@ -92,7 +92,6 @@ from packages.security.outbound_guard import (
     BodyBudget,
     BodyMeter,
     BodyTooSlowError,
-    GuardDeadlineError,
     GuardedResponse,
     OutboundGuardError,
     StreamCutError,
@@ -319,7 +318,8 @@ class BoundaryTransportError(PrivacyBoundaryError):
 class BoundaryDeadlineError(BoundaryTransportError):
     """An in-boundary exchange that ran past its time budget (FTF-H012-P3-F1): the header
     phase past its `deadline`, or the body past its `BodyBudget`. The H006-shaped entry
-    points raise it as `GuardDeadlineError`."""
+    points raise it as an `OutboundGuardError` with `deadline_expired` set (a body as
+    `BodyTooSlowError`)."""
 
     code = "boundary_deadline_exceeded"
 
@@ -1509,7 +1509,9 @@ def _open_for_caller(
             **boundary_profiles(boundary),
         )
     except BoundaryDeadlineError:
-        raise GuardDeadlineError("in-boundary call exceeded its deadline") from None
+        exc = OutboundGuardError("in-boundary call exceeded its deadline")
+        exc.deadline_expired = True
+        raise exc from None
     except BoundaryTransportError:
         raise OutboundGuardError("in-boundary connection failed") from None
     except (PrivacyBoundaryError, SecurityProfileEnforcementError):

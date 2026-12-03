@@ -51,7 +51,6 @@ from packages.security.outbound_guard import (
     FETCH_BODY_S,
     HEADER_DEADLINE_S,
     BodyBudget,
-    GuardDeadlineError,
     GuardedResponse,
     OutboundGuardError,
     guarded_fetch,
@@ -241,8 +240,12 @@ class _GuardedStream:
         reader = getattr(self._response, "read_chunk", None) or self._response.read
         try:
             return bytes(reader(size))
-        except (GuardDeadlineError, BoundaryDeadlineError):
+        except BoundaryDeadlineError:
             raise _too_slow() from None
+        except OutboundGuardError as exc:
+            if exc.deadline_expired:
+                raise _too_slow() from None
+            raise
 
     def close(self) -> None:
         self._response.close()
@@ -311,8 +314,12 @@ class SourceTransport:
                 body_budget=body,
                 **boundary_profiles(self.boundary),
             )
-        except (GuardDeadlineError, BoundaryDeadlineError):
+        except BoundaryDeadlineError:
             raise _too_slow() from None
+        except OutboundGuardError as exc:
+            if exc.deadline_expired:
+                raise _too_slow() from None
+            raise
         except BoundaryTransportError:
             raise OutboundGuardError("in-boundary source request failed") from None
         return GuardedResponse(
@@ -347,8 +354,12 @@ class SourceTransport:
                 body_budget=body,
                 **boundary_profiles(self.boundary),
             )
-        except (GuardDeadlineError, BoundaryDeadlineError):
+        except BoundaryDeadlineError:
             raise _too_slow() from None
+        except OutboundGuardError as exc:
+            if exc.deadline_expired:
+                raise _too_slow() from None
+            raise
         return _GuardedStream(_BoundaryAdapter(stream))
 
 
@@ -376,7 +387,9 @@ def _refusal(exc: BaseException) -> SourceIngestionError:
     ):
         # An undeclared source is an external route: the boundary's profile refuses it.
         return SourceIngestionError("source_outside_boundary")
-    if isinstance(exc, GuardDeadlineError | BoundaryDeadlineError):
+    if isinstance(exc, BoundaryDeadlineError) or (
+        isinstance(exc, OutboundGuardError) and exc.deadline_expired
+    ):
         return _too_slow()
     if isinstance(exc, OutboundGuardError | BoundaryTransportError | OSError | HTTPException):
         return SourceIngestionError("source_unavailable", transient=True)
