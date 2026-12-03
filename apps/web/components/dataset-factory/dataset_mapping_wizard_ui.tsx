@@ -1688,6 +1688,7 @@ function Inner({
   // FTF-UX07: a retry keeps the error and its Reload button on screen (busy) until it settles,
   // then focus goes to the versions heading or back to the error, and the result is announced.
   const [versionsRetrying, setVersionsRetrying] = useState(false);
+  const [sheetsRetrying, setSheetsRetrying] = useState(false);
   const retryPending = useRef(false);
   const loadVersions = useCallback(
     async (retry = false) => {
@@ -1841,9 +1842,11 @@ function Inner({
   }
 
   // FTF-H011-P7: the XLSX worksheet picker reads the server's listing of importable sheets.
-  async function loadSheets() {
+  // FTF-UX07: a sheets retry keeps the error and a busy Try again on screen until it settles.
+  async function loadSheets(inPlace = false) {
     const mine = ++sheetSeq.current;
-    setSheets({ state: "loading" });
+    if (inPlace) setSheetsRetrying(true);
+    else setSheets({ state: "loading" });
     try {
       const r = await call(`${base}/mapping-worksheets`, {
         method: "POST",
@@ -2561,7 +2564,11 @@ function Inner({
         {sheets.state === "error" ? (
           <div data-testid="sheets-error">
             <AlertMessage error={sheets.error} locale={locale} testId="sheets-alert" />
-            <Button onClick={() => void loadSheets()} data-testid="sheets-retry">
+            <Button
+              onClick={() => void loadSheets(true).finally(() => setSheetsRetrying(false))}
+              busy={sheetsRetrying}
+              data-testid="sheets-retry"
+            >
               {tr("tryAgain", locale)}
             </Button>
           </div>
@@ -3563,7 +3570,7 @@ function Inner({
           <Button
             variant="primary"
             data-testid="save-mapping"
-            disabled={saving}
+            busy={saving}
             disabledReason={previewCurrent ? undefined : tr("needPreviewFirst", locale)}
             onClick={() => void save()}
           >
@@ -3639,7 +3646,8 @@ function Inner({
                 {preview.state === "ok" ? <p>{tr("previewMismatch", locale)}</p> : null}
                 <Button
                   onClick={() => void runPreview(m.mappingDocument)}
-                  disabled={preview.state === "loading" || m.mappingDocument === null}
+                  busy={preview.state === "loading"}
+                  disabled={m.mappingDocument === null}
                   data-testid="preview-version"
                 >
                   {tr("previewAgain", locale)}
@@ -3743,7 +3751,8 @@ function Inner({
               <Button
                 variant="primary"
                 data-testid="approve-button"
-                disabled={deciding !== ""}
+                busy={deciding === "approve"}
+                disabled={deciding === "reject"}
                 disabledReason={decisionPreviewMatches ? undefined : tr("needPreviewFirst", locale)}
                 onClick={() => void decide("approve")}
               >
@@ -3752,7 +3761,8 @@ function Inner({
               <Button
                 variant="danger"
                 data-testid="reject-button"
-                disabled={deciding !== ""}
+                busy={deciding === "reject"}
+                disabled={deciding === "approve"}
                 onClick={(e) => {
                   const found = decisionProblems("reject");
                   setProblems(found);
@@ -3781,7 +3791,7 @@ function Inner({
                 <Button
                   variant="danger"
                   data-testid="confirm-reject"
-                  disabled={deciding !== ""}
+                  busy={deciding === "reject"}
                   onClick={() => void decide("reject")}
                 >
                   {tr("confirmReject", locale)}
