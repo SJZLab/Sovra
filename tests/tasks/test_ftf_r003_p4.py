@@ -618,9 +618,15 @@ def run_suite() -> None:
         receipt.get("status") == "completed"
         and receipt.get("config_sha256") == t2.sha(job / "axolotl" / "config.yml")
         and receipt.get("training_config_sha256") == job.name
-        and type(receipt.get("final_loss")) is float,
+        and type(receipt.get("final_loss")) is float
+        and receipt.get("gpu_indices") == [],
     )
     publication = job / "publication.json"
+    check(
+        "the receipt names the published artifact by its manifest hash",
+        receipt.get("artifact_manifest_sha256")
+        == sv._publish(job / "output", None).manifest_sha256,
+    )
     check(
         "the receipt names the publication by hash",
         receipt.get("publication_sha256") == t2.sha(publication),
@@ -728,7 +734,8 @@ def run_suite() -> None:
         f"a lease lost while training: FAILED lease_lost (got {failed})",
         exit_code == cli.EXIT_BLOCKED
         and failed.get("status") == "FAILED"
-        and failed.get("code") == "lease_lost",
+        and failed.get("code") == "lease_lost"
+        and failed.get("reason") == "the_worker_no_longer_holds_its_lease",
     )
     check("...the trainer had been launched", len(launches(record)) == 1)
     check(
@@ -789,6 +796,25 @@ def edges_suite() -> None:
     for device in ("CPU", "cuda ", "tpu", ""):
         check(f"device {device!r}: device_invalid", direct(device=device).code == "device_invalid")
     check("a valid request reaches the lease (no key here)", direct().code == "key_not_configured")
+    # A run's own refusal keeps its state exactly: only "blocked" is BLOCKED, anything else FAILED.
+    ready = Store()
+    for state, status in (("blocked", "BLOCKED"), ("failed", "FAILED"), ("Blocked", "FAILED")):
+        error = sv.AxolotlRunError("gpu_unavailable", "stand_in", state=state)
+        with unittest.mock.patch.object(tj, "supervise_axolotl_run", side_effect=error):
+            outcome = tj.run_compiled_job(
+                tj.JobRequest(
+                    organization_id=uuid.UUID(ORG), project_id=PROJECT, job_id=JOB,
+                    lease_id=LEASE, holder_ref=HOLDER, worker_id=WORKER, job_directory=job,
+                    inputs_sha256=digest, device="cpu",
+                ),
+                server_key=KEY, store=ready, leased_device_uuid=lambda: None,
+                profiles=lambda: None, interpreter="/nonexistent",
+            )  # fmt: skip
+        check(
+            f"a run refusal of state {state!r} is {status} with its code and reason",
+            (outcome.status, outcome.code, outcome.reason)
+            == (status, "gpu_unavailable", "stand_in"),
+        )
     owned, owned_digest = owned_job(ORG, PROJECT)
     check(
         "a project id differing only in case is another project's",
@@ -1105,6 +1131,19 @@ def _profile_row(**over: Any) -> Any:
 NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 
 
+def _blocked_profile() -> Any:
+    from workers.training.nvidia_environment_validation import BlockedEnvironment, ProbeOutcome
+
+    return BlockedEnvironment(
+        status="BLOCKED",
+        failed_probe="nvidia_smi",
+        code="nvidia_smi_missing",
+        detail="nvidia-smi is not installed",
+        failed_probes=("nvidia_smi",),
+        probes=(ProbeOutcome(probe="nvidia_smi", status="failed", code="nvidia_smi_missing"),),
+    )
+
+
 def profiles_suite() -> None:
     from sqlalchemy.dialects import postgresql
 
@@ -1165,7 +1204,7 @@ def profiles_suite() -> None:
             ("an unreadable profile", _profile_row(profile_json={"status": "SUPPORTED"}), "GPU-1"),
             (
                 "a blocked profile under a SUPPORTED status",
-                _profile_row(profile_json={**_profile_row().profile_json, "status": "BLOCKED"}),
+                _profile_row(profile_json=json.loads(json.dumps(_blocked_profile().to_dict()))),
                 "GPU-1",
             ),
         ):
