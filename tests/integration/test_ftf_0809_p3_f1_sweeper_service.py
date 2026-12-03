@@ -26,6 +26,11 @@ Phase 2 (a compute process appears):
   names it.
 - A device with a compute process and no lease is alerted `unattributed_gpu_process` by its UUID.
 - No pid from the listing appears in any log line or the liveness file.
+- The held lease is unresolved work: the service turns unhealthy, its health check prints
+  `sweeper attention` and the liveness file says ATTENTION.
+Phase 3 (the busy device frees, a process stays on an unleased device):
+- The held lease is released and CLEARED, and the service is healthy again although the
+  unattributed_gpu_process alert keeps being raised (information, not unresolved work).
 
 Run as CI does, after tests/integration/test_ftf_0809_p3_sweeper_service.py in the same job (it
 reuses that job's Factory image when present):
@@ -100,6 +105,16 @@ def container(env: dict[str, str], service: str) -> str:
 
 def health(cid: str) -> str:
     return sh(["docker", "inspect", "-f", "{{.State.Health.Status}}", cid]).stdout.strip()
+
+
+def health_output(cid: str) -> str:
+    """The last healthcheck's printed reason (`sweeper <reason>`)."""
+    out = sh(["docker", "inspect", "-f", "{{json .State.Health.Log}}", cid]).stdout
+    try:
+        log = json.loads(out) or []
+    except ValueError:
+        return ""
+    return str(log[-1].get("Output", "")).strip() if log else ""
 
 
 def psql(env: dict[str, str], sql: str) -> str:
@@ -403,7 +418,46 @@ def run(base: dict[str, str]) -> None:
         bool(raw) and bool(live) and not any(pid in raw + live for pid in PIDS),
         [pid for pid in PIDS if pid in raw + live],
     )
-    print(f"(phase 2 health, not pinned: {health(cid)})", flush=True)
+    check(
+        "A1",
+        "...the held lease is unresolved work: the sweeper turns unhealthy and its health check "
+        "says why (`sweeper attention`, not `blocked`)",
+        wait_for(lambda: health(cid) == "unhealthy", 120)
+        and health_output(cid) == "sweeper attention",
+        (health(cid), health_output(cid)),
+    )
+    live = sh(["docker", "exec", cid, "cat", "/run/sovra-sweeper/liveness.json"]).stdout
+    lines = pass_lines(env)
+    check(
+        "A2",
+        "...the liveness file says ATTENTION and the pass line carries health ATTENTION and "
+        "needs_attention",
+        '"ATTENTION"' in live
+        and bool(lines)
+        and lines[-1].get("health") == "ATTENTION"
+        and lines[-1].get("needs_attention") is True,
+        (live, lines[-1:]),
+    )
+
+    # --- phase 3: the busy device frees; a process on the unleased device remains ---
+    listing(env, "apps", f"{device(9)}, {PIDS[1]}\n")
+    cleared = wait_for(lambda: record_state(env, l2) == "CLEARED:false", 2 * EVERY + 90)
+    check(
+        "A3",
+        "the device frees: a later pass releases the held lease and CLEARs its record",
+        cleared and lease_state(env, l2) == "released",
+        (lease_state(env, l2), record_state(env, l2)),
+    )
+    check(
+        "A4",
+        "...and the sweeper is healthy again although an unattributed_gpu_process alert keeps "
+        "being raised (information, not the sweeper's unresolved work)",
+        wait_for(lambda: health(cid) == "healthy", 120)
+        and health_output(cid) == "sweeper healthy"
+        and pass_lines(env)[-1].get("gpu_processes", {}).get("unattributed_devices") == 1
+        and pass_lines(env)[-1].get("health") == "SWEPT",
+        (health(cid), health_output(cid), pass_lines(env)[-1:]),
+    )
 
 
 def main() -> int:

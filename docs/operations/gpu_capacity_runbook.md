@@ -109,7 +109,10 @@ FTF-H018 lands.
   pass releases never-beaten leases and re-drives the open local records of the organizations it is
   configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
   killed before CLEARED) through the same verified path. A record it cannot clear raises a
-  `sweeper_alert` and the pass needs attention. A pass that overruns its deadline writes one
+  `sweeper_alert`, the pass needs attention and the service turns unhealthy: its health check
+  prints `sweeper attention` for unresolved work and `sweeper blocked` for a sweeper that cannot
+  work. A compute process on a device no swept lease holds is alerted but leaves the service
+  healthy. A pass that overruns its deadline writes one
   `pass_overrun` alert to stderr and exits, and the restart policy applies. Coverage limits: a host
   sweeps only the organizations listed in its SOVRA_SWEEP_ORGANIZATIONS, so an organization not
   listed for any host is not swept. The deployment must set that list; an empty list is unhealthy

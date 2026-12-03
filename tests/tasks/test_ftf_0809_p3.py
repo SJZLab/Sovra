@@ -937,8 +937,8 @@ def section_m() -> None:
         ),
         (
             "M8 a BLOCKED pass healthy",
-            "    return status == SWEPT and 0 <= now - at",
-            "    return 0 <= now - at",
+            '    if (status,) == (SWEPT,):\n        return "healthy"\n',
+            '    if True:\n        return "healthy"\n',
         ),
         (
             "M9 extra keys accepted",
@@ -971,7 +971,7 @@ def section_m() -> None:
         ),
         (
             "M13 no liveness written",
-            '                _write_liveness(liveness, str(line["status"]), time.time())\n',
+            '                _write_liveness(liveness, result.health, time.time())\n',
             "                pass\n",
         ),
         (

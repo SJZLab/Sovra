@@ -818,6 +818,178 @@ def section_g(module: Any = worker) -> list[bool]:
     return flags
 
 
+# --- H: unresolved work makes the deployed sweeper unhealthy; an unattributed process does not ---
+
+
+def section_h(sweeper: Any = sw, cli: Any = worker) -> list[bool]:
+    flags: list[bool] = []
+
+    def pin(tag: str, description: str, condition: bool) -> None:
+        flags.append(condition)
+        if sweeper is REAL_SW and cli is worker:
+            check(tag, description, condition)
+
+    now = 1_000_000.0
+    for status, reason in (
+        ("SWEPT", "healthy"),
+        ("ATTENTION", "attention"),
+        ("BLOCKED", "blocked"),
+        ("WHATEVER", "unreadable"),
+    ):
+        text = json.dumps({"at": now - 5, "status": status})
+        pin(
+            f"H1 {status}",
+            f"a liveness file saying {status} reads `{reason}`",
+            sweeper.liveness_reason(text, now, 10) == reason
+            and sweeper.liveness_healthy(text, now, 10) is (reason == "healthy"),
+        )
+    pin(
+        "H1 stale",
+        "an old SWEPT reads `stale`",
+        sweeper.liveness_reason(json.dumps({"at": now - 31, "status": "SWEPT"}), now, 10)
+        == "stale",
+    )
+
+    async def no_sleep(_s: float) -> None:
+        return None
+
+    def sweep(store: Store, leases: Leases, answer: str) -> tuple[int, dict[str, Any], str]:
+        saved = {
+            n: getattr(cli, n)
+            for n in (
+                "UNBEATEN_CLAIMS",
+                "LEASE_STORE",
+                "RECONCILIATION_STORE",
+                "SWEEP_SLEEP",
+                "RealHostAccess",
+            )
+        }
+        cli.UNBEATEN_CLAIMS = lambda environ, org: Claims(leases)
+        cli.LEASE_STORE = lambda environ, org: types.SimpleNamespace(
+            get=leases.get, active_device_uuids=lambda: frozenset()
+        )
+        cli.RECONCILIATION_STORE = lambda environ, org, scope: store
+        cli.SWEEP_SLEEP = no_sleep
+        cli.RealHostAccess = lambda: ProbeHost(answer)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "liveness.json")
+            try:
+                with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    rc = cli.main(
+                        [
+                            "device-lease",
+                            "sweep",
+                            "--organization-id",
+                            ORG,
+                            "--passes",
+                            "1",
+                            "--every",
+                            "10",
+                        ],
+                        env={"SOVRA_SWEEP_LIVENESS_FILE": live, "PATH": ""},
+                    )
+            finally:
+                for n, v in saved.items():
+                    setattr(cli, n, v)
+            content = Path(live).read_text(encoding="utf-8") if os.path.exists(live) else "{}"
+        lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+        passes = [x for x in lines if "gpu_processes" in x]
+        return rc, (passes[-1] if passes else {}), json.loads(content).get("status", "")
+
+    # Unresolved: a record with no holder to bind (its lease row is gone).
+    lease = lease_id(30)
+    store, leases = Store(), Leases()
+    store.rows[f"{ORG}/{lease}/{lease}"] = record(lease)
+    rc, line, live = sweep(store, leases, "")
+    pin(
+        "H2",
+        f"a pass that leaves an orphan unresolved: liveness ATTENTION (unhealthy), the pass line "
+        f"says health ATTENTION and needs_attention, exit 3 ({rc}, {line.get('health')}, {live})",
+        live == "ATTENTION"
+        and line.get("health") == "ATTENTION"
+        and line.get("status") == "SWEPT"
+        and line.get("needs_attention") is True
+        and rc == 3,
+    )
+    # Information only: a compute process on a device no swept lease holds.
+    rc, line, live = sweep(Store(), Leases(), f"{GPU_X}, {PID}\n")
+    pin(
+        "H3",
+        f"an unattributed_gpu_process alert alone leaves the sweeper healthy (liveness SWEPT), "
+        f"while the pass line still says needs_attention ({line.get('health')}, {live})",
+        live == "SWEPT"
+        and line.get("health") == "SWEPT"
+        and line.get("needs_attention") is True
+        and line.get("gpu_processes", {}).get("unattributed_devices") == 1,
+    )
+    rc, line, live = sweep(Store(), Leases(), "")
+    pin(
+        "H4",
+        "a clean pass: SWEPT, healthy, needs_attention false, exit 0",
+        live == "SWEPT" and line.get("needs_attention") is False and rc == 0,
+    )
+    store = Store()
+    store.fail_list = True
+    rc, line, live = sweep(store, Leases(), "")
+    pin(
+        "H5",
+        f"a store that cannot be read: BLOCKED, never ATTENTION ({line.get('health')}, {live})",
+        live == "BLOCKED" and line.get("health") == "BLOCKED",
+    )
+    return flags
+
+
+def section_hc() -> None:
+    """The container healthcheck prints its one content-free reason."""
+    with tempfile.TemporaryDirectory() as tmp:
+        live = os.path.join(tmp, "liveness.json")
+        import time as _time
+
+        for status, reason, code in (
+            ("SWEPT", "healthy", 0),
+            ("ATTENTION", "attention", 1),
+            ("BLOCKED", "blocked", 1),
+        ):
+            Path(live).write_text(json.dumps({"at": _time.time(), "status": status}))
+            done = subprocess.run(
+                [sys.executable, str(ROOT / "infra/internal/factory/sweeper_health.py")],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": f"{ROOT}:{ROOT / 'apps' / 'api'}",
+                    "SOVRA_SWEEP_LIVENESS_FILE": live,
+                    "SOVRA_SWEEP_EVERY_SECONDS": "10",
+                },
+            )
+            check(
+                f"H6 {status}",
+                f"the healthcheck on {status}: exit {code}, prints `sweeper {reason}` "
+                f"({done.returncode}, {done.stdout.strip()!r}, {done.stderr[-200:]!r})",
+                done.returncode == code and done.stdout.strip() == f"sweeper {reason}",
+            )
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "infra/internal/factory/sweeper_health.py")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env={
+                **os.environ,
+                "PYTHONPATH": f"{ROOT}:{ROOT / 'apps' / 'api'}",
+                "SOVRA_SWEEP_LIVENESS_FILE": os.path.join(tmp, "absent.json"),
+            },
+        )
+        check(
+            "H6 missing",
+            "a missing liveness file: exit 1, `sweeper unreadable`",
+            done.returncode == 1 and done.stdout.strip() == "sweeper unreadable",
+        )
+
+
 # --- M -----------------------------------------------------------------------------------------------
 
 
@@ -912,7 +1084,52 @@ def section_m() -> None:
         except Exception:  # noqa: BLE001 -- a mutant that crashes is red
             flags = [False]
         check(tag, f"{tag}: some pinned outcome turns RED", not all(flags))
+    for tag, old, new in (
+        (
+            "M16 unresolved work left healthy",
+            "        return ATTENTION if self.unresolved else SWEPT\n",
+            "        return SWEPT\n",
+        ),
+        (
+            "M17 an unattributed process flips health",
+            "        return ATTENTION if self.unresolved else SWEPT\n",
+            "        return ATTENTION if self.unresolved or self.needs_attention else SWEPT\n",
+        ),
+        (
+            "M18 ATTENTION read as healthy",
+            '    if (status,) == (SWEPT,):\n        return "healthy"\n    if (status,) == (ATTENTION,):\n        return "attention"\n',
+            '    if status in (SWEPT, ATTENTION):\n        return "healthy"\n',
+        ),
+        (
+            "M19 a BLOCKED pass reported as ATTENTION",
+            "        if (self.status,) == (BLOCKED,):\n            return BLOCKED\n        return ATTENTION",
+            "        return ATTENTION",
+        ),
+    ):
+        mutant = _mutant(path, "sweeper_mutant_f1h", old, new)
+        saved_sweeper = worker.sweeper
+        worker.sweeper = mutant
+        try:
+            flags = section_h(mutant, worker)
+        except Exception:  # noqa: BLE001
+            flags = [False]
+        finally:
+            worker.sweeper = saved_sweeper
+        check(tag, f"{tag}: some pinned outcome turns RED", not all(flags))
     main_path = "workers/training/__main__.py"
+    for tag, old, new in (
+        (
+            "M20 the liveness file records the status, not the health",
+            "                _write_liveness(liveness, result.health, time.time())\n",
+            '                _write_liveness(liveness, str(line["status"]), time.time())\n',
+        ),
+    ):
+        mutant = _mutant(main_path, "worker_mutant_f1h", old, new)
+        try:
+            flags = section_h(sw, mutant)
+        except Exception:  # noqa: BLE001
+            flags = [False]
+        check(tag, f"{tag}: some pinned outcome turns RED", not all(flags))
     for tag, old, new in (
         (
             "M15 the sweeper parses the listing itself (the pid leaks)",
@@ -948,6 +1165,8 @@ def main() -> None:
         section_a()
         section_w()
         section_g()
+        section_h()
+        section_hc()
         section_m()
     if FAILURES:
         print("\n".join(FAILURES))

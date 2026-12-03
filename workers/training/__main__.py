@@ -1661,7 +1661,7 @@ def _device_lease_sweep(
             attention += result.needs_attention
             last = result
             if liveness:
-                _write_liveness(liveness, str(line["status"]), time.time())
+                _write_liveness(liveness, result.health, time.time())
 
     try:
         asyncio.run(run())

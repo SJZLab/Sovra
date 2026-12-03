@@ -99,6 +99,9 @@ MAX_PASSES: Final = 100_000
 
 SWEPT: Final = "SWEPT"
 BLOCKED: Final = "BLOCKED"
+# FTF-0809-P3-F1: a local pass that ran but left unresolved work (an orphan it could not clear):
+# not BLOCKED (the sweeper works), not healthy (an operator must reconcile).
+ATTENTION: Final = "ATTENTION"
 PROVIDER: Final = "byoc_kubernetes"
 
 CLASSES: Final = (
@@ -986,15 +989,43 @@ class LocalSweepResult:
     def needs_attention(self) -> bool:
         return bool(self.alerts) or any(r.needs_attention for _o, r in self.organizations)
 
-    def to_dict(self) -> dict[str, object]:
-        # No organization swept means none was configured (that pass raised its alert).
-        return {
-            # BLOCKED when no organization is configured or any configured one is BLOCKED.
-            "status": BLOCKED
-            if not self.organizations
+    @property
+    def status(self) -> str:
+        # BLOCKED when no organization is configured (that pass raised its alert), any configured
+        # one is BLOCKED, or the GPU check could not attribute.
+        if (
+            not self.organizations
             or any((r.status,) == (BLOCKED,) for _org, r in self.organizations)
             or self.gpu_blocked
-            else SWEPT,
+        ):
+            return BLOCKED
+        return SWEPT
+
+    @property
+    def unresolved(self) -> bool:
+        """FTF-0809-P3-F1: an orphan this pass could not clear (a terminate that did not verify, a
+        record with no holder to bind, a re-drive that failed)."""
+        return any(
+            (f.classification,) == ("orphan_unresolved",)
+            for _org, r in self.organizations
+            for f in r.findings
+        )
+
+    @property
+    def health(self) -> str:
+        """What the liveness file records: BLOCKED (the sweeper could not work: configuration,
+        store or probe), ATTENTION (it worked and left unresolved work) or SWEPT. An
+        `unattributed_gpu_process` alert alone is information about another process, not the
+        sweeper's unresolved work, and leaves it SWEPT."""
+        if (self.status,) == (BLOCKED,):
+            return BLOCKED
+        return ATTENTION if self.unresolved else SWEPT
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "health": self.health,
+            "needs_attention": self.needs_attention,
             "provider": LOCAL,
             "organizations": [
                 {"organization_id": org, **result.to_dict()} for org, result in self.organizations
@@ -1016,18 +1047,36 @@ GPU_UUID: Final = re.compile(r"GPU-[0-9a-fA-F-]{8,64}")
 LIVENESS_STALE_FACTOR: Final = 3
 
 
-def liveness_healthy(text: str, now: float, every: float) -> bool:
-    """FTF-0809-P3: whether a liveness file's content says the sweeper is alive and swept."""
+# FTF-0809-P3-F1: why the health check passes or fails, content-free, so an operator can tell
+# unresolved orphan work (`attention`) from a sweeper that cannot work (`blocked`).
+LIVENESS_REASONS: Final = ("healthy", "attention", "blocked", "stale", "unreadable")
+
+
+def liveness_reason(text: str, now: float, every: float) -> str:
+    """FTF-0809-P3-F1: one of LIVENESS_REASONS for a liveness file's content."""
     try:
         data = json.loads(text)
     except ValueError:
-        return False
+        return "unreadable"
     if not isinstance(data, dict) or set(data) != {"at", "status"}:
-        return False
+        return "unreadable"
     at, status = data["at"], data["status"]
     if isinstance(at, bool) or not isinstance(at, int | float):
-        return False
-    return status == SWEPT and 0 <= now - at <= every * LIVENESS_STALE_FACTOR
+        return "unreadable"
+    if not 0 <= now - at <= every * LIVENESS_STALE_FACTOR:
+        return "stale"
+    if (status,) == (SWEPT,):
+        return "healthy"
+    if (status,) == (ATTENTION,):
+        return "attention"
+    if (status,) == (BLOCKED,):
+        return "blocked"
+    return "unreadable"
+
+
+def liveness_healthy(text: str, now: float, every: float) -> bool:
+    """FTF-0809-P3: whether a liveness file's content says the sweeper is alive and swept."""
+    return liveness_reason(text, now, every) == "healthy"
 
 
 class GpuProcessesAbsent(Exception):
