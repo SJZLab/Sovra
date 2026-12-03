@@ -1778,7 +1778,10 @@ paths:
             `source_outside_boundary`, `source_refused_by_policy`, `source_credential_unavailable`
             or `source_unexpected_response`.
         '503':
-          description: '`source_unavailable`, `secret_manager_unavailable` or `storage_not_configured`.'
+          description: >-
+            `source_unavailable`, `source_too_slow` (the source did not answer the pin inside the
+            240 s step budget, or sent its body below 32 KiB/s), `secret_manager_unavailable` or
+            `storage_not_configured`.
     get:
       summary: The connection's ingestions, newest first (held-out ones hidden from `ml_engineer`).
       operationId: listDatasetSourceIngestions
@@ -1880,7 +1883,11 @@ paths:
         `capturing` (more to do), `blocked` (an outage in `last_error`; run again to resume),
         `completed` (`dataset_id`) or `failed` (`failure_code`). A completed or failed ingestion is
         returned unchanged. Every step re-checks the grant (`source_revoked`) and the 24 h window
-        (`ingestion_expired`).
+        (`ingestion_expired`). A step's source reads take at most 240 s; past half of that it
+        ends after the part it stored. `source_too_slow` blocks a step whose source sent a body
+        below 32 KiB/s on average over 20 s, or could not deliver one 8 MiB part inside the 240 s:
+        such a source cannot be ingested, and `stalled_steps` counts the blocked steps that stored
+        nothing (FTF-H012-P3-F1).
       operationId: runDatasetSourceIngestion
       responses:
         '200':
