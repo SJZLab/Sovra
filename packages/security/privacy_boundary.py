@@ -1260,7 +1260,7 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         if (
             (self._response.length or 0) > 0
             and amt != 0
-            and (not data or ended or (amt is not None and len(data) < amt))
+            and (not data or (amt is None and ended) or (amt is not None and len(data) < amt))
         ):
             raise BoundaryTransportError("in-boundary response ended early") from None
         return data

@@ -321,16 +321,15 @@ def resolve_private_s3_object(
     active_policy = policy or default_private_s3_resolver_policy()
     # FTF-H027-P4c: a known size bounds the read, so an oversized or endless body is
     # refused after expected+1 bytes instead of filling memory.
-    size_limit: dict[str, Any] = (
-        {} if expected_size_bytes is None else {"max_bytes": expected_size_bytes}
-    )
+    size_limit = {} if expected_size_bytes is None else {"max_bytes": expected_size_bytes}
     # FTF-H012-P3-F1: an artifact is read whole, so a large one gets a body total sized from
     # its expected size at ARTIFACT_MIN_RATE_BPS; below that the guard's default holds.
+    large: dict[str, BodyBudget] = {}
     if (
         expected_size_bytes is not None
         and expected_size_bytes / ARTIFACT_MIN_RATE_BPS > FETCH_BODY_S
     ):
-        size_limit["body_budget"] = BodyBudget(total_s=expected_size_bytes / ARTIFACT_MIN_RATE_BPS)
+        large["body_budget"] = BodyBudget(total_s=expected_size_bytes / ARTIFACT_MIN_RATE_BPS)
     try:
         response: GuardedResponse = fetch(
             signed.url,
@@ -339,6 +338,7 @@ def resolve_private_s3_object(
             headers=signed.headers,
             timeout=timeout,
             **size_limit,
+            **large,
         )
     except OutboundPolicyError:
         raise DestinationRefusedError(
