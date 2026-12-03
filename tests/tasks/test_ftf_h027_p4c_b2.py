@@ -644,6 +644,7 @@ def test_route() -> None:
 
 CRUD = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_crud.py"
 ROUTES = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_routes.py"
+SCHEMA = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_schema.py"
 HELPER = ROOT / "packages" / "security" / "boundary_refusal.py"
 SECRETS = ROOT / "packages" / "litellm_client" / "secret_manager_integration.py"
 
@@ -677,7 +678,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"    except OutboundPolicyError:\n        raise SecretBackendRefusedError\(",
         "    except ZeroDivisionError:\n        raise SecretBackendRefusedError(",
     ),
-    (CRUD, "MLflow on the wrong surface", r'"mlflow": "registry"', '"mlflow": "data"'),
+    (SCHEMA, "MLflow on the wrong surface", r'"mlflow": "registry"', '"mlflow": "data"'),
     (CRUD, "Argilla probe on another surface", r'surface="review"', 'surface="registry"'),
     (
         CRUD,
@@ -715,7 +716,10 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         CRUD,
         "a boundary refusal recorded as unhealthy",
-        r"        if pb\.BOUNDARY_ENV_VAR in os\.environ:\n"
+        r"        if boundary is not None:\n"
+        r"            # Past the caller's own shape check, a denial under an enforced boundary is"
+        r" the\n"
+        r"            # boundary's \(it recorded its refusal event\)\.\n"
         r"            raise ComponentBindingNotPermittedError\(\) from None\n",
         "",
     ),
