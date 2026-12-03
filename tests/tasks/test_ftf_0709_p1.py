@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import tempfile
+import unittest.mock
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,10 @@ from workers.training import training_run  # noqa: E402
 from workers.training.adapters.axolotl_adapter import preflight_step  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.auto_config_rule_table import RULE_TABLE  # noqa: E402
-from workers.training.auto_input_derivation import DerivedModelFacts  # noqa: E402
+from workers.training.auto_input_derivation import (  # noqa: E402
+    AutoInputDerivationError,
+    DerivedModelFacts,
+)
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     SupportedNvidiaProfile,
     validate_nvidia_environment,
@@ -250,6 +254,17 @@ def gate_suite() -> None:
         judge(doc(precision__compute_dtype="fp16"), facts(), headers(), no_bf16).compute_dtype
         == "fp16",
     )
+    for variant in ("BF16", " bf16", "bf16 ", "Fp16"):
+        refused(
+            f"G3d compute dtype {variant!r} is not a qualified spelling",
+            "qlora_compute_dtype_unsupported",
+            "qlora_computes_in_bf16_or_fp16_only",
+            "blocked",
+            doc(precision__compute_dtype=variant),
+            facts(),
+            headers(),
+            profile,
+        )
     refused(
         "G4 compute capability 7.0",
         "qlora_device_unsupported",
@@ -405,6 +420,60 @@ def gate_suite() -> None:
         facts(parameter_count=70_000_000_000),
         headers(),
         profile,
+    )
+    expect(
+        "G9 no SUPPORTED profile at the gate",
+        lambda: qe.qlora_eligibility_of(doc(), None, None),  # type: ignore[arg-type]
+        "qlora_device_unsupported",
+        "no_qualified_gpu",
+        "blocked",
+    )
+    with unittest.mock.patch.object(
+        qe, "derive_model_facts", side_effect=AutoInputDerivationError("chat_template_missing")
+    ):
+        expect(
+            "G10 an underivable model fact is refused, never defaulted",
+            lambda: qe.qlora_eligibility_of(doc(), None, profile),  # type: ignore[arg-type]
+            "qlora_model_unsupported",
+            "model_facts_chat_template_missing",
+            "failed",
+        )
+    # The overrun that comes only from activations: a 7B base, micro batch 4 x 4096 tokens and
+    # gradient checkpointing OFF needs ~73.9 GiB under FTF-0702's rule, more than the 72 GiB an
+    # 80 GiB card may use; the same job with checkpointing ON needs ~14.4 GiB and fits. The gate
+    # must read the job's own checkpointing setting (pre-review F13).
+    off = doc(
+        hyperparameters={
+            "micro_batch_size": 4,
+            "max_seq_length": 4096,
+            "gradient_checkpointing": False,
+        }
+    )
+    on = doc(
+        hyperparameters={
+            "micro_batch_size": 4,
+            "max_seq_length": 4096,
+            "gradient_checkpointing": True,
+        }
+    )
+    seven_b = facts(parameter_count=7_000_000_000)
+    check(
+        "G7d the activation-only case straddles the usable bytes",
+        peak(on, seven_b) <= usable < peak(off, seven_b),
+    )
+    refused(
+        "G7d with checkpointing off the activations overrun the card",
+        "qlora_memory_overrun",
+        "peak_bytes_exceed_usable_device_memory",
+        "blocked",
+        off,
+        seven_b,
+        headers(),
+        profile,
+    )
+    check(
+        "G7e the same job with checkpointing on fits",
+        judge(on, seven_b, headers(), profile).required_bytes == peak(on, seven_b),
     )
     # order: the model is judged before the memory (a model that cannot be quantized is not a
     # memory question), the device before the model
@@ -642,6 +711,17 @@ def wiring_suite() -> None:
         "base_layer_is_not_4bit",
     )
     check("W4b the trainer never launched", not (f_record / "launched").exists())
+    # The gate is chosen by the exact method name: a config whose method is spelled "QLoRA" is not
+    # a QLoRA job and never reaches the gate; the compiler refuses its unknown method.
+    spelled = fix.build(
+        method="qlora", dtype="bf16", edit=lambda d: d.__setitem__("method", "QLoRA")
+    )
+    s_record = Path(tempfile.mkdtemp(prefix="ftf0709-ws-"))
+    expect(
+        "W6 a method spelled QLoRA is not routed to the gate",
+        lambda: gpu_run(spelled, s_record),
+        "method_not_supported",
+    )
     check(
         "W5 run_training_job's QLoRA gate is the one in qlora_eligibility",
         training_run.qlora_eligibility_of is qe.qlora_eligibility_of,

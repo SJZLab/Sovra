@@ -10099,12 +10099,22 @@ FTF-0801:
   proving_symbol: ''
   proving_test: ''
 FTF-0802:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Worker heartbeat
-  evidence_hash: ''
+  evidence_hash: 22d934a3f2605feef4d248039e86357e0a9c35e2
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-03 as a whole task (L2, round 2; certifier session_01TEaAUyrT9KwtwjMjVASuDr;
+    PRs #1217 and #1271; evidence 22d934a3, migration 0058): on PostgreSQL 16 with the real
+    supervisor, trainer guard and CLI, a local lease is released only after its trainer group is
+    killed and verified gone and the device shows no compute process; a reused pid is never
+    signalled; the fencing epoch comes only from the sequence; a release is bound to holder and
+    epoch; a hung database cannot hold a trainer past its deadline; one first-beat window per lease;
+    the trainer never runs unguarded or unrecorded; the new trainer table denies another
+    organisation. 35 own faults, each RED in at least one proof. The proofs ran against a simulated
+    GPU (owner rule 2026-12-02); the real-GPU run is owed before the release gate
+    (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803,
     FTF-0804. The signed heartbeat (packages/component_contracts/lease_heartbeat.py: per-lease key
     derived from the job identity key, canonical HMAC) of a lease at its fencing epoch, recorded by
@@ -10134,7 +10144,7 @@ FTF-0802:
     a hung beat cannot hold the trainer past the deadline; the fencing epoch comes only from the
     sequence and a release is bound to holder and epoch. Proven by tests/tasks/test_ftf_0802_f1.py
     and tests/integration/test_ftf_0802_f1_real.py.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: record_heartbeat
   proving_test: tests/tasks/test_ftf_0802.py
 FTF-0803:
@@ -10240,19 +10250,37 @@ FTF-0807:
     ActualCost (SETTLED or PENDING) or BlockedCost. Cancellation never erases a started instance; a
     late or partial bill stays PENDING with the outstanding charge; a missing rate, a currency
     mismatch or an unknown start is BLOCKED; a final invoice below the accrual stays PENDING. Called by the worker entry compute-cost
-    (actual_cost_binding reads the lease, the FTF-0808 record and the FTF-1301 profile). Not built
-    yet (P2, first item: a PostgreSQL 16 integration proof of the binding as the restricted app role, other organisation reading as missing): the durable cost ledger (a migration the Control plane numbers), the 08 get_cost
-    contract entry and the provider get_cost methods. Not self-certified (Law 4).
+    (actual_cost_binding reads the lease, the FTF-0808 record and the FTF-1301 profile).
+    PROVISIONAL, P2: migration 0059 adds the append-only actual-cost ledger (compute_cost_ledger: ENABLE
+    + FORCE row-level security, insert-only for sovra_app, a SETTLED row final, idempotent per lease and
+    reconciled record) and the lease's own cost binding (compute_cost_bindings: the profile and GPU count
+    are the lease's, a different one is refused cost_binding_mismatch). `compute-cost --record` appends
+    the reconciled cost; a BLOCKED cost writes nothing and keeps its code; cancellation after start keeps
+    the started cost; a late, partial or below-accrual bill stays PENDING with its outstanding charge; the lease's recorded accrual is a floor no later reconciliation can lower (enforced in the ledger guard, so a concurrent writer with a stale read is refused too); concurrent writers of one lease are serialised (advisory lock) with one SETTLED row per lease.
+    get_cost is on both providers (CostReader port; the live caller is `compute-cost`; the device-lease and byoc-kubernetes entry points build their providers with the same SqlCostReader) and in the 08 contract (additive; no HTTP path). Real
+    provider invoices are BLOCKED_EXTERNAL: meter and invoice arrive as supplied records, none invented.
+    Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Verified termination compensation and reconciliation
-  evidence_hash: ''
+  evidence_hash: 22d934a3f2605feef4d248039e86357e0a9c35e2
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence 22d934a3 = merge of PR #1271, slice
+    FTF-0802-F1): this task's certifier re-ran its reproduction of the decertifying defect on
+    PostgreSQL 16 as the application role, through the real CLI, with real process groups: a live
+    recorded trainer is killed and verified gone before CLEARED; an unrecorded process on the device
+    keeps the record RECONCILIATION_REQUIRED with the charge open until it is gone; a stale epoch is
+    refused; a fresh lease with no recorded trainer and a live process is no longer cleared; a
+    device that is not on this host is not cleared. 14 of 14 own faults on the termination path RED.
+    Law 15 holds with migration 0058 in place (the reconciliation store, tenant scope, the BYOC
+    path, F1 and F2; the kind finalizer case rests on CI). A fresh local lease cannot be cleared
+    before its first-beat window plus one interval has passed, so the real-GPU run owed in
+    docs/certifications/gpu-owed.md waits for it and includes the negative case. History:
     kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     workers/training/verified_termination.py (the activity, over injected provider,
     reconciliation-store and alert ports). P2 wires it: migration 0052_compute_reconciliations (RLS
@@ -10298,7 +10326,7 @@ FTF-0808:
     tests/tasks/test_ftf_0808_f2.py (each pin RED on its mutant), on Postgres as sovra_app
     (tests/integration/test_ftf_0808_f2_records.py: the trigger, the CHECK, row-level security) and
     on kind (a finalizer-held Job). Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: terminate_and_verify
   proving_test: tests/tasks/test_ftf_0808_p2.py
 FTF-0809:

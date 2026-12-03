@@ -151,6 +151,27 @@ spec:
           labelSelector:
             matchLabels:
               {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 14 }}
+      initContainers:
+        # FTF-R008-P2a2a: one trust bundle for the API's HTTPS clients -- the image's system CAs (the
+        # organisation's public endpoints), the provided stores' CA and the placement CA (MLflow,
+        # OpenBao). Built at start, never written into the image.
+        - name: trust-bundle
+          image: {{ $factoryImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - python3
+            - -c
+            - |
+              import ssl
+              system = ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt"
+              parts = [open(p).read() for p in (system, "/etc/sovra/provided-ca/ca.crt", "/etc/sovra/placement-ca/ca.crt")]
+              open("/etc/sovra/trust/ca-bundle.crt", "w").write("\n".join(parts))
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: trust, mountPath: /etc/sovra/trust}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
       containers:
         - name: api
           image: {{ $factoryImage }}
@@ -177,6 +198,15 @@ spec:
             - {name: SOVRA_OIDC_JWKS_URI, value: {{ required "settings.oidc.jwksUri" .Values.settings.oidc.jwksUri | quote }}}
             - {name: SOVRA_OIDC_ALLOWED_ORIGIN, value: {{ required "settings.publicWebOrigin" .Values.settings.publicWebOrigin | quote }}}
             - {name: SOVRA_SESSION_SIGNING_KEY_SECRET_REF, value: {{ .Values.settings.sessionSigningKeyRef | quote }}}
+            - {name: SSL_CERT_FILE, value: /etc/sovra/trust/ca-bundle.crt}
+            # FTF-R008-P2a2a: the in-cluster OpenBao (declared on the boundary's `secrets` surface)
+            # and the API's scoped token, which the operator creates after initialising and
+            # unsealing it (README). Until then every route that needs a secret answers its typed
+            # refusal; nothing falls back.
+            - {name: SOVRA_OPENBAO_ADDR, value: "https://openbao:8200"}
+            - name: SOVRA_OPENBAO_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.openbaoApiToken | quote }}, key: token, optional: true}
             {{- include "sovra.pgEnv" . | nindent 12 }}
             {{- include "sovra.boundaryEnv" . | nindent 12 }}
           ports:
@@ -191,9 +221,12 @@ spec:
             - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
             - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+            - {name: trust, mountPath: /etc/sovra/trust, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
         - {name: tmp, emptyDir: {}}
+        - {name: trust, emptyDir: {}}
+        {{- include "sovra.caVolume" . | nindent 8 }}
         {{- include "sovra.tlsVolume" (dict "root" . "service" "factory-api") | nindent 8 }}
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
         {{- include "sovra.boundaryVolume" . | nindent 8 }}
