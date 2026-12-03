@@ -8,14 +8,17 @@ tests/integration/test_internal_placement.py P04 and statically by its S16):
      /health is open.
   G2 sovra-factory reaches only `factory` routes; the admin `factory` and `admin` routes; `deny`
      and unclassified routes are 403 for both; an undeclared user is 403 everywhere.
-  G3 a non-admin model-version create is refused (400) unless its source is under the Factory's
-     source prefixes or under the artifact URI of the given run, which MLflow (asked as the caller)
-     says the caller can read; a logged-model reference, a `..` path and every MLflow-store form
-     (s3://mlflow-artifacts, mlflow-artifacts:/, runs:/, models:/, file:) are refused.
+  G3 a non-admin model-version create is refused (400) unless its normalised source is in a
+     Factory bucket (bucket-name prefix) or under the artifact URI of the given run, which MLflow
+     (asked as the caller) says the caller can read; encoded, empty, `.`/`..` segments, a changed
+     case, a query, a run link, a logged-model reference and every MLflow-store form are refused.
   G4 a non-admin experiment create with an artifact_location is refused; without one it passes,
      and the body MLflow receives is the one sent.
   G5 the admin's writes are not parameter-checked by the gate (MLflow's own rules apply).
-  G6 a Factory source prefix naming MLflow's own store, or equal user names, refuse to start.
+  G6 a Factory bucket-name prefix that is empty, malformed, or covers, equals or is covered by
+     MLflow's artifact bucket, no prefix at all, or equal user names refuse to start.
+  G7 fail closed: an unreadable or malformed policy table, or a missing setting, stops the app
+     factory (the server never answers, its health check fails).
 C1-C3 drive packages/integrations/mlflow/client.py's ensure_registered_model against a scripted
 server, because MLflow's auth app answers a missing registered model with a plain-text 403:
   C1 a 403 on the lookup leads to a create.
@@ -52,7 +55,7 @@ _spec = importlib.util.spec_from_file_location(
     "sovra_mlflow_gate", ROOT / "infra/internal/mlflow/gate/sovra_mlflow_gate.py"
 )
 assert _spec and _spec.loader
-gate = importlib.util.module_from_spec(_spec)
+gate: Any = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
 
 FAILURES: list[str] = []
@@ -153,6 +156,7 @@ def make(inner: Inner) -> Any:
         factory_user="sovra-factory",
         admin_user="sovra-admin",
         source_prefixes=("s3://sovra-",),
+        artifact_root="s3://mlflow-artifacts",
     )
 
 
@@ -242,6 +246,37 @@ def g3_g5() -> None:
         ("no source", {"name": "m"}, 400),
         ("a run id that is not a run id", {"name": "m", "source": RUN_URI, "run_id": "../x"}, 400),
         ("a prefix lookalike", {"name": "m", "source": "s3://sovra2/x"}, 400),
+        ("an encoded segment", {"name": "m", "source": "s3://sovra-training/%2e%2e/x"}, 400),
+        ("an empty segment", {"name": "m", "source": "s3://sovra-training//x"}, 400),
+        ("an empty key", {"name": "m", "source": "s3://sovra-training/"}, 400),
+        (
+            "a directory prefix (one trailing slash)",
+            {"name": "m", "source": "s3://sovra-training/a/b/"},
+            200,
+        ),
+        ("two trailing slashes", {"name": "m", "source": "s3://sovra-training/a//"}, 400),
+        ("a dot segment", {"name": "m", "source": "s3://sovra-training/./x"}, 400),
+        ("a case-changed scheme", {"name": "m", "source": "S3://sovra-training/x"}, 400),
+        ("a case-changed bucket", {"name": "m", "source": "s3://Sovra-training/x"}, 400),
+        ("a backslash", {"name": "m", "source": "s3://sovra-training/a\\b"}, 400),
+        ("whitespace", {"name": "m", "source": "s3://sovra-training/a b"}, 400),
+        ("a query", {"name": "m", "source": "s3://sovra-training/a?x=1"}, 400),
+        (
+            "a run link",
+            {"name": "m", "source": "s3://sovra-training/m", "run_link": "http://x"},
+            400,
+        ),
+        (
+            "an empty segment below the run",
+            {"name": "m", "source": RUN_URI + "//x", "run_id": RUN},
+            400,
+        ),
+        ("a .. below the run", {"name": "m", "source": RUN_URI + "/../x", "run_id": RUN}, 400),
+        (
+            "a sibling of the run's URI",
+            {"name": "m", "source": RUN_URI + "-other", "run_id": RUN},
+            400,
+        ),
     ):
         inner = Inner()
         status, tag = request(make(inner), "POST", mv, f, body)
@@ -280,15 +315,24 @@ def g3_g5() -> None:
 
 def g6() -> None:
     for label, kwargs in (
-        ("an MLflow-store prefix", {"source_prefixes": ("s3://mlflow-artifacts/",)}),
+        ("a prefix equal to MLflow's bucket", {"source_prefixes": ("s3://mlflow-artifacts",)}),
+        ("a prefix covering MLflow's bucket", {"source_prefixes": ("s3://mlflow",)}),
+        ("a prefix covered by MLflow's bucket", {"source_prefixes": ("s3://mlflow-artifacts-x",)}),
         ("a mlflow-artifacts: prefix", {"source_prefixes": ("mlflow-artifacts:/",)}),
+        (
+            "a path prefix instead of a bucket-name prefix",
+            {"source_prefixes": ("s3://sovra-x/models/",)},
+        ),
         ("an empty prefix", {"source_prefixes": ("",)}),
+        ("no prefix", {"source_prefixes": ()}),
+        ("an artifact root that is not s3://bucket", {"artifact_root": "mlflow-artifacts:/"}),
         ("equal user names", {"factory_user": "x", "admin_user": "x"}),
     ):
         args: dict[str, Any] = {
             "factory_user": "sovra-factory",
             "admin_user": "sovra-admin",
             "source_prefixes": ("s3://sovra-",),
+            "artifact_root": "s3://mlflow-artifacts",
         }
         args.update(kwargs)
         try:
@@ -410,10 +454,74 @@ def c1_c3() -> None:
         check("C3", f"{label} is {want.__name__}", type(err) is want, type(err))
 
 
+def g7() -> None:
+    """The middleware fails closed: a policy it cannot load stops the app factory."""
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / "route-policy.json"
+        for label, text in (("an unparseable", "{not json"), ("a class-less", '{"factory": []}')):
+            bad.write_text(text, encoding="utf-8")
+            try:
+                gate.Policy.load(bad)
+                loaded = True
+            except (ValueError, KeyError):
+                loaded = False
+            check("G7", f"{label} policy table refuses to load", not loaded)
+    settings = {
+        "SOVRA_MLFLOW_FACTORY_USER": "sovra-factory",
+        "SOVRA_MLFLOW_ADMIN_USER": "sovra-admin",
+        "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES": "s3://sovra-",
+        "SOVRA_MLFLOW_ARTIFACT_ROOT": "s3://mlflow-artifacts",
+    }
+    saved_env = {k: os.environ.get(k) for k in settings}
+    saved = gate.POLICY_FILE
+    try:
+        os.environ.update(settings)
+        gate.POLICY_FILE = Path("/nonexistent/route-policy.json")
+        try:
+            gate.create_app()
+            reason = "started"
+        except OSError:
+            reason = "policy"
+        except Exception as exc:  # noqa: BLE001
+            reason = type(exc).__name__
+        check(
+            "G7",
+            "a missing policy table stops the app factory before MLflow loads",
+            reason == "policy",
+            reason,
+        )
+        gate.POLICY_FILE = saved
+        del os.environ["SOVRA_MLFLOW_ARTIFACT_ROOT"]
+        try:
+            gate.create_app()
+            reason = "started"
+        except RuntimeError as exc:
+            reason = "setting" if "SOVRA_MLFLOW_ARTIFACT_ROOT" in str(exc) else str(exc)
+        except Exception as exc:  # noqa: BLE001
+            reason = type(exc).__name__
+        check(
+            "G7",
+            "a missing gate setting stops the app factory before MLflow loads",
+            reason == "setting",
+            reason,
+        )
+    finally:
+        gate.POLICY_FILE = saved
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     g1_g2()
     g3_g5()
     g6()
+    g7()
     c1_c3()
     if FAILURES:
         print(f"\nFTF-R008-P1-F2: {len(FAILURES)} FAILED")

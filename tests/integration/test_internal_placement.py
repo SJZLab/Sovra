@@ -142,6 +142,7 @@ SOURCES = {
     "factory_worker": INTERNAL / "factory/worker.sh",
     "vllm": INTERNAL / "vllm/start.sh",
     "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
+    "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
 }
 # FTF-R008-P1-F2: route families the gate denies to every identity (the AI Gateway and its proxy,
 # scorers, GenAI evaluation, prompt optimisation, the assistant, MCP and skill registries, jobs,
@@ -687,6 +688,27 @@ def check_static(t: Texts) -> list[str]:
         "pg_isready -h 127.0.0.1 " in pg_health,
         "the Postgres health check does not probe over TCP (it passes during init)",
     )
+    # S16 (FTF-R008-P1-F2): the server can only start through the gate -- the image puts the gate
+    # and its entry-point metadata on the path, the metadata names exactly the gate's factory, and
+    # the entrypoint gives the gate every setting (a missing one stops it: fail closed).
+    mlflow_image = t.get("dockerfile:mlflow", "")
+    check(
+        "S16",
+        "COPY gate /opt/mlflow/gate" in mlflow_image
+        and re.search(r"^ENV .*\bPYTHONPATH=/opt/mlflow/gate\b", mlflow_image, re.M) is not None
+        and t["gate_entry_points"].strip()
+        == "[mlflow.app]\nsovra-gate = sovra_mlflow_gate:create_app"
+        and all(
+            f"{name}=" in t["mlflow"]
+            for name in (
+                "SOVRA_MLFLOW_ADMIN_USER",
+                "SOVRA_MLFLOW_FACTORY_USER",
+                "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES",
+                "SOVRA_MLFLOW_ARTIFACT_ROOT",
+            )
+        ),
+        "the MLflow image does not start through the gate (code, entry point or settings missing)",
+    )
     # S16 (FTF-R008-P1-F2): the gate's pinned policy. The factory routes are exactly the calls
     # the Factory's client makes; no denied family is admitted to anyone; no route twice.
     try:
@@ -1152,6 +1174,21 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "MLflow's key passphrase left at its default",
         _sub("mlflow", "MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)\n", ""),
         "S10",
+    ),
+    (
+        "the gate not on the MLflow image's path",
+        _sub("dockerfile:mlflow", " PYTHONPATH=/opt/mlflow/gate", ""),
+        "S16",
+    ),
+    (
+        "the sovra-gate entry point pointing elsewhere",
+        _sub("gate_entry_points", "sovra_mlflow_gate:create_app", "mlflow.server.auth:create_app"),
+        "S16",
+    ),
+    (
+        "a gate setting dropped from the entrypoint",
+        _sub("mlflow", " SOVRA_MLFLOW_ARTIFACT_ROOT=s3://mlflow-artifacts", ""),
+        "S16",
     ),
     (
         "a factory route the client never calls",
@@ -1663,6 +1700,18 @@ def gate_verdict_faults() -> int:
             "own bucket": [200, ""],
             "own run, foreign run_id": [400, "refused"],
         },
+        "factory_fields": {
+            **{f"GET /api/2.0/mlflow/r{i}": ["name"] for i in range(10)},
+            "POST /api/2.0/mlflow/experiments/create": ["artifact_location", "name", "tags"],
+            "POST /api/2.0/mlflow/model-versions/create": [
+                "model_id",
+                "name",
+                "run_id",
+                "run_link",
+                "source",
+            ],
+        },
+        "factory_bucket_served": [500, False],
     }
 
     def out(g: dict[str, Any]) -> str:
@@ -1700,6 +1749,18 @@ def gate_verdict_faults() -> int:
         "the factory's own run refused": out(alter(**{"legit.own run": [400, "refused"]})),
         "another run's id accepted for the own source": out(
             alter(**{"legit.own run, foreign run_id": [200, ""]})
+        ),
+        "a factory route gaining a location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r0": ["name", "artifact_uri"],
+                }
+            )
+        ),
+        "the factory routes' request messages not read": out(alter(factory_fields={})),
+        "a Factory-bucket source served back by MLflow": out(
+            alter(factory_bucket_served=[200, True])
         ),
         "probe did not report": "Traceback: setup -> 403",
     }
@@ -1915,6 +1976,14 @@ def isolation_control() -> tuple[bool | None, bool | None]:
 
 
 GATE_PROBE = ROOT / "tests/integration/placement_mlflow_gate_probe.py"
+# The factory routes' request fields that carry a source or location, read from MLflow 3.18.0's own
+# request messages: exactly the ones the gate checks. A release adding one turns P04 red.
+LOCATION_FIELD = re.compile(r"source|location|link|uri|path|model_id|artifact")
+GATE_CHECKED_FIELDS = {
+    "POST /api/2.0/mlflow/experiments/create": ["artifact_location"],
+    "POST /api/2.0/mlflow/model-versions/create": ["model_id", "run_link", "source"],
+}
+FACTORY_ROUTE_COUNT = 12
 
 
 def mlflow_gate_verdict(out: str) -> dict[str, bool]:
@@ -1932,7 +2001,21 @@ def mlflow_gate_verdict(out: str) -> dict[str, bool]:
     def denied(cell: list[Any]) -> bool:
         return cell[1] == "denied" and cell[0] == 403
 
+    fields = g.get("factory_fields") or {}
+    located = {
+        route: sorted(f for f in names if LOCATION_FIELD.search(f))
+        for route, names in fields.items()
+    }
+    located = {route: names for route, names in located.items() if names}
+    bucket = g.get("factory_bucket_served") or [0, True]
     return {
+        "MLflow answers through the gate (its header on unauthenticated replies)": any(
+            r["none"][1] == "unauthenticated" for r in rows
+        ),
+        "every factory route's MLflow request message is read; only the gate-checked ones carry "
+        "a source or location": len(fields) == FACTORY_ROUTE_COUNT
+        and located == GATE_CHECKED_FIELDS,
+        "a Factory-bucket source is never served back by MLflow": bucket[1] is False,
         "the image serves exactly the routes the policy classifies": bool(served)
         and served == classified,
         "every classified route is probed": {(r["method"], r["rule"]) for r in rows} == classified,

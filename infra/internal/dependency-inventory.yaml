@@ -66,7 +66,9 @@ entries:
       the admin the operator routes; the AI Gateway (switched off, its key passphrase from a
       secret), scorers, GenAI evaluation, prompt optimisation, assistant, MCP/skill registries,
       jobs and webhooks are denied to everyone; an unknown route is denied. A non-admin model
-      version must point at its own readable run or the Factory's own sovra-* buckets.
+      version must point at its own readable run or the Factory's own sovra-* buckets (MLflow's
+      S3 identity cannot read those). sovra-factory has no artifact route at all (its client never
+      reads or writes artifacts), so its own run's artifacts are 403 too, by design.
   - id: vllm
     kind: component_service
     owner: vllm

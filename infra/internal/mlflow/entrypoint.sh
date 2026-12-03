@@ -53,7 +53,7 @@ export MLFLOW_CRYPTO_KEK_PASSPHRASE MLFLOW_ENABLE_AI_GATEWAY=false
 # The gate's identities and the Factory's own model-source prefix (its sovra-* buckets; never
 # MLflow's artifact store, which the gate refuses at start).
 export SOVRA_MLFLOW_ADMIN_USER=sovra-admin SOVRA_MLFLOW_FACTORY_USER=sovra-factory
-export SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES=s3://sovra-
+export SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES=s3://sovra- SOVRA_MLFLOW_ARTIFACT_ROOT=s3://mlflow-artifacts
 unset admin_password
 
 # Create or upgrade the auth store once, before the web workers start: several workers migrating

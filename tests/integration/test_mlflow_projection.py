@@ -137,6 +137,7 @@ class Server:
             "SOVRA_MLFLOW_ADMIN_USER": ADMIN[0],
             "SOVRA_MLFLOW_FACTORY_USER": FACTORY[0],
             "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES": "s3://sovra-",
+            "SOVRA_MLFLOW_ARTIFACT_ROOT": "s3://mlflow-artifacts",
         }
         self.proc = subprocess.Popen(
             [

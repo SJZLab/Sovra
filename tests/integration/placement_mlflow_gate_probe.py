@@ -94,6 +94,23 @@ def served() -> list[list[str]]:
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
+def request_fields(routes: list[list[str]]) -> dict[str, list[str]]:
+    """For each factory route, the fields of MLflow's own request message (its protobuf), so the
+    proof can pin which of them carry a source or location."""
+    from mlflow.protos import databricks_pb2, model_registry_pb2, service_pb2
+
+    wanted = {(m, r) for m, r in routes}
+    found: dict[str, list[str]] = {}
+    for svc in (service_pb2.MlflowService, model_registry_pb2.ModelRegistryService):
+        for method in svc.DESCRIPTOR.methods:
+            rpc = method.GetOptions().Extensions[databricks_pb2.rpc]
+            for ep in rpc.endpoints:
+                key = (ep.method, f"/api/{ep.since.major}.{ep.since.minor}{ep.path}")
+                if key in wanted:
+                    found[f"{key[0]} {key[1]}"] = sorted(f.name for f in method.input_type.fields)
+    return found
+
+
 def concrete(rule: str) -> str:
     path = re.sub(r"<path:[^>]+>", "zz9/zz9", rule)
     return re.sub(r"<[^>]+>", "zz9", path)
@@ -105,6 +122,7 @@ def main() -> int:
     report: dict[str, object] = {
         "served": served(),
         "classified": sorted(map(list, classified)),
+        "factory_fields": request_fields(policy["factory"]),
     }
     rows = []
     for (method, rule), cls in sorted(classified.items()):
@@ -187,6 +205,7 @@ def main() -> int:
         "info"
     ]
     legit = {}
+    bucket_version = ""
     for label, body in (
         (
             "own run",
@@ -198,8 +217,21 @@ def main() -> int:
         ),
         ("own run, foreign run_id", {"name": model, "source": own["artifact_uri"], "run_id": rid}),
     ):
-        status, gate, _ = call("POST", "/api/2.0/mlflow/model-versions/create", FACTORY, body)
+        status, gate, payload = call("POST", "/api/2.0/mlflow/model-versions/create", FACTORY, body)
         legit[label] = [status, gate]
+        if label == "own bucket" and status == 200:
+            bucket_version = json.loads(payload)["model_version"]["version"]
+    # A Factory-bucket source can never be served back by MLflow: its own S3 identity has no access
+    # to the Factory's object store. Asked as the admin (who passes the gate), MLflow cannot read it.
+    status, _, payload = call(
+        "GET",
+        f"/model-versions/get-artifact?name={model}&version={bucket_version}&path=m1",
+        ADMIN,
+    )
+    report["factory_bucket_served"] = [
+        status,
+        bool(bucket_version) and status == 200 and bool(payload),
+    ]
     report.update(
         attack=attack,
         reads=reads,

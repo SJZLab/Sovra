@@ -19,14 +19,25 @@ Identity is the HTTP Basic user name; MLflow's own basic-auth app, behind this l
 the password and its per-experiment permissions. No credential: 401 (only /health is open). Any
 other user name than the two the deployment declares: 403.
 
-Parameter rules for a non-admin caller on the allowed writes:
-  * model-versions/create: `source` must be under one of the deployment's declared Factory
-    source prefixes (never MLflow's own artifact store), or be the artifact URI -- or a path
-    below it -- of the `run_id` given in the same request, which the caller can read (checked
-    through MLflow itself, as the caller). A logged-model reference (`model_id`) is refused.
+Parameter rules for a non-admin caller. The factory routes whose MLflow request message carries a
+source or location field are exactly two (the placement proof pins this against MLflow's own
+request messages): experiments/create (`artifact_location`) and model-versions/create (`source`,
+`run_link`, `model_id`). Every other route that takes one (model-version update, logged-model
+registration, the ajax variants, ...) is not a factory route, so a non-admin never reaches it.
+  * experiments/create: an `artifact_location` is refused (400).
+  * model-versions/create: a `run_link` or `model_id` is refused; the `source` is normalised
+    first (printable ASCII only; no `%`, `\\`, `?`, `#` or whitespace; no empty, `.` or `..`
+    path segment) and then accepted in exactly two cases, compared exactly and case-sensitively:
+      (i)  it is the artifact URI of the `run_id` given in the same request, or that URI followed
+           by `/` and a path, and the caller can read that run (MLflow's runs/get, asked as the
+           caller, answers 200 with that artifact URI);
+      (ii) it is `s3://<bucket>/<key>` whose bucket name starts with one of the deployment's
+           declared Factory bucket-name prefixes (a prefix is given as `s3://<name-prefix>`, e.g.
+           `s3://sovra-` admits the buckets `sovra-*`), with a non-empty key. MLflow's own S3
+           identity cannot read those buckets (a separate object store), so such a version can
+           never be served back by MLflow.
     Anything else is 400: an attacker-owned model version cannot point into another
     experiment's artifacts.
-  * experiments/create: an `artifact_location` is refused (400).
 
 Registered as the `sovra-gate` MLflow app (`mlflow server --app-name sovra-gate`) through the
 entry-point metadata next to this file; no package is installed and MLflow is not modified.
@@ -56,9 +67,46 @@ GATE_HEADER = b"x-sovra-gate"
 MAX_BODY = 1024 * 1024
 MODEL_VERSION_CREATE = ("POST", "/api/2.0/mlflow/model-versions/create")
 EXPERIMENT_CREATE = ("POST", "/api/2.0/mlflow/experiments/create")
-# Sources that point into MLflow's own artifact store or resolve through MLflow (refused for a
-# non-admin unless they are the given run's own artifact URI).
-_MLFLOW_STORE = ("mlflow-artifacts:", "runs:", "models:", "file:", "s3://mlflow-artifacts")
+_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_NAME_PREFIX = re.compile(r"[a-z0-9][a-z0-9.-]{0,61}")
+_UNSAFE = re.compile(r"[^\x21-\x7e]|[%\\?#]")
+
+
+def _clean_path(path: str) -> bool:
+    """A key or sub-path: non-empty segments, none of them `.` or `..`; one trailing `/` (a
+    directory prefix) is allowed, an empty segment anywhere else is not."""
+    if path.endswith("/"):
+        path = path[:-1]
+    return bool(path) and all(seg not in ("", ".", "..") for seg in path.split("/"))
+
+
+def _s3(uri: str) -> tuple[str, str] | None:
+    """(bucket, key) of an exact `s3://bucket/key` URI with a clean key, else None."""
+    if not uri.startswith("s3://"):
+        return None
+    bucket, sep, key = uri[len("s3://") :].partition("/")
+    if not sep or not _BUCKET.fullmatch(bucket) or not _clean_path(key):
+        return None
+    return bucket, key
+
+
+def bucket_prefixes(declared: Iterable[str], artifact_root: str) -> tuple[str, ...]:
+    """The Factory's bucket-name prefixes, each given as `s3://<name-prefix>`. Refused when one is
+    empty or malformed, or covers, equals or is covered by MLflow's own artifact bucket."""
+    root = _s3(artifact_root.rstrip("/") + "/x")
+    if root is None:
+        raise ValueError("the MLflow artifact root must be an s3://bucket URI")
+    names = []
+    for item in declared:
+        name = item[len("s3://") :] if item.startswith("s3://") else ""
+        if not _NAME_PREFIX.fullmatch(name):
+            raise ValueError("a Factory source prefix must be s3://<bucket-name prefix>")
+        if root[0].startswith(name) or name.startswith(root[0]):
+            raise ValueError("a Factory source prefix may not overlap MLflow's own artifact bucket")
+        names.append(name)
+    if not names:
+        raise ValueError("no Factory source prefix declared")
+    return tuple(names)
 
 
 def fastapi_rule(path: str) -> str:
@@ -167,17 +215,15 @@ class SovraGate:
         factory_user: str,
         admin_user: str,
         source_prefixes: tuple[str, ...],
+        artifact_root: str,
     ) -> None:
-        for prefix in source_prefixes:
-            if not prefix or prefix.lower().startswith(_MLFLOW_STORE) or "://" not in prefix:
-                raise ValueError("a Factory source prefix may not name MLflow's own store")
+        self.bucket_prefixes = bucket_prefixes(source_prefixes, artifact_root)
         if not factory_user or not admin_user or factory_user == admin_user:
             raise ValueError("the factory and admin user names must be set and different")
         self.app = app
         self.policy = policy
         self.factory_user = factory_user
         self.admin_user = admin_user
-        self.source_prefixes = source_prefixes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
@@ -231,16 +277,24 @@ class SovraGate:
             return None
         if request.get("model_id"):
             return "a logged-model reference is not permitted"
+        if request.get("run_link"):
+            return "a run link is not permitted"
         source = request.get("source")
-        if not isinstance(source, str) or not source or ".." in source:
+        if not isinstance(source, str) or not source or _UNSAFE.search(source):
             return "source is not permitted"
-        if source.startswith(self.source_prefixes):
+        s3 = _s3(source)
+        if s3 is not None and s3[0].startswith(self.bucket_prefixes):
             return None
         run_id = request.get("run_id")
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
             return "source is not permitted"
         uri = await self._readable_run_uri(run_id, scope)
-        if uri and (source == uri or source.startswith(uri.rstrip("/") + "/")):
+        if not uri:
+            return "source is not permitted"
+        if source == uri:
+            return None
+        base = uri.rstrip("/") + "/"
+        if source.startswith(base) and _clean_path(source[len(base) :]):
             return None
         return "source is not permitted"
 
@@ -307,15 +361,23 @@ def _setting(name: str) -> str:
 
 
 def create_app() -> SovraGate:
-    """The `sovra-gate` MLflow app: MLflow's basic-auth app behind the gate."""
+    """The `sovra-gate` MLflow app: MLflow's basic-auth app behind the gate.
+
+    Fail closed: a missing setting, or a policy table that cannot be read or parsed, stops the
+    app factory before MLflow is loaded, so the server never answers and its health check fails.
+    """
+    factory_user = _setting("SOVRA_MLFLOW_FACTORY_USER")
+    admin_user = _setting("SOVRA_MLFLOW_ADMIN_USER")
+    prefixes = tuple(_setting("SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES").split(","))
+    artifact_root = _setting("SOVRA_MLFLOW_ARTIFACT_ROOT")
+    policy = Policy.load(POLICY_FILE)
     from mlflow.server.auth import create_app as basic_auth_app
 
-    inner = basic_auth_app()
-    prefixes = tuple(p for p in _setting("SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES").split(",") if p)
     return SovraGate(
-        inner,
-        Policy.load(),
-        factory_user=_setting("SOVRA_MLFLOW_FACTORY_USER"),
-        admin_user=_setting("SOVRA_MLFLOW_ADMIN_USER"),
+        basic_auth_app(),
+        policy,
+        factory_user=factory_user,
+        admin_user=admin_user,
         source_prefixes=prefixes,
+        artifact_root=artifact_root,
     )
