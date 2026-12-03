@@ -23,6 +23,7 @@ Suites:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib.util
 import json
 import os
@@ -461,7 +462,7 @@ def quant_suite() -> None:
     judge(report(**PLAIN), GRADS, LORA)
     judge(report(**{**PLAIN, "weight_device": "cuda"}), GRADS, LORA)
     check("Q0 correct 4-bit and full-precision facts pass", True)
-    cases = [
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], str]] = [
         (
             "Q1 QLoRA trainer holds a plain Linear (silent full-precision load)",
             {**FOUR_BIT, **PLAIN},
@@ -514,7 +515,7 @@ def quant_suite() -> None:
     for label, layer, config, reason in cases:
         expect(
             label,
-            lambda layer=layer, config=config: judge(report(**layer), GRADS, config),
+            functools.partial(judge, report(**layer), GRADS, config),
             "qlora_not_quantized",
             reason,
         )
@@ -524,7 +525,7 @@ def quant_suite() -> None:
     ):
         expect(
             label,
-            lambda layer=layer: judge(report(**layer), GRADS, LORA),
+            functools.partial(judge, report(**layer), GRADS, LORA),
             "preflight_failed",
             "lora_base_layer_not_full_precision",
         )
@@ -538,7 +539,7 @@ def quant_suite() -> None:
     ):
         expect(
             label,
-            lambda rep=rep: judge(rep, GRADS, QLORA_BF16),
+            functools.partial(judge, rep, GRADS, QLORA_BF16),
             "preflight_failed",
             "quantization_facts_missing",
         )
@@ -702,7 +703,7 @@ def probe_suite() -> None:
         model = peft.get_peft_model(
             Tiny(layer, dtype), peft.LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"])
         )
-        found = {
+        found: dict[str, dict[str, Any]] = {
             "axolotl.cli.config": {"load_cfg": lambda path, **_o: {"cfg": path}},
             "axolotl.common.datasets": {
                 "load_datasets": lambda *, cfg: types.SimpleNamespace(train_dataset=rows)

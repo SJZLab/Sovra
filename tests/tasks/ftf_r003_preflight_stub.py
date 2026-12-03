@@ -33,6 +33,7 @@ def report(config_path: str) -> dict[str, Any]:
     # FTF-0709-P1: the adapted module's base layer as a correct trainer loads it -- a plain Linear
     # for LoRA, and for a 4-bit config the bitsandbytes NF4 layer on the GPU (a SIMULATED GPU: no
     # real device is involved; the real-GPU answer is owed, docs/certifications/gpu-owed.md).
+    base: dict[str, Any]
     if config.get("load_in_4bit") is True:
         base = {
             "base_class": "bitsandbytes.nn.modules.Linear4bit",
