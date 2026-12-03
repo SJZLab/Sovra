@@ -12,7 +12,8 @@ workers/training/orphan_resource_sweeper.py (`sweep_local`, `_gpu_check`, `liven
      nothing and makes the pass BLOCKED (`inventory_unreadable` / `lease_store_unavailable`).
   L  the liveness rule: healthy while the last pass ended SWEPT no more than three intervals ago.
 workers/training/__main__.py (`device-lease sweep`):
-  P  the probe: `nvidia-smi --query-compute-apps=gpu_uuid` (no pid, no command line); missing
+  P  the probe: FTF-0802-F1's one compute-process query and parser (`--query-compute-apps=
+     gpu_uuid,pid`, FTF-0809-P3-F1), device UUIDs only (the pid never leaves the parser); missing
      binary = absent; a failure, timeout or malformed line = unreadable.
   W  with SOVRA_SWEEP_LIVENESS_FILE each pass writes {"at", "status"} atomically (no organization,
      lease or device); unwritable = exit 3; each pass is bounded by SIGALRM at 5 x --every.
@@ -396,13 +397,13 @@ def section_p(module: Any = worker) -> list[bool]:
         except Exception as exc:  # noqa: BLE001
             return exc, host
 
-    got, host = probe(CommandResult(0, f"  {GPU_A}  \n{GPU_B}\n\n{GPU_A}\t\n", ""))
+    got, host = probe(CommandResult(0, f"  {GPU_A}, 4242  \n{GPU_B}, 17\n\n{GPU_A},99\t\n", ""))
     pin(
         "P1",
         f"the devices of the host's compute processes, de-duplicated ({got})",
         got == frozenset({GPU_A, GPU_B})
         and host.calls
-        == [(("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader"), 30)],
+        == [(("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"), 30)],
     )
     got, _ = probe(CommandResult(0, "", ""))
     pin("P2", "no compute process: the empty set", got == frozenset())
@@ -411,8 +412,9 @@ def section_p(module: Any = worker) -> list[bool]:
     for why, result in (
         ("a non-zero exit", CommandResult(9, "", "NVML: driver not loaded")),
         ("a timeout", CommandResult(None, "", "", timed_out=True)),
-        ("a malformed line", CommandResult(0, f"{GPU_A}\n1234, /usr/bin/python\n", "")),
-        ("a pid instead of a device", CommandResult(0, "4242\n", "")),
+        ("a malformed line", CommandResult(0, f"{GPU_A}, 1\n1234, /usr/bin/python, x\n", "")),
+        ("a line with no pid", CommandResult(0, f"{GPU_A}\n", "")),
+        ("a pid instead of a device", CommandResult(0, "4242, 17\n", "")),
     ):
         got, _ = probe(result)
         pin(
@@ -561,7 +563,7 @@ def section_w(module: Any = worker) -> list[bool]:
                 rc == 3 and "liveness_unwritable" in err,
             )
         with Stores(module, active=frozenset({GPU_A})) as stores:
-            gpu = Host(CommandResult(0, f"{GPU_A}\n{GPU_C}\n", ""))
+            gpu = Host(CommandResult(0, f"{GPU_A}, 101\n{GPU_C}, 102\n", ""))
             real_host = module.RealHostAccess
             module.RealHostAccess = lambda: gpu
             try:
@@ -583,7 +585,7 @@ def section_w(module: Any = worker) -> list[bool]:
         # Two organizations, each holding its own device: each is read with its own store, so
         # only the truly unleased device is alerted (never the second organization's).
         with Stores(module, active={ORG: frozenset({GPU_A}), ORG_B: frozenset({GPU_B})}) as stores:
-            gpu = Host(CommandResult(0, f"{GPU_A}\n{GPU_B}\n{GPU_C}\n", ""))
+            gpu = Host(CommandResult(0, f"{GPU_A}, 101\n{GPU_B}, 102\n{GPU_C}, 103\n", ""))
             real_host = module.RealHostAccess
             module.RealHostAccess = lambda: gpu
             try:
@@ -984,8 +986,8 @@ def section_m() -> None:
         ),
         (
             "M16 malformed lines accepted",
-            "    if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):\n",
-            "    if False:\n",
+            "    if devices is None or not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):\n",
+            "    if devices is None:\n",
         ),
         (
             "M17 the probe not wired",

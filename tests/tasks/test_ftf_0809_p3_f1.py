@@ -43,7 +43,7 @@ import textwrap
 import types
 import uuid
 import warnings
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +55,10 @@ import workers.training.__main__ as worker  # noqa: E402
 import workers.training.orphan_resource_sweeper as sw  # noqa: E402
 import workers.training.verified_termination as vt  # noqa: E402
 from packages.security.content_free_telemetry import emit_event  # noqa: E402
-from workers.training.local_nvidia_provider import LeaseStoreRefused  # noqa: E402
+from workers.training.local_nvidia_provider import (  # noqa: E402
+    COMPUTE_APPS_QUERY,
+    LeaseStoreRefused,
+)
 
 CID = "FTF-0809-P3-F1"
 CHECKS = [0]
@@ -682,7 +685,6 @@ def section_w(module: Any = worker) -> list[bool]:
     try:
         with redirect_stdout(out), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            from contextlib import redirect_stderr
 
             with redirect_stderr(io.StringIO()):
                 rc = module.main(
@@ -710,6 +712,108 @@ def section_w(module: Any = worker) -> list[bool]:
         and stores[ORG].rows[key_a].state == vt.CLEARED
         and stores[OTHER].rows[key_b].state == vt.CLEARED
         and {ORG, OTHER} <= set(built),
+    )
+    return flags
+
+
+# --- G: one compute-process query; the pid never leaves the parser --------------------------------
+
+GPU_X = "GPU-0809f1f1-0000-4000-8000-00000000f1f1"
+PID = "987654321"
+
+
+class ProbeHost:
+    """A simulated host answering only the one compute-process query (owner rule 2026-12-02)."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        self.calls.append(tuple(argv))
+        if tuple(argv) == COMPUTE_APPS_QUERY:
+            return CommandResult(0, self.answer, "")
+        return CommandResult(9, "", "not simulated")
+
+
+def section_g(module: Any = worker) -> list[bool]:
+    flags: list[bool] = []
+
+    def pin(tag: str, description: str, condition: bool) -> None:
+        flags.append(condition)
+        if module is worker:
+            check(tag, description, condition)
+
+    async def no_sleep(_s: float) -> None:
+        return None
+
+    def sweep(answer: str) -> tuple[int, str, str, str, ProbeHost]:
+        host = ProbeHost(answer)
+        saved = {
+            n: getattr(module, n)
+            for n in (
+                "UNBEATEN_CLAIMS",
+                "LEASE_STORE",
+                "RECONCILIATION_STORE",
+                "SWEEP_SLEEP",
+                "RealHostAccess",
+            )
+        }
+        leases = Leases()
+        module.UNBEATEN_CLAIMS = lambda environ, org: Claims(leases)
+        module.LEASE_STORE = lambda environ, org: types.SimpleNamespace(
+            get=leases.get, active_device_uuids=lambda: frozenset()
+        )
+        module.RECONCILIATION_STORE = lambda environ, org, scope: Store()
+        module.SWEEP_SLEEP = no_sleep
+        module.RealHostAccess = lambda: host
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "liveness.json")
+            try:
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = module.main(
+                        [
+                            "device-lease",
+                            "sweep",
+                            "--organization-id",
+                            ORG,
+                            "--passes",
+                            "1",
+                            "--every",
+                            "10",
+                        ],
+                        env={"SOVRA_SWEEP_LIVENESS_FILE": live, "PATH": ""},
+                    )
+            finally:
+                for n, v in saved.items():
+                    setattr(module, n, v)
+            content = Path(live).read_text(encoding="utf-8") if os.path.exists(live) else ""
+        return rc, out.getvalue(), err.getvalue(), content, host
+
+    rc, out, err, live, host = sweep(f"{GPU_X}, {PID}\n")
+    alerts = [json.loads(x) for x in err.splitlines() if x.startswith("{")]
+    alerts = [a for a in alerts if a.get("event") == "sweeper_alert"]
+    pin(
+        "G1",
+        f"the sweeper asks the one compute-process query FTF-0802-F1 owns ({host.calls})",
+        host.calls == [COMPUTE_APPS_QUERY],
+    )
+    pin(
+        "G2",
+        f"an unleased device is alerted by its UUID, and the pid appears in no alert, output line or liveness file ({rc}, {alerts})",
+        [(a.get("code"), a.get("device_uuid")) for a in alerts]
+        == [("unattributed_gpu_process", GPU_X)]
+        and PID not in out + err + live
+        and live != "",
+    )
+    rc, out, err, live, host = sweep(f"{GPU_X}\n")
+    pin(
+        "G3",
+        f"an answer that is not `<device>, <pid>` stays BLOCKED inventory_unreadable ({rc})",
+        rc == 3 and "inventory_unreadable" in err and '"BLOCKED"' in live,
     )
     return flags
 
@@ -811,6 +915,19 @@ def section_m() -> None:
     main_path = "workers/training/__main__.py"
     for tag, old, new in (
         (
+            "M15 the sweeper parses the listing itself (the pid leaks)",
+            "    devices = compute_app_devices(done.stdout)\n    if devices is None or not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):\n",
+            "    devices = tuple(x.strip() for x in done.stdout.splitlines() if x.strip())\n    if devices is None:\n",
+        ),
+    ):
+        mutant = _mutant(main_path, "worker_mutant_f1g", old, new)
+        try:
+            flags = section_g(mutant)
+        except Exception:  # noqa: BLE001
+            flags = [False]
+        check(tag, f"{tag}: some pinned outcome turns RED", not all(flags))
+    for tag, old, new in (
+        (
             "M11 the CLI wires no lease store",
             '                leases_for=lambda org: cast(\n                    "sweeper.LocalLeases", LEASE_STORE(environ, _canonical_uuid(org))\n                ),\n',
             "",
@@ -830,6 +947,7 @@ def main() -> None:
         section_kr()
         section_a()
         section_w()
+        section_g()
         section_m()
     if FAILURES:
         print("\n".join(FAILURES))

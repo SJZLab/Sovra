@@ -145,6 +145,7 @@ from workers.training.compute_estimation import (
     ThroughputObservation,
 )
 from workers.training.local_nvidia_provider import (
+    COMPUTE_APPS_QUERY,
     ApprovedLocalPaths,
     ComputeInventory,
     ComputeLease,
@@ -153,6 +154,7 @@ from workers.training.local_nvidia_provider import (
     LeaseStore,
     LocalNvidiaProvider,
     TerminationResult,
+    compute_app_devices,
 )
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -1530,21 +1532,22 @@ def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -
 # times --every ends the process (SIGALRM), so the container's restart policy applies.
 SWEEP_LIVENESS_FILE_ENV = "SOVRA_SWEEP_LIVENESS_FILE"
 PASS_DEADLINE_FACTOR = 5
-GPU_PROCESS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
 
 
 def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
-    """FTF-0809-P3: the devices this host's GPU compute processes run on (their UUIDs only; no
-    pid or command line is read). No `nvidia-smi` on the host is `GpuProcessesAbsent`; any other
-    failure or an unexpected line is an unreadable inventory (raised)."""
-    done = host.run(GPU_PROCESS_QUERY, timeout=30)
+    """FTF-0809-P3: the devices this host's GPU compute processes run on. FTF-0809-P3-F1: the
+    same query and parser as FTF-0802-F1's free-device check (`COMPUTE_APPS_QUERY`,
+    `compute_app_devices`); only the device UUIDs leave the parser, so no pid reaches an alert,
+    a log line, the liveness file or telemetry. No `nvidia-smi` on the host is
+    `GpuProcessesAbsent`; any other failure or an unexpected line is an unreadable inventory
+    (raised)."""
+    done = host.run(COMPUTE_APPS_QUERY, timeout=30)
     if done.returncode is None and not done.timed_out:
         raise sweeper.GpuProcessesAbsent()
     if done.timed_out or done.returncode != 0:
         raise RuntimeError("the GPU process list could not be read")
-    stripped = [line.strip() for line in done.stdout.splitlines()]
-    devices = {line for line in stripped if line}
-    if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
+    devices = compute_app_devices(done.stdout)
+    if devices is None or not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
         raise RuntimeError("the GPU process list is malformed")
     return frozenset(devices)
 

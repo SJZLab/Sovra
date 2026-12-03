@@ -112,7 +112,6 @@ def _function_body(sql: str) -> str:
 # due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
 GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
 GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
-GPU_DEVICES_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
 
 
 class ScriptedHost:
@@ -128,16 +127,6 @@ class ScriptedHost:
         argv = tuple(argv)
         self.calls.append(argv)
         out = self.answers.get(argv)
-        if argv == GPU_DEVICES_ARGV:
-            # FTF-0809-P3's per-pass GPU check: the devices of the same compute-apps listing.
-            apps = self.answers.get(GPU_APPS_ARGV)
-            out = (
-                None
-                if apps is None
-                else "".join(
-                    line.split(",")[0].strip() + "\n" for line in apps.splitlines() if line.strip()
-                )
-            )
         if out is None:
             return CommandResult(returncode=9, stdout="", stderr="simulated failure")
         return CommandResult(returncode=0, stdout=out, stderr="")
@@ -579,7 +568,7 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
-    # Every device this proof acquires (0-6) is listed on the simulated host.
+    # Every device this proof acquires (0-8) is listed on the simulated host.
     host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(10)))
     facts = NoTrainerFacts(reap_due=True)
 
@@ -840,7 +829,7 @@ def main() -> None:
     by_code = {
         f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
     }
-    refused = [
+    refused_ids = [
         e.get("lease_id")
         for e in events
         if e.get("event") == "sweeper_alert" and e.get("code") == "orphan_termination_refused"
@@ -848,10 +837,10 @@ def main() -> None:
     check(
         f"F1: a record naming another organization's lease: that lease looks absent, "
         f"orphan_termination_refused, exit 3, B's lease still active, the record unchanged "
-        f"({rc} {by_code} {refused} {stored(b_live.lease_id)})",
+        f"({rc} {by_code} {refused_ids} {stored(b_live.lease_id)})",
         rc == 3
         and by_code.get(b_live.lease_id) == ("orphan_unresolved", "lease_record_missing")
-        and refused == [b_live.lease_id]
+        and refused_ids == [b_live.lease_id]
         and lease_state(b_live.lease_id) == "active"
         and stored(b_live.lease_id) == before
         and before
