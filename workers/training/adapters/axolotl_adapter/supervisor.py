@@ -74,13 +74,15 @@ import math
 import os
 import re
 import resource
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -98,9 +100,11 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     CompiledAxolotlInputs,
     check_axolotl_config,
     check_installed_plugins,
+    compile_resume_config,
     same_digest,
 )
-from workers.training.worker_heartbeat import RUN_HEARTBEAT
+from workers.training.process_identity import identity_of
+from workers.training.worker_heartbeat import RUN_HEARTBEAT, RUN_TRAINER_RECORD
 
 __all__ = [
     "AXOLOTL_RUN_ERROR_CODES",
@@ -109,7 +113,10 @@ __all__ = [
     "EngineRunReceipt",
     "PublishedFiles",
     "QualifiedGpu",
+    "check_checkpoint_facts",
+    "check_preflight_report",
     "child_environment",
+    "resume_axolotl_run",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
     "verify_run_outputs",
@@ -119,6 +126,12 @@ STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
 ENTRY_MODULE: Final = "axolotl.cli.train"
 LOAD_CHECK: Final = Path(__file__).resolve().with_name("load_check.py")
+PREFLIGHT: Final = Path(__file__).resolve().with_name("preflight_step.py")
+CHECKPOINT_CHECK: Final = Path(__file__).resolve().with_name("checkpoint_check.py")
+CHECKPOINT_CHECK_SECONDS: Final = 600
+# rng_state.pth keys the trainer restores on CPU (a CUDA run adds "cuda")
+_RNG_KEYS: Final = frozenset({"python", "numpy", "cpu"})
+IGNORE_INDEX: Final = -100
 LOAD_CHECK_SECONDS: Final = 600
 DEVICE_PROBE: Final = Path(__file__).resolve().with_name("device_probe.py")
 DEVICE_PROBE_SECONDS: Final = 120
@@ -126,6 +139,12 @@ DEVICE_PROBE_SECONDS: Final = 120
 # memory, MiB rounding) by at most this fraction; a different card is far outside it.
 GPU_MEMORY_TOLERANCE: Final = 0.1
 MAX_OPEN_FILES: Final = 4096
+# FTF-0802-F1: every child runs under the parent-death guard (`trainer_guard.py`); the guard must
+# report `ready` within this many seconds, and stops its group with this grace when its parent
+# dies.
+TRAINER_GUARD: Final = Path(__file__).resolve().with_name("trainer_guard.py")
+GUARD_READY_SECONDS: Final = 30.0
+GUARD_GRACE_SECONDS: Final = 10.0
 
 AXOLOTL_RUN_ERROR_CODES: Final = (
     "artifact_load_failed",
@@ -144,9 +163,12 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
+    "preflight_failed",
     "prepared_cache_present",
     "resume_incompatible",
     "time_limit_exceeded",
+    "trainer_guard_unavailable",
+    "trainer_identity_unrecorded",
 )
 
 REQUIRED_CHECKPOINT_FILES: Final = (
@@ -217,6 +239,10 @@ class EngineRunReceipt:
     max_logit_delta: float
     publication_path: Path
     publication_sha256: str
+    publication_generation: int
+    preflight_loss: float
+    adapter_gradient_norms: Mapping[str, float]
+    resumed_from_step: int | None
 
 
 # -- the child's environment ---------------------------------------------------------------------
@@ -265,24 +291,89 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _lease_lost() -> AxolotlRunError:
+    return _fail("lease_lost", "the_worker_no_longer_holds_its_lease")
+
+
+def _beat_until(beat: Callable[[], bool], lease_deadline: float) -> bool:
+    """One beat in its own thread, waited for at most until the lease deadline: a beat that hangs
+    (a stalled database) is a lost lease at the deadline, never a trainer kept running past it."""
+    outcome: list[bool] = []
+    thread = threading.Thread(target=lambda: outcome.append(beat()), daemon=True)
+    thread.start()
+    thread.join(max(0.0, lease_deadline - time.monotonic()))
+    return outcome == [True]
+
+
 def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> int:
     """The trainer's exit code. With FTF-0802's heartbeat set (`worker_heartbeat.beating`), the
-    wait wakes every beat period to beat; a lost lease ends the run `lease_lost` (the caller kills
-    the whole process group). The wall-clock budget is the same either way."""
+    wait wakes every beat period to beat, and never sleeps past the worker's lease deadline; a
+    lost lease (refused, unconfirmed, or a beat still running at the deadline) ends the run
+    `lease_lost` (the caller kills the whole process group). The wall-clock budget is the same
+    either way."""
     hook = RUN_HEARTBEAT.get()
     if hook is None:
         return process.wait(timeout=seconds)
-    beat, period = hook
+    beat, period, lease_deadline = hook
     deadline = started + seconds
+    last_beat: float | None = None
     while True:
-        timeout = min(period, deadline - time.monotonic())
+        now = time.monotonic()
+        lease_end = lease_deadline()
+        if now >= lease_end:
+            raise _lease_lost()
+        # Beat every period, but at the latest half a period BEFORE the lease deadline (so the
+        # smallest setting, expiry = 2 x interval, never wakes exactly at it); after a missed beat
+        # retry no sooner than a quarter period later, and never sleep past either deadline.
+        wake = min(now + period, lease_end - period / 2)
+        if last_beat is not None:
+            wake = max(wake, last_beat + period / 4)
+        wake = min(wake, lease_end, deadline)
         try:
-            return process.wait(timeout=timeout)
+            return process.wait(timeout=max(0.0, wake - now))
         except subprocess.TimeoutExpired:
-            if timeout < period:
-                raise  # the wait ran into the wall-clock budget, not a beat period
-            if not beat():
-                raise _fail("lease_lost", "the_worker_no_longer_holds_its_lease") from None
+            if time.monotonic() >= deadline:
+                raise  # the wait ran into the wall-clock budget
+            if time.monotonic() >= lease_deadline():
+                raise _lease_lost() from None
+            last_beat = time.monotonic()
+            if not _beat_until(beat, lease_deadline()):
+                raise _lease_lost() from None
+
+
+def _guard_ready(status: int) -> bool:
+    """True once the guard wrote `ready` on its status pipe within GUARD_READY_SECONDS."""
+    received = b""
+    until = time.monotonic() + GUARD_READY_SECONDS
+    while time.monotonic() < until:
+        readable, _, _ = select.select([status], [], [], max(0.0, until - time.monotonic()))
+        if not readable:
+            break
+        chunk = os.read(status, 16)
+        if not chunk:
+            break
+        received += chunk
+        if received == b"ready":
+            return True
+    return False
+
+
+def _start_guarded(process: subprocess.Popen[bytes], status: int, go: int) -> None:
+    """Hold the trainer until its group is guarded and, under a lease, its identity recorded."""
+    if not _guard_ready(status):
+        raise _fail("trainer_guard_unavailable", "the_trainer_cannot_run_under_its_guard")
+    record = RUN_TRAINER_RECORD.get()
+    if record is not None:
+        identity = identity_of(process.pid)
+        if identity is None:
+            raise _fail("trainer_identity_unrecorded", "the_trainer_identity_is_unreadable")
+        try:
+            record(identity)
+        except Exception:  # noqa: BLE001 -- an unrecorded trainer never starts
+            raise _fail(
+                "trainer_identity_unrecorded", "the_trainer_identity_was_not_recorded"
+            ) from None
+    os.write(go, b"g")
 
 
 def _run_child(
@@ -294,19 +385,41 @@ def _run_child(
     seconds: float,
 ) -> tuple[int, float]:
     started = time.monotonic()
+    status_r, status_w = os.pipe()
+    go_r, go_w = os.pipe()
+    guarded = [
+        sys.executable,
+        "-I",
+        str(TRAINER_GUARD),
+        str(status_w),
+        str(go_r),
+        str(GUARD_GRACE_SECONDS),
+        "--",
+        *argv,
+    ]
     with open(log_path, "ab") as log:
-        process = subprocess.Popen(  # noqa: S603  # argument array, no shell
-            list(argv),
-            cwd=cwd,
-            env=dict(environment),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            start_new_session=True,
-            preexec_fn=_limit_child,  # noqa: PLW1509  # single-threaded worker; limits only
-        )
         try:
+            process = subprocess.Popen(  # noqa: S603  # argument array, no shell
+                guarded,
+                cwd=cwd,
+                env=dict(environment),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                pass_fds=(status_w, go_r),
+                start_new_session=True,
+                preexec_fn=_limit_child,  # noqa: PLW1509  # single-threaded worker; limits only
+            )
+        finally:
+            os.close(status_w)
+            os.close(go_r)
+        try:
+            try:
+                _start_guarded(process, status_r, go_w)
+            finally:
+                os.close(status_r)
+                os.close(go_w)
             code = _wait(process, seconds, started)
         except AxolotlRunError:
             _kill_group(process)
@@ -397,8 +510,15 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
     return checkpoints, last_step, losses[-1]
 
 
+def _remaining(deadline: float, cap: float) -> float:
+    """Seconds a bounded phase may take: its own cap, but never past the job's wall-clock deadline
+    (a phase started with nothing left times out at once, with its own typed code)."""
+    return min(cap, deadline - time.monotonic())
+
+
 def _load_back(
     *,
+    deadline: float,
     interpreter: str,
     base_directory: Path,
     output_directory: Path,
@@ -420,7 +540,7 @@ def _load_back(
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=report,
-            seconds=LOAD_CHECK_SECONDS,
+            seconds=_remaining(deadline, LOAD_CHECK_SECONDS),
         )
     except AxolotlRunError:
         raise _fail("artifact_load_failed", "load_check_timed_out") from None
@@ -493,6 +613,227 @@ def _observe_devices(
             > qualified.memory_total_bytes * GPU_MEMORY_TOLERANCE
         ):
             raise _gpu_unavailable("trainer_environment_sees_other_gpus")
+
+
+# -- the in-trainer preflight (FTF-R003-P3) ------------------------------------------------------
+
+
+def _rows(path: Path) -> list[str]:
+    """The compiled split's rows as canonical `[input_ids, labels]` strings, sorted."""
+    rows = []
+    for line in path.read_text("ascii").splitlines():
+        row = json.loads(line)
+        rows.append(json.dumps([row["input_ids"], row["labels"]], separators=(",", ":")))
+    return sorted(rows)
+
+
+def _preflight_refused(reason: str) -> AxolotlRunError:
+    return _fail("preflight_failed", reason)
+
+
+def _check_batch(batch: object, known: frozenset[tuple[tuple[int, ...], tuple[int, ...]]]) -> None:
+    if type(batch) is not dict:
+        raise _preflight_refused("trainer_batch_missing")
+    columns: list[list[Any]] = []
+    for key in ("input_ids", "labels", "attention_mask"):
+        column = batch.get(key)
+        if type(column) is not list:
+            raise _preflight_refused("trainer_batch_malformed")
+        columns.append(column)
+    if len({len(column) for column in columns}) != 1 or not columns[0]:
+        raise _preflight_refused("trainer_batch_malformed")
+    for ids, labels, mask in zip(*columns, strict=True):
+        length = sum(mask)
+        row = (tuple(ids[:length]), tuple(labels[:length]))
+        if row not in known or set(labels[length:]) - {IGNORE_INDEX}:
+            raise _preflight_refused("trainer_batch_is_not_the_compiled_rows")
+
+
+def check_preflight_report(
+    report: object, compiled_rows: Sequence[str]
+) -> tuple[float, dict[str, float]]:
+    """Judges the preflight child's report (`preflight_step.py`): the trainer's dataset rows are
+    exactly the compiled rows (FTF-0707 tensors, -100 exactly where the assistant mask is 0; the
+    compiler refuses a row without a supervised token, `token_mask_missing`, so an unsupervised
+    trainer row differs from them), the first collated batch is made of those rows with no
+    label on padding, the loss is finite, every LoRA weight trains with a finite gradient (every
+    `lora_B` one non-zero; `lora_A` is exactly zero on the first step because `lora_B` starts at
+    zero), every module with an A factor has its B factor and none has only one, and there is a
+    frozen base whose parameters neither train nor get a gradient. Returns the loss and the adapter
+    gradient norms; anything else is `preflight_failed`."""
+    if type(report) is not dict:
+        raise _preflight_refused("preflight_report_missing")
+    rows = report.get("train_rows")
+    if type(rows) is not list or not rows:
+        raise _preflight_refused("trainer_has_no_rows")
+    trainer_rows = sorted(json.dumps(row, separators=(",", ":")) for row in rows)
+    if trainer_rows != list(compiled_rows):
+        raise _preflight_refused("trainer_rows_differ_from_compiled_rows")
+    _check_batch(report.get("batch"), frozenset((tuple(i), tuple(lab)) for i, lab in rows))
+    loss = report.get("loss")
+    if type(loss) is not float or not math.isfinite(loss):
+        raise _preflight_refused("preflight_loss_not_finite")
+    parameters = report.get("parameters")
+    if type(parameters) is not dict:
+        raise _preflight_refused("preflight_parameters_missing")
+    gradients: dict[str, float] = {}
+    frozen = 0
+    for name, facts in sorted(parameters.items()):
+        if type(facts) is not dict:
+            raise _preflight_refused("preflight_parameters_missing")
+        norm = facts.get("grad_norm")
+        trains = facts.get("requires_grad") is True
+        if ".lora_A." not in name and ".lora_B." not in name:
+            if trains or norm is not None:
+                raise _preflight_refused("base_parameter_is_trained")
+            frozen += 1
+            continue
+        if not trains or type(norm) is not float or not math.isfinite(norm):
+            raise _preflight_refused("adapter_parameter_without_finite_gradient")
+        if ".lora_B." in name and norm <= 0.0:
+            raise _preflight_refused("adapter_gradient_is_zero")
+        gradients[name] = norm
+    if not gradients:
+        raise _preflight_refused("no_adapter_parameter")
+    # every module adapts with one A and one B factor (a missing lora_B is never trained): the
+    # modules with an A factor are exactly the modules with a B factor
+    if {n.replace(".lora_A.", ".") for n in gradients if ".lora_A." in n} != {
+        n.replace(".lora_B.", ".") for n in gradients if ".lora_B." in n
+    }:
+        raise _preflight_refused("adapter_factors_unpaired")
+    if frozen == 0:
+        raise _preflight_refused("no_frozen_base_parameter")
+    return loss, gradients
+
+
+def _preflight(
+    *,
+    interpreter: str,
+    compiled: CompiledAxolotlInputs,
+    environment: Mapping[str, str],
+    run_directory: Path,
+    job_directory: Path,
+    seconds: float,
+) -> tuple[float, dict[str, float]]:
+    """Runs `preflight_step.py` (same environment, same process-group supervision) on the
+    compiled config, with its output and prepared-dataset cache in a scratch directory removed
+    afterwards, and judges its report."""
+    scratch = job_directory / "preflight"
+    shutil.rmtree(scratch, ignore_errors=True)
+    report_path = run_directory / "preflight.log"
+    # A fresh report per preflight: an earlier verdict must never be read as this one's.
+    report_path.unlink(missing_ok=True)
+    argv = [interpreter, "-I", str(PREFLIGHT), str(compiled.config_path), str(scratch)]
+    try:
+        code, _seconds = _run_child(
+            argv,
+            environment=environment,
+            cwd=run_directory / "cwd",
+            log_path=report_path,
+            seconds=seconds,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if code != 0:
+        raise _preflight_refused("preflight_child_failed")
+    report: object = None
+    for line in reversed(report_path.read_text("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                report = None
+            break
+    return check_preflight_report(report, _rows(compiled.datasets[0].path))
+
+
+# -- checkpoint contents (FTF-R003-P3) -----------------------------------------------------------
+
+
+def _content_refused(code: str, reason: str) -> AxolotlRunError:
+    return _fail(code, f"checkpoint_content_invalid_{reason}")
+
+
+def check_checkpoint_facts(facts: object, step: int, *, code: str) -> None:
+    """Judges one checkpoint's content facts (`checkpoint_check.py`) for `checkpoint-<step>`: every
+    file a resume restores loaded; the trainer state, optimizer and scheduler are all at `step`;
+    the adapter is a LoRA of the configured rank whose every tensor is finite (an A and a B
+    factor for each module); the optimizer holds finite state for exactly the parameters its groups
+    name, one per adapter tensor; the RNG state carries the generators the trainer restores.
+    Anything else raises `code` (`partial_checkpoint` at publication, `resume_incompatible`
+    before a resume)."""
+    if type(facts) is not dict or "error" in facts:
+        raise _content_refused(code, "file_unreadable")
+    if facts.get("trainer_step") != step or type(facts.get("trainer_step")) is not int:
+        raise _content_refused(code, "trainer_state_step")
+    rank = facts.get("rank")
+    adapter = facts.get("adapter")
+    if facts.get("peft_type") != "LORA" or type(rank) is not int or type(adapter) is not dict:
+        raise _content_refused(code, "adapter")
+    factors = {"lora_A": 0, "lora_B": 0}
+    for name, tensor in adapter.items():
+        kind = "lora_A" if ".lora_A." in name else "lora_B" if ".lora_B." in name else None
+        shape = tensor.get("shape") if type(tensor) is dict else None
+        if kind is None or type(shape) is not list or len(shape) != 2:
+            raise _content_refused(code, "adapter")
+        if shape[0 if kind == "lora_A" else 1] != rank or tensor.get("finite") is not True:
+            raise _content_refused(code, "adapter")
+        factors[kind] += 1
+    if factors["lora_A"] == 0 or factors["lora_A"] != factors["lora_B"]:
+        raise _content_refused(code, "adapter")
+    optimizer = facts.get("optimizer")
+    if type(optimizer) is not dict:
+        raise _content_refused(code, "optimizer")
+    ids = optimizer.get("param_ids")
+    if ids != optimizer.get("state_ids") or type(ids) is not list or len(ids) != len(adapter):
+        raise _content_refused(code, "optimizer")
+    if optimizer.get("steps") != [float(step)] or optimizer.get("finite") is not True:
+        raise _content_refused(code, "optimizer")
+    epoch = facts.get("scheduler_last_epoch")
+    if type(epoch) is not int or epoch != step:
+        raise _content_refused(code, "scheduler")
+    keys = facts.get("rng_keys")
+    if type(keys) is not list or not _RNG_KEYS.issubset(keys):
+        raise _content_refused(code, "rng_state")
+
+
+def _check_checkpoints(
+    *,
+    deadline: float,
+    interpreter: str,
+    checkpoints: Sequence[tuple[int, Path]],
+    environment: Mapping[str, str],
+    run_directory: Path,
+    code: str,
+) -> None:
+    """Runs `checkpoint_check.py` (same environment and supervision, bounded) over `checkpoints`
+    and judges every one; a child that fails or gives no verdict is `code` too."""
+    report = run_directory / "checkpoint_check.log"
+    report.unlink(missing_ok=True)  # never read an earlier check's verdict as this one's
+    argv = [interpreter, "-I", str(CHECKPOINT_CHECK), *(str(path) for _step, path in checkpoints)]
+    try:
+        exit_code, _seconds = _run_child(
+            argv,
+            environment=environment,
+            cwd=run_directory / "cwd",
+            log_path=report,
+            seconds=_remaining(deadline, CHECKPOINT_CHECK_SECONDS),
+        )
+    except AxolotlRunError:
+        raise _content_refused(code, "check_timed_out") from None
+    result: Any = None
+    for line in reversed(report.read_text("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                result = json.loads(line)
+            except ValueError:
+                result = None
+            break
+    verdicts = result.get("checkpoints") if type(result) is dict else None
+    if exit_code != 0 or type(verdicts) is not dict:
+        raise _content_refused(code, "no_verdict")
+    for step, path in checkpoints:
+        check_checkpoint_facts(verdicts.get(str(path)), step, code=code)
 
 
 def trusted_resume_checkpoint(
@@ -665,13 +1006,41 @@ def _launch_and_publish(
     wall_clock_seconds: float,
     lock_sha256: str,
 ) -> EngineRunReceipt:
+    deadline = time.monotonic() + wall_clock_seconds
+    resumed_from: int | None = None
+    generation = 1
+    if "resume_from_checkpoint" in config:
+        # `_check_inputs` already trusted this checkpoint's hashes and the publication naming it;
+        # its contents are verified here, before anything is launched.
+        resume_path = Path(config["resume_from_checkpoint"])
+        resumed_from = int(resume_path.name.split("-")[1])
+        _check_checkpoints(
+            deadline=deadline,
+            interpreter=interpreter,
+            checkpoints=[(resumed_from, resume_path)],
+            environment=environment,
+            run_directory=run_directory,
+            code="resume_incompatible",
+        )
+        previous = json.loads((job_directory / "publication.json").read_text("ascii"))
+        generation = int(previous["generation"]) + 1
+    # Before the trainer: the trainer's own tensors and gradients (nothing is launched or
+    # quarantined when they are refused).
+    preflight_loss, gradients = _preflight(
+        interpreter=interpreter,
+        compiled=compiled,
+        environment=environment,
+        run_directory=run_directory,
+        job_directory=job_directory,
+        seconds=deadline - time.monotonic(),
+    )
     try:
         code, seconds = _run_child(
             argv,
             environment=environment,
             cwd=run_directory / "cwd",
             log_path=run_directory / "axolotl.log",
-            seconds=wall_clock_seconds,
+            seconds=deadline - time.monotonic(),
         )
         if code < 0:
             raise _fail("child_killed", "trainer_was_killed_by_a_signal")
@@ -680,8 +1049,17 @@ def _launch_and_publish(
         if not output_directory.is_dir():
             raise _fail("artifact_missing", "trainer_wrote_no_output")
         checkpoints, step, loss = verify_run_outputs(output_directory)
+        _check_checkpoints(
+            deadline=deadline,
+            interpreter=interpreter,
+            checkpoints=checkpoints,
+            environment=environment,
+            run_directory=run_directory,
+            code="partial_checkpoint",
+        )
         first_row = compiled.datasets[0].path.read_text("ascii").splitlines()[0]
         delta = _load_back(
+            deadline=deadline,
             interpreter=interpreter,
             base_directory=Path(config["base_model"]),
             output_directory=output_directory,
@@ -698,7 +1076,8 @@ def _launch_and_publish(
     artifact = _publish(output_directory, None)
     published = tuple(_publish(path, n) for n, path in checkpoints)
     document = {
-        "generation": 1,
+        "generation": generation,
+        "resumed_from_step": resumed_from,
         "training_config_sha256": compiled.training_config_sha256,
         "config_sha256": compiled.config_sha256,
         "component_lock_sha256": lock_sha256,
@@ -733,4 +1112,39 @@ def _launch_and_publish(
         max_logit_delta=delta,
         publication_path=publication,
         publication_sha256=hashlib.sha256(body).hexdigest(),
+        publication_generation=generation,
+        preflight_loss=preflight_loss,
+        adapter_gradient_norms=MappingProxyType(gradients),
+        resumed_from_step=resumed_from,
+    )
+
+
+def resume_axolotl_run(
+    compiled: CompiledAxolotlInputs,
+    *,
+    job_directory: Path,
+    step: int,
+    device: str,
+    wall_clock_seconds: float,
+    interpreter: str = sys.executable,
+    lock_path: Path | None = None,
+    gpus: Sequence[QualifiedGpu] = (),
+) -> EngineRunReceipt:
+    """Resumes a compiled job from its own published `checkpoint-<step>` (Section 17: exact resume
+    under the same locked configuration): the checkpoint is trusted first
+    (`trusted_resume_checkpoint`), then the same config plus `resume_from_checkpoint` is compiled
+    and validated by the installed release, then supervised like any run (where the checkpoint
+    is trusted again immediately before launch). The trainer restores the adapter, optimizer,
+    scheduler and RNG state from the checkpoint; the publication's generation advances."""
+    checkpoint = job_directory / "output" / f"checkpoint-{step}"
+    trusted_resume_checkpoint(job_directory, checkpoint, compiled.training_config_sha256)
+    resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
+    return supervise_axolotl_run(
+        resumed,
+        job_directory=job_directory,
+        device=device,
+        wall_clock_seconds=wall_clock_seconds,
+        interpreter=interpreter,
+        lock_path=lock_path,
+        gpus=gpus,
     )

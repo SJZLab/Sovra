@@ -68,10 +68,10 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Literal, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 from packages.component_contracts.job_identity import (
     MAX_TTL_SECONDS,
@@ -111,7 +111,14 @@ from workers.training.provisioning_security_policies import (
     build_job_pod_manifest,
     validate_cluster_controls,
 )
-from workers.training.verified_termination import scope_digest
+from workers.training.verified_termination import (
+    CLEARED,
+    MAX_ATTEMPTS_CAP,
+    RECONCILIATION_REQUIRED,
+    ReconciliationRecord,
+    ReconciliationStore,
+    scope_digest,
+)
 
 __all__ = [
     "StorageDeclaration",
@@ -169,6 +176,8 @@ REFUSAL_CODES: tuple[str, ...] = (
     "logs_not_available",
     # FTF-0808-F1: the job's lease was released or superseded before (or while) it was created.
     "lease_not_active",
+    # FTF-0802-F1: a verified termination named another fencing epoch than the Job's lease.
+    "stale_epoch",
 )
 # BLOCKED: the cluster could not be shown to be safe or its state could not be read.
 BLOCKED_CODES: tuple[str, ...] = (
@@ -231,6 +240,8 @@ GPU_ISOLATION_ENV: tuple[str, ...] = ("NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_C
 # The image of NVIDIA's Kubernetes device plugin (standalone or GPU-operator managed), by path.
 _DEVICE_PLUGIN_IMAGE = re.compile(r"(^|/)nvidia/k8s-device-plugin([:@]|$)")
 _TAINT_EFFECTS_BLOCKING = ("NoSchedule", "NoExecute")
+# A Job name the sweeper may put in a reconciliation key (DNS-1123 label, FTF-0808-F2).
+_JOB_NAME = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _LABEL_KEY = re.compile(r"([a-z0-9.-]{1,253}/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
 GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
 # NVIDIA GPU Feature Discovery's per-device memory label, in MiB (total memory; no free memory).
@@ -678,6 +689,24 @@ def _refused(operation: str, code: str, detail: str) -> KubernetesJobRefused:
     )
 
 
+class _RecordUnwritten(RuntimeError):
+    """FTF-0808-F2: the provision's reconciliation record could not be written (the reason)."""
+
+
+_T = TypeVar("_T")
+
+
+def _run_store(call: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """FTF-0808-F2: drive the async reconciliation store from this synchronous provider (a
+    worker thread or the synchronous CLI). Refused inside a running event loop, where blocking
+    it would stall every other task: the record is then `record_unwritten`, never skipped."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(call())
+    raise _RecordUnwritten("the reconciliation store cannot be driven inside a running event loop")
+
+
 def _blocked(
     operation: str,
     code: str,
@@ -1099,6 +1128,9 @@ class SweptJob:
     lease_id: str | None
     lease_record_id: str | None
     signed: bool
+    # FTF-0808-F2: the signed Job's name (a DNS-1123 name), the job part of the one distinct
+    # reconciliation key a provision writes when the lease's own record is already CLEARED.
+    job_name: str | None = None
 
 
 def _sweep_read(kubectl: Kubectl, args: Sequence[str]) -> dict:
@@ -1251,7 +1283,9 @@ class JobLeaseStore(Protocol):
 
     def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow: ...
 
-    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]: ...
+    def release(
+        self, lease_record_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[JobLeaseRow, bool]: ...
 
     def find(self, resource_id: str) -> JobLeaseRow | None: ...
 
@@ -1280,6 +1314,7 @@ class BYOCKubernetesProvider:
         job_leases: JobLeaseStore | None = None,
         identity_key: bytes | None = None,
         cost_reader: CostReader | None = None,
+        reconciliation_store_for: Callable[[str], ReconciliationStore | None] | None = None,
     ) -> None:
         org, project = _canonical_uuid(organization_id), _canonical_uuid(project_id)
         if org is None or project is None:
@@ -1310,6 +1345,10 @@ class BYOCKubernetesProvider:
             raise ValueError("the job identity key must be at least 32 bytes")
         self._identity_key = identity_key
         self._tolerated = gpu_toleration_keys
+        # FTF-0808-F2: the tenant's reconciliation store for a scope digest (the lease's), used
+        # only when a provision's own cleanup could not be verified. None: nothing is recorded,
+        # and the result says so (`record_unwritten`) with an alert.
+        self._reconciliation_store_for = reconciliation_store_for
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -2126,7 +2165,7 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"the created job could not be read back ({exc}); cleanup: {cleanup}"
-                return _blocked("provision", "termination_unverified", detail)
+                return self._record_unverified(name, lease_id, held, detail, "read_back")
             detail = f"the created job could not be read back and was deleted: {exc}"
             return _blocked("provision", "cluster_unreachable", detail)
         drift = self._template_drift(live or {}, admitted.job_manifest, pod)
@@ -2136,7 +2175,7 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"job template mutated ({', '.join(drift)}); cleanup unverified: {cleanup}"
-                return _blocked("provision", "termination_unverified", detail)
+                return self._record_unverified(name, lease_id, held, detail, "template_drift")
             detail = f"the live job template differs from the admitted pod: {', '.join(drift)}"
             return _blocked("provision", "job_template_mutated", detail)
         # The lease may have been released after the fence and before the create returned: a
@@ -2146,9 +2185,122 @@ class BYOCKubernetesProvider:
             cleanup = self._delete_and_verify(name, lease_id)
             if cleanup is not None:
                 detail = f"{fenced.detail}; cleanup unverified: {cleanup}"
-                return _blocked("provision", "termination_unverified", detail)
+                return self._record_unverified(name, lease_id, held, detail, "lease_fence")
             return fenced
         return self._lease_from_job(obj, request, fingerprint, False, evidence, held)
+
+    def _record_unverified(
+        self, name: str, lease_id: str, held: JobLeaseRow, detail: str, path: str
+    ) -> KubernetesJobBlocked:
+        """FTF-0808-F2: a provision whose own cleanup of the Job it created could not be verified
+        leaves an open reconciliation record (pending charge open) and alerts, exactly as a
+        verified termination that ran out of attempts would. The result stays BLOCKED
+        `termination_unverified`; its evidence names the record's key and state, and which
+        cleanup path wrote it (`read_back`, `template_drift`, `lease_fence`). A record that
+        could not be written is said (`record_unwritten`, with the reason in the evidence) and
+        alerted, never passed over."""
+        try:
+            record = self._write_unverified_record(name, lease_id, held)
+        except Exception as exc:  # noqa: BLE001 -- an unwritten record is said, never a success
+            reason = str(exc) if isinstance(exc, _RecordUnwritten) else type(exc).__name__
+            unwritten = "reconciliation_record_unwritten"
+            self._alert_unverified(lease_id, lease_id, f"provision-{uuid.uuid4()}", 0, unwritten)
+            # Said first: the detail is bounded, and the record's fate must survive the cut.
+            return _blocked(
+                "provision",
+                "termination_unverified",
+                f"record_unwritten; {detail}",
+                evidence={
+                    "reconciliation_record": {"state": "unwritten", "reason": reason, "path": path}
+                },
+            )
+        self._alert_unverified(
+            record.job_id,
+            lease_id,
+            record.request_id,
+            record.attempts,
+            "termination_blocked",
+            project_id=record.project_id,
+        )
+        return _blocked(
+            "provision",
+            "termination_unverified",
+            f"reconciliation record open; {detail}",
+            evidence={
+                "reconciliation_record": {"key": record.key, "state": record.state, "path": path}
+            },
+        )
+
+    def _write_unverified_record(
+        self, name: str, lease_id: str, held: JobLeaseRow
+    ) -> ReconciliationRecord:
+        """The record a provision's unverified cleanup leaves, in the lease's own scope. Its key
+        is the sweeper's (`org/<lease>/<lease>`) while that record is open or absent: an open
+        record is moved to RECONCILIATION_REQUIRED through the store's own fenced update. A
+        CLEARED record is final (the database refuses to rewrite it), so a Job created again
+        under that lease is recorded under ONE distinct key, `org/<Job name>/<lease>`, which a
+        second unverified cleanup reuses while it is open; a cleared distinct record is not
+        replaced by a third key (`record_unwritten`)."""
+        factory = self._reconciliation_store_for
+        if factory is None:
+            raise _RecordUnwritten("no reconciliation store is configured")
+        if held.scope_digest is None:
+            raise _RecordUnwritten("the lease has no stored scope")
+        store = factory(held.scope_digest)
+        if store is None:
+            raise _RecordUnwritten("no reconciliation store is configured")
+        key, job_id = f"{self._org}/{lease_id}/{lease_id}", lease_id
+        prior = _run_store(lambda: store.read(key))
+        if prior is not None and prior.state == CLEARED:
+            key, job_id = f"{self._org}/{name}/{lease_id}", name
+            prior = _run_store(lambda: store.read(key))
+            if prior is not None and prior.state == CLEARED:
+                raise _RecordUnwritten(f"the record {key} is already cleared")
+        record = ReconciliationRecord(
+            key=key,
+            organization_id=self._org,
+            project_id=self._project if prior is None else prior.project_id,
+            job_id=job_id,
+            lease_id=lease_id,
+            provider=PROVIDER_KIND,
+            state=RECONCILIATION_REQUIRED,
+            attempts=1 if prior is None else min(prior.attempts + 1, MAX_ATTEMPTS_CAP),
+            last_code="termination_blocked",
+            pending_charges_open=True,
+            request_id=f"provision-{uuid.uuid4()}" if prior is None else prior.request_id,
+        )
+        _run_store(lambda: store.write(record))
+        return record
+
+    def _alert_unverified(
+        self,
+        job_id: str,
+        lease_id: str,
+        request_id: str,
+        attempts: int,
+        code: str,
+        *,
+        project_id: str | None = None,
+    ) -> None:
+        """One content-free `reconciliation_alert`; a sink that fails never changes the result."""
+        try:
+            self._events(
+                emit_event(
+                    "reconciliation_alert",
+                    {
+                        "organization_id": self._org,
+                        "project_id": project_id or self._project,
+                        "job_id": job_id,
+                        "lease_id": lease_id,
+                        "request_id": request_id,
+                        "provider": PROVIDER_KIND,
+                        "code": code,
+                        "attempts": attempts,
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return
 
     def _lease_fence(self, held: JobLeaseRow, when: str) -> Unsuccessful | None:
         """None while the stored lease is still exactly `held` (same record, Job, scope and
@@ -2205,7 +2357,21 @@ class BYOCKubernetesProvider:
     def _release_after(self, result: ProvisionResult, held: JobLeaseRow) -> ProvisionResult:
         """Release a lease whose Job does not run; a release that fails is reported with it."""
         try:
-            cast(JobLeaseStore, self._job_leases).release(uuid.UUID(held.lease_record_id))
+            cast(JobLeaseStore, self._job_leases).release(
+                uuid.UUID(held.lease_record_id),
+                holder_ref=held.holder_ref,
+                fencing_epoch=held.fencing_epoch,
+            )
+        except LeaseStoreRefused as refused:
+            if refused.code in ("stale_epoch", "lease_holder_mismatch") and (
+                getattr(result, "code", None) == "lease_not_active"
+            ):
+                # FTF-0802-F1: the fence already found the lease superseded; the bound release
+                # rightly refuses to touch the newer lease. The cause stays the fence's.
+                return result
+            code = getattr(result, "code", getattr(result, "status", ""))
+            detail = f"{code}; the job lease could not be released: LeaseStoreRefused"
+            return _blocked("provision", "lease_store_unavailable", detail)
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             code = getattr(result, "code", getattr(result, "status", ""))
             detail = f"{code}; the job lease could not be released: {type(exc).__name__}"
@@ -2372,7 +2538,11 @@ class BYOCKubernetesProvider:
         if left:
             return "active"
         try:
-            store.release(uuid.UUID(row.lease_record_id))
+            store.release(
+                uuid.UUID(row.lease_record_id),
+                holder_ref=row.holder_ref,
+                fencing_epoch=row.fencing_epoch,
+            )
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
         # FTF-0808-F1: a provision may have created the Job between the list above and the
@@ -2429,29 +2599,43 @@ class BYOCKubernetesProvider:
             record = _dict(_dict(item.get("metadata")).get("annotations")).get(
                 LEASE_RECORD_ANNOTATION
             )
+            job_name = _dict(item.get("metadata")).get("name")
             jobs.append(
                 SweptJob(
                     lease_id=lease_id,
                     lease_record_id=str(record) if signed else None,
                     signed=signed,
+                    job_name=(
+                        job_name
+                        if signed and isinstance(job_name, str) and _JOB_NAME.fullmatch(job_name)
+                        else None
+                    ),
                 )
             )
         return SweepInventory(
             scope=scope_digest(PROVIDER_KIND, uid, self._namespace), jobs=tuple(jobs)
         )
 
-    async def terminate(self, lease_id: str) -> TerminateResult:
-        """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""
-        return await asyncio.to_thread(self.terminate_now, lease_id)
+    async def terminate(
+        self, lease_id: str, *, fencing_epoch: int | None = None
+    ) -> TerminateResult:
+        """Section 18 `terminate`: delete the Job and its pods, then verify none remains. With
+        `fencing_epoch` (FTF-0802-F1, verified termination always passes it), a Job whose lease
+        is at another epoch is refused `stale_epoch` before anything is deleted."""
+        return await asyncio.to_thread(self.terminate_now, lease_id, fencing_epoch=fencing_epoch)
 
     @_observed("terminate")
-    def terminate_now(self, lease_id: str) -> TerminateResult:
+    def terminate_now(self, lease_id: str, *, fencing_epoch: int | None = None) -> TerminateResult:
         job = self._job_for("terminate", lease_id)
         if not isinstance(job, dict):
             return job
         metadata = job.get("metadata") or {}
         name, uid = str(metadata.get("name")), str(metadata.get("uid"))
         record = _dict(metadata.get("annotations")).get(LEASE_RECORD_ANNOTATION)
+        if fencing_epoch is not None:
+            stale = self._epoch_refusal(record, fencing_epoch)
+            if stale is not None:
+                return stale
         # Stopping the compute comes first, whatever the lease store's state.
         unverified = self._delete_and_verify(name, lease_id)
         if unverified is not None:
@@ -2472,6 +2656,23 @@ class BYOCKubernetesProvider:
             lease_released=True,
         )
 
+    def _epoch_refusal(
+        self, record: object, fencing_epoch: int
+    ) -> KubernetesJobRefused | KubernetesJobBlocked | None:
+        """None when the Job's signed lease record is at `fencing_epoch`."""
+        if self._job_leases is None:
+            return _blocked(
+                "terminate", "lease_store_not_configured", "the job lease cannot be read (no store)"
+            )
+        try:
+            row = self._job_leases.get(uuid.UUID(str(record)))
+        except Exception as exc:  # noqa: BLE001 -- an unreadable lease terminates nothing
+            detail = f"the job lease could not be read: {type(exc).__name__}"
+            return _blocked("terminate", "lease_store_unavailable", detail)
+        if row.fencing_epoch != fencing_epoch:
+            return _refused("terminate", "stale_epoch", "the job lease is at another fencing epoch")
+        return None
+
     def _release_job_lease(self, record: object, lease_id: str) -> KubernetesJobBlocked | None:
         """Release the lease the deleted Job carried, after checking it is this Job's lease."""
         gone = "the job was deleted and verified gone, but its lease"
@@ -2486,7 +2687,9 @@ class BYOCKubernetesProvider:
                 return _blocked(
                     "terminate", "lease_store_unavailable", f"{gone} record is another job's"
                 )
-            self._job_leases.release(record_id)
+            self._job_leases.release(
+                record_id, holder_ref=row.holder_ref, fencing_epoch=row.fencing_epoch
+            )
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             detail = f"{gone} could not be released: {type(exc).__name__}"
             return _blocked("terminate", "lease_store_unavailable", detail)

@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501
+"""FTF-1003-P2-F1: the serving endpoint key resolved by the CLI's own `OpenBaoSecretSource` from a
+LIVE OpenBao server (the pinned build CI already makes), on the live path: `serving start`
+against live Postgres with the stand-in engine (the GPU host is the recorded FTF-0705 double, as in
+test_ftf_1003_p2_serving.py). Proves:
+
+  * the key written to OpenBao is the key the engine receives (its environment) and the key the
+    controller's authenticated readiness probe uses -- the record reaches `ready`;
+  * a reference to a field OpenBao does not hold is BLOCKED `secret_unavailable`: nothing leased,
+    no record, exit 3.
+
+Run after test_ftf_1003_p2_serving.py in the vllm-serving-adapter-integration job (Postgres up,
+SOVRA_DATABASE_URL / SOVRA_APP_DB_PASSWORD set, `bao` on PATH or SOVRA_BAO_BINARY).
+Exit 0 = proven, 1 = failed; never skipped.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
+
+CID = "FTF-1003-P2-F1-OPENBAO"
+FAILURES: list[str] = []
+CHECKS = [0]
+
+
+def check(description: str, condition: object) -> None:
+    CHECKS[0] += 1
+    print(f"[{'PASS' if condition else 'FAIL'}] {description}", flush=True)
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def _load(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+p2i = _load("ftf1003p2_for_openbao", ROOT / "tests" / "integration" / "test_ftf_1003_p2_serving.py")
+p1 = p2i.p1
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def start_openbao(tmp: Path) -> tuple[subprocess.Popen[str], str, str, str]:
+    """An OpenBao dev server with TLS (its own CA). Returns (process, address, token, CA file)."""
+    certs = tmp / "bao-tls"
+    certs.mkdir()
+    address, token = f"127.0.0.1:{free_port()}", secrets.token_hex(16)
+    binary = os.environ.get("SOVRA_BAO_BINARY") or shutil.which("bao") or "bao"
+    process = subprocess.Popen(
+        [
+            binary,
+            "server",
+            "-dev",
+            "-dev-tls",
+            f"-dev-tls-cert-dir={certs}",
+            f"-dev-listen-address={address}",
+            f"-dev-root-token-id={token}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    deadline, ca = time.monotonic() + 60, ""
+    while time.monotonic() < deadline and not ca:
+        for found in sorted(certs.glob("*-ca.pem")):
+            try:
+                context = ssl.create_default_context(cafile=str(found))
+                with urllib.request.urlopen(  # noqa: S310 -- the local dev server
+                    f"https://{address}/v1/sys/health", context=context, timeout=2
+                ):
+                    ca = str(found)
+            except OSError:
+                pass
+        time.sleep(0.5)
+    check("the OpenBao dev server answers over TLS with its own CA", bool(ca))
+    return process, f"https://{address}", token, ca
+
+
+def main() -> None:
+    from packages.litellm_client import secret_manager_integration as smi
+    from sqlalchemy import create_engine, text
+
+    migration_url = p2i._required_env("SOVRA_DATABASE_URL")
+    app_url = p2i._app_role_url(migration_url, p2i._required_env("SOVRA_APP_DB_PASSWORD"))
+    done = p2i._alembic(["upgrade", "head"], migration_url)
+    check("alembic upgrade head", done.returncode == 0)
+    owner = create_engine(migration_url)
+    fx = p1.Fixture()
+    tmp = Path(tempfile.mkdtemp(prefix="ftf1003-openbao-"))
+    bao, address, token, ca = start_openbao(tmp)
+    try:
+        ids = p2i.seed(owner, fx)
+        os.environ["SSL_CERT_FILE"] = ca
+        key = "sk-" + secrets.token_hex(16)
+        config = smi.OpenBaoConfig.from_env(
+            {"SOVRA_OPENBAO_ADDR": address, "SOVRA_OPENBAO_TOKEN": token}
+        )
+        ref = smi.store_secret_ref(
+            config=config, mount="secret", path="sovra/serving/support", field="api-key", value=key
+        )
+        run_dir = fx.base / "run"
+        run_dir.mkdir()
+        serving = fx.base / "serving.json"
+        serving.write_text(json.dumps(p2i.SERVING))
+        env = {k: v for k, v in os.environ.items() if k not in ("FTF1003_TEST_API_KEY",)} | {
+            "SOVRA_DATABASE_URL": app_url,
+            "SOVRA_OPENBAO_ADDR": address,
+            "SOVRA_OPENBAO_TOKEN": token,
+            "SSL_CERT_FILE": ca,
+            "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+            "SOVRA_SERVING_PORT": str(free_port()),
+            "SOVRA_SERVING_HEALTH_PORT": str(free_port()),
+            "SOVRA_SERVING_API_KEY_REF": ref,
+            "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
+            "SOVRA_SERVING_RUN_DIR": str(run_dir),
+            "SOVRA_SERVING_MIN_VRAM_GB": "8",
+            "SOVRA_SERVING_PROBE_INTERVAL_S": "0.2",
+            "SOVRA_SERVING_STARTUP_TIMEOUT_S": "120",
+            "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
+            "FTF1003_ENGINE_COMMAND": json.dumps([sys.executable, str(p2i.STAND_IN), "serve"]),
+            "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'apps' / 'api'}",
+        }
+        scope = ["--organization-id", str(ids["org1"]), "--project-id", str(ids["p1"])]
+
+        def start(deployment_key: str, run_env: dict[str, str]) -> subprocess.Popen[str]:
+            return subprocess.Popen(
+                [
+                    sys.executable,
+                    str(p2i.HARNESS),
+                    "serving",
+                    "start",
+                    *scope,
+                    "--model-version-id",
+                    str(ids["approved"]),
+                    "--deployment-key",
+                    deployment_key,
+                    "--config",
+                    str(serving),
+                    "--min-free-storage-gb",
+                    "1",
+                ],
+                cwd=str(ROOT),
+                env=run_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+
+        proc = start("openbao-key", env)
+        row = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and row is None:
+            with owner.connect() as conn:
+                row = conn.execute(
+                    text(
+                        f"SELECT id, state FROM {p2i.TABLE} WHERE deployment_key = 'openbao-key' AND state = 'ready'"
+                    )
+                ).first()
+            time.sleep(0.3)
+        check("the record reaches ready (the probe authenticated with the OpenBao key)", row)
+        if row is not None:
+            record = json.loads((run_dir / str(row[0]) / "stand-in-record.json").read_text())
+            check(
+                "the engine received exactly the key written to OpenBao",
+                record["env"].get("VLLM_API_KEY") == key,
+            )
+            check(
+                "the controller's authenticated requests carried that key",
+                any(r.get("auth") for r in record["requests"]),
+            )
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    str(p2i.HARNESS),
+                    "serving",
+                    "stop",
+                    *scope,
+                    "--deployment-id",
+                    str(row[0]),
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            answer = json.loads(done.stdout.splitlines()[-1])
+            check(f"stop -> TERMINATED ({answer})", answer.get("status") == "TERMINATED")
+        output, _ = proc.communicate(timeout=60)
+        check("the key never appears in the controller's output", key not in output)
+        # a field OpenBao does not hold: BLOCKED secret_unavailable before anything is leased
+        missing = {**env, "SOVRA_SERVING_API_KEY_REF": ref.rsplit("/", 1)[0] + "/no-such-field"}
+        proc = start("openbao-missing", missing)
+        output, _ = proc.communicate(timeout=120)
+        last = json.loads(output.splitlines()[-1])
+        with owner.connect() as conn:
+            rows = conn.execute(
+                text(f"SELECT count(*) FROM {p2i.TABLE} WHERE deployment_key = 'openbao-missing'")
+            ).scalar()
+            leases = conn.execute(
+                text("SELECT count(*) FROM compute_device_leases WHERE holder_ref = :h"),
+                {"h": f"serving:{ids['p1']}:openbao-missing"},
+            ).scalar()
+        check(
+            f"a missing OpenBao field -> BLOCKED secret_unavailable, exit 3, no record, nothing leased ({proc.returncode} {last} {rows} {leases})",
+            proc.returncode == 3
+            and last.get("code") == "secret_unavailable"
+            and rows == 0
+            and leases == 0,
+        )
+        with owner.connect() as conn:
+            held = conn.execute(
+                text("SELECT count(*) FROM compute_device_leases WHERE holder_ref = :h"),
+                {"h": f"serving:{ids['p1']}:openbao-key"},
+            ).scalar()
+        check(
+            f"the served deployment's lease row exists (the holder naming is right) ({held})",
+            held == 1,
+        )
+    finally:
+        bao.terminate()
+        bao.wait(timeout=30)
+        fx.close()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID}: all {CHECKS[0]} checks passed")
+
+
+if __name__ == "__main__":
+    main()

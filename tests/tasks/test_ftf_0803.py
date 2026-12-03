@@ -31,8 +31,14 @@ F  (FTF-0803-P2) the durable lease through the provider's `LeaseStore` port: no 
    operation is `lease_store_not_configured` (no fabricated lease); a malformed request or lease id
    never reaches the store; a BLOCKED machine (no GPU, unapproved path) gets its `ProviderBlocked`
    and never a lease; only QUALIFIED devices are offered to the store; the store's row, replay flag
-   and every refusal code come back unchanged; `get_status` / `terminate` never probe the GPU and
-   work with a dead driver; a store that claims success without a released lease is not believed;
+   and every refusal code come back unchanged; `get_status` never probes the GPU and works with a
+   dead driver; `terminate` (FTF-0802-F1) is kill-and-verify-then-release: it refuses a wrong holder
+   (`lease_holder_mismatch`) or epoch (`stale_epoch`) before touching anything, is BLOCKED with its
+   own code for every step it cannot verify (no trainer store, unreadable nvidia-smi, device not on
+   this host, trainer not verified gone, no trainer and not past expiry, device still in use) and
+   never releases then, and releases last, bound to the holder and epoch, only once the device is
+   verified free (nvidia-smi is a scripted HostAccess here, per CLAUDE.md "GPU evidence until
+   release"); a store that claims success without a released lease is not believed;
    every real lease result validates against 08-domain and a tampered one does not; the worker
    entry `device-lease` maps results to exit codes 0 / 3 / 2. The database half (exclusivity, RLS,
    one-way lifecycle) is `tests/integration/test_ftf_0803_p2_device_leases.py` on real Postgres.
@@ -783,7 +789,8 @@ INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
 # FTF-R008 (Control-plane rulings, 2026-12-02): the internal compact placement. The same default-deny
 # rules, extended for THIS file only and by exact enumeration:
 #   * networks: each service joins exactly its listed networks (no default network, so a service with
-#     no `networks` key is RED); every top-level network is exactly `{internal: true}` except `edge`,
+#     no `networks` key is RED); every top-level network is exactly `{internal: true, driver_opts:
+#     {gateway_mode_ipv4: isolated}}` (P1-F1) except `edge`,
 #     the one front-door network, whose members are exactly the two declared front doors;
 #   * `network_mode`: only "none", only on the three certificate one-shots (then no networks, ports
 #     or expose);
@@ -818,11 +825,12 @@ INTERNAL_SERVICES = frozenset(
         "factory-web",
         "training-worker",
         "evaluation-worker",
+        "orphan-sweeper",
         "vllm",
     }
 )
 INTERNAL_PRODUCTS = frozenset(
-    {"evaluation-worker", "factory-api", "factory-web", "training-worker"}
+    {"evaluation-worker", "factory-api", "factory-web", "orphan-sweeper", "training-worker"}
 )
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "postgres"): (
@@ -1076,7 +1084,23 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
         {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
     ),
+    # FTF-0809-P3 (Control-plane ruling 2026-12-02): plain keys only -- no profile, no device, no
+    # pid; `tmpfs` holds only the liveness file, at exactly ORPHAN_SWEEPER_TMPFS.
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset(
+        {
+            "build",
+            "depends_on",
+            "environment",
+            "healthcheck",
+            "networks",
+            "restart",
+            "secrets",
+            "tmpfs",
+            "user",
+        }
+    ),
 }
+ORPHAN_SWEEPER_TMPFS = ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
 INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset({"data"}),
@@ -1096,6 +1120,7 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-web"): frozenset({"edge"}),
     (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
 FRONT_DOOR_NETWORKS = {"edge": frozenset({"factory-api", "factory-web"})}
@@ -1106,6 +1131,90 @@ NETWORK_MODE_NONE = frozenset(
         (INTERNAL_COMPOSE, "temporal-tls"),
     }
 )
+# FTF-R008-P1-F1 (P1a-2): every infrastructure service of the internal placement -> its exact Docker
+# secret set, raw (short syntax, the name only) and resolved (source and /run/secrets/<source>, no
+# renamed target). A service not listed holds none. Postgres holds the role passwords its init
+# script sets; each store and component only its own credentials.
+INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "postgres"): frozenset(
+        {
+            "sovra_db_superuser",
+            "sovra_db_factory_migrate",
+            "sovra_db_temporal",
+            "sovra_db_mlflow",
+            "sovra_db_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset(
+        {"sovra_s3_mlflow_access_key", "sovra_s3_mlflow_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset(
+        {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
+        {"sovra_s3_mlflow_access_key", "sovra_s3_mlflow_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "mlflow"): frozenset(
+        {
+            "sovra_db_mlflow",
+            "sovra_s3_mlflow_access_key",
+            "sovra_s3_mlflow_secret_key",
+            "sovra_mlflow_admin_password",
+            "sovra_mlflow_factory_password",
+            "sovra_mlflow_flask_secret_key",
+            "sovra_mlflow_kek_passphrase",
+        }
+    ),
+    (INTERNAL_COMPOSE, "redis"): frozenset({"sovra_redis_argilla"}),
+    (INTERNAL_COMPOSE, "opensearch"): frozenset(
+        {"sovra_opensearch_admin", "sovra_opensearch_argilla"}
+    ),
+    (INTERNAL_COMPOSE, "argilla-server"): frozenset(
+        {
+            "sovra_argilla_auth_secret_key",
+            "sovra_argilla_owner_api_key",
+            "sovra_argilla_owner_password",
+            "sovra_db_argilla",
+            "sovra_opensearch_argilla",
+            "sovra_redis_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): frozenset(
+        {
+            "sovra_argilla_auth_secret_key",
+            "sovra_argilla_owner_api_key",
+            "sovra_argilla_owner_password",
+            "sovra_db_argilla",
+            "sovra_opensearch_argilla",
+            "sovra_redis_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"sovra_db_temporal"}),
+    (INTERNAL_COMPOSE, "temporal"): frozenset({"sovra_db_temporal"}),
+    (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
+        {"sovra_db_factory_migrate", "sovra_db_sovra_app"}
+    ),
+    (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
+        {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "vllm"): frozenset({"sovra_vllm_api_key"}),
+}
+# FTF-R008-P1-F1 (A3): every infrastructure `build:` of the internal placement, exactly. Raw as
+# written; resolved with the context relative to the repository root (made absolute to compare).
+INFRA_BUILDS_RAW: dict[str, object] = {
+    "openbao": "./openbao",
+    "mlflow": "./mlflow",
+    "mlflow-bucket": "./mlflow",
+    "factory-migrate": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-buckets": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
+INFRA_BUILDS_RESOLVED: dict[str, dict[str, str]] = {
+    "openbao": {"context": "infra/internal/openbao", "dockerfile": "Dockerfile"},
+    "mlflow": {"context": "infra/internal/mlflow", "dockerfile": "Dockerfile"},
+    "mlflow-bucket": {"context": "infra/internal/mlflow", "dockerfile": "Dockerfile"},
+    "factory-migrate": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-buckets": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
 # product service -> its only secrets (its own credentials, nothing else)
 PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-api"): frozenset(
@@ -1123,6 +1232,7 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
             "sovra_s3_factory_secret_key",
         }
     ),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"sovra_db_sovra_app"}),
 }
 # product service -> every interpolated value it may hold: field path -> exact literal
 PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
@@ -1154,6 +1264,10 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
     },
     (INTERNAL_COMPOSE, "evaluation-worker"): {
         "environment.SOVRA_EVALUATION_WORKER_ID": "${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}",
+    },
+    (INTERNAL_COMPOSE, "orphan-sweeper"): {
+        "environment.SOVRA_SWEEP_ORGANIZATIONS": "${SOVRA_SWEEP_ORGANIZATIONS:-}",
+        "environment.SOVRA_SWEEP_EVERY_SECONDS": "${SOVRA_SWEEP_EVERY_SECONDS:-60}",
     },
 }
 FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
@@ -1207,6 +1321,7 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
     },
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "orphan-sweeper": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # resolved: the context is the repository root (made absolute before comparing)
 INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
@@ -1218,13 +1333,21 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     },
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "orphan-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
+# FTF-R008-P1-F1 (P1a-1): an internal network of this file is exactly internal AND gateway-isolated,
+# so the host has no address on the bridge and cannot reach a store directly; no IPv6 (enable_ipv6
+# absent), so there is no IPv6 gateway. The other compose files keep `{internal: true}`.
+INTERNAL_ISOLATED: dict[str, object] = {
+    "internal": True,
+    "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
 }
 INTERNAL_TOP_NETWORKS = {
     "edge": {},
-    "data": {"internal": True},
-    "control": {"internal": True},
-    "review": {"internal": True},
-    "secrets": {"internal": True},
+    "data": INTERNAL_ISOLATED,
+    "control": INTERNAL_ISOLATED,
+    "review": INTERNAL_ISOLATED,
+    "secrets": INTERNAL_ISOLATED,
 }
 INTERNAL_TOP_VOLUMES = {
     "postgres_data": None,
@@ -1254,6 +1377,7 @@ INTERNAL_TOP_SECRETS = {
     "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
     "sovra_mlflow_factory_password": {"environment": "SOVRA_MLFLOW_FACTORY_PASSWORD"},
     "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},
+    "sovra_mlflow_kek_passphrase": {"environment": "SOVRA_MLFLOW_KEK_PASSPHRASE"},
     "sovra_redis_argilla": {"environment": "SOVRA_REDIS_ARGILLA_PASSWORD"},
     "sovra_opensearch_admin": {"environment": "SOVRA_OPENSEARCH_ADMIN_PASSWORD"},
     "sovra_opensearch_argilla": {"environment": "SOVRA_OPENSEARCH_ARGILLA_PASSWORD"},
@@ -1295,8 +1419,8 @@ INTERNAL_RESOLVE_PROFILES = ["gpu", "jobs"]
 
 INTERNAL_TOP_RESOLVED_NETWORKS = {
     n: (
-        {"name": f"sovra-internal_{n}", "ipam": {}, "internal": True}
-        if v == {"internal": True}
+        {"name": f"sovra-internal_{n}", "ipam": {}, **v}
+        if v == INTERNAL_ISOLATED
         else {"name": f"sovra-internal_{n}", "ipam": {}}
     )
     for n, v in INTERNAL_TOP_NETWORKS.items()
@@ -1318,7 +1442,7 @@ ALLOWED_TOP_RAW[INTERNAL_COMPOSE] = {
 }
 # files whose services are held to INTERNAL_SERVICE_NETWORKS instead of the default network
 ENUMERATED_NETWORK_FILES = frozenset({INTERNAL_COMPOSE})
-PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles"})
+PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles", "tmpfs"})
 VLLM = (INTERNAL_COMPOSE, "vllm")
 # An environment key that names a credential; a *_SECRET_REF is a reference, never the value.
 _CREDENTIAL_ENV = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
@@ -1357,6 +1481,57 @@ def internal_network_violations(rel: str, name: str, keys: dict[str, Any]) -> li
     return found
 
 
+def _secret_violations(
+    name: str, held: object, expected: frozenset[str], *, resolved: bool
+) -> list[str]:
+    entries = held or []
+    if not isinstance(entries, list):
+        return [f"{name}: secrets {entries!r} are not a list"]
+    found = []
+    names = set()
+    for x in entries:
+        if resolved:
+            ok = (
+                isinstance(x, dict)
+                and set(x) == {"source", "target"}
+                and x["target"] == f"/run/secrets/{x['source']}"
+            )
+            names.add(x.get("source") if isinstance(x, dict) else x)
+        else:
+            ok = isinstance(x, str)
+            names.add(x if isinstance(x, str) else (x or {}).get("source"))
+        if not ok:
+            found.append(f"{name}: secret entry {x!r} is not the plain short form")
+    if names != expected or len(entries) != len(names):
+        found.append(
+            f"{name}: secrets {sorted(map(str, names))} are not exactly {sorted(expected)}"
+        )
+    return found
+
+
+def internal_infra_violations(
+    rel: str, name: str, keys: dict[str, Any], *, resolved: bool, repo: Path
+) -> list[str]:
+    """P1-F1: an infrastructure service's exact secret set and exact build (A3)."""
+    if rel != INTERNAL_COMPOSE:
+        return []
+    found = _secret_violations(
+        name, keys.get("secrets"), INFRA_SECRETS.get((rel, name), frozenset()), resolved=resolved
+    )
+    if resolved:
+        want = INFRA_BUILDS_RESOLVED.get(name)
+        expected: object = (
+            None
+            if want is None
+            else {**want, "context": str(repo / want["context"]) if want["context"] else str(repo)}
+        )
+    else:
+        expected = INFRA_BUILDS_RAW.get(name)
+    if keys.get("build") != expected:
+        found.append(f"{name}: build {keys.get('build')!r} is not {expected!r}")
+    return found
+
+
 def internal_product_violations(
     name: str, keys: dict[str, Any], *, resolved: bool, repo: Path, rel: str
 ) -> list[str]:
@@ -1388,6 +1563,9 @@ def internal_product_violations(
         found.append(f"{name}: ports {keys.get('ports')!r} are not {ports!r}")
     if keys.get("profiles") != SERVICE_PROFILES.get(pair):
         found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
+    tmpfs = ORPHAN_SWEEPER_TMPFS if pair == (INTERNAL_COMPOSE, "orphan-sweeper") else None
+    if keys.get("tmpfs") != tmpfs:
+        found.append(f"{name}: tmpfs {keys.get('tmpfs')!r} is not {tmpfs!r}")
     build = INTERNAL_BUILDS_RAW.get(name)
     if resolved and isinstance(INTERNAL_BUILDS_RESOLVED.get(name), dict):
         build = {**INTERNAL_BUILDS_RESOLVED[name], "context": str(repo)}  # type: ignore[dict-item]
@@ -1522,6 +1700,7 @@ def service_violations(
         networks = keys.get("networks")
         if rel in ENUMERATED_NETWORK_FILES:
             found.extend(internal_network_violations(rel, name, keys))
+            found.extend(internal_infra_violations(rel, name, keys, resolved=resolved, repo=repo))
             if keys.get("profiles") != SERVICE_PROFILES.get((rel, name)):
                 found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
             if "deploy" in keys and (
@@ -1707,6 +1886,30 @@ def docker_compose_available() -> bool:
         ["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False
     )
     return done.returncode == 0
+
+
+def resolved_internal_doc(repo: Path) -> dict[str, Any] | None:
+    """The internal placement as `docker compose config` resolves it (both profiles)."""
+    env = {**os.environ, **RESOLVE_ENV, **INTERNAL_RESOLVE_ENV}
+    profiles = [arg for p in INTERNAL_RESOLVE_PROFILES for arg in ("--profile", p)]
+    done = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(repo / INTERNAL_COMPOSE),
+            *profiles,
+            "config",
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+    )
+    return json.loads(done.stdout) if done.returncode == 0 else None
 
 
 def resolved_violations(repo: Path) -> list[str]:
@@ -1965,6 +2168,21 @@ def part_d_isolation() -> None:
         ("D127", lambda c: c["services"]["seaweedfs-tls"].update(ports=["9333:9333"])),
         ("D128", _nets("mlflow", {"data": None, "control": {"aliases": ["x"]}})),
         ("D129", lambda c: c["networks"].update(data={"internal": True, "driver": "macvlan"})),
+        # P1-F1 (P1a-1): the gateway isolation removed, IPv6 turned on, or the mode changed
+        ("D190", lambda c: c["networks"].update(data={"internal": True})),
+        (
+            "D191",
+            lambda c: c["networks"]["control"].__setitem__("enable_ipv6", True),
+        ),
+        (
+            "D192",
+            lambda c: c["networks"].update(
+                review={
+                    "internal": True,
+                    "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "nat"},
+                }
+            ),
+        ),
         ("D130", lambda c: c["services"]["temporal-tls"].update(networks=["data"])),
         (
             "D131",
@@ -1983,7 +2201,7 @@ def part_d_isolation() -> None:
         "D134",
         "every enumerated top-level network is internal except the front-door network",
         all(
-            v == {"internal": True} or (n in FRONT_DOOR_NETWORKS and v == {})
+            v == INTERNAL_ISOLATED or (n in FRONT_DOOR_NETWORKS and v == {})
             for n, v in INTERNAL_TOP_NETWORKS.items()
         )
         and FRONT_DOOR_NETWORKS == {"edge": frozenset({"factory-api", "factory-web"})},
@@ -2104,6 +2322,65 @@ def part_d_isolation() -> None:
             "injected P1b fault turns the checker RED",
             compose_violations(faulty, INTERNAL_COMPOSE) != [],
         )
+    # P1-F1 (P1a-2, A3): one fault per infrastructure service -- a secret it does not own -- and
+    # one per infrastructure build, each RED; the same on the resolved form below.
+    infra_services = sorted(
+        n for n in internal_doc["services"] if (INTERNAL_COMPOSE, n) not in PRODUCT_SECRETS
+    )
+    check(
+        "D193",
+        "every infrastructure service of the placement has an exact secret entry or holds none",
+        set(n for _, n in INFRA_SECRETS) <= set(infra_services)
+        and all(
+            (INTERNAL_COMPOSE, n) in INFRA_SECRETS or not internal_doc["services"][n].get("secrets")
+            for n in infra_services
+        ),
+    )
+    for svc in infra_services:
+        foreign = "sovra_vllm_api_key" if svc != "vllm" else "sovra_db_superuser"  # never its own
+        faulty = copy.deepcopy(internal_doc)
+        faulty["services"][svc].setdefault("secrets", []).append(foreign)
+        check(
+            "D193",
+            f"{svc} given another service's secret turns RED",
+            any(
+                v.startswith(f"{INTERNAL_COMPOSE}: {svc}: secrets") or f"{svc}: secrets" in v
+                for v in compose_violations(faulty, INTERNAL_COMPOSE)
+            ),
+        )
+    for svc in sorted(INFRA_BUILDS_RAW):
+        faulty = copy.deepcopy(internal_doc)
+        faulty["services"][svc]["build"] = {"context": "../..", "dockerfile": "Dockerfile.evil"}
+        check(
+            "D194",
+            f"{svc} built from another context or Dockerfile turns RED",
+            any(f"{svc}: build" in v for v in compose_violations(faulty, INTERNAL_COMPOSE)),
+        )
+    faulty = copy.deepcopy(internal_doc)
+    faulty["services"]["redis"]["build"] = "./redis"
+    check(
+        "D194",
+        "an infrastructure service that pulls an image gaining a build turns RED",
+        any("redis: build" in v for v in compose_violations(faulty, INTERNAL_COMPOSE)),
+    )
+    # (c) only OpenBao is on the `secrets` network, so before the init one-shot nothing else can
+    # reach /v1/sys/init.
+    check(
+        "D198",
+        "the secrets network has exactly one member, OpenBao",
+        sorted(
+            n
+            for (r, n), nets in INTERNAL_SERVICE_NETWORKS.items()
+            if r == INTERNAL_COMPOSE and "secrets" in nets
+        )
+        == ["openbao"]
+        and sorted(
+            n
+            for n, svc in internal_doc["services"].items()
+            if "secrets" in (_network_names(svc.get("networks")) or ())
+        )
+        == ["openbao"],
+    )
     saved_entry = ALLOWED_COMPOSE_FILES.pop(INTERNAL_COMPOSE)
     try:
         check(
@@ -2212,6 +2489,49 @@ def part_d_isolation() -> None:
             f"docker compose config of every allowed file passes the same allow-list: {got}",
             got == [],
         )
+        resolved_internal = resolved_internal_doc(ROOT)
+        check("D195", "the internal placement resolves", resolved_internal is not None)
+        if resolved_internal is not None:
+            for svc in sorted(resolved_internal["services"]):
+                if (INTERNAL_COMPOSE, svc) in PRODUCT_SECRETS:
+                    continue
+                foreign = "sovra_vllm_api_key" if svc != "vllm" else "sovra_db_superuser"
+                faulty = copy.deepcopy(resolved_internal)
+                faulty["services"][svc].setdefault("secrets", []).append(
+                    {"source": foreign, "target": f"/run/secrets/{foreign}"}
+                )
+                check(
+                    "D195",
+                    f"resolved: {svc} given another service's secret turns RED",
+                    any(
+                        f"{svc}: secrets" in v
+                        for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                    ),
+                )
+            for svc in sorted(INFRA_BUILDS_RESOLVED):
+                faulty = copy.deepcopy(resolved_internal)
+                faulty["services"][svc]["build"] = {
+                    "context": str(ROOT),
+                    "dockerfile": "x/Dockerfile",
+                }
+                check(
+                    "D196",
+                    f"resolved: {svc} built from another Dockerfile turns RED",
+                    any(
+                        f"{svc}: build" in v
+                        for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                    ),
+                )
+            faulty = copy.deepcopy(resolved_internal)
+            faulty["services"]["mlflow"]["secrets"][0]["target"] = "/run/secrets/sovra_db_superuser"
+            check(
+                "D197",
+                "resolved: a secret mounted under another secret's name turns RED",
+                any(
+                    "mlflow: secret entry" in v
+                    for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                ),
+            )
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
             shutil.copytree(ROOT / "infra", repo / "infra")
@@ -2455,7 +2775,8 @@ class FakeLeaseStore:
     """Records every call; returns / raises what the test configures. Not a model of the
     database: exclusivity, RLS and the lifecycle are proven on real Postgres."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.acquire_result: Any = (lease_row(), False)
         self.get_result: Any = lease_row()
@@ -2475,11 +2796,126 @@ class FakeLeaseStore:
 
     def get(self, lease_id: Any) -> Any:
         self.calls.append(("get", (lease_id,)))
+        if self.log is not None:
+            self.log.append("get")
         return self._out(self.get_result)
 
-    def release(self, lease_id: Any) -> Any:
-        self.calls.append(("release", (lease_id,)))
+    def release(self, lease_id: Any, *, holder_ref: Any, fencing_epoch: Any) -> Any:
+        self.calls.append(("release", (lease_id, holder_ref, fencing_epoch)))
+        if self.log is not None:
+            self.log.append("release")
         return self._out(self.release_result)
+
+
+OTHER_UUID = "GPU-6a2b3c4d-dddd-eeee-ffff-0123456789ab"
+GPU_QUERY = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+APPS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class TermHost:
+    """A scripted HostAccess for a local terminate (CLAUDE.md "GPU evidence until release": the
+    proof simulates nvidia-smi; production always reads the real one). The two termination
+    queries answer from `gpus` / `apps`; anything else goes to `base` (FTF-0705's recorded host),
+    or is "not found" without one."""
+
+    def __init__(self, base: Any = None, log: list[str] | None = None) -> None:
+        self.base = base
+        self.log = log
+        self.calls: list[tuple[str, ...]] = []
+        self.gpus = nv.CommandResult(0, f"{REAL_UUID}\n{OTHER_UUID}\n", "")
+        self.apps = nv.CommandResult(0, f"{OTHER_UUID}, 4242\n", "")
+
+    def run(self, argv: Any, timeout: float) -> nv.CommandResult:
+        argv = tuple(argv)
+        if argv == GPU_QUERY:
+            self.calls.append(argv)
+            if self.log is not None:
+                self.log.append("gpu_query")
+            return self.gpus
+        if argv == APPS_QUERY:
+            self.calls.append(argv)
+            if self.log is not None:
+                self.log.append("apps_query")
+            return self.apps
+        if self.base is not None:
+            return self.base.run(argv, timeout)
+        self.calls.append(argv)
+        return nv.CommandResult(None, "", "not found")
+
+    def __getattr__(self, name: str) -> Any:
+        if self.base is None:
+            raise AttributeError(name)
+        return getattr(self.base, name)
+
+
+def identity(n: int) -> Any:
+    from workers.training.process_identity import TrainerIdentity
+
+    return TrainerIdentity("a" * 64, "boot-1", 1000 + n, 1000 + n, 5000 + n)
+
+
+class FakeFacts:
+    """The trainer store a local terminate reads (FTF-0802-F1): recorded trainers and reap-due."""
+
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
+        self.trainer_list: Any = [identity(1)]
+        self.due: Any = False
+        self.calls: list[tuple[str, Any]] = []
+
+    def _note(self, what: str, lease_id: Any) -> None:
+        self.calls.append((what, lease_id))
+        if self.log is not None:
+            self.log.append(what)
+
+    def trainers(self, lease_id: Any) -> Any:
+        self._note("trainers", lease_id)
+        if isinstance(self.trainer_list, Exception):
+            raise self.trainer_list
+        return list(self.trainer_list)
+
+    def reap_due(self, lease_id: Any) -> Any:
+        self._note("reap_due", lease_id)
+        if isinstance(self.due, Exception):
+            raise self.due
+        return self.due
+
+
+class FakeKill:
+    """`kill_and_verify`: records each identity; answers from `verdicts` (default "gone")."""
+
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.log = log
+        self.verdicts: dict[int, str] = {}
+        self.killed: list[Any] = []
+
+    def __call__(self, ident: Any) -> str:
+        self.killed.append(ident)
+        if self.log is not None:
+            self.log.append(f"kill:{ident.pgid}")
+        return self.verdicts.get(ident.pgid, "gone")
+
+
+def expect_termination_blocked(tag: str, result: Any, code: str) -> None:
+    check(
+        tag,
+        f"BLOCKED {code} (got {type(result).__name__} {getattr(result, 'code', '')})",
+        isinstance(result, lp.TerminationBlocked),
+    )
+    if isinstance(result, lp.TerminationBlocked):
+        check(tag, f"code {code}", result.code == code)
+        check(tag, "a declared blocked code", result.code in lp.TERMINATION_BLOCKED_CODES)
+        check(
+            tag,
+            "status/provider/operation",
+            result.status == "BLOCKED"
+            and result.provider == "local_nvidia"
+            and result.operation == "terminate",
+        )
+        check(tag, "detail is non-empty", bool(result.detail))
+        check(
+            tag, "to_dict round-trips", json.loads(json.dumps(result.to_dict())) == result.to_dict()
+        )
 
 
 def expect_lease_refused(tag: str, result: Any, operation: str, code: str) -> None:
@@ -2542,7 +2978,10 @@ def part_f_lease(tmp: Path) -> None:
         "F1", asyncio.run(bare.get_status(LEASE_A)), "get_status", "lease_store_not_configured"
     )
     expect_lease_refused(
-        "F1", asyncio.run(bare.terminate(LEASE_A)), "terminate", "lease_store_not_configured"
+        "F1",
+        asyncio.run(bare.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7)),
+        "terminate",
+        "lease_store_not_configured",
     )
     check("F1", "no probe ran without a store", host.calls == [])
 
@@ -2670,7 +3109,8 @@ def part_f_lease(tmp: Path) -> None:
     )
     check("F7", "and the store is not asked for an empty device list", store.calls == [])
 
-    # F8 get_status / terminate: id validation, store only, no GPU probe even with a dead driver
+    # F8 get_status: id validation, store only, no GPU probe even with a dead driver. terminate
+    # validates its id, holder and epoch before the store; with no trainer store it is BLOCKED.
     dead = host_for(real_work)
     del dead.commands["nvidia-smi"]
     store2 = FakeLeaseStore()
@@ -2689,8 +3129,32 @@ def part_f_lease(tmp: Path) -> None:
         ]
     ):
         expect_lease_refused(f"F8.s{i}", q.get_status_now(bad), "get_status", "invalid_request")
-        expect_lease_refused(f"F8.t{i}", q.terminate_now(bad), "terminate", "invalid_request")
-    check("F8", "no bad id reached the store", store2.calls == [])
+        expect_lease_refused(
+            f"F8.t{i}",
+            q.terminate_now(bad, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            "invalid_request",
+        )
+    for i, (holder, epoch) in enumerate(
+        [
+            ("", 7),
+            (None, 7),
+            (5, 7),
+            ("job-1", 0),
+            ("job-1", -1),
+            ("job-1", True),
+            ("job-1", "7"),
+            ("job-1", 7.0),
+            ("job-1", None),
+        ]
+    ):
+        expect_lease_refused(
+            f"F8.a{i}",
+            q.terminate_now(LEASE_A, holder_ref=holder, fencing_epoch=epoch),
+            "terminate",
+            "invalid_request",
+        )
+    check("F8", "no bad id, holder or epoch reached the store", store2.calls == [])
     status = asyncio.run(q.get_status(LEASE_A))
     check(
         "F8",
@@ -2704,35 +3168,329 @@ def part_f_lease(tmp: Path) -> None:
             status.lease_id == LEASE_A
             and status.state == "active"
             and status.released_at is None
-            and status.fencing_epoch == 7,
+            and status.fencing_epoch == 7
+            and status.holder_ref == "job-1",
         )
-    done = asyncio.run(q.terminate(LEASE_A))
+    check("F8", "no GPU or storage probe ran for status", dead.calls == [])
+    # FTF-0802-F1: with no trainer store the device cannot be verified free -> BLOCKED, no release
+    store2.calls.clear()
+    unverifiable = asyncio.run(q.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7))
+    expect_termination_blocked("F8.b", unverifiable, "trainer_store_not_configured")
     check(
-        "F8",
-        f"terminate works with a dead driver (got {type(done).__name__})",
-        isinstance(done, lp.TerminationResult),
+        "F8.b",
+        "no trainer store: the lease was read and never released",
+        [c[0] for c in store2.calls] == ["get"],
     )
-    if isinstance(done, lp.TerminationResult):
-        check(
-            "F8",
-            "terminated, first time",
-            done.state == "released"
-            and done.already_released is False
-            and done.status == "TERMINATED",
+
+    # F16 kill and verify, then release (FTF-0802-F1), over a simulated nvidia-smi
+    def term_world() -> (
+        tuple[lp.LocalNvidiaProvider, FakeLeaseStore, TermHost, FakeFacts, FakeKill, list[str]]
+    ):
+        log: list[str] = []
+        st = FakeLeaseStore(log)
+        th = TermHost(log=log)
+        facts = FakeFacts(log)
+        kill = FakeKill(log)
+        prov = provider(
+            str(work),
+            (str(root),),
+            th,
+            lease_store=st,
+            termination_facts=facts,
+            kill_and_verify=kill,
         )
-    check("F8", "no GPU or storage probe ran for status/terminate", dead.calls == [])
-    store2.release_result = (
+        return prov, st, th, facts, kill, log
+
+    def released_nothing(tag: str, st: FakeLeaseStore) -> None:
+        check(tag, "the lease was never released", all(c[0] != "release" for c in st.calls))
+
+    # the happy path: every step runs, in order, and the release is last and bound
+    tp, tst, th, facts, kill, log = term_world()
+    facts.trainer_list = [identity(1), identity(2)]
+    ok_done = asyncio.run(tp.terminate(LEASE_A, holder_ref="job-1", fencing_epoch=7))
+    check(
+        "F16.ok",
+        f"a verified-free device is TERMINATED (got {type(ok_done).__name__} {getattr(ok_done, 'code', '')})",
+        isinstance(ok_done, lp.TerminationResult)
+        and ok_done.status == "TERMINATED"
+        and ok_done.state == "released"
+        and ok_done.already_released is False,
+    )
+    check(
+        "F16.ok",
+        f"read, GPU listed, trainers killed and verified, device idle, THEN release ({log})",
+        log == ["get", "gpu_query", "trainers", "kill:1001", "kill:1002", "apps_query", "release"],
+    )
+    check(
+        "F16.ok",
+        "the release is bound to the caller's holder and epoch",
+        [c for c in tst.calls if c[0] == "release"]
+        == [("release", (__import__("uuid").UUID(LEASE_A), "job-1", 7))],
+    )
+    check(
+        "F16.ok",
+        "each recorded trainer identity was killed and verified",
+        kill.killed == [identity(1), identity(2)],
+    )
+    check(
+        "F16.ok",
+        "a lease with trainers never asks reap_due",
+        [c[0] for c in facts.calls] == ["trainers"],
+    )
+    # a second terminate after the store replays: flagged as one
+    tst.release_result = (
         lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
         True,
     )
-    again = q.terminate_now(LEASE_A)
+    again = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
     check(
-        "F8",
-        "a second terminate is a flagged replay",
+        "F16.ok",
+        "a store replay is a flagged replay",
         isinstance(again, lp.TerminationResult) and again.already_released is True,
     )
+
+    # no trainer recorded: only a lease past its expiry and grace is reaped
+    tp, tst, th, facts, kill, log = term_world()
+    facts.trainer_list = []
+    facts.due = True
+    th.apps = nv.CommandResult(0, "", "")
+    no_trainer = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+    check(
+        "F16.reap",
+        f"no trainer and reap due: TERMINATED after the device is verified idle ({log})",
+        isinstance(no_trainer, lp.TerminationResult)
+        and log == ["get", "gpu_query", "trainers", "reap_due", "apps_query", "release"]
+        and kill.killed == [],
+    )
+    for label, due in (("False", False), ("None", None), ("1", 1), ("'yes'", "yes")):
+        tp, tst, th, facts, kill, log = term_world()
+        facts.trainer_list = []
+        facts.due = due
+        got = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+        expect_termination_blocked(f"F16.due{label}", got, "lease_not_expired")
+        released_nothing(f"F16.due{label}", tst)
+        check(
+            f"F16.due{label}", "the device was not even queried for apps", "apps_query" not in log
+        )
+
+    # holder / epoch mismatch: refused before the machine or the trainers are touched
+    for tag, holder, epoch, code in (
+        ("F16.holder", "job-2", 7, "lease_holder_mismatch"),
+        ("F16.holdercase", "JOB-1", 7, "lease_holder_mismatch"),
+        ("F16.stale", "job-1", 6, "stale_epoch"),
+        ("F16.newer", "job-1", 8, "stale_epoch"),
+        ("F16.both", "job-2", 8, "lease_holder_mismatch"),
+    ):
+        for state in ("active", "released"):
+            tp, tst, th, facts, kill, log = term_world()
+            if state == "released":
+                tst.get_result = lease_row(
+                    state="released", released_at="2026-12-01T11:00:00+00:00"
+                )
+            got = tp.terminate_now(LEASE_A, holder_ref=holder, fencing_epoch=epoch)
+            expect_lease_refused(f"{tag}.{state}", got, "terminate", code)
+            check(
+                f"{tag}.{state}",
+                f"nothing beyond the read ran ({log})",
+                log == ["get"] and th.calls == [] and facts.calls == [] and kill.killed == [],
+            )
+
+    # a released lease (replay) at the right holder and epoch touches no machine and no trainer
+    tp, tst, th, facts, kill, log = term_world()
+    tst.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
+    tst.release_result = (
+        lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
+        True,
+    )
+    replay = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+    check(
+        "F16.replay",
+        f"a released lease is a replay with no probe or kill ({log})",
+        isinstance(replay, lp.TerminationResult)
+        and replay.already_released is True
+        and log == ["get", "release"]
+        and kill.killed == [],
+    )
+
+    # every unverifiable step is its own BLOCKED code and never releases
+    def blocked_case(
+        tag: str, code: str, arrange: Any, expect_log: list[str] | None = None
+    ) -> None:
+        tp, tst, th, facts, kill, log = term_world()
+        arrange(th, facts, kill)
+        got = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
+        expect_termination_blocked(tag, got, code)
+        released_nothing(tag, tst)
+        if expect_log is not None:
+            check(tag, f"stopped at the failing step ({log})", log == expect_log)
+
+    def arr(**kw: Any) -> Any:
+        def go(th: TermHost, facts: FakeFacts, kill: FakeKill) -> None:
+            for k, v in kw.items():
+                if k in ("gpus", "apps"):
+                    setattr(th, k, v)
+                elif k == "verdicts":
+                    kill.verdicts = v
+                else:
+                    setattr(facts, k, v)
+
+        return go
+
+    blocked_case(
+        "F16.gpu_exit",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(9, "", "NVML error")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.gpu_missing",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(None, "", "not found")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.gpu_timeout",
+        "gpu_probe_unreadable",
+        arr(gpus=nv.CommandResult(None, "", "", timed_out=True)),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.elsewhere",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, f"{OTHER_UUID}\n", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.nogpu",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, "", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.prefix",
+        "lease_on_another_host",
+        arr(gpus=nv.CommandResult(0, REAL_UUID[:-1] + "\n", "")),
+        ["get", "gpu_query"],
+    )
+    blocked_case(
+        "F16.trainers_down",
+        "trainer_store_unavailable",
+        arr(trainer_list=RuntimeError("database down")),
+        ["get", "gpu_query", "trainers"],
+    )
+    blocked_case(
+        "F16.reap_down",
+        "trainer_store_unavailable",
+        arr(trainer_list=[], due=RuntimeError("database down")),
+        ["get", "gpu_query", "trainers", "reap_due"],
+    )
+    blocked_case(
+        "F16.another_host",
+        "lease_on_another_host",
+        arr(verdicts={1001: "another_host"}),
+        ["get", "gpu_query", "trainers", "kill:1001"],
+    )
+    for verdict in ("alive", "unverified", "unknown", "GONE", "", "another-host"):
+        blocked_case(
+            f"F16.verdict{verdict!r}",
+            "trainer_unverified",
+            arr(verdicts={1001: verdict}),
+            ["get", "gpu_query", "trainers", "kill:1001"],
+        )
+    blocked_case(
+        "F16.second_trainer",
+        "trainer_unverified",
+        arr(trainer_list=[identity(1), identity(2)], verdicts={1002: "alive"}),
+        ["get", "gpu_query", "trainers", "kill:1001", "kill:1002"],
+    )
+    full = ["get", "gpu_query", "trainers", "kill:1001", "apps_query"]
+    blocked_case(
+        "F16.in_use",
+        "device_still_in_use",
+        arr(apps=nv.CommandResult(0, f"{REAL_UUID}, 31337\n", "")),
+        full,
+    )
+    blocked_case(
+        "F16.in_use_among",
+        "device_still_in_use",
+        arr(apps=nv.CommandResult(0, f"{OTHER_UUID}, 1\n  {REAL_UUID} , 2\n", "")),
+        full,
+    )
+    blocked_case(
+        "F16.apps_exit", "gpu_probe_unreadable", arr(apps=nv.CommandResult(1, "", "err")), full
+    )
+    blocked_case(
+        "F16.apps_missing",
+        "gpu_probe_unreadable",
+        arr(apps=nv.CommandResult(None, "", "not found")),
+        full,
+    )
+    for i, bad in enumerate(
+        [f"{REAL_UUID}\n", f"{OTHER_UUID}, 1, extra\n", f"{OTHER_UUID}; 1\n", "[N/A]\n"]
+    ):
+        blocked_case(
+            f"F16.apps_malformed{i}",
+            "gpu_probe_unreadable",
+            arr(apps=nv.CommandResult(0, bad, "")),
+            full,
+        )
+    check(
+        "F16",
+        "every TERMINATION_BLOCKED_CODES entry was produced above",
+        set(lp.TERMINATION_BLOCKED_CODES)
+        == {
+            "trainer_store_not_configured",
+            "trainer_store_unavailable",
+            "gpu_probe_unreadable",
+            "lease_on_another_host",
+            "trainer_unverified",
+            "lease_not_expired",
+            "device_still_in_use",
+        },
+    )
+    check(
+        "F16",
+        "the new lease refusal codes are declared",
+        {"lease_holder_mismatch", "stale_epoch"} <= set(lp.LEASE_REFUSAL_CODES),
+    )
+
+    # F9 store refusals: from the read, and from a release lost to a newer holder or epoch
+    tp, store2, th, facts, kill, log = term_world()
+    for code in ("lease_not_found", "invalid_request"):
+        store2.get_result = lp.LeaseStoreRefused(code)
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(f"F9.s.{code}", tp.get_status_now(LEASE_B), "get_status", code)
+        expect_lease_refused(
+            f"F9.t.{code}",
+            tp.terminate_now(LEASE_B, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            code,
+        )
+    store2.get_result = lease_row()
+    for code in ("lease_holder_mismatch", "stale_epoch", "lease_not_found"):
+        store2.release_result = lp.LeaseStoreRefused(code)
+        expect_lease_refused(
+            f"F9.r.{code}",
+            tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            code,
+        )
+    store2.release_result = (lease_row(state="active"), False)
+    expect_lease_refused(
+        "F9",
+        tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+        "terminate",
+        "lease_not_found",
+    )
+    store2.release_result = (lease_row(state="released", released_at=None), False)
+    expect_lease_refused(
+        "F9",
+        tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+        "terminate",
+        "lease_not_found",
+    )
     store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
-    rel = q.get_status_now(LEASE_A)
+    rel = tp.get_status_now(LEASE_A)
     check(
         "F8",
         "a released lease reads as released with its time",
@@ -2740,15 +3498,6 @@ def part_f_lease(tmp: Path) -> None:
         and rel.state == "released"
         and rel.released_at == "2026-12-01T11:00:00+00:00",
     )
-    for code in ("lease_not_found", "invalid_request"):
-        store2.get_result = lp.LeaseStoreRefused(code)
-        store2.release_result = lp.LeaseStoreRefused(code)
-        expect_lease_refused(f"F9.s.{code}", q.get_status_now(LEASE_B), "get_status", code)
-        expect_lease_refused(f"F9.t.{code}", q.terminate_now(LEASE_B), "terminate", code)
-    store2.release_result = (lease_row(state="active"), False)
-    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
-    store2.release_result = (lease_row(state="released", released_at=None), False)
-    expect_lease_refused("F9", q.terminate_now(LEASE_A), "terminate", "lease_not_found")
 
     # F10 contract: enums equal the module, real results validate, tampered ones do not
     schema = json.loads(SCHEMA_PATH.read_text())
@@ -2773,11 +3522,11 @@ def part_f_lease(tmp: Path) -> None:
         lease_row(state="released", released_at="2026-12-01T11:00:00+00:00"),
         False,
     )
-    status_active = q.get_status_now(LEASE_A)
-    terminated = q.terminate_now(LEASE_A)
+    status_active = tp.get_status_now(LEASE_A)
+    terminated = tp.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7)
     store2.get_result = lease_row(state="released", released_at="2026-12-01T11:00:00+00:00")
-    status_released = q.get_status_now(LEASE_A)
-    refused = q.get_status_now("nope")
+    status_released = tp.get_status_now(LEASE_A)
+    refused = tp.get_status_now("nope")
     for tag, obj, shape, union in (
         ("F11a", leased, "ComputeLease", "ProvisionResult"),
         ("F11b", blocked, "ProviderBlocked", "ProvisionResult"),
@@ -2787,7 +3536,11 @@ def part_f_lease(tmp: Path) -> None:
         ("F11f", refused, "LeaseRefused", "StatusResult"),
         ("F11g", terminated, "TerminationResult", "TerminateResult"),
         ("F11h", refused, "LeaseRefused", "TerminateResult"),
+        ("F11i", unverifiable, "TerminationBlocked", "TerminateResult"),
     ):
+        if shape not in defs:
+            check(tag, f"08-domain declares {shape}, a result terminate really returns", False)
+            continue
         d = obj.to_dict()
         check(
             tag, f"real {type(obj).__name__} validates as {shape}", validate(defs[shape], defs, d)
@@ -2930,12 +3683,21 @@ def part_f_lease(tmp: Path) -> None:
         "",
         "paused",
     ):
-        store3.release_result = (
+        tp5, st5, _h5, _f5, _k5, log5 = term_world()
+        st5.release_result = (
             lease_row(state=bad_state, released_at="2026-12-01T11:00:00+00:00"),
             False,
         )
         expect_lease_refused(
-            f"F15.t{bad_state!r}", p3.terminate_now(LEASE_A), "terminate", "lease_not_found"
+            f"F15.t{bad_state!r}",
+            tp5.terminate_now(LEASE_A, holder_ref="job-1", fencing_epoch=7),
+            "terminate",
+            "lease_not_found",
+        )
+        check(
+            f"F15.t{bad_state!r}",
+            "the release was reached only after verification",
+            log5[-1] == "release" and "apps_query" in log5,
         )
         store3.get_result = lease_row(state=bad_state)
         try:
@@ -3008,12 +3770,101 @@ def part_f_lease(tmp: Path) -> None:
         "device-lease", "status", "--organization-id", org, "--lease-id", LEASE_A, s=estore
     )
     check("F14", "status exits 0", code == 0 and json.loads(out)["status"] == "STATUS")
-    code, out = run(
-        "device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A, s=estore
+    term = ("device-lease", "terminate", "--organization-id", org, "--lease-id", LEASE_A)
+    bound = ("--holder-ref", "job-1", "--fencing-epoch", "7")
+    # no database: TRAINER_FACTS is None -> BLOCKED, exit 3, the lease is never released
+    estore.calls.clear()
+    code, out = run(*term, *bound, h=TermHost(base=host_for(real_work)), s=estore)
+    check(
+        "F14",
+        f"terminate with no trainer store exits 3 BLOCKED trainer_store_not_configured (exit {code})",
+        code == 3
+        and json.loads(out)["status"] == "BLOCKED"
+        and json.loads(out)["code"] == "trainer_store_not_configured",
     )
-    check("F14", "terminate exits 0", code == 0 and json.loads(out)["status"] == "TERMINATED")
+    check("F14", "and released nothing", all(c[0] != "release" for c in estore.calls))
+    saved_facts = entry.TRAINER_FACTS
+    cli_facts = FakeFacts()
+    entry.TRAINER_FACTS = lambda _env, _org: cli_facts
+    saved_kill = lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"]
+    cli_kill = FakeKill()
+    lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"] = cli_kill
+    try:
+        estore.calls.clear()
+        cli_host = TermHost(base=host_for(real_work))
+        code, out = run(*term, *bound, h=cli_host, s=estore)
+        check(
+            "F14",
+            f"terminate with the device verified free exits 0 TERMINATED (exit {code})",
+            code == 0 and json.loads(out)["status"] == "TERMINATED",
+        )
+        check(
+            "F14",
+            "the entry passed the holder and epoch through to the release",
+            [c for c in estore.calls if c[0] == "release"]
+            == [("release", (__import__("uuid").UUID(LEASE_A), "job-1", 7))],
+        )
+        check(
+            "F14",
+            "the entry's provider used the scripted host and the trainer facts",
+            GPU_QUERY in cli_host.calls
+            and APPS_QUERY in cli_host.calls
+            and cli_kill.killed == [identity(1)],
+        )
+        cli_host = TermHost(base=host_for(real_work))
+        cli_host.apps = nv.CommandResult(0, f"{REAL_UUID}, 99\n", "")
+        estore.calls.clear()
+        code, out = run(*term, *bound, h=cli_host, s=estore)
+        check(
+            "F14",
+            "a device still in use exits 3 BLOCKED device_still_in_use, nothing released",
+            code == 3
+            and json.loads(out)["code"] == "device_still_in_use"
+            and all(c[0] != "release" for c in estore.calls),
+        )
+        for label, extra, want in (
+            (
+                "another holder",
+                ("--holder-ref", "job-2", "--fencing-epoch", "7"),
+                "lease_holder_mismatch",
+            ),
+            ("a stale epoch", ("--holder-ref", "job-1", "--fencing-epoch", "6"), "stale_epoch"),
+        ):
+            estore.calls.clear()
+            code, out = run(*term, *extra, h=TermHost(base=host_for(real_work)), s=estore)
+            check(
+                "F14",
+                f"terminate by {label} exits 3 {want}, nothing released (exit {code})",
+                code == 3
+                and json.loads(out)["code"] == want
+                and all(c[0] != "release" for c in estore.calls),
+            )
+        for label, extra in (
+            ("no --holder-ref", ("--fencing-epoch", "7")),
+            ("no --fencing-epoch", ("--holder-ref", "job-1")),
+            ("a zero epoch", ("--holder-ref", "job-1", "--fencing-epoch", "0")),
+            ("a negative epoch", ("--holder-ref", "job-1", "--fencing-epoch", "-1")),
+            ("a non-numeric epoch", ("--holder-ref", "job-1", "--fencing-epoch", "seven")),
+        ):
+            estore.calls.clear()
+            code, _ = run(*term, *extra, h=TermHost(base=host_for(real_work)), s=estore)
+            check(
+                "F14",
+                f"terminate with {label} is a usage error (2) and touches no store",
+                code == 2 and estore.calls == [],
+            )
+    finally:
+        entry.TRAINER_FACTS = saved_facts
+        lp.LocalNvidiaProvider.__init__.__kwdefaults__["kill_and_verify"] = saved_kill
     code, out = run(
-        "device-lease", "terminate", "--organization-id", org, "--lease-id", "nope", s=estore
+        "device-lease",
+        "terminate",
+        "--organization-id",
+        org,
+        "--lease-id",
+        "nope",
+        *bound,
+        s=estore,
     )
     check(
         "F14",

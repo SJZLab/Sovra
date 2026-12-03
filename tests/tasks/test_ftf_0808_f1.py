@@ -255,6 +255,10 @@ def section_e() -> None:
                     str(uuid.uuid4()),
                     "--lease-id",
                     lease_id,
+                    # FTF-0802-F1: the request names the lease's fencing epoch (the one just
+                    # acquired in the window).
+                    "--fencing-epoch",
+                    str(lease_row(leases, lease_id).fencing_epoch),
                 ]
                 ran["rc"], ran["out"], _ = t4.run_cli(argv, k)
 
@@ -324,11 +328,12 @@ class CreateDuringRelease(t4.JobLeases):  # type: ignore[name-defined]
         super().__init__()
         self.land: Any = None
 
-    def release(self, lease_record_id):
+    def release(self, lease_record_id, *, holder_ref, fencing_epoch):
+        # FTF-0802-F1: the release is bound to the lease's holder and fencing epoch.
         if self.land is not None:
             land, self.land = self.land, None
             land()
-        return super().release(lease_record_id)
+        return super().release(lease_record_id, holder_ref=holder_ref, fencing_epoch=fencing_epoch)
 
 
 def section_r() -> None:
@@ -365,7 +370,18 @@ def section_r() -> None:
         k, leases, lease, _ = staged()
         k.job_leases = leases
         argv = ["byoc-kubernetes", "terminate-verified", *t4.scope(), "--job-id", str(uuid.uuid4())]
-        rc, out, _ = t4.run_cli([*argv, "--lease-id", lease.lease_id, "--max-attempts", "1"], k)
+        rc, out, _ = t4.run_cli(
+            [
+                *argv,
+                "--lease-id",
+                lease.lease_id,
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
+                "--max-attempts",
+                "1",
+            ],
+            k,
+        )
         check(
             "R3",
             f"the real CLI: not CLEARED while the Job runs; the charge stays open ({rc} "
@@ -375,7 +391,18 @@ def section_r() -> None:
             and w.rows()[0]["state"] != "CLEARED",
         )
         key = w.rows()[0]["record_key"]
-        rc, out, _ = t4.run_cli(["byoc-kubernetes", "reconcile", *t4.scope(), "--key", key], k)
+        rc, out, _ = t4.run_cli(
+            [
+                "byoc-kubernetes",
+                "reconcile",
+                *t4.scope(),
+                "--key",
+                key,
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
+            ],
+            k,
+        )
         check(
             "R4",
             f"reconcile then deletes the Job it can see and clears ({rc} {out.get('status')})",
@@ -402,7 +429,18 @@ def section_r() -> None:
         k, leases, lease, _ = staged()
         leases.land = lambda: k.fail.__setitem__("jobs", t4.R(1, "", "connection refused"))
         argv = ["byoc-kubernetes", "terminate-verified", *t4.scope(), "--job-id", str(uuid.uuid4())]
-        rc, out, _ = t4.run_cli([*argv, "--lease-id", lease.lease_id, "--max-attempts", "1"], k)
+        rc, out, _ = t4.run_cli(
+            [
+                *argv,
+                "--lease-id",
+                lease.lease_id,
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
+                "--max-attempts",
+                "1",
+            ],
+            k,
+        )
         check(
             "R6",
             f"...and the real CLI is not CLEARED; the charge stays open ({rc} {out.get('status')})",

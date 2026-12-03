@@ -2413,10 +2413,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "f8e744c840e6dd8f18d7800c84cf9363cf39d48c"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -2464,10 +2462,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "89c0b0ad5aefedf3bfb16ed89bfb3392871af828"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -3201,10 +3197,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "6d5ff9501da3d86d335e398c978dc91ae4ec7f0d"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -3368,10 +3362,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "8e02372950d2f6fbd5d99f6af0cb898fdc2b1d2a"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -4398,7 +4390,7 @@
       "required": true,
       "status": "CERTIFIED",
       "evidence": [
-        "05545cfc57be03fab2dfc7ee1d48c96d96c30301"
+        "e760a3f314f9d447ab6005871b267d4b1339351f"
       ],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
@@ -5162,7 +5154,7 @@
       "required": true,
       "status": "CERTIFIED",
       "evidence": [
-        "90698aa6371626f6d2f8f156624798c9673ef044"
+        "b46e6b3f5c256e7857d72e1a9e559cbbc20af52c"
       ],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
@@ -5478,10 +5470,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "5cd3c5c1131bcdec92a5c70a38e010318d0ab708"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -5527,10 +5517,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "8d1555229719969d3240fd25af421302c0d6a9ea"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -8514,8 +8502,10 @@
     },
     {
       "required": true,
-      "status": "NOT_STARTED",
-      "evidence": [],
+      "status": "CERTIFIED",
+      "evidence": [
+        "ef7ffd3a4d54a362cda7a9337d83e028f1d6954b"
+      ],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -13329,10 +13319,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "60a8bf2ae7940f3ee83f8ce1baf83b62dd69a875"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Deny unapproved effects; signed/scoped identities; no raw dataset/source/secret content in logs, external telemetry or ordinary task evidence.",
       "observability": "Report state, dependency, rejection reason, usage/cleanup and stable correlation IDs; every required assertion points to immutable actual evidence.",

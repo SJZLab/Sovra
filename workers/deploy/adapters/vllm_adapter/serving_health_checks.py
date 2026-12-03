@@ -43,6 +43,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
 
 __all__ = [
     "NATIVE_HEALTH_PATHS",
+    "PROBE_STEPS",
     "HealthReport",
     "NativeHealthUnsupported",
     "ServingHealthChecks",
@@ -54,6 +55,17 @@ __all__ = [
 NATIVE_HEALTH_PATHS: Final[Mapping[str, str]] = {VLLM_PINNED_VERSION: "/health"}
 
 _FINISH_REASONS: Final = frozenset({"stop", "length"})
+
+# Every request one probe round can make, in order (the discrimination request runs once per
+# endpoint). The controller's readiness window is derived from this count
+# (`vllm_serving_controller.readiness_window_s`), so a step added here widens it.
+PROBE_STEPS: Final = (
+    "native_health",
+    "models_unauthenticated",
+    "models",
+    "inference_smoke",
+    "native_health_discrimination",
+)
 
 
 class NativeHealthUnsupported(ValueError):
@@ -157,7 +169,7 @@ class ServingHealthChecks:
         if code is not None:
             return report(True, False, code)
         # once per endpoint (it describes the endpoint, not a probe; the controller's freshness
-        # window is two probe intervals): a "health" route that answers 200 for a route the
+        # window covers a round that includes it): a "health" route that answers 200 for a route the
         # engine does not have is no proof
         if endpoint not in self._discriminating:
             absent = f"{base}/{self._native.strip('/')}-{secrets.token_hex(8)}"

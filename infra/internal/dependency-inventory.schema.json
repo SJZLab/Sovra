@@ -56,8 +56,12 @@
         "deferred_to": {"type": "string", "pattern": "^FTF-[A-Z0-9]+(-[A-Za-z0-9]+)*$"},
         "declared_by": {
           "type": "array",
-          "items": {"type": "string", "pattern": "^SOVRA_[A-Z0-9_]+$"},
-          "description": "For a provided dependency: the settings through which the deployment names it. A provided dependency that nothing declares would be a hidden external control plane."
+          "items": {"type": "string", "pattern": "^(SOVRA_[A-Z0-9_]+|[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)+)$"},
+          "description": "For a provided dependency: the settings (or, for the chart, the values) through which the deployment names it. A provided dependency that nothing declares would be a hidden external control plane."
+        },
+        "provided_by": {
+          "enum": ["cluster"],
+          "description": "INTERNAL_PRODUCTION: a provided dependency the Kubernetes cluster itself supplies to every pod with no setting (the nodes' clock, the collection of the pods' stdout); used instead of declared_by, and only for time and observability."
         },
         "placement": {"enum": ["shared", "isolated", "not_applicable"]},
         "compose_services": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
@@ -122,6 +126,22 @@
           },
           "description": "A declared front door the browser reaches (Control-plane ruling (A): exactly factory-api and factory-web): the only services that may publish a port, and only this container port."
         },
+        "workloads": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$"},
+          "description": "INTERNAL_PRODUCTION (FTF-R008-P2a): the chart's workloads (Deployment, StatefulSet or Job names) this entry is; the placement proof checks them against the rendered chart."
+        },
+        "ha_owner": {
+          "enum": ["organisation", "placement"],
+          "description": "Who owns replication and failover. A provided store is the organisation's (Control-plane ruling D3); the placement makes no HA claim for it."
+        },
+        "listens": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z][a-z0-9-]{1,62}$"},
+          "additionalProperties": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "description": "FTF-R008-P1-F1: for each long-running compose service of this entry, every TCP port it listens on beyond its own loopback, exactly. The live placement test reads them inside each container's network namespace and compares; the host must reach none of them but a front door's own port on `edge`."
+        },
         "factory_reachable": {
           "type": "boolean",
           "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
@@ -132,8 +152,8 @@
       },
       "allOf": [
         {"if": {"properties": {"provision": {"const": "deferred"}}}, "then": {"required": ["deferred_to"]}},
-        {"if": {"properties": {"provision": {"const": "provided"}}}, "then": {"required": ["declared_by"]}},
-        {"if": {"properties": {"provision": {"const": "deployed"}}}, "then": {"required": ["compose_services", "image"]}}
+        {"if": {"properties": {"provision": {"const": "provided"}}}, "then": {"anyOf": [{"required": ["declared_by"]}, {"required": ["provided_by"]}]}},
+        {"if": {"properties": {"provision": {"const": "deployed"}}}, "then": {"required": ["image"], "anyOf": [{"required": ["compose_services"]}, {"required": ["workloads"]}]}}
       ]
     }
   }

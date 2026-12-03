@@ -368,16 +368,16 @@ describe("[UX06-X3] error <-> field association", () => {
 // X7: aria-busy during in-flight requests, with the shared Pending indicator past 1 s
 // ---------------------------------------------------------------------------------------------
 describe("[UX06-X7] busy state", () => {
-  test("the list region is aria-busy while loading, and the trigger is disabled", async () => {
+  test("the list region is aria-busy while loading, and the trigger is busy (FTF-UX07: focusable, inert)", async () => {
     const pending = inFlight();
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     renderUI();
     fireEvent.click(screen.getByTestId("load-cases-button"));
     await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).toBeTruthy());
-    expect((screen.getByTestId("load-cases-button") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("load-cases-button").getAttribute("aria-busy")).toBe("true");
     pending.release({ ok: true, status: 200, json: async () => ({ items: [], next_after: null }) });
     await waitFor(() =>
-      expect((screen.getByTestId("load-cases-button") as HTMLButtonElement).disabled).toBe(false),
+      expect(screen.getByTestId("load-cases-button").getAttribute("aria-busy")).toBe(null),
     );
   });
 
@@ -387,7 +387,7 @@ describe("[UX06-X7] busy state", () => {
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   });
 
-  test("importing sets aria-busy on the import region and disables the import button", async () => {
+  test("importing sets aria-busy on the import region and marks the import button busy (FTF-UX07)", async () => {
     const pending = inFlight();
     renderUI();
     fireEvent.change(screen.getByTestId("import-text"), {
@@ -396,7 +396,7 @@ describe("[UX06-X7] busy state", () => {
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("import-button"));
     await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).toBeTruthy());
-    expect((screen.getByTestId("import-button") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("import-button").getAttribute("aria-busy")).toBe("true");
     pending.release({
       ok: true,
       status: 201,
@@ -891,19 +891,19 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     expect(byIdSuffix("field-grader-config-json-error")?.getAttribute("role")).toBe("alert");
   });
 
-  test("F12: the load-more button is disabled while a further page is loading", async () => {
+  test("F12: the load-more button is busy while a further page is loading (FTF-UX07)", async () => {
     const pending = inFlight();
     renderUI();
     await loadCases([evalCase(CASE_A, "a-case")], "cursor-1");
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("load-more-button"));
     await waitFor(() =>
-      expect((screen.getByTestId("load-more-button") as HTMLButtonElement).disabled).toBe(true),
+      expect(screen.getByTestId("load-more-button").getAttribute("aria-busy")).toBe("true"),
     );
     pending.release({ ok: true, status: 200, json: async () => ({ items: [], next_after: null }) });
   });
 
-  test("F13/F14: the save button is disabled and the form is aria-busy while saving", async () => {
+  test("F13/F14: the save button is busy and the form is aria-busy while saving (FTF-UX07)", async () => {
     const pending = inFlight();
     renderUI();
     await loadCases([evalCase(CASE_A, "a-case")]);
@@ -912,7 +912,7 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("save-case-button"));
     await waitFor(() =>
-      expect((screen.getByTestId("save-case-button") as HTMLButtonElement).disabled).toBe(true),
+      expect(screen.getByTestId("save-case-button").getAttribute("aria-busy")).toBe("true"),
     );
     expect(screen.getByTestId("case-form").getAttribute("aria-busy")).toBe("true");
     pending.release({
@@ -930,8 +930,13 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     setField("field-language", "fr");
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("save-case-button"));
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(document.querySelector('[role="status"]')).toBeTruthy();
+    // The request is still unanswered here, so only the Pending indicator can add a status
+    // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
+    // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
+    await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
+      // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
+      timeout: 3_000,
+    });
     pending.release({
       ok: true,
       status: 200,
@@ -947,8 +952,13 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     });
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("import-button"));
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(document.querySelector('[role="status"]')).toBeTruthy();
+    // The request is still unanswered here, so only the Pending indicator can add a status
+    // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
+    // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
+    await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
+      // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
+      timeout: 3_000,
+    });
     pending.release({
       ok: true,
       status: 201,

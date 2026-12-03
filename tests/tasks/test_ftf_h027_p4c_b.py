@@ -82,6 +82,9 @@ UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX
 def check(cid: str, description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{cid}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
 
 
 # -- one local stand-in for every HTTP service ------------------------------------------
@@ -692,7 +695,10 @@ def test_platform_database() -> None:
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
         "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
-        "workers/training/heartbeat_binding.py": "create_platform_engine(url)",
+        # FTF-0802-F1 (A4): the heartbeat stores also bound connect and statement time.
+        "workers/training/heartbeat_binding.py": (
+            "create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)"
+        ),
         "workers/deploy/serving_store_binding.py": "create_platform_engine(url)",
         "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
@@ -1179,6 +1185,9 @@ def test_bindings_and_entry_points() -> None:
         expected_source_fingerprint="f",
         tenant_namespace="t",
         bridge_run_id="b",
+        # the parser's defaults for FTF-0614-P3's optional model route (no route: model-less)
+        model_route=None,
+        gateway_connection_id=None,
     )
     for env in (
         {},

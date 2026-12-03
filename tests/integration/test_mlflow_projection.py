@@ -28,17 +28,24 @@ R005-N4  two runs claiming one logical key are AMBIGUOUS, never guessed.
 R005-N5  a model source outside the approved internal prefixes is refused
          before any byte is sent.
 
-Requires `mlflow` on PATH (CI: `pip install mlflow==3.1.1`; locally set
+The server runs exactly as the internal placement runs it (FTF-R008-P1-F2): MLflow's basic-auth app
+behind the deployment's default-deny gate (`--app-name sovra-gate`, infra/internal/mlflow/gate),
+with the AI Gateway off. The Factory's client calls it as `sovra-factory` over HTTP Basic, so every
+route it uses must pass the gate; the proof's own inspection calls (`raw`) are the admin's.
+
+Requires `mlflow` with its auth extra on PATH (CI: `pip install 'mlflow[auth]==3.18.0'`; locally set
 MLFLOW_BIN to the binary). Run directly:
     python3 tests/integration/test_mlflow_projection.py
 """
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import os
 import pathlib
+import secrets
 import shutil
 import signal
 import socket
@@ -46,11 +53,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
+GATE_DIR = ROOT / "infra/internal/mlflow/gate"
+# Generated per run; never a fixed credential.
+ADMIN = ("sovra-admin", "Aa1-" + secrets.token_hex(16))
+FACTORY = ("sovra-factory", "Aa1-" + secrets.token_hex(16))
 
 from packages.integrations.mlflow.client import (  # noqa: E402
     MlflowClient,
@@ -102,10 +114,37 @@ class Server:
 
     def start(self) -> None:
         binary = os.environ.get("MLFLOW_BIN") or shutil.which("mlflow") or "mlflow"
+        ini = self.workdir / "auth.ini"
+        if not ini.exists():
+            ini.write_text(
+                "[mlflow]\ndefault_permission = NO_PERMISSIONS\n"
+                f"database_uri = sqlite:///{self.workdir}/auth.db\n"
+                f"admin_username = {ADMIN[0]}\nadmin_password = {ADMIN[1]}\n"
+                "authorization_function = mlflow.server.auth:authenticate_request_basic_auth\n",
+                encoding="utf-8",
+            )
+            (self.workdir / "keys").write_text(secrets.token_hex(32), encoding="utf-8")
+        key = (self.workdir / "keys").read_text(encoding="utf-8")
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, [str(GATE_DIR), os.environ.get("PYTHONPATH")])
+            ),
+            "MLFLOW_AUTH_CONFIG_PATH": str(ini),
+            "MLFLOW_FLASK_SERVER_SECRET_KEY": key,
+            "MLFLOW_CRYPTO_KEK_PASSPHRASE": key[::-1],
+            "MLFLOW_ENABLE_AI_GATEWAY": "false",
+            "SOVRA_MLFLOW_ADMIN_USER": ADMIN[0],
+            "SOVRA_MLFLOW_FACTORY_USER": FACTORY[0],
+            "SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES": "s3://sovra-",
+            "SOVRA_MLFLOW_ARTIFACT_ROOT": "s3://mlflow-artifacts",
+        }
         self.proc = subprocess.Popen(
             [
                 binary,
                 "server",
+                "--app-name",
+                "sovra-gate",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -118,15 +157,28 @@ class Server:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            env=env,
         )
         deadline = time.time() + 90
         while time.time() < deadline:
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2):
-                    return
+                    break
             except OSError:
                 time.sleep(0.5)
-        raise RuntimeError("real mlflow server did not become healthy")
+        else:
+            raise RuntimeError("real mlflow server did not become healthy")
+        # The Factory's own MLflow user (idempotent across restarts of the same store).
+        try:
+            raw(
+                self.port,
+                "POST",
+                "/users/create",
+                {"username": FACTORY[0], "password": FACTORY[1]},
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400:
+                raise
 
     def stop(self) -> None:
         if self.proc is not None:
@@ -146,11 +198,12 @@ class Server:
 
 def raw(port: int, method: str, path: str, body: dict | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
+    token = base64.b64encode(f"{ADMIN[0]}:{ADMIN[1]}".encode()).decode()
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/2.0/mlflow{path}",
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {token}"},
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read())
@@ -184,7 +237,7 @@ def main() -> int:
         allowed_ports=frozenset({port}),
         explicit_private_allowlist=(ipaddress.ip_network("127.0.0.0/8"),),
     )
-    client = MlflowClient(f"http://127.0.0.1:{port}", policy, timeout=10)
+    client = MlflowClient(f"http://127.0.0.1:{port}", policy, timeout=10, basic=FACTORY)
     org_a, org_b = uuid.uuid4(), uuid.uuid4()
     try:
         server.start()

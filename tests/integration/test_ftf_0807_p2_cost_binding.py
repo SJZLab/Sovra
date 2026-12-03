@@ -706,16 +706,20 @@ def main() -> None:
             min_vram_bytes=10 * GIB,
             candidates=(device,),
         ).lease
-        local_id = local.id
+        local_id, local_epoch = local.id, local.fencing_epoch
     with tenant_scoped_session_for(factory, ctx_a) as session:
-        leases.release_device_lease(session, ctx_a, actor, local_id)
+        leases.release_device_lease(
+            session, ctx_a, actor, local_id, holder_ref="job-local", fencing_epoch=local_epoch
+        )
     with tenant_scoped_session_for(factory, ctx_a) as session:
         job = leases.acquire_job_lease(
             session, ctx_a, actor, holder_ref="job-byoc", resource_id=f"job-{suffix}"
         ).lease
-        byoc_id = job.id
+        byoc_id, byoc_epoch = job.id, job.fencing_epoch
     with tenant_scoped_session_for(factory, ctx_a) as session:
-        leases.release_job_lease(session, ctx_a, actor, byoc_id)
+        leases.release_job_lease(
+            session, ctx_a, actor, byoc_id, holder_ref="job-byoc", fencing_epoch=byoc_epoch
+        )
     with tenant_scoped_session_for(factory, ctx_a) as session:
         open_lease = leases.acquire_device_lease(
             session,

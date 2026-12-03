@@ -113,7 +113,9 @@ import dataclasses
 import json
 import os
 import re
+import signal
 import sys
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -164,6 +166,7 @@ from workers.training.local_nvidia_provider import (
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
     HostAccess,
+    RealHostAccess,
     SupportedNvidiaProfile,
     validate_nvidia_environment,
 )
@@ -252,12 +255,19 @@ def _parser() -> argparse.ArgumentParser:
     provision.add_argument("--allow-development-host", action="store_true")
     provision.set_defaults(lease_run=_lease_provision)
     for name, text, run in (
-        ("status", "read a lease", _lease_status),
-        ("terminate", "release a lease", _lease_terminate),
+        ("status", "read a lease (holder and fencing epoch included)", _lease_status),
+        (
+            "terminate",
+            "kill and verify the lease's trainer and device free on this host, then release it",
+            _lease_terminate,
+        ),
     ):
         op = lease_ops.add_parser(name, help=text)
         op.add_argument("--organization-id", required=True)
         op.add_argument("--lease-id", required=True)
+        if run is _lease_terminate:
+            op.add_argument("--holder-ref", required=True)
+            _epoch_arg(op)
         op.set_defaults(lease_run=run)
     verified = lease_ops.add_parser(
         "terminate-verified", help="release a lease, verify it gone, keep a durable record"
@@ -267,6 +277,7 @@ def _parser() -> argparse.ArgumentParser:
     verified.add_argument("--job-id", required=True)
     verified.add_argument("--lease-id", required=True)
     verified.add_argument("--holder-ref", required=True)
+    _epoch_arg(verified)
     _verified_limits(verified)
     verified.set_defaults(lease_run=_lease_terminate_verified)
     lease_reconcile = lease_ops.add_parser(
@@ -275,6 +286,7 @@ def _parser() -> argparse.ArgumentParser:
     lease_reconcile.add_argument("--organization-id", required=True)
     lease_reconcile.add_argument("--key", required=True)
     lease_reconcile.add_argument("--holder-ref", required=True)
+    _epoch_arg(lease_reconcile)
     _verified_limits(lease_reconcile)
     lease_reconcile.set_defaults(lease_run=_lease_reconcile)
     lease_beat = lease_ops.add_parser("heartbeat", help="send one signed heartbeat for a lease")
@@ -405,6 +417,7 @@ def _parser() -> argparse.ArgumentParser:
     _byoc_scope(byoc_verified)
     byoc_verified.add_argument("--job-id", required=True)
     byoc_verified.add_argument("--lease-id", required=True)
+    _epoch_arg(byoc_verified)
     _verified_limits(byoc_verified)
     byoc_verified.set_defaults(byoc_run=_byoc_terminate_verified)
     byoc_reconcile = byoc_ops.add_parser(
@@ -412,6 +425,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     _byoc_scope(byoc_reconcile)
     byoc_reconcile.add_argument("--key", required=True)
+    _epoch_arg(byoc_reconcile)
     _verified_limits(byoc_reconcile)
     byoc_reconcile.set_defaults(byoc_run=_byoc_reconcile)
     byoc_beat = byoc_ops.add_parser(
@@ -714,6 +728,12 @@ def _byoc_kubernetes(
                 else BYOC_IDENTITY_KEY(environ)
             ),
             cost_reader=COST_READER(environ, uuid.UUID(args.organization_id)),
+            # FTF-0808-F2: a submission whose own cleanup is unverified records it (open charge).
+            reconciliation_store_for=(
+                _provision_records(environ, args.organization_id)
+                if args.byoc_run is _byoc_submit
+                else None
+            ),
         )
         result = args.byoc_run(provider, args, environ)
     except (ValueError, TypeError, OSError) as exc:
@@ -927,7 +947,42 @@ def _lease_status(provider: LocalNvidiaProvider, args: argparse.Namespace) -> ob
 
 
 def _lease_terminate(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
-    return asyncio.run(provider.terminate(args.lease_id))
+    return asyncio.run(
+        provider.terminate(
+            args.lease_id, holder_ref=args.holder_ref, fencing_epoch=args.fencing_epoch
+        )
+    )
+
+
+def _epoch_arg(parser: argparse.ArgumentParser) -> None:
+    """FTF-0802-F1: the lease's fencing epoch (`device-lease status` / `byoc-kubernetes status`
+    shows it). A terminate at any other epoch is refused `stale_epoch`."""
+    parser.add_argument("--fencing-epoch", type=_positive_epoch, required=True)
+
+
+def _positive_epoch(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or len(text) > 19:
+        raise argparse.ArgumentTypeError("the fencing epoch is a positive integer")
+    value = int(text)
+    if not 1 <= value <= vt.MAX_FENCING_EPOCH:
+        raise argparse.ArgumentTypeError("the fencing epoch is a positive integer")
+    return value
+
+
+def _sql_trainer_facts(environ: Mapping[str, str], organization_id: uuid.UUID) -> object | None:
+    """FTF-0802-F1: the trainer identities and reap-due check a local terminate needs (None with
+    no database: the terminate is then BLOCKED `trainer_store_not_configured`, never a release)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training.heartbeat_binding import SqlTrainerFacts
+
+    return SqlTrainerFacts.from_environment(
+        environ, organization_id, request_id=f"trainer-facts-{uuid.uuid4()}"
+    )
+
+
+TRAINER_FACTS = _sql_trainer_facts
 
 
 def _device_lease(
@@ -958,6 +1013,7 @@ def _device_lease(
             host=host,
             lease_store=store,
             cost_reader=COST_READER(environ, organization_id),
+            termination_facts=cast(Any, TRAINER_FACTS(environ, organization_id)),
         )
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
@@ -1004,6 +1060,20 @@ RECONCILIATION_STORE: Callable[
     [Mapping[str, str], uuid.UUID, str], vt.ReconciliationStore | None
 ] = _sql_reconciliation_store
 VERIFIED_SLEEP: Callable[[float], Any] = asyncio.sleep
+
+
+def _provision_records(
+    environ: Mapping[str, str], organization_id: str
+) -> Callable[[str], vt.ReconciliationStore | None]:
+    """FTF-0808-F2: the tenant's record store for the lease's scope, built only when a
+    submission's own cleanup could not be verified (a store that cannot be built is then said
+    as `record_unwritten`, never a reason to refuse the submission up front)."""
+    org = _canonical_uuid(organization_id)
+
+    def store_for(scope: str) -> vt.ReconciliationStore | None:
+        return RECONCILIATION_STORE(environ, org, scope)
+
+    return store_for
 
 
 class _AlertEvents:
@@ -1080,6 +1150,7 @@ def _verified_run(
     *,
     reconcile_key: str | None = None,
     reconcile_as: tuple[str, str | None, str | None] = ("", None, None),
+    reconcile_epoch: int | None = None,
     limits: tuple[int, float] = (vt.DEFAULT_MAX_ATTEMPTS, vt.DEFAULT_DEADLINE_SECONDS),
 ) -> vt.TerminationResult:
     """One verified termination. For `reconcile`, the stored record names the resource: `request`
@@ -1115,6 +1186,7 @@ def _verified_run(
                 provider=provider,
                 request_id=f"reconcile-{uuid.uuid4()}",
                 holder_ref=holder,
+                fencing_epoch=reconcile_epoch,
                 max_attempts=attempts,
                 deadline_seconds=deadline,
             )
@@ -1176,6 +1248,7 @@ def _lease_terminate_verified(
         provider="local_nvidia",
         request_id=f"terminate-{uuid.uuid4()}",
         holder_ref=args.holder_ref,
+        fencing_epoch=args.fencing_epoch,
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
@@ -1195,6 +1268,7 @@ def _lease_reconcile(
         None,
         reconcile_key=args.key,
         reconcile_as=("local_nvidia", None, args.holder_ref),
+        reconcile_epoch=args.fencing_epoch,
         limits=limits,
     )
 
@@ -1213,6 +1287,7 @@ def _byoc_terminate_verified(
         lease_id=args.lease_id,
         provider="byoc_kubernetes",
         request_id=f"terminate-{uuid.uuid4()}",
+        fencing_epoch=args.fencing_epoch,
         max_attempts=attempts,
         deadline_seconds=deadline,
     )
@@ -1244,6 +1319,7 @@ def _byoc_reconcile(
         None,
         reconcile_key=args.key,
         reconcile_as=("byoc_kubernetes", args.project_id, None),
+        reconcile_epoch=args.fencing_epoch,
         limits=limits,
     )
 
@@ -1484,6 +1560,38 @@ def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -
     return tuple(given)
 
 
+# FTF-0809-P3: the deployed sweeper's liveness file (time and status of the last pass, written
+# atomically after each pass). When it is set, a pass that runs longer than PASS_DEADLINE_FACTOR
+# times --every ends the process (SIGALRM), so the container's restart policy applies.
+SWEEP_LIVENESS_FILE_ENV = "SOVRA_SWEEP_LIVENESS_FILE"
+PASS_DEADLINE_FACTOR = 5
+GPU_PROCESS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
+
+
+def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
+    """FTF-0809-P3: the devices this host's GPU compute processes run on (their UUIDs only; no
+    pid or command line is read). No `nvidia-smi` on the host is `GpuProcessesAbsent`; any other
+    failure or an unexpected line is an unreadable inventory (raised)."""
+    done = host.run(GPU_PROCESS_QUERY, timeout=30)
+    if done.returncode is None and not done.timed_out:
+        raise sweeper.GpuProcessesAbsent()
+    if done.timed_out or done.returncode != 0:
+        raise RuntimeError("the GPU process list could not be read")
+    stripped = [line.strip() for line in done.stdout.splitlines()]
+    devices = {line for line in stripped if line}
+    if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
+        raise RuntimeError("the GPU process list is malformed")
+    return frozenset(devices)
+
+
+def _write_liveness(path: str, status: str, at: float) -> None:
+    """Time and status only (no organization, lease or device), replaced atomically."""
+    target = Path(path)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"at": round(at, 3), "status": status}) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def _device_lease_sweep(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
@@ -1512,17 +1620,29 @@ def _device_lease_sweep(
             allow_development_host=False,
             host=host,
             lease_store=LEASE_STORE(environ, _canonical_uuid(org)),
+            termination_facts=cast(Any, TRAINER_FACTS(environ, _canonical_uuid(org))),
         )
         return vt.adapt_local_nvidia_provider(provider)
 
     def store_for(org: str) -> vt.ReconciliationStore | None:
         return RECONCILIATION_STORE(environ, _canonical_uuid(org), sweeper.LOCAL_SCOPE)
 
-    async def run() -> list[sweeper.LocalSweepResult]:
-        done: list[sweeper.LocalSweepResult] = []
+    def active_devices_for(org: str) -> frozenset[str]:
+        store = LEASE_STORE(environ, _canonical_uuid(org))
+        return cast(Any, store).active_device_uuids()
+
+    probe_host: HostAccess = host if host is not None else RealHostAccess()
+    liveness = environ.get(SWEEP_LIVENESS_FILE_ENV, "")
+    passes_run = attention = 0
+    last: sweeper.LocalSweepResult | None = None
+
+    async def run() -> None:
+        nonlocal passes_run, attention, last
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
+            if liveness:
+                signal.alarm(int(every * PASS_DEADLINE_FACTOR))
             result = await sweeper.sweep_local(
                 organizations,
                 request_id=f"sweep-{uuid.uuid4()}",
@@ -1534,19 +1654,32 @@ def _device_lease_sweep(
                 sleep=VERIFIED_SLEEP,
                 on_event=_sweep_events(_event_to_stderr),
                 max_attempts=attempts,
+                gpu_devices=lambda: _gpu_compute_devices(probe_host),
+                active_devices_for=active_devices_for,
             )
-            print(json.dumps(result.to_dict(), sort_keys=True))
-            done.append(result)
-        return done
+            if liveness:
+                signal.alarm(0)
+            line = result.to_dict()
+            print(json.dumps(line, sort_keys=True), flush=True)
+            passes_run += 1
+            attention += result.needs_attention
+            last = result
+            if liveness:
+                _write_liveness(liveness, str(line["status"]), time.time())
 
-    passes_done = asyncio.run(run())
-    attention = sum(p.needs_attention for p in passes_done)
+    try:
+        asyncio.run(run())
+    except OSError:
+        # The liveness file cannot be written: never run on unseen; the restart policy applies.
+        print(json.dumps({"status": "BLOCKED", "detail": "liveness_unwritable"}), file=sys.stderr)
+        return EXIT_BLOCKED
+    assert last is not None
     text = json.dumps(
         {
             "status": "SWEEP_RUN",
-            "passes": len(passes_done),
+            "passes": passes_run,
             "passes_needing_attention": attention,
-            "last": passes_done[-1].to_dict(),
+            "last": last.to_dict(),
         },
         sort_keys=True,
     )
@@ -1733,6 +1866,7 @@ def _reap(
             provider=provider_name,
             request_id=f"reap-{uuid.uuid4()}",
             holder_ref=stopped.holder_ref if local else None,
+            fencing_epoch=stopped.fencing_epoch,
             max_attempts=attempts,
             deadline_seconds=deadline,
         )
@@ -1798,6 +1932,7 @@ def _heartbeat_command(
                 allow_development_host=False,
                 host=host,
                 lease_store=LEASE_STORE(environ, org),
+                termination_facts=cast(Any, TRAINER_FACTS(environ, org)),
             )
         else:
             run = args.byoc_run

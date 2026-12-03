@@ -63,7 +63,7 @@ A call site's `route` is computed from the transports it uses:
 | `boundary` | Always through the private boundary (`*_in_boundary`, `boundary_fetch`, `open_boundary_stream`). |
 | `boundary_or_guard` | Through the boundary when `SOVRA_PRIVATE_BOUNDARY` names a manifest. Otherwise through the FTF-H006 guard only (risk R15 in the security architecture). |
 | `guard` | Through the FTF-H006 guard only. The boundary never sees it. |
-| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`, and a permitted read follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
+| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` (the stricter of the project's and the boundary's profile) the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`; a declared read goes through the private boundary on `source` (FTF-H027-P4c-C-F1), so every resolved address must lie in the declared network before a socket opens, and it follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
 | `raw` | A raw socket or `urlopen` with neither guard nor boundary. |
 | `database` | A SQLAlchemy engine to Postgres. The manifest declares Postgres on the `data` surface (FTF-H027-P3a). Through `create_platform_engine` (FTF-H027-P4c-B), with the boundary enforced, the engine is refused before connecting unless its host and port are declared on `data`, and is then pinned to the validated address; a bare `create_engine` is not policed. |
 | `transport` | The implementation of a transport itself. It has no flow of its own. |
@@ -89,12 +89,33 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   - the API's flows are the ones drawn below;
   - the workers run as command-line jobs (`docker compose run`), with their entry points as listed
     in section 6;
+  - one worker entry point runs as a long-lived service: `orphan-sweeper` (FTF-0809-P3) runs
+    `workers.training device-lease sweep` every `SOVRA_SWEEP_EVERY_SECONDS` (default 60) for the
+    organizations in `SOVRA_SWEEP_ORGANIZATIONS`. Its only flow is F17 to Postgres as `sovra_app`
+    (claims, the verified release, the reconciliation record, and the active local leases it
+    compares with the host's GPU compute processes). The process list comes from the local
+    `nvidia-smi` (device UUIDs only), so it is not a network flow. The service publishes no port
+    and joins only the `data` network;
   - the Factory reaches MLflow with HTTP Basic as `sovra-factory` (the same `mlflow` call site,
     which now has a second authentication mode).
 
   The placement starts with `SOVRA_PRIVATE_BOUNDARY` unset, so the API logs that the boundary is
   not enforced. Its own manifest, network policies and egress limits are FTF-R008-P2 (FTF-0902
   templates). Until then this map's strict-privacy verdict does not describe that placement.
+- **Production placement (FTF-R008-P2a).** `infra/internal/helm/` runs the same API and web front
+  doors with TLS at the pod (the API on 8443, the web's https server on 3443), two replicas each:
+  - the API, the migration and bucket jobs and the training worker reach the provided PostgreSQL
+    (verify-full) and object store (HTTPS); the API also reaches the organisation's identity
+    provider (F02) and LiteLLM gateway, each on its own declared network and port; a default-deny
+    NetworkPolicy admits exactly those links and DNS;
+  - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
+    manifest, which declares those stores, the identity provider (`identity`), the gateway
+    (`gateway`) and the API itself on their surfaces;
+  - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
+    for that manifest with the same function as this page (`strict_privacy_blockers`). It is
+    blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
+    manifest, and by the chart's identity and gateway endpoints this map does not document; no
+    strict-privacy claim is made for the chart.
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.
@@ -112,6 +133,7 @@ flowchart LR
   api -->|F02| idp[Organization identity provider]
   api -->|F03| pg[(Factory Postgres)]
   api -->|F10| openbao[OpenBao secret manager]
+  evalw[Evaluation worker] -->|F30| openbao
   api -->|F12| components[MLflow and Argilla health endpoints]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
@@ -139,6 +161,7 @@ flowchart LR
 flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
   evalw[Evaluation worker] -->|F09| gateway
+  evalw -->|F29| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
   api -->|F15| objstore[(Private object storage)]
@@ -229,8 +252,20 @@ These are the limits of this map. They are not claims about the product.
 
   It recognises them under any import spelling, including aliased, lazy, dotted and re-exported
   names. Other network libraries are not recognised: httpx, requests, aiohttp, boto3,
-  `socket.socket().connect` and async engines. No production module
-  uses them today. A new one would need adding to the test before it could be documented.
+  `socket.socket().connect`, async engines and `psycopg.connect`. One production module uses one of
+  them today: `app.datasets.source_postgres` (FTF-H012-P2) opens its PostgreSQL source connection
+  with `psycopg.connect`. It is documented here by hand as part of F05, not derived (the test gap
+  is FTF-1804-F2):
+  - with a declared boundary, the grant's `tcp://host:port` must be an endpoint of the `source`
+    surface (`classify_destination`), and every resolved address must sit inside it
+    (`source_outside_boundary` otherwise);
+  - without one, FTF-H006 runs on every resolved address, and a private address is allowed only
+    inside `SOVRA_DATABASE_SOURCE_PRIVATE_NETWORKS`;
+  - TLS is always on (`verify-full`, or `require` only inside those private networks).
+
+  The REST JSON and agent-trace source (`app.datasets.source_rest`, FTF-H012-P3) adds no call
+  site: every request goes through `SourceTransport` (F05).
+  Any other new library would need adding to the test before it could be documented.
   Route groups mounted other than by `include_router(build_*_router(...))` in
   `apps/api/app/main.py` are caught by the real-app check, which walks `APIRoute`s. Starlette
   `add_route` and websocket routes are not walked; none exist today.
@@ -241,8 +276,11 @@ These are the limits of this map. They are not claims about the product.
     (boto3 to the Factory's own SeaweedFS) and the shell entry points of the API and workers. They
     stay inside the placement's internal `data` network. They are checked by
     `tests/integration/test_internal_placement.py`, not by this map.
-  - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The `kubectl`
-    binary is covered separately, as a cluster client.
+  - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The Axolotl
+    supervisor's children (device probe, in-trainer preflight, checkpoint content check, trainer,
+    load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
+    whole run inside a network namespace with only loopback. The `kubectl` binary is covered
+    separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
   - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
@@ -316,7 +354,7 @@ flows:
   F02: {category: control, from: api, to: idp, surface: identity, trust_boundary: TB5, crosses: identity_only, summary: "OIDC token, refresh and key-set calls"}
   F03: {category: control, from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Tenant-scoped rows under FORCE row-level security and the non-superuser app role"}
   F04: {category: data, from: api, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads, reads and review exports through the platform storage client"}
-  F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer dataset source: S3 or MinIO during ingestion, and REST trace source validation"}
+  F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer dataset source: S3 or MinIO objects, REST JSON and agent-trace pages and PostgreSQL tables during ingestion, and REST trace source validation"}
   F06: {category: source, from: api, to: datasrc, surface: preview, trust_boundary: TB1, crosses: content, summary: "S3 or MinIO source metadata preview"}
   F07: {category: source, from: api, to: github, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "GitHub repository listing, branch refs and snapshot trees, read by reference"}
   F08: {category: model, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Model calls; catalog discovery, connection validation, capability probes and route attestation"}
@@ -328,7 +366,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records, estimates, AUTO inputs, and the actual-cost ledger with each lease's cost binding (`compute-cost --record`)"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), the deployed orphan-sweeper service's reads of the active local leases (FTF-0809-P3), estimates and AUTO inputs, and the actual-cost ledger with each lease's cost binding (`compute-cost --record`)"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
@@ -339,6 +377,8 @@ flows:
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+  F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
+  F30: {category: control, from: evalw, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "The model route connection secret reference resolved before the run"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
   - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
@@ -387,10 +427,13 @@ entry_points:
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
-  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
+  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.trainer_guard, commands: [], local: "the trainer's parent-death guard leader (FTF-0802-F1); starts the trainer locally only after its identity is recorded; no network"}
 call_sites:
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
@@ -431,6 +474,7 @@ call_sites:
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.security.acquisition_egress, symbol: acquisition_fetch, transports: [guarded_fetch_in_boundary], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.boundary_database, symbol: create_platform_engine, transports: [create_engine], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: GuardedStreamResponse, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [HTTPConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
@@ -449,6 +493,7 @@ call_sites:
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
+  - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
@@ -456,6 +501,7 @@ call_sites:
   - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.heartbeat_binding, symbol: SqlHeartbeatStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.heartbeat_binding, symbol: SqlTrainerFacts, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
   - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
 cluster_clients:

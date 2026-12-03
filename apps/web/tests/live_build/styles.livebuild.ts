@@ -10,16 +10,51 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
+import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
+import {
+  CANDIDATE,
+  CASE_UX,
+  CONNECTION_UX,
+  DATASET_MAP,
+  MANIFEST_UX,
+  ORG_UX,
+  PROJECT_UX,
+  SNAPSHOT_EMPTY,
+  SNAPSHOT_UX,
+  SUITE_LOCK,
+  SUITE_UX,
+  UX07_MODES,
+  handleUx07,
+  ux07,
+} from "../support/ux07_stub";
+import { t04a03 } from "../../components/target-application/strings_04a03";
+import { t04a04 } from "../../components/target-application/strings_04a04";
+import { t04a18 } from "../../components/target-application/strings_04a18";
+import { t04a21 } from "../../components/target-application/strings_04a21";
+import { t0602 } from "../../components/evaluation-factory/strings_0602";
+import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
+import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
+import { walkAction, walkMovedOn } from "./ux07_walk";
+import {
+  DATASET_F2,
+  ISSUE_A,
+  ISSUE_B,
+  handleIssuesFlow,
+  issuesRoutes,
+} from "../support/ftf_0516_fixtures";
+import { CREATED_DATASET, FLOW_CONNECTION, handleUpload } from "../support/upload_stub";
 import {
   DATASET,
   ITEM_A,
@@ -34,7 +69,66 @@ import {
 } from "../support/ftf_0520_fixtures";
 
 const WEB = resolve(__dirname, "../..");
+// FTF-0501-F1: long unbroken data the upload screen must wrap, not widen the page with.
+const LONG_CODE = `unrecognised_${"x".repeat(100)}_${"y".repeat(60)}`;
+const LONG_FILE = `${"z".repeat(160)}.jsonl`;
 const NEXT_BIN = resolve(WEB, "node_modules/next/dist/bin/next");
+// FTF-R008-P2a (ruling D1): LIVE_BUILD_SERVER=https runs the same suite against the production
+// placement's web front door, apps/web/server/https.mjs (TLS at the pod), with the stub API on
+// HTTPS too so the page has no mixed content. Unset: `next start`, as the compact placement.
+const HTTPS = process.env.LIVE_BUILD_SERVER === "https";
+const HTTPS_SERVER = resolve(WEB, "server/https.mjs");
+let tls: { cert: string; key: string; certFile: string; keyFile: string } | undefined;
+
+/** A self-signed certificate for 127.0.0.1, made with the runner's openssl. */
+function makeCertificate(): NonNullable<typeof tls> {
+  const dir = mkdtempSync(join(tmpdir(), "livebuild-tls-"));
+  const certFile = join(dir, "cert.pem");
+  const keyFile = join(dir, "key.pem");
+  const made = spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-keyout",
+      keyFile,
+      "-out",
+      certFile,
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { encoding: "utf8" },
+  );
+  if (made.status !== 0) throw new Error(`openssl failed: ${made.stderr}`);
+  return {
+    cert: readFileSync(certFile, "utf8"),
+    key: readFileSync(keyFile, "utf8"),
+    certFile,
+    keyFile,
+  };
+}
+
+/** GET `url` and read the body; over HTTPS it trusts only this run's certificate. */
+function getText(url: string): Promise<{ ok: boolean; text: string }> {
+  if (!url.startsWith("https:")) {
+    return fetch(url).then(async (r) => ({ ok: r.ok, text: await r.text() }));
+  }
+  return new Promise((ok, fail) => {
+    httpsGet(url, { ca: tls?.cert }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (text += c));
+      res.on("end", () => ok({ ok: (res.statusCode ?? 0) < 400, text }));
+    }).on("error", fail);
+  });
+}
 
 const TOKENS = {
   light: {
@@ -57,6 +151,14 @@ type Scheme = keyof typeof TOKENS;
 let api: Server;
 let web: ChildProcess | undefined;
 let browser: Browser;
+/**
+ * Every page in this suite opens through here: over HTTPS the front door serves this run's own
+ * throwaway certificate, which the browser cannot be told to trust, so certificate errors are
+ * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
+ */
+function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+}
 let base = "";
 export let buildSeconds = 0;
 
@@ -78,26 +180,44 @@ beforeAll(async () => {
     ...fullRoutes(),
     [ITEMS(QUEUE)]: [200, { items: [item(ITEM_A, 1)], next_after_position: null }],
     [MY_ROLE]: [200, { role: "organization_admin" }],
+    ...issuesRoutes(),
   };
-  api = createServer((req, res) => {
+  // FTF-0501-F1: creating an upload session is refused with a long, unknown, unbroken code.
+  const postRoutes: Record<string, [number, unknown]> = {
+    [`/api/v1/organizations/${ORG}/projects/${PROJECT}/upload-sessions`]: [
+      422,
+      { detail: LONG_CODE },
+    ],
+  };
+  if (HTTPS) tls = makeCertificate();
+  let apiBase = "";
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Headers", "content-type, idempotency-key");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, OPTIONS");
     res.setHeader("Vary", "Origin");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
     }
-    const hit = req.method === "GET" ? routes[req.url ?? ""] : undefined;
+    // FTF-0516-F2: the issues screen's live flow (slow report, a second page, decisions).
+    if (await handleIssuesFlow(req, res)) return;
+    // FTF-UX07: the severity-3 screens' actions, fast / slow / refused.
+    if (await handleUx07(req, res)) return;
+    // FTF-0501-F3: a whole upload, for sessions created on the flow's own connection.
+    if (await handleUpload(req, res, apiBase)) return;
+    const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-  });
+  };
+  api = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createServer(handler);
   const apiPort = await listen(api);
+  apiBase = `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`;
   const env = {
     ...process.env,
-    NEXT_PUBLIC_API_BASE_URL: `http://127.0.0.1:${apiPort}`,
+    NEXT_PUBLIC_API_BASE_URL: `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`,
     NEXT_TELEMETRY_DISABLED: "1",
   };
   const started = Date.now();
@@ -109,19 +229,31 @@ beforeAll(async () => {
   buildSeconds = (Date.now() - started) / 1000;
   if (build.status !== 0) throw new Error(`next build failed:\n${build.stdout}\n${build.stderr}`);
   const port = await freePort();
-  base = `http://127.0.0.1:${port}`;
-  web = spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
-    cwd: WEB,
-    env,
-    stdio: "ignore",
-  });
+  base = `${tls ? "https" : "http"}://127.0.0.1:${port}`;
+  web = tls
+    ? spawn(process.execPath, [HTTPS_SERVER], {
+        cwd: WEB,
+        env: {
+          ...env,
+          SOVRA_WEB_TLS_CERT_FILE: tls.certFile,
+          SOVRA_WEB_TLS_KEY_FILE: tls.keyFile,
+          PORT: String(port),
+          HOSTNAME: "127.0.0.1",
+        },
+        stdio: "ignore",
+      })
+    : spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
+        cwd: WEB,
+        env,
+        stdio: "ignore",
+      });
   for (let i = 0; ; i++) {
     try {
-      if ((await fetch(`${base}/`)).ok) break;
+      if ((await getText(`${base}/`)).ok) break;
     } catch {
       /* not up yet */
     }
-    if (i > 120) throw new Error("next start did not answer");
+    if (i > 120) throw new Error(`${tls ? "the HTTPS front door" : "next start"} did not answer`);
     await new Promise((r) => setTimeout(r, 250));
   }
   browser = await chromium.launch(browserLaunchOptions());
@@ -138,7 +270,7 @@ const q = (dataset: string, extra = "") =>
   `organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}${extra}`;
 
 async function open(scheme: Scheme, path: string, ready: string): Promise<Page> {
-  const context = await browser.newContext({
+  const context = await newContext({
     colorScheme: scheme,
     viewport: { width: 1280, height: 900 },
   });
@@ -245,7 +377,7 @@ describe.each(["light", "dark"] as const)("real build, %s", (scheme) => {
 });
 
 test("the pre-rendered HTML declares its language before any script runs", async () => {
-  const html = await (await fetch(`${base}/`)).text();
+  const { text: html } = await getText(`${base}/`);
   expect(html).toMatch(/<html lang="en" dir="ltr"/);
 });
 
@@ -323,7 +455,7 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
       for (const scheme of ["light", "dark"] as const) {
         const query = new URLSearchParams(j.params.map((p, i) => [p.name, sample(p.name, i + 1)]));
         query.set(LANG_PARAM, locale);
-        const context = await browser.newContext({
+        const context = await newContext({
           colorScheme: scheme,
           viewport: { width: 1280, height: 900 },
         });
@@ -345,10 +477,8 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
     ...rows,
   ].join("\n");
   if (process.env.SOVRA_AXE_TABLE) writeFileSync(process.env.SOVRA_AXE_TABLE, table);
-  // Owned elsewhere, not fixed here: dataset-upload's unlabelled file input (axe `label`) is
-  // FTF-0501-F1, which adds its own real-build pin. Nothing else may remain.
-  const owned = (f: string) => /^dataset-upload (en|ar) (light|dark): label input$/.test(f);
-  expect(all.filter((f) => !owned(f))).toEqual([]);
+  // FTF-0501-F1: dataset-upload's unlabelled file input is fixed; nothing may remain anywhere.
+  expect(all).toEqual([]);
 }, 600_000);
 
 async function size(page: Page, selector: string) {
@@ -415,3 +545,921 @@ test("(6) confirm dialogs: the danger Sync confirm differs from Cancel and from 
     await page.context().close();
   }
 });
+
+test("FTF-0501-F1 dataset-upload on the real build: the file input is named, axe-clean and fits 390 and 320 px, en and ar, light and dark", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const scheme of ["light", "dark"] as const) {
+      for (const width of [1280, 390, 320]) {
+        const context = await newContext({
+          colorScheme: scheme,
+          viewport: { width, height: 900 },
+        });
+        const page = await context.newPage();
+        await page.goto(
+          `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}&lang=${locale}`,
+          { waitUntil: "networkidle" },
+        );
+        const where = `${locale} ${scheme} ${width}px`;
+        const name = await page
+          .getByTestId("upload-file-input")
+          .evaluate((el) => (el as HTMLInputElement).labels?.[0]?.textContent?.trim() ?? "");
+        expect(name, where).toBe(locale === "ar" ? "الملف" : "File");
+        expect(await page.evaluate(() => document.documentElement.lang), where).toBe(locale);
+        expect(await axeOn(page), where).toEqual([]);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${where} horizontal overflow`).toBeLessThanOrEqual(0);
+        await context.close();
+      }
+    }
+  }
+}, 300_000);
+
+test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file name, unknown-code alert) never scrolls sideways at 390/320 px or 200 % zoom, en and ar", async () => {
+  const upload = (locale: string) =>
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}&lang=${locale}`;
+  const draftKey = `sovra.ftf0501.upload-draft.${ORG}.${PROJECT}.${QUEUE}`;
+  const draft = JSON.stringify({
+    organizationId: ORG,
+    projectId: PROJECT,
+    datasetSourceConnectionId: QUEUE,
+    uploadSessionId: "44444444-4444-4444-4444-444444444444",
+    purpose: "training",
+    declaredSizeBytes: 5,
+    declaredSha256: "a".repeat(64),
+    declaredContentType: "application/json",
+    fileName: LONG_FILE,
+  });
+  for (const locale of ["en", "ar"] as const) {
+    for (const [width, zoom] of [
+      [390, 1],
+      [320, 1],
+      [640, 2],
+    ] as const) {
+      const where = `${locale} ${width}px x${zoom}`;
+      const sideways = (page: Page) =>
+        page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+      const zoomIn = (page: Page) =>
+        zoom === 1
+          ? Promise.resolve()
+          : page.evaluate((z) => {
+              (document.body.style as unknown as { zoom: string }).zoom = String(z);
+            }, zoom);
+      // The resume banner names the draft's file.
+      let context = await newContext({ viewport: { width, height: 900 } });
+      let page = await context.newPage();
+      await page.addInitScript(([k, v]) => window.localStorage.setItem(k!, v!), [draftKey, draft]);
+      await page.goto(upload(locale), { waitUntil: "networkidle" });
+      await page.waitForSelector('[data-testid="upload-resume-banner"]');
+      await zoomIn(page);
+      expect(await page.getByTestId("upload-resume-text").innerText(), where).toContain(LONG_FILE);
+      expect(await sideways(page), `${where} resume banner`).toBeLessThanOrEqual(0);
+      await context.close();
+      // Creating the session is refused with an unknown code: the alert shows it.
+      context = await newContext({ viewport: { width, height: 900 } });
+      page = await context.newPage();
+      await page.goto(upload(locale), { waitUntil: "networkidle" });
+      await zoomIn(page);
+      await page.getByTestId("upload-file-input").setInputFiles({
+        name: "data.jsonl",
+        mimeType: "application/jsonl",
+        buffer: Buffer.from('{"a":1}\n'),
+      });
+      await page.getByTestId("upload-start-button").click();
+      await page.waitForSelector('[data-testid="upload-error-text"]');
+      if (locale === "ar")
+        expect(await page.getByTestId("upload-error-text").innerText(), where).toContain(LONG_CODE);
+      expect(await sideways(page), `${where} unknown-code alert`).toBeLessThanOrEqual(0);
+      await context.close();
+    }
+  }
+}, 300_000);
+
+test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at 320/390/768/1280 or 200 % zoom, Review buttons >= 24 px, axe clean, en and ar", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const [width, zoom] of [
+      [1280, 1],
+      [768, 1],
+      [390, 1],
+      [320, 1],
+      [640, 2],
+    ] as const) {
+      const context = await newContext({
+        viewport: { width, height: 900 },
+        deviceScaleFactor: zoom,
+      });
+      const page = await context.newPage();
+      await page.goto(`${base}/dataset-issues?${q(DATASET, `&lang=${locale}`)}`, {
+        waitUntil: "networkidle",
+      });
+      if (zoom !== 1)
+        await page.evaluate(
+          (z) => ((document.body.style as unknown as { zoom: string }).zoom = String(z)),
+          zoom,
+        );
+      await page
+        .getByRole("button", {
+          name: locale === "ar" ? "تحميل تقرير الجودة" : "Load quality report",
+        })
+        .click();
+      await page.waitForFunction(() => document.querySelectorAll("main li").length >= 5);
+      const where = `${locale} ${width}px x${zoom}`;
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow, `${where} sideways scroll`).toBeLessThanOrEqual(0);
+      const heights = await page
+        // Every native button on the screen: Load report, Review (one per issue), Load more.
+        .locator("main button")
+        .evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+      expect(heights.length, where).toBeGreaterThanOrEqual(5);
+      for (const h of heights)
+        expect(h, `${where} Review button height`).toBeGreaterThanOrEqual(24);
+      expect(await axeOn(page), where).toEqual([]);
+      // The decision form's Record decision button too.
+      await page.locator("main ul li button").first().click();
+      await page.waitForSelector('main button[type="submit"]');
+      const submit = await page
+        .locator('main button[type="submit"]')
+        .evaluate((e) => e.getBoundingClientRect().height);
+      expect(submit, `${where} Record decision height`).toBeGreaterThanOrEqual(24);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        ),
+        `${where} sideways scroll with the form open`,
+      ).toBeLessThanOrEqual(0);
+      await context.close();
+    }
+  }
+}, 300_000);
+
+test("FTF-0516-F2 real build: Load report, Load more and Record decision keep focus while running, move it to the new content after, and announce start and outcome (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    const active = () =>
+      page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return "BODY";
+        return (
+          el.getAttribute("data-testid") ??
+          `${el.tagName}${el.getAttribute("aria-busy") === "true" ? "[busy]" : ""}`
+        );
+      });
+    const said = () => page.getByTestId("issues-status").textContent();
+    const where = (step: string) => `${locale}: ${step}`;
+    // The announcer is a polite live region, hidden only visually (FTF-0516-F2 r1 C).
+    const live = await page.getByTestId("issues-status").evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return [
+        el.getAttribute("role"),
+        el.getAttribute("aria-live"),
+        el.closest('[aria-hidden="true"],[inert]') === null,
+        cs.display !== "none" && cs.visibility !== "hidden",
+        el.getBoundingClientRect().width <= 1,
+      ].join("|");
+    });
+    expect(live, where("announcer")).toBe("status|polite|true|true|true");
+    // Load quality report: focus stays on the busy button while it runs (> 1 s), the start is
+    // announced, then focus lands on the report heading and the outcome is announced.
+    await page.getByRole("button", { name: M0516.loadReport[locale] }).focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Load: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(said, { message: where("Load: start said"), timeout: 3000, interval: 50 })
+      .toBe(M0516.loading[locale]);
+    expect(await active(), where("Load: still on the button")).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Load: done"), timeout: 5000 })
+      .toBe("report-heading");
+    expect(await said()).toBe(
+      M0516.reportLoaded[locale].replace(
+        "{n}",
+        locale === "ar" ? new Intl.NumberFormat("ar").format(1) : "1",
+      ),
+    );
+    // Load more: focus stays, then the first appended issue takes it.
+    await page.getByRole("button", { name: M0516.loadMore[locale] }).focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Load more: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Load more: done"), timeout: 5000 })
+      .toBe(`issue-${ISSUE_B}`);
+    expect(await said()).toBe(
+      M0516.moreLoaded[locale].replace(
+        "{n}",
+        locale === "ar" ? new Intl.NumberFormat("ar").format(1) : "1",
+      ),
+    );
+    // Record decision: focus stays on the busy submit, then the recorded outcome takes it.
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.locator("form textarea").fill("removed the leaked row");
+    await page.locator('form input[type="checkbox"]').first().check();
+    await page.locator('form button[type="submit"]').focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Record: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Record: done"), timeout: 5000 })
+      .toBe("recorded-decision");
+    expect(await page.getByTestId("recorded-decision").getAttribute("role")).toBe("status");
+    // A refused decision: focus goes to the alert. (First let the reload after the recorded
+    // decision finish: it replaces the list with the report's first page.)
+    await page.waitForSelector('section > button[aria-busy="true"]', { state: "detached" });
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.locator("form textarea").fill("refuse");
+    await page.locator('form input[type="checkbox"]').first().check();
+    await page.locator('form button[type="submit"]').focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(active, { message: where("Record refused"), timeout: 5000 })
+      .toBe("issues-error");
+    expect(await page.getByTestId("issues-error").getAttribute("role")).toBe("alert");
+    // The residual-risk disclosure: labelled in the page's language, the server text in English.
+    expect(await page.getByTestId("residual-risk").innerText()).toContain(
+      M0516.residualRiskLabel[locale],
+    );
+    expect(await page.getByTestId("residual-risk-text").getAttribute("lang")).toBe("en");
+    expect(await axeOn(page), where("axe")).toEqual([]);
+    // The report screen shows the same disclosure: labelled, the server text marked English.
+    await page.goto(`${base}/dataset-report?${q(DATASET, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.waitForSelector('[data-testid="quality-residual"]');
+    expect(await page.locator('[data-testid="quality-residual"] bdi').getAttribute("lang")).toBe(
+      "en",
+    );
+    expect(
+      await page.evaluate(
+        () =>
+          document.querySelector('[data-testid="quality-residual"]')?.previousElementSibling
+            ?.textContent,
+      ),
+    ).toBe(
+      locale === "ar"
+        ? "إفصاح المخاطر المتبقية (نص الخادم بالإنجليزية)"
+        : "Residual-risk disclosure (server text)",
+    );
+    await context.close();
+  }
+}, 120_000);
+
+// FTF-UX07 (PR A): each severity-3 screen's actions on the real build, in the three cases.
+const uxQuery = (locale: string) =>
+  `organizationId=${ORG_UX}&projectId=${PROJECT_UX}&lang=${locale}`;
+
+test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus while busy, land on the new list, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      await page.goto(`${base}/github-repositories?${uxQuery(locale)}`, {
+        waitUntil: "networkidle",
+      });
+      await page.getByTestId("github-credential-input").fill("ghs_token");
+      const where = `04A03 ${locale}`;
+      await walkAction(page, {
+        where: `${where} Load repositories`,
+        mode,
+        trigger: page.getByTestId("github-load-repositories-button"),
+        status: "github-repository-status",
+        start: t04a03("loadingRepositories", locale),
+        result: t04a03("loadedResult", locale, { count: 1 }),
+        focusOk: "github-repository-list-note",
+        focusRefused: "github-repository-error",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          where: `${where} Load more`,
+          mode,
+          trigger: page.getByTestId("github-load-more-button"),
+          status: "github-repository-status",
+          start: t04a03("loadingRepositories", locale),
+          result: t04a03("moreResult", locale, { count: 1 }),
+          focusOk: "github-repository-option-acme/repo-2",
+          focusRefused: "github-repository-error",
+        });
+      }
+      if (mode === "fast") {
+        // Moved on: into the token field of the same form, and to a control outside the screen.
+        for (const elsewhere of [page.getByTestId("github-credential-input"), undefined]) {
+          await walkMovedOn(page, {
+            where: `${where} Load repositories`,
+            trigger: page.getByTestId("github-load-repositories-button"),
+            status: "github-repository-status",
+            result: t04a03("loadedResult", locale, { count: 1 }),
+            elsewhere,
+          });
+        }
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 180_000);
+
+test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      await page.goto(
+        `${base}/github-branch?${uxQuery(locale)}&targetApplicationConnectionId=${PROJECT_UX}`,
+        { waitUntil: "networkidle" },
+      );
+      // Step 1 (repository) always succeeds; the walk below sets the mode for step 2.
+      ux07.mode = "fast";
+      await page.getByTestId("github-credential-input").fill("ghs_token");
+      await page.getByTestId("github-load-repositories-button").click();
+      await page.getByTestId("github-repository-option-acme/repo-1").click();
+      await page.waitForSelector('[data-testid="github-load-branches-button"]');
+      const where = `04A04 ${locale}`;
+      const common = {
+        mode,
+        status: "github-branch-status",
+        focusRefused: "github-branch-ref-error",
+      };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load branches`,
+        trigger: page.getByTestId("github-load-branches-button"),
+        start: t04a04("loadingBranches", locale),
+        result: t04a04("branchesResult", locale, { count: 1 }),
+        focusOk: "github-branch-list",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          ...common,
+          where: `${where} Load more`,
+          trigger: page.getByTestId("github-branch-load-more-button"),
+          start: t04a04("loadingBranches", locale),
+          result: t04a04("moreBranchesResult", locale, { count: 1 }),
+          focusOk: "github-branch-option-branch-2",
+        });
+      }
+      await page.getByTestId("github-ref-input").fill("main");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Resolve`,
+        trigger: page.getByTestId("github-resolve-ref-button"),
+        start: t04a04("resolving", locale),
+        result: t04a04("resolvedResult", locale),
+        focusOk: "github-resolved-ref-notice",
+      });
+      if (mode === "fast") {
+        // Moved on: into the ref field, and to a control outside the screen.
+        for (const elsewhere of [page.getByTestId("github-ref-input"), undefined]) {
+          await walkMovedOn(page, {
+            where: `${where} Load branches`,
+            trigger: page.getByTestId("github-load-branches-button"),
+            status: "github-branch-status",
+            result: t04a04("branchesResult", locale, { count: 1 }),
+            elsewhere,
+          });
+        }
+        await walkMovedOn(page, {
+          where: `${where} Resolve`,
+          trigger: page.getByTestId("github-resolve-ref-button"),
+          status: "github-branch-status",
+          result: t04a04("resolvedResult", locale),
+          elsewhere: page.getByTestId("github-ref-input"),
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 180_000);
+
+test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `04A18 ${locale}`;
+      const common = {
+        mode,
+        status: "candidate-status",
+        start: t04a18("loadingCandidates", locale),
+        focusRefused: "candidate-selection-error",
+      };
+      const go = (snapshot: string) =>
+        page.goto(
+          `${base}/candidate-selection?${uxQuery(locale)}&connectionId=${CONNECTION_UX}&snapshotId=${snapshot}`,
+          { waitUntil: "networkidle" },
+        );
+      await go(SNAPSHOT_UX);
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load`,
+        trigger: page.getByTestId("candidate-load-button"),
+        result: t04a18("candidatesResult", locale, { count: 1 }),
+        focusOk: "candidate-list",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          ...common,
+          where: `${where} Select`,
+          trigger: page.getByTestId(`candidate-select-button-${CANDIDATE}`),
+          start: t04a18("selectingCandidate", locale),
+          result: t04a18("selectionResult", locale),
+          focusOk: "candidate-selection-confirmation",
+        });
+        expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+        // Select refused: a stale snapshot.
+        ux07.mode = "refuse";
+        await walkAction(page, {
+          ...common,
+          mode: "refuse",
+          where: `${where} Select (${mode} list)`,
+          trigger: page.getByTestId(`candidate-select-button-${CANDIDATE}`),
+          start: t04a18("selectingCandidate", locale),
+          result: "",
+          focusOk: "candidate-selection-confirmation",
+        });
+      }
+      // The empty state's Reload stays mounted while it runs and keeps focus.
+      await go(SNAPSHOT_EMPTY);
+      ux07.mode = "fast";
+      await page.getByTestId("candidate-load-button").click();
+      await page.waitForSelector('[data-testid="candidate-reload-button"]');
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload (empty)`,
+        trigger: page.getByTestId("candidate-reload-button"),
+        busyOn: "candidate-load-button",
+        result: t04a18("candidatesResult", locale, { count: 0 }),
+        focusOk: "candidate-empty",
+      });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Load`,
+          trigger: page.getByTestId("candidate-load-button"),
+          status: "candidate-status",
+          result: t04a18("candidatesResult", locale, { count: 0 }),
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode} empty: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-0501-F3 real build: every upload step takes focus and is announced; the end offers a way on (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(
+      `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}&lang=${locale}`,
+      { waitUntil: "networkidle" },
+    );
+    // Record what the progress live region says, as a screen reader would hear it.
+    await page.evaluate(() => {
+      const w = window as unknown as { __said: string[] };
+      w.__said = [];
+      new MutationObserver(() => {
+        const el = document.querySelector('[data-testid="upload-progress-announce"]');
+        const text = el?.getAttribute("role") === "status" ? (el.textContent ?? "") : "";
+        if (text && w.__said[w.__said.length - 1] !== text) w.__said.push(text);
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    const active = () =>
+      page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
+    const where = (step: string) => `${locale}: ${step}`;
+    await page.getByTestId("upload-file-input").setInputFiles({
+      name: "data.jsonl",
+      mimeType: "application/jsonl",
+      // 66 bytes: 17 parts of 4 -- enough that announcing every part (17) breaks the <= 5 rule.
+      buffer: Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRST"),
+    });
+    await page.getByTestId("upload-start-button").focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Start") }).toBe("upload-progress-text");
+    expect(await page.getByTestId("upload-progress").getAttribute("aria-busy")).toBe("true");
+    await expect
+      .poll(active, { message: where("all parts"), timeout: 10_000 })
+      .toBe("upload-all-parts-uploaded");
+    expect(await page.getByTestId("upload-all-parts-uploaded").getAttribute("role")).toBe("status");
+    const said = await page.evaluate(() => (window as unknown as { __said: string[] }).__said);
+    expect(said.length, where(said.join(" | "))).toBeGreaterThanOrEqual(2);
+    expect(said.length, where(said.join(" | "))).toBeLessThanOrEqual(5);
+    await page.getByTestId("upload-dataset-name-input").fill("my-dataset");
+    await page.getByTestId("upload-finalize-button").focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Finalize") }).toBe("upload-finalizing-text");
+    expect(await page.getByTestId("upload-finalizing-text").getAttribute("role")).toBe("status");
+    await expect.poll(active, { message: where("accepted") }).toBe("upload-accepted-text");
+    // Not a dead end: the report link (keeping the language) and a new upload, by keyboard.
+    const href = await page.getByTestId("upload-open-report").getAttribute("href");
+    expect(href, where("report link")).toContain(`datasetId=${CREATED_DATASET}`);
+    if (locale === "ar") expect(href).toContain("lang=ar");
+    await page.keyboard.press("Tab");
+    expect(await active(), where("Tab after accepted")).toBe("upload-open-report");
+    await page.keyboard.press("Tab");
+    expect(await active()).toBe("upload-new-button");
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("new upload") }).toBe("upload-purpose-select");
+    expect(await axeOn(page), where("axe")).toEqual([]);
+    await context.close();
+  }
+}, 120_000);
+
+test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved to the rationale never takes focus; typing is not lost (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: M0516.loadReport[locale] }).click();
+    await page.waitForSelector('[data-testid="report-heading"]');
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.getByRole("button", { name: M0516.loadMore[locale] }).click();
+    await page.locator("form textarea").focus();
+    await page.keyboard.type("abc");
+    await page.waitForSelector(`[data-testid="issue-${ISSUE_B}"]`, { timeout: 5000 });
+    await page.keyboard.type("def");
+    expect(await page.locator("form textarea").inputValue(), locale).toBe("abcdef");
+    expect(
+      await page.evaluate(() => document.activeElement?.tagName),
+      `${locale}: focus stays in the rationale`,
+    ).toBe("TEXTAREA");
+    await context.close();
+  }
+}, 60_000);
+
+test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lock keep focus while busy, land on the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `04A21 ${locale}`;
+      const tt = (key: Parameters<typeof t04a21>[0]) => t04a21(key, locale);
+      const common = {
+        mode,
+        status: "manifest-request-status",
+        focusOk: "manifest-action-notice",
+        focusRefused: "manifest-action-error",
+      };
+      // The first load is refused, so the page opens on its error and Retry.
+      ux07.mode = "refuse";
+      await page.goto(`${base}/manifest-review?${uxQuery(locale)}&manifestId=${MANIFEST_UX}`, {
+        waitUntil: "networkidle",
+      });
+      await page.waitForSelector('[data-testid="manifest-retry-button"]');
+      await walkAction(page, {
+        ...common,
+        where: `${where} Retry`,
+        trigger: page.getByTestId("manifest-retry-button"),
+        start: tt("loading"),
+        result: tt("loadedResult"),
+        focusOk: "manifest-heading",
+        focusRefused: "manifest-load-error",
+      });
+      // Each action, then (after a refusal) the same action succeeding so the next one is possible.
+      const steps = [
+        { name: "Save draft", id: "save-draft-button", start: "saving", ok: "savedOk" },
+        { name: "Submit", id: "submit-for-review-button", start: "submitting", ok: "submittedOk" },
+        { name: "Lock", id: "lock-button", start: "locking", ok: "lockedOk" },
+      ] as const;
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("manifest-retry-button").click();
+        await page.waitForSelector('[data-testid="manifest-heading"]');
+      }
+      if (mode === "fast") {
+        // Moved on: Save, then the user goes back into the field they edited.
+        await page.getByTestId("field-input-agent_name").fill("support-agent-3");
+        await walkMovedOn(page, {
+          where: `${where} Save draft`,
+          trigger: page.getByTestId("save-draft-button"),
+          status: "manifest-request-status",
+          result: tt("savedOk"),
+          elsewhere: page.getByTestId("field-input-agent_name"),
+        });
+      }
+      await page.getByTestId("field-input-agent_name").fill("support-agent-2");
+      for (const step of steps) {
+        await walkAction(page, {
+          ...common,
+          where: `${where} ${step.name}`,
+          trigger: page.getByTestId(step.id),
+          start: tt(step.start),
+          result: tt(step.ok),
+        });
+        if (mode === "refuse") {
+          ux07.mode = "fast";
+          await page.getByTestId(step.id).click();
+          await page.waitForSelector('[data-testid="manifest-action-notice"]');
+        }
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep focus while busy, land on the new content or outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  const row = {
+    case_key: "imported-1",
+    category: "refunds",
+    severity: "high",
+    language: "en",
+    group_key: "group-imported",
+    input_json: { prompt: "p" },
+    expected_json: { state: "refunded" },
+    grader_type: "exact_match",
+  };
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `0602 ${locale}`;
+      const tt = (key: Parameters<typeof t0602>[0], vars?: Record<string, number>) =>
+        t0602(key, locale, vars);
+      await page.goto(`${base}/evaluation-cases?${uxQuery(locale)}&suiteId=${SUITE_UX}`, {
+        waitUntil: "networkidle",
+      });
+      const common = { mode, status: "cases-status" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load cases`,
+        trigger: page.getByTestId("load-cases-button"),
+        start: tt("loadingCases"),
+        result: tt("casesResult", { count: 1 }),
+        focusOk: "case-list",
+        focusRefused: "list-error",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("load-cases-button").click();
+        await page.waitForSelector('[data-testid="load-more-button"]');
+      }
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load more`,
+        trigger: page.getByTestId("load-more-button"),
+        start: tt("loadingCases"),
+        result: tt("moreCasesResult", { count: 1 }),
+        focusOk: `case-row-${CASE_UX(2)}`,
+        focusRefused: "list-error",
+      });
+      await page.getByTestId("import-text").fill(JSON.stringify([row]));
+      await walkAction(page, {
+        ...common,
+        where: `${where} Import`,
+        trigger: page.getByTestId("import-button"),
+        start: tt("importingCases"),
+        result: tt("importedResult", { count: 1 }),
+        focusOk: "notice",
+        focusRefused: "import-error",
+      });
+      await page.getByTestId(`edit-case-${CASE_UX(1)}`).click();
+      await page.getByTestId("field-language").fill("fr");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Save`,
+        trigger: page.getByTestId("save-case-button"),
+        start: tt("savingCase"),
+        result: tt("savedResult"),
+        focusOk: "notice",
+        focusRefused: "edit-error",
+      });
+      if (mode === "fast") {
+        // Moved on: Save, then into a field of the same form.
+        await page.getByTestId("field-language").fill("de");
+        await walkMovedOn(page, {
+          where: `${where} Save`,
+          trigger: page.getByTestId("save-case-button"),
+          status: "cases-status",
+          result: tt("savedResult"),
+          elsewhere: page.getByTestId("field-language"),
+        });
+        await walkMovedOn(page, {
+          where: `${where} Load cases`,
+          trigger: page.getByTestId("load-cases-button"),
+          status: "cases-status",
+          result: tt("casesResult", { count: 1 }),
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (after Confirm) keep focus while busy, land on the summary or the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `0603 ${locale}`;
+      await page.goto(`${base}/suite-validation?${uxQuery(locale)}&suiteId=${SUITE_LOCK}`, {
+        waitUntil: "networkidle",
+      });
+      const said = (key: "loading" | "loadedResult" | "locking" | "lockedResult") =>
+        STRINGS_0603[key][locale];
+      const common = { mode, status: "suite-lock-status", focusRefused: "suite-lock-error" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load (empty state)`,
+        trigger: page.getByTestId("suite-lock-load-button"),
+        start: said("loading"),
+        result: said("loadedResult").replace("{count}", "1"),
+        focusOk: "suite-lock-summary",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("suite-lock-load-button").click();
+        await page.waitForSelector('[data-testid="suite-lock-summary"]');
+      }
+      // Reload from the top button.
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload`,
+        trigger: page.getByTestId("suite-lock-load-button"),
+        start: said("loading"),
+        result: said("loadedResult").replace("{count}", "1"),
+        focusOk: "suite-lock-summary",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("suite-lock-load-button").click();
+        await page.waitForSelector('[data-testid="suite-lock-summary"]');
+      }
+      ux07.mode = "fast";
+      await page.getByTestId("plan-categories").fill("refunds");
+      await page.getByTestId("suite-lock-lock-button").click();
+      await page.waitForSelector('[data-testid="suite-lock-confirm-button"]');
+      // With the confirm open, the screen behind it is hidden from assistive technology while the
+      // announcer region (at body level) stays exposed.
+      expect(
+        await page.evaluate(() => [
+          document.querySelector("main")?.closest('[aria-hidden="true"]') !== null,
+          document
+            .querySelector('[data-testid="suite-lock-status"]')
+            ?.closest('[aria-hidden="true"]') === null,
+        ]),
+        `${where} ${mode}: modal hides the screen, not the announcer`,
+      ).toEqual([true, true]);
+      await walkAction(page, {
+        ...common,
+        where: `${where} Lock`,
+        trigger: page.getByTestId("suite-lock-confirm-button"),
+        busyOn: "suite-lock-lock-button",
+        start: said("locking"),
+        result: said("lockedResult"),
+        focusOk: "suite-lock-notice",
+      });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Reload`,
+          trigger: page.getByTestId("suite-lock-load-button"),
+          status: "suite-lock-status",
+          result: said("loadedResult").replace("{count}", "1"),
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy (Preview hands it to step 3's own busy Preview), land on the next step or the result, and announce it (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `H011 ${locale}`;
+      const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+        STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+      // Field labels end with "(required)" / "(optional)": match their start.
+      const label = (text: string) =>
+        page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      // The versions list is refused on open, so the page starts on its error and Reload.
+      ux07.mode = "refuse";
+      await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+        waitUntil: "networkidle",
+      });
+      const common = { mode, status: "mapping-request-status" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload versions`,
+        trigger: page.getByTestId("mapping-versions-reload"),
+        start: m("loading"),
+        result: m("versionsResult", 0),
+        focusOk: "mapping-versions-heading",
+        focusRefused: "mapping-versions-error",
+      });
+      ux07.mode = "fast";
+      await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+      await walkAction(page, {
+        ...common,
+        where: `${where} Read file`,
+        trigger: page.getByTestId("probe-button"),
+        start: m("reading"),
+        result: m("readResult"),
+        focusOk: "mapping-step-map-heading",
+        focusRefused: "probe-error",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("probe-button").click();
+      }
+      await page.waitForSelector('[data-testid="mapping-step-map"]');
+      await page.getByRole("radio", { name: m("shapeMessages") }).check();
+      await label(m("messagesPointerLabel")).fill("/conversation");
+      await label(m("roleKeyLabel")).fill("role");
+      await label(m("contentKeyLabel")).fill("content");
+      await label(m("rawRoleLabel", 1)).fill("human");
+      await label(m("roleTargetLabel", 1)).selectOption("user");
+      await page.getByTestId("add-role").click();
+      await label(m("rawRoleLabel", 2)).fill("bot");
+      await label(m("roleTargetLabel", 2)).selectOption("assistant");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Preview`,
+        trigger: page.getByTestId("preview-button"),
+        busyOn: "preview-again",
+        start: m("previewing"),
+        result: m("previewResult"),
+        focusOk: "preview-result",
+        focusRefused: "preview-error",
+      });
+      // Preview again, from step 3.
+      await walkAction(page, {
+        ...common,
+        where: `${where} Preview again`,
+        trigger: page.getByTestId("preview-again"),
+        start: m("previewing"),
+        result: m("previewResult"),
+        focusOk: "preview-result",
+        focusRefused: "preview-error",
+      });
+      if (mode === "fast") {
+        await walkMovedOn(page, {
+          where: `${where} Preview again`,
+          trigger: page.getByTestId("preview-again"),
+          status: "mapping-request-status",
+          result: m("previewResult"),
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, a malformed reply, Back and the resume file each move focus to their outcome", async () => {
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const active = () =>
+    page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
+  const file = {
+    name: "data.jsonl",
+    mimeType: "application/jsonl",
+    buffer: Buffer.from("0123456789abcdefghij"),
+  };
+  const press = async (testId: string) => {
+    await page.getByTestId(testId).focus();
+    await page.keyboard.press("Enter");
+  };
+  // A refused create (another connection: the stub answers 422 with an unknown code).
+  await page.goto(
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}`,
+    { waitUntil: "networkidle" },
+  );
+  await page.getByTestId("upload-file-input").setInputFiles(file);
+  await press("upload-start-button");
+  await expect.poll(active, { message: "refused create" }).toBe("upload-error-text");
+  // The flow: all parts, then a finalize that fails (5xx) and Check status.
+  await page.goto(
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}`,
+    { waitUntil: "networkidle" },
+  );
+  await page.getByTestId("upload-file-input").setInputFiles(file);
+  await press("upload-start-button");
+  await expect.poll(active, { timeout: 10_000 }).toBe("upload-all-parts-uploaded");
+  await page.getByTestId("upload-dataset-name-input").fill("retry");
+  await press("upload-finalize-button");
+  await expect.poll(active, { message: "finalize 5xx" }).toBe("upload-finalize-retry-text");
+  await press("upload-check-status-button");
+  await expect.poll(active, { message: "Check status" }).toBe("upload-all-parts-uploaded");
+  // An unreadable reply: the malformed alert; Back to the resume banner; the resume file.
+  await page.getByTestId("upload-dataset-name-input").fill("malformed");
+  await press("upload-finalize-button");
+  await expect.poll(active, { message: "malformed" }).toBe("upload-malformed-text");
+  await press("upload-malformed-back-button");
+  await expect.poll(active, { message: "Back" }).toBe("upload-resume-text");
+  await page.getByTestId("upload-resume-file-input").setInputFiles(file);
+  await expect
+    .poll(active, { message: "resume file (the session is verified by now)" })
+    .toBe("upload-already-verified-text");
+  await context.close();
+}, 120_000);

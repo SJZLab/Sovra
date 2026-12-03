@@ -12,6 +12,8 @@
 !infra/internal/factory/buckets.py
 !infra/internal/factory/api.sh
 !infra/internal/factory/worker.sh
+!infra/internal/factory/sweeper.sh
+!infra/internal/factory/sweeper_health.py
 **/__pycache__
 **/node_modules
 **/.venv

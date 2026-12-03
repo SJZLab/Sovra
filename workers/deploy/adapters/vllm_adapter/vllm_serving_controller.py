@@ -34,13 +34,17 @@ exited engine is `failed` (`engine_exited`); an engine that serves WITHOUT authe
 stopped and `failed` (`authentication_not_enforced`); no readiness within the startup bound is
 `failed` (`startup_timeout`). Every failure terminates the engine, verifies its exit and releases
 the lease before the record goes `terminated`. SIGTERM/SIGINT is a stop: terminate the process
-group (TERM, bounded grace, KILL), verify the exit, release the lease, `terminated`. An exit that
+group (TERM, bounded grace, KILL), verify that NO member of the group still runs (the engine's
+own children included: `group_members`), release the lease, `terminated`. An exit that
 cannot be verified is `failed` (`termination_unverified`) and the lease is KEPT: the device may
 still be in use.
 
 The controller's own `/health/live` and `/health/ready` (Section 36) are served on the declared
 bind address and health port while it supervises: live = the engine process is running, ready = the
-latest full probe succeeded within two probe intervals. Content-free JSON bodies.
+latest full probe succeeded and no more than one full probe round has passed since
+(`readiness_window_s`: the probe interval plus the probe's own bound, 5 x 10 s): a slow but healthy
+probe never lapses readiness, a failing probe ends it at once, a hung one within that bound.
+Content-free JSON bodies.
 
 `status` is read-only: the record plus what the controller's health endpoint answers now; a live
 record whose controller does not answer is reported `unknown` (`controller_unreachable`), never
@@ -52,6 +56,7 @@ the engine's state cannot be known and the answer is `engine_state_unknown` (blo
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -69,7 +74,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
@@ -85,9 +90,15 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
 from workers.training.local_nvidia_provider import (
     ComputeLease,
     ComputeRequest,
+    ComputeStatus,
     LeaseRefused,
     ProviderBlocked,
     TerminationResult,
+)
+from workers.training.process_identity import (
+    TrainerIdentity,
+    current_boot_id,
+    current_host_id,
 )
 
 __all__ = [
@@ -118,6 +129,21 @@ _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
 _PROBE_TIMEOUT_S: Final = 10.0
+
+
+def readiness_window_s(probe_interval_s: float) -> float:
+    """How long one successful probe keeps the controller ready: a full probe round -- the wait
+    between probes plus the probe's own bound: every request of the default probe (FTF-1005's
+    `serving_health_checks.PROBE_STEPS`, counted from there, never restated here), each at most
+    `_PROBE_TIMEOUT_S`. A healthy engine whose probe is slower than the interval therefore stays
+    ready; a probe that fails ends readiness at once, and one that hangs ends it within this bound
+    (interval + 5 x 10 s; 55 s at the default 5 s interval)."""
+    # imported here: serving_health_checks imports this module
+    from workers.deploy.adapters.vllm_adapter.serving_health_checks import PROBE_STEPS
+
+    return probe_interval_s + len(PROBE_STEPS) * _PROBE_TIMEOUT_S
+
+
 _MAX_PROBE_BODY: Final = 1 << 20
 _RUN_FILE_MODE: Final = 0o600
 
@@ -178,7 +204,16 @@ class LeaseProvider(Protocol):
         self, request: ComputeRequest
     ) -> ComputeLease | ProviderBlocked | LeaseRefused: ...
 
-    def terminate_now(self, lease_id: str) -> TerminationResult | LeaseRefused: ...
+    def terminate_now(
+        self,
+        lease_id: str,
+        *,
+        holder_ref: str,
+        fencing_epoch: int,
+        started: Sequence[TrainerIdentity] | None = None,
+    ) -> object: ...
+
+    def get_status_now(self, lease_id: str) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -277,6 +312,10 @@ _CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
 _RECORDED_FINAL: Final[Mapping[str, bool]] = {"terminated": True, "failed": True}
 # a refusal state of the compiler -> (outcome status, blocked_external)
 _REFUSAL: Final[Mapping[str, tuple[str, bool]]] = {"blocked": ("BLOCKED", True)}
+
+
+class StoreUnavailable(Exception):
+    """The deployment record's database cannot be reached (raised by the store binding)."""
 
 
 @dataclass(frozen=True)
@@ -456,6 +495,61 @@ def _alive(pid: int, start_time: int) -> bool:
     return process_start_time(pid) == start_time
 
 
+def _engine_identity(pid: int, start_time: int) -> TrainerIdentity | None:
+    """The engine's process-group identity (it runs in its own session), or None when this host's
+    identity cannot be read (the release then needs the lease's expiry, never a guess)."""
+    host, boot = current_host_id(), current_boot_id()
+    if host is None or boot is None:
+        return None
+    return TrainerIdentity(
+        host_id=host, boot_id=boot, pgid=pid, leader_pid=pid, leader_start_ticks=start_time
+    )
+
+
+def group_members(pgid: int, leader_start: int | None) -> list[int]:
+    """The running members of the engine's process group: every process whose group id is the
+    engine's pid and any of whose threads still runs (a leader whose main thread exited reads as a
+    zombie in its own stat while its other threads keep the device). The kernel frees a pid only
+    once no process uses it as a group id, so a live process holding the engine's pid with another
+    start time means the engine's group is already empty: then no member is ours. With no recorded
+    start (`None`) the caller still holds the unreaped leader, so the pid cannot have been reused.
+
+    Known limit: a member that leaves the group itself (setsid / setpgid) is no longer in it; the
+    pinned engine's EngineCore does not, and full containment would take a cgroup or a subreaper."""
+    if leader_start is not None:
+        leader = process_start_time(pgid)
+        if leader is not None and leader != leader_start:
+            return []
+    members = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="ascii")
+            group = int(stat.rsplit(")", 1)[-1].split()[2])
+        except (OSError, ValueError, IndexError):
+            continue  # gone while scanning, or not a whole stat line
+        if group == pgid and _has_running_thread(entry):
+            members.append(int(entry.name))
+    return members
+
+
+def _has_running_thread(process: Path) -> bool:
+    """True while any thread of the process is neither a zombie nor dead."""
+    try:
+        threads = list((process / "task").iterdir())
+    except OSError:
+        return False
+    for thread in threads:
+        try:
+            state = (thread / "stat").read_text(encoding="ascii").rsplit(")", 1)[-1].split()[0]
+        except (OSError, IndexError):
+            continue
+        if state not in {"Z", "X"}:
+            return True
+    return False
+
+
 def engine_environment(
     compiled: CompiledServingInputs, *, api_key: str, device_uuid: str, run_dir: Path
 ) -> dict[str, str]:
@@ -503,10 +597,35 @@ class _Supervision:
     row: DeploymentRow
     process: subprocess.Popen[bytes]
     start_time: int
-    lease_id: str
+    lease: ComputeLease
     last_ready_at: float | None = None
     ready: bool = False
     ever_ready: bool = False
+
+    @property
+    def group(self) -> EngineGroup:
+        return EngineGroup(self.process.pid, self.start_time)
+
+
+@dataclass(frozen=True)
+class EngineGroup:
+    """The engine's recorded process-group identity -- the ONE place it is held: the group id is
+    the engine leader's pid (it starts its own session), and `start_ticks` is the leader's start
+    time (`/proc/<pid>/stat` field 22). Everything that ends an engine verifies this group through
+    `group_members` (supervision, `stop`'s orphan path, a lost store); the run file records it as
+    `engine_pid` / `engine_start_time`."""
+
+    pgid: int  # = the leader's pid
+    start_ticks: int
+
+    @classmethod
+    def from_run_file(cls, record: Mapping[str, object]) -> EngineGroup | None:
+        """The group a run file records, or None unless both values are plain integers (a bool or
+        a null is neither)."""
+        pid, start = record.get("engine_pid"), record.get("engine_start_time")
+        if (type(pid), type(start)) != (int, int):
+            return None
+        return cls(cast(int, pid), cast(int, start))
 
 
 class ServingController:
@@ -564,6 +683,8 @@ class ServingController:
             approved = self._store.approve(project_id, model_version_id)
         except ServingDeploymentError as exc:
             return ServingOutcome("REFUSED", exc.code)
+        except StoreUnavailable:
+            return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
         compiled = self._compile(approved, deployment_key, serving)
         if isinstance(compiled, ServingOutcome):
             return compiled
@@ -582,7 +703,8 @@ class ServingController:
             api_key = self._secrets.resolve(self._settings.api_key_secret_ref)
         except Exception:  # noqa: BLE001 -- every secret failure is the same typed block
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
-        if not api_key:
+        if not api_key or api_key.isspace():
+            # an empty or whitespace-only key is no key
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
         try:
             # bound before anything is leased or launched: a port clash starts nothing
@@ -633,10 +755,17 @@ class ServingController:
                 provider_ref=lease.lease_id,
             )
         except ServingDeploymentError as exc:
-            self._provider.terminate_now(lease.lease_id)
+            # FTF-0802-F1: nothing was started under this lease; the provider still verifies
+            # the device free on this host before it releases (bound to holder and epoch).
+            self._release(lease, ())
             return ServingOutcome("REFUSED", exc.code)
+        except StoreUnavailable:
+            # nothing launched: the lease this call took is released (FTF-0802-F1: bound to its
+            # holder and epoch, the device verified free on this host first)
+            self._release(lease, ())
+            return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
         if self._stop.is_set():
-            return self._close(row, lease.lease_id, None)
+            return self._close(row, lease, None, ())
         return self._launch_and_supervise(row, compiled, api_key, lease)
 
     def _compile(
@@ -701,17 +830,49 @@ class ServingController:
                     start_new_session=True,
                 )
         except OSError:
-            return self._close(row, lease.lease_id, "engine_launch_failed")
+            return self._close(row, lease, "engine_launch_failed", ())
         start_time = process_start_time(process.pid)
         if start_time is None:
-            # no identity to supervise by: end our own child (Popen holds its pid until reaped)
-            process.kill()
+            # no identity to supervise by (the leader already exited): KILL its whole group while
+            # the unreaped leader still holds the pid, and release only once the group is empty
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            emptied = self._group_emptied(process.pid)
             process.wait()
-            return self._close(row, lease.lease_id, "engine_exited")
+            if not emptied:
+                row = self._move(row, "failed", "termination_unverified")
+                return ServingOutcome("FAILED", "termination_unverified", row)
+            return self._close(row, lease, "engine_exited", ())
         self._write_run_file(run_file, row, process.pid, start_time)
-        self._supervision = _Supervision(row, process, start_time, lease.lease_id)
+        self._supervision = _Supervision(row, process, start_time, lease)
         self._emit({"event": "starting", "deployment": _row_dict(row)})
-        return self._supervise(compiled, api_key)
+        try:
+            return self._supervise(compiled, api_key)
+        except StoreUnavailable:
+            return self._store_lost()
+
+    def _store_lost(self) -> ServingOutcome:
+        """The record's database was lost while supervising: nobody could record what happens
+        next, so the engine is not left running unwatched. Its group is stopped and verified gone,
+        then the lease is released if the lease store answers (otherwise it is KEPT for FTF-0808's
+        reconciliation). The record keeps its last written state; the controller's health endpoint
+        closes with this call, so `status` reports the deployment `unknown`
+        (`controller_unreachable`), never its stale `ready`."""
+        supervision = self._supervision
+        assert supervision is not None
+        self._emit({"event": "store_unavailable", "deployment": {"id": supervision.row.id}})
+        group = supervision.group
+        if not self._stop_engine(group.pgid, group.start_ticks):
+            return ServingOutcome("BLOCKED", "termination_unverified", supervision.row)
+        supervision.process.wait()
+        engine = _engine_identity(group.pgid, group.start_ticks)
+        with contextlib.suppress(Exception):  # an unreachable lease store keeps the lease
+            # FTF-0802-F1: bound to the lease's holder and epoch; the stopped group is verified
+            # gone again and the device checked free before the release.
+            self._release(supervision.lease, None if engine is None else (engine,))
+        return ServingOutcome(
+            "BLOCKED", "store_unavailable", supervision.row, blocked_external=True
+        )
 
     def _write_run_file(self, path: Path, row: DeploymentRow, pid: int, start_time: int) -> None:
         own = process_start_time(os.getpid())
@@ -781,36 +942,70 @@ class ServingController:
     def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
         supervision = self._supervision
         assert supervision is not None
-        if not self._stop_engine(supervision.process.pid, supervision.start_time):
+        group = supervision.group
+        if not self._stop_engine(group.pgid, group.start_ticks):
             self._transition("failed", "termination_unverified")
             return ServingOutcome("FAILED", "termination_unverified", supervision.row)
         supervision.process.wait()
-        return self._close(supervision.row, supervision.lease_id, failure_code)
+        engine = _engine_identity(supervision.process.pid, supervision.start_time)
+        return self._close(
+            supervision.row,
+            supervision.lease,
+            failure_code,
+            None if engine is None else (engine,),
+        )
+
+    def _group_emptied(self, pgid: int, wait: float = 10.0) -> bool:
+        """True once the group has no running member, checked until `wait` has passed."""
+        deadline = self._clock() + wait
+        while self._clock() < deadline:
+            if not group_members(pgid, None):
+                return True
+            self._sleep(0.2)
+        return not group_members(pgid, None)
 
     def _stop_engine(self, pid: int, start_time: int) -> bool:
-        """TERM the engine's process group, then KILL after the grace; True only once the recorded
-        process is verifiably gone."""
+        """TERM the engine's process group, then KILL it after the grace; True only once the GROUP
+        is verifiably empty -- not just its leader: vLLM's EngineCore is a child in the group and
+        holds the device, and it can outlive (or ignore the TERM of) the leader."""
         for sig, wait in ((signal.SIGTERM, self._settings.stop_grace_s), (signal.SIGKILL, 10.0)):
-            if not _alive(pid, start_time):
+            if not group_members(pid, start_time):
                 return True
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(pid, sig)
-            except ProcessLookupError:
-                return True
             deadline = self._clock() + wait
             while self._clock() < deadline:
-                # an exited child is a zombie until reaped, and a zombie is not alive
-                if not _alive(pid, start_time):
+                # an exited child is a zombie until reaped, and a zombie is not running
+                if not group_members(pid, start_time):
                     return True
                 self._sleep(0.2)
-        return not _alive(pid, start_time)
+        return not group_members(pid, start_time)
 
-    def _close(self, row: DeploymentRow, lease_id: str, failure_code: str | None) -> ServingOutcome:
+    def _release(
+        self, lease: ComputeLease | ComputeStatus, started: Sequence[TrainerIdentity] | None
+    ) -> object:
+        """FTF-0802-F1: release through the provider's kill-and-verify: bound to the lease's holder
+        and epoch, with the engine group this controller started (verified gone again) and the
+        device's compute processes checked empty on this host before the lease is released."""
+        return self._provider.terminate_now(
+            lease.lease_id,
+            holder_ref=lease.holder_ref,
+            fencing_epoch=lease.fencing_epoch,
+            started=started,
+        )
+
+    def _close(
+        self,
+        row: DeploymentRow,
+        lease: ComputeLease | ComputeStatus,
+        failure_code: str | None,
+        started: Sequence[TrainerIdentity] | None,
+    ) -> ServingOutcome:
         """The engine is verifiably gone (or never started): release the lease, close the record.
         A failure is recorded first, so the record keeps why it ended."""
         if failure_code is not None and row.failure_code is None:
             row = self._move(row, "failed", failure_code)
-        released = self._provider.terminate_now(lease_id)
+        released = self._release(lease, started)
         if not isinstance(released, TerminationResult):
             if row.failure_code is None:
                 row = self._move(row, "failed", "lease_release_failed")
@@ -834,7 +1029,8 @@ class ServingController:
             return False, False
         live = supervision.process.poll() is None
         fresh = supervision.last_ready_at is not None and (
-            self._clock() - supervision.last_ready_at <= 2 * self._settings.probe_interval_s
+            self._clock() - supervision.last_ready_at
+            <= readiness_window_s(self._settings.probe_interval_s)
         )
         return live, live and fresh and supervision.ready
 
@@ -929,7 +1125,11 @@ class ServingController:
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
         controller_pid = record.get("controller_pid")
         controller_start = record.get("controller_start_time")
-        if isinstance(controller_pid, int) and _alive(controller_pid, controller_start):
+        # a pid and a start time are plain integers (a bool or a null is neither): only then can
+        # the recorded controller be told from a reused pid
+        if (type(controller_pid), type(controller_start)) == (int, int) and _alive(
+            controller_pid, controller_start
+        ):
             os.kill(controller_pid, signal.SIGTERM)
             deadline = self._clock() + wait_s
             while self._clock() < deadline:
@@ -940,9 +1140,14 @@ class ServingController:
             return ServingOutcome(
                 "BLOCKED", "stop_unconfirmed", self._store.get(project_id, deployment_id)
             )
-        engine_pid, engine_start = record.get("engine_pid"), record.get("engine_start_time")
-        if not isinstance(engine_pid, int) or not isinstance(engine_start, int):
+        group = EngineGroup.from_run_file(record)
+        if group is None:
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
-        if not self._stop_engine(engine_pid, engine_start):
+        if not self._stop_engine(group.pgid, group.start_ticks):
             return ServingOutcome("BLOCKED", "termination_unverified", row)
-        return self._close(row, row.provider_ref, "controller_lost")
+        # FTF-0802-F1: the release is bound to the lease's stored holder and epoch, read back here.
+        lease = self._provider.get_status_now(row.provider_ref)
+        if not isinstance(lease, ComputeStatus):
+            return ServingOutcome("BLOCKED", "engine_state_unknown", row)
+        engine = _engine_identity(group.pgid, group.start_ticks)
+        return self._close(row, lease, "controller_lost", None if engine is None else (engine,))

@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
 from app.compute.device_lease_store import (
+    MAX_LISTED_JOB_LEASES,
     ComputeDeviceLease,
     DeviceCandidate,
     DeviceLeaseActor,
@@ -35,10 +36,12 @@ from app.compute.device_lease_store import (
     find_job_lease,
     get_device_lease,
     get_job_lease,
+    list_active_device_leases,
     list_active_job_leases,
     release_device_lease,
     release_job_lease,
 )
+from app.compute.lease_heartbeat_store import HeartbeatSettings, LeaseHeartbeatError
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from workers.training.byoc_kubernetes_provider import JobLeaseRow
 from workers.training.local_nvidia_provider import (
@@ -91,6 +94,15 @@ def _row(lease: ComputeDeviceLease) -> LeaseRow:
     )
 
 
+def _first_beat_window(env: Mapping[str, str]) -> int:
+    """The acquiring worker's own heartbeat expiry: the lease's first-beat window (0058). A
+    worker configured with an out-of-bounds heartbeat refuses to start, never a default."""
+    try:
+        return HeartbeatSettings.from_environment(env).expiry_seconds
+    except LeaseHeartbeatError as refused:
+        raise ValueError(refused.code) from None
+
+
 class SqlLeaseStore:
     def __init__(
         self,
@@ -98,12 +110,16 @@ class SqlLeaseStore:
         organization_id: uuid.UUID,
         *,
         request_id: str,
+        first_beat_seconds: int | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._context = TenantContext(organization_id=organization_id)
         self._actor = DeviceLeaseActor(
             actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=request_id
         )
+        # FTF-0802-F1 (0058): the lease's own first-beat window, stored with every lease this
+        # store acquires (None: the column default, 1800).
+        self._first_beat_seconds = first_beat_seconds
 
     @classmethod
     def from_environment(
@@ -114,7 +130,12 @@ class SqlLeaseStore:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
         engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
-        return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
+        return cls(
+            sessionmaker(bind=engine),
+            organization_id,
+            request_id=request_id,
+            first_beat_seconds=_first_beat_window(env),
+        )
 
     def acquire(
         self, holder_ref: str, min_vram_bytes: int, devices: Sequence[InventoryDevice]
@@ -138,6 +159,7 @@ class SqlLeaseStore:
                     holder_ref=holder_ref,
                     min_vram_bytes=min_vram_bytes,
                     candidates=candidates,
+                    first_beat_seconds=self._first_beat_seconds,
                 )
                 return _row(acquired.lease), acquired.replayed
         except DeviceLeaseError as refused:
@@ -150,13 +172,33 @@ class SqlLeaseStore:
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 
-    def release(self, lease_id: uuid.UUID) -> tuple[LeaseRow, bool]:
+    def release(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[LeaseRow, bool]:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
-                released = release_device_lease(session, self._context, self._actor, lease_id)
+                released = release_device_lease(
+                    session,
+                    self._context,
+                    self._actor,
+                    lease_id,
+                    holder_ref=holder_ref,
+                    fencing_epoch=fencing_epoch,
+                )
                 return _row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
+
+    def active_device_uuids(self) -> frozenset[str]:
+        """FTF-0809-P3: the devices this organization's active local leases hold (read-only).
+        A list cut at the store's bound is refused (`ValueError`), never read as complete."""
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            rows = list_active_device_leases(session, self._context)
+            # Read inside the unit of work: its commit expires the rows.
+            devices = [row.device_uuid for row in rows]
+        if len(devices) > MAX_LISTED_JOB_LEASES:
+            raise ValueError("too many active device leases to attribute")
+        return frozenset(str(device) for device in devices if device)
 
 
 def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:
@@ -202,12 +244,16 @@ class SqlJobLeaseStore:
         organization_id: uuid.UUID,
         *,
         request_id: str,
+        first_beat_seconds: int | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._context = TenantContext(organization_id=organization_id)
         self._actor = DeviceLeaseActor(
             actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=request_id
         )
+        # FTF-0802-F1 (0058): the lease's own first-beat window, stored with every lease this
+        # store acquires (None: the column default, 1800).
+        self._first_beat_seconds = first_beat_seconds
 
     @classmethod
     def from_environment(
@@ -218,7 +264,12 @@ class SqlJobLeaseStore:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
         engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
-        return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
+        return cls(
+            sessionmaker(bind=engine),
+            organization_id,
+            request_id=request_id,
+            first_beat_seconds=_first_beat_window(env),
+        )
 
     def acquire(
         self, holder_ref: str, resource_id: str, scope_digest: str | None = None
@@ -234,6 +285,7 @@ class SqlJobLeaseStore:
                     holder_ref=holder_ref,
                     resource_id=resource_id,
                     scope_digest=scope_digest,
+                    first_beat_seconds=self._first_beat_seconds,
                 )
                 return _job_row(acquired.lease), acquired.replayed
         except DeviceLeaseError as refused:
@@ -259,10 +311,19 @@ class SqlJobLeaseStore:
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
 
-    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]:
+    def release(
+        self, lease_record_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[JobLeaseRow, bool]:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
-                released = release_job_lease(session, self._context, self._actor, lease_record_id)
+                released = release_job_lease(
+                    session,
+                    self._context,
+                    self._actor,
+                    lease_record_id,
+                    holder_ref=holder_ref,
+                    fencing_epoch=fencing_epoch,
+                )
                 return _job_row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None

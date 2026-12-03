@@ -116,6 +116,14 @@ const STRINGS = {
 
   noticeImported: { en: "Imported {count} case{plural}.", ar: "تم استيراد {count} حالة." },
   noticeSaved: { en: "Saved {key}.", ar: "تم حفظ {key}." },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  casesResult: { en: "Cases loaded: {count}.", ar: "تم تحميل الحالات، عددها: {count}." },
+  moreCasesResult: {
+    en: "More cases loaded: {count}.",
+    ar: "تم تحميل حالات إضافية، عددها: {count}.",
+  },
+  importedResult: { en: "Cases imported: {count}.", ar: "تم استيراد الحالات، عددها: {count}." },
+  savedResult: { en: "Case saved.", ar: "تم حفظ الحالة." },
 
   parseEmpty: {
     en: "Paste or choose a file with 1 to {max} cases.",
