@@ -567,9 +567,13 @@ def _metrics_invalid(reason: str) -> AxolotlRunError:
 
 
 def _finite_number(value: object) -> float | None:
-    if type(value) not in (int, float) or not math.isfinite(value):  # type: ignore[arg-type]
+    if type(value) not in (int, float):
         return None
-    return float(value)  # type: ignore[arg-type]
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except OverflowError:  # an integer too large for a float is not a finite metric
+        return None
+    return number if math.isfinite(number) else None
 
 
 def training_metrics(
@@ -595,7 +599,12 @@ def training_metrics(
             raise _metrics_invalid("record_step_invalid")
         if "loss" not in record:
             if "eval_loss" not in record:
-                continue  # a run summary (train_runtime, ...), not a metric of a step
+                # A run summary (train_runtime, train_loss, ...) is not a metric of a step, but a
+                # loss it reports must be finite too: never a silently skipped non-finite row.
+                for key, value in record.items():
+                    if "loss" in key and _finite_number(value) is None:
+                        raise _fail("non_finite_loss", "logged_summary_loss_not_finite")
+                continue
             eval_loss = _finite_number(record["eval_loss"])
             if eval_loss is None:
                 raise _fail("non_finite_loss", "logged_eval_loss_not_finite")

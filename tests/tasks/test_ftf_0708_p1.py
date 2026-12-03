@@ -287,6 +287,25 @@ def metrics_suite() -> None:
         "metrics_series_invalid",
         "eval_steps_out_of_order",
     )
+    summary_values: tuple[tuple[str, object], ...] = (
+        ("NaN", float("nan")),
+        ("inf", float("inf")),
+        ("text", "4.2"),
+    )
+    for label, summary_loss in summary_values:
+        expect(
+            f"M7c a run summary whose train_loss is {label} is refused, never skipped",
+            edited(functools.partial(_append_summary, train_loss=summary_loss)),
+            "non_finite_loss",
+            "logged_summary_loss_not_finite",
+        )
+    for key in ("loss", "learning_rate", "epoch"):
+        expect(
+            f"M7d an integer {key} too large for a float",
+            edited(set_field(2, key, 10**400)),
+            "non_finite_loss",
+            "logged_step_metric_not_finite",
+        )
     expect(
         "M8 an empty log",
         functools.partial(sv.training_metrics, checkpoint_with([]), 4),
@@ -408,6 +427,10 @@ def rewrite_logs(source: Path, edit: Callable[[list[dict[str, Any]]], object]) -
         edit(state["log_history"])
         state_file.write_text(json.dumps(state))
     return source
+
+
+def _append_summary(log: list[dict[str, Any]], *, train_loss: object) -> None:
+    log.append({"step": 4, "train_loss": train_loss, "train_runtime": 3.2})
 
 
 def _pop_field(log: list[dict[str, Any]], *, index: int, key: str) -> None:
