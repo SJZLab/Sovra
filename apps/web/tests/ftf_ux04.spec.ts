@@ -1150,7 +1150,9 @@ describe("[UX04-E] project form: typed errors keep state and never become succes
     renderForm({ project: p });
     click("project-submit-button");
     await waitFor(() => expect(fetchMock()).toHaveBeenCalledTimes(1));
-    expect((tid("project-submit-button") as HTMLButtonElement).disabled).toBe(true);
+    // FTF-UX07: the pressed submit is busy (focusable, inert); the other action is disabled.
+    expect(tid("project-submit-button").getAttribute("aria-busy")).toBe("true");
+    expect((tid("project-submit-button") as HTMLButtonElement).disabled).toBe(false);
     expect((tid("project-save-draft-button") as HTMLButtonElement).disabled).toBe(true);
     expect(tid("project-setup-form").getAttribute("aria-busy")).toBe("true");
     fireEvent.submit(tid("project-setup-form"));
